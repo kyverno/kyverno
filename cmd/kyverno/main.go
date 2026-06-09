@@ -704,7 +704,12 @@ func main() {
 			// create compiler
 			// with --enableDecisionTraces the policies are compiled for tracing, and the vpol, mpol and
 			// ivpol handlers log the trace of every decision
-			compiler := vpolcompiler.NewCompilerWithTrace(enableDecisionTraces)
+			// the secret lister lets the attestation CEL functions authenticate to private
+			// OCI registries using pull secrets
+			compiler := vpolcompiler.NewCompilerWithTrace(
+				enableDecisionTraces,
+				vpolcompiler.WithRegistryAccess(nil, setup.RegistrySecretLister),
+			)
 			// create vpolProvider
 			vpolProvider, err := vpolengine.NewKubeProvider(
 				compiler,

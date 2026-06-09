@@ -12,8 +12,10 @@ import (
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/cel/compiler"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
+	"github.com/kyverno/kyverno/pkg/cel/libs/attestation"
 	"github.com/kyverno/kyverno/pkg/cel/libs/gzip"
 	"github.com/kyverno/kyverno/pkg/toggle"
+	kubeutils "github.com/kyverno/kyverno/pkg/utils/kube"
 	"github.com/kyverno/sdk/extensions/cel/libs/globalcontext"
 	"github.com/kyverno/sdk/extensions/cel/libs/hash"
 	"github.com/kyverno/sdk/extensions/cel/libs/http"
@@ -28,10 +30,12 @@ import (
 	"github.com/kyverno/sdk/extensions/cel/libs/user"
 	"github.com/kyverno/sdk/extensions/cel/libs/x509"
 	"github.com/kyverno/sdk/extensions/cel/libs/yaml"
+	"github.com/kyverno/sdk/extensions/imagedataloader"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/apimachinery/pkg/util/version"
 	apiservercel "k8s.io/apiserver/pkg/cel"
 	"k8s.io/apiserver/pkg/cel/environment"
+	corev1listers "k8s.io/client-go/listers/core/v1"
 )
 
 var (
@@ -50,8 +54,27 @@ type Compiler interface {
 
 // NewCompiler builds a vpol compiler with tracing off, as admission, background and reports use
 // it. For `kyverno apply --explain`, see NewCompilerWithTrace.
-func NewCompiler() Compiler {
-	return NewCompilerWithTrace(false)
+func NewCompiler(opts ...Option) Compiler {
+	return NewCompilerWithTrace(false, opts...)
+}
+
+// Option configures a vpol compiler.
+type Option func(*compilerImpl)
+
+// WithRegistryAccess lets the attestation CEL functions (verifyImageSignatures,
+// verifyAttestationSignatures, getImageData, extractPayload) authenticate to private
+// OCI registries. Both arguments are optional; without this option, or with nil
+// values, registry access uses only the global registry options. A namespaced
+// policy only reads secrets from its own namespace.
+func WithRegistryAccess(imgCtx imagedataloader.ImageContext, secrets corev1listers.SecretLister) Option {
+	return func(c *compilerImpl) {
+		c.registry = registryAccess{imgCtx: imgCtx, secrets: secrets}
+	}
+}
+
+type registryAccess struct {
+	imgCtx  imagedataloader.ImageContext
+	secrets corev1listers.SecretLister
 }
 
 // NewCompilerWithTrace is NewCompiler with decision tracing optionally turned on, for
@@ -59,11 +82,18 @@ func NewCompiler() Compiler {
 // their ASTs so each evaluation can record what every expression resolved to. It is a separate
 // constructor so that NewCompiler, which admission, background and reports use, can never turn
 // tracing on by accident.
-func NewCompilerWithTrace(trace bool) Compiler {
-	return &compilerImpl{trace: trace}
+func NewCompilerWithTrace(trace bool, opts ...Option) Compiler {
+	c := &compilerImpl{trace: trace}
+	for _, opt := range opts {
+		opt(c)
+	}
+	return c
 }
 
-type compilerImpl struct{ trace bool }
+type compilerImpl struct {
+	trace    bool
+	registry registryAccess
+}
 
 func (c *compilerImpl) Compile(policy policiesv1beta1.ValidatingPolicyLike, exceptions []*policiesv1beta1.PolicyException) (*Policy, field.ErrorList) {
 	switch policy.GetValidatingPolicySpec().EvaluationMode() {
@@ -80,7 +110,7 @@ func (c *compilerImpl) Compile(policy policiesv1beta1.ValidatingPolicyLike, exce
 
 func (c *compilerImpl) compileForKubernetes(policy policiesv1beta1.ValidatingPolicyLike, exceptions []*policiesv1beta1.PolicyException) (*Policy, field.ErrorList) {
 	var allErrs field.ErrorList
-	vpolEnvSet, variablesProvider, err := createBaseVpolEnv(libs.GetLibsCtx(), policy.GetNamespace(), true)
+	vpolEnvSet, variablesProvider, err := createBaseVpolEnv(libs.GetLibsCtx(), policy.GetNamespace(), true, c.registry)
 	if err != nil {
 		return nil, append(allErrs, field.InternalError(nil, fmt.Errorf(compileError, err)))
 	}
@@ -149,7 +179,7 @@ func (c *compilerImpl) compileForKubernetes(policy policiesv1beta1.ValidatingPol
 
 func (c *compilerImpl) compileForJSON(policy policiesv1beta1.ValidatingPolicyLike, exceptions []*policiesv1beta1.PolicyException) (*Policy, field.ErrorList) {
 	var allErrs field.ErrorList
-	vpolEnvSet, variablesProvider, err := createBaseVpolEnv(libs.GetLibsCtx(), policy.GetNamespace(), true)
+	vpolEnvSet, variablesProvider, err := createBaseVpolEnv(libs.GetLibsCtx(), policy.GetNamespace(), true, c.registry)
 	if err != nil {
 		return nil, append(allErrs, field.InternalError(nil, fmt.Errorf(compileError, err)))
 	}
@@ -220,7 +250,7 @@ func (c *compilerImpl) compileForJSON(policy policiesv1beta1.ValidatingPolicyLik
 // createBaseVpolEnv builds the environment ValidatingPolicy expressions compile against.
 // withPolicyScope declares `variables` and `exceptions`, which hold nothing until the policy runs
 // and are unknowable to the exception webhook, so exception expressions compile without them.
-func createBaseVpolEnv(libsctx libs.Context, namespace string, withPolicyScope bool) (*environment.EnvSet, *compiler.VariablesProvider, error) {
+func createBaseVpolEnv(libsctx libs.Context, namespace string, withPolicyScope bool, registry registryAccess) (*environment.EnvSet, *compiler.VariablesProvider, error) {
 	baseOpts := compiler.DefaultEnvOptionsWithCompat()
 	baseOpts = append(baseOpts,
 		cel.Variable(compiler.NamespaceObjectKey, compiler.NamespaceType.CelType()),
@@ -260,6 +290,7 @@ func createBaseVpolEnv(libsctx libs.Context, namespace string, withPolicyScope b
 		libEnvOpts = append(libEnvOpts, cel.Variable(compiler.ExceptionsKey, types.NewObjectType("libs.Exception")))
 	}
 	libEnvOpts = append(libEnvOpts,
+		attestation.Lib(attestation.Latest(), registry.imgCtx, kubeutils.ScopeSecretLister(registry.secrets, namespace)),
 		globalcontext.Lib(
 			globalcontext.Context{ContextInterface: compiler.ConfineGlobalContext(libsctx, namespace)},
 			globalcontext.Latest(),
@@ -339,7 +370,7 @@ func createBaseVpolEnv(libsctx libs.Context, namespace string, withPolicyScope b
 // Exported so the webhook can reject a malformed one up front: an exception that fails to compile
 // takes down every policy it references, and writing one needs access to a single namespace.
 func NewExceptionEnv(namespace string) (*cel.Env, error) {
-	envSet, _, err := createBaseVpolEnv(libs.GetLibsCtx(), namespace, false)
+	envSet, _, err := createBaseVpolEnv(libs.GetLibsCtx(), namespace, false, registryAccess{})
 	if err != nil {
 		return nil, err
 	}
