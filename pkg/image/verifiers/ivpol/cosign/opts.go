@@ -164,6 +164,22 @@ func checkOptions(ctx context.Context, att *v1beta1.Cosign, baseROpts []remote.O
 		opts.TrustedMaterial = trust.trustedRoot
 	}
 
+	// An inline trustedRoot carries its own Sigstore trust material, so it is
+	// honored on the fast path too: skipping TUF, Rekor and CTLog does not make
+	// the inline root unnecessary, and with no TUF-derived root to fall back to
+	// it is the only trust material available. Resolving before the TSA block
+	// below also lets a timestamping authority wrap an inline root. Without an
+	// inline root TrustedMaterial stays an untyped nil, so callers that branch on
+	// TrustedMaterial != nil (cosign's "a trusted root is required" guard, the
+	// TSA wrapping below, shouldUseSignedTimestamps) behave as before.
+	if skipSigstoreInfra && att.TrustedRoot != nil && att.TrustedRoot.Value != "" {
+		tr, err := parseInlineTrustedRoot(att.TrustedRoot.Value)
+		if err != nil {
+			return nil, fmt.Errorf("failed to resolve trusted material: %w", err)
+		}
+		opts.TrustedMaterial = tr
+	}
+
 	if att.CTLog != nil {
 		opts.IgnoreSCT = att.CTLog.InsecureIgnoreSCT
 		opts.IgnoreTlog = att.CTLog.InsecureIgnoreTlog
