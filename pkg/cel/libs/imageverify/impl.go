@@ -62,7 +62,12 @@ type IvFuncs struct {
 	// admission event so we can push them to the ImageData type
 	pendingIntotoRestores map[string]map[string][]byte
 
+<<<<<<< HEAD
 	// same, but for referrer attestors
+=======
+	// pendingReferrerRestores is pendingIntotoRestores for verified referrer
+	// descriptors.
+>>>>>>> 79927727e (fix(imageverify): restore verified referrers on a cache hit (#18318))
 	pendingReferrerRestores map[string][]gcrv1.Descriptor
 }
 
@@ -300,11 +305,27 @@ func (f *IvFuncs) verify_image_attestations_string_string_stringarray(args ...re
 					referrers, usable = decodeVerifiedReferrers(payloads[attest.Referrer.Type], attest.Referrer.Type)
 				}
 				if !usable {
+<<<<<<< HEAD
 					// there are verified payloads in the cache but they are unusable. fetch the image from the start
 					f.logger.V(4).Info("cache hit has no payload to restore, falling back to re-verification", "image", image, "attestation", attestation)
 				} else {
 					// store payloads in case a subsequent call to extractPayload is gonna
 					// happen in that admission request
+=======
+					// A degraded entry (cached "found" but no payload to
+					// restore) can't be trusted as a hit -- we can't safely
+					// defer this decision since we don't know yet whether
+					// extractPayload() will be called later in this same
+					// evaluation. Fall back to full re-verification below
+					// rather than denying an admission that was already
+					// verified once.
+					f.logger.V(4).Info("cache hit has no payload to restore, falling back to re-verification", "image", image, "attestation", attestation)
+				} else {
+					// Defer applying the payload to ImageData (which
+					// needs an imgCtx.Get()) until extractPayload()
+					// actually asks for it -- a verify-only policy
+					// never pays for it.
+>>>>>>> 79927727e (fix(imageverify): restore verified referrers on a cache hit (#18318))
 					if len(referrers) > 0 {
 						f.pendingReferrerRestores[pendingKey(image, attestation)] = referrers
 					} else if len(payloads) > 0 {
@@ -368,10 +389,21 @@ func (f *IvFuncs) verify_image_attestations_string_string_stringarray(args ...re
 				payloads = verifiedReferrersPayload(attest, verifiedReferrers)
 			}
 			if len(payloads) == 0 {
+<<<<<<< HEAD
 				// we couldn't capture payloads. don't set anything in the cache. the next admission request
 				// will verify from scratch
 				f.logger.Error(nil, "skipping cache write: failed to capture attestation payload after successful verification", "image", image, "attestation", attestation)
 			} else if _, err := f.ivCache.Set(image, attestors, &attest, payloads); err != nil {
+=======
+				// Verification succeeded but we couldn't capture the payload to
+				// cache alongside it. Skip the cache write entirely rather than
+				// recording a presence-only hit: a future admission would see
+				// "found" but have nothing to restore. Leaving this uncached
+				// means the next request re-verifies from scratch instead of
+				// degrading.
+				f.logger.Error(nil, "skipping cache write: failed to capture attestation payload after successful verification", "image", image, "attestation", attestation)
+			} else if _, err := f.ivCache.SetWithPayload(ctx, f.policy, cacheRule, image, true, payloads); err != nil {
+>>>>>>> 79927727e (fix(imageverify): restore verified referrers on a cache hit (#18318))
 				f.logger.Error(err, "error occurred during image verify cache set", "image", image)
 			}
 		}
