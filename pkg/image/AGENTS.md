@@ -41,7 +41,10 @@ code; it's a deliberate security posture, not an oversight.
 of 1h. `generateKey` builds their key from the attestation definition, resolved attestor material, and canonical
 image digest. The policy UID, resourceVersion, and rule name are excluded. `canonicalizeAttestor` clears attestor
 names and CEL expressions from the material hashes, so policies with the same verification inputs can share
-successful entries even when they name or resolve their attestors differently.
+successful entries even when they name or resolve their attestors differently. Keyless identity `subjectExpression` is
+cleared like the other expression fields: it is resolved into the identity's `subjectRegExp` before verification, and
+that resolved regexp stays part of the key, so two policies resolving the same subject share an entry while different
+subjects still miss.
 
 Negative entries use a separate TTL set by `--imageVerifyNegativeCacheTTL`. The default `0` disables them;
 negative durations are rejected. `negativeKey` adds a `neg` prefix, credential scope, and attestor names to the
