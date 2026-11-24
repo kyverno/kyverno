@@ -11,12 +11,19 @@ import (
 	reportsv1 "github.com/kyverno/kyverno/api/reports/v1"
 	celengine "github.com/kyverno/kyverno/pkg/cel/engine"
 	policiesv1beta1listers "github.com/kyverno/kyverno/pkg/client/listers/policies.kyverno.io/v1beta1"
+	"github.com/kyverno/kyverno/pkg/config"
 	reportresource "github.com/kyverno/kyverno/pkg/controllers/report/resource"
+	imageverifycache "github.com/kyverno/kyverno/pkg/image/verification/cache"
 	reportutils "github.com/kyverno/kyverno/pkg/utils/report"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	kubeinformers "k8s.io/client-go/informers"
+	kubefake "k8s.io/client-go/kubernetes/fake"
+	metadatafake "k8s.io/client-go/metadata/fake"
+	metadatainformers "k8s.io/client-go/metadata/metadatainformer"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 )
@@ -173,5 +180,65 @@ func TestReconcile_ListerError_StillRearmed(t *testing.T) {
 	}
 	if cq.lastDelay != forceDelay {
 		t.Fatalf("expected delay %v, got %v", forceDelay, cq.lastDelay)
+	}
+}
+
+func TestNewController_WiresImageVerifyCache(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := metav1.AddMetaToScheme(scheme); err != nil {
+		t.Fatalf("failed to register meta scheme: %v", err)
+	}
+	metadataClient := metadatafake.NewSimpleMetadataClient(scheme)
+	metadataFactory := metadatainformers.NewSharedInformerFactory(metadataClient, 0)
+	kubeFactory := kubeinformers.NewSharedInformerFactory(kubefake.NewSimpleClientset(), 0)
+	nsInformer := kubeFactory.Core().V1().Namespaces()
+
+	ivCache, err := imageverifycache.New(imageverifycache.WithMaxSize(10))
+	if err != nil {
+		t.Fatalf("failed to create image verify cache: %v", err)
+	}
+
+	ctrl := NewController(
+		nil,
+		nil,
+		metadataFactory,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nsInformer,
+		&fakeMetadataCache{},
+		time.Hour,
+		config.NewDefaultConfiguration(false),
+		nil,
+		true,
+		"",
+		nil,
+		nil,
+		nil,
+		nil,
+		ivCache,
+	)
+
+	c, ok := ctrl.(*controller)
+	if !ok {
+		t.Fatalf("expected *controller, got %T", ctrl)
+	}
+	if c.ivCache != ivCache {
+		t.Fatalf("expected controller ivCache to be wired")
+	}
+	if c.scanner == nil {
+		t.Fatalf("expected controller scanner to be initialized")
 	}
 }
