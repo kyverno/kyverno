@@ -1012,6 +1012,11 @@ features:
       - PolicySkipped
       # - PolicyViolation
       # - PolicyError
+  namespacedPolicies:
+    # -- Enables namespaced policies (NamespacedValidatingPolicy, NamespacedMutatingPolicy,
+    # NamespacedGeneratingPolicy, NamespacedImageValidatingPolicy and NamespacedDeletingPolicy).
+    # Disabled by default because namespaced policies are authored by namespace tenants; enable only if your cluster uses them.
+    enabled: false
   policyExceptions:
     # -- Enables the feature
     enabled: false
