@@ -1128,7 +1128,7 @@ func hasCustomExtractors(policy engineapi.GenericPolicy) bool {
 	if spec == nil {
 		return false
 	}
-return len(spec.ImageExtractors) > 0
+	return len(spec.ImageExtractors) > 0
 }
 
 func hasDynamicMessageExpression(policy engineapi.GenericPolicy) bool {
