@@ -329,6 +329,7 @@ func main() {
 	flagset.BoolVar(&reportsCRDsSanityChecks, "reportsCRDsSanityChecks", true, "Enable or disable sanity checks for policy reports and ephemeral reports CRDs.")
 	flagset.Func(toggle.AllowHTTPInNamespacedPoliciesFlagName, toggle.AllowHTTPInNamespacedPoliciesDescription, toggle.AllowHTTPInNamespacedPolicies.Parse)
 	flagset.Func(toggle.EnableMultiArchImageVerificationFlagName, toggle.EnableMultiArchImageVerificationDescription, toggle.EnableMultiArchImageVerification.Parse)
+	flagset.Func(toggle.EnableNamespacedPoliciesFlagName, toggle.EnableNamespacedPoliciesDescription, toggle.EnableNamespacedPolicies.Parse)
 	flagset.Func(toggle.HTTPBlocklistFlagName, toggle.HTTPBlocklistDescription, toggle.HTTPBlocklist.Parse)
 	flagset.Func(toggle.HTTPAllowlistFlagName, toggle.HTTPAllowlistDescription, toggle.HTTPAllowlist.Parse)
 	// config

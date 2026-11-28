@@ -254,3 +254,30 @@ func Test_StringSliceFlag_ValuesIsDefensiveCopy(t *testing.T) {
 	got[0] = "mutated"
 	assert.Equal(t, []string{"original"}, f.Values())
 }
+
+func Test_EnableNamespacedPolicies(t *testing.T) {
+	// Use a fresh toggle with the real default and env var so the package singleton is not mutated.
+	tests := []struct {
+		name  string
+		value string
+		env   string
+		want  bool
+	}{
+		{name: "disabled by default", want: false},
+		{name: "enabled by env", env: "true", want: true},
+		{name: "flag overrides env", value: "false", env: "true", want: false},
+		{name: "enabled by flag", value: "true", want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(enableNamespacedPoliciesEnvVar, tt.env)
+			tgl := newToggle(defaultEnableNamespacedPolicies, enableNamespacedPoliciesEnvVar)
+			if err := tgl.Parse(tt.value); err != nil {
+				t.Fatalf("Parse() error = %v", err)
+			}
+			if got := tgl.Enabled(); got != tt.want {
+				t.Errorf("Enabled() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
