@@ -7,6 +7,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/config"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
@@ -66,7 +67,7 @@ func TestBuildWebhookRulesAppliesDefaultTimeout(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			webhooks := buildWebhookRules(
+			webhooks, err := buildWebhookRules(
 				cfg,
 				"",
 				config.ValidatingPolicyWebhookName,
@@ -76,7 +77,9 @@ func TestBuildWebhookRulesAppliesDefaultTimeout(t *testing.T) {
 				nil,
 				[]engineapi.GenericPolicy{vpolForTimeout("test-webhook-timeout", tt.policyTimeout, nil)},
 				NewExpressionCache(),
+				false,
 			)
+			require.NoError(t, err)
 			assert.NotEmpty(t, webhooks)
 			for _, webhook := range webhooks {
 				assert.Equal(t, tt.expected, *webhook.TimeoutSeconds, "webhook %s", webhook.Name)
@@ -100,7 +103,7 @@ func TestBuildWebhookRulesFineGrainedExactMatchPolicyTimeout(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			webhooks := buildWebhookRules(
+			webhooks, err := buildWebhookRules(
 				cfg,
 				"",
 				config.ValidatingPolicyWebhookName,
@@ -110,7 +113,9 @@ func TestBuildWebhookRulesFineGrainedExactMatchPolicyTimeout(t *testing.T) {
 				nil,
 				[]engineapi.GenericPolicy{vpolForTimeout("exact-match-policy", nil, ptr.To(admissionregistrationv1.Exact))},
 				NewExpressionCache(),
+				false,
 			)
+			require.NoError(t, err)
 			assert.NotEmpty(t, webhooks)
 			for _, webhook := range webhooks {
 				assert.Equal(t, tt.expected, *webhook.TimeoutSeconds, "webhook %s", webhook.Name)
