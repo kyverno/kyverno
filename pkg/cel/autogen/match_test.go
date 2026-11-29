@@ -714,7 +714,8 @@ func TestBuildMatchConditions_CombinedMatchesSplitEvaluation(t *testing.T) {
 		cel.Variable("request", cel.MapType(cel.StringType, cel.DynType)),
 	)
 	require.NoError(t, err)
-	program := func(expression string) cel.Program {
+	program := func(t *testing.T, expression string) cel.Program {
+		t.Helper()
 		ast, issues := env.Compile(expression)
 		require.NoError(t, issues.Err(), expression)
 		prg, err := env.Program(ast)
@@ -724,10 +725,11 @@ func TestBuildMatchConditions_CombinedMatchesSplitEvaluation(t *testing.T) {
 	// outcome returns "invoke", "skip" or "error", matching the API server: a
 	// false condition skips the webhook, otherwise an evaluation error is rejected
 	// under FailurePolicy Fail and skipped under FailurePolicy Ignore.
-	outcome := func(expressions []string, activation map[string]any, failurePolicy admissionregistrationv1.FailurePolicyType) string {
+	outcome := func(t *testing.T, expressions []string, activation map[string]any, failurePolicy admissionregistrationv1.FailurePolicyType) string {
+		t.Helper()
 		falseSeen, errorSeen := false, false
 		for _, expression := range expressions {
-			value, _, err := program(expression).Eval(activation)
+			value, _, err := program(t, expression).Eval(activation)
 			if err != nil {
 				errorSeen = true
 				continue
@@ -770,6 +772,7 @@ func TestBuildMatchConditions_CombinedMatchesSplitEvaluation(t *testing.T) {
 		{name: "false then error", expressions: []string{alwaysFalse, alwaysError}, activation: podObject},
 		{name: "both error", expressions: []string{alwaysError, alwaysError}, activation: podObject},
 		{name: "guard false never evaluates conditions", expressions: []string{alwaysError, alwaysFalse}, activation: deploymentObject},
+		{name: "guard error", expressions: []string{alwaysTrue, alwaysTrue}, activation: map[string]any{"object": map[string]any{}, "request": map[string]any{}}},
 	}
 	podTarget := []policiesv1beta1.Target{{Group: "", Version: "v1", Resource: "pods", Kind: "Pod"}}
 	for _, tt := range tests {
@@ -793,8 +796,8 @@ func TestBuildMatchConditions_CombinedMatchesSplitEvaluation(t *testing.T) {
 				splitExpressions[i] = condition.Expression
 			}
 			for _, failurePolicy := range []admissionregistrationv1.FailurePolicyType{admissionregistrationv1.Fail, admissionregistrationv1.Ignore} {
-				want := outcome(splitExpressions, tt.activation, failurePolicy)
-				assert.Equal(t, want, outcome([]string{combined[0].Expression}, tt.activation, failurePolicy), "%s: %s", failurePolicy, combined[0].Expression)
+				want := outcome(t, splitExpressions, tt.activation, failurePolicy)
+				assert.Equal(t, want, outcome(t, []string{combined[0].Expression}, tt.activation, failurePolicy), "%s: %s", failurePolicy, combined[0].Expression)
 			}
 		})
 	}

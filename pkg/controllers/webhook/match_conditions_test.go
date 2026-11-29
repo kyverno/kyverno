@@ -478,7 +478,7 @@ func TestBuildWebhookRules_MutatingMatchConditionBoundaryWithBootstrapExclusion(
 	})
 }
 
-func TestBuildWebhookRules_OverflowForImageAndMutatingPolicies(t *testing.T) {
+func TestBuildWebhookRules_ImageValidatingPolicyManyMatchConditionsAreCombined(t *testing.T) {
 	t.Parallel()
 	expressions := podControllerExpressions(22)
 	ivpol := &policiesv1beta1.ImageValidatingPolicy{
