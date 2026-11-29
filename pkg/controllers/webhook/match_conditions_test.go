@@ -514,6 +514,81 @@ func TestBuildWebhookRules_OverflowForImageAndMutatingPolicies(t *testing.T) {
 	assert.Equal(t, "autogen-combined", webhooks[0].MatchConditions[0].Name)
 }
 
+func TestBuildWebhookRules_MutatingPolicyManyMatchConditionsAreCombined(t *testing.T) {
+	t.Parallel()
+	expressions := podControllerExpressions(22)
+	vpol := podPolicyWithConditions("many-conditions", expressions)
+	mpol := &policiesv1beta1.MutatingPolicy{
+		ObjectMeta: vpol.ObjectMeta,
+		Spec: policiesv1beta1.MutatingPolicySpec{
+			FailurePolicy:    vpol.Spec.FailurePolicy,
+			MatchConstraints: vpol.Spec.MatchConstraints,
+			MatchConditions:  vpol.Spec.MatchConditions,
+		},
+	}
+	expressionCache := NewExpressionCache()
+	expressionCache.AddPolicyExpressions(mpol.GetMatchConditions())
+
+	webhooks, err := buildWebhookRules(
+		config.NewDefaultConfiguration(false),
+		"",
+		config.MutatingPolicyWebhookName,
+		"/mpol",
+		0,
+		nil,
+		[]engineapi.GenericPolicy{engineapi.NewMutatingPolicy(mpol)},
+		expressionCache,
+		false,
+	)
+	require.NoError(t, err)
+	require.Len(t, webhooks, 1)
+	require.Len(t, webhooks[0].MatchConditions, 3)
+	assert.Equal(t, []string{
+		"autogen-combined",
+		"autogen-cronjobs-combined",
+		"autogen-defaults-combined",
+	}, []string{
+		webhooks[0].MatchConditions[0].Name,
+		webhooks[0].MatchConditions[1].Name,
+		webhooks[0].MatchConditions[2].Name,
+	})
+	for _, condition := range webhooks[0].MatchConditions {
+		assert.Equal(t, 22, strings.Count(condition.Expression, "metadata.name != "), condition.Name)
+	}
+}
+
+// TestBuildWebhookRules_UnfittableMatchConditionsFail covers the reachable failure:
+// each condition is valid on its own but the conjunction of a group's 22
+// conditions exceeds the CEL code point limit, so every group keeps its separate
+// conditions and 3 x 22 no longer fits the webhook limit.
+func TestBuildWebhookRules_UnfittableMatchConditionsFail(t *testing.T) {
+	t.Parallel()
+	expressions := make([]string, 22)
+	for i := range expressions {
+		expressions[i] = "object.metadata.name != '" + strings.Repeat("a", 5000) + "'"
+	}
+	vpol := podPolicyWithConditions("many-long-conditions", expressions)
+	expressionCache := NewExpressionCache()
+	expressionCache.AddPolicyExpressions(vpol.GetMatchConditions())
+
+	webhooks, err := buildWebhookRules(
+		config.NewDefaultConfiguration(false),
+		"",
+		config.ValidatingPolicyWebhookName,
+		"/vpol",
+		0,
+		nil,
+		[]engineapi.GenericPolicy{engineapi.NewValidatingPolicy(vpol)},
+		expressionCache,
+		false,
+	)
+	require.Error(t, err)
+	assert.Empty(t, webhooks, "no webhook may be published with part of its filtering dropped")
+	assert.Contains(t, err.Error(), "cannot build match conditions for policy many-long-conditions")
+	assert.Contains(t, err.Error(), "generated 66 match conditions but the webhook budget is 64")
+	assert.Contains(t, err.Error(), "code points")
+}
+
 func TestBuildWebhookRules_SynchronizeGeneratingPolicyKeepsCreateRestrictionWhenFolded(t *testing.T) {
 	t.Parallel()
 	expressions := podControllerExpressions(70)

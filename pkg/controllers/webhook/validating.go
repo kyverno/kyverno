@@ -27,10 +27,11 @@ import (
 	"k8s.io/utils/ptr"
 )
 
-// buildWebhookRules returns the webhooks for the given policies. It fails when a
-// policy's match conditions cannot be published within the API server limit: that
-// policy's webhook is left out instead of being published with part of its
-// filtering silently dropped.
+// buildWebhookRules returns the webhooks for the given policies. When a policy's
+// match conditions cannot be published within the API server limit it returns an
+// error naming the policy and reason, and that policy's webhook is omitted from
+// the returned set. Callers treat the error as fatal for the whole configuration,
+// so no webhook configuration is written in that case.
 func buildWebhookRules(cfg config.Configuration, server, name, queryPath string, servicePort int32, caBundle []byte, policies []engineapi.GenericPolicy, expressionCache *expressionCache, excludeBootstrapResources bool) ([]admissionregistrationv1.ValidatingWebhook, error) {
 	var errs []error
 	var fineGrained, basic []engineapi.GenericPolicy
