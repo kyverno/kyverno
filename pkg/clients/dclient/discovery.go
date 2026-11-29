@@ -52,7 +52,7 @@ func (gvrs TopLevelApiDescription) WithSubResource(subresource string) TopLevelA
 	return gvrs
 }
 
-// IDiscovery provides interface to mange Kind and GVR mapping
+// IDiscovery provides interface to manage Kind and GVR mapping
 type IDiscovery interface {
 	FindResources(group, version, kind, subresource string) (map[TopLevelApiDescription]metav1.APIResource, error)
 	GetGVRFromGVK(schema.GroupVersionKind) (schema.GroupVersionResource, error)
@@ -379,7 +379,7 @@ func (c *serverResources) findResources(group, version, kind, subresource string
 		}
 	}
 	resources := map[TopLevelApiDescription]metav1.APIResource{}
-	// first match resouces
+	// first match resources
 	for _, list := range serverGroupsAndResources {
 		gv, err := schema.ParseGroupVersion(list.GroupVersion)
 		if err != nil {
