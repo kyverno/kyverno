@@ -1,0 +1,43 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: overflow-last-condition-false-cronjob
+  labels:
+    app: overflow-last-condition-false-cronjob
+spec:
+  schedule: "*/5 * * * *"
+  suspend: true
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            app: overflow-last-condition-false-cronjob
+            overflow-01: "true"
+            overflow-02: "true"
+            overflow-03: "true"
+            overflow-04: "true"
+            overflow-05: "true"
+            overflow-06: "true"
+            overflow-07: "true"
+            overflow-08: "true"
+            overflow-09: "true"
+            overflow-10: "true"
+            overflow-11: "true"
+            overflow-12: "true"
+            overflow-13: "true"
+            overflow-14: "true"
+            overflow-15: "true"
+            overflow-16: "true"
+            overflow-17: "true"
+            overflow-18: "true"
+            overflow-19: "true"
+            overflow-20: "true"
+            overflow-21: "true"
+        spec:
+          restartPolicy: OnFailure
+          containers:
+          - name: pause
+            image: public.ecr.aws/docker/library/busybox:1.36
+            command: ["echo", "overflow"]
