@@ -701,12 +701,12 @@ func TestBuildMatchConditions_SkipsGroupWithoutTargets(t *testing.T) {
 
 // TestBuildMatchConditions_CombinedMatchesSplitEvaluation checks that folding a
 // group into one condition admits, skips and rejects exactly what evaluating its
-// separate conditions does. The API server evaluates every match condition, and a
-// false condition skips the webhook; errors only apply the failure policy when no
-// condition is false (see the webhook matchconditions matcher). A folded
-// conjunction short circuits inside CEL, but that cannot change the outcome: under
-// CEL's commutative && a false operand dominates an error, which is exactly the
-// API server's false-first rule, for either order of the two.
+// separate conditions does. Outcome is classified from every condition's result: a
+// false condition skips the webhook, otherwise an error applies the failure policy
+// (a false result dominates an error in the API server's matcher). A folded
+// expression may short circuit inside CEL, which cannot change that classification
+// because a false operand dominates an error under CEL's commutative &&, whichever
+// order the two appear in.
 func TestBuildMatchConditions_CombinedMatchesSplitEvaluation(t *testing.T) {
 	t.Parallel()
 	env, err := cel.NewEnv(
