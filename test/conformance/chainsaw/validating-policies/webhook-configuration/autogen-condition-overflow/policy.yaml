@@ -19,8 +19,8 @@ spec:
       apiVersions: [v1]
       operations:  [CREATE, UPDATE]
       resources:   ["pods"]
-  # 22 conditions are rewritten once per autogen target (pods, deployments and
-  # cronjobs), so the policy webhook carries 66 match conditions in total,
+  # The webhook carries the 22 conditions of the pod rule plus a rewritten copy
+  # for each autogen target (deployments and cronjobs), 66 conditions in total,
   # which is above the API server limit of 64 per webhook.
   matchConditions:
   - name: overflow-01
