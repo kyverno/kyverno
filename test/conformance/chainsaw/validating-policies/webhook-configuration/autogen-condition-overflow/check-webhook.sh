@@ -19,7 +19,7 @@ poll_interval=2
 # path, failure policy, match condition count and resources covered by its rules.
 read_webhooks() {
   # shellcheck disable=SC2016 # the go-template must not be expanded by the shell
-  kubectl get validatingwebhookconfiguration "${webhook_config}" -o go-template='{{range $webhook := .webhooks}}{{if $webhook.clientConfig.service}}{{$webhook.name}}{{"\t"}}{{$webhook.clientConfig.service.path}}{{"\t"}}{{$webhook.failurePolicy}}{{"\t"}}{{len $webhook.matchConditions}}{{"\t"}}{{range $webhook.rules}}{{range .resources}}{{.}}{{" "}}{{end}}{{end}}{{"\n"}}{{end}}{{end}}'
+  kubectl get validatingwebhookconfiguration "${webhook_config}" -o go-template='{{range $webhook := .webhooks}}{{if $webhook.clientConfig.service}}{{$webhook.name}}{{"\t"}}{{$webhook.clientConfig.service.path}}{{"\t"}}{{$webhook.failurePolicy}}{{"\t"}}{{if $webhook.matchConditions}}{{len $webhook.matchConditions}}{{else}}0{{end}}{{"\t"}}{{range $webhook.rules}}{{range .resources}}{{.}}{{" "}}{{end}}{{end}}{{"\n"}}{{end}}{{end}}'
 }
 
 collect() {
