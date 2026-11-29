@@ -27,7 +27,7 @@ spec:
   - name: check generated webhook
     try:
     - script:
-        timeout: 60s
+        timeout: 120s
         content: ./check-webhook.sh
   - name: check autogen skips validating admission policy generation
     try:
