@@ -17,6 +17,22 @@ import (
 // access on it fails at evaluation time (e.g. "no such key: metadata").
 const namespaceObjectVarName = "namespaceObject"
 
+// maxMatchConditionsPerWebhook is the API server limit on the number of match
+// conditions a single webhook may carry.
+const maxMatchConditionsPerWebhook = 64
+
+// matchConditionBudget returns how many match condition slots the generated
+// conditions of a webhook may use. The controller appends the bootstrap exclusion
+// to Fail webhooks after the conditions are built, so its slot is reserved here;
+// without the reservation a webhook that fills the limit would be rejected by the
+// API server once the exclusion is added.
+func matchConditionBudget(excludeBootstrapResources bool, failurePolicy admissionregistrationv1.FailurePolicyType) int {
+	if excludeBootstrapResources && failurePolicy != admissionregistrationv1.Ignore {
+		return maxMatchConditionsPerWebhook - 1
+	}
+	return maxMatchConditionsPerWebhook
+}
+
 // webhookMatchConditions filters out match conditions that cannot be offloaded
 // to the API server because they reference variables the API server never
 // populates for webhook match conditions (namespaceObject). Offloaded match

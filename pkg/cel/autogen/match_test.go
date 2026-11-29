@@ -543,6 +543,150 @@ func TestCELCompilationWithTrailingComment(t *testing.T) {
 	require.NotNil(t, ast)
 }
 
+func mustBuildMatchConditions(t *testing.T, groups []MatchConditionGroup, budget int) []admissionregistrationv1.MatchCondition {
+	t.Helper()
+	conditions, err := BuildMatchConditions(groups, budget)
+	require.NoError(t, err)
+	return conditions
+}
+
+func TestBuildMatchConditions_FitsBudgetKeepsSeparateConditions(t *testing.T) {
+	t.Parallel()
+	podTargets := []policiesv1beta1.Target{{Group: "", Version: "v1", Resource: "pods", Kind: "Pod"}}
+	groups := []MatchConditionGroup{
+		{Conditions: []admissionregistrationv1.MatchCondition{{
+			Name:       "policy-own",
+			Expression: "request.operation == 'CREATE'",
+		}}},
+		{
+			Config:     AutogenDefaults,
+			Targets:    podTargets,
+			Conditions: []admissionregistrationv1.MatchCondition{{Name: "exclude-system", Expression: "object.metadata.namespace != 'kube-system'"}},
+		},
+	}
+	got, err := BuildMatchConditions(groups, 2)
+	require.NoError(t, err)
+	// Under budget nothing is folded: the policy's own condition keeps its name and
+	// expression, auto-generated conditions keep the guarded per-condition form.
+	assert.Equal(t, []admissionregistrationv1.MatchCondition{
+		{Name: "policy-own", Expression: "request.operation == 'CREATE'"},
+		{
+			Name:       "autogen-defaults-exclude-system",
+			Expression: "!((object.apiVersion == 'v1' && object.kind =='Pod')) || (object.metadata.namespace != 'kube-system')",
+		},
+	}, got)
+	// One free slot is not an overflow either.
+	assert.Equal(t, got, mustBuildMatchConditions(t, groups, 3))
+}
+
+func TestBuildMatchConditions_OverBudgetCombinesPerGroup(t *testing.T) {
+	t.Parallel()
+	podTargets := []policiesv1beta1.Target{{Group: "", Version: "v1", Resource: "pods", Kind: "Pod"}}
+	groups := []MatchConditionGroup{
+		{Conditions: []admissionregistrationv1.MatchCondition{
+			{Name: "first", Expression: "request.operation != 'DELETE'"},
+			{Name: "second", Expression: "object.metadata.name != 'skip'"},
+		}},
+		{
+			Config:  AutogenDefaults,
+			Targets: podTargets,
+			Conditions: []admissionregistrationv1.MatchCondition{
+				{Name: "first", Expression: "object.spec.template.metadata.name != 'skip'"},
+				{Name: "second", Expression: "object.spec.template.metadata.namespace != 'kube-system'"},
+				{Name: "third", Expression: "object.spec.template.metadata.labels != {}"},
+			},
+		},
+	}
+	got, err := BuildMatchConditions(groups, 4)
+	require.NoError(t, err)
+	assert.Equal(t, []admissionregistrationv1.MatchCondition{
+		{
+			Name:       "combined",
+			Expression: "(request.operation != 'DELETE') && (object.metadata.name != 'skip')",
+		},
+		{
+			Name:       "autogen-defaults-combined",
+			Expression: "!((object.apiVersion == 'v1' && object.kind =='Pod')) || ((object.spec.template.metadata.name != 'skip') && (object.spec.template.metadata.namespace != 'kube-system') && (object.spec.template.metadata.labels != {}))",
+		},
+	}, got)
+}
+
+func TestBuildMatchConditions_CombinedExpressionHandlesTrailingComments(t *testing.T) {
+	t.Parallel()
+	got, err := BuildMatchConditions([]MatchConditionGroup{{
+		Conditions: []admissionregistrationv1.MatchCondition{
+			{Name: "first", Expression: "object.metadata.name != 'a' // skip a"},
+			{Name: "second", Expression: "object.metadata.name != 'b' // skip b"},
+		},
+	}}, 1)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, "(object.metadata.name != 'a' // skip a\n) && (object.metadata.name != 'b' // skip b\n)", got[0].Expression)
+
+	env, err := cel.NewEnv(cel.Variable("object", cel.MapType(cel.StringType, cel.DynType)))
+	require.NoError(t, err)
+	_, issues := env.Compile(got[0].Expression)
+	require.NoError(t, issues.Err(), got[0].Expression)
+}
+
+func TestBuildMatchConditions_UncombinableGroupIsRetainedWhenItFits(t *testing.T) {
+	t.Parallel()
+	longCondition := func(name string) admissionregistrationv1.MatchCondition {
+		return admissionregistrationv1.MatchCondition{
+			Name:       name,
+			Expression: "object.metadata.name != '" + strings.Repeat("a", 60000) + "'",
+		}
+	}
+	groups := []MatchConditionGroup{{
+		Config:  AutogenDefaults,
+		Targets: []policiesv1beta1.Target{{Group: "", Version: "v1", Resource: "pods", Kind: "Pod"}},
+		Conditions: []admissionregistrationv1.MatchCondition{
+			longCondition("first"),
+			longCondition("second"),
+		},
+	}}
+	// The conjunction would exceed the CEL code point limit, so the group keeps its
+	// separate conditions as long as they fit.
+	got, err := BuildMatchConditions(groups, 2)
+	require.NoError(t, err)
+	assert.Equal(t, CreateMatchConditions(AutogenDefaults, groups[0].Targets, groups[0].Conditions), got)
+}
+
+func TestBuildMatchConditions_UncombinableGroupOverBudgetFails(t *testing.T) {
+	t.Parallel()
+	longCondition := func(name string) admissionregistrationv1.MatchCondition {
+		return admissionregistrationv1.MatchCondition{
+			Name:       name,
+			Expression: "object.metadata.name != '" + strings.Repeat("a", 60000) + "'",
+		}
+	}
+	groups := []MatchConditionGroup{{
+		Config:  AutogenDefaults,
+		Targets: []policiesv1beta1.Target{{Group: "", Version: "v1", Resource: "pods", Kind: "Pod"}},
+		Conditions: []admissionregistrationv1.MatchCondition{
+			longCondition("first"),
+			longCondition("second"),
+		},
+	}}
+	got, err := BuildMatchConditions(groups, 1)
+	require.Error(t, err)
+	assert.Nil(t, got, "no conditions must be returned when they cannot all be published")
+	assert.Contains(t, err.Error(), "generated 2 match conditions but the webhook budget is 1")
+	assert.Contains(t, err.Error(), `auto-generated config "defaults"`)
+	assert.Contains(t, err.Error(), "code points")
+}
+
+func TestBuildMatchConditions_SkipsExtractionTargets(t *testing.T) {
+	t.Parallel()
+	got, err := BuildMatchConditions([]MatchConditionGroup{{
+		Config:     ExtractionReplacementsRef,
+		Targets:    []policiesv1beta1.Target{{Group: "jobset.x-k8s.io", Version: "v1alpha2", Resource: "jobsets", Kind: "JobSet"}},
+		Conditions: []admissionregistrationv1.MatchCondition{{Name: "foo", Expression: "true"}},
+	}}, 1)
+	require.NoError(t, err)
+	assert.Nil(t, got)
+}
+
 func TestCreateMatchConditions_SharedCollisionTracking(t *testing.T) {
 	podTarget := []policiesv1beta1.Target{{
 		Group:    "",
