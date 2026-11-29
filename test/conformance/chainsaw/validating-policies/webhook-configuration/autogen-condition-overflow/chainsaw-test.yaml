@@ -1,0 +1,76 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: autogen-condition-overflow
+spec:
+  concurrent: false
+  steps:
+  - name: create policy
+    use:
+      template: ../../../_step-templates/create-policy.yaml
+      with:
+        bindings:
+        - name: file
+          value: policy.yaml
+  - name: wait-validating-policy-ready
+    use:
+      template: ../../../_step-templates/validating-policy-ready.yaml
+      with:
+        bindings:
+        - name: name
+          value: webhook-autogen-condition-overflow
+  - name: check autogen configs
+    try:
+    - assert:
+        file: autogen-assert.yaml
+  - name: check generated webhook
+    try:
+    - script:
+        timeout: 60s
+        content: ./check-webhook.sh
+  - name: check autogen skips validating admission policy generation
+    try:
+    - error:
+        file: validatingadmissionpolicy.yaml
+    - error:
+        file: validatingadmissionpolicybinding.yaml
+  - name: deny pod matching all conditions
+    try:
+    - create:
+        file: pod-all-conditions.yaml
+        expect:
+        - check:
+            ($error != null): true
+            (contains($error, 'webhook-autogen-condition-overflow')): true
+            (contains($error, 'all 22 overflow conditions matched')): true
+  - name: deny deployment matching all conditions
+    try:
+    - create:
+        file: deployment-all-conditions.yaml
+        expect:
+        - check:
+            ($error != null): true
+            (contains($error, 'webhook-autogen-condition-overflow')): true
+            (contains($error, 'all 22 overflow conditions matched')): true
+  - name: deny cronjob matching all conditions
+    try:
+    - create:
+        file: cronjob-all-conditions.yaml
+        expect:
+        - check:
+            ($error != null): true
+            (contains($error, 'webhook-autogen-condition-overflow')): true
+            (contains($error, 'all 22 overflow conditions matched')): true
+  - name: allow pod missing the last condition
+    try:
+    - create:
+        file: pod-last-condition-false.yaml
+  - name: allow deployment missing the last condition
+    try:
+    - create:
+        file: deployment-last-condition-false.yaml
+  - name: allow cronjob missing the last condition
+    try:
+    - create:
+        file: cronjob-last-condition-false.yaml
