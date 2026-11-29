@@ -6,12 +6,14 @@ import (
 	"testing"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	"github.com/kyverno/kyverno/pkg/cel/autogen"
 	"github.com/kyverno/kyverno/pkg/config"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/ptr"
 )
 
@@ -275,7 +277,6 @@ func TestBuildWebhookRules_ManyMatchConditionsAreCombined(t *testing.T) {
 
 	// 3 target sets x 22 conditions overflow the 64 slots, so each set is folded
 	// into a single conjunction instead of losing any filtering.
-	assert.Equal(t, maxMatchConditionsPerWebhook, 64)
 	require.Len(t, webhook.MatchConditions, 3)
 	assert.Equal(t, []string{
 		"autogen-combined",
@@ -335,4 +336,244 @@ func TestBuildWebhookRules_MatchConditionsUnderBudgetAreUnchanged(t *testing.T) 
 		},
 	}, webhooks[0].MatchConditions[:2])
 	assert.Len(t, webhooks[0].MatchConditions, 6)
+}
+
+// deploymentPolicyWithConditions builds a policy whose rules are not Pod rules, so
+// no auto-generated target groups are added and the generated condition count is
+// exactly the policy's own.
+func deploymentPolicyWithConditions(name string, expressions []string) *policiesv1beta1.ValidatingPolicy {
+	vpol := podPolicyWithConditions(name, expressions)
+	vpol.Spec.MatchConstraints.ResourceRules[0].APIGroups = []string{"apps"}
+	vpol.Spec.MatchConstraints.ResourceRules[0].Resources = []string{"deployments"}
+	return vpol
+}
+
+func toMutatingWebhook(webhook admissionregistrationv1.ValidatingWebhook) admissionregistrationv1.MutatingWebhook {
+	return admissionregistrationv1.MutatingWebhook{
+		Name:            webhook.Name,
+		FailurePolicy:   webhook.FailurePolicy,
+		Rules:           webhook.Rules,
+		MatchConditions: webhook.MatchConditions,
+	}
+}
+
+func TestBuildWebhookRules_MatchConditionBoundaryWithBootstrapExclusion(t *testing.T) {
+	t.Parallel()
+	build := func(t *testing.T, vpol *policiesv1beta1.ValidatingPolicy, excludeBootstrapResources bool) []admissionregistrationv1.ValidatingWebhook {
+		t.Helper()
+		expressionCache := NewExpressionCache()
+		expressionCache.AddPolicyExpressions(vpol.GetMatchConditions())
+		webhooks, err := buildWebhookRules(
+			config.NewDefaultConfiguration(false),
+			"",
+			config.ValidatingPolicyWebhookName,
+			"/vpol",
+			0,
+			nil,
+			[]engineapi.GenericPolicy{engineapi.NewValidatingPolicy(vpol)},
+			expressionCache,
+			excludeBootstrapResources,
+		)
+		require.NoError(t, err)
+		require.Len(t, webhooks, 1)
+		return webhooks
+	}
+
+	t.Run("63 conditions leave the reserved bootstrap slot", func(t *testing.T) {
+		t.Parallel()
+		webhooks := build(t, deploymentPolicyWithConditions("sixty-three", podControllerExpressions(63)), true)
+		assert.Len(t, webhooks[0].MatchConditions, 63)
+		// Nothing is folded below the budget: names and expressions stay as the
+		// policy defines them.
+		assert.Equal(t, "condition-0", webhooks[0].MatchConditions[0].Name)
+		assert.Equal(t, "object.metadata.name != 'skip-0'", webhooks[0].MatchConditions[0].Expression)
+
+		excludeBootstrapResourcesFromValidatingWebhooks(webhooks, true)
+		require.Len(t, webhooks[0].MatchConditions, 64)
+		assert.Equal(t, bootstrapExclusionMatchConditionName, webhooks[0].MatchConditions[63].Name)
+		assert.Equal(t, bootstrapExclusionExpression, webhooks[0].MatchConditions[63].Expression)
+	})
+
+	t.Run("64 conditions are folded to make room for the exclusion", func(t *testing.T) {
+		t.Parallel()
+		webhooks := build(t, deploymentPolicyWithConditions("sixty-four", podControllerExpressions(64)), true)
+		require.Len(t, webhooks[0].MatchConditions, 1)
+		assert.Equal(t, "combined", webhooks[0].MatchConditions[0].Name)
+		assert.Equal(t, 64, strings.Count(webhooks[0].MatchConditions[0].Expression, "metadata.name != "))
+
+		excludeBootstrapResourcesFromValidatingWebhooks(webhooks, true)
+		require.Len(t, webhooks[0].MatchConditions, 2)
+		assert.Equal(t, bootstrapExclusionMatchConditionName, webhooks[0].MatchConditions[1].Name)
+	})
+
+	t.Run("64 conditions are unchanged without the exclusion", func(t *testing.T) {
+		t.Parallel()
+		webhooks := build(t, deploymentPolicyWithConditions("sixty-four", podControllerExpressions(64)), false)
+		assert.Len(t, webhooks[0].MatchConditions, 64)
+	})
+
+	t.Run("ignore webhook keeps all 64 slots", func(t *testing.T) {
+		t.Parallel()
+		vpol := deploymentPolicyWithConditions("ignored", podControllerExpressions(64))
+		vpol.Spec.FailurePolicy = ptr.To(admissionregistrationv1.Ignore)
+		webhooks := build(t, vpol, true)
+		assert.Len(t, webhooks[0].MatchConditions, 64)
+		assert.Equal(t, maxMatchConditionsPerWebhook, matchConditionBudget(true, admissionregistrationv1.Ignore))
+
+		excludeBootstrapResourcesFromValidatingWebhooks(webhooks, true)
+		assert.Len(t, webhooks[0].MatchConditions, 64, "ignore webhooks get no bootstrap exclusion")
+	})
+}
+
+func TestBuildWebhookRules_MutatingMatchConditionBoundaryWithBootstrapExclusion(t *testing.T) {
+	t.Parallel()
+	build := func(t *testing.T, mpol *policiesv1beta1.MutatingPolicy, excludeBootstrapResources bool) []admissionregistrationv1.MutatingWebhook {
+		t.Helper()
+		expressionCache := NewExpressionCache()
+		expressionCache.AddPolicyExpressions(mpol.GetMatchConditions())
+		webhooks, err := buildWebhookRules(
+			config.NewDefaultConfiguration(false),
+			"",
+			config.MutatingPolicyWebhookName,
+			"/mpol",
+			0,
+			nil,
+			[]engineapi.GenericPolicy{engineapi.NewMutatingPolicy(mpol)},
+			expressionCache,
+			excludeBootstrapResources,
+		)
+		require.NoError(t, err)
+		require.Len(t, webhooks, 1)
+		return []admissionregistrationv1.MutatingWebhook{toMutatingWebhook(webhooks[0])}
+	}
+	mutatingPolicy := func(policy *policiesv1beta1.ValidatingPolicy) *policiesv1beta1.MutatingPolicy {
+		return &policiesv1beta1.MutatingPolicy{
+			ObjectMeta: policy.ObjectMeta,
+			Spec: policiesv1beta1.MutatingPolicySpec{
+				FailurePolicy:    policy.Spec.FailurePolicy,
+				MatchConstraints: policy.Spec.MatchConstraints,
+				MatchConditions:  policy.Spec.MatchConditions,
+			},
+		}
+	}
+
+	t.Run("63 conditions leave the reserved bootstrap slot", func(t *testing.T) {
+		t.Parallel()
+		webhooks := build(t, mutatingPolicy(deploymentPolicyWithConditions("sixty-three", podControllerExpressions(63))), true)
+		assert.Len(t, webhooks[0].MatchConditions, 63)
+
+		excludeBootstrapResourcesFromMutatingWebhooks(webhooks, true)
+		require.Len(t, webhooks[0].MatchConditions, 64)
+		assert.Equal(t, bootstrapExclusionMatchConditionName, webhooks[0].MatchConditions[63].Name)
+	})
+
+	t.Run("64 conditions are folded to make room for the exclusion", func(t *testing.T) {
+		t.Parallel()
+		webhooks := build(t, mutatingPolicy(deploymentPolicyWithConditions("sixty-four", podControllerExpressions(64))), true)
+		require.Len(t, webhooks[0].MatchConditions, 1)
+
+		excludeBootstrapResourcesFromMutatingWebhooks(webhooks, true)
+		require.Len(t, webhooks[0].MatchConditions, 2)
+		assert.Equal(t, bootstrapExclusionMatchConditionName, webhooks[0].MatchConditions[1].Name)
+	})
+}
+
+func TestBuildWebhookRules_OverflowForImageAndMutatingPolicies(t *testing.T) {
+	t.Parallel()
+	expressions := podControllerExpressions(22)
+	ivpol := &policiesv1beta1.ImageValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "many-conditions"},
+		Spec: policiesv1beta1.ImageValidatingPolicySpec{
+			FailurePolicy:    ptr.To(admissionregistrationv1.Fail),
+			MatchConstraints: deploymentPolicyWithConditions("template", expressions).Spec.MatchConstraints,
+			MatchConditions:  podPolicyWithConditions("template", expressions).Spec.MatchConditions,
+		},
+	}
+	ivpol.Spec.MatchConstraints.ResourceRules[0].APIGroups = []string{""}
+	ivpol.Spec.MatchConstraints.ResourceRules[0].Resources = []string{"pods"}
+	expressionCache := NewExpressionCache()
+	expressionCache.AddPolicyExpressions(ivpol.GetMatchConditions())
+
+	webhooks, err := buildWebhookRules(
+		config.NewDefaultConfiguration(false),
+		"",
+		config.ImageValidatingPolicyValidateWebhookName,
+		"/ivpol/validate",
+		0,
+		nil,
+		[]engineapi.GenericPolicy{engineapi.NewImageValidatingPolicy(ivpol)},
+		expressionCache,
+		false,
+	)
+	require.NoError(t, err)
+	require.Len(t, webhooks, 1)
+	require.Len(t, webhooks[0].MatchConditions, 3)
+	for _, condition := range webhooks[0].MatchConditions {
+		assert.Equal(t, 22, strings.Count(condition.Expression, "metadata.name != "), condition.Name)
+	}
+	assert.Equal(t, "autogen-combined", webhooks[0].MatchConditions[0].Name)
+}
+
+func TestBuildWebhookRules_SynchronizeGeneratingPolicyKeepsCreateRestrictionWhenFolded(t *testing.T) {
+	t.Parallel()
+	expressions := podControllerExpressions(70)
+	gpol := &policiesv1beta1.GeneratingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "sync-generating"},
+		Spec: policiesv1beta1.GeneratingPolicySpec{
+			MatchConstraints: podPolicyWithConditions("sync-generating", expressions).Spec.MatchConstraints,
+			MatchConditions:  podPolicyWithConditions("sync-generating", expressions).Spec.MatchConditions,
+			EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+				SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{
+					Enabled: ptr.To(true),
+				},
+			},
+		},
+	}
+	expressionCache := NewExpressionCache()
+	expressionCache.AddPolicyExpressions(gpol.GetMatchConditions())
+
+	webhooks, err := buildWebhookRules(
+		config.NewDefaultConfiguration(false),
+		"",
+		config.GeneratingPolicyWebhookName,
+		"/gpol",
+		0,
+		nil,
+		[]engineapi.GenericPolicy{engineapi.NewGeneratingPolicy(gpol)},
+		expressionCache,
+		false,
+	)
+	require.NoError(t, err)
+	require.Len(t, webhooks, 1)
+	require.Len(t, webhooks[0].MatchConditions, 1)
+	// Folding must not widen the CREATE-only restriction: every folded condition
+	// still has to pass it for every original condition.
+	for _, condition := range webhooks[0].MatchConditions {
+		assert.Equal(t, 70, strings.Count(condition.Expression, "request.operation != 'CREATE'"), condition.Name)
+	}
+}
+
+func TestPolicyMatchConditionsReportsPolicyAndReason(t *testing.T) {
+	t.Parallel()
+	longCondition := func(name string) admissionregistrationv1.MatchCondition {
+		return admissionregistrationv1.MatchCondition{
+			Name:       name,
+			Expression: "object.metadata.name != '" + strings.Repeat("a", 60000) + "'",
+		}
+	}
+	vpol := deploymentPolicyWithConditions("unfittable", nil)
+	vpol.Namespace = "team-a"
+	conditions, err := policyMatchConditions(
+		vpol,
+		[]autogen.MatchConditionGroup{{Unguarded: true, Conditions: []admissionregistrationv1.MatchCondition{
+			longCondition("first"),
+			longCondition("second"),
+		}}},
+		1,
+		sets.New[string](),
+	)
+	require.Error(t, err)
+	assert.Nil(t, conditions, "no conditions must be returned when filtering would be dropped")
+	assert.Contains(t, err.Error(), "cannot build match conditions for policy team-a/unfittable")
+	assert.Contains(t, err.Error(), "code points")
 }

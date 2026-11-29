@@ -554,7 +554,7 @@ func TestBuildMatchConditions_FitsBudgetKeepsSeparateConditions(t *testing.T) {
 	t.Parallel()
 	podTargets := []policiesv1beta1.Target{{Group: "", Version: "v1", Resource: "pods", Kind: "Pod"}}
 	groups := []MatchConditionGroup{
-		{Conditions: []admissionregistrationv1.MatchCondition{{
+		{Unguarded: true, Conditions: []admissionregistrationv1.MatchCondition{{
 			Name:       "policy-own",
 			Expression: "request.operation == 'CREATE'",
 		}}},
@@ -583,7 +583,7 @@ func TestBuildMatchConditions_OverBudgetCombinesPerGroup(t *testing.T) {
 	t.Parallel()
 	podTargets := []policiesv1beta1.Target{{Group: "", Version: "v1", Resource: "pods", Kind: "Pod"}}
 	groups := []MatchConditionGroup{
-		{Conditions: []admissionregistrationv1.MatchCondition{
+		{Unguarded: true, Conditions: []admissionregistrationv1.MatchCondition{
 			{Name: "first", Expression: "request.operation != 'DELETE'"},
 			{Name: "second", Expression: "object.metadata.name != 'skip'"},
 		}},
@@ -614,6 +614,7 @@ func TestBuildMatchConditions_OverBudgetCombinesPerGroup(t *testing.T) {
 func TestBuildMatchConditions_CombinedExpressionHandlesTrailingComments(t *testing.T) {
 	t.Parallel()
 	got, err := BuildMatchConditions([]MatchConditionGroup{{
+		Unguarded: true,
 		Conditions: []admissionregistrationv1.MatchCondition{
 			{Name: "first", Expression: "object.metadata.name != 'a' // skip a"},
 			{Name: "second", Expression: "object.metadata.name != 'b' // skip b"},
@@ -685,6 +686,117 @@ func TestBuildMatchConditions_SkipsExtractionTargets(t *testing.T) {
 	}}, 1)
 	require.NoError(t, err)
 	assert.Nil(t, got)
+}
+
+func TestBuildMatchConditions_SkipsGroupWithoutTargets(t *testing.T) {
+	t.Parallel()
+	// A group that is neither the policy's own nor target-bound generates nothing,
+	// which is the semantics CreateMatchConditions has for a targetless group.
+	got, err := BuildMatchConditions([]MatchConditionGroup{{
+		Conditions: []admissionregistrationv1.MatchCondition{{Name: "foo", Expression: "true"}},
+	}}, 1)
+	require.NoError(t, err)
+	assert.Nil(t, got)
+}
+
+// TestBuildMatchConditions_CombinedMatchesSplitEvaluation checks that folding a
+// group into one condition admits, skips and rejects exactly what evaluating its
+// separate conditions does. The API server evaluates every match condition, and a
+// false condition always skips the webhook; errors only apply the failure policy
+// when no condition is false (see the webhook matchconditions matcher). CEL's
+// commutative && gives a folded conjunction the same false-dominates-error result,
+// including when the error comes first.
+func TestBuildMatchConditions_CombinedMatchesSplitEvaluation(t *testing.T) {
+	t.Parallel()
+	env, err := cel.NewEnv(
+		cel.Variable("object", cel.MapType(cel.StringType, cel.DynType)),
+		cel.Variable("request", cel.MapType(cel.StringType, cel.DynType)),
+	)
+	require.NoError(t, err)
+	program := func(expression string) cel.Program {
+		ast, issues := env.Compile(expression)
+		require.NoError(t, issues.Err(), expression)
+		prg, err := env.Program(ast)
+		require.NoError(t, err)
+		return prg
+	}
+	// outcome returns "invoke", "skip" or "error", matching the API server: a
+	// false condition skips the webhook, otherwise an evaluation error is rejected
+	// under FailurePolicy Fail and skipped under FailurePolicy Ignore.
+	outcome := func(expressions []string, activation map[string]any, failurePolicy admissionregistrationv1.FailurePolicyType) string {
+		falseSeen, errorSeen := false, false
+		for _, expression := range expressions {
+			value, _, err := program(expression).Eval(activation)
+			if err != nil {
+				errorSeen = true
+				continue
+			}
+			if !value.Value().(bool) {
+				falseSeen = true
+			}
+		}
+		if falseSeen {
+			return "skip"
+		}
+		if errorSeen {
+			if failurePolicy == admissionregistrationv1.Fail {
+				return "error"
+			}
+			return "skip"
+		}
+		return "invoke"
+	}
+
+	const (
+		alwaysTrue  = "true"
+		alwaysFalse = "false"
+		alwaysError = "object.missing == 'x'"
+	)
+	podObject := map[string]any{"object": map[string]any{"apiVersion": "v1", "kind": "Pod"}, "request": map[string]any{}}
+	deploymentObject := map[string]any{"object": map[string]any{"apiVersion": "apps/v1", "kind": "Deployment"}, "request": map[string]any{}}
+	tests := []struct {
+		name        string
+		expressions []string
+		activation  map[string]any
+	}{
+		{name: "both true", expressions: []string{alwaysTrue, alwaysTrue}, activation: podObject},
+		{name: "first false", expressions: []string{alwaysFalse, alwaysTrue}, activation: podObject},
+		{name: "second false", expressions: []string{alwaysTrue, alwaysFalse}, activation: podObject},
+		{name: "both false", expressions: []string{alwaysFalse, alwaysFalse}, activation: podObject},
+		{name: "error then true", expressions: []string{alwaysError, alwaysTrue}, activation: podObject},
+		{name: "error then false", expressions: []string{alwaysError, alwaysFalse}, activation: podObject},
+		{name: "true then error", expressions: []string{alwaysTrue, alwaysError}, activation: podObject},
+		{name: "false then error", expressions: []string{alwaysFalse, alwaysError}, activation: podObject},
+		{name: "both error", expressions: []string{alwaysError, alwaysError}, activation: podObject},
+		{name: "guard false never evaluates conditions", expressions: []string{alwaysError, alwaysFalse}, activation: deploymentObject},
+	}
+	podTarget := []policiesv1beta1.Target{{Group: "", Version: "v1", Resource: "pods", Kind: "Pod"}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			conditions := make([]admissionregistrationv1.MatchCondition, len(tt.expressions))
+			for i, expression := range tt.expressions {
+				conditions[i] = admissionregistrationv1.MatchCondition{Name: fmt.Sprintf("condition-%d", i), Expression: expression}
+			}
+			groups := []MatchConditionGroup{{Config: AutogenDefaults, Targets: podTarget, Conditions: conditions}}
+			// budget 1 forces the fold, a larger budget keeps the split form.
+			combined, err := BuildMatchConditions(groups, 1)
+			require.NoError(t, err)
+			require.Len(t, combined, 1)
+			split, err := BuildMatchConditions(groups, len(conditions))
+			require.NoError(t, err)
+			require.Len(t, split, len(conditions))
+
+			splitExpressions := make([]string, len(split))
+			for i, condition := range split {
+				splitExpressions[i] = condition.Expression
+			}
+			for _, failurePolicy := range []admissionregistrationv1.FailurePolicyType{admissionregistrationv1.Fail, admissionregistrationv1.Ignore} {
+				want := outcome(splitExpressions, tt.activation, failurePolicy)
+				assert.Equal(t, want, outcome([]string{combined[0].Expression}, tt.activation, failurePolicy), "%s: %s", failurePolicy, combined[0].Expression)
+			}
+		})
+	}
 }
 
 func TestCreateMatchConditions_SharedCollisionTracking(t *testing.T) {

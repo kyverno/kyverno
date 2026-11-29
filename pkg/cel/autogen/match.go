@@ -105,11 +105,13 @@ func CreateMatchConditions(config string, targets []policiesv1beta1.Target, cond
 }
 
 // MatchConditionGroup is the set of match conditions generated for one target
-// set. An empty Targets means the conditions are the policy's own: they apply to
-// every request the webhook receives, so they are not guarded by a target.
-// Config identifies an auto-generated target set (for example "defaults"); the
-// empty config is the policy's own target set.
+// set. Unguarded marks the policy's own conditions: they are not tied to a target
+// and apply to every request the webhook receives. A group with neither Targets
+// nor Unguarded generates nothing, which is the same skip CreateMatchConditions
+// applies to a group without targets. Config identifies an auto-generated target
+// set (for example "defaults"); the empty config is the policy's own target set.
 type MatchConditionGroup struct {
+	Unguarded  bool
 	Config     string
 	Targets    []policiesv1beta1.Target
 	Conditions []admissionregistrationv1.MatchCondition
@@ -136,8 +138,11 @@ func BuildMatchConditions(groups []MatchConditionGroup, budget int, used ...sets
 		if len(group.Conditions) == 0 || group.Config == ExtractionReplacementsRef {
 			continue
 		}
+		if !group.Unguarded && len(group.Targets) == 0 {
+			continue
+		}
 		prefix := ""
-		if len(group.Targets) > 0 {
+		if !group.Unguarded {
 			prefix = matchConditionPrefix(group.Config)
 		}
 		prepared = append(prepared, preparedMatchConditionGroup{

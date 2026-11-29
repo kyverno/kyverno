@@ -75,8 +75,8 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 				matchConditions = restrictMatchConditionsToCreate(matchConditions)
 			}
 			// When the policy targets Pods, its conditions are used as the guarded Pod
-			// group; otherwise they are the policy's own unconditioned group, which
-			// applies to every request the webhook receives.
+			// group; otherwise they are the policy's own unguarded group, which applies
+			// to every request the webhook receives.
 			var groups []autogen.MatchConditionGroup
 			if ok := autogen.CanAutoGen(ptr.To(p.GetMatchConstraints())); ok {
 				groups = append(groups, autogen.MatchConditionGroup{
@@ -89,7 +89,7 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 					Conditions: matchConditions,
 				})
 			} else {
-				groups = append(groups, autogen.MatchConditionGroup{Conditions: matchConditions})
+				groups = append(groups, autogen.MatchConditionGroup{Unguarded: true, Conditions: matchConditions})
 			}
 
 			if policy.AsGeneratingPolicy() != nil || policy.AsNamespacedGeneratingPolicy() != nil {
@@ -165,9 +165,9 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 
 			// Matching is conjunctive, so folding each group into one condition keeps
 			// every filter while staying inside the API server's match condition limit.
-			webhookConditions, err := autogen.BuildMatchConditions(groups, matchConditionBudget(excludeBootstrapResources, failurePolicy), usedConditionNames)
+			webhookConditions, err := policyMatchConditions(p, groups, matchConditionBudget(excludeBootstrapResources, failurePolicy), usedConditionNames)
 			if err != nil {
-				errs = append(errs, fmt.Errorf("cannot build match conditions for policy %s: %w", policyLabel(p), err))
+				errs = append(errs, err)
 				continue
 			}
 			webhook.MatchConditions = webhookConditions
@@ -512,6 +512,17 @@ func generateName(name string, policy policiesv1beta1.GenericPolicy) string {
 	}
 
 	return name + "-" + policy.GetName()
+}
+
+// policyMatchConditions assembles a policy's match condition groups within the
+// webhook budget. It returns no conditions when they cannot all be published, and
+// names the policy so the reconcile error identifies it.
+func policyMatchConditions(p policiesv1beta1.GenericPolicy, groups []autogen.MatchConditionGroup, budget int, used sets.Set[string]) ([]admissionregistrationv1.MatchCondition, error) {
+	conditions, err := autogen.BuildMatchConditions(groups, budget, used)
+	if err != nil {
+		return nil, fmt.Errorf("cannot build match conditions for policy %s: %w", policyLabel(p), err)
+	}
+	return conditions, nil
 }
 
 // policyLabel identifies a policy in error messages.
