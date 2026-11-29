@@ -33,4 +33,7 @@ as long as the webhook is installed and each match condition list stays within
 the API server limit. Resource coverage is checked across all webhooks serving
 the policy path.
 
-The fixture has not been run against a cluster; only static checks were run.
+Verified on a disposable kind cluster running Kubernetes 1.34.3 with
+ValidatingAdmissionPolicy generation disabled, so the policy is enforced through
+the webhook configuration only. Webhooks in that configuration that define no
+match conditions are counted as zero.
