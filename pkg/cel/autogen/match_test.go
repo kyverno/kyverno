@@ -757,6 +757,8 @@ func TestBuildMatchConditions_CombinedMatchesSplitEvaluation(t *testing.T) {
 	)
 	podObject := map[string]any{"object": map[string]any{"apiVersion": "v1", "kind": "Pod"}, "request": map[string]any{}}
 	deploymentObject := map[string]any{"object": map[string]any{"apiVersion": "apps/v1", "kind": "Deployment"}, "request": map[string]any{}}
+	// The guard reads object.apiVersion and object.kind, so both error on this object.
+	guardErrorObject := map[string]any{"object": map[string]any{}, "request": map[string]any{}}
 	tests := []struct {
 		name        string
 		expressions []string
@@ -772,7 +774,14 @@ func TestBuildMatchConditions_CombinedMatchesSplitEvaluation(t *testing.T) {
 		{name: "false then error", expressions: []string{alwaysFalse, alwaysError}, activation: podObject},
 		{name: "both error", expressions: []string{alwaysError, alwaysError}, activation: podObject},
 		{name: "guard false never evaluates conditions", expressions: []string{alwaysError, alwaysFalse}, activation: deploymentObject},
-		{name: "guard error", expressions: []string{alwaysTrue, alwaysTrue}, activation: map[string]any{"object": map[string]any{}, "request": map[string]any{}}},
+		{name: "guard error", expressions: []string{alwaysTrue, alwaysTrue}, activation: guardErrorObject},
+		// Guard error combined with false and error operands, in both orders.
+		{name: "guard error with first false", expressions: []string{alwaysFalse, alwaysTrue}, activation: guardErrorObject},
+		{name: "guard error with second false", expressions: []string{alwaysTrue, alwaysFalse}, activation: guardErrorObject},
+		{name: "guard error with first error", expressions: []string{alwaysError, alwaysTrue}, activation: guardErrorObject},
+		{name: "guard error with second error", expressions: []string{alwaysTrue, alwaysError}, activation: guardErrorObject},
+		{name: "guard error with false then error", expressions: []string{alwaysFalse, alwaysError}, activation: guardErrorObject},
+		{name: "guard error with error then false", expressions: []string{alwaysError, alwaysFalse}, activation: guardErrorObject},
 	}
 	podTarget := []policiesv1beta1.Target{{Group: "", Version: "v1", Resource: "pods", Kind: "Pod"}}
 	for _, tt := range tests {
