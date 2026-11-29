@@ -124,12 +124,14 @@ type MatchConditionGroup struct {
 //	guarded:   !(<target>) || ((e1) && (e2) && ...)
 //	unguarded: (e1) && (e2) && ...
 //
-// The API server still evaluates every condition - match conditions are
-// conjunctive, so this is the same predicate - but the webhook needs fewer of its
-// limited match condition slots. A group that cannot be folded (its combined
-// expression is not valid CEL or exceeds the Kubernetes code point limit) keeps
-// its separate conditions. Exceeding the budget after that is an error: callers
-// must not publish a webhook that silently lost part of its filtering.
+// The fold keeps the same predicate: match conditions are conjunctive and the API
+// server stops at the first false condition, which is what the folded conjunction
+// does too (CEL && short circuits, and a false operand dominates an error), so the
+// webhook needs fewer of its limited match condition slots. A group that cannot be
+// folded (its combined expression is not valid CEL or exceeds the Kubernetes code
+// point limit) keeps its separate conditions. Exceeding the budget after that is an
+// error: callers must not publish a webhook that silently lost part of its
+// filtering.
 func BuildMatchConditions(groups []MatchConditionGroup, budget int, used ...sets.Set[string]) ([]admissionregistrationv1.MatchCondition, error) {
 	prepared := make([]preparedMatchConditionGroup, 0, len(groups))
 	count := 0
