@@ -400,7 +400,7 @@ func (c *serverResources) findResources(group, version, kind, subresource string
 			}
 		}
 	}
-	// second match subresouces if necessary
+	// second match subresources if necessary
 	subresources := map[TopLevelApiDescription]metav1.APIResource{}
 	if subresource != "" {
 		for _, list := range serverGroupsAndResources {
