@@ -1,6 +1,7 @@
 package admissionpolicy
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
@@ -153,6 +154,51 @@ func Test_Validate_KeepsEveryBindingResult(t *testing.T) {
 				assert.Equal(t, binding.Name, "binding-"+tt.params[i].GetName())
 			}
 			assert.Equal(t, resp.PolicyResponse.RulesAppliedCount(), len(tt.want))
+			assert.Assert(t, !resp.IsSuccessful(), "a denying binding must fail the policy")
+		})
+	}
+}
+
+// Test_Validate_KeepsEveryUnparameterizedBindingResult checks the same for bindings without a
+// paramRef, which take a separate branch in both the with-client and offline paths.
+func Test_Validate_KeepsEveryUnparameterizedBindingResult(t *testing.T) {
+	t.Parallel()
+	bindingNames := []string{"binding-a", "binding-b"}
+	for _, withClient := range []bool{false, true} {
+		t.Run(fmt.Sprintf("with client %t", withClient), func(t *testing.T) {
+			t.Parallel()
+			policy := maxReplicasPolicy()
+			policy.Spec.ParamKind = nil
+			policy.Spec.Validations[0].Expression = "false"
+			data := engineapi.NewValidatingAdmissionPolicyData(policy)
+			for _, name := range bindingNames {
+				data.AddBinding(admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+					ObjectMeta: metav1.ObjectMeta{Name: name},
+					Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+						PolicyName:        "max-replicas",
+						ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
+					},
+				})
+			}
+
+			resource, err := kubeutils.BytesToUnstructured([]byte(threeReplicaDeployment))
+			assert.NilError(t, err)
+
+			var client dclient.Interface
+			if withClient {
+				client = fakeClientWithParams()
+			}
+			resp, err := Validate(data, *resource, resource.GroupVersionKind(), vapDeploymentsGVR, map[string]map[string]string{}, client, nil, !withClient)
+			assert.NilError(t, err)
+
+			assert.Equal(t, len(resp.PolicyResponse.Rules), len(bindingNames))
+			for i, rule := range resp.PolicyResponse.Rules {
+				assert.Equal(t, rule.Status(), engineapi.RuleStatusFail, "rule %d", i)
+				binding := rule.ValidatingAdmissionPolicyBinding()
+				assert.Assert(t, binding != nil, "rule %d has no binding", i)
+				assert.Equal(t, binding.Name, bindingNames[i])
+			}
+			assert.Equal(t, resp.PolicyResponse.RulesAppliedCount(), len(bindingNames))
 			assert.Assert(t, !resp.IsSuccessful(), "a denying binding must fail the policy")
 		})
 	}
