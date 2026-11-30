@@ -2529,3 +2529,26 @@ func TestHandleUpdate_SourcePropagationErrorKeepsCache(t *testing.T) {
 	require.Len(t, mc.applied, 1)
 	assert.Equal(t, entry, wm.dynamicWatchers[gvr].metadataCache["ds-uid"])
 }
+
+// A failed downstream list returns a nil list. handleUpdate runs on the watch
+// goroutine, which has no recover, so it must not dereference that list.
+func TestHandleUpdate_SourceListErrorDoesNotPanic(t *testing.T) {
+	gvr := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}
+	src := makeUnstructured("500", "", "v1", "ConfigMap", "source-cm", "default", "src-uid", nil)
+	ds := makeUnstructured("305", "", "v1", "ConfigMap", "generated-cm", "team-a", "ds-uid",
+		map[string]string{common.GenerateSourceUIDLabel: "src-uid"})
+	entry := Resource{Name: "generated-cm", Namespace: "team-a", Labels: ds.GetLabels(), Hash: "before", Data: ds}
+	mc := &MockClient{err: errors.New("the server is currently unable to handle the request")}
+	wm := &WatchManager{
+		log:    logging.WithName("test"),
+		client: mc,
+		dynamicWatchers: map[schema.GroupVersionResource]*watcher{
+			gvr: {metadataCache: map[types.UID]Resource{"ds-uid": entry}},
+		},
+	}
+
+	require.NotPanics(t, func() { wm.handleUpdate(src, gvr) })
+	assert.Empty(t, mc.updated)
+	assert.Empty(t, mc.applied)
+	assert.Equal(t, entry, wm.dynamicWatchers[gvr].metadataCache["ds-uid"])
+}
