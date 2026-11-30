@@ -187,6 +187,7 @@ func TestHandleVAPGeneration_ResourceRuleWithoutOperations(t *testing.T) {
 		disableAutogen bool
 		existingVAP    bool
 		laterRule      bool
+		excludedRule   bool
 	}{{
 		name: "pod-controller autogen in the spec",
 	}, {
@@ -200,6 +201,10 @@ func TestHandleVAPGeneration_ResourceRuleWithoutOperations(t *testing.T) {
 		name:           "a later resource rule has no operations",
 		disableAutogen: true,
 		laterRule:      true,
+	}, {
+		name:           "an excluded resource rule has no operations",
+		disableAutogen: true,
+		excludedRule:   true,
 	}}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -212,6 +217,12 @@ func TestHandleVAPGeneration_ResourceRuleWithoutOperations(t *testing.T) {
 				second.Operations = nil
 				second.Resources = []string{"pods/ephemeralcontainers"}
 				vpol.Spec.MatchConstraints.ResourceRules = append(rules, second)
+			} else if tt.excludedRule {
+				// the resource rule keeps its operations, only the excluded rule has none
+				excluded := *vpol.Spec.MatchConstraints.ResourceRules[0].DeepCopy()
+				excluded.Operations = nil
+				excluded.Resources = []string{"pods/ephemeralcontainers"}
+				vpol.Spec.MatchConstraints.ExcludeResourceRules = append(vpol.Spec.MatchConstraints.ExcludeResourceRules, excluded)
 			} else {
 				vpol.Spec.MatchConstraints.ResourceRules[0].Operations = nil
 			}

@@ -126,14 +126,17 @@ func constructBindingName(polName string) string {
 	return polName + "-binding"
 }
 
-// hasResourceRuleWithoutOperations reports whether a resource rule in the match constraints has no operations.
+// hasResourceRuleWithoutOperations reports whether a resource rule or an excluded resource rule
+// in the match constraints has no operations.
 func hasResourceRuleWithoutOperations(matchConstraints *admissionregistrationv1.MatchResources) bool {
 	if matchConstraints == nil {
 		return false
 	}
-	for _, rule := range matchConstraints.ResourceRules {
-		if len(rule.Operations) == 0 {
-			return true
+	for _, rules := range [][]admissionregistrationv1.NamedRuleWithOperations{matchConstraints.ResourceRules, matchConstraints.ExcludeResourceRules} {
+		for _, rule := range rules {
+			if len(rule.Operations) == 0 {
+				return true
+			}
 		}
 	}
 	return false
