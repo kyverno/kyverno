@@ -463,7 +463,7 @@ func TestEvaluate_VariablesRefreshedBetweenMutations(t *testing.T) {
 	assert.Equal(t, map[string]string{"first": "set", "second": "set"}, res.PatchedResource.GetLabels())
 }
 
-// A variable whose field a mutation removed must fail on the next read, not return the old value.
+// A variable whose field was removed by a mutation must fail on the next read, not return the old value.
 func TestEvaluate_VariableOfRemovedFieldErrors(t *testing.T) {
 	jsonPatch := func(expression string) admissionregistrationv1alpha1.Mutation {
 		return admissionregistrationv1alpha1.Mutation{
