@@ -9,6 +9,14 @@
 
 <!-- /coderabbit-ai-generated:v1 -->
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:e8d687a8c83d0f4ef9de6a3e642a2293cb76559ded1cf8c05531a4649087a8d0 -->
+
+- fix(mpol): prevent a panic when a MutatingPolicy resource rule has no operations by skipping autogen for that rule (#18689)
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 ### Note
 
 - Changed `--exceptionNamespace` so that leaving it unset now accepts no `PolicyException` resources, instead of behaving like `*`. Set it to a concrete namespace to keep exceptions working; `*` also works, but under `*` a namespaced policy only accepts exceptions filed in its own namespace, not from an arbitrary shared namespace.
