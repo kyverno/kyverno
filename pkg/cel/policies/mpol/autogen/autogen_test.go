@@ -733,6 +733,34 @@ func TestGenerateRuleForControllers(t *testing.T) {
 			expectedRules: 1,
 			expectedError: false,
 		},
+		{
+			name: "resource rule without operations generates no rules",
+			spec: &policiesv1beta1.MutatingPolicySpec{
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{
+						{
+							RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+								Rule: admissionregistrationv1.Rule{
+									APIGroups:   []string{""},
+									APIVersions: []string{"v1"},
+									Resources:   []string{"pods"},
+								},
+							},
+						},
+					},
+				},
+				Mutations: []admissionregistrationv1alpha1.Mutation{
+					{
+						ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{
+							Expression: `Object{metadata: Object.metadata{labels: {"autogen-repro": "true"}}}`,
+						},
+					},
+				},
+			},
+			configs:       sets.New("deployments"),
+			expectedRules: 0,
+			expectedError: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -1097,4 +1125,62 @@ func TestAutogenPodControllersEnabled(t *testing.T) {
 			Kind:     "Deployment",
 		}}, result[autogen.AutogenDefaults].Targets)
 	})
+}
+
+func TestRewriteExceptions(t *testing.T) {
+	polex := &policiesv1beta1.PolicyException{
+		Spec: policiesv1beta1.PolicyExceptionSpec{
+			MatchConditions: []admissionregistrationv1.MatchCondition{
+				{
+					Name:       "match",
+					Expression: "object.spec.containers.exists(c, c.name == 'nginx')",
+				},
+			},
+		},
+	}
+	res, err := RewriteExceptions([]*policiesv1beta1.PolicyException{polex}, autogen.AutogenDefaults)
+	require.NoError(t, err)
+	require.Len(t, res, 1)
+	assert.Equal(t, "object.spec.template.spec.containers.exists(c, c.name == 'nginx')", res[0].Spec.MatchConditions[0].Expression)
+}
+
+func TestConvertPodToTemplateExpression_StringLiteralsWithBraces(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		config   string
+		expected string
+	}{
+		{
+			name:     "string with only closing brace",
+			input:    `Object{spec: Object.spec{msg: "foo } bar"}}`,
+			config:   "deployments",
+			expected: `Object{spec: Object.spec{template: Object.spec.template{spec: Object.spec.template.spec{msg: "foo } bar"}}}}`,
+		},
+		{
+			name:     "string with only opening brace",
+			input:    `Object{spec: Object.spec{msg: "foo { bar"}}`,
+			config:   "deployments",
+			expected: `Object{spec: Object.spec{template: Object.spec.template{spec: Object.spec.template.spec{msg: "foo { bar"}}}}`,
+		},
+		{
+			name:     "backtick raw string with closing brace",
+			input:    "Object{spec: Object.spec{cmd: `cmd } arg`}}",
+			config:   "deployments",
+			expected: "Object{spec: Object.spec{template: Object.spec.template{spec: Object.spec.template.spec{cmd: `cmd } arg`}}}}",
+		},
+		{
+			name:     "unclosed constructor remains unwrapped",
+			input:    `Object{custom: "val"`,
+			config:   "deployments",
+			expected: `Object{custom: "val"`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out := convertPodToTemplateExpression(tt.input, tt.config)
+			assert.Equal(t, tt.expected, out)
+		})
+	}
 }
