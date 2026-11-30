@@ -326,6 +326,14 @@ func TestFakeContextProvider_ListResources(t *testing.T) {
 			wantIDs:    []string{"ns-a/web-a"},
 		},
 		{
+			name:       "multi-label selector requires all labels to match same resource",
+			apiVersion: "v1",
+			resource:   "configmaps",
+			namespace:  "ns-a",
+			labels:     map[string]string{"app": "db", "tier": "frontend"},
+			wantIDs:    []string{},
+		},
+		{
 			name:       "unmatched selector in namespace returns empty list",
 			apiVersion: "v1",
 			resource:   "configmaps",
