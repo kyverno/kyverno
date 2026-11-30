@@ -71,6 +71,7 @@ var (
 	imageVerifyCacheEnabled     bool
 	imageVerifyCacheTTLDuration time.Duration
 	imageVerifyCacheMaxSize     int64
+	imageVerifyConcurrency      int
 	// global context
 	enableGlobalContext bool
 	// reporting
@@ -170,6 +171,7 @@ func initImageVerifyCacheFlags() {
 	flag.BoolVar(&imageVerifyCacheEnabled, "imageVerifyCacheEnabled", true, "Enable a TTL cache for verified images.")
 	flag.Int64Var(&imageVerifyCacheMaxSize, "imageVerifyCacheMaxSize", imageverifycache.DefaultMaxSize, "Maximum size of the TTL cache in bytes. Each entry is charged the size of the attestation payloads it stores plus a small fixed overhead, so actual memory use is somewhat higher than this value. Default is 10485760 (10 MiB). 0 sets the value to default.")
 	flag.DurationVar(&imageVerifyCacheTTLDuration, "imageVerifyCacheTTLDuration", 60*time.Minute, "Maximum TTL value for a cache expressed as duration. Default is 60m. 0 sets the value to default.")
+	flag.IntVar(&imageVerifyConcurrency, "imageVerifyConcurrency", 1, "Number of images whose signatures an image validating policy verifies in parallel before its validations run. 1 verifies one image at a time, as before.")
 }
 
 func initLeaderElectionFlags() {

@@ -97,6 +97,9 @@ type compiledPolicy struct {
 	variables            map[string]cel.Program
 	validationConfig     policiesv1alpha1.ValidationConfiguration
 	ivFuncs              *imageverify.IvFuncs
+	// prefetchSignatures is whether a validation calls verifyImageSignatures, so
+	// signatures of matched images can be verified in parallel ahead of CEL.
+	prefetchSignatures bool
 	// trace is whether this policy was compiled for decision tracing. tracedMatchConditions is
 	// index-aligned with matchConditions and, like tracedVariables, is empty when trace is off.
 	trace                 bool
@@ -344,6 +347,20 @@ func (c *compiledPolicy) EvaluateWithActivation(ctx context.Context, imgCtx imag
 		})
 	}
 	data[engine.AttestorsKey] = attestors
+
+	// CEL calls verifyImageSignatures for one image at a time, and each call waits on the
+	// registry. When enabled, do that registry and verification work for all matched images
+	// in parallel first; the CEL calls below then consume the outcomes in their usual order.
+	if n := imageverify.PrefetchConcurrency(); n > 1 && c.prefetchSignatures && len(imgList) > 1 {
+		resolved := make([]policiesv1beta1.Attestor, 0, len(c.attestors))
+		for _, attestor := range c.attestors {
+			// an attestor that fails to resolve is left to CEL, which reports the error
+			if value, err := attestor.Evaluate(ctx, data); err == nil {
+				resolved = append(resolved, value)
+			}
+		}
+		boundRuntime.PrefetchImageSignatures(imgList, resolved, n)
+	}
 
 	validating = true
 	ran := func(index int, status string) {

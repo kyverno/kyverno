@@ -2,6 +2,7 @@ package evaluator
 
 import (
 	"context"
+	"strings"
 
 	"github.com/google/cel-go/cel"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
@@ -32,6 +33,7 @@ import (
 	"github.com/kyverno/sdk/extensions/cel/libs/user"
 	"github.com/kyverno/sdk/extensions/cel/libs/yaml"
 	"github.com/kyverno/sdk/extensions/registryclient"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/apimachinery/pkg/util/version"
 	apiservercel "k8s.io/apiserver/pkg/cel"
@@ -218,7 +220,20 @@ func (c *compilerImpl) Compile(ivpolicy policiesv1beta1.ImageValidatingPolicyLik
 		tracedMatchConditions: tracedMatchConditions,
 		tracedVariables:       tracedVariables,
 		ivFuncs:               ivFuncs,
+		prefetchSignatures:    callsVerifyImageSignatures(spec.Validations),
 	}, nil
+}
+
+// callsVerifyImageSignatures reports whether any validation calls
+// verifyImageSignatures. Only then is it worth verifying image signatures ahead
+// of CEL evaluation.
+func callsVerifyImageSignatures(validations []admissionregistrationv1.Validation) bool {
+	for _, v := range validations {
+		if strings.Contains(v.Expression, "verifyImageSignatures") {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *compilerImpl) createBaseIvpolEnv(libsctx libs.Context, ivpol policiesv1beta1.ImageValidatingPolicyLike, remoteOpts []remote.Option) (*environment.EnvSet, *engine.VariablesProvider, error) {

@@ -58,6 +58,10 @@ type IvFuncs struct {
 
 	// same, but for referrer attestors
 	pendingReferrerRestores map[string][]gcrv1.Descriptor
+
+	// prefetched holds signature verification outcomes computed in parallel
+	// before CEL evaluation (see PrefetchImageSignatures). Request-owned.
+	prefetched *prefetchStore
 }
 
 // cosignImageVerifier exists only so tests can swap in a fake verifier;
@@ -93,6 +97,7 @@ func NewRuntimeForPolicy(ctx context.Context, f *IvFuncs, imgCtx imagedataloader
 	newFuncs.pendingIntotoRestores = map[string]map[string][]byte{}
 	newFuncs.pendingReferrerRestores = map[string][]gcrv1.Descriptor{}
 	newFuncs.diagnostics = &verificationDiagnostics{}
+	newFuncs.prefetched = newPrefetchStore()
 
 	return Runtime{functions: &newFuncs}
 }
@@ -199,7 +204,7 @@ func (f *IvFuncs) verify_image_signature_string_stringarray(image ref.Val, attes
 		for _, attestor := range attestors {
 			if attestor.IsCosign() {
 				f.logger.V(4).Info("verifying image signature", "image", image, "attestor", attestor.Name, "type", "cosign")
-				if err := f.cosignVerifier.VerifyImageSignature(ctx, img, &attestor); err != nil {
+				if err := f.signatureResult(ctx, image, img, attestor); err != nil {
 					f.diagnostics.record(image, attestor.Name, "", err)
 					f.logger.V(6).Info("image signature verification failed", "image", image, "attestor", attestor.Name, "type", "cosign", "error", err)
 				} else {
@@ -207,15 +212,8 @@ func (f *IvFuncs) verify_image_signature_string_stringarray(image ref.Val, attes
 					count += 1
 				}
 			} else if attestor.IsNotary() {
-				var certs, tsaCerts string
-				if attestor.Notary.Certs != nil {
-					certs = attestor.Notary.Certs.Value
-				}
-				if attestor.Notary.TSACerts != nil {
-					tsaCerts = attestor.Notary.TSACerts.Value
-				}
 				f.logger.V(4).Info("verifying image signature", "image", image, "attestor", attestor.Name, "type", "notary")
-				if err := f.notaryVerifier.VerifyImageSignature(ctx, img, certs, tsaCerts); err != nil {
+				if err := f.signatureResult(ctx, image, img, attestor); err != nil {
 					f.diagnostics.record(image, attestor.Name, "", err)
 					f.logger.V(6).Info("image signature verification failed", "image", image, "attestor", attestor.Name, "type", "notary", "error", err)
 				} else {
