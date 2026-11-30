@@ -254,9 +254,14 @@ func (c *controller) reconcile(ctx context.Context, logger logr.Logger, key, nam
 		generateMutatingAdmissionPolicy := toggle.FromContext(ctx).GenerateMutatingAdmissionPolicy()
 		if !generateMutatingAdmissionPolicy {
 			if !mpol.Spec.GenerateMutatingAdmissionPolicyEnabled() {
-				return nil
+				// a policy that changed owners and back can still be marked as generated after its
+				// MutatingAdmissionPolicy was deleted, so clear the flag or the webhook skips the policy
+				if !mpol.Status.Generated {
+					return nil
+				}
+			} else {
+				logger.Info("generating MutatingAdmissionPolicy explicitly enabled in policy", "policy", mpol.GetName())
 			}
-			logger.Info("generating MutatingAdmissionPolicy explicitly enabled in policy", "policy", mpol.GetName())
 		}
 		err = c.handleMAPGeneration(ctx, mpol)
 		if err != nil {

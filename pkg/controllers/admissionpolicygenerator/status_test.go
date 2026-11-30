@@ -311,3 +311,29 @@ func TestReconcileReturnsStatusConflictForRetry(t *testing.T) {
 	assert.Contains(t, updated.Status.GetConditionStatus().Message, "no MutatingAdmissionPolicy API/informers")
 	assert.Empty(t, policy.Status.GetConditionStatus().Message, "the informer object must not be modified")
 }
+
+// TestReconcileClearsStaleGeneratedStatus verifies that a MutatingPolicy still marked as generated,
+// for example after it changed owners and back and its MutatingAdmissionPolicy was deleted, has the
+// flag cleared when generation isn't enabled, so the webhook controller registers it again.
+func TestReconcileClearsStaleGeneratedStatus(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	policy := &policiesv1beta1.MutatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "policy"},
+		Status:     policiesv1beta1.MutatingPolicyStatus{Generated: true},
+	}
+	client := versionedfake.NewSimpleClientset(policy)
+	c := &controller{
+		client:             kubefake.NewSimpleClientset(),
+		kyvernoClient:      client,
+		mpolLister:         policiesv1beta1listers.NewMutatingPolicyLister(newIndexer(t, policy)),
+		mapV1Lister:        admissionregistrationv1listers.NewMutatingAdmissionPolicyLister(newIndexer(t)),
+		mapbindingV1Lister: admissionregistrationv1listers.NewMutatingAdmissionPolicyBindingLister(newIndexer(t)),
+	}
+
+	require.NoError(t, c.reconcile(ctx, logr.Discard(), "MutatingPolicy/policy", "", policy.Name))
+	updated, err := client.PoliciesV1beta1().MutatingPolicies().Get(ctx, policy.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.False(t, updated.Status.Generated, "a stale generated flag must be cleared")
+	assert.Contains(t, updated.Status.GetConditionStatus().Message, "not enabled")
+}
