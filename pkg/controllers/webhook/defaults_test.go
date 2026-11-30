@@ -121,8 +121,7 @@ func webhookDefaultFixtures(t *testing.T) ([]admissionregistrationv1.ValidatingW
 		}),
 	}
 	for _, policy := range policies {
-		webhooks, err := buildWebhookRules(config.NewDefaultConfiguration(false), "", policy.GetName()+".kyverno.svc", "/policy", 443, []byte("ca"), []engineapi.GenericPolicy{policy}, NewExpressionCache(), false)
-		require.NoError(t, err)
+		webhooks := buildWebhookRules(config.NewDefaultConfiguration(false), "", policy.GetName()+".kyverno.svc", "/policy", 443, []byte("ca"), []engineapi.GenericPolicy{policy}, NewExpressionCache())
 		require.NotEmpty(t, webhooks)
 		for _, w := range webhooks {
 			desired = append(desired, w)

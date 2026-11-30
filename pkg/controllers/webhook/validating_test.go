@@ -322,7 +322,7 @@ func TestBuildWebhookRules_ValidatingPolicy(t *testing.T) {
 				vpols = append(vpols, engineapi.NewValidatingPolicy(vpol))
 				expressionCache.AddPolicyExpressions(vpol.GetMatchConditions())
 			}
-			webhooks, err := buildWebhookRules(
+			webhooks := buildWebhookRules(
 				config.NewDefaultConfiguration(false),
 				"",
 				config.ValidatingPolicyWebhookName,
@@ -331,9 +331,7 @@ func TestBuildWebhookRules_ValidatingPolicy(t *testing.T) {
 				nil,
 				vpols,
 				expressionCache,
-				false,
 			)
-			require.NoError(t, err)
 			assert.Equal(t, len(tt.expectedWebhooks), len(webhooks))
 			for i, expect := range tt.expectedWebhooks {
 				assert.Equal(t, expect.Name, webhooks[i].Name)
@@ -452,7 +450,7 @@ func TestBuildWebhookRules_NamespacedValidatingPolicy(t *testing.T) {
 				nvpols = append(nvpols, engineapi.NewNamespacedValidatingPolicy(nvpol))
 				expressionCache.AddPolicyExpressions(nvpol.GetMatchConditions())
 			}
-			webhooks, err := buildWebhookRules(
+			webhooks := buildWebhookRules(
 				config.NewDefaultConfiguration(false),
 				"",
 				config.NamespacedValidatingPolicyWebhookName,
@@ -461,9 +459,7 @@ func TestBuildWebhookRules_NamespacedValidatingPolicy(t *testing.T) {
 				nil,
 				nvpols,
 				expressionCache,
-				false,
 			)
-			require.NoError(t, err)
 			assert.Equal(t, len(tt.expectedWebhooks), len(webhooks), tt.name)
 			for i, expect := range tt.expectedWebhooks {
 				assert.Equal(t, expect.Name, webhooks[i].Name)
@@ -519,14 +515,11 @@ func TestBuildWebhookRules_FineGrained_DeterministicOrdering(t *testing.T) {
 		for _, p := range generic {
 			cache.AddPolicyExpressions(extractGenericPolicy(p).GetMatchConditions())
 		}
-		webhooks, err := buildWebhookRules(
+		return buildWebhookRules(
 			config.NewDefaultConfiguration(false),
 			"", webhookName, queryPath,
 			0, nil, generic, cache,
-			false,
 		)
-		require.NoError(t, err)
-		return webhooks
 	}
 	vpolA := engineapi.NewValidatingPolicy(&policiesv1beta1.ValidatingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "policy-aardvark"},
@@ -778,7 +771,7 @@ func TestBuildWebhookRules_ImageValidatingPolicy(t *testing.T) {
 				ivpols = append(ivpols, engineapi.NewImageValidatingPolicy(ivpol))
 				expressionCache.AddPolicyExpressions(ivpol.GetMatchConditions())
 			}
-			webhooks, err := buildWebhookRules(
+			webhooks := buildWebhookRules(
 				config.NewDefaultConfiguration(false),
 				"",
 				config.ImageValidatingPolicyValidateWebhookName,
@@ -787,9 +780,7 @@ func TestBuildWebhookRules_ImageValidatingPolicy(t *testing.T) {
 				nil,
 				ivpols,
 				expressionCache,
-				false,
 			)
-			require.NoError(t, err)
 			assert.Equal(t, len(tt.expectedWebhooks), len(webhooks), tt.name)
 			for i, expect := range tt.expectedWebhooks {
 				assert.Equal(t, expect.Name, webhooks[i].Name)
@@ -864,7 +855,7 @@ func TestBuildWebhookRules_ImageValidatingPolicy_EphemeralContainers(t *testing.
 		expressionCache := NewExpressionCache()
 		ivpols := []engineapi.GenericPolicy{engineapi.NewImageValidatingPolicy(ivpol)}
 		expressionCache.AddPolicyExpressions(ivpol.GetMatchConditions())
-		webhooks, err := buildWebhookRules(
+		webhooks := buildWebhookRules(
 			config.NewDefaultConfiguration(false),
 			"",
 			config.ImageValidatingPolicyValidateWebhookName,
@@ -873,9 +864,7 @@ func TestBuildWebhookRules_ImageValidatingPolicy_EphemeralContainers(t *testing.
 			nil,
 			ivpols,
 			expressionCache,
-			false,
 		)
-		require.NoError(t, err)
 		if len(webhooks) != 1 {
 			t.Fatalf("expected exactly one webhook, got %d", len(webhooks))
 		}
@@ -1045,7 +1034,7 @@ func TestBuildWebhookRules_GeneratingPolicyWebhookNamesDoNotCollide(t *testing.T
 	}
 
 	expressionCache := NewExpressionCache()
-	gpolWebhooks, err := buildWebhookRules(
+	gpolWebhooks := buildWebhookRules(
 		config.NewDefaultConfiguration(false),
 		"",
 		config.GeneratingPolicyWebhookName,
@@ -1054,10 +1043,8 @@ func TestBuildWebhookRules_GeneratingPolicyWebhookNamesDoNotCollide(t *testing.T
 		nil,
 		[]engineapi.GenericPolicy{engineapi.NewGeneratingPolicy(gpol)},
 		expressionCache,
-		false,
 	)
-	require.NoError(t, err)
-	ngpolWebhooks, err := buildWebhookRules(
+	ngpolWebhooks := buildWebhookRules(
 		config.NewDefaultConfiguration(false),
 		"",
 		config.NamespacedGeneratingPolicyWebhookName,
@@ -1066,9 +1053,7 @@ func TestBuildWebhookRules_GeneratingPolicyWebhookNamesDoNotCollide(t *testing.T
 		nil,
 		[]engineapi.GenericPolicy{engineapi.NewNamespacedGeneratingPolicy(ngpol)},
 		expressionCache,
-		false,
 	)
-	require.NoError(t, err)
 
 	assert.Len(t, gpolWebhooks, 1)
 	assert.Len(t, ngpolWebhooks, 1)
@@ -1145,7 +1130,7 @@ func TestBuildWebhookRules_GeneratingPolicyMatchConditionsOnlyFilterCreate(t *te
 			gpol := makeGpol("gpol-optin", tt.syncEnabled, tt.expression)
 			expressionCache := NewExpressionCache()
 			expressionCache.AddPolicyExpressions(gpol.GetMatchConditions())
-			webhooks, err := buildWebhookRules(
+			webhooks := buildWebhookRules(
 				config.NewDefaultConfiguration(false),
 				"",
 				config.GeneratingPolicyWebhookName,
@@ -1154,9 +1139,7 @@ func TestBuildWebhookRules_GeneratingPolicyMatchConditionsOnlyFilterCreate(t *te
 				nil,
 				[]engineapi.GenericPolicy{engineapi.NewGeneratingPolicy(gpol)},
 				expressionCache,
-				false,
 			)
-			require.NoError(t, err)
 			assert.Len(t, webhooks, 1)
 			assert.Len(t, webhooks[0].MatchConditions, 1)
 			assert.Equal(t, "opt-in", webhooks[0].MatchConditions[0].Name)
@@ -1210,7 +1193,7 @@ func TestBuildWebhookRules_GeneratingPolicy_Autogen_TrailingComment(t *testing.T
 			}
 			expressionCache := NewExpressionCache()
 			expressionCache.AddPolicyExpressions(gpol.GetMatchConditions())
-			webhooks, err := buildWebhookRules(
+			webhooks := buildWebhookRules(
 				config.NewDefaultConfiguration(false),
 				"",
 				config.GeneratingPolicyWebhookName,
@@ -1219,9 +1202,7 @@ func TestBuildWebhookRules_GeneratingPolicy_Autogen_TrailingComment(t *testing.T
 				nil,
 				[]engineapi.GenericPolicy{engineapi.NewGeneratingPolicy(gpol)},
 				expressionCache,
-				false,
 			)
-			require.NoError(t, err)
 			assert.Len(t, webhooks, 1)
 			assert.NotEmpty(t, webhooks[0].MatchConditions)
 			for _, mc := range webhooks[0].MatchConditions {
@@ -1293,12 +1274,10 @@ func TestBuildWebhookRules_MutatingPolicyWebhookNamesDoNotCollide(t *testing.T) 
 	expressionCache := NewExpressionCache()
 	cfg := config.NewDefaultConfiguration(false)
 
-	mpolWebhooks, err := buildWebhookRules(cfg, "", config.MutatingPolicyWebhookName, "/mpol", 0, nil,
-		[]engineapi.GenericPolicy{engineapi.NewMutatingPolicy(mpol)}, expressionCache, false)
-	require.NoError(t, err)
-	nmpolWebhooks, err := buildWebhookRules(cfg, "", config.NamespacedMutatingPolicyWebhookName, "/nmpol", 0, nil,
-		[]engineapi.GenericPolicy{engineapi.NewNamespacedMutatingPolicy(nmpol)}, expressionCache, false)
-	require.NoError(t, err)
+	mpolWebhooks := buildWebhookRules(cfg, "", config.MutatingPolicyWebhookName, "/mpol", 0, nil,
+		[]engineapi.GenericPolicy{engineapi.NewMutatingPolicy(mpol)}, expressionCache)
+	nmpolWebhooks := buildWebhookRules(cfg, "", config.NamespacedMutatingPolicyWebhookName, "/nmpol", 0, nil,
+		[]engineapi.GenericPolicy{engineapi.NewNamespacedMutatingPolicy(nmpol)}, expressionCache)
 
 	assert.Len(t, mpolWebhooks, 1)
 	assert.Len(t, nmpolWebhooks, 1)
@@ -1389,15 +1368,13 @@ func TestBuildWebhookRules_MutatingPolicyBuiltInVersionPrecondition(t *testing.T
 
 			expressionCache := NewExpressionCache()
 			expressionCache.AddPolicyExpressions(mpol.Spec.MatchConditions)
-			webhooks, err := buildWebhookRules(
+			webhooks := buildWebhookRules(
 				config.NewDefaultConfiguration(false),
 				"", config.MutatingPolicyWebhookName, "/mpol",
 				0, nil,
 				[]engineapi.GenericPolicy{engineapi.NewMutatingPolicy(mpol)},
 				expressionCache,
-				false,
 			)
-			require.NoError(t, err)
 			require.Len(t, webhooks, 1)
 
 			var targetCondition string
@@ -1497,14 +1474,12 @@ func TestBuildWebhookRules_NamespacedPoliciesInDifferentNamespaces(t *testing.T)
 		Spec:       spec,
 	})
 
-	webhooks, err := buildWebhookRules(
+	webhooks := buildWebhookRules(
 		config.NewDefaultConfiguration(false),
 		"", config.NamespacedValidatingPolicyWebhookName, "/nvpol", 0, nil,
 		[]engineapi.GenericPolicy{teamA, teamB},
 		NewExpressionCache(),
-		false,
 	)
-	require.NoError(t, err)
 
 	assert.Len(t, webhooks, 2, "each namespaced policy needs its own webhook")
 	pinned := map[string]bool{}
@@ -1555,7 +1530,7 @@ func TestBuildWebhookRules_PoliciesWithDifferentSelectorsGetSeparateWebhooks(t *
 		engineapi.NewValidatingPolicy(newPolicy("policy-production", "production")),
 	}
 
-	webhooks, err := buildWebhookRules(
+	webhooks := buildWebhookRules(
 		config.NewDefaultConfiguration(false),
 		"",
 		config.ValidatingPolicyWebhookName,
@@ -1564,9 +1539,7 @@ func TestBuildWebhookRules_PoliciesWithDifferentSelectorsGetSeparateWebhooks(t *
 		nil,
 		policies,
 		NewExpressionCache(),
-		false,
 	)
-	require.NoError(t, err)
 
 	assert.Len(t, webhooks, 2, "policies with different selectors need their own webhook")
 	environments := make([]string, 0, len(webhooks))
@@ -1616,7 +1589,7 @@ func TestBuildWebhookRules_PoliciesSharingSelectorsShareAWebhook(t *testing.T) {
 		engineapi.NewValidatingPolicy(newPolicy("team-a", team)),
 	}
 
-	webhooks, err := buildWebhookRules(
+	webhooks := buildWebhookRules(
 		config.NewDefaultConfiguration(false),
 		"",
 		config.ValidatingPolicyWebhookName,
@@ -1625,9 +1598,7 @@ func TestBuildWebhookRules_PoliciesSharingSelectorsShareAWebhook(t *testing.T) {
 		nil,
 		policies,
 		NewExpressionCache(),
-		false,
 	)
-	require.NoError(t, err)
 
 	// three distinct selectors (none, production, payments) means three webhooks, not six.
 	assert.Len(t, webhooks, 3, "policies sharing a selector should share a webhook")
@@ -1669,7 +1640,7 @@ func TestBuildWebhookRules_NamespacedPoliciesInSameNamespaceShareAWebhook(t *tes
 		engineapi.NewNamespacedValidatingPolicy(newPolicy("policy-c", "team-b")),
 	}
 
-	webhooks, err := buildWebhookRules(
+	webhooks := buildWebhookRules(
 		config.NewDefaultConfiguration(false),
 		"",
 		config.NamespacedValidatingPolicyWebhookName,
@@ -1678,9 +1649,7 @@ func TestBuildWebhookRules_NamespacedPoliciesInSameNamespaceShareAWebhook(t *tes
 		nil,
 		policies,
 		NewExpressionCache(),
-		false,
 	)
-	require.NoError(t, err)
 
 	// two namespaces means two webhooks, not three
 	assert.Len(t, webhooks, 2, "policies in the same namespace should share a webhook")
@@ -1837,7 +1806,7 @@ func TestBuildWebhookRules_FineGrained_SharedCollisionTracking(t *testing.T) {
 
 	expressionCache := NewExpressionCache()
 	expressionCache.AddPolicyExpressions(vpol.GetMatchConditions())
-	webhooks, err := buildWebhookRules(
+	webhooks := buildWebhookRules(
 		config.NewDefaultConfiguration(false),
 		"",
 		config.ValidatingPolicyWebhookName,
@@ -1846,9 +1815,7 @@ func TestBuildWebhookRules_FineGrained_SharedCollisionTracking(t *testing.T) {
 		nil,
 		[]engineapi.GenericPolicy{engineapi.NewValidatingPolicy(vpol)},
 		expressionCache,
-		false,
 	)
-	require.NoError(t, err)
 
 	require.Len(t, webhooks, 1)
 	assert.NotEmpty(t, webhooks[0].MatchConditions)

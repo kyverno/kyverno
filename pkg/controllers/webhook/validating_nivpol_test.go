@@ -47,7 +47,7 @@ func TestBuildWebhookRulesFineGrainedNamespacedImagePolicyAutogen(t *testing.T) 
 	cache := NewExpressionCache()
 	cache.AddPolicyExpressions(policy.GetMatchConditions())
 
-	webhooks, err := buildWebhookRules(
+	webhooks := buildWebhookRules(
 		config.NewDefaultConfiguration(false),
 		"",
 		config.NamespacedImageValidatingPolicyValidateWebhookName,
@@ -56,9 +56,7 @@ func TestBuildWebhookRulesFineGrainedNamespacedImagePolicyAutogen(t *testing.T) 
 		nil,
 		[]engineapi.GenericPolicy{engineapi.NewNamespacedImageValidatingPolicy(policy)},
 		cache,
-		false,
 	)
-	require.NoError(t, err)
 
 	if !assert.Len(t, webhooks, 1) {
 		return

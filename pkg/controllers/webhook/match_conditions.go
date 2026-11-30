@@ -1,11 +1,13 @@
 package webhook
 
 import (
+	"fmt"
 	"strings"
 	"sync"
 
 	"github.com/google/cel-go/cel"
 	celast "github.com/google/cel-go/common/ast"
+	"github.com/kyverno/kyverno/pkg/cel/compiler"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 )
 
@@ -17,21 +19,7 @@ import (
 // access on it fails at evaluation time (e.g. "no such key: metadata").
 const namespaceObjectVarName = "namespaceObject"
 
-// maxMatchConditionsPerWebhook is the API server limit on the number of match
-// conditions a single webhook may carry.
 const maxMatchConditionsPerWebhook = 64
-
-// matchConditionBudget returns how many match condition slots the generated
-// conditions of a webhook may use. The controller appends the bootstrap exclusion
-// to Fail webhooks after the conditions are built, so its slot is reserved here;
-// without the reservation a webhook that fills the limit would be rejected by the
-// API server once the exclusion is added.
-func matchConditionBudget(excludeBootstrapResources bool, failurePolicy admissionregistrationv1.FailurePolicyType) int {
-	if excludeBootstrapResources && failurePolicy != admissionregistrationv1.Ignore {
-		return maxMatchConditionsPerWebhook - 1
-	}
-	return maxMatchConditionsPerWebhook
-}
 
 // webhookMatchConditions filters out match conditions that cannot be offloaded
 // to the API server because they reference variables the API server never
@@ -92,4 +80,44 @@ func referencesNamespaceObject(expression string) bool {
 		}
 	}))
 	return found
+}
+
+// foldMatchConditions keeps a webhook inside the API server limit by conjoining
+// overflowing conditions into consecutive chunks; the API server conjoins the
+// webhook's conditions anyway, so the result is equivalent. The trailing bootstrap
+// exclusion keeps its own slot, and a folded set that does not compile is an error.
+func foldMatchConditions(conditions []admissionregistrationv1.MatchCondition) ([]admissionregistrationv1.MatchCondition, error) {
+	if len(conditions) <= maxMatchConditionsPerWebhook {
+		return conditions, nil
+	}
+	remaining := conditions
+	var bootstrap []admissionregistrationv1.MatchCondition
+	if last := len(conditions) - 1; conditions[last].Name == bootstrapExclusionMatchConditionName {
+		remaining, bootstrap = conditions[:last], conditions[last:]
+	}
+	slots := maxMatchConditionsPerWebhook - len(bootstrap)
+	folded := make([]admissionregistrationv1.MatchCondition, 0, maxMatchConditionsPerWebhook)
+	for len(remaining) > 0 {
+		size := (len(remaining) + slots - 1) / slots
+		if size == 1 {
+			folded = append(folded, remaining[0])
+		} else {
+			// The newline ends a trailing // comment that would swallow the closing parenthesis.
+			expressions := make([]string, size)
+			for i, condition := range remaining[:size] {
+				expressions[i] = "(" + condition.Expression + "\n)"
+			}
+			folded = append(folded, admissionregistrationv1.MatchCondition{
+				Name:       remaining[0].Name,
+				Expression: strings.Join(expressions, " && "),
+			})
+		}
+		remaining = remaining[size:]
+		slots--
+	}
+	folded = append(folded, bootstrap...)
+	if errs := compiler.CompileMatchConditionsWithKubernetesEnv(folded, nil); len(errs) > 0 {
+		return nil, fmt.Errorf("folded match conditions are invalid: %w", errs.ToAggregate())
+	}
+	return folded, nil
 }
