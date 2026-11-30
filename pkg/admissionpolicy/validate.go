@@ -293,14 +293,14 @@ func processVAPWithClient(policy *admissionregistrationv1.ValidatingAdmissionPol
 				vapLogger.Error(err, "failed to validate resource with params for validatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
 				continue
 			}
-			er = engineResponse
+			er = appendBindingResult(er, engineResponse)
 		} else {
 			engineResponse, err := validateResource(policy, &bindings[i], resource, nil, namespace, a)
 			if err != nil {
 				vapLogger.Error(err, "failed to validate resource for validatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
 				continue
 			}
-			er = engineResponse
+			er = appendBindingResult(er, engineResponse)
 		}
 	}
 	return er, nil
@@ -309,6 +309,19 @@ func processVAPWithClient(policy *admissionregistrationv1.ValidatingAdmissionPol
 func processVAPWithoutClient(policy *admissionregistrationv1.ValidatingAdmissionPolicy, bindings []admissionregistrationv1.ValidatingAdmissionPolicyBinding, resource unstructured.Unstructured, namespace *corev1.Namespace, params []runtime.Object, a admission.Attributes, resPath string) (engineapi.EngineResponse, error) {
 	matcher := celmatching.NewMatcher()
 	er := engineapi.NewEngineResponse(resource, engineapi.NewValidatingAdmissionPolicy(policy), nil)
+
+	// the policy's matchConstraints apply before any binding, as in processVAPWithClient.
+	// a nil matchConstraints is left to the bindings, so CLI policies that omit it keep working.
+	if policy.Spec.MatchConstraints != nil {
+		isMatch, err := matcher.Match(&celmatching.MatchCriteria{Constraints: policy.Spec.MatchConstraints}, a, namespace)
+		if err != nil {
+			vapLogger.Error(err, "failed to match resource against validatingadmissionpolicy constraints", "policy", policy.GetName(), "resource", resPath)
+			return er, err
+		}
+		if !isMatch {
+			return er, nil
+		}
+	}
 
 	for i, binding := range bindings {
 		if binding.Spec.MatchResources != nil {
@@ -346,17 +359,28 @@ func processVAPWithoutClient(policy *admissionregistrationv1.ValidatingAdmission
 				vapLogger.Error(err, "failed to validate resource with params for validatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
 				continue
 			}
-			er = engineResponse
+			er = appendBindingResult(er, engineResponse)
 		} else {
 			engineResponse, err := validateResource(policy, &bindings[i], resource, nil, namespace, a)
 			if err != nil {
 				vapLogger.Error(err, "failed to validate resource for validatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
 				continue
 			}
-			er = engineResponse
+			er = appendBindingResult(er, engineResponse)
 		}
 	}
 	return er, nil
+}
+
+// appendBindingResult adds the rule responses of one binding to the policy's accumulated response.
+// The API server rejects a request if any binding denies it, so every binding's result is kept
+// instead of only the last one.
+func appendBindingResult(accumulated, binding engineapi.EngineResponse) engineapi.EngineResponse {
+	merged := accumulated.PolicyResponse
+	for _, rule := range binding.PolicyResponse.Rules {
+		merged.Add(rule.Stats(), rule)
+	}
+	return accumulated.WithPolicyResponse(merged)
 }
 
 func validateResource(
