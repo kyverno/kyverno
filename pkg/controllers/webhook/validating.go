@@ -100,9 +100,7 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 					webhook.Rules = append(webhook.Rules, rule)
 				}
 			} else {
-				for _, match := range p.GetMatchConstraints().ResourceRules {
-					webhook.Rules = append(webhook.Rules, match.RuleWithOperations)
-				}
+				webhook.Rules = appendRulesWithOperations(webhook.Rules, p.GetMatchConstraints().ResourceRules)
 			}
 			if vpol := policy.AsValidatingPolicyLike(); vpol != nil {
 				policies, err := vpolautogen.Autogen(vpol)
@@ -155,6 +153,10 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 				}
 			}
 
+			if len(webhook.Rules) == 0 {
+				// Nothing left to match (every resource rule had no operations).
+				continue
+			}
 			if p.GetMatchConstraints().MatchPolicy != nil && *p.GetMatchConstraints().MatchPolicy == admissionregistrationv1.Exact {
 				webhook.MatchPolicy = p.GetMatchConstraints().MatchPolicy
 			}
@@ -304,9 +306,7 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 					webhookRules = append(webhookRules, rule)
 				}
 			} else {
-				for _, match := range p.GetMatchConstraints().ResourceRules {
-					webhookRules = append(webhookRules, match.RuleWithOperations)
-				}
+				webhookRules = appendRulesWithOperations(webhookRules, p.GetMatchConstraints().ResourceRules)
 			}
 			if p.GetFailurePolicy(toggle.FromContext(context.TODO()).ForceFailurePolicyIgnore()) == admissionregistrationv1.Ignore {
 				webhookIgnore.Rules = append(webhookIgnore.Rules, webhookRules...)
@@ -322,6 +322,19 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 		}
 	}
 	return webhooks
+}
+
+// appendRulesWithOperations appends the policy's own resource rules, leaving out any rule with
+// no operations: such a rule matches no request, and the API server rejects a webhook rule with
+// an empty operations list, which would fail the whole webhook configuration update.
+func appendRulesWithOperations(rules []admissionregistrationv1.RuleWithOperations, resourceRules []admissionregistrationv1.NamedRuleWithOperations) []admissionregistrationv1.RuleWithOperations {
+	for _, match := range resourceRules {
+		if len(match.Operations) == 0 {
+			continue
+		}
+		rules = append(rules, match.RuleWithOperations)
+	}
+	return rules
 }
 
 // selectorGroup is a set of policies that resolve to the same namespace and object selectors and

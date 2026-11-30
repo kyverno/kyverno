@@ -1798,14 +1798,121 @@ func TestBuildWebhookRules_ResourceRuleWithoutOperations(t *testing.T) {
 					NewExpressionCache(),
 				)
 			})
-			// Autogen is skipped, so only the policy's own pod rule is registered.
+			// Autogen is skipped, and the policy's own rule has no operations, so it
+			// matches nothing: no webhook (the API server rejects empty operations).
+			assert.Empty(t, webhooks)
+		})
+	}
+}
+
+func TestBuildWebhookRules_SkipsResourceRulesWithoutOperations(t *testing.T) {
+	matchConstraints := func() *admissionregistrationv1.MatchResources {
+		return &admissionregistrationv1.MatchResources{
+			ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{
+				{
+					RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+						Rule: admissionregistrationv1.Rule{
+							APIGroups:   []string{""},
+							APIVersions: []string{"v1"},
+							Resources:   []string{"secrets"},
+						},
+					},
+				},
+				{
+					RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+						Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+						Rule: admissionregistrationv1.Rule{
+							APIGroups:   []string{""},
+							APIVersions: []string{"v1"},
+							Resources:   []string{"configmaps"},
+						},
+					},
+				},
+			},
+		}
+	}
+	tests := []struct {
+		name        string
+		webhookName string
+		path        string
+		policy      engineapi.GenericPolicy
+	}{
+		{
+			name:        "ValidatingPolicy",
+			webhookName: config.ValidatingPolicyWebhookName,
+			path:        "/vpol",
+			policy: engineapi.NewValidatingPolicy(&policiesv1beta1.ValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "vpol-mixed-operations"},
+				Spec: policiesv1beta1.ValidatingPolicySpec{
+					FailurePolicy:    ptr.To(admissionregistrationv1.Fail),
+					MatchConstraints: matchConstraints(),
+				},
+			}),
+		},
+		{
+			name:        "Fine-grained ValidatingPolicy",
+			webhookName: config.ValidatingPolicyWebhookName,
+			path:        "/vpol",
+			policy: engineapi.NewValidatingPolicy(&policiesv1beta1.ValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "vpol-mixed-operations"},
+				Spec: policiesv1beta1.ValidatingPolicySpec{
+					FailurePolicy:    ptr.To(admissionregistrationv1.Fail),
+					MatchConstraints: matchConstraints(),
+					WebhookConfiguration: &policiesv1beta1.WebhookConfiguration{
+						TimeoutSeconds: ptr.To[int32](10),
+					},
+				},
+			}),
+		},
+		{
+			name:        "ImageValidatingPolicy",
+			webhookName: config.ImageValidatingPolicyValidateWebhookName,
+			path:        "/ivpol/validate",
+			policy: engineapi.NewImageValidatingPolicy(&policiesv1beta1.ImageValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "ivpol-mixed-operations"},
+				Spec: policiesv1beta1.ImageValidatingPolicySpec{
+					FailurePolicy:    ptr.To(admissionregistrationv1.Fail),
+					MatchConstraints: matchConstraints(),
+				},
+			}),
+		},
+		{
+			name:        "Fine-grained ImageValidatingPolicy",
+			webhookName: config.ImageValidatingPolicyValidateWebhookName,
+			path:        "/ivpol/validate",
+			policy: engineapi.NewImageValidatingPolicy(&policiesv1beta1.ImageValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "ivpol-mixed-operations"},
+				Spec: policiesv1beta1.ImageValidatingPolicySpec{
+					FailurePolicy:    ptr.To(admissionregistrationv1.Fail),
+					MatchConstraints: matchConstraints(),
+					WebhookConfiguration: &policiesv1beta1.WebhookConfiguration{
+						TimeoutSeconds: ptr.To[int32](10),
+					},
+				},
+			}),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			webhooks := buildWebhookRules(
+				config.NewDefaultConfiguration(false),
+				"",
+				tt.webhookName,
+				tt.path,
+				0,
+				nil,
+				[]engineapi.GenericPolicy{tt.policy},
+				NewExpressionCache(),
+			)
+			// Only the configmaps rule, which has operations, is registered.
 			require.Len(t, webhooks, 1)
 			assert.Equal(t, []admissionregistrationv1.RuleWithOperations{
 				{
+					Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
 					Rule: admissionregistrationv1.Rule{
 						APIGroups:   []string{""},
 						APIVersions: []string{"v1"},
-						Resources:   []string{"pods"},
+						Resources:   []string{"configmaps"},
 					},
 				},
 			}, webhooks[0].Rules)
