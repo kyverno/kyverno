@@ -111,12 +111,38 @@ func autogenWebhookCases() []autogenWebhookCase {
 			})
 		},
 	}, {
+		name:      "NamespacedImageValidatingPolicy",
+		webhook:   config.NamespacedImageValidatingPolicyValidateWebhookName,
+		queryPath: "/nivpol/validate",
+		policy: func(fineGrained bool) engineapi.GenericPolicy {
+			return engineapi.NewNamespacedImageValidatingPolicy(&policiesv1beta1.NamespacedImageValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "verify-images"},
+				Spec: policiesv1beta1.ImageValidatingPolicySpec{
+					MatchConstraints: podMatchConstraints(),
+					MatchConditions:  fineGrainedConditions(fineGrained),
+				},
+			})
+		},
+	}, {
 		name:      "MutatingPolicy",
 		webhook:   config.MutatingPolicyWebhookName,
 		queryPath: "/mpol",
 		policy: func(fineGrained bool) engineapi.GenericPolicy {
 			return engineapi.NewMutatingPolicy(&policiesv1beta1.MutatingPolicy{
 				ObjectMeta: metav1.ObjectMeta{Name: "add-labels"},
+				Spec: policiesv1beta1.MutatingPolicySpec{
+					MatchConstraints: podMatchConstraints(),
+					MatchConditions:  fineGrainedConditions(fineGrained),
+				},
+			})
+		},
+	}, {
+		name:      "NamespacedMutatingPolicy",
+		webhook:   config.NamespacedMutatingPolicyWebhookName,
+		queryPath: "/nmpol",
+		policy: func(fineGrained bool) engineapi.GenericPolicy {
+			return engineapi.NewNamespacedMutatingPolicy(&policiesv1beta1.NamespacedMutatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "add-labels"},
 				Spec: policiesv1beta1.MutatingPolicySpec{
 					MatchConstraints: podMatchConstraints(),
 					MatchConditions:  fineGrainedConditions(fineGrained),
@@ -279,15 +305,56 @@ func TestRecorderForget(t *testing.T) {
 	ready, known := recorder.Ready("unknown")
 	assert.True(t, known, "a forgotten policy must be known, so its status gets WebhookConfigured=False")
 	assert.False(t, ready)
-	assert.Equal(t, "unknown", <-notify)
+	assert.Equal(t, "unknown", receive(notify))
 
 	recorder.Record("ready")
-	assert.Equal(t, "ready", <-notify)
+	assert.Equal(t, "ready", receive(notify))
 	recorder.Forget("ready")
 	ready, _ = recorder.Ready("ready")
 	assert.False(t, ready)
-	assert.Equal(t, "ready", <-notify)
+	assert.Equal(t, "ready", receive(notify))
 
 	recorder.Forget("ready")
 	assert.Empty(t, notify, "forgetting a policy that is already not configured must not notify again")
+}
+
+// Reset turns every key false without notifying. A degraded policy forgotten after a Reset must
+// still be notified, or its persisted status keeps saying WebhookConfigured=True.
+func TestRecorderForgetAfterReset(t *testing.T) {
+	t.Parallel()
+	notify := make(chan string, 4)
+	recorder := NewStateRecorder(notify)
+
+	recorder.Record("policy")
+	assert.Equal(t, "policy", receive(notify))
+	recorder.Reset()
+	assert.Empty(t, notify, "Reset does not notify")
+
+	recorder.Forget("policy")
+	assert.Equal(t, "policy", receive(notify), "the first Forget after a Reset must notify")
+	recorder.Forget("policy")
+	assert.Empty(t, notify, "a repeated Forget must not notify again")
+
+	recorder.Reset()
+	recorder.Forget("policy")
+	assert.Empty(t, notify, "a Reset of a key that was already not configured changes nothing")
+
+	recorder.Record("policy")
+	assert.Equal(t, "policy", receive(notify))
+	recorder.Reset()
+	recorder.Record("policy")
+	assert.Equal(t, "policy", receive(notify), "Record after a Reset still notifies")
+	recorder.Forget("policy")
+	assert.Equal(t, "policy", receive(notify))
+}
+
+// receive returns the next notification, or "" when none arrives, so a missing one fails the test
+// instead of hanging it.
+func receive(notify <-chan string) string {
+	select {
+	case key := <-notify:
+		return key
+	case <-time.After(time.Second):
+		return ""
+	}
 }

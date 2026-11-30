@@ -9,9 +9,6 @@ import (
 	"github.com/go-logr/logr"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	auth "github.com/kyverno/kyverno/pkg/auth/checker"
-	ivpolautogen "github.com/kyverno/kyverno/pkg/cel/policies/ivpol/autogen"
-	mpolautogen "github.com/kyverno/kyverno/pkg/cel/policies/mpol/autogen"
-	vpolautogen "github.com/kyverno/kyverno/pkg/cel/policies/vpol/autogen"
 	"github.com/kyverno/kyverno/pkg/client/clientset/versioned"
 	policiesv1beta1informers "github.com/kyverno/kyverno/pkg/client/informers/externalversions/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
@@ -385,10 +382,12 @@ func (c controller) reconcileConditions(ctx context.Context, policy engineapi.Ge
 // (built-in controllers and custom-CRD extraction targets alike) and returns each one's
 // match constraints, for the RBAC permission check in reconcileRBACPermissionsCondition.
 func (c controller) resolveMpolAutogenMatchConstraints(policy policiesv1beta1.MutatingPolicyLike) []*admissionregistrationv1.MatchResources {
-	rules, err := mpolautogen.Autogen(policy)
+	rules, err := mpolAutogenFn(policy)
 	if err != nil {
-		logger.V(4).Info("failed to compute autogen configs for RBAC permission check", "policy", policy.GetName(), "error", err)
-		return nil
+		// The status update keeps the previous configs on the same failure and the reports controller
+		// keeps scanning them, so check RBAC against those instead of dropping the autogen targets.
+		logger.V(4).Info("failed to compute autogen configs for RBAC permission check, using the previous ones", "policy", policy.GetName(), "error", err)
+		rules = policy.GetStatus().Autogen.Configs
 	}
 	return extractAutogenMatchConstraints(rules, func(cfg policiesv1beta1.MutatingPolicyAutogen) *admissionregistrationv1.MatchResources {
 		if cfg.Spec == nil {
@@ -401,10 +400,12 @@ func (c controller) resolveMpolAutogenMatchConstraints(policy policiesv1beta1.Mu
 // resolveVpolAutogenMatchConstraints is the ValidatingPolicy equivalent of
 // resolveMpolAutogenMatchConstraints.
 func (c controller) resolveVpolAutogenMatchConstraints(policy policiesv1beta1.ValidatingPolicyLike) []*admissionregistrationv1.MatchResources {
-	rules, err := vpolautogen.Autogen(policy)
+	rules, err := vpolAutogenFn(policy)
 	if err != nil {
-		logger.V(4).Info("failed to compute autogen configs for RBAC permission check", "policy", policy.GetName(), "error", err)
-		return nil
+		// The status update keeps the previous configs on the same failure and the reports controller
+		// keeps scanning them, so check RBAC against those instead of dropping the autogen targets.
+		logger.V(4).Info("failed to compute autogen configs for RBAC permission check, using the previous ones", "policy", policy.GetName(), "error", err)
+		rules = policy.GetStatus().Autogen.Configs
 	}
 	return extractAutogenMatchConstraints(rules, func(cfg policiesv1beta1.ValidatingPolicyAutogen) *admissionregistrationv1.MatchResources {
 		if cfg.Spec == nil {
@@ -417,10 +418,12 @@ func (c controller) resolveVpolAutogenMatchConstraints(policy policiesv1beta1.Va
 // resolveIvpolAutogenMatchConstraints is the ImageValidatingPolicy equivalent of
 // resolveMpolAutogenMatchConstraints.
 func (c controller) resolveIvpolAutogenMatchConstraints(policy policiesv1beta1.ImageValidatingPolicyLike) []*admissionregistrationv1.MatchResources {
-	rules, err := ivpolautogen.Autogen(policy)
+	rules, err := ivpolAutogenFn(policy)
 	if err != nil {
-		logger.V(4).Info("failed to compute autogen configs for RBAC permission check", "policy", policy.GetName(), "error", err)
-		return nil
+		// The status update keeps the previous configs on the same failure and the reports controller
+		// keeps scanning them, so check RBAC against those instead of dropping the autogen targets.
+		logger.V(4).Info("failed to compute autogen configs for RBAC permission check, using the previous ones", "policy", policy.GetName(), "error", err)
+		rules = policy.GetStatus().Autogen.Configs
 	}
 	return extractAutogenMatchConstraints(rules, func(cfg policiesv1beta1.ImageValidatingPolicyAutogen) *admissionregistrationv1.MatchResources {
 		if cfg.Spec == nil {

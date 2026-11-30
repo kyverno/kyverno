@@ -6,8 +6,11 @@ import (
 )
 
 type Recorder struct {
-	lock       sync.Mutex
-	data       map[string]bool
+	lock sync.Mutex
+	data map[string]bool
+	// unnotified holds the keys Reset turned false without notifying, so the status
+	// controller may still hold WebhookConfigured=True for them.
+	unnotified map[string]bool
 	notifyChan chan string
 }
 
@@ -22,6 +25,7 @@ type StateRecorder interface {
 func NewStateRecorder(notifyChan chan string) StateRecorder {
 	return &Recorder{
 		data:       make(map[string]bool),
+		unnotified: make(map[string]bool),
 		notifyChan: notifyChan,
 	}
 }
@@ -41,6 +45,7 @@ func (s *Recorder) Record(key string) {
 	s.lock.Lock()
 	ready, ok := s.data[key]
 	s.data[key] = true
+	delete(s.unnotified, key)
 	s.lock.Unlock()
 
 	if s.notifyChan != nil && (!ok || !ready) {
@@ -49,14 +54,18 @@ func (s *Recorder) Record(key string) {
 }
 
 // Forget records a policy as not configured, so the policy status controller reports
-// WebhookConfigured=False for it, including a policy that was never recorded before.
+// WebhookConfigured=False for it, including a policy that was never recorded before. It
+// notifies once per transition: repeated calls stay quiet, but a key that Reset turned false
+// without notifying is notified, since its persisted status may still say configured.
 func (s *Recorder) Forget(key string) {
 	s.lock.Lock()
 	ready, ok := s.data[key]
+	unnotified := s.unnotified[key]
 	s.data[key] = false
+	delete(s.unnotified, key)
 	s.lock.Unlock()
 
-	if s.notifyChan != nil && (!ok || ready) {
+	if s.notifyChan != nil && (!ok || ready || unnotified) {
 		s.notifyChan <- key
 	}
 }
@@ -64,7 +73,10 @@ func (s *Recorder) Forget(key string) {
 func (s *Recorder) Reset() {
 	s.lock.Lock()
 	defer s.lock.Unlock()
-	for d := range s.data {
+	for d, ready := range s.data {
+		if ready {
+			s.unnotified[d] = true
+		}
 		s.data[d] = false
 	}
 }
