@@ -117,6 +117,14 @@ func TestReconcileDeletesAdmissionPoliciesForPoliciesOwnedByOtherControllers(t *
 				assert.Equal(t, tt.wantDeleted, apierrors.IsNotFound(vapErr), "ValidatingAdmissionPolicy deleted")
 				assert.Equal(t, tt.wantDeleted, apierrors.IsNotFound(bindingErr), "binding deleted")
 			}
+			if isOwnedBy(vap, policyUID) {
+				assert.Equal(t, map[string]types.UID{
+					"validatingadmissionpolicies":       vap.UID,
+					"validatingadmissionpolicybindings": binding.UID,
+				}, deletePreconditions(t, client.Actions()), "each delete must be guarded by the cached object's UID")
+			} else {
+				assert.Empty(t, deletePreconditions(t, client.Actions()), "an object Kyverno didn't generate must not be deleted")
+			}
 			assert.Empty(t, statusUpdates(kyvernoClient.Actions()), "the controller must not write status on a policy it doesn't own")
 		})
 	}
@@ -145,8 +153,8 @@ func TestReconcileDeletesMutatingAdmissionPoliciesForPoliciesOwnedByOtherControl
 					EvaluationConfiguration: &policiesv1beta1.MutatingPolicyEvaluationConfiguration{Mode: "HTTP"},
 				},
 			}
-			mapol := &admissionregistrationv1.MutatingAdmissionPolicy{ObjectMeta: metav1.ObjectMeta{Name: "mpol-policy", OwnerReferences: tt.owners}}
-			binding := &admissionregistrationv1.MutatingAdmissionPolicyBinding{ObjectMeta: metav1.ObjectMeta{Name: "mpol-policy-binding", OwnerReferences: tt.owners}}
+			mapol := &admissionregistrationv1.MutatingAdmissionPolicy{ObjectMeta: metav1.ObjectMeta{Name: "mpol-policy", UID: "map-uid", OwnerReferences: tt.owners}}
+			binding := &admissionregistrationv1.MutatingAdmissionPolicyBinding{ObjectMeta: metav1.ObjectMeta{Name: "mpol-policy-binding", UID: "binding-uid", OwnerReferences: tt.owners}}
 			kyvernoClient := versionedfake.NewSimpleClientset(mpol)
 			client := kubefake.NewSimpleClientset(mapol, binding)
 			c := &controller{
@@ -162,9 +170,35 @@ func TestReconcileDeletesMutatingAdmissionPoliciesForPoliciesOwnedByOtherControl
 			_, bindingErr := client.AdmissionregistrationV1().MutatingAdmissionPolicyBindings().Get(ctx, binding.Name, metav1.GetOptions{})
 			assert.Equal(t, tt.wantDeleted, apierrors.IsNotFound(mapErr), "MutatingAdmissionPolicy deleted")
 			assert.Equal(t, tt.wantDeleted, apierrors.IsNotFound(bindingErr), "binding deleted")
+			if tt.wantDeleted {
+				assert.Equal(t, map[string]types.UID{
+					"mutatingadmissionpolicies":       mapol.UID,
+					"mutatingadmissionpolicybindings": binding.UID,
+				}, deletePreconditions(t, client.Actions()), "each delete must be guarded by the cached object's UID")
+			} else {
+				assert.Empty(t, deletePreconditions(t, client.Actions()), "an object Kyverno didn't generate must not be deleted")
+			}
 			assert.Empty(t, statusUpdates(kyvernoClient.Actions()), "the controller must not write status on a policy it doesn't own")
 		})
 	}
+}
+
+// deletePreconditions returns the UID precondition of each recorded delete, by resource. A delete
+// without a UID precondition fails the test, since it could remove a same-named replacement.
+func deletePreconditions(t *testing.T, actions []clienttesting.Action) map[string]types.UID {
+	t.Helper()
+	out := map[string]types.UID{}
+	for _, action := range actions {
+		del, ok := action.(clienttesting.DeleteAction)
+		if !ok {
+			continue
+		}
+		preconditions := del.GetDeleteOptions().Preconditions
+		require.NotNil(t, preconditions, "delete of %s has no preconditions", del.GetName())
+		require.NotNil(t, preconditions.UID, "delete of %s has no UID precondition", del.GetName())
+		out[del.GetResource().Resource] = *preconditions.UID
+	}
+	return out
 }
 
 func newIndexer(t *testing.T, objects ...any) cache.Indexer {
