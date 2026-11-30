@@ -186,6 +186,7 @@ func TestHandleVAPGeneration_ResourceRuleWithoutOperations(t *testing.T) {
 		name           string
 		disableAutogen bool
 		existingVAP    bool
+		laterRule      bool
 	}{{
 		name: "pod-controller autogen in the spec",
 	}, {
@@ -195,12 +196,25 @@ func TestHandleVAPGeneration_ResourceRuleWithoutOperations(t *testing.T) {
 		name:           "stale ValidatingAdmissionPolicy is removed",
 		disableAutogen: true,
 		existingVAP:    true,
+	}, {
+		name:           "a later resource rule has no operations",
+		disableAutogen: true,
+		laterRule:      true,
 	}}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
 			vpol := disallowPrivilegeEscalationVpol(nil)
-			vpol.Spec.MatchConstraints.ResourceRules[0].Operations = nil
+			if tt.laterRule {
+				// the first rule keeps its operations, only the second one has none
+				rules := vpol.Spec.MatchConstraints.ResourceRules
+				second := *rules[0].DeepCopy()
+				second.Operations = nil
+				second.Resources = []string{"pods/ephemeralcontainers"}
+				vpol.Spec.MatchConstraints.ResourceRules = append(rules, second)
+			} else {
+				vpol.Spec.MatchConstraints.ResourceRules[0].Operations = nil
+			}
 			if tt.disableAutogen {
 				vpol.Spec.AutogenConfiguration.PodControllers.Controllers = []string{}
 			}
