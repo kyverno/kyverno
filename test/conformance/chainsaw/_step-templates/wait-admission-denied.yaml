@@ -20,8 +20,9 @@ spec:
       content: |
         # Bound each request so a stalled API server or webhook can't use up the
         # whole script timeout, and stop retrying well before that timeout.
-        deadline=$((SECONDS + 45))
-        while [ "$SECONDS" -lt "$deadline" ]; do
+        # Chainsaw runs scripts with sh, so use date rather than bash's SECONDS.
+        deadline=$(($(date +%s) + 45))
+        while [ "$(date +%s)" -lt "$deadline" ]; do
           if ! out=$(kubectl create -f "$FILE" --dry-run=server --request-timeout=5s -o name 2>&1); then
             case "$out" in
               *"$MESSAGE"*) exit 0 ;;
