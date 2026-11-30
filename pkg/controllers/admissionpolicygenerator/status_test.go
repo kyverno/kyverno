@@ -314,26 +314,54 @@ func TestReconcileReturnsStatusConflictForRetry(t *testing.T) {
 
 // TestReconcileClearsStaleGeneratedStatus verifies that a MutatingPolicy still marked as generated,
 // for example after it changed owners and back and its MutatingAdmissionPolicy was deleted, has the
-// flag cleared when generation isn't enabled, so the webhook controller registers it again.
+// flag cleared when generation isn't enabled, so the webhook controller registers it again, and that
+// a conflicting status write is returned for retry.
 func TestReconcileClearsStaleGeneratedStatus(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
-	policy := &policiesv1beta1.MutatingPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "policy"},
-		Status:     policiesv1beta1.MutatingPolicyStatus{Generated: true},
-	}
-	client := versionedfake.NewSimpleClientset(policy)
-	c := &controller{
-		client:             kubefake.NewSimpleClientset(),
-		kyvernoClient:      client,
-		mpolLister:         policiesv1beta1listers.NewMutatingPolicyLister(newIndexer(t, policy)),
-		mapV1Lister:        admissionregistrationv1listers.NewMutatingAdmissionPolicyLister(newIndexer(t)),
-		mapbindingV1Lister: admissionregistrationv1listers.NewMutatingAdmissionPolicyBindingLister(newIndexer(t)),
-	}
+	for _, conflictFirst := range []bool{false, true} {
+		name := "status write succeeds"
+		if conflictFirst {
+			name = "status write conflict is retried"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			policy := &policiesv1beta1.MutatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "policy"},
+				Status:     policiesv1beta1.MutatingPolicyStatus{Generated: true},
+			}
+			client := versionedfake.NewSimpleClientset(policy)
+			conflict := conflictFirst
+			client.PrependReactor("update", "mutatingpolicies", func(clienttesting.Action) (bool, runtime.Object, error) {
+				if conflict {
+					conflict = false
+					return true, nil, apierrors.NewConflict(schema.GroupResource{
+						Group: "policies.kyverno.io", Resource: "mutatingpolicies",
+					}, policy.Name, nil)
+				}
+				return false, nil, nil
+			})
+			c := &controller{
+				client:             kubefake.NewSimpleClientset(),
+				kyvernoClient:      client,
+				mpolLister:         policiesv1beta1listers.NewMutatingPolicyLister(newIndexer(t, policy)),
+				mapV1Lister:        admissionregistrationv1listers.NewMutatingAdmissionPolicyLister(newIndexer(t)),
+				mapbindingV1Lister: admissionregistrationv1listers.NewMutatingAdmissionPolicyBindingLister(newIndexer(t)),
+			}
 
-	require.NoError(t, c.reconcile(ctx, logr.Discard(), "MutatingPolicy/policy", "", policy.Name))
-	updated, err := client.PoliciesV1beta1().MutatingPolicies().Get(ctx, policy.Name, metav1.GetOptions{})
-	require.NoError(t, err)
-	assert.False(t, updated.Status.Generated, "a stale generated flag must be cleared")
-	assert.Contains(t, updated.Status.GetConditionStatus().Message, "not enabled")
+			if conflictFirst {
+				err := c.reconcile(ctx, logr.Discard(), "MutatingPolicy/policy", "", policy.Name)
+				require.True(t, apierrors.IsConflict(err), "the workqueue must retry failed status writes")
+				stored, err := client.PoliciesV1beta1().MutatingPolicies().Get(ctx, policy.Name, metav1.GetOptions{})
+				require.NoError(t, err)
+				assert.True(t, stored.Status.Generated, "a failed status write must leave the flag unchanged")
+			}
+			require.NoError(t, c.reconcile(ctx, logr.Discard(), "MutatingPolicy/policy", "", policy.Name))
+			updated, err := client.PoliciesV1beta1().MutatingPolicies().Get(ctx, policy.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.False(t, updated.Status.Generated, "a stale generated flag must be cleared")
+			assert.Contains(t, updated.Status.GetConditionStatus().Message, "not enabled")
+			assert.True(t, policy.Status.Generated, "the informer object must not be modified")
+		})
+	}
 }
