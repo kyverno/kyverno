@@ -37,11 +37,10 @@ kind: AuthorizingPolicy
 metadata:
   name: deny-exec-outside-ops
 spec:
-  matchSubjects:                     # required, 1-8 terms, ORed
-    - matchExpressions:              # required, 1-8 requirements, ANDed
-        - key: groups                # user | groups | serviceAccount
-          operator: NotIn            # In | NotIn | Exists | DoesNotExist
-          values: ["ops"]
+  matchSubjects:                     # required, 1-16 requirements, ANDed
+    - key: groups                    # user | groups | serviceAccount
+      operator: NotIn                # In | NotIn | Exists | DoesNotExist
+      values: ["ops"]
   matchResources:                    # required
     resourceRules:                   # ORed
       - apiGroups: [""]
@@ -72,11 +71,17 @@ spec:
 | `serviceAccount` (`<namespace>/<name>`) | is a listed service account | is not a service account, or is not listed | is a service account | is not a service account |
 
 - `matchSubjects` is required. There is no implicit "everyone".
+- `matchSubjects` is a flat list of 1 to 16 requirements, and all of them must
+  match, as in label selector `matchExpressions`. For OR within one key, list
+  several values. For OR across keys, such as "service account `ci/deployer`
+  or group `ops`", write two policies: rules from all applying policies merge.
+  The list is bounded because kube-apiserver estimates the cost of the CRD
+  validation rules from the maximum list sizes.
 - The value `"*"` selects every value. It is valid only with `In` and as the
   only value. `user In ["*"]` selects every subject, including
   `system:anonymous`.
 - `groups NotIn [a, b]` matches only subjects in neither group.
-- The API module defines broad-selector warnings for a term that selects
+- The API module defines broad-selector warnings for a `matchSubjects` list that selects
   almost everyone (it has `user In ["*"]` or only negative requirements), a
   resource rule that uses `*` for resources, API groups, and verbs, and a
   non-resource rule with path `*` or `/*`. Kyverno does not surface these
@@ -303,7 +308,7 @@ released and has no conversion. Rewrite each manifest:
 
 | PR #15866 | `v1alpha1` |
 |---|---|
-| `subjects: [{kind: Group, name: g}]` | `matchSubjects: [{matchExpressions: [{key: groups, operator: In, values: [g]}]}]` |
+| `subjects: [{kind: Group, name: g}]` | `matchSubjects: [{key: groups, operator: In, values: [g]}]` |
 | `subjects: [{kind: User, name: u}]` | `key: user`, `values: [u]` |
 | `subjects: [{kind: ServiceAccount, namespace: n, name: s}]` | `key: serviceAccount`, `values: ["n/s"]` |
 | `subjects` omitted | `key: user`, `operator: In`, `values: ["*"]` (a broad selector) |
@@ -328,7 +333,7 @@ has six points. The maintainers have not yet confirmed these dispositions.
 
 | # | Feedback | Disposition |
 |---|---|---|
-| 1 | Label-selector-style subjects, explicit `*` instead of implicit match-all | **Implemented.** `matchSubjects` is required and uses `In`, `NotIn`, `Exists`, and `DoesNotExist` on `user`, `groups`, and `serviceAccount`, with an explicit `"*"`. Differences: requirements are grouped into ORed terms of ANDed requirements (a one-requirement term is the suggested form), single-value `In` and `NotIn` replace `Equals` and `NotEquals`, and broad-selector warnings exist in the API module but are not surfaced yet. Tests: `selectors_test.go` and the kyverno/api match tests. |
+| 1 | Label-selector-style subjects, explicit `*` instead of implicit match-all | **Implemented.** `matchSubjects` is required and uses `In`, `NotIn`, `Exists`, and `DoesNotExist` on `user`, `groups`, and `serviceAccount`, with an explicit `"*"`. Differences: requirements are ANDed rather than ORed, so you express OR across keys with two policies, single-value `In` and `NotIn` replace `Equals` and `NotEquals`, and broad-selector warnings exist in the API module but are not surfaced yet. Tests: `selectors_test.go` and the kyverno/api match tests. |
 | 2 | Top-level `matchResources` instead of nested `matchConstraints` | **Implemented.** |
 | 3 | Flat, unordered rules merged across policies, Deny, then NoOpinion, then Allow | **Implemented.** Rules use `name` instead of `id`, following the Kubernetes list-map convention. Tests: `TestNoFirstMatch`, `TestPermutationInvariance`. |
 | 4 | Hide request stages from authors; use CEL partial evaluation | **Implemented.** Authors write one expression; Kyverno partially evaluates it and returns self-contained conditions. Tests: `TestPhasedMatchesFullEvaluation`, `TestResidualsAreSelfContained`, and the Chainsaw suite. |
@@ -366,8 +371,8 @@ These capabilities are out of scope and are not provided:
 
 ## Open questions
 
-- Subject selector shape (terms versus a flat list) and the rule key name
-  (`name` versus `id`) need confirmation from Lucas and the maintainers.
+- ANDed rather than ORed `matchSubjects` requirements, and the rule key name
+  (`name` versus `id`), need confirmation from Lucas and the maintainers.
 - Condition type `policies.kyverno.io/cel` versus a future built-in
   `authorizer.kubernetes.io/cel`. Kubernetes `v0.38.0-beta.0` has no built-in
   evaluator for the latter.

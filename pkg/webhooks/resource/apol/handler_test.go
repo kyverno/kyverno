@@ -38,9 +38,7 @@ func ownerPolicy() *policiesv1alpha1.AuthorizingPolicy {
 	return &policiesv1alpha1.AuthorizingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "owner"},
 		Spec: policiesv1alpha1.AuthorizingPolicySpec{
-			MatchSubjects: []policiesv1alpha1.SubjectSelectorTerm{{
-				MatchExpressions: []policiesv1alpha1.SubjectSelectorRequirement{{Key: "groups", Operator: "In", Values: []string{"dev"}}},
-			}},
+			MatchSubjects: []policiesv1alpha1.SubjectSelectorRequirement{{Key: "groups", Operator: "In", Values: []string{"dev"}}},
 			MatchResources: policiesv1alpha1.AuthorizingMatchResources{
 				ResourceRules: []policiesv1alpha1.AuthorizingResourceRule{{
 					APIGroups: []string{""}, APIVersions: []string{"*"}, Resources: []string{"configmaps"}, Verbs: []string{"*"},

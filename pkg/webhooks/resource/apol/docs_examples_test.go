@@ -171,7 +171,7 @@ func TestDocsExamplePoliciesMatchCRD(t *testing.T) {
 		"kind":       "AuthorizingPolicy",
 		"metadata":   map[string]any{"name": "bad"},
 		"spec": map[string]any{
-			"matchSubjects":  []any{map[string]any{"matchExpressions": []any{map[string]any{"key": "user", "operator": "Exists"}}}},
+			"matchSubjects":  []any{map[string]any{"key": "user", "operator": "Exists"}},
 			"matchResources": map[string]any{},
 			"rules":          []any{map[string]any{"name": "r", "effect": "Deny", "expression": "true"}},
 		},

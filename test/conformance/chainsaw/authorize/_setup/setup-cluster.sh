@@ -122,8 +122,7 @@ metadata:
   name: setup-probe
 spec:
   matchSubjects:
-    - matchExpressions:
-        - {key: user, operator: In, values: ["chainsaw-setup-probe"]}
+    - {key: user, operator: In, values: ["chainsaw-setup-probe"]}
   matchResources:
     resourceRules:
       - {apiGroups: [""], apiVersions: ["*"], resources: ["configmaps"], verbs: ["list"], namespaces: ["default"]}

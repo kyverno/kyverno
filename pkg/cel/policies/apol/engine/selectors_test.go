@@ -14,15 +14,11 @@ func subjectReq(key policiesv1alpha1.SubjectSelectorKey, op policiesv1alpha1.Sub
 	return policiesv1alpha1.SubjectSelectorRequirement{Key: key, Operator: op, Values: values}
 }
 
-func term(reqs ...policiesv1alpha1.SubjectSelectorRequirement) policiesv1alpha1.SubjectSelectorTerm {
-	return policiesv1alpha1.SubjectSelectorTerm{MatchExpressions: reqs}
-}
-
 // denyAllFor returns a policy that unconditionally denies every request it
 // selects, so the decision is Deny exactly when the selectors match.
-func denyAllFor(terms []policiesv1alpha1.SubjectSelectorTerm, rules ...policiesv1alpha1.AuthorizingResourceRule) *policiesv1alpha1.AuthorizingPolicy {
+func denyAllFor(reqs []policiesv1alpha1.SubjectSelectorRequirement, rules ...policiesv1alpha1.AuthorizingResourceRule) *policiesv1alpha1.AuthorizingPolicy {
 	p := policy("sel", nil, rule("deny", denyE, "true"))
-	p.Spec.MatchSubjects = terms
+	p.Spec.MatchSubjects = reqs
 	if rules != nil {
 		p.Spec.MatchResources.ResourceRules = rules
 	}
@@ -50,46 +46,47 @@ func TestSubjectSelectorSemantics(t *testing.T) {
 		exists = policiesv1alpha1.SubjectSelectorOpExists
 		absent = policiesv1alpha1.SubjectSelectorOpDoesNotExist
 	)
-	terms := func(ts ...policiesv1alpha1.SubjectSelectorTerm) []policiesv1alpha1.SubjectSelectorTerm { return ts }
+	reqs := func(rs ...policiesv1alpha1.SubjectSelectorRequirement) []policiesv1alpha1.SubjectSelectorRequirement {
+		return rs
+	}
 	tests := []struct {
 		name    string
-		terms   []policiesv1alpha1.SubjectSelectorTerm
+		reqs    []policiesv1alpha1.SubjectSelectorRequirement
 		spec    *authorizationv1.SubjectAccessReviewSpec
 		matches bool
 	}{
 		// Multi-group negation. A per-group "any group is not listed" check would
 		// select these requests and deny the admin.
-		{"groups NotIn excludes a member of any listed group", terms(term(subjectReq(groups, notIn, "admins"))), subject("alice", "dev", "admins"), false},
-		{"groups NotIn excludes when listed group is last", terms(term(subjectReq(groups, notIn, "admins", "ops"))), subject("alice", "dev", "qa", "ops"), false},
-		{"groups NotIn selects when no group is listed", terms(term(subjectReq(groups, notIn, "admins", "ops"))), subject("alice", "dev", "qa"), true},
-		{"groups NotIn selects a subject with no groups", terms(term(subjectReq(groups, notIn, "admins"))), subject("alice"), true},
-		{"groups NotIn with no values never matches", terms(term(subjectReq(groups, notIn))), subject("alice", "dev"), false},
-		{"groups In matches any listed group", terms(term(subjectReq(groups, in, "ops", "dev"))), subject("alice", "qa", "dev"), true},
-		{"groups In does not match unlisted groups", terms(term(subjectReq(groups, in, "ops"))), subject("alice", "dev"), false},
-		{"groups In is case sensitive", terms(term(subjectReq(groups, in, "Dev"))), subject("alice", "dev"), false},
-		{"groups In wildcard needs at least one group", terms(term(subjectReq(groups, in, "*"))), subject("alice"), false},
-		{"groups In wildcard matches any group", terms(term(subjectReq(groups, in, "*"))), subject("alice", "x"), true},
-		{"groups Exists", terms(term(subjectReq(groups, exists))), subject("alice", "x"), true},
-		{"groups Exists without groups", terms(term(subjectReq(groups, exists))), subject("alice"), false},
-		{"groups DoesNotExist", terms(term(subjectReq(groups, absent))), subject("alice"), true},
-		{"groups DoesNotExist with groups", terms(term(subjectReq(groups, absent))), subject("alice", "x"), false},
-		{"user In", terms(term(subjectReq(user, in, "bob", "alice"))), subject("alice"), true},
-		{"user NotIn excludes listed user", terms(term(subjectReq(user, notIn, "alice"))), subject("alice", "dev"), false},
-		{"user NotIn selects other users", terms(term(subjectReq(user, notIn, "alice"))), subject("bob", "dev"), true},
-		{"user Exists is not a valid operator and never matches", terms(term(subjectReq(user, exists))), subject("alice"), false},
-		{"unknown key never matches", terms(term(subjectReq("uid", in, "*"))), subject("alice", "dev"), false},
-		{"serviceAccount In", terms(term(subjectReq(sa, in, "ns/builder"))), subject("system:serviceaccount:ns:builder"), true},
-		{"serviceAccount In does not match a user named like it", terms(term(subjectReq(sa, in, "ns/builder"))), subject("ns/builder"), false},
-		{"serviceAccount with missing name is not a service account", terms(term(subjectReq(sa, exists))), subject("system:serviceaccount:ns:"), false},
-		{"serviceAccount with extra colon is not a service account", terms(term(subjectReq(sa, exists))), subject("system:serviceaccount:ns:a:b"), false},
-		{"serviceAccount NotIn selects non service accounts", terms(term(subjectReq(sa, notIn, "ns/builder"))), subject("alice"), true},
-		{"serviceAccount NotIn excludes the listed account", terms(term(subjectReq(sa, notIn, "ns/builder"))), subject("system:serviceaccount:ns:builder"), false},
-		{"serviceAccount DoesNotExist", terms(term(subjectReq(sa, absent))), subject("alice"), true},
-		{"requirements in a term are ANDed", terms(term(subjectReq(groups, in, "dev"), subjectReq(user, notIn, "alice"))), subject("alice", "dev"), false},
-		{"requirements in a term all hold", terms(term(subjectReq(groups, in, "dev"), subjectReq(user, notIn, "alice"))), subject("bob", "dev"), true},
-		{"terms are ORed", terms(term(subjectReq(user, in, "bob")), term(subjectReq(groups, in, "dev"))), subject("alice", "dev"), true},
-		{"an empty term matches nothing", terms(term()), subject("alice", "dev"), false},
-		{"no terms match nothing", nil, subject("alice", "dev"), false},
+		{"groups NotIn excludes a member of any listed group", reqs(subjectReq(groups, notIn, "admins")), subject("alice", "dev", "admins"), false},
+		{"groups NotIn excludes when listed group is last", reqs(subjectReq(groups, notIn, "admins", "ops")), subject("alice", "dev", "qa", "ops"), false},
+		{"groups NotIn selects when no group is listed", reqs(subjectReq(groups, notIn, "admins", "ops")), subject("alice", "dev", "qa"), true},
+		{"groups NotIn selects a subject with no groups", reqs(subjectReq(groups, notIn, "admins")), subject("alice"), true},
+		{"groups NotIn with no values never matches", reqs(subjectReq(groups, notIn)), subject("alice", "dev"), false},
+		{"groups In matches any listed group", reqs(subjectReq(groups, in, "ops", "dev")), subject("alice", "qa", "dev"), true},
+		{"groups In does not match unlisted groups", reqs(subjectReq(groups, in, "ops")), subject("alice", "dev"), false},
+		{"groups In is case sensitive", reqs(subjectReq(groups, in, "Dev")), subject("alice", "dev"), false},
+		{"groups In wildcard needs at least one group", reqs(subjectReq(groups, in, "*")), subject("alice"), false},
+		{"groups In wildcard matches any group", reqs(subjectReq(groups, in, "*")), subject("alice", "x"), true},
+		{"groups Exists", reqs(subjectReq(groups, exists)), subject("alice", "x"), true},
+		{"groups Exists without groups", reqs(subjectReq(groups, exists)), subject("alice"), false},
+		{"groups DoesNotExist", reqs(subjectReq(groups, absent)), subject("alice"), true},
+		{"groups DoesNotExist with groups", reqs(subjectReq(groups, absent)), subject("alice", "x"), false},
+		{"user In", reqs(subjectReq(user, in, "bob", "alice")), subject("alice"), true},
+		{"user NotIn excludes listed user", reqs(subjectReq(user, notIn, "alice")), subject("alice", "dev"), false},
+		{"user NotIn selects other users", reqs(subjectReq(user, notIn, "alice")), subject("bob", "dev"), true},
+		{"user Exists is not a valid operator and never matches", reqs(subjectReq(user, exists)), subject("alice"), false},
+		{"unknown key never matches", reqs(subjectReq("uid", in, "*")), subject("alice", "dev"), false},
+		{"serviceAccount In", reqs(subjectReq(sa, in, "ns/builder")), subject("system:serviceaccount:ns:builder"), true},
+		{"serviceAccount In does not match a user named like it", reqs(subjectReq(sa, in, "ns/builder")), subject("ns/builder"), false},
+		{"serviceAccount with missing name is not a service account", reqs(subjectReq(sa, exists)), subject("system:serviceaccount:ns:"), false},
+		{"serviceAccount with extra colon is not a service account", reqs(subjectReq(sa, exists)), subject("system:serviceaccount:ns:a:b"), false},
+		{"serviceAccount NotIn selects non service accounts", reqs(subjectReq(sa, notIn, "ns/builder")), subject("alice"), true},
+		{"serviceAccount NotIn excludes the listed account", reqs(subjectReq(sa, notIn, "ns/builder")), subject("system:serviceaccount:ns:builder"), false},
+		{"serviceAccount DoesNotExist", reqs(subjectReq(sa, absent)), subject("alice"), true},
+		{"requirements are ANDed", reqs(subjectReq(groups, in, "dev"), subjectReq(user, notIn, "alice")), subject("alice", "dev"), false},
+		{"requirements all hold", reqs(subjectReq(groups, in, "dev"), subjectReq(user, notIn, "alice")), subject("bob", "dev"), true},
+		{"requirements on different keys are ANDed", reqs(subjectReq(user, in, "bob"), subjectReq(groups, in, "dev")), subject("alice", "dev"), false},
+		{"no requirements match nothing", nil, subject("alice", "dev"), false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -99,7 +96,7 @@ func TestSubjectSelectorSemantics(t *testing.T) {
 				want = typeDeny
 			}
 			for _, aware := range []bool{false, true} {
-				d := newEngine(t, denyAllFor(tt.terms)).Authorize(context.Background(), tt.spec, aware)
+				d := newEngine(t, denyAllFor(tt.reqs)).Authorize(context.Background(), tt.spec, aware)
 				require.Equal(t, want, d.Type, "aware=%v %+v", aware, d)
 			}
 		})
@@ -109,7 +106,7 @@ func TestSubjectSelectorSemantics(t *testing.T) {
 // TestResourceSelectorSemantics checks matchResources end to end through Authorize.
 func TestResourceSelectorSemantics(t *testing.T) {
 	t.Parallel()
-	dev := []policiesv1alpha1.SubjectSelectorTerm{term(subjectReq(policiesv1alpha1.SubjectSelectorKeyGroups, policiesv1alpha1.SubjectSelectorOpIn, "dev"))}
+	dev := []policiesv1alpha1.SubjectSelectorRequirement{subjectReq(policiesv1alpha1.SubjectSelectorKeyGroups, policiesv1alpha1.SubjectSelectorOpIn, "dev")}
 	rr := func(mod func(r *policiesv1alpha1.AuthorizingResourceRule)) policiesv1alpha1.AuthorizingResourceRule {
 		r := policiesv1alpha1.AuthorizingResourceRule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods"}, Verbs: []string{"*"}}
 		mod(&r)
@@ -222,7 +219,7 @@ func TestNoFirstMatch(t *testing.T) {
 func TestPolicyScopeIsolation(t *testing.T) {
 	t.Parallel()
 	allowDev := policy("allow-dev", nil, rule("a", allowE, "true"))
-	denyAdmins := denyAllFor([]policiesv1alpha1.SubjectSelectorTerm{term(subjectReq(policiesv1alpha1.SubjectSelectorKeyGroups, policiesv1alpha1.SubjectSelectorOpIn, "admins"))})
+	denyAdmins := denyAllFor([]policiesv1alpha1.SubjectSelectorRequirement{subjectReq(policiesv1alpha1.SubjectSelectorKeyGroups, policiesv1alpha1.SubjectSelectorOpIn, "admins")})
 	denyAdmins.Name = "deny-admins"
 	e := newEngine(t, allowDev, denyAdmins)
 	require.Equal(t, typeAllow, e.Authorize(context.Background(), sar("get", "dev"), false).Type)

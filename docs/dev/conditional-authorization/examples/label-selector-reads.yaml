@@ -7,10 +7,9 @@ metadata:
   name: team-a-selector-reads
 spec:
   matchSubjects:
-    - matchExpressions:
-        - key: groups
-          operator: In
-          values: ["team-a"]
+    - key: groups
+      operator: In
+      values: ["team-a"]
   matchResources:
     resourceRules:
       - apiGroups: [""]

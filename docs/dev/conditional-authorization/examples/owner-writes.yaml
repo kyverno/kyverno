@@ -6,10 +6,9 @@ metadata:
   name: owner-writes
 spec:
   matchSubjects:
-    - matchExpressions:
-        - key: groups
-          operator: In
-          values: ["dev"]
+    - key: groups
+      operator: In
+      values: ["dev"]
   matchResources:
     resourceRules:
       - apiGroups: [""]

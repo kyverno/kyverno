@@ -108,11 +108,10 @@ kind: AuthorizingPolicy
 metadata:
   name: owner-writes
 spec:
-  matchSubjects:                 # required; terms are ORed
-    - matchExpressions:          # requirements are ANDed
-        - key: groups
-          operator: In
-          values: ["dev"]
+  matchSubjects:                 # required; requirements are ANDed
+    - key: groups
+      operator: In
+      values: ["dev"]
   matchResources:                # required
     resourceRules:
       - apiGroups: [""]

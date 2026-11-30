@@ -7,10 +7,9 @@ metadata:
   name: chainsaw-a-allow
 spec:
   matchSubjects:
-    - matchExpressions:
-        - key: user
-          operator: In
-          values: ["chainsaw-mixed-user"]
+    - key: user
+      operator: In
+      values: ["chainsaw-mixed-user"]
   matchResources:
     resourceRules:
       - apiGroups: [""]
@@ -28,10 +27,9 @@ metadata:
   name: chainsaw-z-restrict
 spec:
   matchSubjects:
-    - matchExpressions:
-        - key: user
-          operator: In
-          values: ["chainsaw-mixed-user"]
+    - key: user
+      operator: In
+      values: ["chainsaw-mixed-user"]
   matchResources:
     resourceRules:
       - apiGroups: [""]

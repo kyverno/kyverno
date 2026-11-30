@@ -4,10 +4,9 @@ metadata:
   name: chainsaw-lifecycle
 spec:
   matchSubjects:
-    - matchExpressions:
-        - key: user
-          operator: In
-          values: ["chainsaw-ttl-user", "chainsaw-ttl-control"]
+    - key: user
+      operator: In
+      values: ["chainsaw-ttl-user", "chainsaw-ttl-control"]
   matchResources:
     resourceRules:
       - apiGroups: [""]

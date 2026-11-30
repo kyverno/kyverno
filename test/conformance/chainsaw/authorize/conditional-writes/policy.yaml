@@ -4,10 +4,9 @@ metadata:
   name: chainsaw-owner-writes
 spec:
   matchSubjects:
-    - matchExpressions:
-        - key: groups
-          operator: In
-          values: ["chainsaw-owners"]
+    - key: groups
+      operator: In
+      values: ["chainsaw-owners"]
   matchResources:
     resourceRules:
       - apiGroups: [""]

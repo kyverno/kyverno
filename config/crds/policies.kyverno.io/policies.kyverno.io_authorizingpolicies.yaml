@@ -188,89 +188,73 @@ spec:
               matchSubjects:
                 description: |-
                   MatchSubjects selects the subjects (users, groups, and service accounts) this policy applies to.
-                  The policy applies to a request when ANY term matches. Enrollment is explicit: an empty or
-                  omitted list is invalid. To select every subject, use a term with the requirement
-                  `{key: user, operator: In, values: ["*"]}`.
+                  The policy applies to a request when ALL requirements match. Enrollment is explicit: an empty
+                  or omitted list is invalid. To select every subject, use the requirement
+                  `{key: user, operator: In, values: ["*"]}`. To select subjects that match either of two
+                  requirements on different keys, write two policies: rules from all applicable policies merge.
                 items:
-                  description: SubjectSelectorTerm matches a subject when ALL of its
-                    requirements match.
+                  description: |-
+                    SubjectSelectorRequirement is a selector requirement over a subject attribute.
+
+                    Semantics by key:
+                      - user: In matches when the user name is in values; NotIn matches when it is not.
+                        Exists and DoesNotExist are invalid.
+                      - groups: In matches when the user is a member of ANY listed group; NotIn matches when the
+                        user is a member of NONE of the listed groups; Exists matches when the user has at least one
+                        group; DoesNotExist matches when the user has no groups.
+                      - serviceAccount: In matches a service account whose `<namespace>/<name>` is in values;
+                        NotIn matches a non-service-account user or a service account not in values; Exists matches
+                        any service account; DoesNotExist matches any user that is not a service account.
+
+                    The wildcard value "*" matches any value and is only valid as the single value of an In requirement.
+                    Matching is exact and case-sensitive.
                   properties:
-                    matchExpressions:
-                      description: MatchExpressions is a list of subject requirements
-                        that are ANDed.
+                    key:
+                      description: 'Key is the subject attribute: user, groups, or
+                        serviceAccount.'
+                      enum:
+                      - user
+                      - groups
+                      - serviceAccount
+                      type: string
+                    operator:
+                      description: Operator is one of In, NotIn, Exists, or DoesNotExist.
+                      enum:
+                      - In
+                      - NotIn
+                      - Exists
+                      - DoesNotExist
+                      type: string
+                    values:
+                      description: Values is the set of values for In and NotIn. It
+                        must be empty for Exists and DoesNotExist.
                       items:
-                        description: |-
-                          SubjectSelectorRequirement is a selector requirement over a subject attribute.
-
-                          Semantics by key:
-                            - user: In matches when the user name is in values; NotIn matches when it is not.
-                              Exists and DoesNotExist are invalid.
-                            - groups: In matches when the user is a member of ANY listed group; NotIn matches when the
-                              user is a member of NONE of the listed groups; Exists matches when the user has at least one
-                              group; DoesNotExist matches when the user has no groups.
-                            - serviceAccount: In matches a service account whose `<namespace>/<name>` is in values;
-                              NotIn matches a non-service-account user or a service account not in values; Exists matches
-                              any service account; DoesNotExist matches any user that is not a service account.
-
-                          The wildcard value "*" matches any value and is only valid as the single value of an In requirement.
-                          Matching is exact and case-sensitive.
-                        properties:
-                          key:
-                            description: 'Key is the subject attribute: user, groups,
-                              or serviceAccount.'
-                            enum:
-                            - user
-                            - groups
-                            - serviceAccount
-                            type: string
-                          operator:
-                            description: Operator is one of In, NotIn, Exists, or
-                              DoesNotExist.
-                            enum:
-                            - In
-                            - NotIn
-                            - Exists
-                            - DoesNotExist
-                            type: string
-                          values:
-                            description: Values is the set of values for In and NotIn.
-                              It must be empty for Exists and DoesNotExist.
-                            items:
-                              maxLength: 253
-                              minLength: 1
-                              type: string
-                            maxItems: 64
-                            type: array
-                            x-kubernetes-list-type: set
-                        required:
-                        - key
-                        - operator
-                        type: object
-                        x-kubernetes-validations:
-                        - message: values must be non-empty for In and NotIn, and
-                            empty for Exists and DoesNotExist
-                          rule: 'self.operator in [''In'', ''NotIn''] ? (has(self.values)
-                            && size(self.values) > 0) : (!has(self.values) || size(self.values)
-                            == 0)'
-                        - message: the user key supports only the In and NotIn operators
-                          rule: self.key != 'user' || self.operator in ['In', 'NotIn']
-                        - message: the wildcard value "*" is valid only as the single
-                            value of an In requirement
-                          rule: '!has(self.values) || !self.values.exists(v, v ==
-                            ''*'') || (self.operator == ''In'' && size(self.values)
-                            == 1)'
-                        - message: serviceAccount values must be "*" or of the form
-                            <namespace>/<name>
-                          rule: self.key != 'serviceAccount' || !has(self.values)
-                            || self.values.all(v, v == '*' || v.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'))
-                      maxItems: 8
-                      minItems: 1
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                      maxItems: 64
                       type: array
-                      x-kubernetes-list-type: atomic
+                      x-kubernetes-list-type: set
                   required:
-                  - matchExpressions
+                  - key
+                  - operator
                   type: object
-                maxItems: 8
+                  x-kubernetes-validations:
+                  - message: values must be non-empty for In and NotIn, and empty
+                      for Exists and DoesNotExist
+                    rule: 'self.operator in [''In'', ''NotIn''] ? (has(self.values)
+                      && size(self.values) > 0) : (!has(self.values) || size(self.values)
+                      == 0)'
+                  - message: the user key supports only the In and NotIn operators
+                    rule: self.key != 'user' || self.operator in ['In', 'NotIn']
+                  - message: the wildcard value "*" is valid only as the single value
+                      of an In requirement
+                    rule: '!has(self.values) || !self.values.exists(v, v == ''*'')
+                      || (self.operator == ''In'' && size(self.values) == 1)'
+                  - message: serviceAccount values must be "*" or of the form <namespace>/<name>
+                    rule: self.key != 'serviceAccount' || !has(self.values) || self.values.all(v,
+                      v == '*' || v.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'))
+                maxItems: 16
                 minItems: 1
                 type: array
                 x-kubernetes-list-type: atomic

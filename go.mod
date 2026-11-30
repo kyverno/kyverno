@@ -379,7 +379,7 @@ require (
 
 replace k8s.io/pod-security-admission => github.com/kyverno/pod-security-admission v0.0.0-20251031094455-46f20778634f
 
-replace github.com/kyverno/api => github.com/JimBugwadia/kyverno-api v0.0.0-20261113233427-16867b142281
+replace github.com/kyverno/api => github.com/JimBugwadia/kyverno-api v0.0.0-20261130033710-f5c67e0343af
 
 replace sigs.k8s.io/controller-runtime => sigs.k8s.io/controller-runtime v0.25.1-0.20261110104548-fd75b365f4ff
 

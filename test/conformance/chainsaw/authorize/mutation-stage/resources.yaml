@@ -37,10 +37,9 @@ metadata:
   name: chainsaw-mutation-stage
 spec:
   matchSubjects:
-    - matchExpressions:
-        - key: user
-          operator: In
-          values: ["chainsaw-mutation-user"]
+    - key: user
+      operator: In
+      values: ["chainsaw-mutation-user"]
   matchResources:
     resourceRules:
       - apiGroups: [""]

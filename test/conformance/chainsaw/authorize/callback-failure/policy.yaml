@@ -4,10 +4,9 @@ metadata:
   name: chainsaw-callback-failure
 spec:
   matchSubjects:
-    - matchExpressions:
-        - key: user
-          operator: In
-          values: ["chainsaw-cb-rejected", "chainsaw-cb-down", "chainsaw-cb-error"]
+    - key: user
+      operator: In
+      values: ["chainsaw-cb-rejected", "chainsaw-cb-down", "chainsaw-cb-error"]
   matchResources:
     resourceRules:
       - apiGroups: [""]
