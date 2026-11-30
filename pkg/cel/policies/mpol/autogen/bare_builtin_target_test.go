@@ -348,3 +348,104 @@ func TestAutogenFailedConversionLeavesSiblingRulesAlone(t *testing.T) {
 		assert.Equal(t, inputCopy, policy, "input policy must be unchanged")
 	})
 }
+
+// An ApplyConfiguration that builds an empty object applies nothing, so the
+// target's shape cannot change what it means. It must not demote a bare
+// built-in controller to extraction mode: mpol/engine skips mutation execution
+// for extraction-mode rules, which silently disabled the JSONPatch beside it.
+func TestAutogenBareBuiltInNoOpApplyConfigurationKeepsBuiltInTarget(t *testing.T) {
+	jsonPatch := `[JSONPatch{op: "add", path: "/metadata/labels/checked", value: "true"}]`
+	for _, tt := range []struct {
+		name       string
+		expression string
+		noOpFirst  bool
+	}{
+		{name: "empty constructor after the JSONPatch", expression: `Object{}`},
+		{name: "parenthesized empty constructor after the JSONPatch", expression: `(Object{})`},
+		{name: "spaced empty constructor before the JSONPatch", expression: `Object { }`, noOpFirst: true},
+		{name: "empty constructor with a comment after the JSONPatch", expression: "Object{\n  // nothing to patch\n}"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			noOp := admissionregistrationv1alpha1.Mutation{
+				ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: tt.expression},
+			}
+			patch := admissionregistrationv1alpha1.Mutation{
+				JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: jsonPatch},
+			}
+			mutations := []admissionregistrationv1alpha1.Mutation{patch, noOp}
+			if tt.noOpFirst {
+				mutations = []admissionregistrationv1alpha1.Mutation{noOp, patch}
+			}
+			policy := newMutatingPolicyForController([]string{"deployments"}, mutations)
+			inputCopy := policy.DeepCopy()
+
+			result, err := Autogen(policy)
+			require.NoError(t, err)
+			require.Contains(t, result, autogen.AutogenDefaults, "got refs %v", sets.List(sets.KeySet(result)))
+			assert.NotContains(t, result, ExtractionReplacementsRef, "a no-op ApplyConfiguration must not disable the built-in target")
+
+			generated := result[autogen.AutogenDefaults]
+			require.Len(t, generated.Spec.Mutations, 2)
+			patches := 0
+			for _, mutation := range generated.Spec.Mutations {
+				if mutation.JSONPatch != nil {
+					patches++
+					assert.Equal(t, jsonPatch, mutation.JSONPatch.Expression)
+					continue
+				}
+				require.NotNil(t, mutation.ApplyConfiguration)
+				assert.Equal(t, tt.expression, mutation.ApplyConfiguration.Expression,
+					"a no-op expression cannot be affected by the target shape, so it is left as written")
+			}
+			assert.Equal(t, 1, patches, "the JSONPatch must survive the conversion")
+
+			assert.Equal(t, inputCopy, policy, "input policy must be unchanged")
+		})
+	}
+}
+
+// convertPodToTemplate reports why a target has to fall back, so the demotion is
+// logged instead of silently dropping workload coverage, and reports no reason
+// when a no-op mutation was the only unusual shape.
+func TestConvertPodToTemplateFallbackReason(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		expression string
+		wantReason bool
+	}{
+		{name: "convertible mutation", expression: `Object{spec: Object.spec{containers: []}}`},
+		{name: "no-op mutation", expression: `Object{}`},
+		{name: "parenthesized no-op mutation", expression: `(Object{})`},
+		{name: "unsupported mutation", expression: `variables.podPatch`, wantReason: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			spec := &policiesv1beta1.MutatingPolicySpec{
+				Mutations: []admissionregistrationv1alpha1.Mutation{{
+					ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: tt.expression},
+				}},
+			}
+			reason, ok := convertPodToTemplate(spec, autogen.AutogenDefaults, false)
+			assert.Equal(t, !tt.wantReason, ok)
+			if tt.wantReason {
+				assert.NotEmpty(t, reason, "a fallback must carry a reason for the author")
+			} else {
+				assert.Empty(t, reason)
+			}
+		})
+	}
+}
+
+// A no-op mutation on its own keeps the built-in rule as well, and the no-op
+// expression is left untouched: wrapping it would construct an empty pod
+// template and change what the mutation means.
+func TestAutogenBareBuiltInNoOpOnlyKeepsBuiltInTarget(t *testing.T) {
+	policy := newMutatingPolicyForController([]string{"deployments"}, []admissionregistrationv1alpha1.Mutation{{
+		ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `(Object{})`},
+	}})
+
+	result, err := Autogen(policy)
+	require.NoError(t, err)
+	require.Contains(t, result, autogen.AutogenDefaults)
+	assert.NotContains(t, result, ExtractionReplacementsRef)
+	assert.Equal(t, `(Object{})`, result[autogen.AutogenDefaults].Spec.Mutations[0].ApplyConfiguration.Expression)
+}

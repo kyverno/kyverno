@@ -2,6 +2,7 @@ package autogen
 
 import (
 	"cmp"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/cel/autogen"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/klog/v2"
 )
 
 // ExtractionReplacementsRef re-exports autogen.ExtractionReplacementsRef so
@@ -59,19 +61,24 @@ func generateRuleForControllers(spec *policiesv1beta1.MutatingPolicySpec, config
 		// (e.g. "deployments.v1.apps") to that built-in config.
 		remapped := autogen.ConfigsMap[name] == nil
 		generated := spec.DeepCopy()
-		if config.ReplacementsRef != autogen.ExtractionReplacementsRef &&
-			!convertPodToTemplate(generated, config.ReplacementsRef, remapped) {
-			// Not every mutation can be rewritten to the pod template safely,
-			// and convertPodToTemplate rewrites variables and match conditions
-			// in place before it reaches the mutation it cannot convert. A
-			// failed conversion is therefore all-or-nothing: discard the
-			// partially rewritten copy and fall back to extraction mode.
-			// Falling back to extraction mode prevents unrewritten Pod-shaped
-			// mutations and match conditions from being emitted against the
-			// workload root, and mpol/engine skips extraction-mode mutation
-			// safely.
-			generated = spec.DeepCopy()
-			config = &autogen.Config{Target: config.Target, ReplacementsRef: autogen.ExtractionReplacementsRef}
+		if config.ReplacementsRef != autogen.ExtractionReplacementsRef {
+			if reason, ok := convertPodToTemplate(generated, config.ReplacementsRef, remapped); !ok {
+				// Not every mutation can be rewritten to the pod template
+				// safely, and convertPodToTemplate rewrites variables and match
+				// conditions in place before it reaches the mutation it cannot
+				// convert. A failed conversion is therefore all-or-nothing:
+				// discard the partially rewritten copy and fall back to
+				// extraction mode, which prevents unrewritten Pod-shaped
+				// mutations and match conditions from being emitted against the
+				// workload root. mpol/engine skips extraction-mode mutation
+				// execution safely, so the target keeps working only for the
+				// other rules. That loss of workload coverage is reported here
+				// instead of being silent; a no-op mutation never causes it.
+				klog.InfoS("mutating autogen: workload target falls back to extraction mode, where the policy's mutations are not applied",
+					"controller", name, "reason", reason)
+				generated = spec.DeepCopy()
+				config = &autogen.Config{Target: config.Target, ReplacementsRef: autogen.ExtractionReplacementsRef}
+			}
 		}
 		mapping[config.ReplacementsRef] = append(mapping[config.ReplacementsRef], config.Target)
 		specs[config.ReplacementsRef] = generated
@@ -127,8 +134,9 @@ func generateRuleForControllers(spec *policiesv1beta1.MutatingPolicySpec, config
 //
 // A false result is all-or-nothing: the caller discards the spec this function
 // rewrote, so a target is either fully converted or falls back to extraction
-// mode with its original spec intact.
-func convertPodToTemplate(spec *policiesv1beta1.MutatingPolicySpec, config string, remappedToBuiltIn bool) bool {
+// mode with its original spec intact. The returned reason explains the
+// fallback and is empty on success.
+func convertPodToTemplate(spec *policiesv1beta1.MutatingPolicySpec, config string, remappedToBuiltIn bool) (string, bool) {
 	for i := range spec.Variables {
 		if spec.Variables[i].Expression != "" {
 			expression := autogen.ApplyMutatingCEL([]byte(spec.Variables[i].Expression), config)
@@ -150,24 +158,35 @@ func convertPodToTemplate(spec *policiesv1beta1.MutatingPolicySpec, config strin
 		mutation := &spec.Mutations[i]
 		if mutation.JSONPatch != nil {
 			if remappedToBuiltIn {
-				return false
+				return "JSONPatch pointers are not rewritten for the pod template", false
 			}
 			continue
 		}
 		if mutation.ApplyConfiguration != nil && mutation.ApplyConfiguration.Expression != "" {
+			// An empty object applies nothing, so the target's shape cannot
+			// change what it means: it needs no rewriting and must not cost the
+			// target its built-in rule. Treating it as unconvertible used to
+			// demote the whole target to extraction mode, where the engine skips
+			// mutations, and a JSONPatch sibling silently stopped applying to
+			// the workload.
+			if isNoOpPodObject(mutation.ApplyConfiguration.Expression) {
+				continue
+			}
 			convertedExpr, ok := convertPodToTemplateExpression(mutation.ApplyConfiguration.Expression, config)
 			if !ok {
-				return false
+				return fmt.Sprintf("mutation %d cannot be rewritten to the pod template", i), false
 			}
 			mutation.ApplyConfiguration.Expression = convertedExpr
 		}
 	}
-	return true
+	return "", true
 }
 
 // convertPodToTemplateExpression converts pod mutation expressions to template
 // expressions, reporting false when the expression's shape cannot be rewritten
-// to the template without guessing.
+// to the template without guessing. Semantically empty constructors such as
+// Object{} and (Object{}) never reach it: convertPodToTemplate recognises them
+// as no-ops first, since they apply nothing and need no rewriting.
 //
 // Supported shapes are the ones whose result is a pod object constructor: a
 // bare Object{...} (optionally followed by comments), and a top-level
@@ -179,6 +198,74 @@ func convertPodToTemplate(spec *policiesv1beta1.MutatingPolicySpec, config strin
 func convertPodToTemplateExpression(expression string, config string) (string, bool) {
 	converted := string(autogen.ApplyMutatingCEL([]byte(expression), config))
 	return wrapPodTemplateExpression(converted, config)
+}
+
+// isNoOpPodObject reports whether expression builds an empty object, which
+// applies nothing to any target. Redundant parentheses and CEL comments are
+// allowed, so Object{}, Object { }, (Object{}) and Object{ /* nothing */ } are
+// all no-ops, while an Object with any field is not.
+func isNoOpPodObject(expression string) bool {
+	trimmed := strings.TrimSpace(expression)
+	for strings.HasPrefix(trimmed, "(") {
+		end, ok := matchClosingDelimiter(trimmed, 0)
+		if !ok || end != len(trimmed)-1 {
+			return false
+		}
+		trimmed = strings.TrimSpace(trimmed[1:end])
+	}
+	rest, ok := strings.CutPrefix(trimmed, "Object")
+	if !ok {
+		return false
+	}
+	content, ok := strings.CutPrefix(strings.TrimLeft(rest, " \t\r\n"), "{")
+	if !ok {
+		return false
+	}
+	end, ok := autogen.ScanBalancedBraces(content)
+	if !ok {
+		return false
+	}
+	return isCommentOrWhitespace(content[:end]) && isCommentOrWhitespace(content[end+1:])
+}
+
+// matchClosingDelimiter returns the index of the bracket closing the one at
+// open, skipping CEL string literals and comments and counting every bracket
+// kind, so a bracket inside a constructor body cannot close the outer one early.
+func matchClosingDelimiter(expression string, open int) (int, bool) {
+	depth := 0
+	for i := open; i < len(expression); {
+		if next, ok := skipCELLiteral(expression, i); ok {
+			i = next
+			continue
+		}
+		if strings.HasPrefix(expression[i:], "//") {
+			newline := strings.IndexByte(expression[i:], '\n')
+			if newline < 0 {
+				return 0, false
+			}
+			i += newline + 1
+			continue
+		}
+		if strings.HasPrefix(expression[i:], "/*") {
+			end := strings.Index(expression[i:], "*/")
+			if end < 0 {
+				return 0, false
+			}
+			i += end + 2
+			continue
+		}
+		switch expression[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			depth--
+			if depth == 0 {
+				return i, true
+			}
+		}
+		i++
+	}
+	return 0, false
 }
 
 // wrapPodTemplateExpression wraps every supported branch of expression in the

@@ -592,3 +592,98 @@ func TestEvaluateAutogenDescendantMetadataConstructor(t *testing.T) {
 		})
 	}
 }
+
+// TestEvaluateAutogenKeepsJSONPatchBesideNoOpApplyConfiguration compiles and
+// applies the rule autogen generates for a bare built-in Deployment whose
+// mutations are a JSONPatch followed by a no-op ApplyConfiguration. The no-op
+// must not push the target into extraction mode, where the engine skips
+// mutations: the JSONPatch has to keep labelling the Deployment.
+func TestEvaluateAutogenKeepsJSONPatchBesideNoOpApplyConfiguration(t *testing.T) {
+	ctx := context.TODO()
+	jsonPatch := `[JSONPatch{op: "add", path: "/metadata/labels/checked", value: "true"}]`
+
+	for _, tt := range []struct {
+		name       string
+		expression string
+	}{
+		{name: "empty constructor", expression: `Object{}`},
+		{name: "parenthesized empty constructor", expression: `(Object{})`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			policy := &v1beta1.MutatingPolicy{
+				Spec: v1beta1.MutatingPolicySpec{
+					MatchConstraints: &admissionregistrationv1.MatchResources{
+						ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+							RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+								Rule: admissionregistrationv1.Rule{
+									APIGroups:   []string{""},
+									APIVersions: []string{"v1"},
+									Resources:   []string{"pods"},
+								},
+								Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+							},
+						}},
+					},
+					Mutations: []admissionregistrationv1alpha1.Mutation{
+						{
+							PatchType: admissionregistrationv1alpha1.PatchTypeJSONPatch,
+							JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: jsonPatch},
+						},
+						{
+							PatchType:          admissionregistrationv1alpha1.PatchTypeApplyConfiguration,
+							ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: tt.expression},
+						},
+					},
+					AutogenConfiguration: &v1beta1.MutatingPolicyAutogenConfiguration{
+						PodControllers: &v1beta1.PodControllersGenerationConfiguration{Controllers: []string{"deployments"}},
+					},
+				},
+			}
+
+			generated, err := mpolautogen.Autogen(policy)
+			require.NoError(t, err)
+			require.NotContains(t, generated, autogen.ExtractionReplacementsRef,
+				"a no-op mutation must not demote the target to extraction mode")
+			rule, ok := generated[autogen.AutogenDefaults]
+			require.True(t, ok)
+			require.Len(t, rule.Spec.Mutations, 2)
+
+			compiled, errs := NewCompiler().Compile(&v1beta1.MutatingPolicy{Spec: v1beta1.MutatingPolicySpec{
+				Mutations: rule.Spec.Mutations,
+			}}, nil)
+			require.Empty(t, errs)
+
+			res := compiled.Evaluate(ctx, &typedAttributes{
+				obj: &unstructured.Unstructured{Object: map[string]any{
+					"apiVersion": "apps/v1",
+					"kind":       "Deployment",
+					"metadata": map[string]any{
+						"name":      "nginx",
+						"namespace": "default",
+						"labels":    map[string]any{"app": "nginx"},
+					},
+					"spec": map[string]any{
+						"template": map[string]any{
+							"metadata": map[string]any{},
+							"spec":     map[string]any{"containers": []any{}},
+						},
+					},
+				}},
+				gvr:  schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"},
+				kind: schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "Deployment"},
+			}, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}}, admissionv1.AdmissionRequest{}, &fakeTCM{}, nil, &libs.FakeContextProvider{})
+			require.NotNil(t, res)
+			require.NoError(t, res.Error)
+
+			patched := res.PatchedResource
+			require.NotNil(t, patched)
+			labels, found, err := unstructured.NestedStringMap(patched.Object, "metadata", "labels")
+			require.NoError(t, err)
+			require.True(t, found, "expected the Deployment labels to be patched: %v", patched.Object)
+			assert.Equal(t, "true", labels["checked"])
+
+			_, templateLabels, _ := unstructured.NestedStringMap(patched.Object, "spec", "template", "metadata", "labels")
+			assert.False(t, templateLabels, "the no-op ApplyConfiguration must not patch the pod template")
+		})
+	}
+}
