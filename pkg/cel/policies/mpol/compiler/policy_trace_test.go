@@ -463,6 +463,31 @@ func TestEvaluate_VariablesRefreshedBetweenMutations(t *testing.T) {
 	assert.Equal(t, map[string]string{"first": "set", "second": "set"}, res.PatchedResource.GetLabels())
 }
 
+// A variable whose field a mutation removed must fail on the next read, not return the old value.
+func TestEvaluate_VariableOfRemovedFieldErrors(t *testing.T) {
+	jsonPatch := func(expression string) admissionregistrationv1alpha1.Mutation {
+		return admissionregistrationv1alpha1.Mutation{
+			PatchType: admissionregistrationv1alpha1.PatchTypeJSONPatch,
+			JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: expression},
+		}
+	}
+	readTeam := `[JSONPatch{op: "add", path: "/metadata/annotations", value: {"owner": variables.team}}]`
+	policy := buildMutationTracePolicy(
+		jsonPatch(readTeam),
+		jsonPatch(`[JSONPatch{op: "remove", path: "/metadata/labels/team"}]`),
+		jsonPatch(readTeam),
+	)
+	policy.Spec.Variables = []admissionregistrationv1.Variable{{
+		Name:       "team",
+		Expression: "object.metadata.labels.team",
+	}}
+
+	res := compileMutAndEvaluate(t, false, policy, podObject("prod", map[string]any{"team": "platform"}))
+	require.NotNil(t, res)
+	require.ErrorContains(t, res.Error, "no such key: team")
+	assert.Nil(t, res.PatchedResource)
+}
+
 // TestEvaluateTarget_TracingRecordsTargetMatchConditions: EvaluateTarget checks the policy's
 // targetMatchConditions, not its matchConditions, so its trace must come from the target
 // conditions. The two sets have different names here, so a trace taken from the wrong slice shows
