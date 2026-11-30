@@ -178,6 +178,60 @@ func TestHandleVAPGeneration_PodControllerAutogen(t *testing.T) {
 	}
 }
 
+// TestHandleVAPGeneration_ResourceRuleWithoutOperations checks that no ValidatingAdmissionPolicy
+// is generated, and a stale one is removed, when a resource rule has no operations: the API
+// server would reject it, and no pod-controller rules are generated for such a policy either.
+func TestHandleVAPGeneration_ResourceRuleWithoutOperations(t *testing.T) {
+	tests := []struct {
+		name           string
+		disableAutogen bool
+		existingVAP    bool
+	}{{
+		name: "pod-controller autogen in the spec",
+	}, {
+		name:           "autogen turned off",
+		disableAutogen: true,
+	}, {
+		name:           "stale ValidatingAdmissionPolicy is removed",
+		disableAutogen: true,
+		existingVAP:    true,
+	}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			vpol := disallowPrivilegeEscalationVpol(nil)
+			vpol.Spec.MatchConstraints.ResourceRules[0].Operations = nil
+			if tt.disableAutogen {
+				vpol.Spec.AutogenConfiguration.PodControllers.Controllers = []string{}
+			}
+			var existingKubeObjects []runtime.Object
+			if tt.existingVAP {
+				vpol.Status.Generated = true
+				existingKubeObjects = append(existingKubeObjects,
+					&admissionregistrationv1.ValidatingAdmissionPolicy{
+						ObjectMeta: metav1.ObjectMeta{Name: "vpol-" + vpol.Name},
+					},
+					&admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+						ObjectMeta: metav1.ObjectMeta{Name: "vpol-" + vpol.Name + "-binding"},
+					},
+				)
+			}
+			c, kubeClient, kyvernoClient := newVAPTestController(t, vpol, existingKubeObjects...)
+
+			require.NoError(t, c.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(vpol)))
+
+			_, vapErr := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, "vpol-disallow-privilege-escalation", metav1.GetOptions{})
+			_, bindingErr := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, "vpol-disallow-privilege-escalation-binding", metav1.GetOptions{})
+			updated, err := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, "disallow-privilege-escalation", metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.True(t, apierrors.IsNotFound(vapErr), "no ValidatingAdmissionPolicy expected: got err=%v", vapErr)
+			assert.True(t, apierrors.IsNotFound(bindingErr), "no ValidatingAdmissionPolicyBinding expected: got err=%v", bindingErr)
+			assert.False(t, updated.Status.Generated)
+			assert.Equal(t, "skip generating ValidatingAdmissionPolicy: a resource rule has no operations.", updated.Status.GetConditionStatus().Message)
+		})
+	}
+}
+
 // TestReconcile_ValidatingPolicy_PerPolicyVAPGeneration verifies that when the global
 // --generateValidatingAdmissionPolicy toggle is disabled, ValidatingPolicy resources
 // that explicitly enable VAP generation via their spec are still reconciled and have their native
