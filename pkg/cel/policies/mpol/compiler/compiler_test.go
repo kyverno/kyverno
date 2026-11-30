@@ -980,8 +980,6 @@ func TestEvaluateAutogenOptionalSelectorSharedVariable(t *testing.T) {
 	assert.Equal(t, "dev", templateLabels["team"])
 }
 
-
-
 // TestEvaluateAutogenSharedDependencyChain verifies that shared variable
 // chains (meta -> alias1 -> alias2) are duplicated consistently so JSONPatch
 // keeps pod-shaped types and ApplyConfiguration gets template-qualified types.
@@ -1100,6 +1098,39 @@ func TestEvaluateAutogenIndirectVariableAccess(t *testing.T) {
 				{
 					PatchType:          admissionregistrationv1alpha1.PatchTypeApplyConfiguration,
 					ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `Object{metadata: (variables).podMetadata}`},
+				},
+			},
+			[]admissionregistrationv1.Variable{{
+				Name:       "podMetadata",
+				Expression: `Object.metadata{labels: {'team': 'dev'}}`,
+			}},
+		)
+
+		rule := autogenDeploymentRule(t, policy)
+		res := evaluateAutogenRule(t, rule)
+		require.NoError(t, res.Error)
+		patchedLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "metadata", "labels", "metadata", "labels")
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.Equal(t, "dev", patchedLabels["team"])
+		templateLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.Equal(t, "dev", templateLabels["team"])
+	})
+
+	t.Run("shared dyn(variables) raw and escaped index access", func(t *testing.T) {
+		policy := autogenDeploymentPolicy(
+			[]admissionregistrationv1alpha1.Mutation{
+				{
+					PatchType: admissionregistrationv1alpha1.PatchTypeJSONPatch,
+					JSONPatch: &admissionregistrationv1alpha1.JSONPatch{
+						Expression: `[JSONPatch{op: "add", path: "/metadata/labels", value: Object{metadata: dyn(variables)[r'podMetadata']}}]`,
+					},
+				},
+				{
+					PatchType:          admissionregistrationv1alpha1.PatchTypeApplyConfiguration,
+					ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `Object{metadata: dyn(variables)['pod\u004detadata']}`},
 				},
 			},
 			[]admissionregistrationv1.Variable{{

@@ -1115,6 +1115,41 @@ func TestRewriteVariableSelectors(t *testing.T) {
 			want: `dyn(variables).podMetadata__template`,
 		},
 		{
+			name: "dyn(variables) single-quoted index is renamed",
+			expr: `dyn(variables)['podMetadata']`,
+			want: `dyn(variables)['podMetadata__template']`,
+		},
+		{
+			name: "dyn(variables) double-quoted index is renamed",
+			expr: `dyn(variables)["podMetadata"]`,
+			want: `dyn(variables)["podMetadata__template"]`,
+		},
+		{
+			name: "dyn(variables) raw single-quoted index is renamed",
+			expr: `dyn(variables)[r'podMetadata']`,
+			want: `dyn(variables)[r'podMetadata__template']`,
+		},
+		{
+			name: "dyn(variables) uppercase raw double-quoted index is renamed",
+			expr: `dyn(variables)[R"podMetadata"]`,
+			want: `dyn(variables)[R"podMetadata__template"]`,
+		},
+		{
+			name: "dyn(variables) triple-quoted index is renamed",
+			expr: `dyn(variables)['''podMetadata''']`,
+			want: `dyn(variables)['''podMetadata__template''']`,
+		},
+		{
+			name: "dyn(variables) escaped unicode index is renamed",
+			expr: `dyn(variables)['pod\u004detadata']`,
+			want: `dyn(variables)['podMetadata__template']`,
+		},
+		{
+			name: "variables optional raw index is renamed",
+			expr: `variables[?r'podMetadata']`,
+			want: `variables[?r'podMetadata__template']`,
+		},
+		{
 			name: "has(variables.podMetadata) is renamed",
 			expr: `has(variables.podMetadata)`,
 			want: `has(variables.podMetadata__template)`,

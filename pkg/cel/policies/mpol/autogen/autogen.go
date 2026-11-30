@@ -183,16 +183,25 @@ func convertPodToTemplate(spec *policiesv1beta1.MutatingPolicySpec, config strin
 	// has to name the field paths it reaches there. convertVariables keeps the
 	// pod-shaped expression for the JSONPatch and gives the converted mutations a
 	// template-qualified copy when a variable has both consumers.
-	renamed := convertVariables(
+	renamed, ok := convertVariables(
 		spec,
 		config,
 		resolveVariableConsumers(jsonPatchExpressions, spec.Variables),
 		resolveVariableConsumers(templateExpressions, spec.Variables),
 	)
+	if !ok {
+		return "template-side variables access variables opaquely and cannot be rewritten to template-qualified copies", false
+	}
 	if len(renamed) > 0 {
 		for i := range spec.Mutations {
 			mutation := &spec.Mutations[i]
 			if mutation.ApplyConfiguration != nil && mutation.ApplyConfiguration.Expression != "" {
+				if isNoOpPodObject(mutation.ApplyConfiguration.Expression) {
+					continue
+				}
+				if _, opaque := autogen.AnalyzeVariableSelectors([]byte(mutation.ApplyConfiguration.Expression)); opaque {
+					return fmt.Sprintf("mutation %d accesses variables opaquely and cannot be rewritten to template-qualified copies", i), false
+				}
 				mutation.ApplyConfiguration.Expression = string(autogen.RewriteVariableSelectors([]byte(mutation.ApplyConfiguration.Expression), renamed))
 			}
 		}
@@ -214,9 +223,9 @@ func convertPodToTemplate(spec *policiesv1beta1.MutatingPolicySpec, config strin
 // a variable a JSONPatch reads keeps its pod-shaped type names. A variable read
 // by both cannot satisfy both with one expression: the original stays available
 // to the JSONPatch and the copy is read by the converted mutations.
-func convertVariables(spec *policiesv1beta1.MutatingPolicySpec, config string, podTyped, templateTyped sets.Set[string]) map[string]string {
+func convertVariables(spec *policiesv1beta1.MutatingPolicySpec, config string, podTyped, templateTyped sets.Set[string]) (map[string]string, bool) {
 	if len(spec.Variables) == 0 {
-		return nil
+		return nil, true
 	}
 
 	taken := sets.New[string]()
@@ -276,7 +285,7 @@ func convertVariables(spec *policiesv1beta1.MutatingPolicySpec, config string, p
 				spec.Variables[i].Expression = podShaped[i]
 			}
 		}
-		return nil
+		return nil, true
 	}
 
 	renamed := map[string]string{}
@@ -294,6 +303,9 @@ func convertVariables(spec *policiesv1beta1.MutatingPolicySpec, config string, p
 	result := make([]admissionregistrationv1.Variable, 0, len(spec.Variables)+len(renamed))
 	for i, variable := range spec.Variables {
 		if copyName, duplicated := renamed[variable.Name]; duplicated {
+			if _, opaque := autogen.AnalyzeVariableSelectors([]byte(templateShaped[i])); opaque {
+				return nil, false
+			}
 			result = append(result,
 				admissionregistrationv1.Variable{
 					Name:       variable.Name,
@@ -312,6 +324,9 @@ func convertVariables(spec *policiesv1beta1.MutatingPolicySpec, config string, p
 			expr = templateShaped[i]
 		}
 		if templateTyped.Has(variable.Name) {
+			if _, opaque := autogen.AnalyzeVariableSelectors([]byte(expr)); opaque {
+				return nil, false
+			}
 			expr = string(autogen.RewriteVariableSelectors([]byte(expr), renamed))
 		}
 		result = append(result, admissionregistrationv1.Variable{
@@ -320,7 +335,7 @@ func convertVariables(spec *policiesv1beta1.MutatingPolicySpec, config string, p
 		})
 	}
 	spec.Variables = result
-	return renamed
+	return renamed, true
 }
 
 // qualifiedVariableName returns a name for the template-qualified copy of

@@ -801,4 +801,62 @@ func TestAutogenVariablesKeepConstructorTypesPerConsumer(t *testing.T) {
 		assert.Contains(t, generated.Spec.Mutations[1].ApplyConfiguration.Expression, `variables.podMetadata`)
 		assert.NotContains(t, generated.Spec.Mutations[1].ApplyConfiguration.Expression, `__template`)
 	})
+
+	t.Run("opaque variables access in ApplyConfiguration with split variable falls back atomically", func(t *testing.T) {
+		policy := newMutatingPolicyForController([]string{"deployments"}, []admissionregistrationv1alpha1.Mutation{
+			{JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: `[JSONPatch{op: "add", path: "/metadata/labels", value: Object{metadata: variables.podMetadata}}]`}},
+			{ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `Object{metadata: cel.bind(v, variables, v.podMetadata)}`}},
+		})
+		policy.Spec.Variables = []admissionregistrationv1.Variable{{
+			Name:       "podMetadata",
+			Expression: `Object.metadata{labels: {'team': 'dev'}}`,
+		}}
+		inputCopy := policy.DeepCopy()
+
+		result, err := Autogen(policy)
+		require.NoError(t, err)
+		assert.Equal(t, inputCopy, policy)
+		assert.NotContains(t, result, autogen.AutogenDefaults)
+		extracted, ok := result[ExtractionReplacementsRef]
+		require.True(t, ok)
+		require.Len(t, extracted.Spec.Variables, 1)
+		assert.Equal(t, `Object.metadata{labels: {'team': 'dev'}}`, extracted.Spec.Variables[0].Expression)
+		assert.Equal(t, `Object{metadata: cel.bind(v, variables, v.podMetadata)}`, extracted.Spec.Mutations[1].ApplyConfiguration.Expression)
+	})
+
+	t.Run("opaque variables access in template-side variable with split variable falls back atomically", func(t *testing.T) {
+		policy := newMutatingPolicyForController([]string{"deployments"}, []admissionregistrationv1alpha1.Mutation{
+			{JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: `[JSONPatch{op: "add", path: "/metadata/labels", value: Object{metadata: variables.podMetadata}}]`}},
+			{ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `Object{metadata: variables.alias}`}},
+		})
+		policy.Spec.Variables = []admissionregistrationv1.Variable{
+			{Name: "podMetadata", Expression: `Object.metadata{labels: {'team': 'dev'}}`},
+			{Name: "alias", Expression: `cel.bind(v, variables, v.podMetadata)`},
+		}
+
+		result, err := Autogen(policy)
+		require.NoError(t, err)
+		assert.NotContains(t, result, autogen.AutogenDefaults)
+		extracted, ok := result[ExtractionReplacementsRef]
+		require.True(t, ok)
+		assert.Equal(t, `cel.bind(v, variables, v.podMetadata)`, extracted.Spec.Variables[1].Expression)
+	})
+
+	t.Run("quoted and escaped dyn(variables) index access is rewritten for ApplyConfiguration", func(t *testing.T) {
+		policy := newMutatingPolicyForController([]string{"deployments"}, []admissionregistrationv1alpha1.Mutation{
+			{JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: `[JSONPatch{op: "add", path: "/metadata/labels", value: Object{metadata: dyn(variables)[r'podMetadata']}}]`}},
+			{ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `Object{metadata: dyn(variables)['pod\u004detadata']}`}},
+		})
+		policy.Spec.Variables = []admissionregistrationv1.Variable{{
+			Name:       "podMetadata",
+			Expression: `Object.metadata{labels: {'team': 'dev'}}`,
+		}}
+
+		result, err := Autogen(policy)
+		require.NoError(t, err)
+		generated := result[autogen.AutogenDefaults]
+		require.Len(t, generated.Spec.Variables, 2)
+		assert.Contains(t, generated.Spec.Mutations[0].JSONPatch.Expression, `dyn(variables)[r'podMetadata']`)
+		assert.Contains(t, generated.Spec.Mutations[1].ApplyConfiguration.Expression, `dyn(variables)['podMetadata__template']`)
+	})
 }

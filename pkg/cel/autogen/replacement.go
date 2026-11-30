@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"slices"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"unicode/utf8"
 
@@ -884,16 +886,8 @@ func RewriteVariableSelectors(data []byte, renames map[string]string) []byte {
 			}
 			litStart := runeToByte[r.Start]
 			litEnd := runeToByte[r.Stop]
-			lit := data[litStart:litEnd]
-			for _, quote := range [][]byte{[]byte(`'`), []byte(`"`)} {
-				if bytes.HasPrefix(lit, quote) && bytes.HasSuffix(lit, quote) && bytes.Equal(lit[len(quote):len(lit)-len(quote)], []byte(site.name)) {
-					var repl bytes.Buffer
-					repl.Write(quote)
-					repl.WriteString(newName)
-					repl.Write(quote)
-					edits = append(edits, textEdit{start: litStart, end: litEnd, repl: repl.Bytes()})
-					break
-				}
+			if repl, ok := rewriteCELStringLiteral(data[litStart:litEnd], newName); ok {
+				edits = append(edits, textEdit{start: litStart, end: litEnd, repl: repl})
 			}
 			continue
 		}
@@ -957,6 +951,42 @@ func buildRuneToByteOffsets(data []byte) []int {
 	}
 	offsets = append(offsets, len(data))
 	return offsets
+}
+
+type celStringDelimiter struct {
+	prefix []byte
+	suffix []byte
+}
+
+var celStringDelimiters = []celStringDelimiter{
+	{[]byte("r'''"), []byte("'''")},
+	{[]byte("R'''"), []byte("'''")},
+	{[]byte(`r"""`), []byte(`"""`)},
+	{[]byte(`R"""`), []byte(`"""`)},
+	{[]byte("'''"), []byte("'''")},
+	{[]byte(`"""`), []byte(`"""`)},
+	{[]byte("r'"), []byte("'")},
+	{[]byte("R'"), []byte("'")},
+	{[]byte(`r"`), []byte(`"`)},
+	{[]byte(`R"`), []byte(`"`)},
+	{[]byte("'"), []byte("'")},
+	{[]byte(`"`), []byte(`"`)},
+}
+
+func rewriteCELStringLiteral(lit []byte, newName string) ([]byte, bool) {
+	for _, delim := range celStringDelimiters {
+		if len(lit) >= len(delim.prefix)+len(delim.suffix) && bytes.HasPrefix(lit, delim.prefix) && bytes.HasSuffix(lit, delim.suffix) {
+			if strings.ContainsAny(newName, "'\"\\\n\r") {
+				return []byte(strconv.Quote(newName)), true
+			}
+			var repl bytes.Buffer
+			repl.Write(delim.prefix)
+			repl.WriteString(newName)
+			repl.Write(delim.suffix)
+			return repl.Bytes(), true
+		}
+	}
+	return nil, false
 }
 
 func rewriteVariableSelectorsFallback(data []byte, renames map[string]string) []byte {
