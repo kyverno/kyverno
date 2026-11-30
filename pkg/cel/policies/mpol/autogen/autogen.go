@@ -82,6 +82,10 @@ func generateRuleForControllers(spec *policiesv1beta1.MutatingPolicySpec, config
 		spec := specs[config]
 		operations := spec.MatchConstraints.ResourceRules[0].Operations
 		match := autogen.CreateMatchConstraints(targets, operations, spec.MatchConstraints.NamespaceSelector)
+		if match == nil {
+			// No operations means no generated rule can match, so skip this config.
+			continue
+		}
 		spec.SetMatchConstraints(*match)
 
 		slices.SortFunc(targets, func(a, b policiesv1beta1.Target) int {
