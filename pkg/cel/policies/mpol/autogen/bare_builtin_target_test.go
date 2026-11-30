@@ -663,4 +663,83 @@ func TestAutogenVariablesKeepConstructorTypesPerConsumer(t *testing.T) {
 		assert.Equal(t, `object.spec.template.metadata.labels`, generated.Spec.Variables[0].Expression)
 		assert.Contains(t, generated.Spec.Mutations[1].ApplyConfiguration.Expression, "labels: variables.existing")
 	})
+
+	t.Run("shared dependency chain duplicates aliases and preserves declaration order", func(t *testing.T) {
+		policy := newMutatingPolicyForController([]string{"deployments"}, []admissionregistrationv1alpha1.Mutation{
+			{JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: `[JSONPatch{op: "add", path: "/metadata/labels", value: Object{metadata: variables.alias2}}]`}},
+			{ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `Object{metadata: variables.alias2}`}},
+		})
+		policy.Spec.Variables = []admissionregistrationv1.Variable{
+			{Name: "meta", Expression: `Object.metadata{labels: {'team': 'dev'}}`},
+			{Name: "independent", Expression: `object.metadata.labels`},
+			{Name: "alias1", Expression: `variables.meta`},
+			{Name: "alias2", Expression: `variables.alias1`},
+		}
+		inputCopy := policy.DeepCopy()
+
+		result, err := Autogen(policy)
+		require.NoError(t, err)
+		generated := result[autogen.AutogenDefaults]
+
+		require.Len(t, generated.Spec.Variables, 7)
+		assert.Equal(t, []admissionregistrationv1.Variable{
+			{Name: "meta", Expression: `Object.metadata{labels: {'team': 'dev'}}`},
+			{Name: "meta__template", Expression: `Object.spec.template.metadata{labels: {'team': 'dev'}}`},
+			{Name: "independent", Expression: `object.spec.template.metadata.labels`},
+			{Name: "alias1", Expression: `variables.meta`},
+			{Name: "alias1__template", Expression: `variables.meta__template`},
+			{Name: "alias2", Expression: `variables.alias1`},
+			{Name: "alias2__template", Expression: `variables.alias1__template`},
+		}, generated.Spec.Variables)
+
+		assert.Equal(t, `[JSONPatch{op: "add", path: "/metadata/labels", value: Object{metadata: variables.alias2}}]`, generated.Spec.Mutations[0].JSONPatch.Expression)
+		assert.Contains(t, generated.Spec.Mutations[1].ApplyConfiguration.Expression, "metadata: variables.alias2__template")
+		assert.Equal(t, inputCopy, policy, "input policy must be unchanged")
+	})
+
+	t.Run("multiple dependent aliases and optional selector dependencies are split", func(t *testing.T) {
+		policy := newMutatingPolicyForController([]string{"deployments"}, []admissionregistrationv1alpha1.Mutation{
+			{JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: `[JSONPatch{op: "add", path: "/metadata/labels", value: Object{metadata: variables.?aliasA.value()}}]`}},
+			{ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `Object{metadata: variables.?aliasB.value()}`}},
+		})
+		policy.Spec.Variables = []admissionregistrationv1.Variable{
+			{Name: "meta", Expression: `Object.metadata{labels: {'team': 'dev'}}`},
+			{Name: "aliasA", Expression: `variables.?meta.value()`},
+			{Name: "aliasB", Expression: `variables.?meta.value()`},
+		}
+
+		result, err := Autogen(policy)
+		require.NoError(t, err)
+		generated := result[autogen.AutogenDefaults]
+
+		assert.Equal(t, []admissionregistrationv1.Variable{
+			{Name: "meta", Expression: `Object.metadata{labels: {'team': 'dev'}}`},
+			{Name: "meta__template", Expression: `Object.spec.template.metadata{labels: {'team': 'dev'}}`},
+			{Name: "aliasA", Expression: `variables.?meta.value()`},
+			{Name: "aliasB", Expression: `variables.?meta__template.value()`},
+		}, generated.Spec.Variables)
+		assert.Contains(t, generated.Spec.Mutations[0].JSONPatch.Expression, "variables.?aliasA.value()")
+		assert.Contains(t, generated.Spec.Mutations[1].ApplyConfiguration.Expression, "variables.?aliasB.value()")
+	})
+
+	t.Run("qualified copy is declared before rewritten dependant", func(t *testing.T) {
+		policy := newMutatingPolicyForController([]string{"deployments"}, []admissionregistrationv1alpha1.Mutation{
+			{JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: `[JSONPatch{op: "add", path: "/metadata/labels", value: Object{metadata: variables.meta}}]`}},
+			{ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `Object{metadata: variables.alias}`}},
+		})
+		policy.Spec.Variables = []admissionregistrationv1.Variable{
+			{Name: "meta", Expression: `Object.metadata{labels: {'team': 'dev'}}`},
+			{Name: "alias", Expression: `variables.meta`},
+		}
+
+		result, err := Autogen(policy)
+		require.NoError(t, err)
+		generated := result[autogen.AutogenDefaults]
+
+		assert.Equal(t, []admissionregistrationv1.Variable{
+			{Name: "meta", Expression: `Object.metadata{labels: {'team': 'dev'}}`},
+			{Name: "meta__template", Expression: `Object.spec.template.metadata{labels: {'team': 'dev'}}`},
+			{Name: "alias", Expression: `variables.meta__template`},
+		}, generated.Spec.Variables)
+	})
 }

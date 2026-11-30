@@ -644,9 +644,11 @@ func TestEvaluateAutogenKeepsJSONPatchBesideNoOpApplyConfiguration(t *testing.T)
 					},
 				},
 			}
+			inputCopy := policy.DeepCopy()
 
 			generated, err := mpolautogen.Autogen(policy)
 			require.NoError(t, err)
+			assert.Equal(t, inputCopy, policy, "original policy must not be mutated")
 			require.NotContains(t, generated, autogen.ExtractionReplacementsRef,
 				"a no-op mutation must not demote the target to extraction mode")
 			rule, ok := generated[autogen.AutogenDefaults]
@@ -935,4 +937,120 @@ func TestEvaluateJSONPatchConstructorTypeMismatchStillRejected(t *testing.T) {
 	require.NotNil(t, res)
 	require.Error(t, res.Error)
 	assert.Contains(t, res.Error.Error(), "unexpected type name")
+}
+
+// TestEvaluateAutogenOptionalSelectorSharedVariable verifies that optional
+// variable selectors (variables.?podMetadata) are renamed for the template-qualified
+// consumer while JSONPatch keeps reading the pod-shaped original.
+func TestEvaluateAutogenOptionalSelectorSharedVariable(t *testing.T) {
+	policy := autogenDeploymentPolicy(
+		[]admissionregistrationv1alpha1.Mutation{
+			{
+				PatchType: admissionregistrationv1alpha1.PatchTypeJSONPatch,
+				JSONPatch: &admissionregistrationv1alpha1.JSONPatch{
+					Expression: `[JSONPatch{op: "add", path: "/metadata/labels", value: Object{metadata: variables.?podMetadata.value()}}]`,
+				},
+			},
+			{
+				PatchType:          admissionregistrationv1alpha1.PatchTypeApplyConfiguration,
+				ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `Object{metadata: variables.?podMetadata.value()}`},
+			},
+		},
+		[]admissionregistrationv1.Variable{{
+			Name:       "podMetadata",
+			Expression: `Object.metadata{labels: {'team': 'dev'}}`,
+		}},
+	)
+
+	rule := autogenDeploymentRule(t, policy)
+	require.Len(t, rule.Spec.Variables, 2)
+	assert.Contains(t, rule.Spec.Mutations[0].JSONPatch.Expression, "variables.?podMetadata.value()")
+	assert.Contains(t, rule.Spec.Mutations[1].ApplyConfiguration.Expression, "variables.?podMetadata__template.value()")
+
+	res := evaluateAutogenRule(t, rule)
+	require.NoError(t, res.Error)
+	require.NotNil(t, res.PatchedResource)
+	patchedLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "metadata", "labels", "metadata", "labels")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, "dev", patchedLabels["team"])
+	templateLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, "dev", templateLabels["team"])
+}
+
+// TestEvaluateAutogenSharedDependencyChain verifies that shared variable
+// chains (meta -> alias1 -> alias2) are duplicated consistently so JSONPatch
+// keeps pod-shaped types and ApplyConfiguration gets template-qualified types.
+func TestEvaluateAutogenSharedDependencyChain(t *testing.T) {
+	policy := autogenDeploymentPolicy(
+		[]admissionregistrationv1alpha1.Mutation{
+			{
+				PatchType: admissionregistrationv1alpha1.PatchTypeJSONPatch,
+				JSONPatch: &admissionregistrationv1alpha1.JSONPatch{
+					Expression: `[JSONPatch{op: "add", path: "/metadata/labels", value: Object{metadata: variables.alias2}}]`,
+				},
+			},
+			{
+				PatchType:          admissionregistrationv1alpha1.PatchTypeApplyConfiguration,
+				ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `Object{metadata: variables.alias2}`},
+			},
+		},
+		[]admissionregistrationv1.Variable{
+			{Name: "meta", Expression: `Object.metadata{labels: {'team': 'dev'}}`},
+			{Name: "alias1", Expression: `variables.meta`},
+			{Name: "alias2", Expression: `variables.alias1`},
+		},
+	)
+
+	rule := autogenDeploymentRule(t, policy)
+	res := evaluateAutogenRule(t, rule)
+	require.NoError(t, res.Error)
+	require.NotNil(t, res.PatchedResource)
+	patchedLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "metadata", "labels", "metadata", "labels")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, "dev", patchedLabels["team"])
+	templateLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, "dev", templateLabels["team"])
+}
+
+// TestEvaluateAutogenChainedVariableDeclarationOrder verifies that when a
+// template-only alias depends on a shared variable, the qualified copy is
+// declared before the alias so sequential variable compilation succeeds.
+func TestEvaluateAutogenChainedVariableDeclarationOrder(t *testing.T) {
+	policy := autogenDeploymentPolicy(
+		[]admissionregistrationv1alpha1.Mutation{
+			{
+				PatchType: admissionregistrationv1alpha1.PatchTypeJSONPatch,
+				JSONPatch: &admissionregistrationv1alpha1.JSONPatch{
+					Expression: `[JSONPatch{op: "add", path: "/metadata/labels", value: Object{metadata: variables.meta}}]`,
+				},
+			},
+			{
+				PatchType:          admissionregistrationv1alpha1.PatchTypeApplyConfiguration,
+				ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `Object{metadata: variables.alias}`},
+			},
+		},
+		[]admissionregistrationv1.Variable{
+			{Name: "meta", Expression: `Object.metadata{labels: {'team': 'dev'}}`},
+			{Name: "alias", Expression: `variables.meta`},
+		},
+	)
+
+	rule := autogenDeploymentRule(t, policy)
+	res := evaluateAutogenRule(t, rule)
+	require.NoError(t, res.Error)
+	require.NotNil(t, res.PatchedResource)
+	patchedLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "metadata", "labels", "metadata", "labels")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, "dev", patchedLabels["team"])
+	templateLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, "dev", templateLabels["team"])
 }

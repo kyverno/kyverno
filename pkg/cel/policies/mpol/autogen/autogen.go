@@ -215,48 +215,111 @@ func convertPodToTemplate(spec *policiesv1beta1.MutatingPolicySpec, config strin
 // by both cannot satisfy both with one expression: the original stays available
 // to the JSONPatch and the copy is read by the converted mutations.
 func convertVariables(spec *policiesv1beta1.MutatingPolicySpec, config string, podTyped, templateTyped sets.Set[string]) map[string]string {
-	renamed := map[string]string{}
+	if len(spec.Variables) == 0 {
+		return nil
+	}
+
 	taken := sets.New[string]()
+	declared := sets.New[string]()
 	for _, variable := range spec.Variables {
 		taken.Insert(variable.Name)
+		declared.Insert(variable.Name)
 	}
-	var copies []admissionregistrationv1.Variable
-	for i := range spec.Variables {
-		variable := &spec.Variables[i]
-		podShaped := string(autogen.ApplyMutatingCEL([]byte(variable.Expression), config))
-		templateShaped := string(autogen.QualifyMutatingMetadataType([]byte(podShaped), config))
-		switch {
-		case !podTyped.Has(variable.Name):
-			variable.Expression = templateShaped
-		case !templateTyped.Has(variable.Name) || podShaped == templateShaped:
-			variable.Expression = podShaped
-		default:
+
+	podShaped := make([]string, len(spec.Variables))
+	templateShaped := make([]string, len(spec.Variables))
+	deps := make([]sets.Set[string], len(spec.Variables))
+	split := sets.New[string]()
+
+	for i, variable := range spec.Variables {
+		podShaped[i] = string(autogen.ApplyMutatingCEL([]byte(variable.Expression), config))
+		templateShaped[i] = string(autogen.QualifyMutatingMetadataType([]byte(podShaped[i]), config))
+
+		varDeps := sets.New[string]()
+		for _, name := range autogen.VariableSelectors([]byte(variable.Expression)) {
+			if declared.Has(name) {
+				varDeps.Insert(name)
+			}
+		}
+		deps[i] = varDeps
+
+		if podTyped.Has(variable.Name) && templateTyped.Has(variable.Name) && podShaped[i] != templateShaped[i] {
+			split.Insert(variable.Name)
+		}
+	}
+
+	// Propagate splitting through shared dependants: if a shared variable reads
+	// another variable that has been split, its pod-shaped consumers must keep
+	// reading the original chain while its template-qualified consumers must
+	// read the qualified chain.
+	for changed := true; changed; {
+		changed = false
+		for i, variable := range spec.Variables {
+			if split.Has(variable.Name) || !podTyped.Has(variable.Name) || !templateTyped.Has(variable.Name) {
+				continue
+			}
+			for dep := range deps[i] {
+				if split.Has(dep) {
+					split.Insert(variable.Name)
+					changed = true
+					break
+				}
+			}
+		}
+	}
+
+	if split.Len() == 0 {
+		for i := range spec.Variables {
+			if !podTyped.Has(spec.Variables[i].Name) {
+				spec.Variables[i].Expression = templateShaped[i]
+			} else {
+				spec.Variables[i].Expression = podShaped[i]
+			}
+		}
+		return nil
+	}
+
+	renamed := map[string]string{}
+	for _, variable := range spec.Variables {
+		if split.Has(variable.Name) {
 			name := qualifiedVariableName(variable.Name, taken)
 			taken.Insert(name)
-			variable.Expression = podShaped
-			copies = append(copies, admissionregistrationv1.Variable{Name: name, Expression: templateShaped})
 			renamed[variable.Name] = name
 		}
 	}
-	if len(renamed) == 0 {
-		return nil
-	}
-	// The template-qualified world reads the duplicated variables. The
-	// pod-shaped world, including a duplicated variable's own expression, keeps
-	// the names it already uses, so the JSONPatch side is untouched.
-	for i := range spec.Variables {
-		if _, duplicated := renamed[spec.Variables[i].Name]; duplicated {
+
+	// Emit variables in declaration order, inserting each qualified copy
+	// immediately after its original declaration so every rewritten dependant
+	// references an already-declared variable during sequential compilation.
+	result := make([]admissionregistrationv1.Variable, 0, len(spec.Variables)+len(renamed))
+	for i, variable := range spec.Variables {
+		if copyName, duplicated := renamed[variable.Name]; duplicated {
+			result = append(result,
+				admissionregistrationv1.Variable{
+					Name:       variable.Name,
+					Expression: podShaped[i],
+				},
+				admissionregistrationv1.Variable{
+					Name:       copyName,
+					Expression: string(autogen.RewriteVariableSelectors([]byte(templateShaped[i]), renamed)),
+				},
+			)
 			continue
 		}
-		if !templateTyped.Has(spec.Variables[i].Name) {
-			continue
+
+		expr := podShaped[i]
+		if !podTyped.Has(variable.Name) {
+			expr = templateShaped[i]
 		}
-		spec.Variables[i].Expression = string(autogen.RewriteVariableSelectors([]byte(spec.Variables[i].Expression), renamed))
+		if templateTyped.Has(variable.Name) {
+			expr = string(autogen.RewriteVariableSelectors([]byte(expr), renamed))
+		}
+		result = append(result, admissionregistrationv1.Variable{
+			Name:       variable.Name,
+			Expression: expr,
+		})
 	}
-	for i := range copies {
-		copies[i].Expression = string(autogen.RewriteVariableSelectors([]byte(copies[i].Expression), renamed))
-	}
-	spec.Variables = append(spec.Variables, copies...)
+	spec.Variables = result
 	return renamed
 }
 

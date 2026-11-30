@@ -982,6 +982,9 @@ func TestApplyMutatingCELCommentsAroundSelectors(t *testing.T) {
 func TestVariableSelectors(t *testing.T) {
 	assert.Equal(t, []string{"a", "b", "a"}, VariableSelectors([]byte(`variables.a + variables.b + variables.a`)))
 	assert.Equal(t, []string{"a"}, VariableSelectors([]byte("variables /* comment */ .a")))
+	assert.Equal(t, []string{"podMetadata"}, VariableSelectors([]byte(`variables.?podMetadata`)))
+	assert.Equal(t, []string{"podMetadata"}, VariableSelectors([]byte(`Object{metadata: variables.?podMetadata.value()}`)))
+	assert.Equal(t, []string{"podMetadata"}, VariableSelectors([]byte("variables /* comment */ .?podMetadata")))
 	assert.Empty(t, VariableSelectors([]byte(`object.spec.containers + 'variables.a'`)))
 	assert.Empty(t, VariableSelectors([]byte("// variables.a\nobject.spec")))
 	assert.Empty(t, VariableSelectors([]byte(`scope.variables.a`)))
@@ -1002,6 +1005,31 @@ func TestRewriteVariableSelectors(t *testing.T) {
 			name: "referenced variable is renamed",
 			expr: `Object{metadata: variables.podMetadata}`,
 			want: `Object{metadata: variables.podMetadata__template}`,
+		},
+		{
+			name: "optional selector is renamed",
+			expr: `variables.?podMetadata`,
+			want: `variables.?podMetadata__template`,
+		},
+		{
+			name: "optional selector with value() is renamed",
+			expr: `variables.?podMetadata.value()`,
+			want: `variables.?podMetadata__template.value()`,
+		},
+		{
+			name: "optional selector inside constructor expression is renamed",
+			expr: `Object{metadata: variables.?podMetadata.value()}`,
+			want: `Object{metadata: variables.?podMetadata__template.value()}`,
+		},
+		{
+			name: "unrelated optional access is unchanged",
+			expr: `variables.?other.orValue(object.?metadata.orValue(Object.metadata{}))`,
+			want: `variables.?other.orValue(object.?metadata.orValue(Object.metadata{}))`,
+		},
+		{
+			name: "optional selector on another object is unchanged",
+			expr: `scope.variables.?podMetadata`,
+			want: `scope.variables.?podMetadata`,
 		},
 		{
 			name: "selector on a renamed variable keeps its selector",
@@ -1032,6 +1060,11 @@ func TestRewriteVariableSelectors(t *testing.T) {
 			name: "trivia before the selector is kept",
 			expr: "variables /* the pod metadata */ .podMetadata",
 			want: "variables /* the pod metadata */ .podMetadata__template",
+		},
+		{
+			name: "trivia before optional selector is kept",
+			expr: "variables /* the pod metadata */ .?podMetadata",
+			want: "variables /* the pod metadata */ .?podMetadata__template",
 		},
 	}
 	for _, tt := range tests {

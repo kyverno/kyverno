@@ -682,6 +682,7 @@ func VariableSelectors(data []byte) []string {
 
 // RewriteVariableSelectors renames references to policy variables in a CEL
 // expression: an occurrence of variables.<name> becomes variables.<newName>,
+// and an optional access variables.?<name> becomes variables.?<newName>,
 // keeping the trivia around the selector. CEL comments and string literals are
 // never rewritten.
 func RewriteVariableSelectors(data []byte, renames map[string]string) []byte {
@@ -701,13 +702,17 @@ func RewriteVariableSelectors(data []byte, renames map[string]string) []byte {
 		rest := data[i+len(root):]
 		for _, name := range names {
 			selector, matched := scanDotSelector(rest, name)
-			if !matched || selector.optional {
+			if !matched {
 				continue
 			}
 			var repl bytes.Buffer
 			repl.Write(root)
 			repl.Write(selector.trivia)
-			repl.WriteString(".")
+			if selector.optional {
+				repl.WriteString(".?")
+			} else {
+				repl.WriteString(".")
+			}
 			repl.WriteString(renames[name])
 			return len(root) + selector.length, repl.Bytes(), true
 		}
