@@ -18,13 +18,16 @@ spec:
       - name: MESSAGE
         value: ($message)
       content: |
-        for _ in $(seq 1 30); do
-          if ! out=$(kubectl create -f "$FILE" --dry-run=server -o name 2>&1); then
+        # Bound each request so a stalled API server or webhook can't use up the
+        # whole script timeout, and stop retrying well before that timeout.
+        deadline=$((SECONDS + 45))
+        while [ "$SECONDS" -lt "$deadline" ]; do
+          if ! out=$(kubectl create -f "$FILE" --dry-run=server --request-timeout=5s -o name 2>&1); then
             case "$out" in
               *"$MESSAGE"*) exit 0 ;;
             esac
           fi
           sleep 1
         done
-        echo "admission did not deny $FILE with \"$MESSAGE\" within 30s; last output: $out" >&2
+        echo "admission did not deny $FILE with \"$MESSAGE\" within 45s; last output: $out" >&2
         exit 1
