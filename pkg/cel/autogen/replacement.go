@@ -2,6 +2,7 @@ package autogen
 
 import (
 	"bytes"
+	"slices"
 )
 
 type Replacement struct {
@@ -57,19 +58,18 @@ func ApplyMutatingCEL(data []byte, config string) []byte {
 func QualifyMutatingMetadataType(data []byte, config string) []byte {
 	_, metaRepl := mutatingTemplatePaths(config)
 	root := []byte("Object")
-	to := []byte("Object." + metaRepl)
 	return transformCEL(data, func(data []byte, i int) (int, []byte, bool) {
 		if !bytes.HasPrefix(data[i:], root) || !isValidBoundary(data, i) {
 			return 0, nil, false
 		}
-		// CEL permits whitespace around the dot, so go through the same
-		// selector scanner the rewrite paths use instead of matching the literal
-		// "Object.metadata". Optional traversal is not a type name.
-		selectorLen, optional, matched := scanDotSelector(data[i+len(root):], "metadata")
-		if !matched || optional {
+		// CEL permits whitespace and comments around the dot, so go through the
+		// same selector scanner the rewrite paths use instead of matching the
+		// literal "Object.metadata". Optional traversal is not a type name.
+		selector, matched := scanDotSelector(data[i+len(root):], "metadata")
+		if !matched || selector.optional {
 			return 0, nil, false
 		}
-		after := data[i+len(root)+selectorLen:]
+		after := data[i+len(root)+selector.length:]
 		// A type name is only carried by a constructor, so require the selector
 		// chain to end at a constructor body: Object.metadata{...}, and the
 		// descendant constructors of metadata's sub-objects, e.g.
@@ -79,7 +79,15 @@ func QualifyMutatingMetadataType(data []byte, config string) []byte {
 		if !isConstructorTypeName(after) {
 			return 0, nil, false
 		}
-		return len(root) + selectorLen, to, true
+		// The qualified name replaces "Object.metadata", and the trivia the
+		// author wrote around the dot is carried over so a comment between the
+		// type name and its dot survives the rewrite.
+		var repl bytes.Buffer
+		repl.Write(root)
+		repl.Write(selector.trivia)
+		repl.WriteString(".")
+		repl.WriteString(metaRepl)
+		return len(root) + selector.length, repl.Bytes(), true
 	})
 }
 
@@ -153,26 +161,27 @@ func rewriteField(data []byte, roots [][]byte, fromField, toField string) []byte
 			return 0, nil, false
 		}
 		rest := data[i+len(root):]
-		matchLen, isOptional, matched := scanFieldSelector(rest, fromField)
+		selector, matched := scanFieldSelector(rest, fromField)
 		if !matched {
 			return 0, nil, false
 		}
-		after := rest[matchLen:]
+		after := rest[selector.length:]
 		if fromField == "metadata" && isProtectedMetadata(after) {
-			return len(root) + matchLen, data[i : i+len(root)+matchLen], true
+			return len(root) + selector.length, data[i : i+len(root)+selector.length], true
 		}
 		if fromField == "spec" && isAlreadyRewrittenSpec(after) {
-			return len(root) + matchLen, data[i : i+len(root)+matchLen], true
+			return len(root) + selector.length, data[i : i+len(root)+selector.length], true
 		}
 		var repl bytes.Buffer
 		repl.Write(root)
-		if isOptional {
+		repl.Write(selector.trivia)
+		if selector.optional {
 			repl.WriteString(".?")
 		} else {
 			repl.WriteString(".")
 		}
 		repl.WriteString(toField)
-		return len(root) + matchLen, repl.Bytes(), true
+		return len(root) + selector.length, repl.Bytes(), true
 	})
 }
 
@@ -188,48 +197,51 @@ func rewriteMutatingCEL(data []byte, roots [][]byte, specRepl, metaRepl string) 
 		rest := data[i+len(root):]
 
 		// 1. Check for metadata.labels or metadata.annotations
-		if metaLen, optMeta, okMeta := scanFieldSelector(rest, "metadata"); okMeta {
-			afterMeta := rest[metaLen:]
-			subLen, optSub, okSub := scanFieldSelector(afterMeta, "labels")
+		if meta, okMeta := scanFieldSelector(rest, "metadata"); okMeta {
+			afterMeta := rest[meta.length:]
+			sub, okSub := scanFieldSelector(afterMeta, "labels")
 			subName := "labels"
 			if !okSub {
-				subLen, optSub, okSub = scanFieldSelector(afterMeta, "annotations")
+				sub, okSub = scanFieldSelector(afterMeta, "annotations")
 				subName = "annotations"
 			}
 			if okSub {
 				var repl bytes.Buffer
 				repl.Write(root)
-				if optMeta {
+				repl.Write(meta.trivia)
+				if meta.optional {
 					repl.WriteString(".?")
 				} else {
 					repl.WriteString(".")
 				}
 				repl.WriteString(metaRepl)
-				if optSub {
+				repl.Write(sub.trivia)
+				if sub.optional {
 					repl.WriteString(".?")
 				} else {
 					repl.WriteString(".")
 				}
 				repl.WriteString(subName)
-				return len(root) + metaLen + subLen, repl.Bytes(), true
+				return len(root) + meta.length + sub.length, repl.Bytes(), true
 			}
 		}
 
 		// 2. Check for spec
-		if specLen, optSpec, okSpec := scanFieldSelector(rest, "spec"); okSpec {
-			afterSpec := rest[specLen:]
+		if spec, okSpec := scanFieldSelector(rest, "spec"); okSpec {
+			afterSpec := rest[spec.length:]
 			if isAlreadyRewrittenSpec(afterSpec) {
-				return len(root) + specLen, data[i : i+len(root)+specLen], true
+				return len(root) + spec.length, data[i : i+len(root)+spec.length], true
 			}
 			var repl bytes.Buffer
 			repl.Write(root)
-			if optSpec {
+			repl.Write(spec.trivia)
+			if spec.optional {
 				repl.WriteString(".?")
 			} else {
 				repl.WriteString(".")
 			}
 			repl.WriteString(specRepl)
-			return len(root) + specLen, repl.Bytes(), true
+			return len(root) + spec.length, repl.Bytes(), true
 		}
 
 		return 0, nil, false
@@ -387,48 +399,75 @@ func matchRoot(data []byte, i int, roots [][]byte) ([]byte, bool) {
 }
 
 // scanFieldSelector reports whether data begins with a dot or bracket selector for fieldName.
-// It tolerates optional traversal (.? or [?...]) and arbitrary whitespace.
-func scanFieldSelector(data []byte, field string) (int, bool, bool) {
-	if n, opt, ok := scanDotSelector(data, field); ok {
-		return n, opt, true
+// It tolerates optional traversal (.? or [?...]), arbitrary whitespace and, for a
+// dot selector, CEL comments.
+func scanFieldSelector(data []byte, field string) (selectorMatch, bool) {
+	if selector, ok := scanDotSelector(data, field); ok {
+		return selector, true
 	}
 	if n, opt, ok := scanBracketSelector(data, field); ok {
-		return n, opt, true
+		return selectorMatch{length: n, optional: opt}, true
 	}
-	return 0, false, false
+	return selectorMatch{}, false
+}
+
+// selectorMatch describes a matched field selector: how many bytes it spans,
+// whether it uses optional traversal, and the CEL trivia (whitespace and
+// comments) found inside it. Callers re-emit the trivia when they rewrite a
+// selector, so commenting a selector does not change how it is classified and
+// does not drop the author's comments.
+type selectorMatch struct {
+	length   int
+	optional bool
+	trivia   []byte
 }
 
 // scanDotSelector checks if data starts with "." or ".?" followed by fieldName.
-// It ensures fieldName ends on a non-identifier boundary and tolerates optional whitespace around the dot.
-func scanDotSelector(data []byte, field string) (int, bool, bool) {
-	if len(data) == 0 {
-		return 0, false, false
+// CEL treats whitespace and comments as trivia, so both are skipped on either
+// side of the dot and of the optional marker: a comment between a root and its
+// selector must not hide the selector. The scan ensures fieldName ends on a
+// non-identifier boundary.
+func scanDotSelector(data []byte, field string) (selectorMatch, bool) {
+	dot := skipCELTrivia(data, 0)
+	if dot >= len(data) || data[dot] != '.' {
+		return selectorMatch{}, false
 	}
-	idx := 0
-	for idx < len(data) && isWhitespaceByte(data[idx]) {
-		idx++
-	}
-	if idx >= len(data) || data[idx] != '.' {
-		return 0, false, false
-	}
-	idx++ // consume '.'
+	var trivia bytes.Buffer
+	trivia.Write(data[:dot])
 
-	isOptional := false
-	if idx < len(data) && data[idx] == '?' {
-		isOptional = true
-		idx++
+	cursor := dot + 1 // just past '.'
+	optional := false
+	name := skipCELTrivia(data, cursor)
+	if name < len(data) && data[name] == '?' {
+		optional = true
+		trivia.Write(data[cursor:name])
+		cursor = name + 1
+		name = skipCELTrivia(data, cursor)
 	}
-	for idx < len(data) && isWhitespaceByte(data[idx]) {
-		idx++
+	trivia.Write(data[cursor:name])
+
+	if len(data)-name < len(field) || !bytes.Equal(data[name:name+len(field)], []byte(field)) {
+		return selectorMatch{}, false
 	}
-	if len(data[idx:]) < len(field) || !bytes.Equal(data[idx:idx+len(field)], []byte(field)) {
-		return 0, false, false
+	end := name + len(field)
+	if end < len(data) && isIdentifierByte(data[end]) {
+		return selectorMatch{}, false
 	}
-	idx += len(field)
-	if idx < len(data) && isIdentifierByte(data[idx]) {
-		return 0, false, false
+	return selectorMatch{length: end, optional: optional, trivia: selectorTrivia(trivia.Bytes())}, true
+}
+
+// selectorTrivia returns the trivia a rewrite re-emits: nothing when the author
+// only separated the selector with whitespace, which keeps a rewrite from
+// reformatting an expression it does not have to touch, and the original text
+// when a comment is present, so the comment and the line breaks that keep a line
+// comment a comment are carried over.
+func selectorTrivia(trivia []byte) []byte {
+	for _, b := range trivia {
+		if !isWhitespaceByte(b) {
+			return trivia
+		}
 	}
-	return idx, isOptional, true
+	return nil
 }
 
 // scanBracketSelector checks if data starts with bracket access for fieldName:
@@ -513,10 +552,10 @@ func scanBracketSelector(data []byte, field string) (int, bool, bool) {
 // isProtectedMetadata reports whether rest begins with a selector for a protected field
 // ('name' or 'namespace'), tolerating optional '?' and arbitrary whitespace.
 func isProtectedMetadata(rest []byte) bool {
-	if _, _, ok := scanFieldSelector(rest, "name"); ok {
+	if _, ok := scanFieldSelector(rest, "name"); ok {
 		return true
 	}
-	if _, _, ok := scanFieldSelector(rest, "namespace"); ok {
+	if _, ok := scanFieldSelector(rest, "namespace"); ok {
 		return true
 	}
 	return false
@@ -525,10 +564,10 @@ func isProtectedMetadata(rest []byte) bool {
 // isAlreadyRewrittenSpec reports whether rest begins with .template or .jobTemplate,
 // preventing redundant double-rewriting on spec paths.
 func isAlreadyRewrittenSpec(rest []byte) bool {
-	if _, _, ok := scanFieldSelector(rest, "template"); ok {
+	if _, ok := scanFieldSelector(rest, "template"); ok {
 		return true
 	}
-	if _, _, ok := scanFieldSelector(rest, "jobTemplate"); ok {
+	if _, ok := scanFieldSelector(rest, "jobTemplate"); ok {
 		return true
 	}
 	return false
@@ -606,4 +645,72 @@ func isIdentifierByte(b byte) bool {
 		(b >= 'a' && b <= 'z') ||
 		(b >= 'A' && b <= 'Z') ||
 		(b >= '0' && b <= '9')
+}
+
+// VariableSelectors returns the policy variable names that data reads through
+// the variables object, in order of appearance. CEL comments and string
+// literals are skipped, so a name that only appears in one of them is not
+// reported.
+func VariableSelectors(data []byte) []string {
+	var names []string
+	root := []byte("variables")
+	transformCEL(data, func(data []byte, i int) (int, []byte, bool) {
+		if !bytes.HasPrefix(data[i:], root) || !isValidBoundary(data, i) {
+			return 0, nil, false
+		}
+		selectors := data[i+len(root):]
+		dot := skipCELTrivia(selectors, 0)
+		if dot >= len(selectors) || selectors[dot] != '.' {
+			return 0, nil, false
+		}
+		name := skipCELTrivia(selectors, dot+1)
+		if name < len(selectors) && selectors[name] == '?' {
+			name = skipCELTrivia(selectors, name+1)
+		}
+		end := name
+		for end < len(selectors) && isIdentifierByte(selectors[end]) {
+			end++
+		}
+		if end == name {
+			return 0, nil, false
+		}
+		names = append(names, string(selectors[name:end]))
+		return len(root) + end, data[i : i+len(root)+end], true
+	})
+	return names
+}
+
+// RewriteVariableSelectors renames references to policy variables in a CEL
+// expression: an occurrence of variables.<name> becomes variables.<newName>,
+// keeping the trivia around the selector. CEL comments and string literals are
+// never rewritten.
+func RewriteVariableSelectors(data []byte, renames map[string]string) []byte {
+	if len(renames) == 0 {
+		return data
+	}
+	names := make([]string, 0, len(renames))
+	for name := range renames {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	root := []byte("variables")
+	return transformCEL(data, func(data []byte, i int) (int, []byte, bool) {
+		if !bytes.HasPrefix(data[i:], root) || !isValidBoundary(data, i) {
+			return 0, nil, false
+		}
+		rest := data[i+len(root):]
+		for _, name := range names {
+			selector, matched := scanDotSelector(rest, name)
+			if !matched || selector.optional {
+				continue
+			}
+			var repl bytes.Buffer
+			repl.Write(root)
+			repl.Write(selector.trivia)
+			repl.WriteString(".")
+			repl.WriteString(renames[name])
+			return len(root) + selector.length, repl.Bytes(), true
+		}
+		return 0, nil, false
+	})
 }

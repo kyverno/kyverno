@@ -607,7 +607,12 @@ func TestEvaluateAutogenKeepsJSONPatchBesideNoOpApplyConfiguration(t *testing.T)
 		expression string
 	}{
 		{name: "empty constructor", expression: `Object{}`},
+		{name: "whitespace only body", expression: `Object { }`},
 		{name: "parenthesized empty constructor", expression: `(Object{})`},
+		{name: "several redundant parentheses", expression: `((Object{}))`},
+		{name: "leading line comment", expression: "// nothing to patch\nObject{}"},
+		{name: "trailing line comment after redundant parentheses", expression: "(Object{}) // nothing to patch"},
+		{name: "comment inside the body", expression: "Object{ // nothing to patch\n}"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			policy := &v1beta1.MutatingPolicy{
@@ -686,4 +691,248 @@ func TestEvaluateAutogenKeepsJSONPatchBesideNoOpApplyConfiguration(t *testing.T)
 			assert.False(t, templateLabels, "the no-op ApplyConfiguration must not patch the pod template")
 		})
 	}
+}
+
+// autogenDeploymentPolicy returns the pod policy these tests autogenerate a
+// Deployment rule from.
+func autogenDeploymentPolicy(mutations []admissionregistrationv1alpha1.Mutation, variables []admissionregistrationv1.Variable) *v1beta1.MutatingPolicy {
+	return &v1beta1.MutatingPolicy{
+		Spec: v1beta1.MutatingPolicySpec{
+			MatchConstraints: &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+					RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+						Rule: admissionregistrationv1.Rule{
+							APIGroups:   []string{""},
+							APIVersions: []string{"v1"},
+							Resources:   []string{"pods"},
+						},
+						Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+					},
+				}},
+			},
+			Variables: variables,
+			Mutations: mutations,
+			AutogenConfiguration: &v1beta1.MutatingPolicyAutogenConfiguration{
+				PodControllers: &v1beta1.PodControllersGenerationConfiguration{Controllers: []string{"deployments"}},
+			},
+		},
+	}
+}
+
+// autogenDeploymentRule autogenerates policy and requires that the Deployment
+// kept its built-in rule rather than falling back to extraction mode.
+func autogenDeploymentRule(t *testing.T, policy *v1beta1.MutatingPolicy) v1beta1.MutatingPolicyAutogen {
+	t.Helper()
+	generated, err := mpolautogen.Autogen(policy)
+	require.NoError(t, err)
+	require.NotContains(t, generated, autogen.ExtractionReplacementsRef, "the target must keep its built-in rule")
+	rule, ok := generated[autogen.AutogenDefaults]
+	require.True(t, ok, "expected %q, got %v", autogen.AutogenDefaults, generated)
+	return rule
+}
+
+// autogenDeploymentAttributes evaluates against an unstructured Deployment so a
+// patch value of any JSON shape decodes back without a scheme.
+func autogenDeploymentAttributes() *typedAttributes {
+	return &typedAttributes{
+		obj: &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata": map[string]any{
+				"name":      "nginx",
+				"namespace": "default",
+				"labels":    map[string]any{"app": "nginx"},
+			},
+			"spec": map[string]any{
+				"template": map[string]any{
+					"metadata": map[string]any{},
+					"spec":     map[string]any{"containers": []any{}},
+				},
+			},
+		}},
+		gvr:  schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"},
+		kind: schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "Deployment"},
+	}
+}
+
+// evaluateAutogenRule compiles a generated rule and applies it to a Deployment.
+func evaluateAutogenRule(t *testing.T, rule v1beta1.MutatingPolicyAutogen) *EvaluationResult {
+	t.Helper()
+	compiled, errs := NewCompiler().Compile(&v1beta1.MutatingPolicy{Spec: v1beta1.MutatingPolicySpec{
+		Variables: rule.Spec.Variables,
+		Mutations: rule.Spec.Mutations,
+	}}, nil)
+	require.Empty(t, errs)
+	res := compiled.Evaluate(context.TODO(), autogenDeploymentAttributes(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}}, admissionv1.AdmissionRequest{}, &fakeTCM{}, nil, &libs.FakeContextProvider{})
+	require.NotNil(t, res)
+	return res
+}
+
+// TestEvaluateAutogenJSONPatchVariableConstructorTypes covers a JSONPatch-only
+// policy that builds its value from a constructor variable. The patch is applied
+// to the workload itself, so the variable keeps the constructor type names the
+// author wrote: qualifying them for the pod template makes the compiler's
+// type-path check reject a patch that was valid.
+func TestEvaluateAutogenJSONPatchVariableConstructorTypes(t *testing.T) {
+	expression := `Object{metadata: Object.metadata{labels: {'team': 'dev'}}}`
+	policy := autogenDeploymentPolicy(
+		[]admissionregistrationv1alpha1.Mutation{{
+			PatchType: admissionregistrationv1alpha1.PatchTypeJSONPatch,
+			JSONPatch: &admissionregistrationv1alpha1.JSONPatch{
+				Expression: `[JSONPatch{op: "add", path: "/metadata/labels", value: variables.patch}]`,
+			},
+		}},
+		[]admissionregistrationv1.Variable{{Name: "patch", Expression: expression}},
+	)
+
+	rule := autogenDeploymentRule(t, policy)
+	require.Len(t, rule.Spec.Variables, 1)
+	assert.Equal(t, expression, rule.Spec.Variables[0].Expression,
+		"a JSONPatch value keeps the constructor types it was written with")
+
+	res := evaluateAutogenRule(t, rule)
+	require.NoError(t, res.Error)
+	require.NotNil(t, res.PatchedResource)
+	labels, found, err := unstructured.NestedMap(res.PatchedResource.Object, "metadata", "labels")
+	require.NoError(t, err)
+	require.True(t, found, "expected the JSONPatch value to be applied: %v", res.PatchedResource.Object)
+	assert.Equal(t, map[string]any{
+		"metadata": map[string]any{"labels": map[string]any{"team": "dev"}},
+	}, labels)
+}
+
+// TestEvaluateAutogenApplyConfigurationVariableQualifiesForTemplate covers the
+// other consumer of the same constructor shape: a converted ApplyConfiguration
+// places the variable under the pod template, so its type names have to be
+// qualified or the patch is rejected with a type mismatch.
+func TestEvaluateAutogenApplyConfigurationVariableQualifiesForTemplate(t *testing.T) {
+	policy := autogenDeploymentPolicy(
+		[]admissionregistrationv1alpha1.Mutation{{
+			PatchType:          admissionregistrationv1alpha1.PatchTypeApplyConfiguration,
+			ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `Object{metadata: variables.podMetadata}`},
+		}},
+		[]admissionregistrationv1.Variable{{
+			Name:       "podMetadata",
+			Expression: `Object.metadata{labels: {'team': 'dev'}}`,
+		}},
+	)
+
+	rule := autogenDeploymentRule(t, policy)
+	require.Len(t, rule.Spec.Variables, 1)
+	assert.Equal(t, `Object.spec.template.metadata{labels: {'team': 'dev'}}`, rule.Spec.Variables[0].Expression)
+	require.Len(t, rule.Spec.Mutations, 1)
+	generated := rule.Spec.Mutations[0].ApplyConfiguration.Expression
+	assert.Contains(t, generated, "template: Object.spec.template{")
+	assert.Contains(t, generated, "metadata: variables.podMetadata")
+
+	res := evaluateAutogenRule(t, rule)
+	require.NoError(t, res.Error)
+	labels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
+	require.NoError(t, err)
+	require.True(t, found, "expected the pod template labels to be patched: %v", res.PatchedResource.Object)
+	assert.Equal(t, "dev", labels["team"])
+}
+
+// TestEvaluateAutogenSharedVariableServesBothConsumers covers a variable read by
+// a JSONPatch and by a converted ApplyConfiguration mutation. Both have to work
+// from one generated spec: the JSONPatch keeps reading the pod-shaped variable,
+// the converted mutation reads the template-qualified copy autogen adds.
+func TestEvaluateAutogenSharedVariableServesBothConsumers(t *testing.T) {
+	policy := autogenDeploymentPolicy(
+		[]admissionregistrationv1alpha1.Mutation{
+			{
+				PatchType: admissionregistrationv1alpha1.PatchTypeJSONPatch,
+				JSONPatch: &admissionregistrationv1alpha1.JSONPatch{
+					Expression: `[JSONPatch{op: "add", path: "/metadata/labels", value: Object{metadata: variables.podMetadata}}]`,
+				},
+			},
+			{
+				PatchType:          admissionregistrationv1alpha1.PatchTypeApplyConfiguration,
+				ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `Object{metadata: variables.podMetadata}`},
+			},
+		},
+		[]admissionregistrationv1.Variable{{
+			Name:       "podMetadata",
+			Expression: `Object.metadata{labels: {'team': 'dev'}}`,
+		}},
+	)
+
+	rule := autogenDeploymentRule(t, policy)
+	require.Len(t, rule.Spec.Variables, 2)
+	assert.Equal(t, "podMetadata", rule.Spec.Variables[0].Name)
+	assert.Equal(t, `Object.metadata{labels: {'team': 'dev'}}`, rule.Spec.Variables[0].Expression)
+	assert.Equal(t, "podMetadata__template", rule.Spec.Variables[1].Name)
+	assert.Equal(t, `Object.spec.template.metadata{labels: {'team': 'dev'}}`, rule.Spec.Variables[1].Expression)
+
+	require.Len(t, rule.Spec.Mutations, 2)
+	assert.NotContains(t, rule.Spec.Mutations[0].JSONPatch.Expression, "__template",
+		"a JSONPatch expression keeps reading the variable it was written with")
+	assert.Contains(t, rule.Spec.Mutations[1].ApplyConfiguration.Expression, "variables.podMetadata__template")
+
+	res := evaluateAutogenRule(t, rule)
+	require.NoError(t, res.Error)
+	require.NotNil(t, res.PatchedResource)
+	// The JSONPatch applied the object the pod-shaped variable built.
+	patchedLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "metadata", "labels", "metadata", "labels")
+	require.NoError(t, err)
+	require.True(t, found, "expected the JSONPatch to apply its value: %v", res.PatchedResource.Object)
+	assert.Equal(t, "dev", patchedLabels["team"])
+	// The converted mutation applied the template-qualified copy.
+	templateLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
+	require.NoError(t, err)
+	require.True(t, found, "expected the pod template labels to be patched: %v", res.PatchedResource.Object)
+	assert.Equal(t, "dev", templateLabels["team"])
+}
+
+// TestEvaluateAutogenCommentBeforeMetadataSelector compiles and applies a pod
+// mutation whose nested metadata constructor is commented before its dot. The
+// comment is trivia to CEL, so the type name still has to be qualified for the
+// template; leaving it unqualified makes the whole patch fail with a type
+// mismatch.
+func TestEvaluateAutogenCommentBeforeMetadataSelector(t *testing.T) {
+	policy := autogenDeploymentPolicy(
+		[]admissionregistrationv1alpha1.Mutation{{
+			PatchType: admissionregistrationv1alpha1.PatchTypeApplyConfiguration,
+			ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{
+				Expression: "Object{metadata: Object // the pod template metadata type\n" +
+					".metadata{labels: {'team': 'dev'}}}",
+			},
+		}},
+		nil,
+	)
+
+	rule := autogenDeploymentRule(t, policy)
+	require.Len(t, rule.Spec.Mutations, 1)
+	generated := rule.Spec.Mutations[0].ApplyConfiguration.Expression
+	assert.Contains(t, generated, ".spec.template.metadata", "the commented constructor is still qualified")
+	assert.Contains(t, generated, "// the pod template metadata type", "the author's comment must survive the conversion")
+
+	res := evaluateAutogenRule(t, rule)
+	require.NoError(t, res.Error)
+	labels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
+	require.NoError(t, err)
+	require.True(t, found, "expected the pod template labels to be patched: %v", res.PatchedResource.Object)
+	assert.Equal(t, "dev", labels["team"])
+}
+
+// TestEvaluateJSONPatchConstructorTypeMismatchStillRejected guards the compiler
+// type-path check this change relies on: a patch value whose constructor type
+// names do not match their field path from the root is still rejected. The fix
+// keeps JSONPatch and ApplyConfiguration expressions apart instead of making this
+// validation accept either type.
+func TestEvaluateJSONPatchConstructorTypeMismatchStillRejected(t *testing.T) {
+	compiled, errs := NewCompiler().Compile(&v1beta1.MutatingPolicy{Spec: v1beta1.MutatingPolicySpec{
+		Mutations: []admissionregistrationv1alpha1.Mutation{{
+			PatchType: admissionregistrationv1alpha1.PatchTypeJSONPatch,
+			JSONPatch: &admissionregistrationv1alpha1.JSONPatch{
+				Expression: `[JSONPatch{op: "add", path: "/metadata/labels", value: Object{metadata: Object.spec.template.metadata{labels: {'team': 'dev'}}}}]`,
+			},
+		}},
+	}}, nil)
+	require.Empty(t, errs)
+
+	res := compiled.Evaluate(context.TODO(), autogenDeploymentAttributes(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}}, admissionv1.AdmissionRequest{}, &fakeTCM{}, nil, &libs.FakeContextProvider{})
+	require.NotNil(t, res)
+	require.Error(t, res.Error)
+	assert.Contains(t, res.Error.Error(), "unexpected type name")
 }

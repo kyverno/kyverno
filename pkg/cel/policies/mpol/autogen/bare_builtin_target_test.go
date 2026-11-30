@@ -449,3 +449,218 @@ func TestAutogenBareBuiltInNoOpOnlyKeepsBuiltInTarget(t *testing.T) {
 	assert.NotContains(t, result, ExtractionReplacementsRef)
 	assert.Equal(t, `(Object{})`, result[autogen.AutogenDefaults].Spec.Mutations[0].ApplyConfiguration.Expression)
 }
+
+// TestAutogenNoOpApplyConfigurationWithCommentTriviaKeepsBuiltInTarget covers
+// no-op mutations that are only recognisable once CEL comments and redundant
+// parentheses are treated as trivia. A no-op applies nothing, so it must not
+// cost a bare built-in Deployment its rule - and with it the sibling JSONPatch
+// that labels the workload, which extraction mode would skip.
+func TestAutogenNoOpApplyConfigurationWithCommentTriviaKeepsBuiltInTarget(t *testing.T) {
+	jsonPatch := `[JSONPatch{op: "add", path: "/metadata/labels/checked", value: "true"}]`
+	for _, tt := range []struct {
+		name       string
+		expression string
+	}{
+		{name: "empty constructor", expression: `Object{}`},
+		{name: "whitespace only body", expression: `Object { }`},
+		{name: "parenthesised empty constructor", expression: `(Object{})`},
+		{name: "several redundant parentheses", expression: `((Object{}))`},
+		{name: "leading line comment", expression: "// nothing to patch\nObject{}"},
+		{name: "leading block comment", expression: `/* nothing to patch */ Object{}`},
+		{name: "leading comment before redundant parentheses", expression: "// nothing to patch\n(Object{})"},
+		{name: "trailing line comment after redundant parentheses", expression: "(Object{}) // nothing to patch"},
+		{name: "trailing block comment after redundant parentheses", expression: `(Object{}) /* nothing to patch */`},
+		{name: "comment inside the body", expression: `Object{ /* nothing to patch */ }`},
+		{name: "comment between the type name and the body", expression: `Object /* nothing to patch */ {}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			policy := newMutatingPolicyForController([]string{"deployments"}, []admissionregistrationv1alpha1.Mutation{
+				{JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: jsonPatch}},
+				{ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: tt.expression}},
+			})
+			inputCopy := policy.DeepCopy()
+
+			result, err := Autogen(policy)
+			require.NoError(t, err)
+			require.Contains(t, result, autogen.AutogenDefaults, "comments do not make a no-op unconvertible: got refs %v", sets.List(sets.KeySet(result)))
+			assert.NotContains(t, result, ExtractionReplacementsRef)
+
+			generated := result[autogen.AutogenDefaults]
+			require.Len(t, generated.Spec.Mutations, 2)
+			require.NotNil(t, generated.Spec.Mutations[0].JSONPatch)
+			assert.Equal(t, jsonPatch, generated.Spec.Mutations[0].JSONPatch.Expression)
+			require.NotNil(t, generated.Spec.Mutations[1].ApplyConfiguration)
+			assert.Equal(t, tt.expression, generated.Spec.Mutations[1].ApplyConfiguration.Expression, "a no-op is left as written")
+			assert.Equal(t, inputCopy, policy, "input policy must be unchanged")
+		})
+	}
+}
+
+// TestAutogenCommentTriviaDoesNotHideAMeaningfulMutation makes sure comment
+// awareness does not turn a constructor that applies something into a no-op: the
+// constructor is still wrapped for the pod template, and comments written before
+// and inside it are kept.
+func TestAutogenCommentTriviaDoesNotHideAMeaningfulMutation(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		expression string
+		comment    string
+	}{
+		{
+			name:       "leading comment",
+			expression: "// keep the containers\nObject{spec: Object.spec{containers: []}}",
+			comment:    "// keep the containers",
+		},
+		{
+			name:       "comment inside the body",
+			expression: `Object{ /* keep the containers */ spec: Object.spec{containers: []}}`,
+			comment:    "/* keep the containers */",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.False(t, isNoOpPodObject(tt.expression), "a constructor with a field is not a no-op")
+
+			policy := newMutatingPolicyForController([]string{"deployments"}, []admissionregistrationv1alpha1.Mutation{
+				{ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: tt.expression}},
+			})
+			result, err := Autogen(policy)
+			require.NoError(t, err)
+			require.Contains(t, result, autogen.AutogenDefaults, "got refs %v", sets.List(sets.KeySet(result)))
+			assert.NotContains(t, result, ExtractionReplacementsRef)
+
+			expression := result[autogen.AutogenDefaults].Spec.Mutations[0].ApplyConfiguration.Expression
+			assert.Contains(t, expression, "template: Object.spec.template{")
+			assert.Contains(t, expression, "Object.spec.template.spec{containers: []}")
+			assert.Contains(t, expression, tt.comment)
+		})
+	}
+}
+
+// TestAutogenConstructorCommentBeforeSelectorQualifiesType covers a metadata
+// constructor whose dot carries a comment. The type name still has to be
+// qualified for the pod template, and the comment has to survive the rewrite.
+func TestAutogenConstructorCommentBeforeSelectorQualifiesType(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		expression string
+		qualifies  bool
+	}{
+		{
+			name: "line comment before the dot",
+			expression: "Object{metadata: Object // the pod template metadata type\n" +
+				".metadata{labels: {'team': 'dev'}}}",
+			qualifies: true,
+		},
+		{
+			name:       "block comment before the dot",
+			expression: `Object{metadata: Object /* the pod template metadata type */ .metadata{labels: {'team': 'dev'}}}`,
+			qualifies:  true,
+		},
+		{
+			name:       "comment between the type name and the body",
+			expression: `Object{metadata: Object.metadata /* the pod template metadata type */ {labels: {'team': 'dev'}}}`,
+			qualifies:  true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			policy := newMutatingPolicyForController([]string{"deployments"}, []admissionregistrationv1alpha1.Mutation{
+				{ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: tt.expression}},
+			})
+			result, err := Autogen(policy)
+			require.NoError(t, err)
+			require.Contains(t, result, autogen.AutogenDefaults, "got refs %v", sets.List(sets.KeySet(result)))
+			assert.NotContains(t, result, ExtractionReplacementsRef)
+
+			expression := result[autogen.AutogenDefaults].Spec.Mutations[0].ApplyConfiguration.Expression
+			assert.Contains(t, expression, ".spec.template.metadata", "the commented constructor is still qualified")
+			assert.Contains(t, expression, "the pod template metadata type")
+		})
+	}
+}
+
+// TestAutogenVariablesKeepConstructorTypesPerConsumer covers how the generated
+// spec exposes a variable to both kinds of mutation. A JSONPatch value is applied
+// to the workload as written and keeps the pod-shaped constructor types the
+// author wrote, so a variable only it reads is never qualified. A converted
+// ApplyConfiguration value is nested under the pod template and needs the
+// template-qualified type names. A variable read by both gets a qualified copy,
+// and each consumer keeps reading the form it needs.
+func TestAutogenVariablesKeepConstructorTypesPerConsumer(t *testing.T) {
+	t.Run("a JSONPatch only variable keeps its pod-shaped types", func(t *testing.T) {
+		expression := `Object{metadata: Object.metadata{labels: {'team': 'dev'}}}`
+		policy := newMutatingPolicyForController([]string{"deployments"}, []admissionregistrationv1alpha1.Mutation{
+			{JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: `[JSONPatch{op: "add", path: "/metadata/labels", value: variables.patch}]`}},
+		})
+		policy.Spec.Variables = []admissionregistrationv1.Variable{{Name: "patch", Expression: expression}}
+
+		result, err := Autogen(policy)
+		require.NoError(t, err)
+		require.Contains(t, result, autogen.AutogenDefaults, "got refs %v", sets.List(sets.KeySet(result)))
+		generated := result[autogen.AutogenDefaults]
+		require.Len(t, generated.Spec.Variables, 1)
+		assert.Equal(t, expression, generated.Spec.Variables[0].Expression)
+	})
+
+	t.Run("an ApplyConfiguration only variable is qualified", func(t *testing.T) {
+		policy := newMutatingPolicyForController([]string{"deployments"}, []admissionregistrationv1alpha1.Mutation{
+			{ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `Object{metadata: variables.podMetadata}`}},
+		})
+		policy.Spec.Variables = []admissionregistrationv1.Variable{{
+			Name:       "podMetadata",
+			Expression: `Object.metadata{labels: {'team': 'dev'}}`,
+		}}
+
+		result, err := Autogen(policy)
+		require.NoError(t, err)
+		generated := result[autogen.AutogenDefaults]
+		require.Len(t, generated.Spec.Variables, 1, "one consumer needs no second expression")
+		assert.Equal(t, "podMetadata", generated.Spec.Variables[0].Name)
+		assert.Equal(t, `Object.spec.template.metadata{labels: {'team': 'dev'}}`, generated.Spec.Variables[0].Expression)
+		assert.Contains(t, generated.Spec.Mutations[0].ApplyConfiguration.Expression, "metadata: variables.podMetadata")
+	})
+
+	t.Run("a variable read by both consumers is split", func(t *testing.T) {
+		policy := newMutatingPolicyForController([]string{"deployments"}, []admissionregistrationv1alpha1.Mutation{
+			{JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: `[JSONPatch{op: "add", path: "/metadata/labels", value: variables.podMetadata}]`}},
+			{ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `Object{metadata: variables.podMetadata}`}},
+		})
+		policy.Spec.Variables = []admissionregistrationv1.Variable{{
+			Name:       "podMetadata",
+			Expression: `Object.metadata{labels: {'team': 'dev'}}`,
+		}}
+		inputCopy := policy.DeepCopy()
+
+		result, err := Autogen(policy)
+		require.NoError(t, err)
+		generated := result[autogen.AutogenDefaults]
+
+		require.Len(t, generated.Spec.Variables, 2, "the two consumers need different constructor types")
+		assert.Equal(t, "podMetadata", generated.Spec.Variables[0].Name)
+		assert.Equal(t, `Object.metadata{labels: {'team': 'dev'}}`, generated.Spec.Variables[0].Expression)
+		assert.Equal(t, "podMetadata__template", generated.Spec.Variables[1].Name)
+		assert.Equal(t, `Object.spec.template.metadata{labels: {'team': 'dev'}}`, generated.Spec.Variables[1].Expression)
+
+		require.Len(t, generated.Spec.Mutations, 2)
+		assert.Equal(t, `[JSONPatch{op: "add", path: "/metadata/labels", value: variables.podMetadata}]`, generated.Spec.Mutations[0].JSONPatch.Expression)
+		assert.Contains(t, generated.Spec.Mutations[1].ApplyConfiguration.Expression, "metadata: variables.podMetadata__template")
+		assert.Equal(t, inputCopy, policy, "input policy must be unchanged")
+	})
+
+	t.Run("a shared variable without constructor types is not split", func(t *testing.T) {
+		policy := newMutatingPolicyForController([]string{"deployments"}, []admissionregistrationv1alpha1.Mutation{
+			{JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: `[JSONPatch{op: "add", path: "/metadata/labels", value: variables.existing}]`}},
+			{ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `Object{metadata: Object.metadata{labels: variables.existing}}`}},
+		})
+		policy.Spec.Variables = []admissionregistrationv1.Variable{{
+			Name:       "existing",
+			Expression: `object.metadata.labels`,
+		}}
+
+		result, err := Autogen(policy)
+		require.NoError(t, err)
+		generated := result[autogen.AutogenDefaults]
+		require.Len(t, generated.Spec.Variables, 1, "one expression serves both consumers")
+		assert.Equal(t, `object.spec.template.metadata.labels`, generated.Spec.Variables[0].Expression)
+		assert.Contains(t, generated.Spec.Mutations[1].ApplyConfiguration.Expression, "labels: variables.existing")
+	})
+}

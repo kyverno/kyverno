@@ -9,6 +9,7 @@ import (
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/cel/autogen"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 )
@@ -121,9 +122,10 @@ func generateRuleForControllers(spec *policiesv1beta1.MutatingPolicySpec, config
 
 // convertPodToTemplate rewrites a spec's expressions from their pod-shaped form
 // to config's pod template path, reporting false when a mutation cannot be
-// converted safely. Variables and match conditions are only rewritten as
-// selectors: they are evaluated against the workload itself, not against a
-// mutation object, so there is no constructor to wrap.
+// converted safely. Match conditions are only rewritten as selectors: they are
+// evaluated against the workload itself, not against a mutation object, so there
+// is no constructor to wrap. Variables are rewritten per consumer, see
+// convertVariables.
 //
 // remappedToBuiltIn reports that the target is on the built-in path only through
 // ResolveMutatingConfig's explicit canonical form remapping. JSONPatch path and
@@ -137,29 +139,23 @@ func generateRuleForControllers(spec *policiesv1beta1.MutatingPolicySpec, config
 // mode with its original spec intact. The returned reason explains the
 // fallback and is empty on success.
 func convertPodToTemplate(spec *policiesv1beta1.MutatingPolicySpec, config string, remappedToBuiltIn bool) (string, bool) {
-	for i := range spec.Variables {
-		if spec.Variables[i].Expression != "" {
-			expression := autogen.ApplyMutatingCEL([]byte(spec.Variables[i].Expression), config)
-			// A variable can hold a pod object constructor that the mutation then
-			// places under the template (e.g. Object{metadata: variables.m}), so
-			// its constructor type names need the same qualification as the
-			// mutation's own. Otherwise the patch is rejected with a type mismatch.
-			spec.Variables[i].Expression = string(autogen.QualifyMutatingMetadataType(expression, config))
-		}
-	}
-
 	for i := range spec.MatchConditions {
 		if spec.MatchConditions[i].Expression != "" {
 			spec.MatchConditions[i].Expression = string(autogen.ApplyMutatingCEL([]byte(spec.MatchConditions[i].Expression), config))
 		}
 	}
 
+	// A JSONPatch keeps patching the workload itself, so its value keeps the
+	// constructor types its author wrote. Only a converted ApplyConfiguration
+	// mutation is nested under the template.
+	var jsonPatchExpressions, templateExpressions []string
 	for i := range spec.Mutations {
 		mutation := &spec.Mutations[i]
 		if mutation.JSONPatch != nil {
 			if remappedToBuiltIn {
 				return "JSONPatch pointers are not rewritten for the pod template", false
 			}
+			jsonPatchExpressions = append(jsonPatchExpressions, mutation.JSONPatch.Expression)
 			continue
 		}
 		if mutation.ApplyConfiguration != nil && mutation.ApplyConfiguration.Expression != "" {
@@ -177,9 +173,132 @@ func convertPodToTemplate(spec *policiesv1beta1.MutatingPolicySpec, config strin
 				return fmt.Sprintf("mutation %d cannot be rewritten to the pod template", i), false
 			}
 			mutation.ApplyConfiguration.Expression = convertedExpr
+			templateExpressions = append(templateExpressions, convertedExpr)
+		}
+	}
+
+	// A policy has one variable list but two kinds of consumer, and they expect
+	// different constructor type names from it: a JSONPatch value is applied as
+	// written, while an ApplyConfiguration value is nested under the template and
+	// has to name the field paths it reaches there. convertVariables keeps the
+	// pod-shaped expression for the JSONPatch and gives the converted mutations a
+	// template-qualified copy when a variable has both consumers.
+	renamed := convertVariables(
+		spec,
+		config,
+		resolveVariableConsumers(jsonPatchExpressions, spec.Variables),
+		resolveVariableConsumers(templateExpressions, spec.Variables),
+	)
+	if len(renamed) > 0 {
+		for i := range spec.Mutations {
+			mutation := &spec.Mutations[i]
+			if mutation.ApplyConfiguration != nil && mutation.ApplyConfiguration.Expression != "" {
+				mutation.ApplyConfiguration.Expression = string(autogen.RewriteVariableSelectors([]byte(mutation.ApplyConfiguration.Expression), renamed))
+			}
 		}
 	}
 	return "", true
+}
+
+// convertVariables rewrites spec.Variables for the workload target and returns
+// the duplicated variables, mapping the name a JSONPatch keeps to the
+// template-qualified copy the converted ApplyConfiguration mutations read.
+//
+// Selector rewrites apply to every variable: a variable is evaluated against the
+// workload, so a pod field path in it has to move to the pod template.
+// Constructor type names differ per consumer. An ApplyConfiguration value is
+// placed under spec.template by the conversion, so every constructor in it -
+// including one a variable supplies - must name its path below the wrapper,
+// which is why the template-qualified form stays the default. A JSONPatch value
+// is applied to the workload as written and keeps the types the author wrote, so
+// a variable a JSONPatch reads keeps its pod-shaped type names. A variable read
+// by both cannot satisfy both with one expression: the original stays available
+// to the JSONPatch and the copy is read by the converted mutations.
+func convertVariables(spec *policiesv1beta1.MutatingPolicySpec, config string, podTyped, templateTyped sets.Set[string]) map[string]string {
+	renamed := map[string]string{}
+	taken := sets.New[string]()
+	for _, variable := range spec.Variables {
+		taken.Insert(variable.Name)
+	}
+	var copies []admissionregistrationv1.Variable
+	for i := range spec.Variables {
+		variable := &spec.Variables[i]
+		podShaped := string(autogen.ApplyMutatingCEL([]byte(variable.Expression), config))
+		templateShaped := string(autogen.QualifyMutatingMetadataType([]byte(podShaped), config))
+		switch {
+		case !podTyped.Has(variable.Name):
+			variable.Expression = templateShaped
+		case !templateTyped.Has(variable.Name) || podShaped == templateShaped:
+			variable.Expression = podShaped
+		default:
+			name := qualifiedVariableName(variable.Name, taken)
+			taken.Insert(name)
+			variable.Expression = podShaped
+			copies = append(copies, admissionregistrationv1.Variable{Name: name, Expression: templateShaped})
+			renamed[variable.Name] = name
+		}
+	}
+	if len(renamed) == 0 {
+		return nil
+	}
+	// The template-qualified world reads the duplicated variables. The
+	// pod-shaped world, including a duplicated variable's own expression, keeps
+	// the names it already uses, so the JSONPatch side is untouched.
+	for i := range spec.Variables {
+		if _, duplicated := renamed[spec.Variables[i].Name]; duplicated {
+			continue
+		}
+		if !templateTyped.Has(spec.Variables[i].Name) {
+			continue
+		}
+		spec.Variables[i].Expression = string(autogen.RewriteVariableSelectors([]byte(spec.Variables[i].Expression), renamed))
+	}
+	for i := range copies {
+		copies[i].Expression = string(autogen.RewriteVariableSelectors([]byte(copies[i].Expression), renamed))
+	}
+	spec.Variables = append(spec.Variables, copies...)
+	return renamed
+}
+
+// qualifiedVariableName returns a name for the template-qualified copy of
+// variable that no other variable already uses.
+func qualifiedVariableName(variable string, taken sets.Set[string]) string {
+	name := variable + "__template"
+	for taken.Has(name) {
+		name += "_"
+	}
+	return name
+}
+
+// resolveVariableConsumers returns the variables that expressions read, directly
+// or through the variables they reference: a consumer sees the values of the
+// whole chain, so every variable in it is exposed to the same type checks.
+func resolveVariableConsumers(expressions []string, variables []admissionregistrationv1.Variable) sets.Set[string] {
+	declared := sets.New[string]()
+	expressionsByName := map[string]string{}
+	for _, variable := range variables {
+		declared.Insert(variable.Name)
+		expressionsByName[variable.Name] = variable.Expression
+	}
+	consumed := sets.New[string]()
+	var pending []string
+	collect := func(expression string) {
+		for _, name := range autogen.VariableSelectors([]byte(expression)) {
+			if declared.Has(name) && !consumed.Has(name) {
+				consumed.Insert(name)
+				pending = append(pending, name)
+			}
+		}
+	}
+	for _, expression := range expressions {
+		collect(expression)
+	}
+	for len(pending) > 0 {
+		name := pending[0]
+		pending = pending[1:]
+		collect(expressionsByName[name])
+	}
+	return consumed
 }
 
 // convertPodToTemplateExpression converts pod mutation expressions to template
@@ -201,23 +320,34 @@ func convertPodToTemplateExpression(expression string, config string) (string, b
 }
 
 // isNoOpPodObject reports whether expression builds an empty object, which
-// applies nothing to any target. Redundant parentheses and CEL comments are
-// allowed, so Object{}, Object { }, (Object{}) and Object{ /* nothing */ } are
-// all no-ops, while an Object with any field is not.
+// applies nothing to any target. Redundant parentheses and CEL trivia - leading,
+// trailing and inside the body - are allowed, so Object{}, Object { },
+// (Object{}), // nothing to patch followed by Object{} and (Object{}) with a
+// trailing comment are all no-ops, while an Object with any field is not.
 func isNoOpPodObject(expression string) bool {
-	trimmed := strings.TrimSpace(expression)
+	trimmed, ok := trimLeftCELTrivia(expression)
+	if !ok {
+		return false
+	}
 	for strings.HasPrefix(trimmed, "(") {
 		end, ok := matchClosingDelimiter(trimmed, 0)
-		if !ok || end != len(trimmed)-1 {
+		// The redundant parentheses have to enclose the whole expression;
+		// trivia after them, such as a trailing comment, does not change that.
+		if !ok || !isCommentOrWhitespace(trimmed[end+1:]) {
 			return false
 		}
-		trimmed = strings.TrimSpace(trimmed[1:end])
+		if trimmed, ok = trimLeftCELTrivia(trimmed[1:end]); !ok {
+			return false
+		}
 	}
 	rest, ok := strings.CutPrefix(trimmed, "Object")
 	if !ok {
 		return false
 	}
-	content, ok := strings.CutPrefix(strings.TrimLeft(rest, " \t\r\n"), "{")
+	if rest, ok = trimLeftCELTrivia(rest); !ok {
+		return false
+	}
+	content, ok := strings.CutPrefix(rest, "{")
 	if !ok {
 		return false
 	}
@@ -285,19 +415,27 @@ func wrapPodTemplateExpression(expression string, config string) (string, bool) 
 }
 
 // wrapPodObjectConstructor wraps a whole Object{...} constructor, tolerating
-// optional whitespace between "Object" and "{" (e.g. "Object {") and trailing
-// comments. The constructor's metadata type names are qualified for the
-// template at the same time.
+// trivia (whitespace and comments) between the type name and its brace
+// (e.g. "Object {") and around the constructor, including a leading comment
+// that documents the mutation and a trailing one. The constructor's metadata
+// type names are qualified for the template at the same time.
 func wrapPodObjectConstructor(expression string, config string) (string, bool) {
-	trimmed := strings.TrimSpace(expression)
-	leading := expression[:len(expression)-len(strings.TrimLeft(expression, " \t\r\n"))]
-	trailing := expression[len(strings.TrimRight(expression, " \t\r\n")):]
-
-	rest, ok := strings.CutPrefix(trimmed, "Object")
+	// Leading trivia stays in front of the wrapper so a comment above the
+	// constructor is kept where the author wrote it.
+	code, ok := trimLeftCELTrivia(expression)
 	if !ok {
 		return "", false
 	}
-	content, ok := strings.CutPrefix(strings.TrimLeft(rest, " \t\r\n"), "{")
+	leading := expression[:len(expression)-len(code)]
+
+	rest, ok := strings.CutPrefix(code, "Object")
+	if !ok {
+		return "", false
+	}
+	if rest, ok = trimLeftCELTrivia(rest); !ok {
+		return "", false
+	}
+	content, ok := strings.CutPrefix(rest, "{")
 	if !ok {
 		return "", false
 	}
@@ -305,7 +443,7 @@ func wrapPodObjectConstructor(expression string, config string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	// Anything after the constructor must be a comment: a larger expression
+	// Anything after the constructor must be trivia: a larger expression
 	// (a concatenation, a method call, a further selector) is not a shape this
 	// conversion knows how to rewrite.
 	remaining := content[endIndex+1:]
@@ -315,7 +453,7 @@ func wrapPodObjectConstructor(expression string, config string) (string, bool) {
 
 	innerContent := string(autogen.QualifyMutatingMetadataType([]byte(content[:endIndex]), config))
 	wrapper, closingBraces := podTemplateWrapper(config)
-	return leading + wrapper + innerContent + closingBraces + remaining + trailing, true
+	return leading + wrapper + innerContent + closingBraces + remaining, true
 }
 
 // podTemplateWrapper returns the constructor prefix and closing braces that nest
@@ -330,25 +468,34 @@ func podTemplateWrapper(config string) (string, string) {
 // isCommentOrWhitespace reports whether s contains only CEL comments and
 // whitespace.
 func isCommentOrWhitespace(s string) bool {
+	rest, ok := trimLeftCELTrivia(s)
+	return ok && rest == ""
+}
+
+// trimLeftCELTrivia removes the leading CEL trivia - whitespace and comments -
+// from s and reports false when a block comment is not terminated. Comments are
+// trivia to the CEL parser, so an expression's meaning does not depend on them,
+// and a no-op constructor stays a no-op when it is commented.
+func trimLeftCELTrivia(s string) (string, bool) {
 	for {
 		s = strings.TrimLeft(s, " \t\r\n")
 		switch {
 		case s == "":
-			return true
+			return "", true
 		case strings.HasPrefix(s, "//"):
 			newline := strings.IndexByte(s, '\n')
 			if newline < 0 {
-				return true
+				return "", true
 			}
 			s = s[newline+1:]
 		case strings.HasPrefix(s, "/*"):
 			end := strings.Index(s, "*/")
 			if end < 0 {
-				return false
+				return "", false
 			}
 			s = s[end+2:]
 		default:
-			return false
+			return s, true
 		}
 	}
 }

@@ -856,6 +856,30 @@ func TestQualifyMutatingMetadataType(t *testing.T) {
 			want:   `Object{metadata: Object.spec.template.metadata /* pod template metadata */ {labels: {'team': 'dev'}}}`,
 		},
 		{
+			name:   "deployments metadata constructor after a line comment before the dot",
+			config: "deployments",
+			expr:   "Object{metadata: Object // the pod template metadata type\n.metadata{labels: {'team': 'dev'}}}",
+			want:   "Object{metadata: Object // the pod template metadata type\n.spec.template.metadata{labels: {'team': 'dev'}}}",
+		},
+		{
+			name:   "deployments metadata constructor after a block comment before the dot",
+			config: "deployments",
+			expr:   `Object{metadata: Object /* the pod template metadata type */ .metadata{labels: {'team': 'dev'}}}`,
+			want:   `Object{metadata: Object /* the pod template metadata type */ .spec.template.metadata{labels: {'team': 'dev'}}}`,
+		},
+		{
+			name:   "deployments metadata constructor with comments on both sides of the dot",
+			config: "deployments",
+			expr:   `Object{metadata: Object /* a */ . /* b */ metadata{labels: {'team': 'dev'}}}`,
+			want:   `Object{metadata: Object /* a */  /* b */ .spec.template.metadata{labels: {'team': 'dev'}}}`,
+		},
+		{
+			name:   "comment text in a string literal is not a type name",
+			config: "deployments",
+			expr:   `Object{metadata: Object.metadata{annotations: {'note': 'Object // c\n.metadata{'}}}`,
+			want:   `Object{metadata: Object.spec.template.metadata{annotations: {'note': 'Object // c\n.metadata{'}}}`,
+		},
+		{
 			name:   "deployments descendant metadata constructor",
 			config: "deployments",
 			expr:   `Object{metadata: Object.metadata{ownerReferences: [Object.metadata.ownerReferences{name: 'nginx'}]}}`,
@@ -903,4 +927,123 @@ func TestQualifyMutatingMetadataType(t *testing.T) {
 			assert.Equal(t, tt.want, string(QualifyMutatingMetadataType([]byte(tt.expr), tt.config)))
 		})
 	}
+}
+
+// TestApplyMutatingCELCommentsAroundSelectors covers CEL comments written around
+// a selector. A comment is trivia to CEL, so it must not hide the selector from
+// a rewrite, and the rewrite must carry the author's comment over instead of
+// dropping it.
+func TestApplyMutatingCELCommentsAroundSelectors(t *testing.T) {
+	tests := []struct {
+		name string
+		expr string
+		want string
+	}{
+		{
+			name: "line comment before the metadata selector",
+			expr: "object // the pod template metadata\n.metadata.labels",
+			want: "object // the pod template metadata\n.spec.template.metadata.labels",
+		},
+		{
+			name: "block comment before the spec selector",
+			expr: "object /* the pod template spec */ .spec.replicas",
+			want: "object /* the pod template spec */ .spec.template.spec.replicas",
+		},
+		{
+			name: "comment between descendant selectors",
+			expr: "object.metadata /* the pod template metadata */ .labels",
+			want: "object.spec.template.metadata /* the pod template metadata */ .labels",
+		},
+		{
+			name: "optional traversal with a comment",
+			expr: "object.?metadata /* the pod template metadata */ .?labels",
+			want: "object.?spec.template.metadata /* the pod template metadata */ .?labels",
+		},
+		{
+			name: "comment text inside a string literal is not a comment",
+			expr: `Object{metadata: Object.metadata{annotations: {'note': 'object // c\n.metadata.labels'}}}`,
+			want: `Object{metadata: Object.metadata{annotations: {'note': 'object // c\n.metadata.labels'}}}`,
+		},
+		{
+			name: "ordinary expression is unchanged",
+			expr: "object.metadata.name == 'nginx'",
+			want: "object.metadata.name == 'nginx'",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, string(ApplyMutatingCEL([]byte(tt.expr), "deployments")))
+		})
+	}
+}
+
+// TestVariableSelectors lists the variables an expression reads, skipping
+// comments and string literals and ignoring selectors of another object.
+func TestVariableSelectors(t *testing.T) {
+	assert.Equal(t, []string{"a", "b", "a"}, VariableSelectors([]byte(`variables.a + variables.b + variables.a`)))
+	assert.Equal(t, []string{"a"}, VariableSelectors([]byte("variables /* comment */ .a")))
+	assert.Empty(t, VariableSelectors([]byte(`object.spec.containers + 'variables.a'`)))
+	assert.Empty(t, VariableSelectors([]byte("// variables.a\nobject.spec")))
+	assert.Empty(t, VariableSelectors([]byte(`scope.variables.a`)))
+	assert.Empty(t, VariableSelectors([]byte(`variables`)))
+}
+
+// TestRewriteVariableSelectors covers renaming variable references for one
+// consumer of a generated spec, without touching comments, string literals or
+// selectors of another object.
+func TestRewriteVariableSelectors(t *testing.T) {
+	renames := map[string]string{"podMetadata": "podMetadata__template"}
+	tests := []struct {
+		name string
+		expr string
+		want string
+	}{
+		{
+			name: "referenced variable is renamed",
+			expr: `Object{metadata: variables.podMetadata}`,
+			want: `Object{metadata: variables.podMetadata__template}`,
+		},
+		{
+			name: "selector on a renamed variable keeps its selector",
+			expr: `variables.podMetadata.labels['team']`,
+			want: `variables.podMetadata__template.labels['team']`,
+		},
+		{
+			name: "a longer variable name is not a prefix match",
+			expr: `variables.podMetadataExtra`,
+			want: `variables.podMetadataExtra`,
+		},
+		{
+			name: "a variable of another object is not renamed",
+			expr: `scope.variables.podMetadata`,
+			want: `scope.variables.podMetadata`,
+		},
+		{
+			name: "a variable name in a string literal is not renamed",
+			expr: `'variables.podMetadata'`,
+			want: `'variables.podMetadata'`,
+		},
+		{
+			name: "a variable name in a comment is not renamed",
+			expr: "// variables.podMetadata\nvariables.other",
+			want: "// variables.podMetadata\nvariables.other",
+		},
+		{
+			name: "trivia before the selector is kept",
+			expr: "variables /* the pod metadata */ .podMetadata",
+			want: "variables /* the pod metadata */ .podMetadata__template",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, string(RewriteVariableSelectors([]byte(tt.expr), renames)))
+		})
+	}
+}
+
+// TestRewriteVariableSelectorsWithoutRenames is a no-op rewrite: nothing to
+// rename must leave the expression byte for byte as written.
+func TestRewriteVariableSelectorsWithoutRenames(t *testing.T) {
+	expr := "Object{metadata: variables.podMetadata} // variables.podMetadata"
+	assert.Equal(t, expr, string(RewriteVariableSelectors([]byte(expr), nil)))
 }
