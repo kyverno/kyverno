@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"maps"
 	"path"
@@ -27,13 +26,7 @@ import (
 	"k8s.io/utils/ptr"
 )
 
-// buildWebhookRules returns the webhooks for the given policies. When a policy's
-// match conditions cannot be published within the API server limit it returns an
-// error naming the policy and reason, and that policy's webhook is omitted from
-// the returned set. Callers treat the error as fatal for the whole configuration,
-// so no webhook configuration is written in that case.
-func buildWebhookRules(cfg config.Configuration, server, name, queryPath string, servicePort, defaultTimeout int32, caBundle []byte, policies []engineapi.GenericPolicy, expressionCache *expressionCache, excludeBootstrapResources bool) ([]admissionregistrationv1.ValidatingWebhook, error) {
-	var errs []error
+func buildWebhookRules(cfg config.Configuration, server, name, queryPath string, servicePort, defaultTimeout int32, caBundle []byte, policies []engineapi.GenericPolicy, expressionCache *expressionCache) []admissionregistrationv1.ValidatingWebhook {
 	var fineGrained, basic []engineapi.GenericPolicy
 	for _, policy := range policies {
 		p := extractGenericPolicy(policy)
@@ -60,9 +53,6 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 		usedWebhookNames := sets.New[string]()
 		for _, policy := range fineGrained {
 			p := extractGenericPolicy(policy)
-			// FailurePolicy decides both the ignore/fail webhook list and whether the
-			// bootstrap exclusion will claim one of the webhook's match condition slots.
-			failurePolicy := p.GetFailurePolicy(toggle.FromContext(context.TODO()).ForceFailurePolicyIgnore())
 			webhook := admissionregistrationv1.ValidatingWebhook{
 				SideEffects:             &noneOnDryRun,
 				AdmissionReviewVersions: []string{"v1"},
@@ -76,22 +66,26 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 				// policy can have its downstream resources cleaned up.
 				matchConditions = restrictMatchConditionsToCreate(matchConditions)
 			}
-			// When the policy targets Pods, its conditions are used as the guarded Pod
-			// group; otherwise they are the policy's own unguarded group, which applies
-			// to every request the webhook receives.
-			var groups []autogen.MatchConditionGroup
 			if ok := autogen.CanAutoGen(ptr.To(p.GetMatchConstraints())); ok {
-				groups = append(groups, autogen.MatchConditionGroup{
-					Targets: []policiesv1beta1.Target{{
-						Group:    "",
-						Version:  "v1",
-						Resource: "pods",
-						Kind:     "Pod",
-					}},
-					Conditions: matchConditions,
-				})
+				webhook.MatchConditions = append(
+					webhook.MatchConditions,
+					autogen.CreateMatchConditions(
+						"",
+						[]policiesv1beta1.Target{{
+							Group:    "",
+							Version:  "v1",
+							Resource: "pods",
+							Kind:     "Pod",
+						}},
+						matchConditions,
+						usedConditionNames,
+					)...,
+				)
 			} else {
-				groups = append(groups, autogen.MatchConditionGroup{Unguarded: true, Conditions: matchConditions})
+				for _, mc := range matchConditions {
+					usedConditionNames.Insert(mc.Name)
+				}
+				webhook.MatchConditions = append(webhook.MatchConditions, matchConditions...)
 			}
 
 			if policy.AsGeneratingPolicy() != nil || policy.AsNamespacedGeneratingPolicy() != nil {
@@ -118,11 +112,10 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 				}
 				for _, config := range slices.Sorted(maps.Keys(policies)) {
 					policy := policies[config]
-					groups = append(groups, autogen.MatchConditionGroup{
-						Config:     config,
-						Targets:    policy.Targets,
-						Conditions: webhookMatchConditions(validConditions(expressionCache, policy.Spec.MatchConditions)),
-					})
+					webhook.MatchConditions = append(
+						webhook.MatchConditions,
+						autogen.CreateMatchConditions(config, policy.Targets, webhookMatchConditions(validConditions(expressionCache, policy.Spec.MatchConditions)), usedConditionNames)...,
+					)
 					for _, match := range policy.Spec.MatchConstraints.ResourceRules {
 						webhook.Rules = append(webhook.Rules, match.RuleWithOperations)
 					}
@@ -135,11 +128,10 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 				}
 				for _, config := range slices.Sorted(maps.Keys(policies)) {
 					policy := policies[config]
-					groups = append(groups, autogen.MatchConditionGroup{
-						Config:     config,
-						Targets:    policy.Targets,
-						Conditions: webhookMatchConditions(validConditions(expressionCache, policy.Spec.MatchConditions)),
-					})
+					webhook.MatchConditions = append(
+						webhook.MatchConditions,
+						autogen.CreateMatchConditions(config, policy.Targets, webhookMatchConditions(validConditions(expressionCache, policy.Spec.MatchConditions)), usedConditionNames)...,
+					)
 					for _, match := range policy.Spec.MatchConstraints.ResourceRules {
 						webhook.Rules = append(webhook.Rules, match.RuleWithOperations)
 					}
@@ -154,31 +146,21 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 				}
 				for _, config := range slices.Sorted(maps.Keys(policies)) {
 					autogenPolicy := policies[config]
-					groups = append(groups, autogen.MatchConditionGroup{
-						Config:     config,
-						Targets:    autogenPolicy.Targets,
-						Conditions: webhookMatchConditions(validConditions(expressionCache, autogenPolicy.Spec.MatchConditions)),
-					})
+					webhook.MatchConditions = append(
+						webhook.MatchConditions,
+						autogen.CreateMatchConditions(config, autogenPolicy.Targets, webhookMatchConditions(validConditions(expressionCache, autogenPolicy.Spec.MatchConditions)), usedConditionNames)...,
+					)
 					for _, match := range autogenPolicy.Spec.MatchConstraints.ResourceRules {
 						webhook.Rules = append(webhook.Rules, match.RuleWithOperations)
 					}
 				}
 			}
 
-			// Matching is conjunctive, so folding each group into one condition keeps
-			// every filter while staying inside the API server's match condition limit.
-			webhookConditions, err := policyMatchConditions(p, groups, matchConditionBudget(excludeBootstrapResources, failurePolicy), usedConditionNames)
-			if err != nil {
-				errs = append(errs, err)
-				continue
-			}
-			webhook.MatchConditions = webhookConditions
-
 			if p.GetMatchConstraints().MatchPolicy != nil && *p.GetMatchConstraints().MatchPolicy == admissionregistrationv1.Exact {
 				webhook.MatchPolicy = p.GetMatchConstraints().MatchPolicy
 			}
 			webhook.TimeoutSeconds = ptr.To(policyWebhookTimeout(defaultTimeout, p))
-			if failurePolicy == admissionregistrationv1.Ignore {
+			if p.GetFailurePolicy(toggle.FromContext(context.TODO()).ForceFailurePolicyIgnore()) == admissionregistrationv1.Ignore {
 				webhook.FailurePolicy = ptr.To(admissionregistrationv1.Ignore)
 				webhook.Name = uniqueName(generateName(name+"-ignore-finegrained", p), usedWebhookNames)
 				webhook.ClientConfig = newClientConfig(server, servicePort, caBundle, path.Join(queryPath, p.GetName()))
@@ -343,7 +325,7 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 			webhooks = append(webhooks, webhookIgnore)
 		}
 	}
-	return webhooks, errors.Join(errs...)
+	return webhooks
 }
 
 // policyWebhookTimeout returns the effective timeout for a policy's webhook: the policy's
@@ -563,23 +545,4 @@ func uniqueName(name string, used sets.Set[string]) string {
 	}
 	used.Insert(candidate)
 	return candidate
-}
-
-// policyMatchConditions assembles a policy's match condition groups within the
-// webhook budget. It returns no conditions when they cannot all be published, and
-// names the policy so the reconcile error identifies it.
-func policyMatchConditions(p policiesv1beta1.GenericPolicy, groups []autogen.MatchConditionGroup, budget int, used sets.Set[string]) ([]admissionregistrationv1.MatchCondition, error) {
-	conditions, err := autogen.BuildMatchConditions(groups, budget, used)
-	if err != nil {
-		return nil, fmt.Errorf("cannot build match conditions for policy %s: %w", policyLabel(p), err)
-	}
-	return conditions, nil
-}
-
-// policyLabel identifies a policy in error messages.
-func policyLabel(p policiesv1beta1.GenericPolicy) string {
-	if ns := p.GetNamespace(); ns != "" {
-		return ns + "/" + p.GetName()
-	}
-	return p.GetName()
 }

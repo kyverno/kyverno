@@ -109,7 +109,7 @@ func TestWebhookScopeMinimizedWhenAutogenVAPGenerated(t *testing.T) {
 			activePols, err := ctrl.getValidatingPolicies()
 			require.NoError(t, err)
 
-			webhooks, err := buildWebhookRules(
+			webhooks := buildWebhookRules(
 				config.NewDefaultConfiguration(false),
 				"",
 				"kyverno-resource-validating-webhook-cfg",
@@ -119,9 +119,7 @@ func TestWebhookScopeMinimizedWhenAutogenVAPGenerated(t *testing.T) {
 				[]byte("ca"),
 				activePols,
 				NewExpressionCache(),
-				false,
 			)
-			require.NoError(t, err)
 			assert.Len(t, webhooks, tt.wantWebhookCount)
 			for _, r := range tt.wantResources {
 				assert.True(t, webhookContainsResource(webhooks, r), "expected resource %q in webhook rules", r)

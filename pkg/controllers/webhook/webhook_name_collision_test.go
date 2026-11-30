@@ -41,14 +41,12 @@ func TestBuildWebhookRules_FineGrainedNamespacedNamesDoNotCollide(t *testing.T) 
 			},
 		})
 	}
-	webhooks, err := buildWebhookRules(
+	webhooks := buildWebhookRules(
 		config.NewDefaultConfiguration(false),
 		"", config.NamespacedValidatingPolicyWebhookName, "/nvpol", 0, DefaultWebhookTimeout, nil,
 		[]engineapi.GenericPolicy{nvpol("a", "b-c"), nvpol("a-b", "c")},
 		NewExpressionCache(),
-		false,
 	)
-	require.NoError(t, err)
 	require.Len(t, webhooks, 2)
 	assert.NotEqual(t, webhooks[0].Name, webhooks[1].Name)
 	for i, w := range webhooks {
@@ -90,14 +88,12 @@ func TestBuildWebhookRules_ShortenedNameCannotBeClaimedByAnotherPolicy(t *testin
 	claimant := nvpol("ns", strings.TrimPrefix(shortened, base+"-ns."))
 	require.Equal(t, shortened, generateName(base, extractGenericPolicy(claimant)))
 
-	webhooks, err := buildWebhookRules(
+	webhooks := buildWebhookRules(
 		config.NewDefaultConfiguration(false),
 		"", config.NamespacedValidatingPolicyWebhookName, "/nvpol", 0, DefaultWebhookTimeout, nil,
 		[]engineapi.GenericPolicy{long, claimant},
 		NewExpressionCache(),
-		false,
 	)
-	require.NoError(t, err)
 	require.Len(t, webhooks, 2)
 	assert.NotEqual(t, webhooks[0].Name, webhooks[1].Name)
 	for i, w := range webhooks {
