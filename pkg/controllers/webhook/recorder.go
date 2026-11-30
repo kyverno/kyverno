@@ -14,6 +14,7 @@ type Recorder struct {
 type StateRecorder interface {
 	Ready(string) (bool, bool)
 	Record(string)
+	Forget(string)
 	Reset()
 	NotifyChannel() <-chan string
 }
@@ -43,6 +44,19 @@ func (s *Recorder) Record(key string) {
 	s.lock.Unlock()
 
 	if s.notifyChan != nil && (!ok || !ready) {
+		s.notifyChan <- key
+	}
+}
+
+// Forget records a policy as not configured, so the policy status controller reports
+// WebhookConfigured=False for it, including a policy that was never recorded before.
+func (s *Recorder) Forget(key string) {
+	s.lock.Lock()
+	ready, ok := s.data[key]
+	s.data[key] = false
+	s.lock.Unlock()
+
+	if s.notifyChan != nil && (!ok || ready) {
 		s.notifyChan <- key
 	}
 }

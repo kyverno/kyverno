@@ -26,7 +26,82 @@ import (
 	"k8s.io/utils/ptr"
 )
 
-func buildWebhookRules(cfg config.Configuration, server, name, queryPath string, servicePort int32, caBundle []byte, policies []engineapi.GenericPolicy, expressionCache *expressionCache) []admissionregistrationv1.ValidatingWebhook {
+// The autogen entry points are variables so tests can make them fail. None of them returns an
+// error today, but their signatures allow it, and the webhook must stay safe when one does.
+var (
+	vpolAutogenFn  = vpolautogen.Autogen
+	ivpolAutogenFn = ivpolautogen.Autogen
+	mpolAutogenFn  = mpolautogen.Autogen
+)
+
+// autogenWebhookConfig is one pod controller expansion of a policy, reduced to what a webhook needs.
+type autogenWebhookConfig struct {
+	name            string
+	targets         []policiesv1beta1.Target
+	matchConditions []admissionregistrationv1.MatchCondition
+	rules           []admissionregistrationv1.RuleWithOperations
+}
+
+// autogenWebhookConfigs returns the pod controller expansions of a validating, image validating or
+// mutating policy, sorted by config name. Other policy kinds have none.
+func autogenWebhookConfigs(policy engineapi.GenericPolicy) ([]autogenWebhookConfig, error) {
+	var out []autogenWebhookConfig
+	add := func(name string, targets []policiesv1beta1.Target, matchConditions []admissionregistrationv1.MatchCondition, matchConstraints *admissionregistrationv1.MatchResources) {
+		config := autogenWebhookConfig{name: name, targets: targets, matchConditions: matchConditions}
+		for _, match := range matchConstraints.ResourceRules {
+			config.rules = append(config.rules, match.RuleWithOperations)
+		}
+		out = append(out, config)
+	}
+	if vpol := policy.AsValidatingPolicyLike(); vpol != nil {
+		configs, err := vpolAutogenFn(vpol)
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range slices.Sorted(maps.Keys(configs)) {
+			add(name, configs[name].Targets, configs[name].Spec.MatchConditions, configs[name].Spec.MatchConstraints)
+		}
+	}
+	if ivpol := policy.AsImageValidatingPolicyLike(); ivpol != nil {
+		configs, err := ivpolAutogenFn(ivpol)
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range slices.Sorted(maps.Keys(configs)) {
+			add(name, configs[name].Targets, configs[name].Spec.MatchConditions, configs[name].Spec.MatchConstraints)
+		}
+	}
+	if mpol := policy.AsMutatingPolicyLike(); mpol != nil {
+		configs, err := mpolAutogenFn(mpol)
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range slices.Sorted(maps.Keys(configs)) {
+			add(name, configs[name].Targets, configs[name].Spec.MatchConditions, configs[name].Spec.MatchConstraints)
+		}
+	}
+	return out, nil
+}
+
+// policyAutogenConfigs returns the pod controller expansions of a policy. When autogen fails, the
+// policy keeps its own rules and loses only the expansions: Pods created by a controller still reach
+// Kyverno, so the policy is still enforced at the Pod level. Dropping the whole policy instead would
+// remove every webhook rule for it while its engine keeps the last compiled version. The caller must
+// not report a degraded policy as configured.
+func policyAutogenConfigs(policy engineapi.GenericPolicy) ([]autogenWebhookConfig, bool) {
+	configs, err := autogenWebhookConfigs(policy)
+	if err != nil {
+		logger.Error(err, "failed to auto-generate pod controller rules, registering the policy without them",
+			"kind", policy.GetKind(), "namespace", policy.GetNamespace(), "name", policy.GetName())
+		return nil, false
+	}
+	return configs, true
+}
+
+// buildWebhookRules builds the webhooks for policies. It also returns the degraded policies, the ones
+// registered without their pod controller rules because autogen failed for them.
+func buildWebhookRules(cfg config.Configuration, server, name, queryPath string, servicePort int32, caBundle []byte, policies []engineapi.GenericPolicy, expressionCache *expressionCache) ([]admissionregistrationv1.ValidatingWebhook, []engineapi.GenericPolicy) {
+	var degraded []engineapi.GenericPolicy
 	var fineGrained, basic []engineapi.GenericPolicy
 	for _, policy := range policies {
 		p := extractGenericPolicy(policy)
@@ -104,55 +179,16 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 					webhook.Rules = append(webhook.Rules, match.RuleWithOperations)
 				}
 			}
-			if vpol := policy.AsValidatingPolicyLike(); vpol != nil {
-				policies, err := vpolautogen.Autogen(vpol)
-				if err != nil {
-					continue
-				}
-				for _, config := range slices.Sorted(maps.Keys(policies)) {
-					policy := policies[config]
-					webhook.MatchConditions = append(
-						webhook.MatchConditions,
-						autogen.CreateMatchConditions(config, policy.Targets, webhookMatchConditions(validConditions(expressionCache, policy.Spec.MatchConditions)), usedConditionNames)...,
-					)
-					for _, match := range policy.Spec.MatchConstraints.ResourceRules {
-						webhook.Rules = append(webhook.Rules, match.RuleWithOperations)
-					}
-				}
+			configs, ok := policyAutogenConfigs(policy)
+			if !ok {
+				degraded = append(degraded, policy)
 			}
-			if ivpol := policy.AsImageValidatingPolicyLike(); ivpol != nil {
-				policies, err := ivpolautogen.Autogen(ivpol)
-				if err != nil {
-					continue
-				}
-				for _, config := range slices.Sorted(maps.Keys(policies)) {
-					policy := policies[config]
-					webhook.MatchConditions = append(
-						webhook.MatchConditions,
-						autogen.CreateMatchConditions(config, policy.Targets, webhookMatchConditions(validConditions(expressionCache, policy.Spec.MatchConditions)), usedConditionNames)...,
-					)
-					for _, match := range policy.Spec.MatchConstraints.ResourceRules {
-						webhook.Rules = append(webhook.Rules, match.RuleWithOperations)
-					}
-				}
-			}
-
-			if mpol := policy.AsMutatingPolicyLike(); mpol != nil {
-				policies, err := mpolautogen.Autogen(mpol)
-				if err != nil {
-					logger.Error(err, "failed to auto-generate mutating policy", "policy", mpol.GetName())
-					continue
-				}
-				for _, config := range slices.Sorted(maps.Keys(policies)) {
-					autogenPolicy := policies[config]
-					webhook.MatchConditions = append(
-						webhook.MatchConditions,
-						autogen.CreateMatchConditions(config, autogenPolicy.Targets, webhookMatchConditions(validConditions(expressionCache, autogenPolicy.Spec.MatchConditions)), usedConditionNames)...,
-					)
-					for _, match := range autogenPolicy.Spec.MatchConstraints.ResourceRules {
-						webhook.Rules = append(webhook.Rules, match.RuleWithOperations)
-					}
-				}
+			for _, config := range configs {
+				webhook.MatchConditions = append(
+					webhook.MatchConditions,
+					autogen.CreateMatchConditions(config.name, config.targets, webhookMatchConditions(validConditions(expressionCache, config.matchConditions)), usedConditionNames)...,
+				)
+				webhook.Rules = append(webhook.Rules, config.rules...)
 			}
 
 			if p.GetMatchConstraints().MatchPolicy != nil && *p.GetMatchConstraints().MatchPolicy == admissionregistrationv1.Exact {
@@ -225,71 +261,12 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 		for _, policy := range basic {
 			p := extractGenericPolicy(policy)
 			var webhookRules []admissionregistrationv1.RuleWithOperations
-			if vpol, ok := p.(*policiesv1beta1.ValidatingPolicy); ok {
-				rules, err := vpolautogen.Autogen(vpol)
-				if err != nil {
-					continue
-				}
-				for _, rule := range rules {
-					for _, match := range rule.Spec.MatchConstraints.ResourceRules {
-						webhookRules = append(webhookRules, match.RuleWithOperations)
-					}
-				}
+			configs, ok := policyAutogenConfigs(policy)
+			if !ok {
+				degraded = append(degraded, policy)
 			}
-			if nvpol, ok := p.(*policiesv1beta1.NamespacedValidatingPolicy); ok {
-				rules, err := vpolautogen.Autogen(nvpol)
-				if err != nil {
-					continue
-				}
-				for _, rule := range rules {
-					for _, match := range rule.Spec.MatchConstraints.ResourceRules {
-						webhookRules = append(webhookRules, match.RuleWithOperations)
-					}
-				}
-			}
-			if ivpol, ok := p.(*policiesv1beta1.ImageValidatingPolicy); ok {
-				autogeneratedIvPols, err := ivpolautogen.Autogen(ivpol)
-				if err != nil {
-					continue
-				}
-				for _, p := range autogeneratedIvPols {
-					for _, match := range p.Spec.MatchConstraints.ResourceRules {
-						webhookRules = append(webhookRules, match.RuleWithOperations)
-					}
-				}
-			}
-			if nivpol, ok := p.(*policiesv1beta1.NamespacedImageValidatingPolicy); ok {
-				autogeneratedNivPols, err := ivpolautogen.Autogen(nivpol)
-				if err != nil {
-					continue
-				}
-				for _, p := range autogeneratedNivPols {
-					for _, match := range p.Spec.MatchConstraints.ResourceRules {
-						webhookRules = append(webhookRules, match.RuleWithOperations)
-					}
-				}
-			}
-			if mpol := policy.AsMutatingPolicy(); mpol != nil {
-				rules, err := mpolautogen.Autogen(mpol)
-				if err != nil {
-					continue
-				}
-				for _, rule := range rules {
-					for _, match := range rule.Spec.MatchConstraints.ResourceRules {
-						webhookRules = append(webhookRules, match.RuleWithOperations)
-					}
-				}
-			}
-			if nmpol := policy.AsNamespacedMutatingPolicy(); nmpol != nil {
-				rules, err := mpolautogen.Autogen(nmpol)
-				if err != nil {
-					continue
-				}
-				for _, rule := range rules {
-					for _, match := range rule.Spec.MatchConstraints.ResourceRules {
-						webhookRules = append(webhookRules, match.RuleWithOperations)
-					}
-				}
+			for _, config := range configs {
+				webhookRules = append(webhookRules, config.rules...)
 			}
 			if policy.AsGeneratingPolicy() != nil || policy.AsNamespacedGeneratingPolicy() != nil {
 				// all four operations including CONNECT are needed for generate.
@@ -321,7 +298,7 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 			webhooks = append(webhooks, webhookIgnore)
 		}
 	}
-	return webhooks
+	return webhooks, degraded
 }
 
 // selectorGroup is a set of policies that resolve to the same namespace and object selectors and

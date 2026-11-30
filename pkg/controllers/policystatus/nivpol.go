@@ -2,10 +2,8 @@ package policystatus
 
 import (
 	"context"
-	"fmt"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
-	ivpolautogen "github.com/kyverno/kyverno/pkg/cel/policies/ivpol/autogen"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	controllerutils "github.com/kyverno/kyverno/pkg/utils/controller"
 	datautils "github.com/kyverno/kyverno/pkg/utils/data"
@@ -28,12 +26,13 @@ func (c controller) updateNivpolStatus(ctx context.Context, nivpol *policiesv1be
 			conditionStatus.Ready = &ready
 		}
 		// autogen
-		rules, err := ivpolautogen.Autogen(nivpol)
-		if err != nil {
-			return fmt.Errorf("failed to build autogen rules for nivpol %s: %v", nivpol.GetName(), err)
-		}
-		autogenStatus := policiesv1beta1.ImageValidatingPolicyAutogenStatus{
-			Configs: rules,
+		// On failure keep the last computed configs and still write the conditions, so a policy
+		// the webhook registers without its pod controller rules reports WebhookConfigured=False.
+		autogenStatus := nivpol.Status.Autogen
+		if rules, err := ivpolAutogenFn(nivpol); err != nil {
+			logger.Error(err, "failed to compute autogen configs, keeping the previous ones", "namespace", nivpol.GetNamespace(), "name", nivpol.GetName())
+		} else {
+			autogenStatus = policiesv1beta1.ImageValidatingPolicyAutogenStatus{Configs: rules}
 		}
 		// assign
 		nivpol.Status = policiesv1beta1.ImageValidatingPolicyStatus{
