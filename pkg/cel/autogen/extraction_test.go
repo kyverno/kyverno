@@ -260,6 +260,13 @@ func TestResolveMutatingConfig(t *testing.T) {
 			name: "deployments.v2.apps",
 		},
 		{
+			// DaemonSet and ReplicaSet were never served under apps/v1beta1.
+			name: "daemonsets.v1beta1.apps",
+		},
+		{
+			name: "replicasets.v1beta1.apps",
+		},
+		{
 			// Custom workload CRDs keep their own extraction target so
 			// their existing (unsupported) mutation path is unchanged.
 			name: "jobsets.v1alpha2.jobset.x-k8s.io",
@@ -336,16 +343,9 @@ func TestResolveConfigVersionCompatibility(t *testing.T) {
 			},
 		},
 		{
+			// DaemonSet and ReplicaSet were never served under apps/v1beta1
+			// (they moved from extensions/v1beta1 into apps/v1beta2).
 			name: "daemonsets.v1beta1.apps",
-			want: &Config{
-				Target: policiesv1beta1.Target{
-					Group:    "apps",
-					Version:  "v1beta1",
-					Resource: "daemonsets",
-					Kind:     "DaemonSet",
-				},
-				ReplacementsRef: ExtractionReplacementsRef,
-			},
 		},
 		{
 			name: "daemonsets.v1beta2.apps",
@@ -361,15 +361,6 @@ func TestResolveConfigVersionCompatibility(t *testing.T) {
 		},
 		{
 			name: "replicasets.v1beta1.apps",
-			want: &Config{
-				Target: policiesv1beta1.Target{
-					Group:    "apps",
-					Version:  "v1beta1",
-					Resource: "replicasets",
-					Kind:     "ReplicaSet",
-				},
-				ReplacementsRef: ExtractionReplacementsRef,
-			},
 		},
 		{
 			name: "replicasets.v1beta2.apps",

@@ -336,6 +336,9 @@ func qualifiedVariableName(variable string, taken sets.Set[string]) string {
 // resolveVariableConsumers returns the variables that expressions read, directly
 // or through the variables they reference: a consumer sees the values of the
 // whole chain, so every variable in it is exposed to the same type checks.
+// When any expression accesses the policy-level `variables` namespace in an
+// indirect or opaque way whose field names cannot be resolved statically, all
+// declared variables are conservatively marked as consumed.
 func resolveVariableConsumers(expressions []string, variables []admissionregistrationv1.Variable) sets.Set[string] {
 	declared := sets.New[string]()
 	expressionsByName := map[string]string{}
@@ -345,8 +348,13 @@ func resolveVariableConsumers(expressions []string, variables []admissionregistr
 	}
 	consumed := sets.New[string]()
 	var pending []string
+	opaque := false
 	collect := func(expression string) {
-		for _, name := range autogen.VariableSelectors([]byte(expression)) {
+		names, exprOpaque := autogen.AnalyzeVariableSelectors([]byte(expression))
+		if exprOpaque {
+			opaque = true
+		}
+		for _, name := range names {
 			if declared.Has(name) && !consumed.Has(name) {
 				consumed.Insert(name)
 				pending = append(pending, name)
@@ -356,10 +364,13 @@ func resolveVariableConsumers(expressions []string, variables []admissionregistr
 	for _, expression := range expressions {
 		collect(expression)
 	}
-	for len(pending) > 0 {
+	for len(pending) > 0 && !opaque {
 		name := pending[0]
 		pending = pending[1:]
 		collect(expressionsByName[name])
+	}
+	if opaque {
+		return declared.Clone()
 	}
 	return consumed
 }

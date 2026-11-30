@@ -989,6 +989,44 @@ func TestVariableSelectors(t *testing.T) {
 	assert.Empty(t, VariableSelectors([]byte("// variables.a\nobject.spec")))
 	assert.Empty(t, VariableSelectors([]byte(`scope.variables.a`)))
 	assert.Empty(t, VariableSelectors([]byte(`variables`)))
+
+	// Indirect / grouped access
+	names, opaque := AnalyzeVariableSelectors([]byte(`dyn(variables).podMetadata`))
+	assert.Equal(t, []string{"podMetadata"}, names)
+	assert.False(t, opaque)
+
+	names, opaque = AnalyzeVariableSelectors([]byte(`(variables).podMetadata`))
+	assert.Equal(t, []string{"podMetadata"}, names)
+	assert.False(t, opaque)
+
+	names, opaque = AnalyzeVariableSelectors([]byte(`cel.bind(v, variables, v.podMetadata)`))
+	assert.Empty(t, names)
+	assert.True(t, opaque)
+
+	// Scope-aware comprehension handling
+	names, opaque = AnalyzeVariableSelectors([]byte(`[{'meta': 'expected'}].map(variables, variables.meta)[0]`))
+	assert.Empty(t, names)
+	assert.False(t, opaque)
+
+	names, opaque = AnalyzeVariableSelectors([]byte(`[{'meta': 'expected'}].map(item, variables.meta)[0]`))
+	assert.Equal(t, []string{"meta"}, names)
+	assert.False(t, opaque)
+
+	names, opaque = AnalyzeVariableSelectors([]byte(`[1].map(variables, [2].map(y, variables.meta))`))
+	assert.Empty(t, names)
+	assert.False(t, opaque)
+
+	names, opaque = AnalyzeVariableSelectors([]byte(`[1].map(x, [{'meta': 'a'}].map(variables, variables.meta))`))
+	assert.Empty(t, names)
+	assert.False(t, opaque)
+
+	names, opaque = AnalyzeVariableSelectors([]byte(`[{'meta': variables.realMeta}].map(variables, variables.meta)[0]`))
+	assert.Equal(t, []string{"realMeta"}, names)
+	assert.False(t, opaque)
+
+	names, opaque = AnalyzeVariableSelectors([]byte(`cel.bind(variables, {'meta': 'expected'}, variables.meta)`))
+	assert.Empty(t, names)
+	assert.False(t, opaque)
 }
 
 // TestRewriteVariableSelectors covers renaming variable references for one
@@ -1065,6 +1103,41 @@ func TestRewriteVariableSelectors(t *testing.T) {
 			name: "trivia before optional selector is kept",
 			expr: "variables /* the pod metadata */ .?podMetadata",
 			want: "variables /* the pod metadata */ .?podMetadata__template",
+		},
+		{
+			name: "grouped variables selector is renamed",
+			expr: `(variables).podMetadata`,
+			want: `(variables).podMetadata__template`,
+		},
+		{
+			name: "dyn(variables) selector is renamed",
+			expr: `dyn(variables).podMetadata`,
+			want: `dyn(variables).podMetadata__template`,
+		},
+		{
+			name: "has(variables.podMetadata) is renamed",
+			expr: `has(variables.podMetadata)`,
+			want: `has(variables.podMetadata__template)`,
+		},
+		{
+			name: "comprehension iterator named variables is not renamed",
+			expr: `[{'podMetadata': 'expected'}].map(variables, variables.podMetadata)[0]`,
+			want: `[{'podMetadata': 'expected'}].map(variables, variables.podMetadata)[0]`,
+		},
+		{
+			name: "comprehension with different iterator renames policy variables",
+			expr: `[{'podMetadata': 'expected'}].map(item, variables.podMetadata)[0]`,
+			want: `[{'podMetadata': 'expected'}].map(item, variables.podMetadata__template)[0]`,
+		},
+		{
+			name: "nested comprehension keeps outer shadowed variables untouched",
+			expr: `[1].map(variables, [2].map(y, variables.podMetadata))`,
+			want: `[1].map(variables, [2].map(y, variables.podMetadata))`,
+		},
+		{
+			name: "policy-level direct and optional selectors alongside shadowed variables",
+			expr: `[{'a': variables.podMetadata, 'b': variables.?podMetadata}].map(variables, variables.podMetadata)[0]`,
+			want: `[{'a': variables.podMetadata__template, 'b': variables.?podMetadata__template}].map(variables, variables.podMetadata)[0]`,
 		},
 	}
 	for _, tt := range tests {

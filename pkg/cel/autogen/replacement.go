@@ -3,6 +3,15 @@ package autogen
 import (
 	"bytes"
 	"slices"
+	"sort"
+	"sync"
+	"unicode/utf8"
+
+	"github.com/google/cel-go/cel"
+	"github.com/google/cel-go/common/ast"
+	"github.com/google/cel-go/common/operators"
+	"github.com/google/cel-go/ext"
+	"k8s.io/apimachinery/pkg/util/sets"
 )
 
 type Replacement struct {
@@ -647,11 +656,41 @@ func isIdentifierByte(b byte) bool {
 		(b >= '0' && b <= '9')
 }
 
+var variableParserEnv = sync.OnceValues(func() (*cel.Env, error) {
+	return cel.NewEnv(cel.OptionalTypes(), ext.Bindings())
+})
+
 // VariableSelectors returns the policy variable names that data reads through
-// the variables object, in order of appearance. CEL comments and string
-// literals are skipped, so a name that only appears in one of them is not
-// reported.
+// the policy-level variables namespace, in order of appearance. Local bindings
+// (such as comprehension iterators or cel.bind variables named `variables`),
+// CEL comments, and string literals are ignored.
 func VariableSelectors(data []byte) []string {
+	names, _ := AnalyzeVariableSelectors(data)
+	return names
+}
+
+// AnalyzeVariableSelectors inspects data using the CEL parser and AST to
+// discover policy-level `variables` references while respecting comprehension
+// and binding scopes. It returns the discovered variable names in order of
+// appearance, and reports opaque=true when the policy-level `variables`
+// namespace is accessed indirectly in a way whose exact field names cannot be
+// determined statically (for example `variables[dynamicKey]`, passing
+// `variables` to a function, or an unparseable expression).
+func AnalyzeVariableSelectors(data []byte) ([]string, bool) {
+	env, err := variableParserEnv()
+	if err != nil {
+		return scanVariableSelectorsFallback(data), bytes.Contains(data, []byte("variables"))
+	}
+	parsed, issues := env.Parse(string(data))
+	if issues != nil && issues.Err() != nil {
+		return scanVariableSelectorsFallback(data), bytes.Contains(data, []byte("variables"))
+	}
+	native := parsed.NativeRep()
+	names, _, opaque := walkVariableAccess(native.Expr(), native.SourceInfo(), data, nil)
+	return names, opaque
+}
+
+func scanVariableSelectorsFallback(data []byte) []string {
 	var names []string
 	root := []byte("variables")
 	transformCEL(data, func(data []byte, i int) (int, []byte, bool) {
@@ -680,15 +719,247 @@ func VariableSelectors(data []byte) []string {
 	return names
 }
 
+type variableAccessSite struct {
+	name      string
+	operandID int64
+	litID     int64 // non-zero for bracket index selectors
+}
+
+func walkVariableAccess(root ast.Expr, info *ast.SourceInfo, data []byte, renames map[string]string) ([]string, []variableAccessSite, bool) {
+	var names []string
+	var sites []variableAccessSite
+	opaque := false
+
+	var visit func(expr ast.Expr, shadowed sets.Set[string])
+	visit = func(expr ast.Expr, shadowed sets.Set[string]) {
+		if expr == nil {
+			return
+		}
+		switch expr.Kind() {
+		case ast.IdentKind:
+			if expr.AsIdent() == "variables" && !shadowed.Has("variables") {
+				opaque = true
+			}
+		case ast.SelectKind:
+			sel := expr.AsSelect()
+			if isVariablesNamespaceExpr(sel.Operand(), shadowed) {
+				name := sel.FieldName()
+				names = append(names, name)
+				if _, ok := renames[name]; ok {
+					sites = append(sites, variableAccessSite{name: name, operandID: variablesIdentID(sel.Operand())})
+				}
+				return
+			}
+			visit(sel.Operand(), shadowed)
+		case ast.CallKind:
+			call := expr.AsCall()
+			fn := call.FunctionName()
+			if (fn == operators.OptSelect || fn == operators.Index || fn == "_[?_]") &&
+				len(call.Args()) == 2 && isVariablesNamespaceExpr(call.Args()[0], shadowed) {
+				arg1 := call.Args()[1]
+				if arg1.Kind() == ast.LiteralKind {
+					if name, ok := arg1.AsLiteral().Value().(string); ok {
+						names = append(names, name)
+						if _, ok := renames[name]; ok {
+							if fn == operators.OptSelect {
+								sites = append(sites, variableAccessSite{name: name, operandID: variablesIdentID(call.Args()[0])})
+							} else {
+								sites = append(sites, variableAccessSite{name: name, litID: arg1.ID()})
+							}
+						}
+						return
+					}
+				}
+				opaque = true
+				visit(arg1, shadowed)
+				return
+			}
+			if call.IsMemberFunction() {
+				visit(call.Target(), shadowed)
+			}
+			for _, arg := range call.Args() {
+				visit(arg, shadowed)
+			}
+		case ast.ComprehensionKind:
+			comp := expr.AsComprehension()
+			visit(comp.IterRange(), shadowed)
+			visit(comp.AccuInit(), shadowed)
+
+			condShadowed := shadowed.Clone()
+			if comp.AccuVar() != "" {
+				condShadowed.Insert(comp.AccuVar())
+			}
+			visit(comp.LoopCondition(), condShadowed)
+
+			stepShadowed := condShadowed.Clone()
+			if comp.IterVar() != "" {
+				stepShadowed.Insert(comp.IterVar())
+			}
+			if comp.HasIterVar2() && comp.IterVar2() != "" {
+				stepShadowed.Insert(comp.IterVar2())
+			}
+			visit(comp.LoopStep(), stepShadowed)
+			visit(comp.Result(), condShadowed)
+		case ast.ListKind:
+			for _, elem := range expr.AsList().Elements() {
+				visit(elem, shadowed)
+			}
+		case ast.MapKind:
+			for _, entry := range expr.AsMap().Entries() {
+				me := entry.AsMapEntry()
+				visit(me.Key(), shadowed)
+				visit(me.Value(), shadowed)
+			}
+		case ast.StructKind:
+			for _, field := range expr.AsStruct().Fields() {
+				visit(field.AsStructField().Value(), shadowed)
+			}
+		}
+	}
+
+	visit(root, sets.New[string]())
+	return names, sites, opaque
+}
+
+func isVariablesNamespaceExpr(expr ast.Expr, shadowed sets.Set[string]) bool {
+	return variablesIdentID(expr) != 0 && !shadowed.Has("variables")
+}
+
+func variablesIdentID(expr ast.Expr) int64 {
+	if expr == nil {
+		return 0
+	}
+	switch expr.Kind() {
+	case ast.IdentKind:
+		if expr.AsIdent() == "variables" {
+			return expr.ID()
+		}
+	case ast.CallKind:
+		call := expr.AsCall()
+		if !call.IsMemberFunction() && call.FunctionName() == "dyn" && len(call.Args()) == 1 {
+			return variablesIdentID(call.Args()[0])
+		}
+	}
+	return 0
+}
+
 // RewriteVariableSelectors renames references to policy variables in a CEL
 // expression: an occurrence of variables.<name> becomes variables.<newName>,
 // and an optional access variables.?<name> becomes variables.?<newName>,
-// keeping the trivia around the selector. CEL comments and string literals are
-// never rewritten.
+// keeping the trivia around the selector. Local bindings named `variables`,
+// CEL comments, and string literals are never rewritten.
 func RewriteVariableSelectors(data []byte, renames map[string]string) []byte {
 	if len(renames) == 0 {
 		return data
 	}
+	env, err := variableParserEnv()
+	if err != nil {
+		return rewriteVariableSelectorsFallback(data, renames)
+	}
+	parsed, issues := env.Parse(string(data))
+	if issues != nil && issues.Err() != nil {
+		return rewriteVariableSelectorsFallback(data, renames)
+	}
+	native := parsed.NativeRep()
+	info := native.SourceInfo()
+	_, sites, _ := walkVariableAccess(native.Expr(), info, data, renames)
+	if len(sites) == 0 {
+		return data
+	}
+
+	runeToByte := buildRuneToByteOffsets(data)
+	type textEdit struct {
+		start int
+		end   int
+		repl  []byte
+	}
+	var edits []textEdit
+
+	for _, site := range sites {
+		newName := renames[site.name]
+		if site.litID != 0 {
+			r, ok := info.GetOffsetRange(site.litID)
+			if !ok || int(r.Start) < 0 || int(r.Stop) >= len(runeToByte) {
+				continue
+			}
+			litStart := runeToByte[r.Start]
+			litEnd := runeToByte[r.Stop]
+			lit := data[litStart:litEnd]
+			for _, quote := range [][]byte{[]byte(`'`), []byte(`"`)} {
+				if bytes.HasPrefix(lit, quote) && bytes.HasSuffix(lit, quote) && bytes.Equal(lit[len(quote):len(lit)-len(quote)], []byte(site.name)) {
+					var repl bytes.Buffer
+					repl.Write(quote)
+					repl.WriteString(newName)
+					repl.Write(quote)
+					edits = append(edits, textEdit{start: litStart, end: litEnd, repl: repl.Bytes()})
+					break
+				}
+			}
+			continue
+		}
+
+		r, ok := info.GetOffsetRange(site.operandID)
+		if !ok || int(r.Stop) < 0 || int(r.Stop) >= len(runeToByte) {
+			continue
+		}
+		pos := runeToByte[r.Stop]
+		// If the operand was parenthesized (e.g. `(variables).meta`), advance past closing parens.
+		for {
+			next := skipCELTrivia(data, pos)
+			if next < len(data) && data[next] == ')' {
+				pos = next + 1
+				continue
+			}
+			break
+		}
+		selector, matched := scanDotSelector(data[pos:], site.name)
+		if !matched {
+			continue
+		}
+		var repl bytes.Buffer
+		repl.Write(selector.trivia)
+		if selector.optional {
+			repl.WriteString(".?")
+		} else {
+			repl.WriteString(".")
+		}
+		repl.WriteString(newName)
+		edits = append(edits, textEdit{start: pos, end: pos + selector.length, repl: repl.Bytes()})
+	}
+
+	if len(edits) == 0 {
+		return data
+	}
+	sort.Slice(edits, func(i, j int) bool {
+		return edits[i].start < edits[j].start
+	})
+	var out bytes.Buffer
+	out.Grow(len(data))
+	cursor := 0
+	for _, edit := range edits {
+		if edit.start < cursor {
+			continue
+		}
+		out.Write(data[cursor:edit.start])
+		out.Write(edit.repl)
+		cursor = edit.end
+	}
+	out.Write(data[cursor:])
+	return out.Bytes()
+}
+
+func buildRuneToByteOffsets(data []byte) []int {
+	offsets := make([]int, 0, len(data)+1)
+	for i := 0; i < len(data); {
+		offsets = append(offsets, i)
+		_, size := utf8.DecodeRune(data[i:])
+		i += size
+	}
+	offsets = append(offsets, len(data))
+	return offsets
+}
+
+func rewriteVariableSelectorsFallback(data []byte, renames map[string]string) []byte {
 	names := make([]string, 0, len(renames))
 	for name := range renames {
 		names = append(names, name)

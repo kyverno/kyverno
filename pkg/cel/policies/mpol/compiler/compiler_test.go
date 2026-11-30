@@ -980,6 +980,8 @@ func TestEvaluateAutogenOptionalSelectorSharedVariable(t *testing.T) {
 	assert.Equal(t, "dev", templateLabels["team"])
 }
 
+
+
 // TestEvaluateAutogenSharedDependencyChain verifies that shared variable
 // chains (meta -> alias1 -> alias2) are duplicated consistently so JSONPatch
 // keeps pod-shaped types and ApplyConfiguration gets template-qualified types.
@@ -1053,4 +1055,143 @@ func TestEvaluateAutogenChainedVariableDeclarationOrder(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.Equal(t, "dev", templateLabels["team"])
+}
+
+// TestEvaluateAutogenIndirectVariableAccess verifies that indirect variable
+// accesses (dyn(variables).podMetadata, grouped (variables).podMetadata, and
+// opaque cel.bind(v, variables, ...)) preserve pod-shaped constructor types for
+// JSONPatch while qualifying or splitting for ApplyConfiguration.
+func TestEvaluateAutogenIndirectVariableAccess(t *testing.T) {
+	t.Run("JSONPatch-only dyn(variables).podMetadata keeps pod-shaped type", func(t *testing.T) {
+		policy := autogenDeploymentPolicy(
+			[]admissionregistrationv1alpha1.Mutation{{
+				PatchType: admissionregistrationv1alpha1.PatchTypeJSONPatch,
+				JSONPatch: &admissionregistrationv1alpha1.JSONPatch{
+					Expression: `[JSONPatch{op: "add", path: "/metadata/labels", value: Object{metadata: dyn(variables).podMetadata}}]`,
+				},
+			}},
+			[]admissionregistrationv1.Variable{{
+				Name:       "podMetadata",
+				Expression: `Object.metadata{labels: {'team': 'dev'}}`,
+			}},
+		)
+
+		rule := autogenDeploymentRule(t, policy)
+		require.Len(t, rule.Spec.Variables, 1)
+		assert.Equal(t, `Object.metadata{labels: {'team': 'dev'}}`, rule.Spec.Variables[0].Expression)
+
+		res := evaluateAutogenRule(t, rule)
+		require.NoError(t, res.Error)
+		patchedLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "metadata", "labels", "metadata", "labels")
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.Equal(t, "dev", patchedLabels["team"])
+	})
+
+	t.Run("shared dyn(variables).podMetadata and ApplyConfiguration", func(t *testing.T) {
+		policy := autogenDeploymentPolicy(
+			[]admissionregistrationv1alpha1.Mutation{
+				{
+					PatchType: admissionregistrationv1alpha1.PatchTypeJSONPatch,
+					JSONPatch: &admissionregistrationv1alpha1.JSONPatch{
+						Expression: `[JSONPatch{op: "add", path: "/metadata/labels", value: Object{metadata: dyn(variables).podMetadata}}]`,
+					},
+				},
+				{
+					PatchType:          admissionregistrationv1alpha1.PatchTypeApplyConfiguration,
+					ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `Object{metadata: (variables).podMetadata}`},
+				},
+			},
+			[]admissionregistrationv1.Variable{{
+				Name:       "podMetadata",
+				Expression: `Object.metadata{labels: {'team': 'dev'}}`,
+			}},
+		)
+
+		rule := autogenDeploymentRule(t, policy)
+		res := evaluateAutogenRule(t, rule)
+		require.NoError(t, res.Error)
+		patchedLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "metadata", "labels", "metadata", "labels")
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.Equal(t, "dev", patchedLabels["team"])
+		templateLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.Equal(t, "dev", templateLabels["team"])
+	})
+
+	t.Run("opaque cel.bind JSONPatch consumer preserves pod-shaped type", func(t *testing.T) {
+		policy := autogenDeploymentPolicy(
+			[]admissionregistrationv1alpha1.Mutation{
+				{
+					PatchType: admissionregistrationv1alpha1.PatchTypeJSONPatch,
+					JSONPatch: &admissionregistrationv1alpha1.JSONPatch{
+						Expression: `cel.bind(v, variables, [JSONPatch{op: "add", path: "/metadata/labels", value: Object{metadata: v.podMetadata}}])`,
+					},
+				},
+				{
+					PatchType:          admissionregistrationv1alpha1.PatchTypeApplyConfiguration,
+					ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `Object{metadata: variables.podMetadata}`},
+				},
+			},
+			[]admissionregistrationv1.Variable{{
+				Name:       "podMetadata",
+				Expression: `Object.metadata{labels: {'team': 'dev'}}`,
+			}},
+		)
+
+		rule := autogenDeploymentRule(t, policy)
+		res := evaluateAutogenRule(t, rule)
+		require.NoError(t, res.Error)
+		patchedLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "metadata", "labels", "metadata", "labels")
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.Equal(t, "dev", patchedLabels["team"])
+		templateLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.Equal(t, "dev", templateLabels["team"])
+	})
+}
+
+// TestEvaluateAutogenScopedVariablesComprehension verifies that a local
+// comprehension iterator named `variables` is not treated as a policy-level
+// variable reference, while policy-level direct and optional selectors in the
+// same expression still compile and evaluate correctly.
+func TestEvaluateAutogenScopedVariablesComprehension(t *testing.T) {
+	policy := autogenDeploymentPolicy(
+		[]admissionregistrationv1alpha1.Mutation{
+			{
+				PatchType: admissionregistrationv1alpha1.PatchTypeJSONPatch,
+				JSONPatch: &admissionregistrationv1alpha1.JSONPatch{
+					Expression: `[JSONPatch{op: "add", path: "/metadata/labels/local", value: [{'meta': 'local-ok'}].map(variables, variables.meta)[0]}, JSONPatch{op: "add", path: "/metadata/labels/pod", value: Object{metadata: variables.?meta.value()}}]`,
+				},
+			},
+			{
+				PatchType:          admissionregistrationv1alpha1.PatchTypeApplyConfiguration,
+				ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `Object{metadata: Object.metadata{annotations: {'local': [{'meta': 'local-ok'}].map(variables, variables.meta)[0]}, labels: variables.?meta.value().labels}}`},
+			},
+		},
+		[]admissionregistrationv1.Variable{{
+			Name:       "meta",
+			Expression: `Object.metadata{labels: {'team': 'dev'}}`,
+		}},
+	)
+
+	rule := autogenDeploymentRule(t, policy)
+	res := evaluateAutogenRule(t, rule)
+	require.NoError(t, res.Error)
+	localVal, found, err := unstructured.NestedString(res.PatchedResource.Object, "metadata", "labels", "local")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, "local-ok", localVal)
+	templateLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, "dev", templateLabels["team"])
+	templateAnns, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "spec", "template", "metadata", "annotations")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, "local-ok", templateAnns["local"])
 }

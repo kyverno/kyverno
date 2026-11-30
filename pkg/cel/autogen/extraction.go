@@ -221,16 +221,18 @@ func isCanonicalResource(resource, group string) bool {
 // "cronjobs.v1beta1.batch" or "deployments.*.apps" is rejected as nonexistent
 // and silently loses a controller rule that resolved, to its extraction target,
 // before the version check was added. Source: the Kubernetes API versions these
-// resources shipped in - apps/v1beta1 and apps/v1beta2 for the apps group, and
-// batch/v1beta1 for CronJob - which is what the offline CLI matched before. A
-// version that is neither the configured one, nor "*", nor listed here is still
-// rejected: Jobs only ever existed in batch/v1, so "jobs.v1beta1.batch"
-// generates no rule.
+// resources shipped in - apps/v1beta1 and apps/v1beta2 for Deployment and
+// StatefulSet, apps/v1beta2 for DaemonSet and ReplicaSet (which were only in
+// extensions/v1beta1 before apps/v1beta2), and batch/v1beta1 for CronJob -
+// which is what the offline CLI matched before. A version that is neither the
+// configured one, nor "*", nor listed here is still rejected: Jobs only ever
+// existed in batch/v1, so "jobs.v1beta1.batch" generates no rule, and
+// "daemonsets.v1beta1.apps" / "replicasets.v1beta1.apps" were never served.
 var builtInHistoricalVersions = map[string][]string{
 	"cronjobs":     {"v1beta1"},
-	"daemonsets":   {"v1beta1", "v1beta2"},
+	"daemonsets":   {"v1beta2"},
 	"deployments":  {"v1beta1", "v1beta2"},
-	"replicasets":  {"v1beta1", "v1beta2"},
+	"replicasets":  {"v1beta2"},
 	"statefulsets": {"v1beta1", "v1beta2"},
 }
 
