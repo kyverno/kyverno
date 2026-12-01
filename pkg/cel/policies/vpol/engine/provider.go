@@ -22,6 +22,16 @@ import (
 
 type Provider = engine.Provider[Policy]
 
+// KubeProvider is a Provider whose policies are compiled asynchronously by a controller watching the
+// cluster, as returned by NewKubeProvider.
+type KubeProvider interface {
+	Provider
+	// WarmUp synchronously compiles all policies that already exist in the cluster. It must be called
+	// after the manager cache has started and before admission traffic is served, otherwise Fetch
+	// can return no policies until the controller workqueue has caught up.
+	WarmUp(ctx context.Context) error
+}
+
 type ProviderFunc func(context.Context) ([]Policy, error)
 
 func (f ProviderFunc) Fetch(ctx context.Context) ([]Policy, error) {
@@ -32,19 +42,13 @@ func NewProvider(
 	compiler vpolcompiler.Compiler,
 	policies []policiesv1beta1.ValidatingPolicyLike,
 	exceptions []*policiesv1beta1.PolicyException,
+	scope engine.ExceptionScope,
 ) (ProviderFunc, error) {
 	out := make([]Policy, 0, len(policies))
 	for _, policy := range policies {
 		spec := policy.GetValidatingPolicySpec()
 		actions := sets.New(spec.ValidationActions()...)
-		var matchedExceptions []*policiesv1beta1.PolicyException
-		for _, polex := range exceptions {
-			for _, ref := range polex.Spec.PolicyRefs {
-				if ref.Name == policy.GetName() && ref.Kind == policy.GetKind() {
-					matchedExceptions = append(matchedExceptions, polex)
-				}
-			}
-		}
+		matchedExceptions := scope.Select(exceptions, policy.GetKind(), policy.GetName(), policy.GetNamespace())
 		compiled, errs := compiler.Compile(policy, matchedExceptions)
 		if len(errs) > 0 {
 			return nil, fmt.Errorf("failed to compile policy %s (%w)", policy.GetName(), errs.ToAggregate())
@@ -87,7 +91,7 @@ func NewKubeProvider(
 	mgr ctrl.Manager,
 	polexLister engine.PolicyExceptionLister,
 	polexEnabled bool,
-) (Provider, error) {
+) (KubeProvider, error) {
 	// Lets an unrecognized bare controller name (e.g. "jobsets") resolve via
 	// live discovery instead of requiring the explicit
 	// "<resource>.<version>.<group>" format - see autogen.BareNameResolver.
@@ -95,6 +99,12 @@ func NewKubeProvider(
 	// autogen.KindResolver) for irregular plurals like "jobsets" -> "JobSet".
 	celautogen.BareNameResolver = celautogen.RESTMapperBareNameResolver(mgr.GetRESTMapper())
 	celautogen.KindResolver = celautogen.RESTMapperKindResolver(mgr.GetRESTMapper())
+	if polexEnabled {
+		if err := engine.RegisterNamespacedPolicyNameIndex(context.Background(), mgr.GetFieldIndexer(), &policiesv1beta1.NamespacedValidatingPolicy{}); err != nil {
+			return nil, err
+		}
+	}
+
 	reconciler := newReconciler(compiler, mgr.GetClient(), polexLister, polexEnabled)
 
 	vpolBuilder := ctrl.NewControllerManagedBy(mgr).For(&policiesv1beta1.ValidatingPolicy{})
@@ -103,7 +113,6 @@ func NewKubeProvider(
 	if polexEnabled {
 		exceptionHandlerFuncs := newPolicyExceptionHandler(mgr.GetClient())
 		vpolBuilder = vpolBuilder.Watches(&policiesv1beta1.PolicyException{}, exceptionHandlerFuncs)
-		nvpolBuilder = nvpolBuilder.Watches(&policiesv1beta1.PolicyException{}, exceptionHandlerFuncs)
 	}
 
 	if err := vpolBuilder.Complete(reconciler); err != nil {
@@ -133,7 +142,7 @@ func newPolicyExceptionHandler(c client.Client) *handler.Funcs {
 				q.Add(reconcile.Request{NamespacedName: client.ObjectKey{Name: ref.Name}})
 			case policieskyvernoio.NamespacedValidatingPolicyKind:
 				var policies policiesv1beta1.NamespacedValidatingPolicyList
-				if err := c.List(ctx, &policies); err != nil {
+				if err := c.List(ctx, &policies, client.MatchingFields{engine.NamespacedPolicyNameIndex: ref.Name}); err != nil {
 					logging.Error(err, "failed to list namespaced validating policies", "policy", ref.Name)
 					continue
 				}

@@ -38,6 +38,16 @@ type Provider interface {
 	MatchesMutateExisting(context.Context, admission.Attributes, *admissionv1.AdmissionRequest, *corev1.Namespace, func() (map[string]any, error)) []string
 }
 
+// KubeProvider is a Provider whose policies are compiled asynchronously by a controller watching the
+// cluster, as returned by NewKubeProvider.
+type KubeProvider interface {
+	Provider
+	// WarmUp synchronously compiles all policies that already exist in the cluster. It must be called
+	// after the manager cache has started and before admission traffic is served, otherwise Fetch
+	// can return no policies until the controller workqueue has caught up.
+	WarmUp(ctx context.Context) error
+}
+
 func NewKubeProvider(
 	ctx context.Context,
 	compiler compiler.Compiler,
@@ -46,7 +56,7 @@ func NewKubeProvider(
 	c openapi.Client,
 	polexLister engine.PolicyExceptionLister,
 	polexEnabled bool,
-) (Provider, patch.TypeConverterManager, error) {
+) (KubeProvider, patch.TypeConverterManager, error) {
 	// Lets an unrecognized bare controller name (e.g. "jobsets") resolve via
 	// live discovery instead of requiring the explicit
 	// "<resource>.<version>.<group>" format - see autogen.BareNameResolver.
@@ -54,6 +64,12 @@ func NewKubeProvider(
 	// autogen.KindResolver) for irregular plurals like "jobsets" -> "JobSet".
 	celautogen.BareNameResolver = celautogen.RESTMapperBareNameResolver(mgr.GetRESTMapper())
 	celautogen.KindResolver = celautogen.RESTMapperKindResolver(mgr.GetRESTMapper())
+	if polexEnabled {
+		if err := engine.RegisterNamespacedPolicyNameIndex(ctx, mgr.GetFieldIndexer(), &policiesv1beta1.NamespacedMutatingPolicy{}); err != nil {
+			return nil, nil, err
+		}
+	}
+
 	typeConverter := patch.NewTypeConverterManager(nil, c)
 	go typeConverter.Run(ctx)
 
@@ -64,7 +80,6 @@ func NewKubeProvider(
 	if polexEnabled {
 		polexHandler := newPolicyExceptionHandler(mgr.GetClient())
 		mpolBuilder.Watches(&policiesv1beta1.PolicyException{}, polexHandler)
-		nmpolBuilder.Watches(&policiesv1beta1.PolicyException{}, polexHandler)
 	}
 	if err := mpolBuilder.Complete(reconciler); err != nil {
 		return nil, typeConverter, fmt.Errorf("failed to construct mutatingpolicy manager: %w", err)
@@ -93,7 +108,7 @@ func newPolicyExceptionHandler(c client.Client) *handler.Funcs {
 				q.Add(reconcile.Request{NamespacedName: client.ObjectKey{Name: ref.Name}})
 			case "NamespacedMutatingPolicy":
 				var policies policiesv1beta1.NamespacedMutatingPolicyList
-				if err := c.List(ctx, &policies); err != nil {
+				if err := c.List(ctx, &policies, client.MatchingFields{engine.NamespacedPolicyNameIndex: ref.Name}); err != nil {
 					logging.Error(err, "failed to list namespaced mutating policies", "policy", ref.Name)
 					continue
 				}
@@ -169,17 +184,11 @@ func NewProvider(
 	policies []policiesv1beta1.MutatingPolicyLike,
 	exceptions []*policiesv1beta1.PolicyException,
 	libCxt libs.Context,
+	scope engine.ExceptionScope,
 ) (Provider, error) {
 	out := make([]Policy, 0, len(policies))
 	for _, policy := range policies {
-		var matchedExceptions []*policiesv1beta1.PolicyException
-		for _, polex := range exceptions {
-			for _, ref := range polex.Spec.PolicyRefs {
-				if ref.Name == policy.GetName() && ref.Kind == policy.GetKind() {
-					matchedExceptions = append(matchedExceptions, polex)
-				}
-			}
-		}
+		matchedExceptions := scope.Select(exceptions, policy.GetKind(), policy.GetName(), policy.GetNamespace())
 		compiled, errs := compiler.Compile(policy, matchedExceptions)
 		if len(errs) > 0 {
 			return nil, fmt.Errorf("failed to compile policy %s (%w)", policy.GetName(), errs.ToAggregate())
@@ -200,7 +209,11 @@ func NewProvider(
 			autogenPolicy := policy.DeepCopyObject().(policiesv1beta1.MutatingPolicyLike)
 			*autogenPolicy.GetSpec() = *gen.Spec
 
-			compiled, errs := compiler.Compile(autogenPolicy, matchedExceptions)
+			rewrittenExceptions, err := autogen.RewriteExceptions(matchedExceptions, config)
+			if err != nil {
+				return nil, err
+			}
+			compiled, errs := compiler.Compile(autogenPolicy, rewrittenExceptions)
 			if len(errs) > 0 {
 				return nil, fmt.Errorf("failed to compile policy %s (%w)", policy.GetName(), errs.ToAggregate())
 			}
