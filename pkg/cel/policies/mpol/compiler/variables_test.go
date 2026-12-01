@@ -14,8 +14,10 @@ import (
 	"github.com/kyverno/kyverno/pkg/toggle"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	admissionv1 "k8s.io/api/admission/v1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	admissionregistrationv1alpha1 "k8s.io/api/admissionregistration/v1alpha1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 )
 
@@ -121,8 +123,13 @@ func TestEvaluate_IndependentVariableCacheIsPerEvaluation(t *testing.T) {
 		Expression: fmt.Sprintf(`string(http.Post(%q, {}).id)`, url),
 	}}
 
+	// both requests go through the same compiled policy, as they do in the admission webhook
+	p, errs := NewCompiler().Compile(policy, nil)
+	require.Empty(t, errs)
+
 	for i := 1; i <= 2; i++ {
-		res := compileMutAndEvaluate(t, false, policy, podObject("prod", nil))
+		res := p.Evaluate(context.Background(), &mutTraceAttrs{obj: podObject("prod", nil)}, &corev1.Namespace{}, admissionv1.AdmissionRequest{}, &fakeTCM{}, nil, &libs.FakeContextProvider{})
+		require.NotNil(t, res)
 		require.NoError(t, res.Error)
 		assert.Equal(t, map[string]string{"record": fmt.Sprintf("id-%d", i)}, res.PatchedResource.GetAnnotations())
 	}
