@@ -688,7 +688,27 @@ func AnalyzeVariableSelectors(data []byte) ([]string, bool) {
 		return scanVariableSelectorsFallback(data), bytes.Contains(data, []byte("variables"))
 	}
 	native := parsed.NativeRep()
-	names, _, opaque := walkVariableAccess(native.Expr(), native.SourceInfo(), data, nil)
+	names, _, opaque := walkVariableAccess(native.Expr(), data, nil, false)
+	return names, opaque
+}
+
+// metadataLeafFields hold only strings, so a value read through one of them
+// carries no constructor type name.
+var metadataLeafFields = sets.New("annotations", "generateName", "labels", "name", "namespace")
+
+// TypedVariableSelectors is AnalyzeVariableSelectors without the reads that go
+// through a metadata leaf field, such as variables.meta.labels.team: those do not
+// depend on the constructor types the variable was built with.
+func TypedVariableSelectors(data []byte) ([]string, bool) {
+	env, err := variableParserEnv()
+	if err != nil {
+		return AnalyzeVariableSelectors(data)
+	}
+	parsed, issues := env.Parse(string(data))
+	if issues != nil && issues.Err() != nil {
+		return AnalyzeVariableSelectors(data)
+	}
+	names, _, opaque := walkVariableAccess(parsed.NativeRep().Expr(), data, nil, true)
 	return names, opaque
 }
 
@@ -758,7 +778,7 @@ type variableAccessSite struct {
 	litID     int64 // non-zero for bracket index selectors
 }
 
-func walkVariableAccess(root ast.Expr, info *ast.SourceInfo, data []byte, renames map[string]string) ([]string, []variableAccessSite, bool) {
+func walkVariableAccess(root ast.Expr, data []byte, renames map[string]string, skipLeafReads bool) ([]string, []variableAccessSite, bool) {
 	var names []string
 	var sites []variableAccessSite
 	opaque := false
@@ -781,6 +801,9 @@ func walkVariableAccess(root ast.Expr, info *ast.SourceInfo, data []byte, rename
 				if _, ok := renames[name]; ok {
 					sites = append(sites, variableAccessSite{name: name, operandID: variablesIdent(sel.Operand()).ID()})
 				}
+				return
+			}
+			if skipLeafReads && metadataLeafFields.Has(sel.FieldName()) && readsThroughVariable(sel.Operand(), shadowed) {
 				return
 			}
 			visit(sel.Operand(), shadowed)
@@ -854,6 +877,18 @@ func walkVariableAccess(root ast.Expr, info *ast.SourceInfo, data []byte, rename
 	return names, sites, opaque
 }
 
+// readsThroughVariable reports whether expr is a chain of field selections that
+// starts at a policy variable, such as variables.name or variables.name.metadata.
+func readsThroughVariable(expr ast.Expr, shadowed sets.Set[string]) bool {
+	for expr.Kind() == ast.SelectKind {
+		expr = expr.AsSelect().Operand()
+		if isVariablesNamespaceExpr(expr, shadowed) {
+			return true
+		}
+	}
+	return false
+}
+
 // isVariablesNamespaceExpr reports whether expr reads the policy-level
 // variables namespace. A local binding named `variables` shadows the
 // unqualified name only: the root-qualified `.variables` always resolves to the
@@ -905,7 +940,7 @@ func RewriteVariableSelectors(data []byte, renames map[string]string) []byte {
 	}
 	native := parsed.NativeRep()
 	info := native.SourceInfo()
-	_, sites, _ := walkVariableAccess(native.Expr(), info, data, renames)
+	_, sites, _ := walkVariableAccess(native.Expr(), data, renames, false)
 	if len(sites) == 0 {
 		return data
 	}

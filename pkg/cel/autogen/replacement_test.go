@@ -1287,3 +1287,15 @@ func TestReferencedVariable(t *testing.T) {
 		assert.False(t, ok, expr)
 	}
 }
+
+// TestTypedVariableSelectors drops the reads that go through a metadata leaf
+// field and keeps every other one.
+func TestTypedVariableSelectors(t *testing.T) {
+	names, opaque := TypedVariableSelectors([]byte(`[variables.a.labels.team, variables.b.metadata.annotations, has(variables.c.labels.x), variables.d.name]`))
+	assert.Empty(t, names)
+	assert.False(t, opaque)
+
+	names, opaque = TypedVariableSelectors([]byte(`[variables.labels, variables.a, variables.b.metadata, variables.c.labels.x, variables.c]`))
+	assert.Equal(t, []string{"labels", "a", "b", "c"}, names)
+	assert.False(t, opaque)
+}

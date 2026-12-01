@@ -188,8 +188,11 @@ func convertPodToTemplate(spec *policiesv1beta1.MutatingPolicySpec, config strin
 	renamed, ok := convertVariables(
 		spec,
 		config,
-		resolveVariableConsumers(jsonPatchExpressions, spec.Variables),
-		resolveVariableConsumers(templateExpressions, spec.Variables),
+		resolveVariableConsumers(jsonPatchExpressions, spec.Variables, autogen.AnalyzeVariableSelectors),
+		// only a read that carries constructor types needs a template-qualified copy
+		// shortcut: a variable both sides read as a typed object is still copied and
+		// evaluated twice; revisit if that has to hold for side-effecting variables.
+		resolveVariableConsumers(templateExpressions, spec.Variables, autogen.TypedVariableSelectors),
 	)
 	if !ok {
 		return "template-side variables access variables opaquely and cannot be rewritten to template-qualified copies", false
@@ -247,7 +250,8 @@ func convertVariables(spec *policiesv1beta1.MutatingPolicySpec, config string, p
 		templateShaped[i] = string(autogen.QualifyMutatingMetadataType([]byte(podShaped[i]), config))
 
 		varDeps := sets.New[string]()
-		for _, name := range autogen.VariableSelectors([]byte(variable.Expression)) {
+		typedReads, _ := autogen.TypedVariableSelectors([]byte(variable.Expression))
+		for _, name := range typedReads {
 			if declared.Has(name) {
 				varDeps.Insert(name)
 			}
@@ -356,7 +360,7 @@ func qualifiedVariableName(variable string, taken sets.Set[string]) string {
 // When any expression accesses the policy-level `variables` namespace in an
 // indirect or opaque way whose field names cannot be resolved statically, all
 // declared variables are conservatively marked as consumed.
-func resolveVariableConsumers(expressions []string, variables []admissionregistrationv1.Variable) sets.Set[string] {
+func resolveVariableConsumers(expressions []string, variables []admissionregistrationv1.Variable, selectors func([]byte) ([]string, bool)) sets.Set[string] {
 	declared := sets.New[string]()
 	expressionsByName := map[string]string{}
 	for _, variable := range variables {
@@ -367,7 +371,7 @@ func resolveVariableConsumers(expressions []string, variables []admissionregistr
 	var pending []string
 	opaque := false
 	collect := func(expression string) {
-		names, exprOpaque := autogen.AnalyzeVariableSelectors([]byte(expression))
+		names, exprOpaque := selectors([]byte(expression))
 		if exprOpaque {
 			opaque = true
 		}

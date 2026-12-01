@@ -2,6 +2,11 @@ package compiler
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	policieskyvernoio "github.com/kyverno/api/api/policies.kyverno.io"
@@ -9,6 +14,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/cel/autogen"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
 	mpolautogen "github.com/kyverno/kyverno/pkg/cel/policies/mpol/autogen"
+	"github.com/kyverno/kyverno/pkg/toggle"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
@@ -1244,4 +1250,53 @@ func TestEvaluateAutogenScopedVariablesComprehension(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.Equal(t, "local-ok", templateAnns["local"])
+}
+
+// TestEvaluateAutogenSharedLeafReadEvaluatesOnce: reading a label out of a
+// shared metadata variable needs no template-typed copy, so a variable with a
+// side effect runs once and both mutations see the same value.
+func TestEvaluateAutogenSharedLeafReadEvaluatesOnce(t *testing.T) {
+	var posts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"id": "id-%d"}`, posts.Add(1))
+	}))
+	defer server.Close()
+	// the default blocklist rejects the loopback test server
+	blocked := strings.Join(toggle.HTTPBlocklist.Values(), ",")
+	require.NoError(t, toggle.HTTPBlocklist.Parse("169.254.169.254/32"))
+	defer func() { require.NoError(t, toggle.HTTPBlocklist.Parse(blocked)) }()
+
+	policy := autogenDeploymentPolicy(
+		[]admissionregistrationv1alpha1.Mutation{
+			{
+				PatchType: admissionregistrationv1alpha1.PatchTypeJSONPatch,
+				JSONPatch: &admissionregistrationv1alpha1.JSONPatch{
+					Expression: `[JSONPatch{op: "add", path: "/metadata/labels/team", value: variables.meta.labels.team}]`,
+				},
+			},
+			{
+				PatchType: admissionregistrationv1alpha1.PatchTypeApplyConfiguration,
+				ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{
+					Expression: `Object{spec: Object.spec{nodeSelector: {'team': variables.meta.labels.team}}}`,
+				},
+			},
+		},
+		[]admissionregistrationv1.Variable{{
+			Name:       "meta",
+			Expression: `Object.metadata{labels: {'team': string(http.Post("` + server.URL + `", {}).id)}}`,
+		}},
+	)
+
+	rule := autogenDeploymentRule(t, policy)
+	require.Len(t, rule.Spec.Variables, 1)
+
+	res := evaluateAutogenRule(t, rule)
+	require.NoError(t, res.Error)
+	assert.Equal(t, int32(1), posts.Load())
+	label, _, err := unstructured.NestedString(res.PatchedResource.Object, "metadata", "labels", "team")
+	require.NoError(t, err)
+	selector, _, err := unstructured.NestedString(res.PatchedResource.Object, "spec", "template", "spec", "nodeSelector", "team")
+	require.NoError(t, err)
+	assert.Equal(t, "id-1", label)
+	assert.Equal(t, "id-1", selector)
 }
