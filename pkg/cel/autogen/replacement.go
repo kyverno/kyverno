@@ -739,7 +739,7 @@ func walkVariableAccess(root ast.Expr, info *ast.SourceInfo, data []byte, rename
 		}
 		switch expr.Kind() {
 		case ast.IdentKind:
-			if expr.AsIdent() == "variables" && !shadowed.Has("variables") {
+			if isVariablesNamespaceExpr(expr, shadowed) {
 				opaque = true
 			}
 		case ast.SelectKind:
@@ -748,7 +748,7 @@ func walkVariableAccess(root ast.Expr, info *ast.SourceInfo, data []byte, rename
 				name := sel.FieldName()
 				names = append(names, name)
 				if _, ok := renames[name]; ok {
-					sites = append(sites, variableAccessSite{name: name, operandID: variablesIdentID(sel.Operand())})
+					sites = append(sites, variableAccessSite{name: name, operandID: variablesIdent(sel.Operand()).ID()})
 				}
 				return
 			}
@@ -764,7 +764,7 @@ func walkVariableAccess(root ast.Expr, info *ast.SourceInfo, data []byte, rename
 						names = append(names, name)
 						if _, ok := renames[name]; ok {
 							if fn == operators.OptSelect {
-								sites = append(sites, variableAccessSite{name: name, operandID: variablesIdentID(call.Args()[0])})
+								sites = append(sites, variableAccessSite{name: name, operandID: variablesIdent(call.Args()[0]).ID()})
 							} else {
 								sites = append(sites, variableAccessSite{name: name, litID: arg1.ID()})
 							}
@@ -823,26 +823,36 @@ func walkVariableAccess(root ast.Expr, info *ast.SourceInfo, data []byte, rename
 	return names, sites, opaque
 }
 
+// isVariablesNamespaceExpr reports whether expr reads the policy-level
+// variables namespace. A local binding named `variables` shadows the
+// unqualified name only: the root-qualified `.variables` always resolves to the
+// policy-level namespace.
 func isVariablesNamespaceExpr(expr ast.Expr, shadowed sets.Set[string]) bool {
-	return variablesIdentID(expr) != 0 && !shadowed.Has("variables")
+	ident := variablesIdent(expr)
+	if ident == nil {
+		return false
+	}
+	return ident.AsIdent() != "variables" || !shadowed.Has("variables")
 }
 
-func variablesIdentID(expr ast.Expr) int64 {
+// variablesIdent returns the `variables` or `.variables` identifier that expr
+// denotes, looking through dyn() conversions, or nil if there is none.
+func variablesIdent(expr ast.Expr) ast.Expr {
 	if expr == nil {
-		return 0
+		return nil
 	}
 	switch expr.Kind() {
 	case ast.IdentKind:
-		if expr.AsIdent() == "variables" {
-			return expr.ID()
+		if strings.TrimPrefix(expr.AsIdent(), ".") == "variables" {
+			return expr
 		}
 	case ast.CallKind:
 		call := expr.AsCall()
-		if !call.IsMemberFunction() && call.FunctionName() == "dyn" && len(call.Args()) == 1 {
-			return variablesIdentID(call.Args()[0])
+		if !call.IsMemberFunction() && strings.TrimPrefix(call.FunctionName(), ".") == "dyn" && len(call.Args()) == 1 {
+			return variablesIdent(call.Args()[0])
 		}
 	}
-	return 0
+	return nil
 }
 
 // RewriteVariableSelectors renames references to policy variables in a CEL

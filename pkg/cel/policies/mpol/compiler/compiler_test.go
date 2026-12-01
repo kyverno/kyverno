@@ -777,30 +777,38 @@ func evaluateAutogenRule(t *testing.T, rule v1beta1.MutatingPolicyAutogen) *Eval
 // type-path check reject a patch that was valid.
 func TestEvaluateAutogenJSONPatchVariableConstructorTypes(t *testing.T) {
 	expression := `Object{metadata: Object.metadata{labels: {'team': 'dev'}}}`
-	policy := autogenDeploymentPolicy(
-		[]admissionregistrationv1alpha1.Mutation{{
-			PatchType: admissionregistrationv1alpha1.PatchTypeJSONPatch,
-			JSONPatch: &admissionregistrationv1alpha1.JSONPatch{
-				Expression: `[JSONPatch{op: "add", path: "/metadata/labels", value: variables.patch}]`,
-			},
-		}},
-		[]admissionregistrationv1.Variable{{Name: "patch", Expression: expression}},
-	)
+	for _, reference := range []string{
+		`variables.patch`,
+		`.variables.patch`,
+		`dyn(.variables)['patch']`,
+	} {
+		t.Run(reference, func(t *testing.T) {
+			policy := autogenDeploymentPolicy(
+				[]admissionregistrationv1alpha1.Mutation{{
+					PatchType: admissionregistrationv1alpha1.PatchTypeJSONPatch,
+					JSONPatch: &admissionregistrationv1alpha1.JSONPatch{
+						Expression: `[JSONPatch{op: "add", path: "/metadata/labels", value: ` + reference + `}]`,
+					},
+				}},
+				[]admissionregistrationv1.Variable{{Name: "patch", Expression: expression}},
+			)
 
-	rule := autogenDeploymentRule(t, policy)
-	require.Len(t, rule.Spec.Variables, 1)
-	assert.Equal(t, expression, rule.Spec.Variables[0].Expression,
-		"a JSONPatch value keeps the constructor types it was written with")
+			rule := autogenDeploymentRule(t, policy)
+			require.Len(t, rule.Spec.Variables, 1)
+			assert.Equal(t, expression, rule.Spec.Variables[0].Expression,
+				"a JSONPatch value keeps the constructor types it was written with")
 
-	res := evaluateAutogenRule(t, rule)
-	require.NoError(t, res.Error)
-	require.NotNil(t, res.PatchedResource)
-	labels, found, err := unstructured.NestedMap(res.PatchedResource.Object, "metadata", "labels")
-	require.NoError(t, err)
-	require.True(t, found, "expected the JSONPatch value to be applied: %v", res.PatchedResource.Object)
-	assert.Equal(t, map[string]any{
-		"metadata": map[string]any{"labels": map[string]any{"team": "dev"}},
-	}, labels)
+			res := evaluateAutogenRule(t, rule)
+			require.NoError(t, res.Error)
+			require.NotNil(t, res.PatchedResource)
+			labels, found, err := unstructured.NestedMap(res.PatchedResource.Object, "metadata", "labels")
+			require.NoError(t, err)
+			require.True(t, found, "expected the JSONPatch value to be applied: %v", res.PatchedResource.Object)
+			assert.Equal(t, map[string]any{
+				"metadata": map[string]any{"labels": map[string]any{"team": "dev"}},
+			}, labels)
+		})
+	}
 }
 
 // TestEvaluateAutogenApplyConfigurationVariableQualifiesForTemplate covers the

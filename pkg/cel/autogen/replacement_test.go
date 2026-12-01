@@ -1027,6 +1027,34 @@ func TestVariableSelectors(t *testing.T) {
 	names, opaque = AnalyzeVariableSelectors([]byte(`cel.bind(variables, {'meta': 'expected'}, variables.meta)`))
 	assert.Empty(t, names)
 	assert.False(t, opaque)
+
+	// Root-qualified references name the policy-level namespace, even where a
+	// local binding shadows the unqualified name.
+	for _, expr := range []string{
+		`.variables.meta`,
+		`.variables.?meta`,
+		`.variables['meta']`,
+		`(.variables).meta`,
+		`dyn(.variables)['meta']`,
+		`.dyn(.variables).meta`,
+		`has(.variables.meta)`,
+		`[1].map(variables, .variables.meta)`,
+		`cel.bind(variables, {'meta': 'local'}, .variables.meta)`,
+	} {
+		names, opaque = AnalyzeVariableSelectors([]byte(expr))
+		assert.Equal(t, []string{"meta"}, names, expr)
+		assert.False(t, opaque, expr)
+	}
+
+	for _, expr := range []string{
+		`.variables`,
+		`cel.bind(v, .variables, v.meta)`,
+		`[1].map(variables, dyn(.variables))`,
+	} {
+		names, opaque = AnalyzeVariableSelectors([]byte(expr))
+		assert.Empty(t, names, expr)
+		assert.True(t, opaque, expr)
+	}
 }
 
 // TestRewriteVariableSelectors covers renaming variable references for one
@@ -1173,6 +1201,46 @@ func TestRewriteVariableSelectors(t *testing.T) {
 			name: "policy-level direct and optional selectors alongside shadowed variables",
 			expr: `[{'a': variables.podMetadata, 'b': variables.?podMetadata}].map(variables, variables.podMetadata)[0]`,
 			want: `[{'a': variables.podMetadata__template, 'b': variables.?podMetadata__template}].map(variables, variables.podMetadata)[0]`,
+		},
+		{
+			name: "root-qualified selector is renamed",
+			expr: `.variables.podMetadata`,
+			want: `.variables.podMetadata__template`,
+		},
+		{
+			name: "root-qualified optional selector is renamed",
+			expr: `.variables.?podMetadata`,
+			want: `.variables.?podMetadata__template`,
+		},
+		{
+			name: "trivia after the leading dot is kept",
+			expr: ". /* root */ variables /* sel */ .podMetadata",
+			want: ". /* root */ variables /* sel */ .podMetadata__template",
+		},
+		{
+			name: "grouped root-qualified selector is renamed",
+			expr: `(.variables).podMetadata`,
+			want: `(.variables).podMetadata__template`,
+		},
+		{
+			name: "dyn root-qualified selector is renamed",
+			expr: `dyn(.variables).podMetadata`,
+			want: `dyn(.variables).podMetadata__template`,
+		},
+		{
+			name: "dyn root-qualified index is renamed",
+			expr: `dyn(.variables)['podMetadata']`,
+			want: `dyn(.variables)['podMetadata__template']`,
+		},
+		{
+			name: "root-qualified selector bypasses a shadowing iterator",
+			expr: `[1].map(variables, .variables.podMetadata)`,
+			want: `[1].map(variables, .variables.podMetadata__template)`,
+		},
+		{
+			name: "root-qualified selector on another object is unchanged",
+			expr: `.scope.variables.podMetadata`,
+			want: `.scope.variables.podMetadata`,
 		},
 	}
 	for _, tt := range tests {
