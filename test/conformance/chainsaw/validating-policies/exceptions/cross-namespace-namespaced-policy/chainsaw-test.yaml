@@ -28,6 +28,15 @@ spec:
           value: require-team-label
         - name: namespace
           value: ns-a
+  - name: wait for the policy to deny pods in ns-a
+    use:
+      template: ../../../_step-templates/wait-admission-denied.yaml
+      with:
+        bindings:
+        - name: file
+          value: pod.yaml
+        - name: message
+          value: pods in ns-a must carry a team label
   - name: control - no exception, pod denied
     try:
     - create:
