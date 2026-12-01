@@ -209,6 +209,61 @@ func TestEvaluate_MixedDependenciesReuseTheIndependentPart(t *testing.T) {
 	assert.Equal(t, 2, counts["combined"])
 }
 
+// A patch whose test operation fails leaves the object unchanged, so nothing read from it is stale.
+func TestEvaluate_UnappliedPatchKeepsVariables(t *testing.T) {
+	unapplied := admissionregistrationv1alpha1.Mutation{
+		PatchType: admissionregistrationv1alpha1.PatchTypeJSONPatch,
+		JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: `[
+			JSONPatch{op: "test", path: "/metadata/name", value: "other"},
+			JSONPatch{op: "add", path: "/metadata/labels", value: {"record": variables.recordID}}
+		]`},
+	}
+	tests := []struct {
+		name            string
+		mutations       []admissionregistrationv1alpha1.Mutation
+		auditAnnotation bool
+		wantAnnotations map[string]string
+	}{{
+		name:            "read again by an audit annotation",
+		mutations:       []admissionregistrationv1alpha1.Mutation{unapplied},
+		auditAnnotation: true,
+	}, {
+		name:            "read again by a later mutation",
+		mutations:       []admissionregistrationv1alpha1.Mutation{unapplied, annotationsMutation(`"record": variables.recordID`)},
+		wantAnnotations: map[string]string{"record": "id-1"},
+	}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			url, posts := newRecordServer(t)
+			policy := buildMutationTracePolicy(tt.mutations...)
+			policy.Spec.Variables = []admissionregistrationv1.Variable{{
+				Name:       "recordID",
+				Expression: fmt.Sprintf(`string(http.Post(%q, {"name": object.metadata.name}).id)`, url),
+			}}
+			if tt.auditAnnotation {
+				policy.Spec.AuditAnnotations = []admissionregistrationv1.AuditAnnotation{{
+					Key:             "record",
+					ValueExpression: "variables.recordID",
+				}}
+			}
+
+			res := compileMutAndEvaluate(t, true, policy, podObject("prod", nil))
+
+			require.NotNil(t, res)
+			require.NoError(t, res.Error)
+			require.NotEmpty(t, res.Trace.Mutations)
+			assert.NotEmpty(t, res.Trace.Mutations[0].NotApplied)
+			assert.Equal(t, int32(1), posts.Load())
+			assert.Empty(t, res.PatchedResource.GetLabels())
+			assert.Equal(t, tt.wantAnnotations, res.PatchedResource.GetAnnotations())
+			if tt.auditAnnotation {
+				assert.Equal(t, podObject("prod", nil).Object, res.PatchedResource.Object)
+				assert.Equal(t, map[string]string{"record": "id-1"}, res.AuditAnnotations)
+			}
+		})
+	}
+}
+
 func TestObjectIndependentVariables(t *testing.T) {
 	env, _, err := (&compilerImpl{}).newExtendedEnv(libs.GetLibsCtx(), "")
 	require.NoError(t, err)

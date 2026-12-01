@@ -445,6 +445,10 @@ func (p *Policy) evaluate(
 			verdict.Status, verdict.Message = trace.VerdictSkip, mutEval.NotApplied
 			return &EvaluationResult{Skipped: true, Trace: decision()}
 		}
+		if mutEval.NotApplied != "" {
+			// the object is unchanged, so the variables read from it are still current
+			continue
+		}
 
 		versionedAttributes.UpdateObject(newVersionedObject)
 
