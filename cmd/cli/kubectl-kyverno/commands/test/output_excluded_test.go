@@ -304,10 +304,32 @@ func TestFormatTestResourceDisplay_PreservesPayloadKeys(t *testing.T) {
 	}
 
 	t.Run("payload key resembling group/version/kind/ns/name", func(t *testing.T) {
+		origNoColor := fatihcolor.NoColor
+		t.Cleanup(func() {
+			fatihcolor.NoColor = origNoColor
+			color.Init(origNoColor)
+		})
+		color.Init(true)
+
 		kind, namespace, name := formatTestResourceDisplay("foo/v1/bar/qux/input.json", responses)
 		assert.Equal(t, "", kind)
 		assert.Equal(t, "", namespace)
 		assert.Equal(t, "foo/v1/bar/qux/input.json", name)
+
+		rc := &resultCounts{}
+		counter := 1
+		testResult := v1alpha1.TestResult{
+			TestResultBase: v1alpha1.TestResultBase{
+				Policy: "test-policy",
+				Rule:   "test-rule",
+			},
+		}
+		rows := createRowsForResource(testResult, rc, &counter, "test-rule", true, "Ok", "Pass", kind, namespace, name)
+		assert.Len(t, rows, 1)
+		assert.Equal(t, "foo/v1/bar/qux/input.json", rows[0].Resource)
+
+		excludedRow := createExcludedRowForResource(testResult, 1, kind, namespace, name, false)
+		assert.Equal(t, "foo/v1/bar/qux/input.json", excludedRow.Resource)
 	})
 
 	t.Run("non-payload resource key still parsed", func(t *testing.T) {
