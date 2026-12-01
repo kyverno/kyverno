@@ -72,7 +72,7 @@ func (rf *ResourceFetcher) getFromLocalFiles() ([]*unstructured.Unstructured, er
 	for _, path := range rf.ResourcePaths {
 		resourceBytes, err := resource.GetFileBytes(path)
 		if err != nil {
-			if source.IsHttp(path) {
+			if source.IsHttp(path) && !rf.ResourceOptions.ContinueOnError {
 				return nil, err
 			}
 			if rf.PolicyReport {

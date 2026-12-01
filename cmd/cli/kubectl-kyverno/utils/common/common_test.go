@@ -1,6 +1,7 @@
 package common
 
 import (
+	"bytes"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -218,6 +219,19 @@ func TestGetResourceAccordingToResourcePath_InvalidOrUnreachableURL(t *testing.T
 			assert.Nil(t, resources)
 		})
 	}
+
+	t.Run("continue-on-error logs and skips failing url while preserving valid resources", func(t *testing.T) {
+		var out bytes.Buffer
+		resources, err := GetResourceAccordingToResourcePath(
+			&out, nil, []string{validDir, notFoundServer.URL + "/missing.yaml"},
+			false, nil, nil, "", false, false, "",
+			loader.ResourceOptions{ContinueOnError: true}, false,
+		)
+		require.NoError(t, err)
+		require.Len(t, resources, 1)
+		assert.Equal(t, "cm-valid", resources[0].GetName())
+		assert.Contains(t, out.String(), "failed to load resources")
+	})
 }
 
 func TestGetResourceAccordingToResourcePath_NonExistentPath(t *testing.T) {
