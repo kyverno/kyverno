@@ -18,6 +18,7 @@ func TestReferencesNamespaceObject(t *testing.T) {
 		name       string
 		expression string
 		want       bool
+		unparsable bool
 	}{
 		{
 			name:       "field access",
@@ -63,11 +64,17 @@ func TestReferencesNamespaceObject(t *testing.T) {
 			name:       "unparsable expression is conservatively kept on the Kyverno side",
 			expression: "namespaceObject.metadata.",
 			want:       true,
+			unparsable: true,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
+			// an unparsable expression is reported as a reference, so it would hide a missed detection
+			env, err := getMatchConditionParseEnv()
+			assert.NoError(t, err)
+			_, iss := env.Parse(tt.expression)
+			assert.Equal(t, tt.unparsable, iss != nil && iss.Err() != nil)
 			assert.Equal(t, tt.want, referencesNamespaceObject(tt.expression))
 		})
 	}
