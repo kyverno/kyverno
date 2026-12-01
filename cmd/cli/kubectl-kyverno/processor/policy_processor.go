@@ -6,7 +6,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/go-git/go-billy/v5"
 	"github.com/google/cel-go/common/types"
@@ -42,6 +45,8 @@ import (
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	admissionregistrationv1beta1 "k8s.io/api/admissionregistration/v1beta1"
 	authenticationv1 "k8s.io/api/authentication/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -51,6 +56,14 @@ import (
 	"k8s.io/apiserver/pkg/cel/lazy"
 	"k8s.io/client-go/openapi"
 	"sigs.k8s.io/kubectl-validate/pkg/openapiclient"
+)
+
+var (
+	HookFallbackVpolCompiled     func()
+	HookFallbackVpolJSONCompiled func()
+	HookFallbackMpolCompiled     func()
+	HookFallbackGpolCompiled     func()
+	HookFallbackContextCreated   func()
 )
 
 type PolicyProcessor struct {
@@ -77,32 +90,46 @@ type PolicyProcessor struct {
 	Variables          *variables.Variables
 	ParameterResources []runtime.Object
 	// TODO
-	ContextFs            billy.Filesystem
-	ContextPath          string
-	GlobalContextEntries map[string]interface{}
-	Cluster              bool
-	UserInfo             *kyvernov2.RequestInfo
-	PolicyReport         bool
-	NamespaceSelectorMap map[string]map[string]string
-	Stdin                bool
-	Rc                   *ResultCounts
-	PrintPatchResource   bool
-	Client               dclient.Interface
-	AuditWarn            bool
-	Subresources         []v1alpha1.Subresource
-	Out                  io.Writer
-	CrdPaths             []string
-	ConfigMapResolver    engineapi.ConfigmapResolver
-	RESTMapper           meta.RESTMapper
+	ContextFs               billy.Filesystem
+	ContextPath             string
+	GlobalContextEntries    map[string]interface{}
+	Cluster                 bool
+	UserInfo                *kyvernov2.RequestInfo
+	PolicyReport            bool
+	NamespaceSelectorMap    map[string]map[string]string
+	NamespaceResolver       celengine.NamespaceResolver
+	Stdin                   bool
+	Rc                      *ResultCounts
+	PrintPatchResource      bool
+	Client                  dclient.Interface
+	AuditWarn               bool
+	Subresources            []v1alpha1.Subresource
+	Out                     io.Writer
+	CrdPaths                []string
+	CrdPreloaded            bool
+	ConfigMapResolver       engineapi.ConfigmapResolver
+	RESTMapper              meta.RESTMapper
+	ContextProvider         libs.Context
+	VpolProvider            vpolengine.Provider
+	VpolProviderErr         error
+	VpolJSONProvider        vpolengine.Provider
+	VpolJSONProviderErr     error
+	MpolProvider            mpolengine.Provider
+	MpolProviderErr         error
+	GpolCompiledPolicies    []gpolengine.Policy
+	GpolCompiledPoliciesErr error
 	// Explain compiles validating and mutating policies with tracing on and prints, for each
 	// policy, how it arrived at its result (scope, match conditions, variables, the validations
 	// or mutations it ran, and verdict).
 	Explain bool
+	// TraceSink, when set, is handed each decision trace instead of it being printed, so the
+	// caller can write the traces as JSON.
+	TraceSink func(*trace.Decision)
 }
 
 func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse, error) {
 	resource := p.Resource
-	if len(p.CrdPaths) > 0 {
+	if !p.CrdPreloaded && len(p.CrdPaths) > 0 {
 		if err := p.loadCrds(); err != nil {
 			return nil, err
 		}
@@ -180,21 +207,82 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 		}
 	}
 	// MutatingPolicies
-	if len(p.MutatingPolicies) != 0 {
+	mutatingPolicies := p.MutatingPolicies
+	if resource.Object == nil {
+		mutatingPolicies = nil
+		for _, policy := range p.MutatingPolicies {
+			if policy.GetSpec().EvaluationMode() == policieskyvernoio.EvaluationModeJSON {
+				mutatingPolicies = append(mutatingPolicies, policy)
+			}
+		}
+	}
+	if len(mutatingPolicies) != 0 {
 		compiler := mpolcompiler.NewCompilerWithTrace(p.Explain)
-		contextProvider, err := NewContextProvider(p.Client, restMapper, p.ContextFs, p.ContextPath, true, !p.Cluster, p.GlobalContextEntries, p.Store.GetHTTPMockIndex())
-		if err != nil {
-			return nil, err
+		contextProvider := p.ContextProvider
+		if contextProvider == nil {
+			if HookFallbackContextCreated != nil {
+				HookFallbackContextCreated()
+			}
+			var err error
+			contextProvider, err = NewContextProvider(p.Client, restMapper, p.ContextFs, p.ContextPath, true, !p.Cluster, p.GlobalContextEntries, p.Store.GetHTTPMockIndex())
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			libs.LibraryContext = contextProvider
 		}
 
-		provider, err := mpolengine.NewProvider(compiler, p.MutatingPolicies, p.CELExceptions, contextProvider)
-		if err != nil {
-			return nil, err
+		if p.MpolProviderErr != nil {
+			return nil, p.MpolProviderErr
+		}
+		provider := p.MpolProvider
+		if provider == nil {
+			if HookFallbackMpolCompiled != nil {
+				HookFallbackMpolCompiled()
+			}
+			var err error
+			provider, err = mpolengine.NewProvider(compiler, mutatingPolicies, p.CELExceptions, contextProvider, celengine.ExceptionScopeAll)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if p.JsonPayload.Object != nil {
+			eng := mpolengine.NewEngine(provider, nil, nil, nil, contextProvider)
+			reps, evaluationErr := eng.Handle(context.TODO(), celengine.RequestFromJSON(contextProvider, &p.JsonPayload), func(policy policiesv1beta1.MutatingPolicyLike) bool {
+				return policy.GetSpec().EvaluationMode() == policieskyvernoio.EvaluationModeJSON
+			})
+			p.explainMutations(reps.Policies)
+			for _, r := range reps.Policies {
+				response := engineapi.EngineResponse{
+					Resource:       p.JsonPayload,
+					PolicyResponse: engineapi.PolicyResponse{Rules: r.Rules},
+				}.WithPolicy(engineapi.NewMutatingPolicyFromLike(r.Policy))
+				if r.PatchedResource != nil {
+					response.PatchedResource = *r.PatchedResource
+				}
+				responses = append(responses, response)
+				hasPassingRule := slices.ContainsFunc(r.Rules, func(rule engineapi.RuleResponse) bool {
+					return rule.Status() == engineapi.RuleStatusPass
+				})
+				if evaluationErr == nil && r.PatchedResource != nil && hasPassingRule {
+					if err := p.processMutateEngineResponse(response, "JSON payload"); err != nil {
+						return responses, err
+					}
+				} else {
+					p.Rc.addMutateResponse(response)
+				}
+			}
+			if evaluationErr != nil {
+				return responses, evaluationErr
+			}
+			if reps.PatchedResource != nil {
+				p.JsonPayload = *reps.PatchedResource
+			}
 		}
 		if resource.Object != nil {
 			tcm := mpolcompiler.NewStaticTypeConverterManager(p.openAPI())
-
-			eng := mpolengine.NewEngine(provider, p.Variables.Namespace, matching.NewMatcher(), tcm, contextProvider)
+			nsResolver := p.getNamespaceResolver()
+			eng := mpolengine.NewEngine(provider, nsResolver, matching.NewMatcher(), tcm, contextProvider)
 			mapping, err := restMapper.RESTMapping(gvk.GroupKind(), gvk.Version)
 			if err != nil {
 				if !p.Cluster {
@@ -236,7 +324,10 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 				nil,
 			)
 			// Skip inline mutation for policies with active target constraints, as admission does.
-			reps, err := eng.Handle(context.TODO(), request, mpolengine.NoTargetMatchConstraintPolicy())
+			reps, err := eng.Handle(context.TODO(), request, func(policy policiesv1beta1.MutatingPolicyLike) bool {
+				return policy.GetSpec().EvaluationMode() != policieskyvernoio.EvaluationModeJSON &&
+					mpolengine.NoTargetMatchConstraintPolicy()(policy)
+			})
 			if err != nil {
 				return nil, fmt.Errorf("failed to apply mutating policies on resource %s (%w)", resource.GetName(), err)
 			}
@@ -275,7 +366,7 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 			if len(p.TargetResources) > 0 {
 				// Create engine with nil matcher — targets are filtered by targetMatchConstraints
 				// (via label selectors and CEL expressions) rather than by MatchConstraints which matches triggers
-				mutExistEng := mpolengine.NewEngine(provider, p.Variables.Namespace, nil, tcm, contextProvider)
+				mutExistEng := mpolengine.NewEngine(provider, nsResolver, nil, tcm, contextProvider)
 				targetMatcher := matching.NewMatcher()
 				// Register target resources with FakeContextProvider so CEL resource.List()/resource.Get() can find them
 				if fakeCtx, ok := contextProvider.(*libs.FakeContextProvider); ok {
@@ -405,18 +496,37 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 				k8sPolicies = append(k8sPolicies, pol)
 			}
 		}
-		contextProvider, err := NewContextProvider(p.Client, restMapper, p.ContextFs, p.ContextPath, true, !p.Cluster, p.GlobalContextEntries, p.Store.GetHTTPMockIndex())
-		if err != nil {
-			return nil, err
+		contextProvider := p.ContextProvider
+		if contextProvider == nil {
+			if HookFallbackContextCreated != nil {
+				HookFallbackContextCreated()
+			}
+			var err error
+			contextProvider, err = NewContextProvider(p.Client, restMapper, p.ContextFs, p.ContextPath, true, !p.Cluster, p.GlobalContextEntries, p.Store.GetHTTPMockIndex())
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			libs.LibraryContext = contextProvider
 		}
 		if resource.Object != nil {
 			// Evaluate Kubernetes-mode policies via the admission path
 			if len(k8sPolicies) > 0 {
-				provider, err := vpolengine.NewProvider(compiler, k8sPolicies, p.CELExceptions)
-				if err != nil {
-					return nil, err
+				if p.VpolProviderErr != nil {
+					return nil, p.VpolProviderErr
 				}
-				eng := vpolengine.NewEngine(provider, p.Variables.Namespace, matching.NewMatcher())
+				provider := p.VpolProvider
+				if provider == nil {
+					if HookFallbackVpolCompiled != nil {
+						HookFallbackVpolCompiled()
+					}
+					var err error
+					provider, err = vpolengine.NewProvider(compiler, k8sPolicies, p.CELExceptions, celengine.ExceptionScopeAll)
+					if err != nil {
+						return nil, err
+					}
+				}
+				eng := vpolengine.NewEngine(provider, p.getNamespaceResolver(), matching.NewMatcher())
 				// map gvk to gvr
 				mapping, err := restMapper.RESTMapping(gvk.GroupKind(), gvk.Version)
 				if err != nil {
@@ -475,15 +585,25 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 						},
 					}
 					response = response.WithPolicy(engineapi.NewValidatingPolicyFromLike(r.Policy))
-					p.Rc.AddValidatingPolicyResponse(response)
+					p.Rc.AddValidatingPolicyResponse(p.AuditWarn, response)
 					responses = append(responses, response)
 				}
 			}
 			// Also evaluate JSON-mode policies against the K8s resource as raw JSON
 			if len(jsonPolicies) > 0 {
-				provider, err := vpolengine.NewProvider(compiler, jsonPolicies, p.CELExceptions)
-				if err != nil {
-					return nil, err
+				if p.VpolJSONProviderErr != nil {
+					return nil, p.VpolJSONProviderErr
+				}
+				provider := p.VpolJSONProvider
+				if provider == nil {
+					if HookFallbackVpolJSONCompiled != nil {
+						HookFallbackVpolJSONCompiled()
+					}
+					var err error
+					provider, err = vpolengine.NewProvider(compiler, jsonPolicies, p.CELExceptions, celengine.ExceptionScopeAll)
+					if err != nil {
+						return nil, err
+					}
 				}
 				eng := vpolengine.NewEngine(provider, nil, nil)
 				request := celengine.RequestFromJSON(contextProvider, &resource)
@@ -503,7 +623,7 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 						},
 					}
 					response = response.WithPolicy(engineapi.NewValidatingPolicyFromLike(r.Policy))
-					p.Rc.AddValidatingPolicyResponse(response)
+					p.Rc.AddValidatingPolicyResponse(p.AuditWarn, response)
 					responses = append(responses, response)
 				}
 			}
@@ -514,9 +634,19 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 					"skippedPolicies", len(k8sPolicies))
 			}
 			if len(jsonPolicies) > 0 {
-				provider, err := vpolengine.NewProvider(compiler, jsonPolicies, p.CELExceptions)
-				if err != nil {
-					return nil, err
+				if p.VpolJSONProviderErr != nil {
+					return nil, p.VpolJSONProviderErr
+				}
+				provider := p.VpolJSONProvider
+				if provider == nil {
+					if HookFallbackVpolJSONCompiled != nil {
+						HookFallbackVpolJSONCompiled()
+					}
+					var err error
+					provider, err = vpolengine.NewProvider(compiler, jsonPolicies, p.CELExceptions, celengine.ExceptionScopeAll)
+					if err != nil {
+						return nil, err
+					}
 				}
 				eng := vpolengine.NewEngine(provider, nil, nil)
 				request := celengine.RequestFromJSON(contextProvider, &unstructured.Unstructured{Object: p.JsonPayload.Object})
@@ -533,7 +663,7 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 						},
 					}
 					response = response.WithPolicy(engineapi.NewValidatingPolicyFromLike(r.Policy))
-					p.Rc.AddValidatingPolicyResponse(response)
+					p.Rc.AddValidatingPolicyResponse(p.AuditWarn, response)
 					responses = append(responses, response)
 				}
 			}
@@ -542,25 +672,46 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 	// generating policies
 	if len(p.GeneratingPolicies) != 0 {
 		// initialize the context provider before compiling to make it globally available
-		contextProvider, err := NewContextProvider(p.Client, restMapper, p.ContextFs, p.ContextPath, true, !p.Cluster, p.GlobalContextEntries, p.Store.GetHTTPMockIndex())
-		if err != nil {
-			return nil, err
+		contextProvider := p.ContextProvider
+		if contextProvider == nil {
+			if HookFallbackContextCreated != nil {
+				HookFallbackContextCreated()
+			}
+			var err error
+			contextProvider, err = NewContextProvider(p.Client, restMapper, p.ContextFs, p.ContextPath, true, !p.Cluster, p.GlobalContextEntries, p.Store.GetHTTPMockIndex())
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			libs.LibraryContext = contextProvider
 		}
 
-		compiler := gpolcompiler.NewCompilerWithTrace(p.Explain)
-		compiledPolicies := make([]gpolengine.Policy, 0, len(p.GeneratingPolicies))
-		for _, pol := range p.GeneratingPolicies {
-			compiled, errs := compiler.Compile(pol, p.CELExceptions)
-			if len(errs) > 0 {
-				return nil, fmt.Errorf("failed to compile policy %s (%w)", pol.GetName(), errs.ToAggregate())
+		var compiledPolicies []gpolengine.Policy
+		if p.GpolCompiledPoliciesErr != nil {
+			return nil, p.GpolCompiledPoliciesErr
+		}
+		if p.GpolCompiledPolicies != nil {
+			compiledPolicies = p.GpolCompiledPolicies
+		} else {
+			if HookFallbackGpolCompiled != nil {
+				HookFallbackGpolCompiled()
 			}
-			compiledPolicies = append(compiledPolicies, gpolengine.Policy{
-				Policy:         engineapi.NewGeneratingPolicyFromLike(pol).AsGeneratingPolicy(),
-				CompiledPolicy: compiled,
-			})
+			compiler := gpolcompiler.NewCompilerWithTrace(p.Explain)
+			compiledPolicies = make([]gpolengine.Policy, 0, len(p.GeneratingPolicies))
+			for _, pol := range p.GeneratingPolicies {
+				matchedExceptions := celengine.ExceptionScopeAll.Select(p.CELExceptions, pol.GetKind(), pol.GetName(), pol.GetNamespace())
+				compiled, errs := compiler.Compile(pol, matchedExceptions)
+				if len(errs) > 0 {
+					return nil, fmt.Errorf("failed to compile policy %s (%w)", pol.GetName(), errs.ToAggregate())
+				}
+				compiledPolicies = append(compiledPolicies, gpolengine.Policy{
+					Policy:         pol,
+					CompiledPolicy: compiled,
+				})
+			}
 		}
 		if resource.Object != nil {
-			engine := gpolengine.NewEngine(p.Variables.Namespace, matching.NewMatcher())
+			engine := gpolengine.NewEngine(p.getNamespaceResolver(), matching.NewMatcher())
 			// map gvk to gvr
 			mapping, err := restMapper.RESTMapping(gvk.GroupKind(), gvk.Version)
 			if err != nil {
@@ -610,10 +761,7 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 				for _, res := range engineResponse.Policies {
 					// before the no-result branch below, so a skipped policy's trace is printed too
 					if p.Explain && res.Trace != nil {
-						// the generate output of the previous resource ends without a newline
-						fmt.Fprintln(p.Out)
-						trace.Render(p.Out, res.Trace)
-						fmt.Fprintln(p.Out)
+						p.printTrace(res.Trace)
 					}
 					if res.Result == nil {
 						generateResponse := engineapi.EngineResponse{
@@ -711,6 +859,9 @@ func (p *PolicyProcessor) printOutput(resource interface{}, response engineapi.E
 	var file *os.File
 	mutateLogPath := filepath.Clean(p.MutateLogPath)
 	filename := p.Resource.GetName() + "-mutated"
+	if p.JsonPayload.Object != nil {
+		filename = response.Policy().GetName() + "-mutated"
+	}
 	if isGenerate {
 		filename = response.Policy().GetName() + "-generated"
 	}
@@ -1009,6 +1160,71 @@ func hasSelector(match *admissionregistrationv1.MatchResources) bool {
 	return true
 }
 
+// GetNamespaceResolver creates a celengine.NamespaceResolver that checks local in-memory
+// variables first and, when cluster mode is active and a client is present, falls back
+// to resolving the namespace from the live cluster with caching.
+func GetNamespaceResolver(vars *variables.Variables, client dclient.Interface, cluster bool) celengine.NamespaceResolver {
+	var localResolver celengine.NamespaceResolver
+	if vars != nil {
+		localResolver = vars.Namespace
+	}
+	if cluster && client != nil {
+		var mu sync.Mutex
+		cache := make(map[string]*corev1.Namespace)
+		return func(name string) *corev1.Namespace {
+			if name == "" {
+				return nil
+			}
+			if localResolver != nil {
+				if ns := localResolver(name); ns != nil {
+					return ns
+				}
+			}
+			mu.Lock()
+			if cached, ok := cache[name]; ok {
+				mu.Unlock()
+				return cached
+			}
+			mu.Unlock()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			var resolved *corev1.Namespace
+			var isNotFound bool
+			if kubeClient := client.GetKubeClient(); kubeClient != nil {
+				ns, err := kubeClient.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})
+				if err == nil && ns != nil {
+					resolved = ns
+				} else if apierrors.IsNotFound(err) {
+					isNotFound = true
+				}
+			}
+
+			// Cache confirmed results: either a found namespace or confirmed 404 (not found).
+			// Transient API errors are not cached to allow subsequent evaluations to retry.
+			if resolved != nil || isNotFound {
+				mu.Lock()
+				cache[name] = resolved
+				mu.Unlock()
+			}
+			return resolved
+		}
+	}
+	if localResolver != nil {
+		return localResolver
+	}
+	return func(string) *corev1.Namespace { return nil }
+}
+
+func (p *PolicyProcessor) getNamespaceResolver() celengine.NamespaceResolver {
+	if p.NamespaceResolver != nil {
+		return p.NamespaceResolver
+	}
+	p.NamespaceResolver = GetNamespaceResolver(p.Variables, p.Client, p.Cluster)
+	return p.NamespaceResolver
+}
+
 func (p *PolicyProcessor) loadCrds() error {
 	for _, crdPath := range p.CrdPaths {
 		if strings.TrimSpace(crdPath) == "" {
@@ -1040,11 +1256,20 @@ func (p *PolicyProcessor) explain(policies []celengine.ValidatingPolicyResponse)
 		return
 	}
 	for _, d := range selectTraces(policies) {
-		// start on a fresh line: the mutate output printed before a trace ends without one
-		fmt.Fprintln(p.Out)
-		trace.Render(p.Out, d)
-		fmt.Fprintln(p.Out)
+		p.printTrace(d)
 	}
+}
+
+// printTrace prints one decision trace, or hands it to TraceSink when that is set.
+func (p *PolicyProcessor) printTrace(d *trace.Decision) {
+	if p.TraceSink != nil {
+		p.TraceSink(d)
+		return
+	}
+	// start on a fresh line: the mutate or generate output printed before a trace ends without one
+	fmt.Fprintln(p.Out)
+	trace.Render(p.Out, d)
+	fmt.Fprintln(p.Out)
 }
 
 // selectTraces picks one trace per policy. A policy's autogenerated variants (Deployment,
@@ -1086,10 +1311,7 @@ func (p *PolicyProcessor) explainMutations(policies []mpolengine.MutatingPolicyR
 		return
 	}
 	for _, d := range selectTracesMutations(policies) {
-		// start on a fresh line: the mutate output printed before a trace ends without one
-		fmt.Fprintln(p.Out)
-		trace.Render(p.Out, d)
-		fmt.Fprintln(p.Out)
+		p.printTrace(d)
 	}
 }
 

@@ -30,6 +30,13 @@ extra care and check both the CEL and legacy image-verification paths.
 
 ## Compilation and evaluation
 
+`mpol/compiler.Compile` dispatches on evaluation mode, like `vpol`. JSON-mode
+mutation uses the existing provider/engine with `EngineRequest.JsonPayload` and
+object-root `unstructured.Unstructured` inputs and outputs. Policies use the
+normal in-cluster lifecycle, including policy validation and resource matching;
+there is no mutation-specific JSON isolation layer.
+See [the JSON mutation proposal](../../docs/designs/json-mutation.md) for the contract.
+
 Four of the five kinds have their own `compiler` package building a dedicated CEL `cel.Env` (`ivpol` is the outlier
 — see above); each is wired to Kyverno's CEL extension
 libraries (`github.com/kyverno/sdk/extensions/cel/libs/*` — globalcontext, gzip, hash, http, image, imagedata, json,
@@ -44,11 +51,12 @@ instantiated per kind. `pkg/cel/libs/context.go` is the glue between CEL and liv
 `Test_Validate_NamespacedPolicyRejectsGlobalContext`). Global context is cluster-scoped external data; deliberately
 disallowed at namespace scope.
 
-## `pkg/cel/autogen` is a separate reimplementation of `pkg/autogen`, not a shared library
+## `pkg/cel/autogen` is the only autogen implementation
 
-Structurally parallel to (not code-shared with) the legacy `pkg/autogen`. Actively being generalized beyond built-in
-pod-controller kinds to custom workload CRDs (e.g. JobSet) — check recent commits before assuming the autogen
-surface is fixed.
+The legacy `pkg/autogen` (autogen for `kyverno.io` rules) was deleted in #17710 PR 4; `pkg/cel/autogen` is now the
+sole autogen implementation, for `policies.kyverno.io` types only. It is actively being generalized beyond
+built-in pod-controller kinds to custom workload CRDs (e.g. JobSet) — check recent commits before assuming the
+autogen surface is fixed.
 
 ## `gpol`'s generation model is templates, not rule replication
 
@@ -57,6 +65,18 @@ placeholder occupying an entire scalar value is spliced structurally; one embedd
 interpolated and must evaluate to a scalar; placeholders are not supported in mapping keys. This is why gpol has a
 `template/` package instead of `autogen/` — its generation mechanism is fundamentally different from vpol/mpol's.
 
+## GlobalContextEntry projection expressions get their own small env, not one of the five kinds' envs
+
+`pkg/cel/compiler/globalcontext_projection.go`'s `CompileGlobalContextProjection` builds a once-built, package-level
+`cel.Env` scoped to `DefaultEnvOptions()` plus a single `object` variable — no `http`, `globalContext`, or other
+Kyverno CEL libraries are registered, so a projection expression can read the value `globalContext.Get(name)`
+returned (via `object`) but can't make further API calls or re-enter global context from inside a projection. This
+is additive alongside the pre-existing `jmesPath` field on `GlobalContextEntryProjection`
+(`api/kyverno/v2`/`v2alpha1`/`v2beta1`): a projection accepts exactly one of the two, enforced both by a
+`+kubebuilder:validation:XValidation` marker on the type and by `GlobalContextEntryProjection.Validate()`.
+`pkg/validation/globalcontext/validate.go` is the only webhook-side CEL compile check, since CEL compilation can't
+live in `api/` (it already imports `api/kyverno/v2beta1`).
+
 ## PolicyException CEL match-conditions are grandfathered, not retroactively re-validated
 
 `pkg/cel/compiler/policy_exception.go`'s `CompilePolicyExceptionMatchConditions` caps `matchConditions` at 64
@@ -64,6 +84,18 @@ entries and compiles **already-stored** expressions (from the exception's previo
 `StoredExpressions` environment while brand-new expressions get the stricter `NewExpressions` environment.
 Tightening CEL validation rules later won't retroactively break an already-admitted `PolicyException` unless its
 expression text itself changes.
+
+## `ExceptionScope` is the only exception matcher
+
+`pkg/cel/engine.ExceptionScope` (`exception.go`) is the sole namespace-matching logic for
+`PolicyException` lookups across every policy kind's engine — don't write a second matcher. It
+derives from the owning controller's `--exceptionNamespace` flag (a per-binary flag that can differ between
+the admission, background, and reports controllers): unset (`""`) accepts no
+exceptions, a concrete namespace accepts exceptions from itself only, and `"*"` accepts
+exceptions from every namespace. For a namespaced policy specifically, that acceptance is further
+narrowed: the exception must additionally come from the policy's own namespace, or from the scope's
+configured central namespace when one is set — a namespaced policy under `"*"` never accepts an
+exception from an arbitrary third namespace, only its own.
 
 ## Recent activity worth knowing about
 

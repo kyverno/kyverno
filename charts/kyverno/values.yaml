@@ -95,7 +95,7 @@ upgrade:
     image:
       # -- (string) Image registry
       registry: ~
-      defaultRegistry: reg.kyverno.io
+      defaultRegistry: ghcr.io
       # -- (string) Image repository
       repository: kyverno/kyverno-cli
       # -- (string) Image tag
@@ -268,12 +268,7 @@ crds:
 
     # -- Resources to migrate
     resources:
-      - cleanuppolicies.kyverno.io
-      - clustercleanuppolicies.kyverno.io
-      - clusterpolicies.kyverno.io
       - globalcontextentries.kyverno.io
-      - policies.kyverno.io
-      - policyexceptions.kyverno.io
       - updaterequests.kyverno.io
       # policies.kyverno.io
       - deletingpolicies.policies.kyverno.io
@@ -291,7 +286,7 @@ crds:
     image:
       # -- (string) Image registry
       registry: ~
-      defaultRegistry: reg.kyverno.io
+      defaultRegistry: ghcr.io
       # -- (string) Image repository
       repository: kyverno/kyverno-cli
       # -- (string) Image tag
@@ -634,9 +629,6 @@ metricsConfig:
 
   # -- (map) Configures the exposure of individual metrics, by default all metrics and all labels are exported, changing this configuration requires restart of the kyverno admission controller
   metricsExposure:
-    kyverno_policy_execution_duration_seconds:
-      # bucketBoundaries: [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5]
-      disabledLabelDimensions: ["resource_namespace", "resource_request_operation"]
     kyverno_validating_policy_execution_duration_seconds:
       # bucketBoundaries: [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5]
       disabledLabelDimensions: ["resource_namespace", "resource_request_operation"]
@@ -652,14 +644,8 @@ metricsConfig:
     kyverno_admission_review_duration_seconds:
       # enabled: false
       disabledLabelDimensions: ["resource_namespace"]
-    kyverno_policy_rule_info_total:
-      disabledLabelDimensions: ["resource_namespace", "policy_namespace"]
-    kyverno_policy_results_total:
-      disabledLabelDimensions: ["resource_namespace", "policy_namespace"]
     kyverno_admission_requests_total:
       disabledLabelDimensions: ["resource_namespace"]
-    kyverno_cleanup_controller_deletedobjects_total:
-      disabledLabelDimensions: ["resource_namespace", "policy_namespace"]
     kyverno_validating_policy_results_total:
       disabledLabelDimensions: ["resource_namespace", "policy_namespace"]
     kyverno_mutating_policy_results_total:
@@ -928,15 +914,15 @@ prometheusRule:
   #       - alert: KyvernoPolicyExecutionHighLatency
   #         expr: |
   #           histogram_quantile(0.99,
-  #             sum(rate(kyverno_policy_execution_duration_seconds_bucket[5m])) by (le, rule_type)
+  #             sum(rate(kyverno_validating_policy_execution_duration_seconds_bucket[5m])) by (le, policy_name)
   #           ) > 0.5
   #         for: 5m
   #         labels:
   #           severity: warning
   #         annotations:
-  #           summary: Kyverno policy execution p99 latency is elevated
+  #           summary: Kyverno validating policy execution p99 latency is elevated
   #           description: >-
-  #             {{ $labels.rule_type }} rule p99 execution latency is
+  #             {{ $labels.policy_name }} p99 execution latency is
   #             {{ $value | humanizeDuration }}.
   #           runbook_url: https://kyverno.io/docs/guides/monitoring/#policy-execution-latency-high
 
@@ -1029,12 +1015,19 @@ features:
   policyExceptions:
     # -- Enables the feature
     enabled: false
-    # -- Restrict policy exceptions to a single namespace
-    # Set to "*" to allow exceptions in all namespaces
+    # -- The namespace that owns exceptions. A concrete namespace (recommended) accepts
+    # exceptions from that namespace only, and is also the central namespace that may except
+    # any cluster-scoped or namespaced policy. "*" allows a PolicyException from any namespace
+    # to apply to a cluster-scoped policy; a namespaced policy still only accepts exceptions
+    # from its own namespace. Leaving this empty accepts no exceptions, so rendering fails if
+    # enabled is true and namespace is empty.
     namespace: ''
   protectManagedResources:
     # -- Enables the feature
     enabled: false
+  protectGenerationLabels:
+    # -- Enables generation label protection webhook
+    enabled: true
   registryClient:
     # -- Allow insecure registry
     allowInsecure: false
@@ -1382,7 +1375,7 @@ admissionController:
     image:
       # -- Image registry
       registry: ~
-      defaultRegistry: reg.kyverno.io
+      defaultRegistry: ghcr.io
       # -- Image repository
       repository: kyverno/kyvernopre
       # -- (string) Image tag
@@ -1431,7 +1424,7 @@ admissionController:
     image:
       # -- Image registry
       registry: ~
-      defaultRegistry: reg.kyverno.io
+      defaultRegistry: ghcr.io
       # -- Image repository
       repository: kyverno/kyverno
       # -- (string) Image tag
@@ -1706,7 +1699,7 @@ backgroundController:
   image:
     # -- Image registry
     registry: ~
-    defaultRegistry: reg.kyverno.io
+    defaultRegistry: ghcr.io
     # -- Image repository
     repository: kyverno/background-controller
     # -- Image tag
@@ -2082,7 +2075,7 @@ cleanupController:
   image:
     # -- Image registry
     registry: ~
-    defaultRegistry: reg.kyverno.io
+    defaultRegistry: ghcr.io
     # -- Image repository
     repository: kyverno/cleanup-controller
     # -- (string) Image tag
@@ -2462,7 +2455,7 @@ reportsController:
   image:
     # -- Image registry
     registry: ~
-    defaultRegistry: reg.kyverno.io
+    defaultRegistry: ghcr.io
     # -- Image repository
     repository: kyverno/reports-controller
     # -- (string) Image tag
