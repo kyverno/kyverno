@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -3014,15 +3015,15 @@ spec:
 	policyPath := "../../../../../test/cli/test-validating-policy/check-deployment-labels/policy.yaml"
 
 	tests := []struct {
-		name         string
-		resourceDirs []string
-		expectError  bool
-		assertOutput func(t *testing.T, out string)
+		name           string
+		resourceDirs   []string
+		expectedExit   int
+		assertOutput   func(t *testing.T, out string)
 	}{
 		{
 			name:         "two passing directories",
 			resourceDirs: []string{dirA, dirC},
-			expectError:  false,
+			expectedExit: 0,
 			assertOutput: func(t *testing.T, out string) {
 				assert.Contains(t, out, "pass: 2")
 				assert.Contains(t, out, "fail: 0")
@@ -3031,7 +3032,7 @@ spec:
 		{
 			name:         "violation in second directory",
 			resourceDirs: []string{dirA, dirB},
-			expectError:  true,
+			expectedExit: 1,
 			assertOutput: func(t *testing.T, out string) {
 				assert.Contains(t, out, "bad-deployment")
 				assert.Contains(t, out, "fail: 1")
@@ -3039,20 +3040,54 @@ spec:
 		},
 	}
 
+	exe, err := os.Executable()
+	require.NoError(t, err)
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cmd := Command()
-			var out bytes.Buffer
-			cmd.SetOut(&out)
-			cmd.SetErr(&out)
-			cmd.SetArgs([]string{policyPath, "--resource", tt.resourceDirs[0], "--resource", tt.resourceDirs[1]})
-			err := cmd.Execute()
-			if tt.expectError {
-				assert.Error(t, err)
-			} else {
-				assert.NoError(t, err)
+			cmdArgs := []string{
+				"-test.run=^TestApplyMultipleResourceDirectoriesProcessHelper$",
+				"--",
+				policyPath,
+				"--resource", tt.resourceDirs[0],
+				"--resource", tt.resourceDirs[1],
 			}
-			tt.assertOutput(t, out.String())
+			proc := exec.Command(exe, cmdArgs...)
+			proc.Env = append(os.Environ(), "GO_WANT_APPLY_HELPER=1")
+			outBytes, err := proc.CombinedOutput()
+
+			exitCode := 0
+			if err != nil {
+				var exitErr *exec.ExitError
+				require.ErrorAs(t, err, &exitErr)
+				exitCode = exitErr.ExitCode()
+			}
+			assert.Equal(t, tt.expectedExit, exitCode, "output:\n%s", string(outBytes))
+			tt.assertOutput(t, string(outBytes))
 		})
 	}
+}
+
+func TestApplyMultipleResourceDirectoriesProcessHelper(t *testing.T) {
+	if os.Getenv("GO_WANT_APPLY_HELPER") != "1" {
+		return
+	}
+	var args []string
+	for i, arg := range os.Args {
+		if arg == "--" {
+			args = os.Args[i+1:]
+			break
+		}
+	}
+	cmd := Command()
+	cmd.SetArgs(args)
+	if err := cmd.Execute(); err != nil {
+		switch e := err.(type) {
+		case WarnExitCodeError:
+			os.Exit(e.ExitCode)
+		default:
+			os.Exit(1)
+		}
+	}
+	os.Exit(0)
 }
