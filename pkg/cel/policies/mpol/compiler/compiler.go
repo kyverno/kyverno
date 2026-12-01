@@ -194,6 +194,7 @@ func (c *compilerImpl) compileForKubernetes(policy policiesv1beta1.MutatingPolic
 	}
 
 	return &Policy{
+		independentVariables:        objectIndependentVariables(extendedCompiler, spec.Variables),
 		matchConditions:             matchConditions,
 		targetMatchConditions:       targetMatchConditions,
 		targetExpression:            targetExpression,
