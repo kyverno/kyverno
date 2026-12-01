@@ -721,6 +721,37 @@ func scanVariableSelectorsFallback(data []byte) []string {
 	return names
 }
 
+// ReferencedVariable returns the policy variable name when the whole of data is
+// a read of that variable, such as variables.name or variables['name'], with any
+// parentheses and CEL trivia around it. A larger expression that merely reads a
+// variable, has() and optional access report false.
+func ReferencedVariable(data []byte) (string, bool) {
+	env, err := variableParserEnv()
+	if err != nil {
+		return "", false
+	}
+	parsed, issues := env.Parse(string(data))
+	if issues != nil && issues.Err() != nil {
+		return "", false
+	}
+	expr := parsed.NativeRep().Expr()
+	switch expr.Kind() {
+	case ast.SelectKind:
+		sel := expr.AsSelect()
+		if !sel.IsTestOnly() && isVariablesNamespaceExpr(sel.Operand(), nil) {
+			return sel.FieldName(), true
+		}
+	case ast.CallKind:
+		call := expr.AsCall()
+		if call.FunctionName() == operators.Index && len(call.Args()) == 2 &&
+			isVariablesNamespaceExpr(call.Args()[0], nil) && call.Args()[1].Kind() == ast.LiteralKind {
+			name, ok := call.Args()[1].AsLiteral().Value().(string)
+			return name, ok
+		}
+	}
+	return "", false
+}
+
 type variableAccessSite struct {
 	name      string
 	operandID int64

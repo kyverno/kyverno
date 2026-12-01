@@ -1256,3 +1256,34 @@ func TestRewriteVariableSelectorsWithoutRenames(t *testing.T) {
 	expr := "Object{metadata: variables.podMetadata} // variables.podMetadata"
 	assert.Equal(t, expr, string(RewriteVariableSelectors([]byte(expr), nil)))
 }
+
+// TestReferencedVariable accepts only an expression that is, as a whole, a read
+// of a policy variable.
+func TestReferencedVariable(t *testing.T) {
+	for _, expr := range []string{
+		`variables.patch`,
+		`.variables.patch`,
+		"// c\n(variables.patch) // c",
+		`variables['patch']`,
+		`dyn(.variables)['patch']`,
+	} {
+		name, ok := ReferencedVariable([]byte(expr))
+		assert.True(t, ok, expr)
+		assert.Equal(t, "patch", name, expr)
+	}
+	for _, expr := range []string{
+		`variables`,
+		`has(variables.patch)`,
+		`variables.?patch`,
+		`variables[?'patch']`,
+		`variables[object.metadata.name]`,
+		`variables.patch.metadata`,
+		`[variables.patch]`,
+		`object.variables.patch`,
+		`Object{metadata: variables.patch}`,
+		`variables.`,
+	} {
+		_, ok := ReferencedVariable([]byte(expr))
+		assert.False(t, ok, expr)
+	}
+}

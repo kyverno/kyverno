@@ -601,10 +601,12 @@ func TestEvaluateAutogenDescendantMetadataConstructor(t *testing.T) {
 func TestEvaluateAutogenKeepsJSONPatchBesideNoOpApplyConfiguration(t *testing.T) {
 	ctx := context.TODO()
 	jsonPatch := `[JSONPatch{op: "add", path: "/metadata/labels/checked", value: "true"}]`
+	emptyPatch := []admissionregistrationv1.Variable{{Name: "emptyPatch", Expression: `Object{}`}}
 
 	for _, tt := range []struct {
 		name       string
 		expression string
+		variables  []admissionregistrationv1.Variable
 	}{
 		{name: "empty constructor", expression: `Object{}`},
 		{name: "whitespace only body", expression: `Object { }`},
@@ -613,6 +615,13 @@ func TestEvaluateAutogenKeepsJSONPatchBesideNoOpApplyConfiguration(t *testing.T)
 		{name: "leading line comment", expression: "// nothing to patch\nObject{}"},
 		{name: "trailing line comment after redundant parentheses", expression: "(Object{}) // nothing to patch"},
 		{name: "comment inside the body", expression: "Object{ // nothing to patch\n}"},
+		{name: "variable", expression: `variables.emptyPatch`, variables: emptyPatch},
+		{name: "commented parenthesized variable", expression: "// nothing to patch\n(variables.emptyPatch)", variables: emptyPatch},
+		{name: "root-qualified variable", expression: `.variables.emptyPatch`, variables: emptyPatch},
+		{name: "variable chain", expression: `variables.alias`, variables: []admissionregistrationv1.Variable{
+			emptyPatch[0],
+			{Name: "alias", Expression: `variables.emptyPatch`},
+		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			policy := &v1beta1.MutatingPolicy{
@@ -639,6 +648,7 @@ func TestEvaluateAutogenKeepsJSONPatchBesideNoOpApplyConfiguration(t *testing.T)
 							ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: tt.expression},
 						},
 					},
+					Variables: tt.variables,
 					AutogenConfiguration: &v1beta1.MutatingPolicyAutogenConfiguration{
 						PodControllers: &v1beta1.PodControllersGenerationConfiguration{Controllers: []string{"deployments"}},
 					},
@@ -656,6 +666,7 @@ func TestEvaluateAutogenKeepsJSONPatchBesideNoOpApplyConfiguration(t *testing.T)
 			require.Len(t, rule.Spec.Mutations, 2)
 
 			compiled, errs := NewCompiler().Compile(&v1beta1.MutatingPolicy{Spec: v1beta1.MutatingPolicySpec{
+				Variables: rule.Spec.Variables,
 				Mutations: rule.Spec.Mutations,
 			}}, nil)
 			require.Empty(t, errs)

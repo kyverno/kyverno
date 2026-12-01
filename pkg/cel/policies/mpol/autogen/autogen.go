@@ -149,6 +149,7 @@ func convertPodToTemplate(spec *policiesv1beta1.MutatingPolicySpec, config strin
 	// constructor types its author wrote. Only a converted ApplyConfiguration
 	// mutation is nested under the template.
 	var jsonPatchExpressions, templateExpressions []string
+	noOps := sets.New[int]()
 	for i := range spec.Mutations {
 		mutation := &spec.Mutations[i]
 		if mutation.JSONPatch != nil {
@@ -165,7 +166,8 @@ func convertPodToTemplate(spec *policiesv1beta1.MutatingPolicySpec, config strin
 			// demote the whole target to extraction mode, where the engine skips
 			// mutations, and a JSONPatch sibling silently stopped applying to
 			// the workload.
-			if isNoOpPodObject(mutation.ApplyConfiguration.Expression) {
+			if isNoOpApplyConfiguration(mutation.ApplyConfiguration.Expression, spec.Variables) {
+				noOps.Insert(i)
 				continue
 			}
 			convertedExpr, ok := convertPodToTemplateExpression(mutation.ApplyConfiguration.Expression, config)
@@ -196,7 +198,7 @@ func convertPodToTemplate(spec *policiesv1beta1.MutatingPolicySpec, config strin
 		for i := range spec.Mutations {
 			mutation := &spec.Mutations[i]
 			if mutation.ApplyConfiguration != nil && mutation.ApplyConfiguration.Expression != "" {
-				if isNoOpPodObject(mutation.ApplyConfiguration.Expression) {
+				if noOps.Has(i) {
 					continue
 				}
 				if _, opaque := autogen.AnalyzeVariableSelectors([]byte(mutation.ApplyConfiguration.Expression)); opaque {
@@ -393,8 +395,9 @@ func resolveVariableConsumers(expressions []string, variables []admissionregistr
 // convertPodToTemplateExpression converts pod mutation expressions to template
 // expressions, reporting false when the expression's shape cannot be rewritten
 // to the template without guessing. Semantically empty constructors such as
-// Object{} and (Object{}) never reach it: convertPodToTemplate recognises them
-// as no-ops first, since they apply nothing and need no rewriting.
+// Object{} and (Object{}), or a variable holding one, never reach it:
+// convertPodToTemplate recognises them as no-ops first, since they apply nothing
+// and need no rewriting.
 //
 // Supported shapes are the ones whose result is a pod object constructor: a
 // bare Object{...} (optionally followed by comments), and a top-level
@@ -406,6 +409,21 @@ func resolveVariableConsumers(expressions []string, variables []admissionregistr
 func convertPodToTemplateExpression(expression string, config string) (string, bool) {
 	converted := string(autogen.ApplyMutatingCEL([]byte(expression), config))
 	return wrapPodTemplateExpression(converted, config)
+}
+
+// isNoOpApplyConfiguration reports whether expression applies nothing: it is an
+// empty object constructor, or a read of a variable that is itself a no-op. A
+// variable only sees the ones declared before it, which also bounds the lookup.
+func isNoOpApplyConfiguration(expression string, variables []admissionregistrationv1.Variable) bool {
+	if isNoOpPodObject(expression) {
+		return true
+	}
+	name, ok := autogen.ReferencedVariable([]byte(expression))
+	if !ok {
+		return false
+	}
+	i := slices.IndexFunc(variables, func(v admissionregistrationv1.Variable) bool { return v.Name == name })
+	return i >= 0 && isNoOpApplyConfiguration(variables[i].Expression, variables[:i])
 }
 
 // isNoOpPodObject reports whether expression builds an empty object, which
