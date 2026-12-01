@@ -48,6 +48,8 @@ jobs:
       with:
         gobuild-cache-prefix: gobuild-unit-tests
         gobuild-cache-include-run-id: 'true'
+    - name: Precommit script tests
+      run: scripts/precommit_test.sh
     - name: Unit test
       run: make test-unit
     - name: Record final disk headroom
