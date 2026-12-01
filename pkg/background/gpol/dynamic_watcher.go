@@ -60,6 +60,9 @@ type WatchManager struct {
 	// triggerLocks serializes background generation and downstream cleanup per
 	// policy/trigger pair across concurrent UpdateRequest workers.
 	triggerLocks map[string]*triggerLock
+	// onBeforeTriggerLock is an optional test hook invoked in LockTrigger right
+	// before acquiring the per-trigger mutex.
+	onBeforeTriggerLock func(key string)
 
 	log  logr.Logger
 	lock sync.Mutex
@@ -126,8 +129,12 @@ func (wm *WatchManager) LockTrigger(policyKey string, trigger kyverno.ResourceSp
 		wm.triggerLocks[key] = tl
 	}
 	tl.refs++
+	beforeLock := wm.onBeforeTriggerLock
 	wm.lock.Unlock()
 
+	if beforeLock != nil {
+		beforeLock(key)
+	}
 	tl.mu.Lock()
 	var once sync.Once
 	return func() {

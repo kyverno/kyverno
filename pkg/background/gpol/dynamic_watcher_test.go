@@ -2572,15 +2572,35 @@ func TestWatchManager_LockTrigger(t *testing.T) {
 			t.Fatal("LockTrigger blocked an independent policy")
 		}
 
-		// A second waiter on the same (policy, trigger) must block until unlockA1 runs.
+		// A second waiter on the same (policy, trigger) must block at tl.mu.Lock() until unlockA1 runs.
+		targetKey := triggerLockKey("copy-race", triggerA)
+		contending := make(chan struct{}, 1)
+		wm.lock.Lock()
+		wm.onBeforeTriggerLock = func(key string) {
+			if key == targetKey {
+				contending <- struct{}{}
+			}
+		}
+		wm.lock.Unlock()
+
 		acquiredA2 := make(chan func(), 1)
 		go func() {
 			acquiredA2 <- wm.LockTrigger("copy-race", triggerA)
 		}()
 		select {
+		case <-contending:
+		case <-time.After(2 * time.Second):
+			t.Fatal("second LockTrigger did not reach per-key lock contention point")
+		}
+		wm.lock.Lock()
+		wm.onBeforeTriggerLock = nil
+		refsWhileBlocked := wm.triggerLocks[targetKey].refs
+		wm.lock.Unlock()
+		assert.Equal(t, 2, refsWhileBlocked, "both holders/waiters must be tracked under the same key")
+		select {
 		case <-acquiredA2:
 			t.Fatal("second LockTrigger on the same policy/trigger acquired lock before first unlocked")
-		case <-time.After(50 * time.Millisecond):
+		default:
 		}
 
 		// Calling unlockA1 twice must be idempotent and wake the waiter once.

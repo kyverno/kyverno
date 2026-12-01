@@ -2,6 +2,7 @@ package gpol
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"sync"
@@ -28,6 +29,7 @@ import (
 	admissionv1 "k8s.io/api/admission/v1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -681,11 +683,17 @@ const (
 // ProcessUR has refreshed the watcher cache.
 type writeHookClient struct {
 	dclient.Interface
-	updates []*unstructured.Unstructured
-	onWrite func(written *unstructured.Unstructured)
+	updates   []*unstructured.Unstructured
+	updateErr error
+	onWrite   func(written *unstructured.Unstructured)
 }
 
 func (c *writeHookClient) UpdateResource(ctx context.Context, apiVersion, kind, namespace string, obj interface{}, dryRun bool, subresources ...string) (*unstructured.Unstructured, error) {
+	if c.updateErr != nil {
+		err := c.updateErr
+		c.updateErr = nil
+		return nil, err
+	}
 	res, err := c.Interface.UpdateResource(ctx, apiVersion, kind, namespace, obj, dryRun, subresources...)
 	if err == nil {
 		c.updates = append(c.updates, res.DeepCopy())
@@ -1034,14 +1042,9 @@ func TestProcessUR_StaleAdmissionRequestUsesLiveTrigger(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/%s", tc.name, op), func(t *testing.T) {
 				f := newMirrorFixture(t, tc.policy, tc.key)
 
-				// Advance the live trigger and downstream to "100" (simulating ur-10 having already succeeded).
-				liveTrigger, err := f.client.GetResource(t.Context(), "v1", "ConfigMap", mirrorNamespace, "tenant-settings")
+				initialTrigger, err := f.client.GetResource(t.Context(), "v1", "ConfigMap", mirrorNamespace, "tenant-settings")
 				require.NoError(t, err)
-				require.NoError(t, unstructured.SetNestedField(liveTrigger.Object, "100", "data", "quota"))
-				_, err = f.client.Interface.UpdateResource(t.Context(), "v1", "ConfigMap", mirrorNamespace, liveTrigger, false)
-				require.NoError(t, err)
-
-				staleTrigger := liveTrigger.DeepCopy()
+				staleTrigger := initialTrigger.DeepCopy()
 				require.NoError(t, unstructured.SetNestedField(staleTrigger.Object, "4", "data", "quota"))
 				staleRaw, err := staleTrigger.MarshalJSON()
 				require.NoError(t, err)
@@ -1060,8 +1063,31 @@ func TestProcessUR_StaleAdmissionRequestUsesLiveTrigger(t *testing.T) {
 					},
 				}
 
+				// First attempt hits a 409 Conflict on the downstream write (mirroring #10788).
+				f.client.updateErr = apierrors.NewConflict(
+					schema.GroupResource{Resource: "configmaps"},
+					"tenant-settings-mirror",
+					errors.New("the object has been modified"),
+				)
 				require.NoError(t, f.controller.ProcessUR(staleUR))
-				require.False(t, f.statusControl.failed, "UR must not fail: %s", f.statusControl.message)
+				assert.True(t, f.statusControl.failed, "UR must be marked Failed when downstream update conflicts")
+				assert.Contains(t, f.statusControl.message, "the object has been modified")
+				f.wm.lock.Lock()
+				locksAfterConflict := len(f.wm.triggerLocks)
+				f.wm.lock.Unlock()
+				assert.Zero(t, locksAfterConflict, "per-trigger lock must be released after a failed attempt")
+
+				// Advance the live trigger to "100" before retrying the same stale UpdateRequest.
+				liveTrigger, err := f.client.GetResource(t.Context(), "v1", "ConfigMap", mirrorNamespace, "tenant-settings")
+				require.NoError(t, err)
+				require.NoError(t, unstructured.SetNestedField(liveTrigger.Object, "100", "data", "quota"))
+				_, err = f.client.Interface.UpdateResource(t.Context(), "v1", "ConfigMap", mirrorNamespace, liveTrigger, false)
+				require.NoError(t, err)
+
+				retryStatus := &recordingStatusControl{}
+				f.controller.statusControl = retryStatus
+				require.NoError(t, f.controller.ProcessUR(staleUR))
+				require.False(t, retryStatus.failed, "retried UR must not fail: %s", retryStatus.message)
 
 				downstream, err := f.client.GetResource(t.Context(), "v1", "ConfigMap", mirrorNamespace, "tenant-settings-mirror")
 				require.NoError(t, err)
@@ -1072,6 +1098,10 @@ func TestProcessUR_StaleAdmissionRequestUsesLiveTrigger(t *testing.T) {
 				assert.Equal(t, "100", gotObjQuota, "object must reflect the live trigger, not the stale admission payload")
 				assert.Equal(t, "100", gotReqQuota, "request.object must reflect the live trigger, not the stale admission payload")
 				assert.Equal(t, reportutils.CalculateResourceHash(*downstream), f.cachedHash(), "watcher cache must match the latest downstream")
+				f.wm.lock.Lock()
+				locksAfterRetry := len(f.wm.triggerLocks)
+				f.wm.lock.Unlock()
+				assert.Zero(t, locksAfterRetry, "per-trigger lock must be released after retry completes")
 			})
 		}
 	}
@@ -1095,77 +1125,158 @@ func (e *concurrencyTrackingEngine) Handle(ctx context.Context, request celengin
 	return e.inner.Handle(ctx, request, policy, cacheRestore)
 }
 
-type synchronizedFakeClient struct {
+type synchronizedFakeStore struct {
 	dclient.Interface
-	mu      sync.Mutex
-	onWrite func(written *unstructured.Unstructured)
+	mu sync.Mutex
 }
 
-func (c *synchronizedFakeClient) GetResource(ctx context.Context, apiVersion, kind, namespace, name string, subresources ...string) (*unstructured.Unstructured, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	res, err := c.Interface.GetResource(ctx, apiVersion, kind, namespace, name, subresources...)
+func (s *synchronizedFakeStore) GetResource(ctx context.Context, apiVersion, kind, namespace, name string, subresources ...string) (*unstructured.Unstructured, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.Interface.GetResource(ctx, apiVersion, kind, namespace, name, subresources...)
 	if err != nil || res == nil {
 		return res, err
 	}
 	return res.DeepCopy(), nil
 }
 
-func (c *synchronizedFakeClient) ListResource(ctx context.Context, apiVersion, kind, namespace string, lselector *metav1.LabelSelector) (*unstructured.UnstructuredList, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.Interface.ListResource(ctx, apiVersion, kind, namespace, lselector)
+func (s *synchronizedFakeStore) ListResource(ctx context.Context, apiVersion, kind, namespace string, lselector *metav1.LabelSelector) (*unstructured.UnstructuredList, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Interface.ListResource(ctx, apiVersion, kind, namespace, lselector)
 }
 
-func (c *synchronizedFakeClient) CreateResource(ctx context.Context, apiVersion, kind, namespace string, obj interface{}, dryRun bool) (*unstructured.Unstructured, error) {
-	c.mu.Lock()
-	res, err := c.Interface.CreateResource(ctx, apiVersion, kind, namespace, obj, dryRun)
-	var written *unstructured.Unstructured
-	if err == nil && res != nil {
-		written = res.DeepCopy()
+func (s *synchronizedFakeStore) CreateResource(ctx context.Context, apiVersion, kind, namespace string, obj interface{}, dryRun bool) (*unstructured.Unstructured, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.Interface.CreateResource(ctx, apiVersion, kind, namespace, obj, dryRun)
+	if err != nil || res == nil {
+		return res, err
 	}
-	c.mu.Unlock()
-	if written != nil && c.onWrite != nil {
-		c.onWrite(written)
-	}
-	return written, err
+	return res.DeepCopy(), nil
 }
 
-func (c *synchronizedFakeClient) UpdateResource(ctx context.Context, apiVersion, kind, namespace string, obj interface{}, dryRun bool, subresources ...string) (*unstructured.Unstructured, error) {
-	c.mu.Lock()
-	res, err := c.Interface.UpdateResource(ctx, apiVersion, kind, namespace, obj, dryRun, subresources...)
-	var written *unstructured.Unstructured
-	if err == nil && res != nil {
-		written = res.DeepCopy()
+func (s *synchronizedFakeStore) UpdateResource(ctx context.Context, apiVersion, kind, namespace string, obj interface{}, dryRun bool, subresources ...string) (*unstructured.Unstructured, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.Interface.UpdateResource(ctx, apiVersion, kind, namespace, obj, dryRun, subresources...)
+	if err != nil || res == nil {
+		return res, err
 	}
-	c.mu.Unlock()
-	if written != nil && c.onWrite != nil {
-		c.onWrite(written)
-	}
-	return written, err
+	return res.DeepCopy(), nil
 }
 
-func (c *synchronizedFakeClient) setTriggerQuota(t *testing.T, quota string) []byte {
+func (s *synchronizedFakeStore) setTriggerQuota(t *testing.T, quota string) []byte {
 	t.Helper()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	live, err := c.Interface.GetResource(t.Context(), "v1", "ConfigMap", mirrorNamespace, "tenant-settings")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	live, err := s.Interface.GetResource(t.Context(), "v1", "ConfigMap", mirrorNamespace, "tenant-settings")
 	require.NoError(t, err)
 	updated := live.DeepCopy()
 	require.NoError(t, unstructured.SetNestedField(updated.Object, quota, "data", "quota"))
-	saved, err := c.Interface.UpdateResource(t.Context(), "v1", "ConfigMap", mirrorNamespace, updated, false)
+	saved, err := s.Interface.UpdateResource(t.Context(), "v1", "ConfigMap", mirrorNamespace, updated, false)
 	require.NoError(t, err)
 	raw, err := saved.MarshalJSON()
 	require.NoError(t, err)
 	return raw
 }
 
-// Regression test for kyverno/kyverno#10788: simulate rapid trigger updates
-// processed concurrently by multiple background-controller workers (each
-// instantiating its own CELGenerateController sharing one WatchManager) while
-// downstream watch events arrive synchronously on write. Workers for the same
-// policy/trigger must serialize, never revert a newer write, and converge on
-// the final live trigger state with zero leaked trigger locks.
+// engineClientAdapter wraps the shared store for CEL engine / controller calls:
+// it delivers synchronous watch events for engine writes only and supports a
+// trigger-read hook so tests can pause a worker inside GetTrigger.
+type engineClientAdapter struct {
+	*synchronizedFakeStore
+	hookMu        sync.Mutex
+	onTriggerRead func(res *unstructured.Unstructured)
+	onEngineWrite func(written *unstructured.Unstructured)
+}
+
+func (c *engineClientAdapter) setOnTriggerRead(fn func(res *unstructured.Unstructured)) {
+	c.hookMu.Lock()
+	defer c.hookMu.Unlock()
+	c.onTriggerRead = fn
+}
+
+func (c *engineClientAdapter) GetResource(ctx context.Context, apiVersion, kind, namespace, name string, subresources ...string) (*unstructured.Unstructured, error) {
+	res, err := c.synchronizedFakeStore.GetResource(ctx, apiVersion, kind, namespace, name, subresources...)
+	if err == nil && res != nil && name == "tenant-settings" {
+		c.hookMu.Lock()
+		hook := c.onTriggerRead
+		c.hookMu.Unlock()
+		if hook != nil {
+			hook(res)
+		}
+	}
+	return res, err
+}
+
+func (c *engineClientAdapter) CreateResource(ctx context.Context, apiVersion, kind, namespace string, obj interface{}, dryRun bool) (*unstructured.Unstructured, error) {
+	written, err := c.synchronizedFakeStore.CreateResource(ctx, apiVersion, kind, namespace, obj, dryRun)
+	if err == nil && written != nil && c.onEngineWrite != nil {
+		c.onEngineWrite(written)
+	}
+	return written, err
+}
+
+func (c *engineClientAdapter) UpdateResource(ctx context.Context, apiVersion, kind, namespace string, obj interface{}, dryRun bool, subresources ...string) (*unstructured.Unstructured, error) {
+	written, err := c.synchronizedFakeStore.UpdateResource(ctx, apiVersion, kind, namespace, obj, dryRun, subresources...)
+	if err == nil && written != nil && c.onEngineWrite != nil {
+		c.onEngineWrite(written)
+	}
+	return written, err
+}
+
+// watcherClientRecorder wraps the shared store for WatchManager operations: it
+// records any revert writes made by WatchManager without feeding them back into
+// handleUpdate (avoiding wm.lock re-entry if a revert ever occurs).
+type watcherClientRecorder struct {
+	*synchronizedFakeStore
+	mu     sync.Mutex
+	writes []*unstructured.Unstructured
+}
+
+func (w *watcherClientRecorder) UpdateResource(ctx context.Context, apiVersion, kind, namespace string, obj interface{}, dryRun bool, subresources ...string) (*unstructured.Unstructured, error) {
+	written, err := w.synchronizedFakeStore.UpdateResource(ctx, apiVersion, kind, namespace, obj, dryRun, subresources...)
+	if err == nil && written != nil {
+		w.mu.Lock()
+		w.writes = append(w.writes, written.DeepCopy())
+		w.mu.Unlock()
+	}
+	return written, err
+}
+
+func (w *watcherClientRecorder) ApplyResource(ctx context.Context, apiVersion, kind, namespace, name string, obj interface{}, dryRun bool, fieldManager string, subresources ...string) (*unstructured.Unstructured, error) {
+	res, err := w.synchronizedFakeStore.ApplyResource(ctx, apiVersion, kind, namespace, name, obj, dryRun, fieldManager, subresources...)
+	if err == nil && res != nil {
+		w.mu.Lock()
+		w.writes = append(w.writes, res.DeepCopy())
+		w.mu.Unlock()
+	}
+	return res, err
+}
+
+func (w *watcherClientRecorder) recordedWrites() []*unstructured.Unstructured {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := make([]*unstructured.Unstructured, len(w.writes))
+	copy(out, w.writes)
+	return out
+}
+
+type workerOutcome struct {
+	err     error
+	failed  bool
+	message string
+}
+
+// Regression test for kyverno/kyverno#10788:
+//  1. Deterministically pause Worker 1 inside GetTrigger after it reads quota "1",
+//     advance the live trigger to "2", start Worker 2, and prove Worker 2 cannot
+//     enter GetTrigger until Worker 1 finishes and releases LockTrigger (guarding
+//     that LockTrigger wraps GetTrigger + engine write + SyncWatchers).
+//  2. Run 25 concurrent out-of-order UpdateRequest workers while the live trigger
+//     is updated concurrently, verifying serialization, zero WatchManager reverts,
+//     convergence on the final trigger value, and zero leaked trigger locks.
 func TestProcessUR_ConcurrentRapidTriggerUpdatesSerializeAndConverge(t *testing.T) {
 	prevReportingCfg := reportutils.ReportingCfg
 	reportutils.ReportingCfg = reportutils.NewReportingConfig(nil)
@@ -1196,16 +1307,18 @@ func TestProcessUR_ConcurrentRapidTriggerUpdatesSerializeAndConverge(t *testing.
 	fake, err := dclient.NewFakeClient(runtime.NewScheme(), nil, trigger, downstream)
 	require.NoError(t, err)
 	fake.SetDiscovery(dclient.NewFakeDiscoveryClient(nil))
-	client := &synchronizedFakeClient{Interface: fake}
+	store := &synchronizedFakeStore{Interface: fake}
+	engineClient := &engineClientAdapter{synchronizedFakeStore: store}
+	watcherClient := &watcherClientRecorder{synchronizedFakeStore: store}
 
 	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Version: "v1"}})
 	mapper.Add(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}, meta.RESTScopeNamespace)
-	libsCtx, err := libs.NewContextProvider(client, nil, nil, mapper, false)
+	libsCtx, err := libs.NewContextProvider(engineClient, nil, nil, mapper, false)
 	require.NoError(t, err)
 
 	wm := &WatchManager{
 		log:        logging.WithName("test-watch-manager"),
-		client:     client,
+		client:     watcherClient,
 		restMapper: mapper,
 		dynamicWatchers: map[schema.GroupVersionResource]*watcher{
 			configMapGVR: {
@@ -1225,7 +1338,7 @@ func TestProcessUR_ConcurrentRapidTriggerUpdatesSerializeAndConverge(t *testing.
 		policyRefs: map[string][]schema.GroupVersionResource{mirrorPolicyName: {configMapGVR}},
 		refCount:   map[schema.GroupVersionResource]int{configMapGVR: 1},
 	}
-	client.onWrite = func(written *unstructured.Unstructured) {
+	engineClient.onEngineWrite = func(written *unstructured.Unstructured) {
 		if written.GetName() == "tenant-settings-mirror" {
 			wm.handleUpdate(written, configMapGVR)
 		}
@@ -1237,15 +1350,151 @@ func TestProcessUR_ConcurrentRapidTriggerUpdatesSerializeAndConverge(t *testing.
 	trackedEngine := &concurrencyTrackingEngine{inner: gpolengine.NewEngine(nsResolver, nil)}
 	provider := &testProvider{policy: gpolengine.Policy{Policy: policy, CompiledPolicy: compiled}}
 
+	triggerSpec := kyverno.ResourceSpec{
+		APIVersion: "v1",
+		Kind:       "ConfigMap",
+		Namespace:  mirrorNamespace,
+		Name:       "tenant-settings",
+		UID:        mirrorTriggerUID,
+	}
+	runWorker := func(urName string, rawPayload []byte) workerOutcome {
+		statusCtrl := &recordingStatusControl{}
+		ctrl := &CELGenerateController{
+			client:        engineClient,
+			restMapper:    mapper,
+			context:       libsCtx,
+			engine:        trackedEngine,
+			provider:      provider,
+			watchManager:  wm,
+			statusControl: statusCtrl,
+			eventGen:      testEventGen{},
+			log:           logging.WithName("test-gpol-controller"),
+		}
+		ur := &kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: urName},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELGenerate,
+				Policy: mirrorPolicyName,
+				Context: kyvernov2.UpdateRequestSpecContext{
+					AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+						Operation: admissionv1.Update,
+						AdmissionRequest: &admissionv1.AdmissionRequest{
+							Operation: admissionv1.Update,
+							Kind:      metav1.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"},
+							Resource:  metav1.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"},
+							Name:      "tenant-settings",
+							Namespace: mirrorNamespace,
+							Object:    runtime.RawExtension{Raw: rawPayload},
+						},
+					},
+				},
+				RuleContext: []kyvernov2.RuleContext{{
+					Rule:        "rule",
+					Synchronize: true,
+					Trigger:     triggerSpec,
+				}},
+			},
+		}
+		return workerOutcome{
+			err:     ctrl.ProcessUR(ur),
+			failed:  statusCtrl.failed,
+			message: statusCtrl.message,
+		}
+	}
+
+	// Phase 1: deterministically pause Worker 1 inside GetTrigger after capturing
+	// quota "1", advance the live trigger to "2", start Worker 2, and assert
+	// Worker 2 blocks at LockTrigger before reaching GetTrigger.
+	snap1 := store.setTriggerQuota(t, "1")
+	var triggerReads atomic.Int32
+	worker1CapturedOldQuota := make(chan struct{})
+	releaseWorker1Read := make(chan struct{})
+	var releaseOnce sync.Once
+	unblockWorker1 := func() { releaseOnce.Do(func() { close(releaseWorker1Read) }) }
+	t.Cleanup(unblockWorker1)
+
+	engineClient.setOnTriggerRead(func(_ *unstructured.Unstructured) {
+		if triggerReads.Add(1) == 1 {
+			close(worker1CapturedOldQuota)
+			<-releaseWorker1Read
+		}
+	})
+
+	worker1Done := make(chan workerOutcome, 1)
+	go func() {
+		worker1Done <- runWorker("ur-barrier-1", snap1)
+	}()
+
+	select {
+	case <-worker1CapturedOldQuota:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker 1 did not enter GetTrigger")
+	}
+
+	// Mutate live trigger to "2" while Worker 1 is still paused holding quota "1".
+	snap2 := store.setTriggerQuota(t, "2")
+
+	lockKey := triggerLockKey(mirrorPolicyName, triggerSpec)
+	worker2AtLock := make(chan struct{}, 1)
+	wm.lock.Lock()
+	wm.onBeforeTriggerLock = func(key string) {
+		if key == lockKey {
+			worker2AtLock <- struct{}{}
+		}
+	}
+	wm.lock.Unlock()
+
+	worker2Done := make(chan workerOutcome, 1)
+	go func() {
+		worker2Done <- runWorker("ur-barrier-2", snap1)
+	}()
+
+	select {
+	case <-worker2AtLock:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker 2 did not reach LockTrigger contention point")
+	}
+	wm.lock.Lock()
+	wm.onBeforeTriggerLock = nil
+	wm.lock.Unlock()
+
+	assert.Equal(t, int32(1), triggerReads.Load(), "worker 2 must not enter GetTrigger while worker 1 holds LockTrigger")
+
+	engineClient.setOnTriggerRead(nil)
+	unblockWorker1()
+
+	out1 := <-worker1Done
+	out2 := <-worker2Done
+	require.NoError(t, out1.err)
+	assert.False(t, out1.failed, "worker 1 failed: %s", out1.message)
+	require.NoError(t, out2.err)
+	assert.False(t, out2.failed, "worker 2 failed: %s", out2.message)
+
+	barrierDownstream, err := store.GetResource(t.Context(), "v1", "ConfigMap", mirrorNamespace, "tenant-settings-mirror")
+	require.NoError(t, err)
+	barrierQuota, _, err := unstructured.NestedString(barrierDownstream.Object, "data", "QUOTA")
+	require.NoError(t, err)
+	assert.Equal(t, "2", barrierQuota, "worker 2 must read live quota '2' after worker 1 releases LockTrigger")
+	wm.lock.Lock()
+	barrierHash := wm.dynamicWatchers[configMapGVR].metadataCache[downstream.GetUID()].Hash
+	wm.lock.Unlock()
+	assert.Equal(t, reportutils.CalculateResourceHash(*barrierDownstream), barrierHash)
+	assert.Empty(t, watcherClient.recordedWrites(), "WatchManager must not revert engine writes")
+	_ = snap2
+
+	// Phase 2: 25 concurrent out-of-order workers while live trigger updates concurrently to "25".
 	const totalUpdates = 25
 	snapshots := make([][]byte, totalUpdates)
 	for i := 0; i < totalUpdates; i++ {
-		snapshots[i] = client.setTriggerQuota(t, strconv.Itoa(i+1))
+		snap := trigger.DeepCopy()
+		require.NoError(t, unstructured.SetNestedField(snap.Object, strconv.Itoa(i+1), "data", "quota"))
+		raw, marshalErr := snap.MarshalJSON()
+		require.NoError(t, marshalErr)
+		snapshots[i] = raw
 	}
+	store.setTriggerQuota(t, "3")
 
-	// Launch all 25 UpdateRequests concurrently in reverse/out-of-order sequence
-	// across distinct CELGenerateController instances (mirroring processUR in
-	// pkg/background/update_request_controller.go).
+	outcomes := make([]workerOutcome, totalUpdates)
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	for i := totalUpdates - 1; i >= 0; i-- {
@@ -1253,59 +1502,36 @@ func TestProcessUR_ConcurrentRapidTriggerUpdatesSerializeAndConverge(t *testing.
 		go func(idx int) {
 			defer wg.Done()
 			<-start
-			statusCtrl := &recordingStatusControl{}
-			ctrl := &CELGenerateController{
-				client:        client,
-				restMapper:    mapper,
-				context:       libsCtx,
-				engine:        trackedEngine,
-				provider:      provider,
-				watchManager:  wm,
-				statusControl: statusCtrl,
-				eventGen:      testEventGen{},
-				log:           logging.WithName("test-gpol-controller"),
-			}
-			ur := &kyvernov2.UpdateRequest{
-				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("ur-%d", idx+1)},
-				Spec: kyvernov2.UpdateRequestSpec{
-					Type:   kyvernov2.CELGenerate,
-					Policy: mirrorPolicyName,
-					Context: kyvernov2.UpdateRequestSpecContext{
-						AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
-							Operation: admissionv1.Update,
-							AdmissionRequest: &admissionv1.AdmissionRequest{
-								Operation: admissionv1.Update,
-								Kind:      metav1.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"},
-								Resource:  metav1.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"},
-								Name:      "tenant-settings",
-								Namespace: mirrorNamespace,
-								Object:    runtime.RawExtension{Raw: snapshots[idx]},
-							},
-						},
-					},
-					RuleContext: []kyvernov2.RuleContext{{
-						Rule:        "rule",
-						Synchronize: true,
-						Trigger: kyverno.ResourceSpec{
-							APIVersion: "v1",
-							Kind:       "ConfigMap",
-							Namespace:  mirrorNamespace,
-							Name:       "tenant-settings",
-							UID:        mirrorTriggerUID,
-						},
-					}},
-				},
-			}
-			require.NoError(t, ctrl.ProcessUR(ur))
-			assert.False(t, statusCtrl.failed, "UR %d failed: %s", idx+1, statusCtrl.message)
+			outcomes[idx] = runWorker(fmt.Sprintf("ur-%d", idx+1), snapshots[idx])
 		}(i)
 	}
+	var updaterWG sync.WaitGroup
+	updaterWG.Add(1)
+	go func() {
+		defer updaterWG.Done()
+		<-start
+		for i := 4; i <= totalUpdates; i++ {
+			store.setTriggerQuota(t, strconv.Itoa(i))
+		}
+	}()
 	close(start)
+	updaterWG.Wait()
 	wg.Wait()
 
-	assert.Equal(t, int32(1), trackedEngine.maxConcurrent.Load(), "concurrent UpdateRequests for the same policy/trigger must be serialized")
+	for i, out := range outcomes {
+		require.NoError(t, out.err, "worker %d returned error", i+1)
+		assert.False(t, out.failed, "UR %d failed: %s", i+1, out.message)
+	}
 
-	finalDownstream, err := client.GetResource(t.Context(), "v1", "ConfigMap", mirrorNamespace, "tenant-settings-mirror")
+	// Process the final UR after the live trigger has settled at "25" (even with a stale admission payload).
+	finalOut := runWorker("ur-final", snapshots[0])
+	require.NoError(t, finalOut.err)
+	assert.False(t, finalOut.failed, "final UR failed: %s", finalOut.message)
+
+	assert.Equal(t, int32(1), trackedEngine.maxConcurrent.Load(), "concurrent UpdateRequests for the same policy/trigger must be serialized")
+	assert.Empty(t, watcherClient.recordedWrites(), "WatchManager must not revert any engine-generated downstream write")
+
+	finalDownstream, err := store.GetResource(t.Context(), "v1", "ConfigMap", mirrorNamespace, "tenant-settings-mirror")
 	require.NoError(t, err)
 	gotObjQuota, _, err := unstructured.NestedString(finalDownstream.Object, "data", "QUOTA")
 	require.NoError(t, err)
