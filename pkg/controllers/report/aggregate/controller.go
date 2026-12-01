@@ -230,12 +230,16 @@ func NewController(
 		logger.Error(err, "failed to register event handlers")
 	}
 	enqueueReportsForPolicy := c.enqueueReportsForPolicy
+	updatePolicy := controllerutils.UpdateFuncT(logger, func(o metav1.Object) error {
+		enqueueReportsForPolicy(o)
+		return nil
+	})
 	if vpolInformer != nil {
 		c.vpolLister = vpolInformer.Lister()
 		if _, err := controllerutils.AddEventHandlersT(
 			vpolInformer.Informer(),
 			func(o metav1.Object) { enqueueReportsForPolicy(o) },
-			func(_, o metav1.Object) { enqueueReportsForPolicy(o) },
+			updatePolicy,
 			func(o metav1.Object) { enqueueReportsForPolicy(o) },
 		); err != nil {
 			logger.Error(err, "failed to register event handlers")
@@ -246,7 +250,7 @@ func NewController(
 		if _, err := controllerutils.AddEventHandlersT(
 			nvpolInformer.Informer(),
 			func(o metav1.Object) { enqueueReportsForPolicy(o) },
-			func(_, o metav1.Object) { enqueueReportsForPolicy(o) },
+			updatePolicy,
 			func(o metav1.Object) { enqueueReportsForPolicy(o) },
 		); err != nil {
 			logger.Error(err, "failed to register event handlers")
@@ -257,7 +261,7 @@ func NewController(
 		if _, err := controllerutils.AddEventHandlersT(
 			ivpolInformer.Informer(),
 			func(o metav1.Object) { enqueueReportsForPolicy(o) },
-			func(_, o metav1.Object) { enqueueReportsForPolicy(o) },
+			updatePolicy,
 			func(o metav1.Object) { enqueueReportsForPolicy(o) },
 		); err != nil {
 			logger.Error(err, "failed to register event handlers")
@@ -268,7 +272,7 @@ func NewController(
 		if _, err := controllerutils.AddEventHandlersT(
 			nivpolInformer.Informer(),
 			func(o metav1.Object) { enqueueReportsForPolicy(o) },
-			func(_, o metav1.Object) { enqueueReportsForPolicy(o) },
+			updatePolicy,
 			func(o metav1.Object) { enqueueReportsForPolicy(o) },
 		); err != nil {
 			logger.Error(err, "failed to register event handlers")
@@ -279,7 +283,7 @@ func NewController(
 		if _, err := controllerutils.AddEventHandlersT(
 			mpolInformer.Informer(),
 			func(o metav1.Object) { enqueueReportsForPolicy(o) },
-			func(_, o metav1.Object) { enqueueReportsForPolicy(o) },
+			updatePolicy,
 			func(o metav1.Object) { enqueueReportsForPolicy(o) },
 		); err != nil {
 			logger.Error(err, "failed to register event handlers")
@@ -290,7 +294,7 @@ func NewController(
 		if _, err := controllerutils.AddEventHandlersT(
 			nmpolInformer.Informer(),
 			func(o metav1.Object) { enqueueReportsForPolicy(o) },
-			func(_, o metav1.Object) { enqueueReportsForPolicy(o) },
+			updatePolicy,
 			func(o metav1.Object) { enqueueReportsForPolicy(o) },
 		); err != nil {
 			logger.Error(err, "failed to register event handlers")
@@ -301,7 +305,7 @@ func NewController(
 		if _, err := controllerutils.AddEventHandlersT(
 			gpolInformer.Informer(),
 			func(o metav1.Object) { enqueueReportsForPolicy(o) },
-			func(_, o metav1.Object) { enqueueReportsForPolicy(o) },
+			updatePolicy,
 			func(o metav1.Object) { enqueueReportsForPolicy(o) },
 		); err != nil {
 			logger.Error(err, "failed to register event handlers")
@@ -312,7 +316,7 @@ func NewController(
 		if _, err := controllerutils.AddEventHandlersT(
 			ngpolInformer.Informer(),
 			func(o metav1.Object) { enqueueReportsForPolicy(o) },
-			func(_, o metav1.Object) { enqueueReportsForPolicy(o) },
+			updatePolicy,
 			func(o metav1.Object) { enqueueReportsForPolicy(o) },
 		); err != nil {
 			logger.Error(err, "failed to register event handlers")
@@ -323,7 +327,7 @@ func NewController(
 		if _, err := controllerutils.AddEventHandlersT(
 			vapInformer.Informer(),
 			func(o metav1.Object) { enqueueReportsForPolicy(o) },
-			func(_, o metav1.Object) { enqueueReportsForPolicy(o) },
+			updatePolicy,
 			func(o metav1.Object) { enqueueReportsForPolicy(o) },
 		); err != nil {
 			logger.Error(err, "failed to register event handlers")
@@ -334,7 +338,7 @@ func NewController(
 		if _, err := controllerutils.AddEventHandlersT(
 			mapV1Informer.Informer(),
 			func(o metav1.Object) { enqueueReportsForPolicy(o) },
-			func(_, o metav1.Object) { enqueueReportsForPolicy(o) },
+			updatePolicy,
 			func(o metav1.Object) { enqueueReportsForPolicy(o) },
 		); err != nil {
 			logger.Error(err, "failed to register event handlers")
@@ -345,7 +349,7 @@ func NewController(
 		if _, err := controllerutils.AddEventHandlersT(
 			mapInformer.Informer(),
 			func(o metav1.Object) { enqueueReportsForPolicy(o) },
-			func(_, o metav1.Object) { enqueueReportsForPolicy(o) },
+			updatePolicy,
 			func(o metav1.Object) { enqueueReportsForPolicy(o) },
 		); err != nil {
 			logger.Error(err, "failed to register event handlers")
@@ -356,7 +360,7 @@ func NewController(
 		if _, err := controllerutils.AddEventHandlersT(
 			mapAlphaInformer.Informer(),
 			func(o metav1.Object) { enqueueReportsForPolicy(o) },
-			func(_, o metav1.Object) { enqueueReportsForPolicy(o) },
+			updatePolicy,
 			func(o metav1.Object) { enqueueReportsForPolicy(o) },
 		); err != nil {
 			logger.Error(err, "failed to register event handlers")
