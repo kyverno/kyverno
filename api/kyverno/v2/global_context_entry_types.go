@@ -182,7 +182,9 @@ type GlobalContextEntryProjection struct {
 	// +kubebuilder:validation:Required
 	Name string `json:"name"`
 	// JMESPath is the JMESPath expression to extract the value from the cached resource.
-	// Mutually exclusive with Expression.
+	// Deprecated: jmesPath is deprecated since Kyverno 1.21 and is planned for removal in 1.24 from both kyverno.io/v2beta1
+	// and kyverno.io/v2; v2beta1 is the storage version, so the field cannot leave one version before the other.
+	// Use expression (CEL) instead. Mutually exclusive with Expression.
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:MinLength=1
 	JMESPath string `json:"jmesPath,omitempty"`
