@@ -42,17 +42,28 @@ spec:
           set -e
           ns="sync-rapid-trigger-updates"
           kubectl create secret generic source -n "$ns" --from-literal=value=0
+          initial=$(kubectl get secret source -n "$ns" -o jsonpath='{.data.value}')
+
+          pids=""
           for i in $(seq 1 30); do
-            kubectl create secret generic source -n "$ns" --from-literal=value="$i" --dry-run=client -oyaml | kubectl apply -f - >/dev/null &
+            kubectl patch secret source -n "$ns" --type=merge -p "{\"stringData\":{\"value\":\"$i\"}}" >/dev/null &
+            pids="$pids $!"
           done
-          wait
+          for pid in $pids; do
+            wait "$pid"
+          done
 
           expected=$(kubectl get secret source -n "$ns" -o jsonpath='{.data.value}')
+          if [ -z "$expected" ] || [ "$expected" = "$initial" ]; then
+            echo "source secret did not advance past initial value ($initial)"
+            exit 1
+          fi
+
           matched=false
           for _ in $(seq 1 30); do
             other=$(kubectl get secret output -n "$ns" -o jsonpath='{.data.other}' 2>/dev/null || true)
             mirror=$(kubectl get secret output -n "$ns" -o jsonpath='{.data.mirror}' 2>/dev/null || true)
-            pending=$(kubectl get updaterequests -n kyverno -o jsonpath='{.items[?(@.spec.policy=="sync-rapid-trigger-updates")].metadata.name}' 2>/dev/null || true)
+            pending=$(kubectl get updaterequests -n kyverno -o jsonpath='{.items[?(@.spec.policy=="sync-rapid-trigger-updates")].metadata.name}')
             if [ "$other" = "$expected" ] && [ "$mirror" = "$expected" ] && [ -z "$pending" ]; then
               matched=true
               break
@@ -68,9 +79,10 @@ spec:
           sleep 5
           other=$(kubectl get secret output -n "$ns" -o jsonpath='{.data.other}')
           mirror=$(kubectl get secret output -n "$ns" -o jsonpath='{.data.mirror}')
+          pending=$(kubectl get updaterequests -n kyverno -o jsonpath='{.items[?(@.spec.policy=="sync-rapid-trigger-updates")].metadata.name}')
           trigger_name=$(kubectl get secret output -n "$ns" -o jsonpath='{.metadata.labels.generate\.kyverno\.io/trigger-name}')
-          if [ "$other" != "$expected" ] || [ "$mirror" != "$expected" ]; then
-            echo "downstream regressed after settle window: expected=$expected got other=$other mirror=$mirror"
+          if [ "$other" != "$expected" ] || [ "$mirror" != "$expected" ] || [ -n "$pending" ]; then
+            echo "downstream regressed after settle window: expected=$expected got other=$other mirror=$mirror pending=$pending"
             exit 1
           fi
           if [ "$trigger_name" != "source" ]; then

@@ -17,6 +17,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
@@ -62,12 +63,14 @@ var (
 
 type recordingContext struct {
 	libs.Context
+	setCalled        bool
 	triggerName      string
 	triggerUID       string
 	triggerNamespace string
 }
 
 func (r *recordingContext) SetGenerateContext(polName, policyNamespace, triggerName, triggerNamespace, triggerAPIVersion, triggerGroup, triggerKind, triggerUID string, restoreCache, useServerSideApply bool) {
+	r.setCalled = true
 	r.triggerName = triggerName
 	r.triggerUID = triggerUID
 	r.triggerNamespace = triggerNamespace
@@ -77,6 +80,7 @@ func (r *recordingContext) SetGenerateContext(polName, policyNamespace, triggerN
 func (r *recordingContext) Clone() libs.Context {
 	return &recordingContext{
 		Context:          r.Context.Clone(),
+		setCalled:        r.setCalled,
 		triggerName:      r.triggerName,
 		triggerUID:       r.triggerUID,
 		triggerNamespace: r.triggerNamespace,
@@ -610,71 +614,87 @@ func TestHandle(t *testing.T) {
 		assert.Empty(t, errs)
 		pol := Policy{Policy: gpol, CompiledPolicy: compiledGpol}
 
-		t.Run("CREATE with empty request.Name uses object.metadata.name", func(t *testing.T) {
-			createdObj := unstructured.Unstructured{
+		makeSecret := func(name, generateName, uid string) *unstructured.Unstructured {
+			meta := map[string]interface{}{
+				"namespace": "default",
+				"uid":       uid,
+			}
+			if name != "" {
+				meta["name"] = name
+			}
+			if generateName != "" {
+				meta["generateName"] = generateName
+			}
+			return &unstructured.Unstructured{
 				Object: map[string]interface{}{
 					"apiVersion": "v1",
 					"kind":       "Secret",
-					"metadata": map[string]interface{}{
-						"generateName": "source-",
-						"name":         "source-abcde",
-						"namespace":    "default",
-						"uid":          "secret-uid-1",
-					},
+					"metadata":   meta,
 				},
 			}
-			recCtx := &recordingContext{Context: libs.NewFakeContextProvider()}
-			createReq := engine.Request(
-				recCtx,
-				schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Secret"},
-				schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"},
-				"",
-				"", // empty AdmissionRequest.Name (e.g. generateName on CREATE)
-				"default",
-				admissionv1.Create,
-				v1.UserInfo{},
-				&createdObj,
-				nil,
-				false,
-				nil,
-			)
-			resp, err := eng.Handle(context.TODO(), createReq, pol, false)
-			assert.NoError(t, err)
-			assert.NotNil(t, resp)
-			assert.Equal(t, "source-abcde", recCtx.triggerName)
-		})
+		}
 
-		t.Run("DELETE with empty request.Name uses oldObject.metadata.name", func(t *testing.T) {
-			deletedObj := unstructured.Unstructured{
-				Object: map[string]interface{}{
-					"apiVersion": "v1",
-					"kind":       "Secret",
-					"metadata": map[string]interface{}{
-						"name":      "source-deleted",
-						"namespace": "default",
-						"uid":       "secret-uid-2",
-					},
-				},
-			}
-			recCtx := &recordingContext{Context: libs.NewFakeContextProvider()}
-			deleteReq := engine.Request(
-				recCtx,
-				schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Secret"},
-				schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"},
-				"",
-				"",
-				"default",
-				admissionv1.Delete,
-				v1.UserInfo{},
-				nil,
-				&deletedObj,
-				false,
-				nil,
-			)
-			resp, err := eng.Handle(context.TODO(), deleteReq, pol, false)
-			assert.NoError(t, err)
-			assert.NotNil(t, resp)
-			assert.Equal(t, "source-deleted", recCtx.triggerName)
-		})
+		tests := []struct {
+			name            string
+			operation       admissionv1.Operation
+			requestName     string
+			object          runtime.Object
+			oldObject       runtime.Object
+			wantTriggerName string
+		}{
+			{
+				name:            "CREATE with empty request.Name uses object.metadata.name",
+				operation:       admissionv1.Create,
+				requestName:     "",
+				object:          makeSecret("source-abcde", "source-", "secret-uid-1"),
+				wantTriggerName: "source-abcde",
+			},
+			{
+				name:            "DELETE with empty request.Name uses oldObject.metadata.name",
+				operation:       admissionv1.Delete,
+				requestName:     "",
+				oldObject:       makeSecret("source-deleted", "", "secret-uid-2"),
+				wantTriggerName: "source-deleted",
+			},
+			{
+				name:            "explicit request.Name takes precedence over object.metadata.name",
+				operation:       admissionv1.Create,
+				requestName:     "explicit-req-name",
+				object:          makeSecret("different-object-name", "", "secret-uid-3"),
+				wantTriggerName: "explicit-req-name",
+			},
+			{
+				name:            "missing request.Name and object.metadata.name leaves triggerName empty",
+				operation:       admissionv1.Create,
+				requestName:     "",
+				object:          makeSecret("", "source-", "secret-uid-4"),
+				wantTriggerName: "",
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				recCtx := &recordingContext{Context: libs.NewFakeContextProvider()}
+				testReq := engine.Request(
+					recCtx,
+					schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Secret"},
+					schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"},
+					"",
+					tc.requestName,
+					"default",
+					tc.operation,
+					v1.UserInfo{},
+					tc.object,
+					tc.oldObject,
+					false,
+					nil,
+				)
+				resp, err := eng.Handle(context.TODO(), testReq, pol, false)
+				assert.NoError(t, err)
+				assert.NotNil(t, resp)
+				assert.True(t, recCtx.setCalled, "SetGenerateContext must be invoked during evaluation")
+				assert.Equal(t, tc.wantTriggerName, recCtx.triggerName)
+			})
+		}
 	})
 }
