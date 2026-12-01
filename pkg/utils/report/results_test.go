@@ -11,6 +11,7 @@ import (
 	openreportsv1alpha1 "github.com/openreports/reports-api/apis/openreports.io/v1alpha1"
 	"github.com/stretchr/testify/assert"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
@@ -335,4 +336,41 @@ func TestToPolicyReportResultPreservesSubsecondTimestamp(t *testing.T) {
 	assert.False(t, recorded.After(after), "timestamp exceeds evaluation interval")
 	assert.GreaterOrEqual(t, result.Timestamp.Nanos, int32(0))
 	assert.Less(t, result.Timestamp.Nanos, int32(time.Second))
+}
+
+// A generate rule that produced no resources must still honour allowedResults
+// (https://github.com/kyverno/kyverno/issues/17321).
+func TestGenerationEngineResponseToReportResults_AllowedResults(t *testing.T) {
+	prev := ReportingCfg
+	ReportingCfg = &reportingConfig{
+		allowedRuleStatus: map[engineapi.RuleStatus]struct{}{engineapi.RuleStatusFail: {}},
+	}
+	t.Cleanup(func() { ReportingCfg = prev })
+
+	pol := engineapi.NewGeneratingPolicy(&policiesv1beta1.GeneratingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "generate-netpol"},
+	})
+	downstream := &unstructured.Unstructured{}
+	downstream.SetAPIVersion("v1")
+	downstream.SetKind("ConfigMap")
+	downstream.SetName("generated")
+	downstream.SetNamespace("default")
+	response := engineapi.NewEngineResponse(unstructured.Unstructured{}, pol, nil).
+		WithPolicyResponse(engineapi.PolicyResponse{Rules: []engineapi.RuleResponse{
+			*engineapi.RuleSkip("skip-no-resources", engineapi.Generation, "skipped", nil),
+			*engineapi.RuleFail("fail-no-resources", engineapi.Generation, "failed", nil),
+			*engineapi.RulePass("pass-with-resources", engineapi.Generation, "generated", nil).
+				WithGeneratedResources([]*unstructured.Unstructured{downstream}),
+			*engineapi.RuleFail("fail-with-resources", engineapi.Generation, "failed", nil).
+				WithGeneratedResources([]*unstructured.Unstructured{downstream}),
+		}})
+
+	results := GenerationEngineResponseToReportResults(response)
+
+	rules := make([]string, 0, len(results))
+	for _, r := range results {
+		rules = append(rules, r.Rule)
+	}
+	assert.Equal(t, []string{"fail-no-resources", "fail-with-resources"}, rules)
+	assert.Equal(t, getResourceInfo(downstream.GroupVersionKind(), "generated", "default"), results[1].Properties["generated-resources"])
 }
