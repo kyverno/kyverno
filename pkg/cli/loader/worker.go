@@ -86,6 +86,12 @@ func (wp *WorkerPool) worker(ctx context.Context, id int) {
 			select {
 			case wp.resultChan <- result:
 			case <-ctx.Done():
+				// Best-effort non-blocking send so canceled tasks deterministically
+				// deliver results when the channel has capacity, without blocking Close().
+				select {
+				case wp.resultChan <- result:
+				default:
+				}
 				return
 			}
 		}
@@ -163,6 +169,8 @@ func (wp *WorkerPool) GetResults() <-chan LoadTaskResult {
 }
 
 func (wp *WorkerPool) Cancel() {
+	wp.mu.Lock()
+	defer wp.mu.Unlock()
 	if wp.cancel != nil {
 		wp.cancel()
 	}
@@ -170,11 +178,13 @@ func (wp *WorkerPool) Cancel() {
 
 func (wp *WorkerPool) Close(cancel context.CancelFunc) {
 	wp.closeOnce.Do(func() {
+		wp.mu.Lock()
 		if cancel != nil {
 			cancel()
 		}
-		wp.Cancel()
-		wp.mu.Lock()
+		if wp.cancel != nil {
+			wp.cancel()
+		}
 		wp.closed = true
 		close(wp.taskQueue)
 		wp.mu.Unlock()

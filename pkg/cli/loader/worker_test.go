@@ -271,9 +271,13 @@ func TestWorkerPool_CloseCancelsInFlightRequest(t *testing.T) {
 		t.Fatal("WorkerPool.Close(nil) hung waiting for in-flight List request to complete")
 	}
 
+	var results []LoadTaskResult
 	for res := range wp.GetResults() {
-		assert.Equal(t, "blocking-task", res.TaskID)
-		assert.ErrorIs(t, res.Error, context.Canceled)
+		results = append(results, res)
+	}
+	if assert.Len(t, results, 1) {
+		assert.Equal(t, "blocking-task", results[0].TaskID)
+		assert.ErrorIs(t, results[0].Error, context.Canceled)
 	}
 }
 
