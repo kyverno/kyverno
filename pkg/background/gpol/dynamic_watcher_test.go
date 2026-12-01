@@ -2529,3 +2529,116 @@ func TestHandleUpdate_SourcePropagationErrorKeepsCache(t *testing.T) {
 	require.Len(t, mc.applied, 1)
 	assert.Equal(t, entry, wm.dynamicWatchers[gvr].metadataCache["ds-uid"])
 }
+
+func TestWatchManager_LockTrigger(t *testing.T) {
+	t.Run("nil WatchManager returns safe no-op unlock", func(t *testing.T) {
+		var wm *WatchManager
+		unlock := wm.LockTrigger("pol", kyverno.ResourceSpec{APIVersion: "v1", Kind: "Secret", Namespace: "default", Name: "source"})
+		require.NotNil(t, unlock)
+		unlock()
+		unlock()
+	})
+
+	t.Run("serializes same policy and trigger while allowing distinct triggers or policies", func(t *testing.T) {
+		wm := &WatchManager{log: logging.WithName("test")}
+		triggerA := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Secret", Namespace: "default", Name: "source-a", UID: "uid-a"}
+		triggerB := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Secret", Namespace: "default", Name: "source-b", UID: "uid-b"}
+
+		unlockA1 := wm.LockTrigger("copy-race", triggerA)
+		t.Cleanup(unlockA1)
+
+		// A different trigger on the same policy must not block.
+		otherTriggerDone := make(chan struct{})
+		go func() {
+			unlockB := wm.LockTrigger("copy-race", triggerB)
+			unlockB()
+			close(otherTriggerDone)
+		}()
+		select {
+		case <-otherTriggerDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("LockTrigger blocked an independent trigger")
+		}
+
+		// A different policy on the same trigger must not block.
+		otherPolicyDone := make(chan struct{})
+		go func() {
+			unlockOtherPol := wm.LockTrigger("other-policy", triggerA)
+			unlockOtherPol()
+			close(otherPolicyDone)
+		}()
+		select {
+		case <-otherPolicyDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("LockTrigger blocked an independent policy")
+		}
+
+		// A second waiter on the same (policy, trigger) must fail TryLock on tl.mu,
+		// signal contention, and block on tl.mu.Lock() until unlockA1 runs.
+		targetKey := triggerLockKey("copy-race", triggerA)
+		contended := make(chan struct{}, 1)
+		wm.lock.Lock()
+		wm.onTriggerLockContended = func(key string) {
+			if key == targetKey {
+				select {
+				case contended <- struct{}{}:
+				default:
+				}
+			}
+		}
+		wm.lock.Unlock()
+
+		var waiterWG sync.WaitGroup
+		acquiredA2 := make(chan func(), 1)
+		t.Cleanup(func() {
+			wm.lock.Lock()
+			wm.onTriggerLockContended = nil
+			wm.lock.Unlock()
+			unlockA1()
+			waiterWG.Wait()
+			select {
+			case unlock := <-acquiredA2:
+				unlock()
+			default:
+			}
+		})
+		waiterWG.Add(1)
+		go func() {
+			defer waiterWG.Done()
+			acquiredA2 <- wm.LockTrigger("copy-race", triggerA)
+		}()
+		select {
+		case <-contended:
+		case <-time.After(2 * time.Second):
+			t.Fatal("second LockTrigger did not contend on held per-key mutex")
+		}
+		wm.lock.Lock()
+		wm.onTriggerLockContended = nil
+		refsWhileBlocked := wm.triggerLocks[targetKey].refs
+		wm.lock.Unlock()
+		assert.Equal(t, 2, refsWhileBlocked, "both holders/waiters must be tracked under the same key")
+		select {
+		case <-acquiredA2:
+			t.Fatal("second LockTrigger on the same policy/trigger acquired lock before first unlocked")
+		default:
+		}
+
+		// Calling unlockA1 twice must be idempotent and wake the waiter once.
+		unlockA1()
+		unlockA1()
+
+		var unlockA2 func()
+		select {
+		case unlockA2 = <-acquiredA2:
+		case <-time.After(2 * time.Second):
+			t.Fatal("second LockTrigger did not acquire lock after first unlocked")
+		}
+		waiterWG.Wait()
+		unlockA2()
+
+		wm.lock.Lock()
+		remaining := len(wm.triggerLocks)
+		wm.lock.Unlock()
+		assert.Zero(t, remaining, "idle trigger locks must be cleaned up to avoid leaking map entries")
+	})
+}
