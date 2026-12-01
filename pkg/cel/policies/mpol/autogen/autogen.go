@@ -185,6 +185,7 @@ func convertPodToTemplate(spec *policiesv1beta1.MutatingPolicySpec, config strin
 	// has to name the field paths it reaches there. convertVariables keeps the
 	// pod-shaped expression for the JSONPatch and gives the converted mutations a
 	// template-qualified copy when a variable has both consumers.
+	typedSelectors := typedVariableSelectors(spec.Variables)
 	renamed, ok := convertVariables(
 		spec,
 		config,
@@ -192,7 +193,7 @@ func convertPodToTemplate(spec *policiesv1beta1.MutatingPolicySpec, config strin
 		// only a read that carries constructor types needs a template-qualified copy
 		// shortcut: a variable both sides read as a typed object is still copied and
 		// evaluated twice; revisit if that has to hold for side-effecting variables.
-		resolveVariableConsumers(templateExpressions, spec.Variables, autogen.TypedVariableSelectors),
+		resolveVariableConsumers(templateExpressions, spec.Variables, typedSelectors),
 	)
 	if !ok {
 		return "template-side variables access variables opaquely and cannot be rewritten to template-qualified copies", false
@@ -245,12 +246,13 @@ func convertVariables(spec *policiesv1beta1.MutatingPolicySpec, config string, p
 	deps := make([]sets.Set[string], len(spec.Variables))
 	split := sets.New[string]()
 
+	typedSelectors := typedVariableSelectors(spec.Variables)
 	for i, variable := range spec.Variables {
 		podShaped[i] = string(autogen.ApplyMutatingCEL([]byte(variable.Expression), config))
 		templateShaped[i] = string(autogen.QualifyMutatingMetadataType([]byte(podShaped[i]), config))
 
 		varDeps := sets.New[string]()
-		typedReads, _ := autogen.TypedVariableSelectors([]byte(variable.Expression))
+		typedReads, _ := typedSelectors([]byte(variable.Expression))
 		for _, name := range typedReads {
 			if declared.Has(name) {
 				varDeps.Insert(name)
@@ -342,6 +344,18 @@ func convertVariables(spec *policiesv1beta1.MutatingPolicySpec, config string, p
 	}
 	spec.Variables = result
 	return renamed, true
+}
+
+// typedVariableSelectors returns autogen.TypedVariableSelectors bound to the
+// definitions of variables as written.
+func typedVariableSelectors(variables []admissionregistrationv1.Variable) func([]byte) ([]string, bool) {
+	definitions := map[string]string{}
+	for _, variable := range variables {
+		definitions[variable.Name] = variable.Expression
+	}
+	return func(data []byte) ([]string, bool) {
+		return autogen.TypedVariableSelectors(data, definitions)
+	}
 }
 
 // qualifiedVariableName returns a name for the template-qualified copy of

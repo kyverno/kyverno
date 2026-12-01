@@ -1300,3 +1300,36 @@ func TestEvaluateAutogenSharedLeafReadEvaluatesOnce(t *testing.T) {
 	assert.Equal(t, "id-1", label)
 	assert.Equal(t, "id-1", selector)
 }
+
+// TestEvaluateAutogenLabelsKeyHoldingConstructor: a field named labels can hold
+// a constructor, so reading it still needs the template-typed copy.
+func TestEvaluateAutogenLabelsKeyHoldingConstructor(t *testing.T) {
+	expression := `Object{metadata: variables.holder.labels}`
+	policy := autogenDeploymentPolicy(
+		[]admissionregistrationv1alpha1.Mutation{
+			{
+				PatchType: admissionregistrationv1alpha1.PatchTypeJSONPatch,
+				JSONPatch: &admissionregistrationv1alpha1.JSONPatch{
+					Expression: `[JSONPatch{op: "add", path: "/metadata/labels", value: ` + expression + `}]`,
+				},
+			},
+			{
+				PatchType:          admissionregistrationv1alpha1.PatchTypeApplyConfiguration,
+				ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: expression},
+			},
+		},
+		[]admissionregistrationv1.Variable{{
+			Name:       "holder",
+			Expression: `{'labels': Object.metadata{labels: {'team': 'dev'}}}`,
+		}},
+	)
+
+	rule := autogenDeploymentRule(t, policy)
+	require.Len(t, rule.Spec.Variables, 2)
+
+	res := evaluateAutogenRule(t, rule)
+	require.NoError(t, res.Error)
+	labels, _, err := unstructured.NestedStringMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
+	require.NoError(t, err)
+	assert.Equal(t, "dev", labels["team"])
+}

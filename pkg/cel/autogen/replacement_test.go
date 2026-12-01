@@ -1288,14 +1288,31 @@ func TestReferencedVariable(t *testing.T) {
 	}
 }
 
-// TestTypedVariableSelectors drops the reads that go through a metadata leaf
-// field and keeps every other one.
+// TestTypedVariableSelectors drops only the field reads that the variable's
+// definition shows to hold no constructor.
 func TestTypedVariableSelectors(t *testing.T) {
-	names, opaque := TypedVariableSelectors([]byte(`[variables.a.labels.team, variables.b.metadata.annotations, has(variables.c.labels.x), variables.d.name]`))
+	definitions := map[string]string{
+		"meta":   `Object.metadata{labels: {'team': 'dev'}}`,
+		"root":   `Object{metadata: Object.metadata{annotations: {'a': 'b'}}}`,
+		"holder": `{'labels': Object.metadata{labels: {'team': 'dev'}}}`,
+		"alias":  `variables.holder`,
+		"call":   `pick(Object.metadata{})`,
+	}
+	names, opaque := TypedVariableSelectors([]byte(`[variables.meta.labels.team, variables.root.metadata.annotations, has(variables.meta.labels.x), variables.holder.labels.labels]`), definitions)
 	assert.Empty(t, names)
 	assert.False(t, opaque)
 
-	names, opaque = TypedVariableSelectors([]byte(`[variables.labels, variables.a, variables.b.metadata, variables.c.labels.x, variables.c]`))
-	assert.Equal(t, []string{"labels", "a", "b", "c"}, names)
-	assert.False(t, opaque)
+	for expr, name := range map[string]string{
+		`variables.meta`:             "meta",
+		`variables.root.metadata`:    "root",
+		`variables.holder.labels`:    "holder",
+		`variables.holder.missing`:   "holder",
+		`variables.alias.labels`:     "alias",
+		`variables.call.labels`:      "call",
+		`variables.undefined.labels`: "undefined",
+	} {
+		names, opaque = TypedVariableSelectors([]byte(expr), definitions)
+		assert.Equal(t, []string{name}, names, expr)
+		assert.False(t, opaque, expr)
+	}
 }

@@ -688,18 +688,15 @@ func AnalyzeVariableSelectors(data []byte) ([]string, bool) {
 		return scanVariableSelectorsFallback(data), bytes.Contains(data, []byte("variables"))
 	}
 	native := parsed.NativeRep()
-	names, _, opaque := walkVariableAccess(native.Expr(), data, nil, false)
+	names, _, opaque := walkVariableAccess(native.Expr(), data, nil, nil)
 	return names, opaque
 }
 
-// metadataLeafFields hold only strings, so a value read through one of them
-// carries no constructor type name.
-var metadataLeafFields = sets.New("annotations", "generateName", "labels", "name", "namespace")
-
-// TypedVariableSelectors is AnalyzeVariableSelectors without the reads that go
-// through a metadata leaf field, such as variables.meta.labels.team: those do not
-// depend on the constructor types the variable was built with.
-func TypedVariableSelectors(data []byte) ([]string, bool) {
+// TypedVariableSelectors is AnalyzeVariableSelectors without the field reads
+// whose value, going by the variable's definition, holds no constructor and so
+// does not depend on the type names the variable was built with. definitions maps
+// each variable name to its expression.
+func TypedVariableSelectors(data []byte, definitions map[string]string) ([]string, bool) {
 	env, err := variableParserEnv()
 	if err != nil {
 		return AnalyzeVariableSelectors(data)
@@ -708,8 +705,42 @@ func TypedVariableSelectors(data []byte) ([]string, bool) {
 	if issues != nil && issues.Err() != nil {
 		return AnalyzeVariableSelectors(data)
 	}
-	names, _, opaque := walkVariableAccess(parsed.NativeRep().Expr(), data, nil, true)
+	names, _, opaque := walkVariableAccess(parsed.NativeRep().Expr(), data, nil, func(name string, path []string) bool {
+		definition, issues := env.Parse(definitions[name])
+		return (issues == nil || issues.Err() == nil) && constructorFreeAt(definition.NativeRep().Expr(), path)
+	})
 	return names, opaque
+}
+
+// constructorFreeAt reports whether the value expr holds at path can be shown to
+// contain no constructor. It follows constructor fields and string map keys, and
+// reports false for anything else it cannot see through, such as a variable.
+func constructorFreeAt(expr ast.Expr, path []string) bool {
+	free := true
+	ast.PreOrderVisit(expr, ast.NewExprVisitor(func(e ast.Expr) {
+		if e.Kind() == ast.StructKind || variablesIdent(e) != nil {
+			free = false
+		}
+	}))
+	if free || len(path) == 0 {
+		return free
+	}
+	switch expr.Kind() {
+	case ast.StructKind:
+		for _, entry := range expr.AsStruct().Fields() {
+			if field := entry.AsStructField(); field.Name() == path[0] {
+				return constructorFreeAt(field.Value(), path[1:])
+			}
+		}
+	case ast.MapKind:
+		for _, entry := range expr.AsMap().Entries() {
+			pair := entry.AsMapEntry()
+			if pair.Key().Kind() == ast.LiteralKind && pair.Key().AsLiteral().Value() == path[0] {
+				return constructorFreeAt(pair.Value(), path[1:])
+			}
+		}
+	}
+	return false
 }
 
 func scanVariableSelectorsFallback(data []byte) []string {
@@ -778,7 +809,7 @@ type variableAccessSite struct {
 	litID     int64 // non-zero for bracket index selectors
 }
 
-func walkVariableAccess(root ast.Expr, data []byte, renames map[string]string, skipLeafReads bool) ([]string, []variableAccessSite, bool) {
+func walkVariableAccess(root ast.Expr, data []byte, renames map[string]string, skipRead func(name string, path []string) bool) ([]string, []variableAccessSite, bool) {
 	var names []string
 	var sites []variableAccessSite
 	opaque := false
@@ -803,8 +834,10 @@ func walkVariableAccess(root ast.Expr, data []byte, renames map[string]string, s
 				}
 				return
 			}
-			if skipLeafReads && metadataLeafFields.Has(sel.FieldName()) && readsThroughVariable(sel.Operand(), shadowed) {
-				return
+			if skipRead != nil {
+				if name, path, ok := variableFieldRead(expr, shadowed); ok && skipRead(name, path) {
+					return
+				}
 			}
 			visit(sel.Operand(), shadowed)
 		case ast.CallKind:
@@ -877,16 +910,21 @@ func walkVariableAccess(root ast.Expr, data []byte, renames map[string]string, s
 	return names, sites, opaque
 }
 
-// readsThroughVariable reports whether expr is a chain of field selections that
-// starts at a policy variable, such as variables.name or variables.name.metadata.
-func readsThroughVariable(expr ast.Expr, shadowed sets.Set[string]) bool {
+// variableFieldRead splits a chain of field selections on a policy variable,
+// such as variables.name.metadata.labels, into the variable name and the fields
+// read from it.
+func variableFieldRead(expr ast.Expr, shadowed sets.Set[string]) (string, []string, bool) {
+	var path []string
 	for expr.Kind() == ast.SelectKind {
-		expr = expr.AsSelect().Operand()
-		if isVariablesNamespaceExpr(expr, shadowed) {
-			return true
+		sel := expr.AsSelect()
+		if isVariablesNamespaceExpr(sel.Operand(), shadowed) {
+			slices.Reverse(path)
+			return sel.FieldName(), path, true
 		}
+		path = append(path, sel.FieldName())
+		expr = sel.Operand()
 	}
-	return false
+	return "", nil, false
 }
 
 // isVariablesNamespaceExpr reports whether expr reads the policy-level
@@ -940,7 +978,7 @@ func RewriteVariableSelectors(data []byte, renames map[string]string) []byte {
 	}
 	native := parsed.NativeRep()
 	info := native.SourceInfo()
-	_, sites, _ := walkVariableAccess(native.Expr(), data, renames, false)
+	_, sites, _ := walkVariableAccess(native.Expr(), data, renames, nil)
 	if len(sites) == 0 {
 		return data
 	}
