@@ -383,16 +383,28 @@ func TestConcurrentRequestPolicies(t *testing.T) {
 //
 //nolint:paralleltest // newServerFromPaths sets the process-global CRD processor
 func TestBrokenAdmissionPolicyIsError(t *testing.T) {
-	s, err := newServerFromPaths(nil, Config{AllowRequestPolicies: true})
-	require.NoError(t, err)
-	code, resp, st := postRequest(t, s.Handler(), EvaluationRequest{
-		Mode:     evaluator.ModeKubernetes,
-		Policies: read(t, fixture("requests", "broken-vap.yaml")),
-		Payload:  read(t, fixture("payloads", "kubernetes", "deployment-pass.yaml")),
-	})
-	require.Equal(t, http.StatusOK, code, st.Message)
-	assert.Equal(t, DecisionError, resp.Decision)
-	require.Len(t, resp.Results, 1)
-	assert.Equal(t, "error", resp.Results[0].Status)
-	assert.Contains(t, resp.Results[0].Message, "compilation failed")
+	cases := []struct {
+		name    string
+		policy  string
+		message string
+	}{
+		{"validating admission policy", "broken-vap.yaml", "compilation failed"},
+		{"mutating admission policy", "broken-map.yaml", "failed to apply mutation: compilation failed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := newServerFromPaths(nil, Config{AllowRequestPolicies: true})
+			require.NoError(t, err)
+			code, resp, st := postRequest(t, s.Handler(), EvaluationRequest{
+				Mode:     evaluator.ModeKubernetes,
+				Policies: read(t, fixture("requests", tc.policy)),
+				Payload:  read(t, fixture("payloads", "kubernetes", "deployment-pass.yaml")),
+			})
+			require.Equal(t, http.StatusOK, code, st.Message)
+			assert.Equal(t, DecisionError, resp.Decision)
+			require.Len(t, resp.Results, 1)
+			assert.Equal(t, "error", resp.Results[0].Status)
+			assert.Contains(t, resp.Results[0].Message, tc.message)
+		})
+	}
 }

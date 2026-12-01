@@ -2972,6 +2972,8 @@ spec:
 			rc, _, _, responses, err := config.applyCommandHelper(context.Background(), io.Discard)
 			require.NoError(t, err)
 			require.Equal(t, tt.wantPass, rc.Pass)
+			// a failed mutation also leaves Pass at zero, so a clean non-match must have no errors
+			require.Zero(t, rc.Error)
 			var patched []string
 			for _, response := range responses {
 				for _, rule := range response.PolicyResponse.Rules {

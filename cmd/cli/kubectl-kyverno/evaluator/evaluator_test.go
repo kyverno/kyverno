@@ -270,40 +270,65 @@ func TestEvaluate(t *testing.T) {
 	set, err := LoadStrict(fixture("policies", "kubernetes"), fixture("policies", "json"), fixture("policies", "http"), fixture("policies", "envoy"))
 	require.NoError(t, err)
 
-	t.Run("kubernetes fail", func(t *testing.T) {
-		in, err := DecodeInput(ModeKubernetes, readFixture(t, "payloads", "kubernetes", "deployment-fail.yaml"))
-		require.NoError(t, err)
-		in.Client, err = NewFakeClient(in.Resources, nil, nil)
-		require.NoError(t, err)
-		result, err := Evaluate(context.Background(), set, in, Options{})
-		require.NoError(t, err)
-		assert.Equal(t, 1, result.Counts.Fail)
-		var failed []string
-		for _, r := range result.Responses {
-			for _, rule := range r.PolicyResponse.Rules {
-				if rule.Status() == engineapi.RuleStatusFail {
-					failed = append(failed, r.Policy().GetName())
+	cases := []struct {
+		name    string
+		mode    Mode
+		payload []string
+		want    processor.ResultCounts
+		check   func(t *testing.T, result *Result)
+	}{
+		{
+			name:    "kubernetes fail",
+			mode:    ModeKubernetes,
+			payload: []string{"payloads", "kubernetes", "deployment-fail.yaml"},
+			// the image-registry MutatingPolicy also applies and passes
+			want: processor.ResultCounts{Pass: 1, Fail: 1},
+			check: func(t *testing.T, result *Result) {
+				var failed []string
+				for _, r := range result.Responses {
+					for _, rule := range r.PolicyResponse.Rules {
+						if rule.Status() == engineapi.RuleStatusFail {
+							failed = append(failed, r.Policy().GetName())
+						}
+					}
 				}
+				assert.Equal(t, []string{"check-deployment-labels"}, failed)
+			},
+		},
+		{
+			name:    "envoy deny",
+			mode:    ModeEnvoy,
+			payload: []string{"payloads", "envoy", "admin.json"},
+			want:    processor.ResultCounts{Fail: 1},
+			check: func(t *testing.T, result *Result) {
+				require.Len(t, result.Responses, 1)
+			},
+		},
+		{
+			name:    "json pass",
+			mode:    ModeJSON,
+			payload: []string{"payloads", "json", "dockerfile-pass.json"},
+			want:    processor.ResultCounts{Pass: 1},
+		},
+	}
+	// subtests stay serial: Evaluate uses process-global state
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in, err := DecodeInput(tc.mode, readFixture(t, tc.payload...))
+			require.NoError(t, err)
+			if tc.mode == ModeKubernetes {
+				in.Client, err = NewFakeClient(in.Resources, nil, nil)
+				require.NoError(t, err)
 			}
-		}
-		assert.Equal(t, []string{"check-deployment-labels"}, failed)
-	})
-	t.Run("envoy deny", func(t *testing.T) {
-		in, err := DecodeInput(ModeEnvoy, readFixture(t, "payloads", "envoy", "admin.json"))
-		require.NoError(t, err)
-		result, err := Evaluate(context.Background(), set, in, Options{})
-		require.NoError(t, err)
-		assert.Equal(t, 1, result.Counts.Fail)
-		require.Len(t, result.Responses, 1)
-	})
-	t.Run("json pass", func(t *testing.T) {
-		in, err := DecodeInput(ModeJSON, readFixture(t, "payloads", "json", "dockerfile-pass.json"))
-		require.NoError(t, err)
-		result, err := Evaluate(context.Background(), set, in, Options{})
-		require.NoError(t, err)
-		assert.Equal(t, 1, result.Counts.Pass)
-		assert.Equal(t, 0, result.Counts.Fail)
-	})
+			result, err := Evaluate(context.Background(), set, in, Options{})
+			require.NoError(t, err)
+			assert.Equal(t, tc.want.Pass, result.Counts.Pass)
+			assert.Equal(t, tc.want.Fail, result.Counts.Fail)
+			if tc.check != nil {
+				tc.check(t, result)
+			}
+		})
+	}
 }
 
 func TestNewFakeClientRejectsMissingTypeMeta(t *testing.T) {

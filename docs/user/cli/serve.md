@@ -89,7 +89,7 @@ would read from a file. Unknown fields are rejected.
 | `mode` (required) | | `Kubernetes`, `JSON`, `HTTP` or `Envoy` |
 | `payload` (required) | `-r` / `--json` / `--http-payload` / `--envoy-payload` | What is evaluated, in the format the mode takes (see above) |
 | `oldPayload` | | Kubernetes mode only: the previous state of the payload resources for `UPDATE`/`DELETE` (`oldObject`), matched by apiVersion, kind, namespace and name. Without it, a resource is its own old object, as in `apply`. |
-| `policies` | positional policy paths | Policies evaluated instead of the server's set. Needs `--allow-request-policies`, otherwise 403. Loaded as strictly as at startup. |
+| `policies` | the policy files given as positional arguments | Raw policy YAML or JSON (one or more documents, not file paths), evaluated instead of the server's set. Needs `--allow-request-policies`, otherwise 403. Loaded as strictly as at startup. |
 | `exceptions` | `--exception` | CEL `PolicyException`s, applied in addition to any loaded with the policies |
 | `context` | `--context-file` | A `cli.kyverno.io/v1alpha1` `Context`: the objects CEL `resource.get`/`resource.list` return, and image data |
 | `clusterResources` | extra `-r` resources | Objects added to the in-memory cluster next to the payload. Namespace objects here are used for `namespaceSelector` and `namespaceObject`. |

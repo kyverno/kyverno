@@ -331,6 +331,7 @@ func mutateResource(
 		// if match conditions are met, we can proceed with the mutations
 		compiler.WithMutations(policy.Spec.Mutations)
 		patchers := compiler.CompileMutations(optionalVars)
+		var patchErr error
 		for _, patcher := range patchers {
 			patchRequest := patch.Request{
 				MatchedResource:     gvr,
@@ -343,17 +344,24 @@ func mutateResource(
 			newVersionedObject, err := patcher.Patch(context.TODO(), patchRequest, celconfig.RuntimeCELCostBudget)
 			if err != nil {
 				mapLogger.Error(err, "failed to apply patch for mutatingadmissionpolicy", "policy", policy.GetName(), "resource", fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName()))
-				return engineResponse, nil
+				patchErr = err
+				break
 			}
 			versionedAttributes.UpdateObject(newVersionedObject)
 		}
-		patchedResource, err = celutils.ConvertObjectToUnstructured(versionedAttributes.VersionedObject.Object())
-		if err != nil {
-			mapLogger.Error(err, "failed to convert patched object to unstructured for mutatingadmissionpolicy", "policy", policy.GetName(), "resource", fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName()))
-			return engineResponse, err
+		if patchErr == nil {
+			patchedResource, err = celutils.ConvertObjectToUnstructured(versionedAttributes.VersionedObject.Object())
+			if err != nil {
+				mapLogger.Error(err, "failed to convert patched object to unstructured for mutatingadmissionpolicy", "policy", policy.GetName(), "resource", fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName()))
+				return engineResponse, err
+			}
 		}
-		// in case of background scan and the existing resource is not already mutated, we should return a fail response
-		if backgroundScan && !equality.Semantic.DeepEqual(resource.DeepCopyObject(), patchedResource.DeepCopyObject()) {
+		// a failed patch (for example an expression that does not compile) is reported as a rule
+		// error rather than an empty response, which callers cannot tell apart from a non-match
+		if patchErr != nil {
+			ruleResp = engineapi.RuleError(policy.GetName(), engineapi.Mutation, "failed to apply mutation", patchErr, nil)
+		} else if backgroundScan && !equality.Semantic.DeepEqual(resource.DeepCopyObject(), patchedResource.DeepCopyObject()) {
+			// in case of background scan and the existing resource is not already mutated, we should return a fail response
 			mapLogger.V(2).Info("mutation not applied during background scan for mutatingadmissionpolicy", "policy", policy.GetName(), "resource", fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName()))
 			ruleResp = engineapi.RuleFail(policy.GetName(), engineapi.Mutation, "mutation is not applied", nil)
 		} else {

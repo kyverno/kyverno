@@ -196,7 +196,14 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 				}
 				mutateResponse, err := admissionpolicy.Mutate(data, resource, gvk, gvr, p.NamespaceSelectorMap, p.Client, &user, !p.Cluster, false)
 				if err != nil {
+					// report the failure as a rule error instead of dropping the policy, so a
+					// broken MAP is never mistaken for one that did not match
 					log.Log.Error(err, "failed to apply MAP", "policy", mapPolicy.Name)
+					errorResponse := engineapi.NewEngineResponse(resource, engineapi.NewMutatingAdmissionPolicy(&mapPolicy), nil).
+						WithPolicyResponse(engineapi.PolicyResponse{Rules: []engineapi.RuleResponse{
+							*engineapi.RuleError(mapPolicy.Name, engineapi.Mutation, "failed to apply mutating admission policy", err, nil),
+						}})
+					responses = append(responses, errorResponse)
 					continue
 				}
 				if mutateResponse.IsEmpty() {
