@@ -2605,8 +2605,27 @@ func TestHandleUpdate_SourcePropagation_OwnerReferences(t *testing.T) {
 		"a cross-namespace downstream keeps only its own owner")
 	assert.Equal(t, map[string]interface{}{"foo": "YWZ0ZXIh"}, captured["target"].Object["data"],
 		"the source's content is still propagated")
+	// The cache holds the copy a deleted downstream is recreated from. Check both entries, since a
+	// copy shared between downstreams would leave the first entry with the last one's metadata.
 	cache := wm.dynamicWatchers[gvr].metadataCache
-	assert.Equal(t, []metav1.OwnerReference{dsOwner}, cache["cross-uid"].Data.GetOwnerReferences(),
-		"the cached copy a deleted downstream is recreated from has no source owner")
+	sameCached, crossCached := cache["same-uid"].Data, cache["cross-uid"].Data
+	require.NotNil(t, sameCached)
+	require.NotNil(t, crossCached)
+	assert.Equal(t, "credentials-copy", sameCached.GetName())
+	assert.Equal(t, "source", sameCached.GetNamespace())
+	assert.Equal(t, []metav1.OwnerReference{srcOwner}, sameCached.GetOwnerReferences(),
+		"the cached same-namespace copy carries the source's owner")
+	assert.Equal(t, "credentials", crossCached.GetName())
+	assert.Equal(t, "target", crossCached.GetNamespace())
+	assert.Equal(t, []metav1.OwnerReference{dsOwner}, crossCached.GetOwnerReferences(),
+		"the cached cross-namespace copy has no source owner")
 	assert.Equal(t, []metav1.OwnerReference{srcOwner}, src.GetOwnerReferences(), "the watched source is not modified")
+
+	// Mutating one cached copy must not reach the other copy or the source.
+	sameCached.SetOwnerReferences(nil)
+	sameCached.Object["data"].(map[string]interface{})["foo"] = "changed"
+	assert.Equal(t, []metav1.OwnerReference{dsOwner}, crossCached.GetOwnerReferences())
+	assert.Equal(t, map[string]interface{}{"foo": "YWZ0ZXIh"}, crossCached.Object["data"])
+	assert.Equal(t, []metav1.OwnerReference{srcOwner}, src.GetOwnerReferences())
+	assert.Equal(t, map[string]interface{}{"foo": "YWZ0ZXIh"}, src.Object["data"])
 }
