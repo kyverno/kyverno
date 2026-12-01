@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/cache"
 )
@@ -101,191 +102,222 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 	ctx, releaseBudget := requestbudget.EnsureBackground(context.TODO())
 	defer releaseBudget()
 	for i := 0; i < len(ur.Spec.RuleContext); i++ {
-		if ur.Spec.RuleContext[i].DeleteDownstream {
-			c.watchManager.DeleteDownstreams(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger)
-			continue
-		}
-		trigger, err := common.GetTrigger(c.client, ur.Spec, i, c.log)
-		if err != nil || trigger == nil {
-			logger.V(4).Info("the trigger resource does not exist or is pending creation")
-			failures = append(failures, fmt.Errorf("gpol %s failed: failed to fetch trigger resource: %v", ur.Spec.GetPolicyKey(), err))
-			continue
-		}
-		if c.configuration != nil && c.configuration.ToFilter(trigger.GroupVersionKind(), "", trigger.GetNamespace(), trigger.GetName()) {
-			logger.V(4).Info("trigger resource is filtered out by resource filters", "kind", trigger.GetKind(), "namespace", trigger.GetNamespace(), "name", trigger.GetName())
-			continue
-		}
-		workerCtx := c.context.Clone()
-		// Do not trust status UIDs in isolation. A historical object can have
-		// the same name and trigger labels as a policy in another scope.
-		// Verify live UID, trigger and counterpart-policy scope *before*
-		// allowing generation to treat an unmarked object as owned.
-		verifiedDownstreams, verifyErr := c.retainAcknowledgedDownstreamsChecked(
-			ctx, ur, ur.Spec.RuleContext[i].Trigger, nil,
-		)
-		if verifyErr != nil {
-			failures = append(failures, fmt.Errorf("gpol %s failed to verify prior generated ownership: %w", ur.Spec.GetPolicyKey(), verifyErr))
-			continue // never reconcile an incomplete, unverified desired set
-		}
-		if setter, ok := workerCtx.(interface{ SetAcknowledgedGeneratedResources([]kyverno.ResourceSpec) }); ok {
-			verifiedSpecs := make([]kyverno.ResourceSpec, 0, len(verifiedDownstreams))
-			for _, downstream := range verifiedDownstreams {
-				verifiedSpecs = append(verifiedSpecs, common.ResourceSpecFromUnstructured(*downstream))
+		if err := func() error {
+			triggerSpec := ur.Spec.RuleContext[i].Trigger
+			if triggerSpec == (kyverno.ResourceSpec{}) {
+				triggerSpec = ur.Spec.GetResource()
 			}
-			setter.SetAcknowledgedGeneratedResources(verifiedSpecs)
-		}
-		var request celengine.EngineRequest
-		admissionRequest := ur.Spec.Context.AdmissionRequestInfo.AdmissionRequest
-		if admissionRequest == nil {
-			gvk := trigger.GroupVersionKind()
-			mapping, err := c.restMapper.RESTMapping(gvk.GroupKind(), gvk.Version)
-			if err != nil {
-				return fmt.Errorf("failed to map gvk to gvr %s (%v)", gvk, err)
-			}
+			unlockTrigger := c.watchManager.LockTrigger(ur.Spec.GetPolicyKey(), triggerSpec)
+			defer unlockTrigger()
 
-			gvr := mapping.Resource
-			request = celengine.Request(
-				workerCtx,
-				trigger.GroupVersionKind(),
-				gvr,
-				"",
-				trigger.GetName(),
-				trigger.GetNamespace(),
-				admissionv1.Create,
-				authenticationv1.UserInfo{},
-				trigger,
-				nil,
-				false,
-				nil,
+			if ur.Spec.RuleContext[i].DeleteDownstream {
+				c.watchManager.DeleteDownstreams(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger)
+				return nil
+			}
+			trigger, err := common.GetTrigger(c.client, ur.Spec, i, c.log)
+			if err != nil || trigger == nil {
+				logger.V(4).Info("the trigger resource does not exist or is pending creation")
+				failures = append(failures, fmt.Errorf("gpol %s failed: failed to fetch trigger resource: %v", ur.Spec.GetPolicyKey(), err))
+				return nil
+			}
+			if c.configuration != nil && c.configuration.ToFilter(trigger.GroupVersionKind(), "", trigger.GetNamespace(), trigger.GetName()) {
+				logger.V(4).Info("trigger resource is filtered out by resource filters", "kind", trigger.GetKind(), "namespace", trigger.GetNamespace(), "name", trigger.GetName())
+				return nil
+			}
+			workerCtx := c.context.Clone()
+			// Do not trust status UIDs in isolation. A historical object can have
+			// the same name and trigger labels as a policy in another scope.
+			// Verify live UID, trigger and counterpart-policy scope *before*
+			// allowing generation to treat an unmarked object as owned.
+			verifiedDownstreams, verifyErr := c.retainAcknowledgedDownstreamsChecked(
+				ctx, ur, ur.Spec.RuleContext[i].Trigger, nil,
 			)
-		} else {
-			request = celengine.RequestFromAdmission(workerCtx, *admissionRequest)
-		}
-		policy, err := c.provider.Get(ctx, ur.Spec.GetPolicyKey())
-		if err != nil {
-			logger.Error(err, "failed to fetch gpol", "gpol", ur.Spec.GetPolicyKey())
-			failures = append(failures, fmt.Errorf("gpol %s failed: %v", ur.Spec.GetPolicyKey(), err))
-			continue
-		}
-		isSync := policy.Policy.GetSpec().SynchronizationEnabled()
-		// Covers engine.Handle's write and the SyncWatchers call below that
-		// catches the watcher cache up; keyed like the labels the engine stamps.
-		endGenerate := c.watchManager.BeginGenerate(ur.Spec.GetPolicyKey(), trigger.GetUID())
-		gpolResponse, err := c.engine.Handle(ctx, request, policy, ur.Spec.RuleContext[i].CacheRestore)
-		if err != nil {
-			endGenerate()
-			logger.Error(err, "failed to generate resources for gpol", "gpol", ur.Spec.GetPolicyKey())
-			failures = append(failures, fmt.Errorf("gpol %s failed: %v", ur.Spec.GetPolicyKey(), err))
-			continue
-		}
-		var reportableEngineResponses []engineapi.EngineResponse
-		for _, res := range gpolResponse.Policies {
-			if res.Result == nil {
-				logger.V(4).Info("no resources generated by gpol", "gpol", ur.Spec.GetPolicyKey(), "policy", res.Policy.GetName())
-				if ur.Spec.RuleContext[i].Synchronize {
-					// the trigger was updated and no longer matches the policy
-					// (match constraints or match conditions), delete the
-					// downstream resources previously generated for it.
-					logger.V(2).Info("trigger no longer matches the policy, deleting downstream resources", "gpol", ur.Spec.GetPolicyKey(), "trigger", ur.Spec.RuleContext[i].Trigger.String())
-					c.watchManager.DeleteDownstreams(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger)
-				}
-				continue
+			if verifyErr != nil {
+				failures = append(failures, fmt.Errorf("gpol %s failed to verify prior generated ownership: %w", ur.Spec.GetPolicyKey(), verifyErr))
+				return nil // never reconcile an incomplete, unverified desired set
 			}
-			engineResponse := engineapi.EngineResponse{
-				Resource:       *gpolResponse.Trigger,
-				PolicyResponse: engineapi.PolicyResponse{},
+			if setter, ok := workerCtx.(interface{ SetAcknowledgedGeneratedResources([]kyverno.ResourceSpec) }); ok {
+				verifiedSpecs := make([]kyverno.ResourceSpec, 0, len(verifiedDownstreams))
+				for _, downstream := range verifiedDownstreams {
+					verifiedSpecs = append(verifiedSpecs, common.ResourceSpecFromUnstructured(*downstream))
+				}
+				setter.SetAcknowledgedGeneratedResources(verifiedSpecs)
 			}
-			engineResponse.PolicyResponse.Rules = []engineapi.RuleResponse{*res.Result}
-			engineResponse = engineResponse.WithPolicy(engineapi.NewGeneratingPolicyFromLike(res.Policy))
-			if res.Result.Status() == engineapi.RuleStatusSkip {
-				c.eventGen.Add(event.NewPolicyExceptionEvents(engineResponse, *res.Result, event.GeneratePolicyController)...)
-			} else if res.Result.Status() == engineapi.RuleStatusError || res.Result.Status() == engineapi.RuleStatusFail {
-				// A failed evaluation can still contain acknowledged downstream writes.
-				// Report them with the failed UR and register them additively, without
-				// treating an incomplete set as a desired set for deletion.
-				resourcesToTrack, trackingErr := c.retainAcknowledgedDownstreamsChecked(ctx, ur, ur.Spec.RuleContext[i].Trigger, res.Result.GeneratedResources())
-				if trackingErr != nil {
-					failures = append(failures, fmt.Errorf("gpol %s failed to verify prior downstream: %w", ur.Spec.GetPolicyKey(), trackingErr))
+			var request celengine.EngineRequest
+			admissionRequest := ur.Spec.Context.AdmissionRequestInfo.AdmissionRequest
+			if admissionRequest == nil {
+				gvk := trigger.GroupVersionKind()
+				mapping, err := c.restMapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+				if err != nil {
+					return fmt.Errorf("failed to map gvk to gvr %s (%v)", gvk, err)
 				}
-				for _, resource := range resourcesToTrack {
-					generatedResources = append(generatedResources, kyverno.ResourceSpec{
-						Kind:       resource.GetKind(),
-						APIVersion: resource.GetAPIVersion(),
-						Name:       resource.GetName(),
-						Namespace:  resource.GetNamespace(),
-						UID:        resource.GetUID(),
-					})
-				}
-				if isSync && len(resourcesToTrack) > 0 {
-					if err := c.watchManager.AddWatchers(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger, resourcesToTrack, policy.Policy.GetSpec().UseServerSideApply); err != nil {
-						logger.Error(err, "failed to track partially generated resources", "gpol", ur.Spec.GetPolicyKey())
-						failures = append(failures, fmt.Errorf("gpol %s failed to track acknowledged downstreams: %w", ur.Spec.GetPolicyKey(), err))
+
+				gvr := mapping.Resource
+				request = celengine.Request(
+					workerCtx,
+					trigger.GroupVersionKind(),
+					gvr,
+					"",
+					trigger.GetName(),
+					trigger.GetNamespace(),
+					admissionv1.Create,
+					authenticationv1.UserInfo{},
+					trigger,
+					nil,
+					false,
+					nil,
+				)
+			} else {
+				admReq := *admissionRequest
+				// Evaluate CREATE/UPDATE against the live trigger resolved above rather
+				// than the frozen admission snapshot: rapid trigger updates produce
+				// multiple UpdateRequests that may execute out of order or retry after a
+				// conflict, and using the stale admission payload would overwrite the
+				// downstream resource and watcher cache with outdated data (#10788).
+				if (admReq.Operation == admissionv1.Create || admReq.Operation == admissionv1.Update) &&
+					len(trigger.Object) > 0 &&
+					(admReq.SubResource == "" || admReq.Kind == (metav1.GroupVersionKind{}) || schema.GroupVersionKind(admReq.Kind) == trigger.GroupVersionKind()) {
+					rawTrigger, err := trigger.MarshalJSON()
+					if err != nil {
+						failures = append(failures, fmt.Errorf("gpol %s failed: failed to marshal trigger resource: %v", ur.Spec.GetPolicyKey(), err))
+						return nil
+					}
+					admReq.Object = runtime.RawExtension{Raw: rawTrigger}
+					if admReq.Kind == (metav1.GroupVersionKind{}) {
+						admReq.Kind = metav1.GroupVersionKind(trigger.GroupVersionKind())
 					}
 				}
-				// surface evaluation/generation errors instead of silently
-				// reporting the UR as Completed, so users can diagnose why no
-				// resources were generated (https://github.com/kyverno/kyverno/issues/16983)
-				err := fmt.Errorf("gpol %s rule %s %s for trigger %s: %s", ur.Spec.GetPolicyKey(), res.Result.Name(), res.Result.Status(), ur.Spec.RuleContext[i].Trigger.String(), res.Result.Message())
-				logger.Error(err, "failed to generate resources for gpol", "gpol", ur.Spec.GetPolicyKey(), "rule", res.Result.Name(), "status", res.Result.Status())
-				failures = append(failures, err)
-			} else {
-				resourcesToSync := res.Result.GeneratedResources()
-				for _, resource := range resourcesToSync {
-					generatedResources = append(generatedResources, kyverno.ResourceSpec{
-						Kind:       resource.GetKind(),
-						APIVersion: resource.GetAPIVersion(),
-						Name:       resource.GetName(),
-						Namespace:  resource.GetNamespace(),
-						UID:        resource.GetUID(),
-					})
+				request = celengine.RequestFromAdmission(workerCtx, admReq)
+			}
+			policy, err := c.provider.Get(ctx, ur.Spec.GetPolicyKey())
+			if err != nil {
+				logger.Error(err, "failed to fetch gpol", "gpol", ur.Spec.GetPolicyKey())
+				failures = append(failures, fmt.Errorf("gpol %s failed: %v", ur.Spec.GetPolicyKey(), err))
+				return nil
+			}
+			isSync := policy.Policy.GetSpec().SynchronizationEnabled()
+			// Covers engine.Handle's write and the SyncWatchers call below that
+			// catches the watcher cache up; keyed like the labels the engine stamps.
+			endGenerate := c.watchManager.BeginGenerate(ur.Spec.GetPolicyKey(), trigger.GetUID())
+			gpolResponse, err := c.engine.Handle(ctx, request, policy, ur.Spec.RuleContext[i].CacheRestore)
+			if err != nil {
+				endGenerate()
+				logger.Error(err, "failed to generate resources for gpol", "gpol", ur.Spec.GetPolicyKey())
+				failures = append(failures, fmt.Errorf("gpol %s failed: %v", ur.Spec.GetPolicyKey(), err))
+				return nil
+			}
+			var reportableEngineResponses []engineapi.EngineResponse
+			for _, res := range gpolResponse.Policies {
+				if res.Result == nil {
+					logger.V(4).Info("no resources generated by gpol", "gpol", ur.Spec.GetPolicyKey(), "policy", res.Policy.GetName())
+					if ur.Spec.RuleContext[i].Synchronize {
+						// the trigger was updated and no longer matches the policy
+						// (match constraints or match conditions), delete the
+						// downstream resources previously generated for it.
+						logger.V(2).Info("trigger no longer matches the policy, deleting downstream resources", "gpol", ur.Spec.GetPolicyKey(), "trigger", ur.Spec.RuleContext[i].Trigger.String())
+						c.watchManager.DeleteDownstreams(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger)
+					}
+					continue
 				}
-
-				if res.Result.Status() == engineapi.RuleStatusPass &&
-					isSync &&
-					(!ur.Spec.RuleContext[i].CacheRestore || len(resourcesToSync) > 0) {
-					// Synchronous so the watcher cache holds this write's hash before
-					// ProcessUR returns.
-					watchersSynced := true
-					if len(resourcesToSync) > 0 {
-						if err := c.watchManager.SyncWatchers(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger, resourcesToSync, policy.Policy.GetSpec().UseServerSideApply); err != nil {
-							logger.Error(err, "failed to sync watchers for generated resources", "gpol", ur.Spec.GetPolicyKey())
-							watchersSynced = false
-							failures = append(failures, fmt.Errorf("gpol %s failed to sync downstream watchers: %w", ur.Spec.GetPolicyKey(), err))
-						} else {
-							logger.V(4).Info("synced watchers for generated resources", "gpol", ur.Spec.GetPolicyKey())
+				engineResponse := engineapi.EngineResponse{
+					Resource:       *gpolResponse.Trigger,
+					PolicyResponse: engineapi.PolicyResponse{},
+				}
+				engineResponse.PolicyResponse.Rules = []engineapi.RuleResponse{*res.Result}
+				engineResponse = engineResponse.WithPolicy(engineapi.NewGeneratingPolicyFromLike(res.Policy))
+				if res.Result.Status() == engineapi.RuleStatusSkip {
+					c.eventGen.Add(event.NewPolicyExceptionEvents(engineResponse, *res.Result, event.GeneratePolicyController)...)
+				} else if res.Result.Status() == engineapi.RuleStatusError || res.Result.Status() == engineapi.RuleStatusFail {
+					// A failed evaluation can still contain acknowledged downstream writes.
+					// Report them with the failed UR and register them additively, without
+					// treating an incomplete set as a desired set for deletion.
+					resourcesToTrack, trackingErr := c.retainAcknowledgedDownstreamsChecked(ctx, ur, ur.Spec.RuleContext[i].Trigger, res.Result.GeneratedResources())
+					if trackingErr != nil {
+						failures = append(failures, fmt.Errorf("gpol %s failed to verify prior downstream: %w", ur.Spec.GetPolicyKey(), trackingErr))
+					}
+					for _, resource := range resourcesToTrack {
+						generatedResources = append(generatedResources, kyverno.ResourceSpec{
+							Kind:       resource.GetKind(),
+							APIVersion: resource.GetAPIVersion(),
+							Name:       resource.GetName(),
+							Namespace:  resource.GetNamespace(),
+							UID:        resource.GetUID(),
+						})
+					}
+					if isSync && len(resourcesToTrack) > 0 {
+						if err := c.watchManager.AddWatchers(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger, resourcesToTrack, policy.Policy.GetSpec().UseServerSideApply); err != nil {
+							logger.Error(err, "failed to track partially generated resources", "gpol", ur.Spec.GetPolicyKey())
+							failures = append(failures, fmt.Errorf("gpol %s failed to track acknowledged downstreams: %w", ur.Spec.GetPolicyKey(), err))
 						}
 					}
-					if ur.Spec.RuleContext[i].Synchronize && watchersSynced {
-						// Trigger updates reconcile the watcher cache. CREATE retries
-						// must use the UID-verified cleanup below instead; a stale cache
-						// entry could otherwise delete a same-name replacement.
-						c.watchManager.CleanupStaleDownstreams(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger, resourcesToSync)
+					// surface evaluation/generation errors instead of silently
+					// reporting the UR as Completed, so users can diagnose why no
+					// resources were generated (https://github.com/kyverno/kyverno/issues/16983)
+					err := fmt.Errorf("gpol %s rule %s %s for trigger %s: %s", ur.Spec.GetPolicyKey(), res.Result.Name(), res.Result.Status(), ur.Spec.RuleContext[i].Trigger.String(), res.Result.Message())
+					logger.Error(err, "failed to generate resources for gpol", "gpol", ur.Spec.GetPolicyKey(), "rule", res.Result.Name(), "status", res.Result.Status())
+					failures = append(failures, err)
+				} else {
+					resourcesToSync := res.Result.GeneratedResources()
+					for _, resource := range resourcesToSync {
+						generatedResources = append(generatedResources, kyverno.ResourceSpec{
+							Kind:       resource.GetKind(),
+							APIVersion: resource.GetAPIVersion(),
+							Name:       resource.GetName(),
+							Namespace:  resource.GetNamespace(),
+							UID:        resource.GetUID(),
+						})
+					}
+
+					if res.Result.Status() == engineapi.RuleStatusPass &&
+						isSync &&
+						(!ur.Spec.RuleContext[i].CacheRestore || len(resourcesToSync) > 0) {
+						// Synchronous so the watcher cache holds this write's hash before
+						// ProcessUR returns.
+						watchersSynced := true
+						if len(resourcesToSync) > 0 {
+							if err := c.watchManager.SyncWatchers(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger, resourcesToSync, policy.Policy.GetSpec().UseServerSideApply); err != nil {
+								logger.Error(err, "failed to sync watchers for generated resources", "gpol", ur.Spec.GetPolicyKey())
+								watchersSynced = false
+								failures = append(failures, fmt.Errorf("gpol %s failed to sync downstream watchers: %w", ur.Spec.GetPolicyKey(), err))
+							} else {
+								logger.V(4).Info("synced watchers for generated resources", "gpol", ur.Spec.GetPolicyKey())
+							}
+						}
+						if ur.Spec.RuleContext[i].Synchronize && watchersSynced {
+							// Trigger updates reconcile the watcher cache. CREATE retries
+							// must use the UID-verified cleanup below instead; a stale cache
+							// entry could otherwise delete a same-name replacement.
+							c.watchManager.CleanupStaleDownstreams(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger, resourcesToSync)
+						}
+					}
+					// A fully successful restore can generate zero objects. In that
+					// case skip broad cache reconciliation above, but still clean
+					// acknowledged obsolete objects using verified UID preconditions.
+					if res.Result.Status() == engineapi.RuleStatusPass && isSync && len(ur.Status.GeneratedResources) > 0 {
+						pending, err := c.cleanupAcknowledgedAfterRetry(ctx, ur.Spec.GetPolicyKey(), ur.Spec.RuleContext[i].Trigger, ur.Status.GeneratedResources, resourcesToSync)
+						generatedResources = append(generatedResources, pending...)
+						if err != nil {
+							failures = append(failures, fmt.Errorf("gpol %s stale downstream cleanup failed: %w", ur.Spec.GetPolicyKey(), err))
+						}
 					}
 				}
-				// A fully successful restore can generate zero objects. In that
-				// case skip broad cache reconciliation above, but still clean
-				// acknowledged obsolete objects using verified UID preconditions.
-				if res.Result.Status() == engineapi.RuleStatusPass && isSync && len(ur.Status.GeneratedResources) > 0 {
-					pending, err := c.cleanupAcknowledgedAfterRetry(ctx, ur.Spec.GetPolicyKey(), ur.Spec.RuleContext[i].Trigger, ur.Status.GeneratedResources, resourcesToSync)
-					generatedResources = append(generatedResources, pending...)
-					if err != nil {
-						failures = append(failures, fmt.Errorf("gpol %s stale downstream cleanup failed: %w", ur.Spec.GetPolicyKey(), err))
-					}
+				if err := c.audit(context.TODO(), engineResponse, generatedResources); err != nil {
+					logger.Error(err, "failed to audit gpol", "gpol", ur.Spec.GetPolicyKey())
+				}
+				if len(engineResponse.PolicyResponse.Rules) > 0 &&
+					reportutils.IsPolicyReportable(engineapi.NewGeneratingPolicyFromLike(res.Policy)) {
+					reportableEngineResponses = append(reportableEngineResponses, engineResponse)
 				}
 			}
-			if err := c.audit(context.TODO(), engineResponse, generatedResources); err != nil {
-				logger.Error(err, "failed to audit gpol", "gpol", ur.Spec.GetPolicyKey())
+			endGenerate()
+			if c.needsReports(*trigger) && len(reportableEngineResponses) > 0 {
+				if err := c.createReports(context.TODO(), *trigger, reportableEngineResponses...); err != nil {
+					c.log.Error(err, "failed to create report")
+				}
 			}
-			if len(engineResponse.PolicyResponse.Rules) > 0 &&
-				reportutils.IsPolicyReportable(engineapi.NewGeneratingPolicyFromLike(res.Policy)) {
-				reportableEngineResponses = append(reportableEngineResponses, engineResponse)
-			}
-		}
-		endGenerate()
-		if c.needsReports(*trigger) && len(reportableEngineResponses) > 0 {
-			if err := c.createReports(context.TODO(), *trigger, reportableEngineResponses...); err != nil {
-				c.log.Error(err, "failed to create report")
-			}
+			return nil
+		}(); err != nil {
+			return err
 		}
 	}
 	if len(failures) > 0 {

@@ -2,7 +2,10 @@ package gpol
 
 import (
 	"context"
+	"fmt"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -953,4 +956,492 @@ func TestProcessUR_SyncRevertsEditMadeBeforeCacheRefresh(t *testing.T) {
 			assert.Equal(t, reportutils.CalculateResourceHash(*f.written()), f.cachedHash())
 		})
 	}
+}
+
+func mirrorObjectAndRequestSpec(namespaced bool) policiesv1beta1.GeneratingPolicySpec {
+	variables := []admissionregistrationv1.Variable{{
+		Name: "configmap",
+		Expression: `[
+			{
+				"kind": dyn("ConfigMap"),
+				"apiVersion": dyn("v1"),
+				"metadata": dyn({"name": "tenant-settings-mirror"}),
+				"data": dyn({
+					"QUOTA": string(object.data.quota),
+					"REQ_QUOTA": string(request.object.data.quota)
+				})
+			}
+		]`,
+	}}
+	apply := `generator.apply(variables.configmap)`
+	if !namespaced {
+		variables = append(variables, admissionregistrationv1.Variable{Name: "nsName", Expression: "object.metadata.namespace"})
+		apply = `generator.apply(variables.nsName, variables.configmap)`
+	}
+	return policiesv1beta1.GeneratingPolicySpec{
+		EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+			SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+		},
+		MatchConstraints: &admissionregistrationv1.MatchResources{
+			ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+				RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+					Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+					Rule: admissionregistrationv1.Rule{
+						APIGroups:   []string{""},
+						APIVersions: []string{"v1"},
+						Resources:   []string{"configmaps"},
+					},
+				},
+			}},
+		},
+		Variables:  variables,
+		Generation: []policiesv1beta1.Generation{{Expression: apply}},
+	}
+}
+
+// Regression test for kyverno/kyverno#10788: when rapid updates to a trigger
+// cause an older UpdateRequest (or one retrying after a 409 conflict) to run
+// after a newer UpdateRequest has already updated the downstream resource,
+// ProcessUR must evaluate both `object` and `request.object` from the live
+// persisted trigger rather than the frozen AdmissionRequest snapshot, so the
+// downstream and WatchManager cache are never overwritten with stale data.
+func TestProcessUR_StaleAdmissionRequestUsesLiveTrigger(t *testing.T) {
+	cases := []struct {
+		name   string
+		policy policiesv1beta1.GeneratingPolicyLike
+		key    string
+	}{
+		{
+			name: "GeneratingPolicy",
+			policy: &policiesv1beta1.GeneratingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: mirrorPolicyName},
+				Spec:       mirrorObjectAndRequestSpec(false),
+			},
+			key: mirrorPolicyName,
+		},
+		{
+			name: "NamespacedGeneratingPolicy",
+			policy: &policiesv1beta1.NamespacedGeneratingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: mirrorPolicyName, Namespace: mirrorNamespace},
+				Spec:       mirrorObjectAndRequestSpec(true),
+			},
+			key: mirrorNamespace + "/" + mirrorPolicyName,
+		},
+	}
+
+	for _, tc := range cases {
+		for _, op := range []admissionv1.Operation{admissionv1.Create, admissionv1.Update} {
+			t.Run(fmt.Sprintf("%s/%s", tc.name, op), func(t *testing.T) {
+				f := newMirrorFixture(t, tc.policy, tc.key)
+
+				// Advance the live trigger and downstream to "100" (simulating ur-10 having already succeeded).
+				liveTrigger, err := f.client.GetResource(t.Context(), "v1", "ConfigMap", mirrorNamespace, "tenant-settings")
+				require.NoError(t, err)
+				require.NoError(t, unstructured.SetNestedField(liveTrigger.Object, "100", "data", "quota"))
+				_, err = f.client.Interface.UpdateResource(t.Context(), "v1", "ConfigMap", mirrorNamespace, liveTrigger, false)
+				require.NoError(t, err)
+
+				staleTrigger := liveTrigger.DeepCopy()
+				require.NoError(t, unstructured.SetNestedField(staleTrigger.Object, "4", "data", "quota"))
+				staleRaw, err := staleTrigger.MarshalJSON()
+				require.NoError(t, err)
+
+				staleUR := f.ur.DeepCopy()
+				staleUR.Name = "ur-stale-4"
+				staleUR.Spec.Context.AdmissionRequestInfo = kyvernov2.AdmissionRequestInfoObject{
+					Operation: op,
+					AdmissionRequest: &admissionv1.AdmissionRequest{
+						Operation: op,
+						Kind:      metav1.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"},
+						Resource:  metav1.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"},
+						Name:      "tenant-settings",
+						Namespace: mirrorNamespace,
+						Object:    runtime.RawExtension{Raw: staleRaw},
+					},
+				}
+
+				require.NoError(t, f.controller.ProcessUR(staleUR))
+				require.False(t, f.statusControl.failed, "UR must not fail: %s", f.statusControl.message)
+
+				downstream, err := f.client.GetResource(t.Context(), "v1", "ConfigMap", mirrorNamespace, "tenant-settings-mirror")
+				require.NoError(t, err)
+				gotObjQuota, _, err := unstructured.NestedString(downstream.Object, "data", "QUOTA")
+				require.NoError(t, err)
+				gotReqQuota, _, err := unstructured.NestedString(downstream.Object, "data", "REQ_QUOTA")
+				require.NoError(t, err)
+				assert.Equal(t, "100", gotObjQuota, "object must reflect the live trigger, not the stale admission payload")
+				assert.Equal(t, "100", gotReqQuota, "request.object must reflect the live trigger, not the stale admission payload")
+				assert.Equal(t, reportutils.CalculateResourceHash(*downstream), f.cachedHash(), "watcher cache must match the latest downstream")
+			})
+		}
+	}
+}
+
+type concurrencyTrackingEngine struct {
+	inner         gpolengine.Engine
+	inFlight      atomic.Int32
+	maxConcurrent atomic.Int32
+}
+
+func (e *concurrencyTrackingEngine) Handle(ctx context.Context, request celengine.EngineRequest, policy gpolengine.Policy, cacheRestore bool) (gpolengine.EngineResponse, error) {
+	cur := e.inFlight.Add(1)
+	defer e.inFlight.Add(-1)
+	for {
+		prev := e.maxConcurrent.Load()
+		if cur <= prev || e.maxConcurrent.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	return e.inner.Handle(ctx, request, policy, cacheRestore)
+}
+
+type synchronizedFakeClient struct {
+	dclient.Interface
+	mu      sync.Mutex
+	onWrite func(written *unstructured.Unstructured)
+}
+
+func (c *synchronizedFakeClient) GetResource(ctx context.Context, apiVersion, kind, namespace, name string, subresources ...string) (*unstructured.Unstructured, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	res, err := c.Interface.GetResource(ctx, apiVersion, kind, namespace, name, subresources...)
+	if err != nil || res == nil {
+		return res, err
+	}
+	return res.DeepCopy(), nil
+}
+
+func (c *synchronizedFakeClient) ListResource(ctx context.Context, apiVersion, kind, namespace string, lselector *metav1.LabelSelector) (*unstructured.UnstructuredList, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Interface.ListResource(ctx, apiVersion, kind, namespace, lselector)
+}
+
+func (c *synchronizedFakeClient) CreateResource(ctx context.Context, apiVersion, kind, namespace string, obj interface{}, dryRun bool) (*unstructured.Unstructured, error) {
+	c.mu.Lock()
+	res, err := c.Interface.CreateResource(ctx, apiVersion, kind, namespace, obj, dryRun)
+	var written *unstructured.Unstructured
+	if err == nil && res != nil {
+		written = res.DeepCopy()
+	}
+	c.mu.Unlock()
+	if written != nil && c.onWrite != nil {
+		c.onWrite(written)
+	}
+	return written, err
+}
+
+func (c *synchronizedFakeClient) UpdateResource(ctx context.Context, apiVersion, kind, namespace string, obj interface{}, dryRun bool, subresources ...string) (*unstructured.Unstructured, error) {
+	c.mu.Lock()
+	res, err := c.Interface.UpdateResource(ctx, apiVersion, kind, namespace, obj, dryRun, subresources...)
+	var written *unstructured.Unstructured
+	if err == nil && res != nil {
+		written = res.DeepCopy()
+	}
+	c.mu.Unlock()
+	if written != nil && c.onWrite != nil {
+		c.onWrite(written)
+	}
+	return written, err
+}
+
+func (c *synchronizedFakeClient) setTriggerQuota(t *testing.T, quota string) []byte {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	live, err := c.Interface.GetResource(t.Context(), "v1", "ConfigMap", mirrorNamespace, "tenant-settings")
+	require.NoError(t, err)
+	updated := live.DeepCopy()
+	require.NoError(t, unstructured.SetNestedField(updated.Object, quota, "data", "quota"))
+	saved, err := c.Interface.UpdateResource(t.Context(), "v1", "ConfigMap", mirrorNamespace, updated, false)
+	require.NoError(t, err)
+	raw, err := saved.MarshalJSON()
+	require.NoError(t, err)
+	return raw
+}
+
+// Regression test for kyverno/kyverno#10788: simulate rapid trigger updates
+// processed concurrently by multiple background-controller workers (each
+// instantiating its own CELGenerateController sharing one WatchManager) while
+// downstream watch events arrive synchronously on write. Workers for the same
+// policy/trigger must serialize, never revert a newer write, and converge on
+// the final live trigger state with zero leaked trigger locks.
+func TestProcessUR_ConcurrentRapidTriggerUpdatesSerializeAndConverge(t *testing.T) {
+	prevReportingCfg := reportutils.ReportingCfg
+	reportutils.ReportingCfg = reportutils.NewReportingConfig(nil)
+	t.Cleanup(func() { reportutils.ReportingCfg = prevReportingCfg })
+	prevLibsCtx := libs.LibraryContext
+	t.Cleanup(func() { libs.LibraryContext = prevLibsCtx })
+
+	policy := &policiesv1beta1.GeneratingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: mirrorPolicyName},
+		Spec:       mirrorObjectAndRequestSpec(false),
+	}
+	compiled, errs := gpolcompiler.NewCompiler().Compile(policy, nil)
+	require.Empty(t, errs)
+
+	trigger := makeUnstructured("1", "", "v1", "ConfigMap", "tenant-settings", mirrorNamespace, mirrorTriggerUID, nil)
+	require.NoError(t, unstructured.SetNestedField(trigger.Object, "0", "data", "quota"))
+	downstream := makeUnstructured("1", "", "v1", "ConfigMap", "tenant-settings-mirror", mirrorNamespace, mirrorDownstreamU, map[string]string{
+		kyverno.LabelAppManagedBy:       kyverno.ValueKyvernoApp,
+		common.GeneratePolicyLabel:      mirrorPolicyName,
+		common.GeneratePolicyScopeLabel: common.GeneratePolicyScopeCluster,
+		common.GenerateTriggerNSLabel:   mirrorNamespace,
+		common.GenerateTriggerNameLabel: "tenant-settings",
+		common.GenerateTriggerUIDLabel:  mirrorTriggerUID,
+	})
+	require.NoError(t, unstructured.SetNestedField(downstream.Object, "0", "data", "QUOTA"))
+	require.NoError(t, unstructured.SetNestedField(downstream.Object, "0", "data", "REQ_QUOTA"))
+
+	fake, err := dclient.NewFakeClient(runtime.NewScheme(), nil, trigger, downstream)
+	require.NoError(t, err)
+	fake.SetDiscovery(dclient.NewFakeDiscoveryClient(nil))
+	client := &synchronizedFakeClient{Interface: fake}
+
+	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Version: "v1"}})
+	mapper.Add(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}, meta.RESTScopeNamespace)
+	libsCtx, err := libs.NewContextProvider(client, nil, nil, mapper, false)
+	require.NoError(t, err)
+
+	wm := &WatchManager{
+		log:        logging.WithName("test-watch-manager"),
+		client:     client,
+		restMapper: mapper,
+		dynamicWatchers: map[schema.GroupVersionResource]*watcher{
+			configMapGVR: {
+				watcher: watch.NewFake(),
+				metadataCache: map[types.UID]Resource{
+					downstream.GetUID(): {
+						Name:      downstream.GetName(),
+						Namespace: downstream.GetNamespace(),
+						Labels:    downstream.GetLabels(),
+						Hash:      reportutils.CalculateResourceHash(*downstream),
+						Data:      downstream,
+						PolicyKey: mirrorPolicyName,
+					},
+				},
+			},
+		},
+		policyRefs: map[string][]schema.GroupVersionResource{mirrorPolicyName: {configMapGVR}},
+		refCount:   map[schema.GroupVersionResource]int{configMapGVR: 1},
+	}
+	client.onWrite = func(written *unstructured.Unstructured) {
+		if written.GetName() == "tenant-settings-mirror" {
+			wm.handleUpdate(written, configMapGVR)
+		}
+	}
+
+	nsResolver := func(name string) *corev1.Namespace {
+		return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}
+	}
+	trackedEngine := &concurrencyTrackingEngine{inner: gpolengine.NewEngine(nsResolver, nil)}
+	provider := &testProvider{policy: gpolengine.Policy{Policy: policy, CompiledPolicy: compiled}}
+
+	const totalUpdates = 25
+	snapshots := make([][]byte, totalUpdates)
+	for i := 0; i < totalUpdates; i++ {
+		snapshots[i] = client.setTriggerQuota(t, strconv.Itoa(i+1))
+	}
+
+	// Launch all 25 UpdateRequests concurrently in reverse/out-of-order sequence
+	// across distinct CELGenerateController instances (mirroring processUR in
+	// pkg/background/update_request_controller.go).
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := totalUpdates - 1; i >= 0; i-- {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			statusCtrl := &recordingStatusControl{}
+			ctrl := &CELGenerateController{
+				client:        client,
+				restMapper:    mapper,
+				context:       libsCtx,
+				engine:        trackedEngine,
+				provider:      provider,
+				watchManager:  wm,
+				statusControl: statusCtrl,
+				eventGen:      testEventGen{},
+				log:           logging.WithName("test-gpol-controller"),
+			}
+			ur := &kyvernov2.UpdateRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("ur-%d", idx+1)},
+				Spec: kyvernov2.UpdateRequestSpec{
+					Type:   kyvernov2.CELGenerate,
+					Policy: mirrorPolicyName,
+					Context: kyvernov2.UpdateRequestSpecContext{
+						AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+							Operation: admissionv1.Update,
+							AdmissionRequest: &admissionv1.AdmissionRequest{
+								Operation: admissionv1.Update,
+								Kind:      metav1.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"},
+								Resource:  metav1.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"},
+								Name:      "tenant-settings",
+								Namespace: mirrorNamespace,
+								Object:    runtime.RawExtension{Raw: snapshots[idx]},
+							},
+						},
+					},
+					RuleContext: []kyvernov2.RuleContext{{
+						Rule:        "rule",
+						Synchronize: true,
+						Trigger: kyverno.ResourceSpec{
+							APIVersion: "v1",
+							Kind:       "ConfigMap",
+							Namespace:  mirrorNamespace,
+							Name:       "tenant-settings",
+							UID:        mirrorTriggerUID,
+						},
+					}},
+				},
+			}
+			require.NoError(t, ctrl.ProcessUR(ur))
+			assert.False(t, statusCtrl.failed, "UR %d failed: %s", idx+1, statusCtrl.message)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	assert.Equal(t, int32(1), trackedEngine.maxConcurrent.Load(), "concurrent UpdateRequests for the same policy/trigger must be serialized")
+
+	finalDownstream, err := client.GetResource(t.Context(), "v1", "ConfigMap", mirrorNamespace, "tenant-settings-mirror")
+	require.NoError(t, err)
+	gotObjQuota, _, err := unstructured.NestedString(finalDownstream.Object, "data", "QUOTA")
+	require.NoError(t, err)
+	gotReqQuota, _, err := unstructured.NestedString(finalDownstream.Object, "data", "REQ_QUOTA")
+	require.NoError(t, err)
+	assert.Equal(t, "25", gotObjQuota)
+	assert.Equal(t, "25", gotReqQuota)
+
+	wm.lock.Lock()
+	cachedHash := wm.dynamicWatchers[configMapGVR].metadataCache[downstream.GetUID()].Hash
+	remainingLocks := len(wm.triggerLocks)
+	wm.lock.Unlock()
+	assert.Equal(t, reportutils.CalculateResourceHash(*finalDownstream), cachedHash)
+	assert.Zero(t, remainingLocks, "all per-trigger locks must be released after concurrent workers finish")
+}
+
+// Guard that DELETE-triggered generation keeps `object` null and `oldObject`
+// intact rather than overwriting `admReq.Object` with the deleted trigger.
+func TestProcessUR_DeleteOperationPreservesOldObjectAndNullObject(t *testing.T) {
+	prevReportingCfg := reportutils.ReportingCfg
+	reportutils.ReportingCfg = reportutils.NewReportingConfig(nil)
+	t.Cleanup(func() { reportutils.ReportingCfg = prevReportingCfg })
+	prevLibsCtx := libs.LibraryContext
+	t.Cleanup(func() { libs.LibraryContext = prevLibsCtx })
+
+	policy := &policiesv1beta1.GeneratingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "backup-on-delete"},
+		Spec: policiesv1beta1.GeneratingPolicySpec{
+			MatchConstraints: &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+					RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+						Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Delete},
+						Rule: admissionregistrationv1.Rule{
+							APIGroups:   []string{""},
+							APIVersions: []string{"v1"},
+							Resources:   []string{"configmaps"},
+						},
+					},
+				}},
+			},
+			MatchConditions: []admissionregistrationv1.MatchCondition{{
+				Name:       "deleted-object-is-empty",
+				Expression: "size(object) == 0 && request.object == null && oldObject.data.quota == '50'",
+			}},
+			Variables: []admissionregistrationv1.Variable{{
+				Name: "backup",
+				Expression: `[
+					{
+						"kind": dyn("ConfigMap"),
+						"apiVersion": dyn("v1"),
+						"metadata": dyn({"name": "deleted-backup"}),
+						"data": dyn({
+							"LAST_QUOTA": string(oldObject.data.quota),
+							"REQ_LAST_QUOTA": string(request.oldObject.data.quota)
+						})
+					}
+				]`,
+			}},
+			Generation: []policiesv1beta1.Generation{{
+				Expression: `generator.apply(oldObject.metadata.namespace, variables.backup)`,
+			}},
+		},
+	}
+	compiled, errs := gpolcompiler.NewCompiler().Compile(policy, nil)
+	require.Empty(t, errs)
+
+	// Empty cluster: trigger has already been deleted.
+	fake, err := dclient.NewFakeClient(runtime.NewScheme(), nil)
+	require.NoError(t, err)
+	fake.SetDiscovery(dclient.NewFakeDiscoveryClient(nil))
+
+	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Version: "v1"}})
+	mapper.Add(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}, meta.RESTScopeNamespace)
+	libsCtx, err := libs.NewContextProvider(fake, nil, nil, mapper, false)
+	require.NoError(t, err)
+
+	deletedTrigger := makeUnstructured("9", "", "v1", "ConfigMap", "tenant-settings", mirrorNamespace, mirrorTriggerUID, nil)
+	require.NoError(t, unstructured.SetNestedField(deletedTrigger.Object, "50", "data", "quota"))
+	oldRaw, err := deletedTrigger.MarshalJSON()
+	require.NoError(t, err)
+
+	statusCtrl := &recordingStatusControl{}
+	controller := &CELGenerateController{
+		client:     fake,
+		restMapper: mapper,
+		context:    libsCtx,
+		engine: gpolengine.NewEngine(func(name string) *corev1.Namespace {
+			return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		}, nil),
+		provider:      &testProvider{policy: gpolengine.Policy{Policy: policy, CompiledPolicy: compiled}},
+		watchManager:  &WatchManager{log: logging.WithName("test-wm"), client: fake, restMapper: mapper},
+		statusControl: statusCtrl,
+		eventGen:      testEventGen{},
+		log:           logging.WithName("test-gpol-controller"),
+	}
+
+	ur := &kyvernov2.UpdateRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "ur-delete-trigger"},
+		Spec: kyvernov2.UpdateRequestSpec{
+			Type:   kyvernov2.CELGenerate,
+			Policy: "backup-on-delete",
+			Context: kyvernov2.UpdateRequestSpecContext{
+				AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+					Operation: admissionv1.Delete,
+					AdmissionRequest: &admissionv1.AdmissionRequest{
+						Operation: admissionv1.Delete,
+						Kind:      metav1.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"},
+						Resource:  metav1.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"},
+						Name:      "tenant-settings",
+						Namespace: mirrorNamespace,
+						OldObject: runtime.RawExtension{Raw: oldRaw},
+					},
+				},
+			},
+			RuleContext: []kyvernov2.RuleContext{{
+				Rule: "backup-on-delete",
+				Trigger: kyverno.ResourceSpec{
+					APIVersion: "v1",
+					Kind:       "ConfigMap",
+					Namespace:  mirrorNamespace,
+					Name:       "tenant-settings",
+					UID:        mirrorTriggerUID,
+				},
+			}},
+		},
+	}
+
+	require.NoError(t, controller.ProcessUR(ur))
+	require.False(t, statusCtrl.failed, "DELETE UR must succeed: %s", statusCtrl.message)
+
+	backup, err := fake.GetResource(t.Context(), "v1", "ConfigMap", mirrorNamespace, "deleted-backup")
+	require.NoError(t, err)
+	lastQuota, _, err := unstructured.NestedString(backup.Object, "data", "LAST_QUOTA")
+	require.NoError(t, err)
+	reqLastQuota, _, err := unstructured.NestedString(backup.Object, "data", "REQ_LAST_QUOTA")
+	require.NoError(t, err)
+	assert.Equal(t, "50", lastQuota)
+	assert.Equal(t, "50", reqLastQuota)
 }
