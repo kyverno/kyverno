@@ -184,7 +184,15 @@ func TestReconcile_PolicyCachedCondition_Generated(t *testing.T) {
 		t.Run(kind.name, func(t *testing.T) {
 			ctx := context.Background()
 			policy := kind.newPolicy("object.(")
-			cl := policyCachedTestClient(t, nil, policy)
+			rejectWrites := false
+			cl := policyCachedTestClient(t, &interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, c client.Client, subResource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					if rejectWrites {
+						return errStatusWriteRejected
+					}
+					return c.SubResource(subResource).Update(ctx, obj, opts...)
+				},
+			}, policy)
 			rec := newPolicyCachedReconciler(compiler.NewCompiler(), cl)
 			key := client.ObjectKeyFromObject(policy)
 
@@ -193,8 +201,16 @@ func TestReconcile_PolicyCachedCondition_Generated(t *testing.T) {
 			got.GetStatus().Generated = true
 			require.NoError(t, cl.Status().Update(ctx, got))
 
-			require.NoError(t, reconcileVpol(t, rec, key))
+			// a rejected write is returned so the reconcile is retried, and the failure stays recorded
+			rejectWrites = true
+			require.ErrorIs(t, reconcileVpol(t, rec, key), errStatusWriteRejected)
 			cond := policyCachedCondition(getPolicy(t, cl, key, kind.empty()))
+			require.NotNil(t, cond)
+			assert.Equal(t, metav1.ConditionFalse, cond.Status)
+
+			rejectWrites = false
+			require.NoError(t, reconcileVpol(t, rec, key))
+			cond = policyCachedCondition(getPolicy(t, cl, key, kind.empty()))
 			require.NotNil(t, cond)
 			assert.Equal(t, metav1.ConditionTrue, cond.Status)
 			assert.Empty(t, fetchedNames(t, rec))
