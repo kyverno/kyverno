@@ -1166,19 +1166,22 @@ func (s *synchronizedFakeStore) UpdateResource(ctx context.Context, apiVersion, 
 	return res.DeepCopy(), nil
 }
 
-func (s *synchronizedFakeStore) setTriggerQuota(t *testing.T, quota string) []byte {
-	t.Helper()
+func (s *synchronizedFakeStore) setTriggerQuota(ctx context.Context, quota string) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	live, err := s.Interface.GetResource(t.Context(), "v1", "ConfigMap", mirrorNamespace, "tenant-settings")
-	require.NoError(t, err)
+	live, err := s.Interface.GetResource(ctx, "v1", "ConfigMap", mirrorNamespace, "tenant-settings")
+	if err != nil {
+		return nil, err
+	}
 	updated := live.DeepCopy()
-	require.NoError(t, unstructured.SetNestedField(updated.Object, quota, "data", "quota"))
-	saved, err := s.Interface.UpdateResource(t.Context(), "v1", "ConfigMap", mirrorNamespace, updated, false)
-	require.NoError(t, err)
-	raw, err := saved.MarshalJSON()
-	require.NoError(t, err)
-	return raw
+	if err := unstructured.SetNestedField(updated.Object, quota, "data", "quota"); err != nil {
+		return nil, err
+	}
+	saved, err := s.Interface.UpdateResource(ctx, "v1", "ConfigMap", mirrorNamespace, updated, false)
+	if err != nil {
+		return nil, err
+	}
+	return saved.MarshalJSON()
 }
 
 // engineClientAdapter wraps the shared store for CEL engine / controller calls:
@@ -1197,6 +1200,12 @@ func (c *engineClientAdapter) setOnTriggerRead(fn func(res *unstructured.Unstruc
 	c.onTriggerRead = fn
 }
 
+func (c *engineClientAdapter) setOnEngineWrite(fn func(written *unstructured.Unstructured)) {
+	c.hookMu.Lock()
+	defer c.hookMu.Unlock()
+	c.onEngineWrite = fn
+}
+
 func (c *engineClientAdapter) GetResource(ctx context.Context, apiVersion, kind, namespace, name string, subresources ...string) (*unstructured.Unstructured, error) {
 	res, err := c.synchronizedFakeStore.GetResource(ctx, apiVersion, kind, namespace, name, subresources...)
 	if err == nil && res != nil && name == "tenant-settings" {
@@ -1212,16 +1221,26 @@ func (c *engineClientAdapter) GetResource(ctx context.Context, apiVersion, kind,
 
 func (c *engineClientAdapter) CreateResource(ctx context.Context, apiVersion, kind, namespace string, obj interface{}, dryRun bool) (*unstructured.Unstructured, error) {
 	written, err := c.synchronizedFakeStore.CreateResource(ctx, apiVersion, kind, namespace, obj, dryRun)
-	if err == nil && written != nil && c.onEngineWrite != nil {
-		c.onEngineWrite(written)
+	if err == nil && written != nil {
+		c.hookMu.Lock()
+		hook := c.onEngineWrite
+		c.hookMu.Unlock()
+		if hook != nil {
+			hook(written)
+		}
 	}
 	return written, err
 }
 
 func (c *engineClientAdapter) UpdateResource(ctx context.Context, apiVersion, kind, namespace string, obj interface{}, dryRun bool, subresources ...string) (*unstructured.Unstructured, error) {
 	written, err := c.synchronizedFakeStore.UpdateResource(ctx, apiVersion, kind, namespace, obj, dryRun, subresources...)
-	if err == nil && written != nil && c.onEngineWrite != nil {
-		c.onEngineWrite(written)
+	if err == nil && written != nil {
+		c.hookMu.Lock()
+		hook := c.onEngineWrite
+		c.hookMu.Unlock()
+		if hook != nil {
+			hook(written)
+		}
 	}
 	return written, err
 }
@@ -1338,11 +1357,12 @@ func TestProcessUR_ConcurrentRapidTriggerUpdatesSerializeAndConverge(t *testing.
 		policyRefs: map[string][]schema.GroupVersionResource{mirrorPolicyName: {configMapGVR}},
 		refCount:   map[schema.GroupVersionResource]int{configMapGVR: 1},
 	}
-	engineClient.onEngineWrite = func(written *unstructured.Unstructured) {
+	forwardEngineWrite := func(written *unstructured.Unstructured) {
 		if written.GetName() == "tenant-settings-mirror" {
 			wm.handleUpdate(written, configMapGVR)
 		}
 	}
+	engineClient.setOnEngineWrite(forwardEngineWrite)
 
 	nsResolver := func(name string) *corev1.Namespace {
 		return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}
@@ -1404,14 +1424,33 @@ func TestProcessUR_ConcurrentRapidTriggerUpdatesSerializeAndConverge(t *testing.
 
 	// Phase 1: deterministically pause Worker 1 inside GetTrigger after capturing
 	// quota "1", advance the live trigger to "2", start Worker 2, and assert
-	// Worker 2 blocks at LockTrigger before reaching GetTrigger.
-	snap1 := store.setTriggerQuota(t, "1")
+	// Worker 2 blocks at LockTrigger both while Worker 1 is paused in GetTrigger
+	// and throughout the interval until Worker 1's downstream write completes.
+	snap1, err := store.setTriggerQuota(t.Context(), "1")
+	require.NoError(t, err)
+
 	var triggerReads atomic.Int32
+	var phase1Writes atomic.Int32
+	var readsDuringWorker1Write atomic.Int32
+	readsDuringWorker1Write.Store(-1)
+
 	worker1CapturedOldQuota := make(chan struct{})
 	releaseWorker1Read := make(chan struct{})
 	var releaseOnce sync.Once
 	unblockWorker1 := func() { releaseOnce.Do(func() { close(releaseWorker1Read) }) }
-	t.Cleanup(unblockWorker1)
+
+	var phase1WG sync.WaitGroup
+	// Registered after global-restore cleanups so LIFO drains any started Phase 1
+	// workers before ReportingCfg / LibraryContext are restored on t.Fatal.
+	t.Cleanup(func() {
+		engineClient.setOnTriggerRead(nil)
+		engineClient.setOnEngineWrite(forwardEngineWrite)
+		wm.lock.Lock()
+		wm.onTriggerLockContended = nil
+		wm.lock.Unlock()
+		unblockWorker1()
+		phase1WG.Wait()
+	})
 
 	engineClient.setOnTriggerRead(func(_ *unstructured.Unstructured) {
 		if triggerReads.Add(1) == 1 {
@@ -1419,9 +1458,22 @@ func TestProcessUR_ConcurrentRapidTriggerUpdatesSerializeAndConverge(t *testing.
 			<-releaseWorker1Read
 		}
 	})
+	engineClient.setOnEngineWrite(func(written *unstructured.Unstructured) {
+		if written.GetName() != "tenant-settings-mirror" {
+			return
+		}
+		if phase1Writes.Add(1) == 1 {
+			reads := triggerReads.Load()
+			readsDuringWorker1Write.Store(reads)
+			assert.Equal(t, int32(1), reads, "worker 2 must not enter GetTrigger after worker 1's GetTrigger returns and before worker 1's write completes")
+		}
+		wm.handleUpdate(written, configMapGVR)
+	})
 
 	worker1Done := make(chan workerOutcome, 1)
+	phase1WG.Add(1)
 	go func() {
+		defer phase1WG.Done()
 		worker1Done <- runWorker("ur-barrier-1", snap1)
 	}()
 
@@ -1432,43 +1484,54 @@ func TestProcessUR_ConcurrentRapidTriggerUpdatesSerializeAndConverge(t *testing.
 	}
 
 	// Mutate live trigger to "2" while Worker 1 is still paused holding quota "1".
-	snap2 := store.setTriggerQuota(t, "2")
+	_, err = store.setTriggerQuota(t.Context(), "2")
+	require.NoError(t, err)
 
 	lockKey := triggerLockKey(mirrorPolicyName, triggerSpec)
 	worker2AtLock := make(chan struct{}, 1)
 	wm.lock.Lock()
-	wm.onBeforeTriggerLock = func(key string) {
+	wm.onTriggerLockContended = func(key string) {
 		if key == lockKey {
-			worker2AtLock <- struct{}{}
+			select {
+			case worker2AtLock <- struct{}{}:
+			default:
+			}
 		}
 	}
 	wm.lock.Unlock()
 
 	worker2Done := make(chan workerOutcome, 1)
+	phase1WG.Add(1)
 	go func() {
+		defer phase1WG.Done()
 		worker2Done <- runWorker("ur-barrier-2", snap1)
 	}()
 
 	select {
 	case <-worker2AtLock:
 	case <-time.After(2 * time.Second):
-		t.Fatal("worker 2 did not reach LockTrigger contention point")
+		t.Fatal("worker 2 did not contend on held LockTrigger")
 	}
 	wm.lock.Lock()
-	wm.onBeforeTriggerLock = nil
+	wm.onTriggerLockContended = nil
 	wm.lock.Unlock()
 
 	assert.Equal(t, int32(1), triggerReads.Load(), "worker 2 must not enter GetTrigger while worker 1 holds LockTrigger")
 
-	engineClient.setOnTriggerRead(nil)
 	unblockWorker1()
 
 	out1 := <-worker1Done
 	out2 := <-worker2Done
+	phase1WG.Wait()
+	engineClient.setOnTriggerRead(nil)
+	engineClient.setOnEngineWrite(forwardEngineWrite)
+
 	require.NoError(t, out1.err)
 	assert.False(t, out1.failed, "worker 1 failed: %s", out1.message)
 	require.NoError(t, out2.err)
 	assert.False(t, out2.failed, "worker 2 failed: %s", out2.message)
+	assert.Equal(t, int32(1), readsDuringWorker1Write.Load(), "worker 2 must not enter GetTrigger before worker 1's write completes")
+	assert.Equal(t, int32(2), triggerReads.Load(), "worker 2 must read live trigger after worker 1 releases LockTrigger")
 
 	barrierDownstream, err := store.GetResource(t.Context(), "v1", "ConfigMap", mirrorNamespace, "tenant-settings-mirror")
 	require.NoError(t, err)
@@ -1480,7 +1543,6 @@ func TestProcessUR_ConcurrentRapidTriggerUpdatesSerializeAndConverge(t *testing.
 	wm.lock.Unlock()
 	assert.Equal(t, reportutils.CalculateResourceHash(*barrierDownstream), barrierHash)
 	assert.Empty(t, watcherClient.recordedWrites(), "WatchManager must not revert engine writes")
-	_ = snap2
 
 	// Phase 2: 25 concurrent out-of-order workers while live trigger updates concurrently to "25".
 	const totalUpdates = 25
@@ -1492,7 +1554,8 @@ func TestProcessUR_ConcurrentRapidTriggerUpdatesSerializeAndConverge(t *testing.
 		require.NoError(t, marshalErr)
 		snapshots[i] = raw
 	}
-	store.setTriggerQuota(t, "3")
+	_, err = store.setTriggerQuota(t.Context(), "3")
+	require.NoError(t, err)
 
 	outcomes := make([]workerOutcome, totalUpdates)
 	start := make(chan struct{})
@@ -1505,18 +1568,25 @@ func TestProcessUR_ConcurrentRapidTriggerUpdatesSerializeAndConverge(t *testing.
 			outcomes[idx] = runWorker(fmt.Sprintf("ur-%d", idx+1), snapshots[idx])
 		}(i)
 	}
+	updaterCtx := t.Context()
+	updaterErrCh := make(chan error, 1)
 	var updaterWG sync.WaitGroup
 	updaterWG.Add(1)
 	go func() {
 		defer updaterWG.Done()
 		<-start
 		for i := 4; i <= totalUpdates; i++ {
-			store.setTriggerQuota(t, strconv.Itoa(i))
+			if _, updateErr := store.setTriggerQuota(updaterCtx, strconv.Itoa(i)); updateErr != nil {
+				updaterErrCh <- fmt.Errorf("setTriggerQuota(%d): %w", i, updateErr)
+				return
+			}
 		}
+		updaterErrCh <- nil
 	}()
 	close(start)
 	updaterWG.Wait()
 	wg.Wait()
+	require.NoError(t, <-updaterErrCh)
 
 	for i, out := range outcomes {
 		require.NoError(t, out.err, "worker %d returned error", i+1)

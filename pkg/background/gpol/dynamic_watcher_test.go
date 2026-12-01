@@ -2545,6 +2545,7 @@ func TestWatchManager_LockTrigger(t *testing.T) {
 		triggerB := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Secret", Namespace: "default", Name: "source-b", UID: "uid-b"}
 
 		unlockA1 := wm.LockTrigger("copy-race", triggerA)
+		t.Cleanup(unlockA1)
 
 		// A different trigger on the same policy must not block.
 		otherTriggerDone := make(chan struct{})
@@ -2572,28 +2573,47 @@ func TestWatchManager_LockTrigger(t *testing.T) {
 			t.Fatal("LockTrigger blocked an independent policy")
 		}
 
-		// A second waiter on the same (policy, trigger) must block at tl.mu.Lock() until unlockA1 runs.
+		// A second waiter on the same (policy, trigger) must fail TryLock on tl.mu,
+		// signal contention, and block on tl.mu.Lock() until unlockA1 runs.
 		targetKey := triggerLockKey("copy-race", triggerA)
-		contending := make(chan struct{}, 1)
+		contended := make(chan struct{}, 1)
 		wm.lock.Lock()
-		wm.onBeforeTriggerLock = func(key string) {
+		wm.onTriggerLockContended = func(key string) {
 			if key == targetKey {
-				contending <- struct{}{}
+				select {
+				case contended <- struct{}{}:
+				default:
+				}
 			}
 		}
 		wm.lock.Unlock()
 
+		var waiterWG sync.WaitGroup
 		acquiredA2 := make(chan func(), 1)
+		t.Cleanup(func() {
+			wm.lock.Lock()
+			wm.onTriggerLockContended = nil
+			wm.lock.Unlock()
+			unlockA1()
+			waiterWG.Wait()
+			select {
+			case unlock := <-acquiredA2:
+				unlock()
+			default:
+			}
+		})
+		waiterWG.Add(1)
 		go func() {
+			defer waiterWG.Done()
 			acquiredA2 <- wm.LockTrigger("copy-race", triggerA)
 		}()
 		select {
-		case <-contending:
+		case <-contended:
 		case <-time.After(2 * time.Second):
-			t.Fatal("second LockTrigger did not reach per-key lock contention point")
+			t.Fatal("second LockTrigger did not contend on held per-key mutex")
 		}
 		wm.lock.Lock()
-		wm.onBeforeTriggerLock = nil
+		wm.onTriggerLockContended = nil
 		refsWhileBlocked := wm.triggerLocks[targetKey].refs
 		wm.lock.Unlock()
 		assert.Equal(t, 2, refsWhileBlocked, "both holders/waiters must be tracked under the same key")
@@ -2613,6 +2633,7 @@ func TestWatchManager_LockTrigger(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("second LockTrigger did not acquire lock after first unlocked")
 		}
+		waiterWG.Wait()
 		unlockA2()
 
 		wm.lock.Lock()
