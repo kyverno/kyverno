@@ -62,11 +62,13 @@ var (
 
 type recordingContext struct {
 	libs.Context
+	triggerName      string
 	triggerUID       string
 	triggerNamespace string
 }
 
 func (r *recordingContext) SetGenerateContext(polName, policyNamespace, triggerName, triggerNamespace, triggerAPIVersion, triggerGroup, triggerKind, triggerUID string, restoreCache, useServerSideApply bool) {
+	r.triggerName = triggerName
 	r.triggerUID = triggerUID
 	r.triggerNamespace = triggerNamespace
 	r.Context.SetGenerateContext(polName, policyNamespace, triggerName, triggerNamespace, triggerAPIVersion, triggerGroup, triggerKind, triggerUID, restoreCache, useServerSideApply)
@@ -75,6 +77,7 @@ func (r *recordingContext) SetGenerateContext(polName, policyNamespace, triggerN
 func (r *recordingContext) Clone() libs.Context {
 	return &recordingContext{
 		Context:          r.Context.Clone(),
+		triggerName:      r.triggerName,
 		triggerUID:       r.triggerUID,
 		triggerNamespace: r.triggerNamespace,
 	}
@@ -571,6 +574,107 @@ func TestHandle(t *testing.T) {
 			assert.NotNil(t, resp)
 			assert.Len(t, resp.Policies, 1)
 			assert.Nil(t, resp.Policies[0].Result)
+		})
+	})
+
+	t.Run("should fallback to trigger object name when request name is empty", func(t *testing.T) {
+		gpol := &v1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "generate-fallback-trigger-name",
+			},
+			Spec: v1beta1.GeneratingPolicySpec{
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{
+						{
+							RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+								Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Delete},
+								Rule: admissionregistrationv1.Rule{
+									APIGroups:   []string{""},
+									APIVersions: []string{"v1"},
+									Resources:   []string{"secrets"},
+								},
+							},
+						},
+					},
+				},
+				Generation: []v1beta1.Generation{
+					{
+						Expression: `generator.Apply("default", [{"apiVersion": dyn("v1"), "kind": dyn("Secret"), "metadata": {"name": dyn("output")}}])`,
+					},
+				},
+			},
+		}
+
+		comp := compiler.NewCompiler()
+		compiledGpol, errs := comp.Compile(gpol, nil)
+		assert.Empty(t, errs)
+		pol := Policy{Policy: gpol, CompiledPolicy: compiledGpol}
+
+		t.Run("CREATE with empty request.Name uses object.metadata.name", func(t *testing.T) {
+			createdObj := unstructured.Unstructured{
+				Object: map[string]interface{}{
+					"apiVersion": "v1",
+					"kind":       "Secret",
+					"metadata": map[string]interface{}{
+						"generateName": "source-",
+						"name":         "source-abcde",
+						"namespace":    "default",
+						"uid":          "secret-uid-1",
+					},
+				},
+			}
+			recCtx := &recordingContext{Context: libs.NewFakeContextProvider()}
+			createReq := engine.Request(
+				recCtx,
+				schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Secret"},
+				schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"},
+				"",
+				"", // empty AdmissionRequest.Name (e.g. generateName on CREATE)
+				"default",
+				admissionv1.Create,
+				v1.UserInfo{},
+				&createdObj,
+				nil,
+				false,
+				nil,
+			)
+			resp, err := eng.Handle(context.TODO(), createReq, pol, false)
+			assert.NoError(t, err)
+			assert.NotNil(t, resp)
+			assert.Equal(t, "source-abcde", recCtx.triggerName)
+		})
+
+		t.Run("DELETE with empty request.Name uses oldObject.metadata.name", func(t *testing.T) {
+			deletedObj := unstructured.Unstructured{
+				Object: map[string]interface{}{
+					"apiVersion": "v1",
+					"kind":       "Secret",
+					"metadata": map[string]interface{}{
+						"name":      "source-deleted",
+						"namespace": "default",
+						"uid":       "secret-uid-2",
+					},
+				},
+			}
+			recCtx := &recordingContext{Context: libs.NewFakeContextProvider()}
+			deleteReq := engine.Request(
+				recCtx,
+				schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Secret"},
+				schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"},
+				"",
+				"",
+				"default",
+				admissionv1.Delete,
+				v1.UserInfo{},
+				nil,
+				&deletedObj,
+				false,
+				nil,
+			)
+			resp, err := eng.Handle(context.TODO(), deleteReq, pol, false)
+			assert.NoError(t, err)
+			assert.NotNil(t, resp)
+			assert.Equal(t, "source-deleted", recCtx.triggerName)
 		})
 	})
 }

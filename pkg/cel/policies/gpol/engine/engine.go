@@ -178,7 +178,18 @@ func (e *engineImpl) generate(
 		response.Result = engineapi.RuleError(policy.Policy.GetName(), engineapi.Generation, "policy has not been compiled", errNilCompiledPolicy, nil)
 		return response
 	}
-	context.SetGenerateContext(policy.Policy.GetName(), policy.Policy.GetNamespace(), request.Name, attr.GetNamespace(), request.Kind.Version, request.Kind.Group, request.Kind.Kind, triggerUID, cacheRestore, policy.Policy.GetSpec().UseServerSideApply)
+	triggerName := request.Name
+	if triggerName == "" {
+		if trigger, ok := attr.GetObject().(*unstructured.Unstructured); ok && trigger != nil {
+			triggerName = trigger.GetName()
+		}
+		if triggerName == "" {
+			if oldTrigger, ok := attr.GetOldObject().(*unstructured.Unstructured); ok && oldTrigger != nil {
+				triggerName = oldTrigger.GetName()
+			}
+		}
+	}
+	context.SetGenerateContext(policy.Policy.GetName(), policy.Policy.GetNamespace(), triggerName, attr.GetNamespace(), request.Kind.Version, request.Kind.Group, request.Kind.Kind, triggerUID, cacheRestore, policy.Policy.GetSpec().UseServerSideApply)
 	result, err := policy.CompiledPolicy.Evaluate(ctx, attr, request, namespace, context)
 	if err != nil {
 		response.Result = engineapi.RuleError(policy.Policy.GetName(), engineapi.Generation, "failed to evaluate policy", err, nil)
