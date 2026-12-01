@@ -131,6 +131,20 @@ func TestFormatResourceDisplay(t *testing.T) {
 			expectedNamespace: "",
 			expectedName:      "payload.json",
 		},
+		{
+			name:              "unrecognized 4-part payload path (foo/bar/baz/input.json)",
+			resourceKey:       "foo/bar/baz/input.json",
+			expectedKind:      "foo/bar/baz",
+			expectedNamespace: "",
+			expectedName:      "input.json",
+		},
+		{
+			name:              "unrecognized 5-part payload path (foo/bar/baz/qux/input.json)",
+			resourceKey:       "foo/bar/baz/qux/input.json",
+			expectedKind:      "foo/bar/baz/qux",
+			expectedNamespace: "",
+			expectedName:      "input.json",
+		},
 	}
 
 	for _, tc := range testCases {

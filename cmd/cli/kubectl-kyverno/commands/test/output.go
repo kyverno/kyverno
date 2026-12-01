@@ -475,9 +475,8 @@ func formatResourceDisplay(resource string) (string, string, string) {
 			return resourceParts[0] + "/" + resourceParts[1], resourceParts[2], resourceParts[3]
 		}
 		name := resourceParts[len(resourceParts)-1]
-		namespace := resourceParts[len(resourceParts)-2]
-		kind := strings.Join(resourceParts[:len(resourceParts)-2], "/")
-		return kind, namespace, name
+		kind := strings.Join(resourceParts[:len(resourceParts)-1], "/")
+		return kind, "", name
 	default:
 		if len(resourceParts) == 5 && isAPIVersion(resourceParts[2]) {
 			// namespace-first with group/version: namespace/group/version/kind/name (e.g. staging/apps/v1/Deployment/my-deploy)
@@ -492,9 +491,8 @@ func formatResourceDisplay(resource string) (string, string, string) {
 			return kind, namespace, name
 		}
 		name := resourceParts[len(resourceParts)-1]
-		namespace := resourceParts[len(resourceParts)-2]
-		kind := strings.Join(resourceParts[:len(resourceParts)-2], "/")
-		return kind, namespace, name
+		kind := strings.Join(resourceParts[:len(resourceParts)-1], "/")
+		return kind, "", name
 	}
 }
 
