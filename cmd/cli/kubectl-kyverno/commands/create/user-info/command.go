@@ -60,7 +60,7 @@ func commandWithTemplate(userinfoTemplate string) *cobra.Command {
 				return err
 			}
 			if path != "" {
-				return os.WriteFile(path, buf.Bytes(), 0o644)
+				return os.WriteFile(path, buf.Bytes(), 0o644) //nolint:gosec // G306: UserInfo manifests are non-sensitive CLI output; 0o644 respects umask and matches other create commands
 			}
 			_, err = cmd.OutOrStdout().Write(buf.Bytes())
 			return err
