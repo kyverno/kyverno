@@ -324,6 +324,8 @@ func TestCommandOverwritePreservesMetadataAndFailureRetention(t *testing.T) {
 		outPath := filepath.Join(tmpDir, "userinfo.yaml")
 		require.NoError(t, os.WriteFile(outPath, []byte("stale content"), 0o600))
 		require.NoError(t, os.Chmod(outPath, 0o600))
+		before, err := os.Stat(outPath)
+		require.NoError(t, err)
 
 		cmd := Command()
 		cmd.SetErr(io.Discard)
@@ -332,6 +334,7 @@ func TestCommandOverwritePreservesMetadataAndFailureRetention(t *testing.T) {
 
 		info, err := os.Stat(outPath)
 		require.NoError(t, err)
+		assert.True(t, os.SameFile(before, info))
 		assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
 
 		data, err := os.ReadFile(outPath)
