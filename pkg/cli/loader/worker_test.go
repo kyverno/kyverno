@@ -281,6 +281,54 @@ func TestWorkerPool_CloseCancelsInFlightRequest(t *testing.T) {
 	}
 }
 
+func TestWorkerPool_CloseCancelsInFlightRequestWithFullResultBuffer(t *testing.T) {
+	logger := logrus.New()
+	wp := NewWorkerPool(WorkerPoolConfig{
+		Workers:   1,
+		QueueSize: 1,
+		Logger:    logger,
+	})
+
+	// Fill resultChan to capacity so the worker's post-cancellation send must not block Close().
+	wp.resultChan <- LoadTaskResult{TaskID: "completed-task"}
+
+	client := &blockingResourceClient{
+		started: make(chan struct{}),
+	}
+
+	wp.SubmitTask(context.Background(), LoadTask{
+		ID:        "blocking-task",
+		Namespace: "default",
+		Client:    client,
+	})
+
+	select {
+	case <-client.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for task to start")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		wp.Close(nil)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("WorkerPool.Close(nil) hung when resultChan was full")
+	}
+
+	var results []LoadTaskResult
+	for res := range wp.GetResults() {
+		results = append(results, res)
+	}
+	if assert.NotEmpty(t, results) {
+		assert.Equal(t, "completed-task", results[0].TaskID)
+	}
+}
+
 func TestWorkerPool_IdempotentCloseAndConcurrentSubmit(t *testing.T) {
 	logger := logrus.New()
 	wp := NewWorkerPool(WorkerPoolConfig{
@@ -298,10 +346,16 @@ func TestWorkerPool_IdempotentCloseAndConcurrentSubmit(t *testing.T) {
 	obj.SetAPIVersion("v1")
 	resourceClient := createFakeClient(obj).Resource(gvr).Namespace("default")
 
+	progressed := make(chan struct{})
+	release := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		for i := 0; i < 20; i++ {
+			if i == 1 {
+				close(progressed)
+				<-release
+			}
 			wp.SubmitTask(context.Background(), LoadTask{
 				ID:        "concurrent-task",
 				GVK:       gvk,
@@ -312,9 +366,30 @@ func TestWorkerPool_IdempotentCloseAndConcurrentSubmit(t *testing.T) {
 		}
 	}()
 
+	select {
+	case <-progressed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for submitter progress")
+	}
+
+	close(release)
 	wp.Close(nil)
 	wp.Close(nil)
-	<-done
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for concurrent submitter to finish")
+	}
+
+	// Submitting after closure must be a safe no-op.
+	wp.SubmitTask(context.Background(), LoadTask{
+		ID:        "post-close-task",
+		GVK:       gvk,
+		GVR:       gvr,
+		Namespace: "default",
+		Client:    resourceClient,
+	})
 
 	for range wp.GetResults() {
 	}
