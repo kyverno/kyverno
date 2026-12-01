@@ -2,15 +2,21 @@ package aggregate
 
 import (
 	"context"
+	"errors"
 	"testing"
 
+	"github.com/go-logr/logr"
+	policyreportv1alpha2 "github.com/kyverno/kyverno/api/policyreport/v1alpha2"
 	reportsv1 "github.com/kyverno/kyverno/api/reports/v1"
 	versionedfake "github.com/kyverno/kyverno/pkg/client/clientset/versioned/fake"
 	reportutils "github.com/kyverno/kyverno/pkg/utils/report"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	metafake "k8s.io/client-go/metadata/fake"
+	metadatainformers "k8s.io/client-go/metadata/metadatainformer"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 )
@@ -50,20 +56,25 @@ func TestFindOwnedEphemeralReports(t *testing.T) {
 			newUID.UID = "new-uid"
 			unowned := newMeta("unowned", "resource")
 			unowned.OwnerReferences = nil
-			indexer := newEphemeralReportIndexer(t, match, stale, changed, recreated, unowned, newMeta("other", "other"))
+			client := versionedfake.NewSimpleClientset(newReport(match), newReport(newMeta("changed", "other")), newReport(newUID))
+			metadata := metadatainformers.NewSharedInformerFactory(metafake.NewSimpleMetadataClient(metafake.NewTestScheme()), 0)
+			c := NewController(client, nil, nil, metadata, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil).(*controller)
+			defer c.frontQueue.ShutDown()
+			defer c.backQueue.ShutDown()
+			resource := "ephemeralreports"
+			if namespace == "" {
+				resource = "clusterephemeralreports"
+			}
+			indexer := metadata.ForResource(reportsv1.SchemeGroupVersion.WithResource(resource)).Informer().GetIndexer()
+			require.Contains(t, indexer.GetIndexers(), resourceUIDIndex)
+			for _, meta := range []metav1.ObjectMeta{match, stale, changed, recreated, unowned, newMeta("other", "other")} {
+				require.NoError(t, indexer.Add(&metav1.PartialObjectMetadata{ObjectMeta: meta}))
+			}
 			if namespace != "" {
 				other := newMeta("other-namespace", "resource")
 				other.Namespace = "other"
 				require.NoError(t, indexer.Add(&metav1.PartialObjectMetadata{ObjectMeta: other}))
 			}
-			client := versionedfake.NewSimpleClientset(newReport(match), newReport(newMeta("changed", "other")), newReport(newUID))
-			c := controller{client: client}
-			if namespace == "" {
-				c.cephrIndexer = indexer
-			} else {
-				c.ephrIndexer = indexer
-			}
-
 			reports, err := c.findOwnedEphemeralReports(context.Background(), namespace, "missing")
 			require.NoError(t, err)
 			require.Empty(t, reports)
@@ -81,5 +92,46 @@ func TestFindOwnedEphemeralReports(t *testing.T) {
 			}
 			require.ElementsMatch(t, []string{"match", "stale", "changed", "recreated"}, gets)
 		})
+	}
+}
+
+func TestFindOwnedEphemeralReports_GetError(t *testing.T) {
+	t.Parallel()
+	first := &reportsv1.EphemeralReport{ObjectMeta: metav1.ObjectMeta{
+		Name: "first", Namespace: "default", UID: "first-uid",
+		Labels:          map[string]string{reportutils.LabelResourceUid: "resource"},
+		OwnerReferences: []metav1.OwnerReference{{UID: "resource"}},
+	}}
+	second := first.DeepCopy()
+	second.Name, second.UID = "second", "second-uid"
+	permanent := &policyreportv1alpha2.PolicyReport{ObjectMeta: metav1.ObjectMeta{
+		Name: "resource", Namespace: "default", ResourceVersion: "1",
+	}}
+	client := versionedfake.NewSimpleClientset(first, second, permanent)
+	c := &controller{client: client, ephrIndexer: newEphemeralReportIndexer(t, first.ObjectMeta, second.ObjectMeta)}
+	getErr := apierrors.NewForbidden(reportsv1.SchemeGroupVersion.WithResource("ephemeralreports").GroupResource(), "", errors.New("access denied"))
+	gets := 0
+	// Fail the second GET regardless of the order returned by the indexer.
+	client.PrependReactor("get", "ephemeralreports", func(k8stesting.Action) (bool, runtime.Object, error) {
+		gets++
+		if gets == 2 {
+			return true, nil, getErr
+		}
+		return false, nil, nil
+	})
+	ctx := context.Background()
+	reports, err := c.findOwnedEphemeralReports(ctx, "default", "resource")
+	require.ErrorIs(t, err, getErr)
+	require.Nil(t, reports)
+	require.Equal(t, 2, gets)
+
+	gets = 0
+	client.ClearActions()
+	err = c.backReconcile(ctx, logr.Discard(), "", "default", "resource")
+	require.ErrorIs(t, err, getErr)
+	require.Equal(t, 2, gets)
+	require.Len(t, client.Actions(), 3)
+	for _, action := range client.Actions() {
+		require.Equal(t, "get", action.GetVerb(), "reconciliation must not write or delete reports after a GET error")
 	}
 }
