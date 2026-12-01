@@ -250,6 +250,7 @@ func printTestResult(
 		}
 
 		for _, resource := range resources {
+			kind, namespace, name := formatTestResourceDisplay(resource, responses)
 			var rows []table.Row
 			var resourceSkipped bool
 			if _, ok := trigger[resource]; ok {
@@ -295,13 +296,13 @@ func printTestResult(
 								continue
 							}
 
-							resourceRows := createRowsAccordingToResults(test, rc, &testCount, ruleName, ok, message, reason, resource)
+							resourceRows := createRowsForResource(test, rc, &testCount, ruleName, ok, message, reason, kind, namespace, name)
 							rows = append(rows, resourceRows...)
 						} else {
 							generatedResources := rule.GeneratedResources()
 							if len(generatedResources) == 0 {
 								ok, message, reason := checkRuleResultOnly(test, response, rule)
-								resourceRows := createRowsAccordingToResults(test, rc, &testCount, ruleName, ok, message, reason, resource)
+								resourceRows := createRowsForResource(test, rc, &testCount, ruleName, ok, message, reason, kind, namespace, name)
 								rows = append(rows, resourceRows...)
 							}
 							for _, r := range generatedResources {
@@ -316,7 +317,7 @@ func printTestResult(
 					// A matching policy response with no rule responses means
 					// the resource was excluded by the policy.
 					if len(rows) == 0 && !resourceSkipped {
-						row := createExcludedRow(test, testCount, resource, false)
+						row := createExcludedRowForResource(test, testCount, kind, namespace, name, false)
 						rc.Skip++
 						testCount++
 						rows = append(rows, row)
@@ -329,7 +330,7 @@ func printTestResult(
 					test.IsDeletingPolicy &&
 					test.Result == openreports.StatusSkip {
 					if _, ok := responses.DeletingPolicies[deletingPolicyKey(policyNamespace, policyName)]; ok {
-						row := createExcludedRow(test, testCount, resource, true)
+						row := createExcludedRowForResource(test, testCount, kind, namespace, name, true)
 						rc.Skip++
 						testCount++
 						rows = append(rows, row)
@@ -392,8 +393,6 @@ func printTestResult(
 
 			if len(rows) == 0 && !resourceSkipped {
 				policyName := strings.Split(test.Policy, "/")[len(strings.Split(test.Policy, "/"))-1]
-
-				kind, namespace, name := formatResourceDisplay(resource)
 
 				var row table.Row
 				if _, wasSkippedDuringValidation := responses.SkippedPolicies[policyName]; wasSkippedDuringValidation {
@@ -496,6 +495,15 @@ func formatResourceDisplay(resource string) (string, string, string) {
 	}
 }
 
+func formatTestResourceDisplay(resource string, responses *TestResponse) (string, string, string) {
+	if responses != nil {
+		if _, isPayload := responses.PayloadKeys[resource]; isPayload {
+			return "", "", resource
+		}
+	}
+	return formatResourceDisplay(resource)
+}
+
 func resourceDisplayPath(resource string) string {
 	kind, namespace, name := formatResourceDisplay(resource)
 	if kind != "" {
@@ -512,6 +520,10 @@ func resourceDisplayPath(resource string) string {
 
 func createExcludedRow(test v1alpha1.TestResult, testCount int, resource string, skipped bool) table.Row {
 	kind, namespace, name := formatResourceDisplay(resource)
+	return createExcludedRowForResource(test, testCount, kind, namespace, name, skipped)
+}
+
+func createExcludedRowForResource(test v1alpha1.TestResult, testCount int, kind, namespace, name string, skipped bool) table.Row {
 
 	result := color.ResultPass()
 	if skipped {
@@ -538,6 +550,10 @@ func createExcludedRow(test v1alpha1.TestResult, testCount int, resource string,
 
 func createRowsAccordingToResults(test v1alpha1.TestResult, rc *resultCounts, globalTestCounter *int, ruleName string, success bool, message string, reason string, resourceGVKAndName string) []table.Row {
 	kind, namespace, name := formatResourceDisplay(resourceGVKAndName)
+	return createRowsForResource(test, rc, globalTestCounter, ruleName, success, message, reason, kind, namespace, name)
+}
+
+func createRowsForResource(test v1alpha1.TestResult, rc *resultCounts, globalTestCounter *int, ruleName string, success bool, message string, reason string, kind, namespace, name string) []table.Row {
 	rows := []table.Row{}
 	row := table.Row{
 		RowCompact: table.RowCompact{

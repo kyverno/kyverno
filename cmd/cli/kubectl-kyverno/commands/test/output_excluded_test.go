@@ -292,3 +292,28 @@ func TestResourceDisplayPathRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+// TestFormatTestResourceDisplay_PreservesPayloadKeys verifies that payload keys
+// (such as JSON/HTTP/Envoy payload paths) are preserved verbatim even when their
+// path segments resemble a Kubernetes group/version resource key.
+func TestFormatTestResourceDisplay_PreservesPayloadKeys(t *testing.T) {
+	responses := &TestResponse{
+		PayloadKeys: map[string]struct{}{
+			"foo/v1/bar/qux/input.json": {},
+		},
+	}
+
+	t.Run("payload key resembling group/version/kind/ns/name", func(t *testing.T) {
+		kind, namespace, name := formatTestResourceDisplay("foo/v1/bar/qux/input.json", responses)
+		assert.Equal(t, "", kind)
+		assert.Equal(t, "", namespace)
+		assert.Equal(t, "foo/v1/bar/qux/input.json", name)
+	})
+
+	t.Run("non-payload resource key still parsed", func(t *testing.T) {
+		kind, namespace, name := formatTestResourceDisplay("apps/v1/Deployment/default/test-dep", responses)
+		assert.Equal(t, "apps/v1/Deployment", kind)
+		assert.Equal(t, "default", namespace)
+		assert.Equal(t, "test-dep", name)
+	})
+}
