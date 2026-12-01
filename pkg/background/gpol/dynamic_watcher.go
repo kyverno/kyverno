@@ -943,6 +943,7 @@ func (wm *WatchManager) syncSourceDownstreams(watcher *watcher, obj *unstructure
 		// downstream, so carry the downstream's own. Custom resources reject an update that
 		// has no resourceVersion, which used to leave every CRD downstream unsynced.
 		newResource.SetResourceVersion(downstream.GetResourceVersion())
+		newResource.SetOwnerReferences(downstreamOwnerReferences(obj, &downstream))
 		// Skip the write when the downstream already holds exactly this content. A
 		// clone cycle (A->B->A) otherwise re-emits a Modified event on every hop and
 		// never converges. For SSA downstreams the stored hash may differ (other
@@ -1047,12 +1048,11 @@ func downstreamOwnerReferences(source, downstream *unstructured.Unstructured) []
 // using server-side apply applies it. The labels are the live downstream's, so the apply keeps
 // only the ones Kyverno applied, along with the owner references and finalizers Kyverno applied
 // before, since leaving those out of the apply would remove them. Otherwise the downstream is
-// replaced with an update, which keeps the live downstream's finalizers and owner references so
-// an accepted hub update never overwrites the leaf's own metadata with the source's.
+// replaced with an update, which keeps the live downstream's finalizers and leaves owner
+// references as the caller set them (via downstreamOwnerReferences).
 func (wm *WatchManager) propagateToDownstream(serverSideApply bool, downstream, newResource *unstructured.Unstructured) (*unstructured.Unstructured, error) {
 	if !serverSideApply {
 		newResource.SetFinalizers(downstream.GetFinalizers())
-		newResource.SetOwnerReferences(downstream.GetOwnerReferences())
 		return wm.client.UpdateResource(context.TODO(), newResource.GetAPIVersion(), newResource.GetKind(), newResource.GetNamespace(), newResource, false)
 	}
 	cfg := applyConfiguration(newResource)
