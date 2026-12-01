@@ -80,9 +80,11 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	if policy.GetStatus().Generated {
 		r.lock.Lock()
-		defer r.lock.Unlock()
 		delete(r.policies, req.NamespacedName.String())
-		return ctrl.Result{}, nil
+		r.lock.Unlock()
+		// the generated ValidatingAdmissionPolicy enforces the policy now, so a compile failure
+		// recorded earlier no longer applies
+		return ctrl.Result{}, r.recordCompileResult(ctx, policy, nil)
 	}
 	// get exceptions that match the policy
 	var exceptions []*policiesv1beta1.PolicyException

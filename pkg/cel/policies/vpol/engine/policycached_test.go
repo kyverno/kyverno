@@ -141,3 +141,30 @@ func TestReconcile_PolicyCachedCondition_Namespaced(t *testing.T) {
 	require.NotNil(t, got.Status.ConditionStatus.Ready)
 	assert.False(t, *got.Status.ConditionStatus.Ready)
 }
+
+// TestReconcile_PolicyCachedCondition_Generated verifies that a failure recorded before the
+// policy was converted to a ValidatingAdmissionPolicy is cleared, since the engine no longer
+// enforces the policy.
+func TestReconcile_PolicyCachedCondition_Generated(t *testing.T) {
+	ctx := context.Background()
+	policy := &policiesv1beta1.ValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "broken"},
+		Spec:       jsonPolicySpec("object.("),
+	}
+	cl := policyCachedTestClient(t, policy)
+	rec := newReconciler(compiler.NewCompiler(), cl, nil, false)
+	WithPolicyCachedCondition()(rec)
+	key := types.NamespacedName{Name: policy.Name}
+
+	require.NoError(t, reconcileVpol(t, rec, key))
+	got := getVpol(t, cl, policy.Name)
+	got.Status.Generated = true
+	require.NoError(t, cl.Status().Update(ctx, got))
+
+	require.NoError(t, reconcileVpol(t, rec, key))
+	got = getVpol(t, cl, policy.Name)
+	cond := meta.FindStatusCondition(got.Status.ConditionStatus.Conditions, string(policiesv1beta1.PolicyConditionTypePolicyCached))
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionTrue, cond.Status)
+	assert.Empty(t, fetchedNames(t, rec))
+}

@@ -96,7 +96,9 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		r.lock.Lock()
 		delete(r.policies, req.NamespacedName.String())
 		r.lock.Unlock()
-		return ctrl.Result{}, nil
+		// the generated MutatingAdmissionPolicy enforces the policy now, so a compile failure
+		// recorded earlier no longer applies
+		return ctrl.Result{}, r.recordCompileResult(ctx, policy, nil)
 	}
 
 	var exceptions []*policiesv1beta1.PolicyException
