@@ -704,6 +704,7 @@ func TestEntry_New_BadCELExpressionFails(t *testing.T) {
 	// "bad" alone is the projection name and would match without any compile failure;
 	// also assert the error names the actual failure.
 	assert.Contains(t, err.Error(), "failed to compile CEL expression for projection \"bad\"")
+	assert.ErrorIs(t, err, store.ErrInvalidProjection)
 }
 
 // TestEntry_Stop_Idempotent exercises the production stop closure created by

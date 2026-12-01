@@ -62,7 +62,7 @@ func New(
 			prog, errs := compiler.CompileGlobalContextProjection(field.NewPath("expression"), p.Expression)
 			if len(errs) > 0 {
 				cancel()
-				return nil, fmt.Errorf("failed to compile CEL expression for projection %q: %w", p.Name, errs.ToAggregate())
+				return nil, fmt.Errorf("%w: failed to compile CEL expression for projection %q: %w", store.ErrInvalidProjection, p.Name, errs.ToAggregate())
 			}
 			projections = append(projections, store.Projection{
 				Name:    p.Name,
@@ -73,7 +73,7 @@ func New(
 		jpQuery, err := jp.Query(p.JMESPath)
 		if err != nil {
 			cancel()
-			return nil, fmt.Errorf("failed to parse jmespath query: %s", err)
+			return nil, fmt.Errorf("%w: failed to parse jmespath query for projection %q: %w", store.ErrInvalidProjection, p.Name, err)
 		}
 		projections = append(projections, store.Projection{
 			Name: p.Name,
