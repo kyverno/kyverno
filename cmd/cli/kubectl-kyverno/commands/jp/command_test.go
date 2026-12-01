@@ -92,3 +92,7 @@ func TestCommandPrintsDeprecationNoticeToStderr(t *testing.T) {
 	assert.Contains(t, errBuf.String(), deprecationNotice)
 	assert.NotContains(t, outBuf.String(), deprecationNotice)
 }
+
+func TestDeprecationNoticeNamesRemovalRelease(t *testing.T) {
+	assert.Contains(t, deprecationNotice, "removed in 1.24")
+}
