@@ -289,4 +289,54 @@ func TestClusterLoader_executeTasks(t *testing.T) {
 		assert.Equal(t, "task-0", results[0].TaskID)
 		assert.Equal(t, "task-1", results[1].TaskID)
 	})
+
+	t.Run("closed result channel returns error when ContinueOnError is false", func(t *testing.T) {
+		resChan := make(chan LoadTaskResult, 2)
+		resChan <- LoadTaskResult{TaskID: "task-0"}
+		close(resChan)
+
+		cl := &ClusterLoader{
+			logger: logrus.New(),
+			workerPool: &WorkerPool{
+				taskQueue:  make(chan LoadTask, 5),
+				resultChan: resChan,
+				logger:     logrus.New(),
+			},
+			resourceOptions: ResourceOptions{
+				Timeout:         1 * time.Second,
+				ContinueOnError: false,
+			},
+		}
+
+		tasks := []LoadTask{{ID: "task-0"}, {ID: "task-1"}}
+		results, err := cl.executeTasks(context.Background(), tasks)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "worker pool closed while waiting for task results")
+		assert.Nil(t, results)
+	})
+
+	t.Run("closed result channel returns partial results when ContinueOnError is true", func(t *testing.T) {
+		resChan := make(chan LoadTaskResult, 2)
+		resChan <- LoadTaskResult{TaskID: "task-0"}
+		close(resChan)
+
+		cl := &ClusterLoader{
+			logger: logrus.New(),
+			workerPool: &WorkerPool{
+				taskQueue:  make(chan LoadTask, 5),
+				resultChan: resChan,
+				logger:     logrus.New(),
+			},
+			resourceOptions: ResourceOptions{
+				Timeout:         1 * time.Second,
+				ContinueOnError: true,
+			},
+		}
+
+		tasks := []LoadTask{{ID: "task-0"}, {ID: "task-1"}, {ID: "task-2"}}
+		results, err := cl.executeTasks(context.Background(), tasks)
+		require.NoError(t, err)
+		require.Len(t, results, 1)
+		assert.Equal(t, "task-0", results[0].TaskID)
+	})
 }

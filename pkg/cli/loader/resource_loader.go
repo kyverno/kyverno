@@ -185,7 +185,13 @@ CollectResults:
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case result := <-cl.workerPool.GetResults():
+		case result, ok := <-cl.workerPool.GetResults():
+			if !ok {
+				if !cl.resourceOptions.ContinueOnError {
+					return nil, fmt.Errorf("worker pool closed while waiting for task results")
+				}
+				break CollectResults
+			}
 			results = append(results, result)
 			if !timer.Stop() {
 				select {

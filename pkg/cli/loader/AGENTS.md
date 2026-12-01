@@ -34,5 +34,5 @@ This package implements concurrent cluster resource loading for the Kyverno CLI 
   - `NewClusterLoader` preserves positive caller-supplied `ResourceOptions.Timeout` values and defaults non-positive values (`<= 0`) to `5 * time.Minute`.
   - Result collection in `executeTasks` uses a single `time.Timer` reset upon each received result. This bounds silence between consecutive results without accumulating timer allocations.
 - **`ContinueOnError` Behavior**:
-  - When `ContinueOnError` is `false`: A timeout while awaiting task results immediately returns an error (`timeout waiting for task results`).
-  - When `ContinueOnError` is `true`: A timeout breaks the result collection loop immediately via a labeled break (`break CollectResults`), returning all partial results collected up to that point rather than waiting for remaining missing tasks sequentially.
+  - When `ContinueOnError` is `false`: A timeout or closed `resultChan` while awaiting task results immediately returns an error.
+  - When `ContinueOnError` is `true`: A timeout or closed `resultChan` breaks the result collection loop immediately via a labeled break (`break CollectResults`), returning all partial results collected up to that point rather than waiting sequentially or reading zero-value results.
