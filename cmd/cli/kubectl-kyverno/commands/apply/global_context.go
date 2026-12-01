@@ -140,6 +140,14 @@ func extractGlobalContextEntries(resources []*unstructured.Unstructured) ([]*uns
 			if err := convertToGCE(r, gce); err != nil {
 				return nil, nil, fmt.Errorf("failed to convert %s %q to GlobalContextEntry: %w", gvk, r.GetName(), err)
 			}
+			// v2alpha1 has no jmesPath, so the cluster rejects it; reject it here too instead of decoding it into v2
+			if gvk.Version == "v2alpha1" {
+				for i, p := range gce.Spec.Projections {
+					if p.JMESPath != "" {
+						return nil, nil, fmt.Errorf("%s %q: spec.projections[%d].expression: Required value: A projection entry requires an expression (jmesPath was removed from kyverno.io/v2alpha1)", gvk, r.GetName(), i)
+					}
+				}
+			}
 			gctxEntries = append(gctxEntries, gce)
 		} else {
 			regular = append(regular, r)

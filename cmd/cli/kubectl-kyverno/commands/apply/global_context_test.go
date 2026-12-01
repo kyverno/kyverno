@@ -315,3 +315,27 @@ func TestRecordGlobalContextEntryDeprecationWarnings(t *testing.T) {
 		assert.NoError(t, c.failOnDeprecationWarnings())
 	})
 }
+
+// v2alpha1 has no jmesPath, so a v2alpha1 manifest that sets it is rejected like the cluster does.
+func TestExtractGlobalContextEntries_V2alpha1RejectsJMESPath(t *testing.T) {
+	newEntry := func(version string, projection map[string]interface{}) *unstructured.Unstructured {
+		res := &unstructured.Unstructured{}
+		res.SetAPIVersion("kyverno.io/" + version)
+		res.SetKind("GlobalContextEntry")
+		res.SetName("gce")
+		res.Object["spec"] = map[string]interface{}{
+			"kubernetesResource": map[string]interface{}{"version": "v1", "resource": "configmaps"},
+			"projections":        []interface{}{projection},
+		}
+		return res
+	}
+	jmesPath := map[string]interface{}{"name": "count", "jmesPath": "length(@)"}
+
+	_, _, err := extractGlobalContextEntries([]*unstructured.Unstructured{newEntry("v2alpha1", jmesPath)})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "spec.projections[0].expression: Required value")
+
+	_, entries, err := extractGlobalContextEntries([]*unstructured.Unstructured{newEntry("v2beta1", jmesPath)})
+	require.NoError(t, err)
+	assert.Len(t, entries, 1)
+}
