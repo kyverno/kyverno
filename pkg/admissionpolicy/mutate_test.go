@@ -805,17 +805,26 @@ func Test_MutateResourceNilMatchConstraints(t *testing.T) {
 }
 
 // Test_MutateResourcePatchErrorIsRuleError checks that a mutation that fails (here, an expression
-// that does not compile) is reported as a rule error. Before, mutateResource returned an empty
+// that does not compile) is reported as a rule error, or as a skip with failurePolicy Ignore. Before, mutateResource returned an empty
 // response, which callers could not tell apart from a policy that did not match.
 func Test_MutateResourcePatchErrorIsRuleError(t *testing.T) {
-	rawPolicy := []byte(`{
+	for _, tc := range []struct {
+		failurePolicy string
+		want          engineapi.RuleStatus
+		message       string
+	}{
+		{"Fail", engineapi.RuleStatusError, "failed to apply mutation"},
+		{"Ignore", engineapi.RuleStatusSkip, "failurePolicy is Ignore"},
+	} {
+		t.Run(tc.failurePolicy, func(t *testing.T) {
+			rawPolicy := []byte(`{
     "apiVersion": "admissionregistration.k8s.io/v1alpha1",
     "kind": "MutatingAdmissionPolicy",
     "metadata": {
         "name": "broken-mutation"
     },
     "spec": {
-        "failurePolicy": "Fail",
+        "failurePolicy": "` + tc.failurePolicy + `",
         "mutations": [
             {
                 "patchType": "ApplyConfiguration",
@@ -826,7 +835,7 @@ func Test_MutateResourcePatchErrorIsRuleError(t *testing.T) {
         ]
     }
 }`)
-	rawResource := []byte(`{
+			rawResource := []byte(`{
     "apiVersion": "v1",
     "kind": "ConfigMap",
     "metadata": {
@@ -835,22 +844,24 @@ func Test_MutateResourcePatchErrorIsRuleError(t *testing.T) {
     }
 }`)
 
-	var policy admissionregistrationv1beta1.MutatingAdmissionPolicy
-	assert.NilError(t, json.Unmarshal(rawPolicy, &policy))
-	resource, err := kubeutils.BytesToUnstructured(rawResource)
-	assert.NilError(t, err)
-	gvk := resource.GroupVersionKind()
-	restMapper, err := utils.GetRESTMapper(nil)
-	assert.NilError(t, err)
-	mapping, err := restMapper.RESTMapping(gvk.GroupKind(), gvk.Version)
-	assert.NilError(t, err)
-	gvr := mapping.Resource
-	a := admission.NewAttributesRecord(resource.DeepCopyObject(), nil, gvk, resource.GetNamespace(), resource.GetName(), gvr, "", admission.Create, nil, false, nil)
+			var policy admissionregistrationv1beta1.MutatingAdmissionPolicy
+			assert.NilError(t, json.Unmarshal(rawPolicy, &policy))
+			resource, err := kubeutils.BytesToUnstructured(rawResource)
+			assert.NilError(t, err)
+			gvk := resource.GroupVersionKind()
+			restMapper, err := utils.GetRESTMapper(nil)
+			assert.NilError(t, err)
+			mapping, err := restMapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+			assert.NilError(t, err)
+			gvr := mapping.Resource
+			a := admission.NewAttributesRecord(resource.DeepCopyObject(), nil, gvk, resource.GetNamespace(), resource.GetName(), gvr, "", admission.Create, nil, false, nil)
 
-	response, err := mutateResource(&policy, nil, *resource, nil, gvr, nil, a, false)
-	assert.NilError(t, err)
-	assert.Equal(t, len(response.PolicyResponse.Rules), 1)
-	rule := response.PolicyResponse.Rules[0]
-	assert.Equal(t, rule.Status(), engineapi.RuleStatusError)
-	assert.Assert(t, strings.Contains(rule.Message(), "failed to apply mutation"), rule.Message())
+			response, err := mutateResource(&policy, nil, *resource, nil, gvr, nil, a, false)
+			assert.NilError(t, err)
+			assert.Equal(t, len(response.PolicyResponse.Rules), 1)
+			rule := response.PolicyResponse.Rules[0]
+			assert.Equal(t, rule.Status(), tc.want)
+			assert.Assert(t, strings.Contains(rule.Message(), tc.message), rule.Message())
+		})
+	}
 }

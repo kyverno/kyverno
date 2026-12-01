@@ -603,3 +603,67 @@ spec:
 		})
 	}
 }
+
+// TestEvaluateCountsMutatingAdmissionPolicyErrors checks that a MutatingAdmissionPolicy that
+// fails is counted as an error, both when the mutation itself fails and when Mutate returns an
+// error (here, a match condition that fails at runtime), and that failurePolicy Ignore skips it.
+//
+//nolint:paralleltest // Evaluate is documented as not safe for concurrent use
+func TestEvaluateCountsMutatingAdmissionPolicyErrors(t *testing.T) {
+	data.InjectProcessor(data.NewCRDProcessor(nil))
+	policy := func(failurePolicy, matchCondition, expression string) []byte {
+		return []byte(`apiVersion: admissionregistration.k8s.io/v1alpha1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: map
+spec:
+  failurePolicy: ` + failurePolicy + `
+  reinvocationPolicy: Never
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [apps]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [deployments]
+  matchConditions:
+  - name: condition
+    expression: '` + matchCondition + `'
+  mutations:
+  - patchType: ApplyConfiguration
+    applyConfiguration:
+      expression: '` + expression + `'
+`)
+	}
+	const (
+		matches  = "true"
+		fails    = "object.spec.doesNotExist == 1"
+		valid    = `Object{metadata: Object.metadata{labels: {"x": "y"}}}`
+		brokenEx = "Object{metadata: "
+	)
+	cases := []struct {
+		name      string
+		policy    []byte
+		wantError int
+		wantPass  int
+	}{
+		{"valid mutation passes", policy("Fail", matches, valid), 0, 1},
+		{"failed mutation is an error", policy("Fail", matches, brokenEx), 1, 0},
+		{"failed match condition is an error", policy("Fail", fails, valid), 1, 0},
+		{"failed mutation with failurePolicy Ignore is skipped", policy("Ignore", matches, brokenEx), 0, 0},
+		{"failed match condition with failurePolicy Ignore is skipped", policy("Ignore", fails, valid), 0, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			set, err := LoadStrictBytes(tc.policy)
+			require.NoError(t, err)
+			in, err := DecodeInput(ModeKubernetes, readFixture(t, "payloads", "kubernetes", "deployment-pass.yaml"))
+			require.NoError(t, err)
+			in.Client, err = NewFakeClient(in.Resources, nil, nil)
+			require.NoError(t, err)
+			result, err := Evaluate(context.Background(), set, in, Options{})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantError, result.Counts.Error)
+			assert.Equal(t, tc.wantPass, result.Counts.Pass)
+		})
+	}
+}

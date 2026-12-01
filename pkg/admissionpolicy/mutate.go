@@ -356,9 +356,12 @@ func mutateResource(
 				return engineResponse, err
 			}
 		}
-		// a failed patch (for example an expression that does not compile) is reported as a rule
-		// error rather than an empty response, which callers cannot tell apart from a non-match
-		if patchErr != nil {
+		// a failed patch (for example an expression that does not compile) is reported, rather
+		// than returned as an empty response that callers cannot tell apart from a non-match:
+		// as a skip when failurePolicy is Ignore (the API server carries on), else as an error
+		if patchErr != nil && failPolicy == admissionregistrationv1.Ignore {
+			ruleResp = engineapi.RuleSkip(policy.GetName(), engineapi.Mutation, "mutation failed and failurePolicy is Ignore: "+patchErr.Error(), nil)
+		} else if patchErr != nil {
 			ruleResp = engineapi.RuleError(policy.GetName(), engineapi.Mutation, "failed to apply mutation", patchErr, nil)
 		} else if backgroundScan && !equality.Semantic.DeepEqual(resource.DeepCopyObject(), patchedResource.DeepCopyObject()) {
 			// in case of background scan and the existing resource is not already mutated, we should return a fail response
