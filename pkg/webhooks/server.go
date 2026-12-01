@@ -240,6 +240,7 @@ func NewServer(
 		config.PolicyValidatingWebhookServicePath,
 		handlerFunc("VALIDATE", policyHandlers.Validation, "").
 			WithDump(debugModeOpts.DumpPayload).
+			WithNamespacedPolicyDenial(ctx).
 			WithSubResourceFilter().
 			WithLegacyPolicyDenial().
 			WithMetrics(policyLogger, metrics.WebhookValidating).
