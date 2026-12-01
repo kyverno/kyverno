@@ -163,8 +163,8 @@ write access to this resource to cluster administrators.</p>
           
           
             
-              <a href="#policies-kyverno-io-v1alpha1-SubjectSelectorTerm">
-                <span style="font-family: monospace">[]SubjectSelectorTerm</span>
+              <a href="#policies-kyverno-io-v1alpha1-SubjectSelectorRequirement">
+                <span style="font-family: monospace">[]SubjectSelectorRequirement</span>
               </a>
             
           
@@ -173,9 +173,10 @@ write access to this resource to cluster administrators.</p>
           
 
           <p>MatchSubjects selects the subjects (users, groups, and service accounts) this policy applies to.
-The policy applies to a request when ANY term matches. Enrollment is explicit: an empty or
-omitted list is invalid. To select every subject, use a term with the requirement
-<code>{key: user, operator: In, values: [&quot;*&quot;]}</code>.</p>
+The policy applies to a request when ALL requirements match. Enrollment is explicit: an empty
+or omitted list is invalid. To select every subject, use the requirement
+<code>{key: user, operator: In, values: [&quot;*&quot;]}</code>. To select subjects that match either of two
+requirements on different keys, write two policies: rules from all applicable policies merge.</p>
 
 
           
@@ -3568,8 +3569,8 @@ matches ANY resource rule (resource requests) or ANY non-resource rule (non-reso
           
           
             
-              <a href="#policies-kyverno-io-v1alpha1-SubjectSelectorTerm">
-                <span style="font-family: monospace">[]SubjectSelectorTerm</span>
+              <a href="#policies-kyverno-io-v1alpha1-SubjectSelectorRequirement">
+                <span style="font-family: monospace">[]SubjectSelectorRequirement</span>
               </a>
             
           
@@ -3578,9 +3579,10 @@ matches ANY resource rule (resource requests) or ANY non-resource rule (non-reso
           
 
           <p>MatchSubjects selects the subjects (users, groups, and service accounts) this policy applies to.
-The policy applies to a request when ANY term matches. Enrollment is explicit: an empty or
-omitted list is invalid. To select every subject, use a term with the requirement
-<code>{key: user, operator: In, values: [&quot;*&quot;]}</code>.</p>
+The policy applies to a request when ALL requirements match. Enrollment is explicit: an empty
+or omitted list is invalid. To select every subject, use the requirement
+<code>{key: user, operator: In, values: [&quot;*&quot;]}</code>. To select subjects that match either of two
+requirements on different keys, write two policies: rules from all applicable policies merge.</p>
 
 
           
@@ -9923,7 +9925,7 @@ fully supported that should likely be the preferred way to handle these.</p>
   
     <p>
       (<em>Appears in:</em>
-        <a href="#policies-kyverno-io-v1alpha1-SubjectSelectorTerm">SubjectSelectorTerm</a>)
+        <a href="#policies-kyverno-io-v1alpha1-AuthorizingPolicySpec">AuthorizingPolicySpec</a>)
     </p>
   
 
@@ -10040,73 +10042,6 @@ Matching is exact and case-sensitive.</p>
           
 
           <p>Values is the set of values for In and NotIn. It must be empty for Exists and DoesNotExist.</p>
-
-
-          
-
-          
-        </td>
-      </tr>
-    
-  
-
-
-      </tbody>
-    </table>
-  
-
-  <H3 id="policies-kyverno-io-v1alpha1-SubjectSelectorTerm">SubjectSelectorTerm
-    </H3>
-
-  
-    <p>
-      (<em>Appears in:</em>
-        <a href="#policies-kyverno-io-v1alpha1-AuthorizingPolicySpec">AuthorizingPolicySpec</a>)
-    </p>
-  
-
-  <p><p>SubjectSelectorTerm matches a subject when ALL of its requirements match.</p>
-</p>
-
-  
-    <table class="table table-striped">
-      <thead class="thead-dark">
-        <tr>
-          <th>Field</th>
-          <th>Description</th>
-        </tr>
-      </thead>
-      <tbody>
-        
-        
-
-        
-        
-
-  
-  
-    
-    
-      <tr>
-        <td><code>matchExpressions</code>
-          
-          <span style="color:blue;"> *</span>
-          
-          </br>
-
-          
-          
-            
-              <a href="#policies-kyverno-io-v1alpha1-SubjectSelectorRequirement">
-                <span style="font-family: monospace">[]SubjectSelectorRequirement</span>
-              </a>
-            
-          
-        </td>
-        <td>
-          
-
-          <p>MatchExpressions is a list of subject requirements that are ANDed.</p>
 
 
           
