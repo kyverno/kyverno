@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
 #
-# Fast pre-commit / pre-push checks scoped to changed Go files and packages:
+# Fast pre-commit / pre-push checks scoped to directly changed Go files and packages:
 #   1. gofmt -l on changed Go files
 #   2. goimports -l on changed Go files
-#   3. go vet on changed Go packages
+#   3. go vet on directly changed Go packages (does not expand reverse dependents,
+#      keeping single-package checks to a few seconds; full repo vet runs in make vet / CI)
 #   4. go mod tidy -diff
-#   5. (optional, PRECOMMIT_LINT=1) golangci-lint on changed Go packages
+#   5. (optional, PRECOMMIT_LINT=1) golangci-lint on directly changed Go packages
 #
 # Environment variables:
 #   PRECOMMIT_BASE      Base git ref to diff committed branch changes against
 #                       (auto-detects the closest of upstream/main, origin/main, main, or HEAD)
+#   PRECOMMIT_HOOK      Set to 1, true, or yes when invoked from .git/hooks/pre-commit:
+#                       checks only staged index changes and rejects partially staged Go/mod files
+#                       whose working-tree contents differ from the staged index snapshot
 #   PRECOMMIT_LINT      Set to 1, true, or yes to also run golangci-lint on changed packages
 #   PRECOMMIT_MOD_TIDY  Set to 0, false, or no to skip go mod tidy -diff (enabled by default)
 #   GOIMPORTS           Path to goimports binary (defaults to .tools/goimports or PATH)
@@ -54,8 +58,12 @@ if [[ -z "${GOLANGCI_CONFIG:-}" ]]; then
   else
     GOLANGCI_CONFIG="${REPO_ROOT}/.golangci.yml"
   fi
+elif [[ "${GOLANGCI_CONFIG}" != /* && -f "${ROOT_DIR}/${GOLANGCI_CONFIG}" ]]; then
+  GOLANGCI_CONFIG="${ROOT_DIR}/${GOLANGCI_CONFIG}"
 fi
+
 PRECOMMIT_BASE="${PRECOMMIT_BASE:-}"
+PRECOMMIT_HOOK="${PRECOMMIT_HOOK:-}"
 PRECOMMIT_LINT="${PRECOMMIT_LINT:-}"
 PRECOMMIT_MOD_TIDY="${PRECOMMIT_MOD_TIDY:-1}"
 
@@ -86,10 +94,22 @@ if git rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
   head_exists=1
 fi
 
-# Resolve merge_base for committed changes on the current branch.
+hook_mode=0
+if is_enabled "${PRECOMMIT_HOOK}"; then
+  hook_mode=1
+fi
+
+# Resolve merge_base for committed changes on the current branch (interactive/pre-push mode).
 merge_base=""
 base_label=""
-if [[ -n "${PRECOMMIT_BASE}" ]]; then
+if [[ "${hook_mode}" -eq 1 ]]; then
+  if [[ "${head_exists}" -eq 1 ]]; then
+    merge_base="$(git rev-parse HEAD)"
+    base_label="HEAD (staged)"
+  else
+    base_label="index (initial commit)"
+  fi
+elif [[ -n "${PRECOMMIT_BASE}" ]]; then
   if ! git rev-parse --verify --quiet "${PRECOMMIT_BASE}^{commit}" >/dev/null 2>&1; then
     err "PRECOMMIT_BASE='${PRECOMMIT_BASE}' does not resolve to a commit"
     exit 1
@@ -123,25 +143,6 @@ elif [[ "${head_exists}" -eq 1 ]]; then
   fi
 fi
 
-# Collect all touched Go file paths (committed since merge_base + staged + unstaged + untracked).
-collect_touched_go_files() {
-  if [[ -n "${merge_base}" && "${head_exists}" -eq 1 ]]; then
-    git -c core.quotepath=false diff -z --name-only "${merge_base}" HEAD -- '*.go'
-  fi
-  git -c core.quotepath=false diff -z --name-only --cached -- '*.go'
-  git -c core.quotepath=false diff -z --name-only -- '*.go'
-  git -c core.quotepath=false ls-files -z --others --exclude-standard -- '*.go'
-}
-
-collect_touched_mod_files() {
-  if [[ -n "${merge_base}" && "${head_exists}" -eq 1 ]]; then
-    git -c core.quotepath=false diff -z --name-only "${merge_base}" HEAD -- 'go.mod' 'go.sum' ':(glob)**/go.mod' ':(glob)**/go.sum'
-  fi
-  git -c core.quotepath=false diff -z --name-only --cached -- 'go.mod' 'go.sum' ':(glob)**/go.mod' ':(glob)**/go.sum'
-  git -c core.quotepath=false diff -z --name-only -- 'go.mod' 'go.sum' ':(glob)**/go.mod' ':(glob)**/go.sum'
-  git -c core.quotepath=false ls-files -z --others --exclude-standard -- 'go.mod' 'go.sum' ':(glob)**/go.mod' ':(glob)**/go.sum'
-}
-
 is_ignored_tree() {
   local path="$1"
   case "${path}" in
@@ -156,6 +157,69 @@ is_testdata_path() {
     testdata|testdata/*|*/testdata|*/testdata/*) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+# In Git pre-commit hook mode, tools like gofmt, goimports, go vet (including imported
+# local packages), and go mod tidy inspect files on disk. When no Go/module files are
+# staged, exit early; otherwise reject any unstaged or untracked Go/module changes so
+# the checked files on disk match the staged commit snapshot.
+if [[ "${hook_mode}" -eq 1 ]]; then
+  staged_check_paths=()
+  while IFS= read -r -d '' spath; do
+    [[ -z "${spath}" ]] && continue
+    is_ignored_tree "${spath}" && continue
+    staged_check_paths+=("${spath}")
+  done < <(git -c core.quotepath=false diff -z --name-only --cached -- '*.go' 'go.mod' 'go.sum' ':(glob)**/go.mod' ':(glob)**/go.sum')
+
+  if [[ ${#staged_check_paths[@]} -eq 0 ]]; then
+    log "no staged Go or module files to check"
+    exit 0
+  fi
+
+  dirty_conflicts=()
+  while IFS= read -r -d '' upath; do
+    [[ -z "${upath}" ]] && continue
+    is_ignored_tree "${upath}" && continue
+    dirty_conflicts+=("${upath}")
+  done < <(
+    git -c core.quotepath=false diff -z --name-only -- '*.go' 'go.mod' 'go.sum' ':(glob)**/go.mod' ':(glob)**/go.sum'
+    git -c core.quotepath=false ls-files -z --others --exclude-standard -- '*.go' 'go.mod' 'go.sum' ':(glob)**/go.mod' ':(glob)**/go.sum'
+  )
+
+  if [[ ${#dirty_conflicts[@]} -gt 0 ]]; then
+    printf '%s\n' "${dirty_conflicts[@]}" | sort -u >&2
+    err "working tree differs from staged index in Go/module files; stage or stash unstaged Go changes before committing."
+    exit 1
+  fi
+fi
+
+# Collect touched Go file paths:
+# - PRECOMMIT_HOOK=1: staged index changes only
+# - Default: working-tree state of committed (since merge_base), staged, unstaged, and untracked Go files
+collect_touched_go_files() {
+  if [[ "${hook_mode}" -eq 1 ]]; then
+    git -c core.quotepath=false diff -z --name-only --cached -- '*.go'
+    return
+  fi
+  if [[ -n "${merge_base}" && "${head_exists}" -eq 1 ]]; then
+    git -c core.quotepath=false diff -z --name-only "${merge_base}" HEAD -- '*.go'
+  fi
+  git -c core.quotepath=false diff -z --name-only --cached -- '*.go'
+  git -c core.quotepath=false diff -z --name-only -- '*.go'
+  git -c core.quotepath=false ls-files -z --others --exclude-standard -- '*.go'
+}
+
+collect_touched_mod_files() {
+  if [[ "${hook_mode}" -eq 1 ]]; then
+    git -c core.quotepath=false diff -z --name-only --cached -- 'go.mod' 'go.sum' ':(glob)**/go.mod' ':(glob)**/go.sum'
+    return
+  fi
+  if [[ -n "${merge_base}" && "${head_exists}" -eq 1 ]]; then
+    git -c core.quotepath=false diff -z --name-only "${merge_base}" HEAD -- 'go.mod' 'go.sum' ':(glob)**/go.mod' ':(glob)**/go.sum'
+  fi
+  git -c core.quotepath=false diff -z --name-only --cached -- 'go.mod' 'go.sum' ':(glob)**/go.mod' ':(glob)**/go.sum'
+  git -c core.quotepath=false diff -z --name-only -- 'go.mod' 'go.sum' ':(glob)**/go.mod' ':(glob)**/go.sum'
+  git -c core.quotepath=false ls-files -z --others --exclude-standard -- 'go.mod' 'go.sum' ':(glob)**/go.mod' ':(glob)**/go.sum'
 }
 
 # Find nearest ancestor directory (relative to ROOT_DIR) containing a go.mod file.
@@ -243,7 +307,7 @@ done < <(collect_touched_mod_files | sort -zu)
 status=0
 
 if [[ -n "${base_label}" ]]; then
-  log "base ref: ${base_label} (${merge_base:0:10}), changed Go files: ${#existing_go_files[@]}, changed root packages: ${#root_pkgs[@]}"
+  log "base ref: ${base_label}${merge_base:+ (${merge_base:0:10})}, changed Go files: ${#existing_go_files[@]}, changed root packages: ${#root_pkgs[@]}"
 else
   log "changed Go files: ${#existing_go_files[@]}, changed root packages: ${#root_pkgs[@]}"
 fi
@@ -280,9 +344,10 @@ else
   log "no changed Go files to check with gofmt/goimports"
 fi
 
-# 3. go vet on changed Go packages.
+# 3. go vet on directly changed Go packages (intentionally scoped to modified package
+# directories rather than reverse dependents so single-package checks finish in seconds).
 if [[ ${#root_pkgs[@]} -gt 0 ]]; then
-  log "running go vet on ${#root_pkgs[@]} package(s)..."
+  log "running go vet on ${#root_pkgs[@]} directly changed package(s)..."
   if ! go vet "${root_pkgs[@]}"; then
     err "go vet failed on changed packages."
     status=1
@@ -332,12 +397,16 @@ if ! is_disabled "${PRECOMMIT_MOD_TIDY}"; then
   fi
 fi
 
-# 5. Optional golangci-lint on changed packages.
+# 5. Optional golangci-lint on directly changed packages (root and nested modules).
 if is_enabled "${PRECOMMIT_LINT}"; then
-  if [[ ${#root_pkgs[@]} -gt 0 ]]; then
+  if [[ ${#root_pkgs[@]} -gt 0 || ${#submod_entries[@]} -gt 0 ]]; then
     if ! command -v "${GOLANGCI_LINT}" >/dev/null 2>&1 && [[ ! -x "${GOLANGCI_LINT}" ]]; then
       err "golangci-lint not found (${GOLANGCI_LINT}). Run 'make precommit PRECOMMIT_LINT=1' or 'make install-tools' first."
       exit 1
+    fi
+    lint_bin="${GOLANGCI_LINT}"
+    if [[ "${lint_bin}" != /* ]]; then
+      lint_bin="$(command -v "${lint_bin}")"
     fi
     lint_args=(run)
     if [[ -f "${GOLANGCI_CONFIG}" ]]; then
@@ -346,13 +415,44 @@ if is_enabled "${PRECOMMIT_LINT}"; then
     if [[ -n "${merge_base}" ]]; then
       lint_args+=(--new-from-rev="${merge_base}")
     fi
-    log "running golangci-lint on ${#root_pkgs[@]} package(s)..."
-    if ! "${GOLANGCI_LINT}" "${lint_args[@]}" "${root_pkgs[@]}"; then
-      err "golangci-lint failed on changed packages."
-      status=1
+
+    if [[ ${#root_pkgs[@]} -gt 0 ]]; then
+      log "running golangci-lint on ${#root_pkgs[@]} package(s)..."
+      if ! "${lint_bin}" "${lint_args[@]}" "${root_pkgs[@]}"; then
+        err "golangci-lint failed on changed packages."
+        status=1
+      fi
+    fi
+
+    if [[ ${#submod_entries[@]} -gt 0 ]]; then
+      while IFS= read -r mod_root; do
+        [[ -z "${mod_root}" ]] && continue
+        mod_pkgs=()
+        for entry in "${submod_entries[@]}"; do
+          if [[ "${entry%%:*}" == "${mod_root}" ]]; then
+            mod_pkgs+=("${entry#*:}")
+          fi
+        done
+        if [[ ${#mod_pkgs[@]} -gt 0 ]]; then
+          sub_lint_args=(run)
+          if [[ -f "${ROOT_DIR}/${mod_root}/.golangci.yml" ]]; then
+            sub_lint_args+=(-c "${ROOT_DIR}/${mod_root}/.golangci.yml")
+          elif [[ -f "${GOLANGCI_CONFIG}" ]]; then
+            sub_lint_args+=(-c "${GOLANGCI_CONFIG}")
+          fi
+          if [[ -n "${merge_base}" ]]; then
+            sub_lint_args+=(--new-from-rev="${merge_base}")
+          fi
+          log "running golangci-lint in submodule ${mod_root} (${#mod_pkgs[@]} package(s))..."
+          if ! (cd "${ROOT_DIR}/${mod_root}" && "${lint_bin}" "${sub_lint_args[@]}" "${mod_pkgs[@]}"); then
+            err "golangci-lint failed in ${mod_root}."
+            status=1
+          fi
+        fi
+      done < <(printf '%s\n' "${touched_submods[@]}" | sort -u)
     fi
   else
-    log "no changed root Go packages to lint with golangci-lint"
+    log "no changed Go packages to lint with golangci-lint"
   fi
 fi
 

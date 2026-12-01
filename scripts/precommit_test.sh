@@ -214,6 +214,66 @@ EOF
 run_precommit "${repo_vet}"
 expect_fail "go vet error in changed package fails" "go vet failed"
 
+# 5b. Unchanged package containing a go vet error in the base is skipped when another package changes.
+repo_vet_scope="${work}/repo_vet_scope"
+init_repo "${repo_vet_scope}"
+(
+  cd "${repo_vet_scope}"
+  git checkout -q main
+  cat <<'EOF' > pkg/beta/bad_base_vet.go
+package beta
+
+import "fmt"
+
+func BaseVetError() string {
+	return fmt.Sprintf("%d", "not-an-int")
+}
+EOF
+  git add pkg/beta/bad_base_vet.go
+  git commit -qm "seed vet error in unchanged pkg/beta"
+  git update-ref refs/remotes/origin/main HEAD
+  git checkout -qb scoped-feature origin/main
+  cat <<'EOF' > pkg/alpha/valid_change.go
+package alpha
+
+func NextValue() int {
+	return Value() + 1
+}
+EOF
+)
+run_precommit "${repo_vet_scope}"
+expect_ok "vet error in unchanged package is skipped when valid package changes"
+
+# 5c. Direct-package vet contract: unchanged reverse dependents are intentionally not vetted.
+repo_revdep="${work}/repo_revdep"
+init_repo "${repo_revdep}"
+(
+  cd "${repo_revdep}"
+  git checkout -q main
+  cat <<'EOF' > pkg/beta/use_alpha.go
+package beta
+
+import "example.com/precommittest/pkg/alpha"
+
+func AlphaValue() int {
+	return alpha.Value()
+}
+EOF
+  git add pkg/beta/use_alpha.go
+  git commit -qm "pkg/beta depends on alpha.Value"
+  git update-ref refs/remotes/origin/main HEAD
+  git checkout -qb revdep-feature origin/main
+  cat <<'EOF' > pkg/alpha/alpha.go
+package alpha
+
+func UpdatedValue() int {
+	return 42
+}
+EOF
+)
+run_precommit "${repo_revdep}"
+expect_ok "directly changed package passes without expanding unchanged reverse dependents"
+
 # 6. Deleting an unused Go file succeeds; deleting a referenced file fails go vet.
 repo_del="${work}/repo_del"
 init_repo "${repo_del}"
@@ -253,13 +313,19 @@ run_precommit "${repo_mod}"
 expect_fail "untidy go.mod fails go mod tidy -diff" "go.mod or go.sum is not tidy"
 [[ "$(cat "${repo_mod}/go.mod")" == "${before_mod}" ]] || fail "precommit rewrote go.mod in place"
 
+# 7b. PRECOMMIT_MOD_TIDY=0 skips go mod tidy -diff, and Makefile forwards precommit env vars.
+run_precommit "${repo_mod}" PRECOMMIT_MOD_TIDY=0
+expect_ok "PRECOMMIT_MOD_TIDY=0 skips go mod tidy -diff"
+make_dry="$(make -n -C "${repo_root}" precommit GOIMPORTS="${goimports_bin}" PRECOMMIT_MOD_TIDY=0 PRECOMMIT_HOOK=1 GOLANGCI_CONFIG=.golangci.yml)"
+if [[ "${make_dry}" == *'PRECOMMIT_MOD_TIDY="0"'* && "${make_dry}" == *'PRECOMMIT_HOOK="1"'* ]]; then
+  pass "Makefile precommit recipe forwards PRECOMMIT_MOD_TIDY and PRECOMMIT_HOOK"
+else
+  fail "Makefile precommit recipe did not forward expected variables: ${make_dry}"
+fi
+
 # 8. Fork layout: stale origin/main vs up-to-date upstream/main picks upstream/main.
 repo_fork="${work}/repo_fork"
 init_repo "${repo_fork}"
-# Introduce a broken vet package on main after origin/main, then fix it before upstream/main?
-# Better: keep pkg/beta broken ONLY if diffed from stale origin/main: commit a bad_fmt file on main?
-# Wait: if it was fixed before upstream/main, working tree is clean; instead commit a valid change in pkg/beta
-# between origin/main and upstream/main and verify base ref reported is upstream/main (1 changed pkg, not 2).
 (
   cd "${repo_fork}"
   git checkout -q main
@@ -314,6 +380,128 @@ func Clean() int {
 EOF
 run_precommit "${repo_lint}" PRECOMMIT_LINT=1
 expect_ok "PRECOMMIT_LINT=1 passes on clean package"
+
+# 11. PRECOMMIT_HOOK=1 validates staged Go snapshot and rejects unstaged Go/module drift.
+repo_hook="${work}/repo_hook"
+init_repo "${repo_hook}"
+echo "# docs" > "${repo_hook}/README.md"
+(cd "${repo_hook}" && git add README.md)
+printf 'package alpha\nfunc   UnstagedWIP( ) int { return 1 }\n' > "${repo_hook}/pkg/alpha/wip.go"
+run_precommit "${repo_hook}" PRECOMMIT_HOOK=1
+expect_ok "PRECOMMIT_HOOK=1 ignores unstaged Go WIP when committing non-Go files"
+rm "${repo_hook}/pkg/alpha/wip.go"
+
+printf 'package alpha\nfunc   StagedBad( ) int { return 1 }\n' > "${repo_hook}/pkg/alpha/hook.go"
+(cd "${repo_hook}" && git add pkg/alpha/hook.go)
+cat <<'EOF' > "${repo_hook}/pkg/alpha/hook.go"
+package alpha
+
+func StagedBad() int {
+	return 1
+}
+EOF
+run_precommit "${repo_hook}" PRECOMMIT_HOOK=1
+expect_fail "PRECOMMIT_HOOK=1 rejects staged invalid file masked by unstaged fix" "working tree differs from staged index"
+
+(cd "${repo_hook}" && git checkout -- pkg/alpha/hook.go)
+run_precommit "${repo_hook}" PRECOMMIT_HOOK=1
+expect_fail "PRECOMMIT_HOOK=1 fails gofmt on staged unformatted Go file" "gofmt check failed"
+
+cat <<'EOF' > "${repo_hook}/pkg/alpha/hook.go"
+package alpha
+
+func StagedGood() int {
+	return 1
+}
+EOF
+(cd "${repo_hook}" && git add pkg/alpha/hook.go)
+echo "scratch" > "${repo_hook}/NOTES.txt"
+cat <<'EOF' >> "${repo_hook}/pkg/beta/beta.go"
+
+func UnstagedBetaHelper() int { return 2 }
+EOF
+run_precommit "${repo_hook}" PRECOMMIT_HOOK=1
+expect_fail "PRECOMMIT_HOOK=1 rejects unstaged Go edits in another package while committing Go changes" "working tree differs from staged index"
+
+(cd "${repo_hook}" && git checkout -- pkg/beta/beta.go)
+run_precommit "${repo_hook}" PRECOMMIT_HOOK=1
+expect_ok "PRECOMMIT_HOOK=1 passes clean staged Go snapshot alongside untracked non-Go files"
+
+# 12. Nested Go module under hack/ covers discovery, go vet, go mod tidy -diff, and PRECOMMIT_LINT=1.
+repo_nested="${work}/repo_nested"
+init_repo "${repo_nested}"
+mkdir -p "${repo_nested}/hack/subtool"
+(
+  cd "${repo_nested}"
+  git checkout -q main
+  cat <<'EOF' > hack/subtool/go.mod
+module example.com/subtool
+
+go 1.24.0
+EOF
+  cat <<'EOF' > hack/subtool/main.go
+package main
+
+import "fmt"
+
+func main() {
+	fmt.Println("ok")
+}
+EOF
+  git add hack/subtool
+  git commit -qm "add nested hack/subtool module"
+  git update-ref refs/remotes/origin/main HEAD
+  git checkout -qb nested-feature origin/main
+)
+
+cat <<'EOF' > "${repo_nested}/hack/subtool/main.go"
+package main
+
+import "fmt"
+
+func greeting() string {
+	return "ok"
+}
+
+func main() {
+	fmt.Println(greeting())
+}
+EOF
+run_precommit "${repo_nested}"
+expect_ok "clean nested module under hack/ passes"
+run_precommit "${repo_nested}" PRECOMMIT_LINT=1
+expect_ok "PRECOMMIT_LINT=1 passes on clean nested module under hack/"
+
+cat <<'EOF' > "${repo_nested}/hack/subtool/with_init.go"
+package main
+
+func init() {}
+EOF
+run_precommit "${repo_nested}" PRECOMMIT_LINT=1
+expect_fail "PRECOMMIT_LINT=1 fails on lint error in nested module and identifies module" "golangci-lint failed in hack/subtool"
+rm "${repo_nested}/hack/subtool/with_init.go"
+
+cat <<'EOF' > "${repo_nested}/hack/subtool/bad_vet.go"
+package main
+
+import "fmt"
+
+func brokenSubtoolVet() string {
+	return fmt.Sprintf("%d", "not-an-int")
+}
+EOF
+run_precommit "${repo_nested}"
+expect_fail "go vet error in nested module fails and identifies module" "go vet failed in hack/subtool"
+rm "${repo_nested}/hack/subtool/bad_vet.go"
+
+cat <<'EOF' >> "${repo_nested}/hack/subtool/go.mod"
+
+require example.com/nonexistent v0.0.0
+EOF
+before_submod="$(cat "${repo_nested}/hack/subtool/go.mod")"
+run_precommit "${repo_nested}"
+expect_fail "untidy nested go.mod fails and identifies module" "hack/subtool/go.mod or hack/subtool/go.sum is not tidy"
+[[ "$(cat "${repo_nested}/hack/subtool/go.mod")" == "${before_submod}" ]] || fail "precommit rewrote hack/subtool/go.mod in place"
 
 if [[ "${failures}" -gt 0 ]]; then
   echo "${failures} precommit_test.sh check(s) failed." >&2

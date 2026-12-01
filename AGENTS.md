@@ -91,7 +91,7 @@ The project uses `make` extensively. Tools are auto-installed into `.tools/` on 
 | `make fmt` | Run `go fmt ./...` |
 | `make vet` | Run `go vet ./...` |
 | `make imports` | Fix imports with `goimports` |
-| `make precommit` | Fast checks (`gofmt -l`, `goimports -l`, `go vet`, `go mod tidy -diff`) on changed Go packages (`PRECOMMIT_LINT=1` adds `golangci-lint`) |
+| `make precommit` | Fast checks (`gofmt -l`, `goimports -l`, `go vet`, `go mod tidy -diff`) on directly changed Go packages (`PRECOMMIT_LINT=1` adds `golangci-lint`) |
 | `make fmt-check` | Verify formatting (fails if diff is non-empty) |
 | `make imports-check` | Verify imports (fails if diff is non-empty) |
 | `make unused-package-check` | Run `go mod tidy` check |
