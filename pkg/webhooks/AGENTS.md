@@ -54,6 +54,15 @@ the single source of truth consumed by `pkg/controllers/webhook`, `cmd/kyverno/m
 `cmd/cleanup-controller/main.go`. The typed `Validate` methods in this package no longer contain
 the block themselves; they only run once the gate has already let a request through.
 
+## Namespaced policy writes are gated by the EnableNamespacedPolicies toggle
+
+`handlers.AdmissionHandler.WithNamespacedPolicyDenial()` (`pkg/webhooks/handlers/namespaced.go`)
+denies creates, and updates that change `spec`, of the five `policies.kyverno.io` Namespaced* kinds
+when `--enableNamespacedPolicies` is false (the default). Deletes and metadata-only updates delegate
+to the inner handler. It is wired on the `/policyvalidate` route *inside* `WithSubResourceFilter()`
+(unlike the legacy gate), so status writes are never denied. Policies whose `spec.evaluation.mode` belongs
+to another controller (Kyverno Authz) and CEL `PolicyException` are not gated here.
+
 ## Two separate PolicyException admission handlers exist, on purpose
 
 `pkg/webhooks/exception` (legacy `kyverno.io` `PolicyException`) and `pkg/webhooks/celexception` (CEL
