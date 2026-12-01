@@ -20,6 +20,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
+const injectedCompileFailure = "injected compile failure"
+
 var errStatusWriteRejected = errors.New("status write rejected")
 
 func policyCachedTestClient(t *testing.T, funcs *interceptor.Funcs, objs ...client.Object) client.Client {
@@ -27,7 +29,7 @@ func policyCachedTestClient(t *testing.T, funcs *interceptor.Funcs, objs ...clie
 	builder := fake.NewClientBuilder().
 		WithScheme(warmUpTestScheme(t)).
 		WithObjects(objs...).
-		WithStatusSubresource(&policiesv1beta1.MutatingPolicy{})
+		WithStatusSubresource(&policiesv1beta1.MutatingPolicy{}, &policiesv1beta1.NamespacedMutatingPolicy{})
 	if funcs != nil {
 		builder = builder.WithInterceptorFuncs(*funcs)
 	}
@@ -40,15 +42,46 @@ func newPolicyCachedReconciler(c compiler.Compiler, cl client.Client) *reconcile
 	return rec
 }
 
-func getMpol(t *testing.T, cl client.Client, key types.NamespacedName) *policiesv1beta1.MutatingPolicy {
+func getMpol(t *testing.T, cl client.Client, key types.NamespacedName, obj policiesv1beta1.MutatingPolicyLike) policiesv1beta1.MutatingPolicyLike {
 	t.Helper()
-	var got policiesv1beta1.MutatingPolicy
-	require.NoError(t, cl.Get(context.Background(), key, &got))
-	return &got
+	require.NoError(t, cl.Get(context.Background(), key, obj))
+	return obj
 }
 
-func mpolPolicyCachedCondition(policy *policiesv1beta1.MutatingPolicy) *metav1.Condition {
-	return meta.FindStatusCondition(policy.Status.ConditionStatus.Conditions, string(policiesv1beta1.PolicyConditionTypePolicyCached))
+func mpolPolicyCachedCondition(policy policiesv1beta1.MutatingPolicyLike) *metav1.Condition {
+	return meta.FindStatusCondition(policy.GetStatus().ConditionStatus.Conditions, string(policiesv1beta1.PolicyConditionTypePolicyCached))
+}
+
+// mpolKinds builds a MutatingPolicy and a NamespacedMutatingPolicy, so each test runs against both
+// kinds.
+var mpolKinds = []struct {
+	name      string
+	newPolicy func() policiesv1beta1.MutatingPolicyLike
+	empty     func() policiesv1beta1.MutatingPolicyLike
+}{
+	{
+		name:      "MutatingPolicy",
+		newPolicy: func() policiesv1beta1.MutatingPolicyLike { return mutationPolicy("p") },
+		empty:     func() policiesv1beta1.MutatingPolicyLike { return &policiesv1beta1.MutatingPolicy{} },
+	},
+	{
+		name: "NamespacedMutatingPolicy",
+		newPolicy: func() policiesv1beta1.MutatingPolicyLike {
+			return &policiesv1beta1.NamespacedMutatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "default"},
+				Spec:       mutationPolicy("p").Spec,
+			}
+		},
+		empty: func() policiesv1beta1.MutatingPolicyLike { return &policiesv1beta1.NamespacedMutatingPolicy{} },
+	},
+}
+
+// failingCompiler fails every policy with injectedCompileFailure, so tests can check that the
+// compile error reaches the caller.
+type failingCompiler struct{}
+
+func (failingCompiler) Compile(policiesv1beta1.MutatingPolicyLike, []*policiesv1beta1.PolicyException) (*compiler.Policy, field.ErrorList) {
+	return nil, field.ErrorList{field.InternalError(field.NewPath("spec"), errors.New(injectedCompileFailure))}
 }
 
 // autogenFailingCompiler compiles the base policy, which targets Pods, and fails every autogen
@@ -65,10 +98,10 @@ func (c autogenFailingCompiler) Compile(policy policiesv1beta1.MutatingPolicyLik
 	return c.Compiler.Compile(policy, exceptions)
 }
 
-// TestReconcile_PolicyCachedCondition verifies that a replica that fails to compile a
-// MutatingPolicy, or one of its autogen variants, sets PolicyCached to False and status.ready to
-// false, still returns the compile error so the policy is requeued, and sets the condition back to
-// True once the policy compiles.
+// TestReconcile_PolicyCachedCondition verifies that a replica that fails to compile a mutating
+// policy, or one of its autogen variants, sets PolicyCached to False and status.ready to false,
+// still returns the compile error so the policy is requeued, and sets the condition back to True
+// once the policy compiles, leaving status.ready to the policy status controller.
 func TestReconcile_PolicyCachedCondition(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -88,39 +121,44 @@ func TestReconcile_PolicyCachedCondition(t *testing.T) {
 			wantMessage: "autogen variant rejected",
 		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ctx := context.Background()
-			policy := mutationPolicy("broken")
-			if tt.expression != "" {
-				policy.Spec.Mutations[0].ApplyConfiguration.Expression = tt.expression
-			}
-			cl := policyCachedTestClient(t, nil, policy)
-			rec := newPolicyCachedReconciler(tt.compiler, cl)
-			key := types.NamespacedName{Name: policy.Name}
+	for _, kind := range mpolKinds {
+		for _, tt := range tests {
+			t.Run(kind.name+"/"+tt.name, func(t *testing.T) {
+				ctx := context.Background()
+				policy := kind.newPolicy()
+				if tt.expression != "" {
+					policy.GetSpec().Mutations[0].ApplyConfiguration.Expression = tt.expression
+				}
+				cl := policyCachedTestClient(t, nil, policy)
+				rec := newPolicyCachedReconciler(tt.compiler, cl)
+				key := client.ObjectKeyFromObject(policy)
 
-			_, err := rec.Reconcile(ctx, reconcile.Request{NamespacedName: key})
-			require.Error(t, err)
-			got := getMpol(t, cl, key)
-			cond := mpolPolicyCachedCondition(got)
-			require.NotNil(t, cond)
-			assert.Equal(t, metav1.ConditionFalse, cond.Status)
-			assert.Contains(t, cond.Message, tt.wantMessage)
-			require.NotNil(t, got.Status.ConditionStatus.Ready)
-			assert.False(t, *got.Status.ConditionStatus.Ready)
-			assert.Empty(t, rec.Fetch(ctx, false), "no partial policy set may be cached")
+				_, err := rec.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+				require.Error(t, err)
+				got := getMpol(t, cl, key, kind.empty())
+				cond := mpolPolicyCachedCondition(got)
+				require.NotNil(t, cond)
+				assert.Equal(t, metav1.ConditionFalse, cond.Status)
+				assert.Contains(t, cond.Message, tt.wantMessage)
+				require.NotNil(t, got.GetStatus().ConditionStatus.Ready)
+				assert.False(t, *got.GetStatus().ConditionStatus.Ready)
+				assert.Empty(t, rec.Fetch(ctx, false), "no partial policy set may be cached")
 
-			// recover with a policy and compiler that both succeed
-			got.Spec = mutationPolicy("broken").Spec
-			require.NoError(t, cl.Update(ctx, got))
-			rec.compiler = compiler.NewCompiler()
-			_, err = rec.Reconcile(ctx, reconcile.Request{NamespacedName: key})
-			require.NoError(t, err)
-			cond = mpolPolicyCachedCondition(getMpol(t, cl, key))
-			require.NotNil(t, cond)
-			assert.Equal(t, metav1.ConditionTrue, cond.Status)
-			assert.NotEmpty(t, rec.Fetch(ctx, false))
-		})
+				// recover with a policy and compiler that both succeed
+				*got.GetSpec() = *kind.newPolicy().GetSpec()
+				require.NoError(t, cl.Update(ctx, got))
+				rec.compiler = compiler.NewCompiler()
+				_, err = rec.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+				require.NoError(t, err)
+				got = getMpol(t, cl, key, kind.empty())
+				cond = mpolPolicyCachedCondition(got)
+				require.NotNil(t, cond)
+				assert.Equal(t, metav1.ConditionTrue, cond.Status)
+				require.NotNil(t, got.GetStatus().ConditionStatus.Ready)
+				assert.False(t, *got.GetStatus().ConditionStatus.Ready, "only the policy status controller may set ready back to true")
+				assert.NotEmpty(t, rec.Fetch(ctx, false))
+			})
+		}
 	}
 }
 
@@ -135,19 +173,16 @@ func TestReconcile_PolicyCachedCondition_StatusWriteRejected(t *testing.T) {
 	}
 	tests := []struct {
 		name        string
-		expression  string
+		compiler    compiler.Compiler
 		wantCompile bool
 	}{
-		{name: "compile fails", expression: "Object{", wantCompile: false},
-		{name: "compile succeeds after a failure", wantCompile: true},
+		{name: "compile fails", compiler: failingCompiler{}, wantCompile: false},
+		{name: "compile succeeds after a failure", compiler: compiler.NewCompiler(), wantCompile: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
 			policy := mutationPolicy("p")
-			if tt.expression != "" {
-				policy.Spec.Mutations[0].ApplyConfiguration.Expression = tt.expression
-			}
 			// a recorded failure makes the reconciler write on success too
 			policy.Status.ConditionStatus.Conditions = []metav1.Condition{{
 				Type:    string(policiesv1beta1.PolicyConditionTypePolicyCached),
@@ -156,14 +191,14 @@ func TestReconcile_PolicyCachedCondition_StatusWriteRejected(t *testing.T) {
 				Message: "previous failure",
 			}}
 			cl := policyCachedTestClient(t, reject, policy)
-			rec := newPolicyCachedReconciler(compiler.NewCompiler(), cl)
+			rec := newPolicyCachedReconciler(tt.compiler, cl)
 
 			_, err := rec.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: policy.Name}})
 			require.ErrorIs(t, err, errStatusWriteRejected)
 			if tt.wantCompile {
 				assert.NotEmpty(t, rec.Fetch(ctx, false))
 			} else {
-				assert.NotEqual(t, errStatusWriteRejected.Error(), err.Error(), "the compile error must be kept")
+				assert.ErrorContains(t, err, injectedCompileFailure, "the compile error must be kept")
 				assert.Empty(t, rec.Fetch(ctx, false))
 			}
 		})

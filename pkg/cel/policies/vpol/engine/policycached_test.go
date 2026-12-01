@@ -139,6 +139,8 @@ func TestReconcile_PolicyCachedCondition(t *testing.T) {
 			cond = policyCachedCondition(got)
 			require.NotNil(t, cond)
 			assert.Equal(t, metav1.ConditionTrue, cond.Status)
+			require.NotNil(t, got.GetStatus().ConditionStatus.Ready)
+			assert.False(t, *got.GetStatus().ConditionStatus.Ready, "only the policy status controller may set ready back to true")
 			assert.Equal(t, []string{policy.GetName()}, fetchedNames(t, rec))
 		})
 	}
