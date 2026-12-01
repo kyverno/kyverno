@@ -223,7 +223,8 @@ func (c *controller) reconcile(ctx context.Context, logger logr.Logger, key, nam
 		generateValidatingAdmissionPolicy := toggle.FromContext(ctx).GenerateValidatingAdmissionPolicy()
 		if !generateValidatingAdmissionPolicy {
 			if !vpol.Spec.GenerateValidatingAdmissionPolicyEnabled() {
-				if c.vapLister == nil || c.vapbindingLister == nil {
+				// A policy still marked generated falls through so that handleVAPGeneration clears it.
+				if (c.vapLister == nil || c.vapbindingLister == nil) && !vpol.GetStatus().Generated {
 					return nil
 				}
 			} else {

@@ -936,22 +936,43 @@ func TestHandleMAPGeneration_NoMAPAPIClearsGenerated(t *testing.T) {
 	assert.False(t, getMpol(t, kyvernoClient, mpol.Name).Status.Generated)
 }
 
-// TestHandleVAPGeneration_NoVAPAPIHandsAdmissionBackToKyverno covers a cluster that serves no
+// TestReconcile_NoVAPAPIHandsAdmissionBackToKyverno covers a cluster that serves no
 // ValidatingAdmissionPolicy API, where the controller only runs for MutatingAdmissionPolicies.
-// A policy still marked generated goes back to Kyverno.
-func TestHandleVAPGeneration_NoVAPAPIHandsAdmissionBackToKyverno(t *testing.T) {
+// A policy still marked generated goes back to Kyverno, also when it no longer opts in to
+// generation and when the generateValidatingAdmissionPolicy flag is off.
+func TestReconcile_NoVAPAPIHandsAdmissionBackToKyverno(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
-	vpol := generatedVpol()
-	c, _, kyvernoClient := newVAPTestController(t, vpol)
-	c.vapLister = nil
-	c.vapbindingLister = nil
+	for _, tc := range []struct {
+		name     string
+		flag     bool
+		optedOut bool
+	}{
+		{"flag on, policy opted in", true, false},
+		{"flag on, policy opted out", true, true},
+		{"flag off, policy opted in", false, false},
+		{"flag off, policy opted out", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := toggle.NewContext(context.Background(), fakeVAPToggle{
+				Toggles:                           toggle.FromContext(context.Background()),
+				generateValidatingAdmissionPolicy: tc.flag,
+			})
+			vpol := generatedVpol()
+			if tc.optedOut {
+				vpol = optedOutVpol()
+			}
+			c, _, kyvernoClient := newVAPTestController(t, vpol)
+			c.vapLister = nil
+			c.vapbindingLister = nil
 
-	require.NoError(t, c.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(vpol)))
+			require.NoError(t, c.reconcile(ctx, logr.Discard(), "ValidatingPolicy/"+vpol.Name, "", vpol.Name))
 
-	updated := getVpol(t, kyvernoClient, vpol.Name)
-	assert.False(t, updated.Status.Generated)
-	assert.Contains(t, updated.Status.GetConditionStatus().Message, "no ValidatingAdmissionPolicy API")
+			updated := getVpol(t, kyvernoClient, vpol.Name)
+			assert.False(t, updated.Status.Generated)
+			assert.Contains(t, updated.Status.GetConditionStatus().Message, "no ValidatingAdmissionPolicy API")
+		})
+	}
 }
 
 // TestHandleVAPGeneration_FailedBindingDeleteHandsAdmissionBackToKyverno covers turning VAP generation off
