@@ -434,6 +434,9 @@ func TestEntry_RecomputeProjections_ProjectionError(t *testing.T) {
 	e.recomputeProjections(context.Background())
 
 	assert.Len(t, eventGen.events, 1, "should generate error event for projection failure")
+	// the fixture has empty TypeMeta, as lister objects do; kind and apiVersion must still be set
+	assert.Equal(t, "GlobalContextEntry", eventGen.events[0].Regarding.Kind)
+	assert.Equal(t, "kyverno.io/v2beta1", eventGen.events[0].Regarding.APIVersion)
 }
 
 func TestEntry_RecomputeProjections_MultipleProjections(t *testing.T) {

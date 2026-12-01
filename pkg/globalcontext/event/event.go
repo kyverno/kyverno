@@ -1,6 +1,7 @@
 package event
 
 import (
+	kyvernov2beta1 "github.com/kyverno/kyverno/api/kyverno/v2beta1"
 	"github.com/kyverno/kyverno/pkg/event"
 	corev1 "k8s.io/api/core/v1"
 )
@@ -18,5 +19,17 @@ func NewErrorEvent(regarding corev1.ObjectReference, err error) event.Info {
 		Message:   err.Error(),
 		Action:    action,
 		Type:      corev1.EventTypeWarning,
+	}
+}
+
+// ObjectReference returns the Event reference for gce. Kind and apiVersion are set explicitly
+// because objects from a lister have an empty TypeMeta, which leaves the Event undiscoverable.
+func ObjectReference(gce *kyvernov2beta1.GlobalContextEntry) corev1.ObjectReference {
+	return corev1.ObjectReference{
+		APIVersion: kyvernov2beta1.SchemeGroupVersion.String(),
+		Kind:       "GlobalContextEntry",
+		Name:       gce.Name,
+		Namespace:  gce.Namespace,
+		UID:        gce.UID,
 	}
 }
