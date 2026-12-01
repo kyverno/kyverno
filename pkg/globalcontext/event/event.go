@@ -9,6 +9,8 @@ import (
 const (
 	source = "globalcontext-controller"
 	action = "Retrying"
+
+	deprecationAction = "Deprecated"
 )
 
 func NewErrorEvent(regarding corev1.ObjectReference, err error) event.Info {
@@ -31,5 +33,17 @@ func ObjectReference(gce *kyvernov2beta1.GlobalContextEntry) corev1.ObjectRefere
 		Name:       gce.Name,
 		Namespace:  gce.Namespace,
 		UID:        gce.UID,
+	}
+}
+
+// NewDeprecationEvent returns a Warning Event reporting that the entry still uses a deprecated field.
+func NewDeprecationEvent(regarding corev1.ObjectReference, message string) event.Info {
+	return event.Info{
+		Regarding: regarding,
+		Source:    source,
+		Reason:    event.DeprecatedFieldPresent,
+		Message:   message,
+		Action:    deprecationAction,
+		Type:      corev1.EventTypeWarning,
 	}
 }

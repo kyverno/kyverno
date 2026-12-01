@@ -229,3 +229,40 @@ func TestReconcile_InvalidProjectionEvictsCachedEntry(t *testing.T) {
 		})
 	}
 }
+
+type recordingEvents struct{ infos []event.Info }
+
+func (r *recordingEvents) Add(infos ...event.Info) { r.infos = append(r.infos, infos...) }
+
+// An entry that still uses jmesPath gets a DeprecatedFieldPresent Warning Event; a CEL-only entry does not.
+func TestReportDeprecations(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		projection kyvernov2beta1.GlobalContextEntryProjection
+		wantEvent  bool
+	}{
+		{name: "jmesPath", projection: kyvernov2beta1.GlobalContextEntryProjection{Name: "count", JMESPath: "items | length(@)"}, wantEvent: true},
+		{name: "expression", projection: kyvernov2beta1.GlobalContextEntryProjection{Name: "count", Expression: "object.items.size()"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// empty TypeMeta, as lister objects have
+			gce := &kyvernov2beta1.GlobalContextEntry{
+				ObjectMeta: metav1.ObjectMeta{Name: "gce"},
+				Spec:       kyvernov2beta1.GlobalContextEntrySpec{Projections: []kyvernov2beta1.GlobalContextEntryProjection{tc.projection}},
+			}
+			events := &recordingEvents{}
+			c := &controller{eventGen: events}
+			c.reportDeprecations(logr.Discard(), gce)
+			if !tc.wantEvent {
+				assert.Empty(t, events.infos)
+				return
+			}
+			assert.Len(t, events.infos, 1)
+			assert.Equal(t, event.DeprecatedFieldPresent, events.infos[0].Reason)
+			assert.Equal(t, "Warning", events.infos[0].Type)
+			assert.Equal(t, "GlobalContextEntry", events.infos[0].Regarding.Kind)
+			assert.Contains(t, events.infos[0].Message, "spec.projections[0].jmesPath is deprecated")
+			assert.Contains(t, events.infos[0].Message, "planned for removal in 1.24")
+		})
+	}
+}

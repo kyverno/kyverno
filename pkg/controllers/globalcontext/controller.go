@@ -16,6 +16,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/engine/adapters"
 	"github.com/kyverno/kyverno/pkg/engine/jmespath"
 	"github.com/kyverno/kyverno/pkg/event"
+	entryevent "github.com/kyverno/kyverno/pkg/globalcontext/event"
 	"github.com/kyverno/kyverno/pkg/globalcontext/externalapi"
 	"github.com/kyverno/kyverno/pkg/globalcontext/k8sresource"
 	"github.com/kyverno/kyverno/pkg/globalcontext/store"
@@ -26,6 +27,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
@@ -167,7 +169,27 @@ func (c *controller) reconcile(ctx context.Context, logger logr.Logger, key, _, 
 		}
 		return err
 	}
+	c.reportDeprecations(logger, gce)
 	return nil
+}
+
+// reportDeprecations emits a Warning Event and an L2 log for an entry that still uses jmesPath.
+// It runs on every successful reconcile (start-up and spec change), so entries nobody rewrites
+// still surface it; the event recorder aggregates repeats.
+func (c *controller) reportDeprecations(logger logr.Logger, gce *kyvernov2beta1.GlobalContextEntry) {
+	var fields []string
+	path := field.NewPath("spec", "projections")
+	for i, p := range gce.Spec.Projections {
+		if p.JMESPath != "" {
+			fields = append(fields, path.Index(i).Child("jmesPath").String())
+		}
+	}
+	if len(fields) == 0 {
+		return
+	}
+	msg := deprecations.BuildProjectionWarning(fields).Message
+	logger.V(2).Info("global context entry uses a deprecated field", "name", gce.Name, "fields", fields, "message", msg)
+	c.eventGen.Add(entryevent.NewDeprecationEvent(entryevent.ObjectReference(gce), msg))
 }
 
 // reportProjectionMetrics is the metrics.GlobalContextMetrics scrape callback, registered once
