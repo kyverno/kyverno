@@ -1617,7 +1617,8 @@ func TestBuildForJSONPolicies_ImageValidatingPolicyWebhookNamesDoNotCollide(t *t
 	cfg := config.NewDefaultConfiguration(false)
 
 	validating := &admissionregistrationv1.ValidatingWebhookConfiguration{}
-	assert.NoError(t, c.buildForJSONPoliciesValidation(cfg, nil, validating))
+	_, err := c.buildForJSONPoliciesValidation(cfg, nil, validating)
+	assert.NoError(t, err)
 	var validatingNames []string
 	for _, w := range validating.Webhooks {
 		validatingNames = append(validatingNames, w.Name)
@@ -1628,7 +1629,8 @@ func TestBuildForJSONPolicies_ImageValidatingPolicyWebhookNamesDoNotCollide(t *t
 	}, validatingNames)
 
 	mutating := &admissionregistrationv1.MutatingWebhookConfiguration{}
-	assert.NoError(t, c.buildForJSONPoliciesMutation(cfg, nil, mutating))
+	_, err = c.buildForJSONPoliciesMutation(cfg, nil, mutating)
+	assert.NoError(t, err)
 	var mutatingNames []string
 	for _, w := range mutating.Webhooks {
 		mutatingNames = append(mutatingNames, w.Name)
