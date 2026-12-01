@@ -44,6 +44,24 @@ spec:
           value: require-team-label
         - name: namespace
           value: ns-b
+  - name: wait for the policy to deny pods in ns-a
+    use:
+      template: ../../../_step-templates/wait-admission-denied.yaml
+      with:
+        bindings:
+        - name: file
+          value: pod-ns-a.yaml
+        - name: message
+          value: pods in ns-a must carry a team label
+  - name: wait for the policy to deny pods in ns-b
+    use:
+      template: ../../../_step-templates/wait-admission-denied.yaml
+      with:
+        bindings:
+        - name: file
+          value: pod-ns-b.yaml
+        - name: message
+          value: pods in ns-b must carry a team label
   - name: ns-b denies the unlabelled pod before the exception exists
     try:
     - create:
