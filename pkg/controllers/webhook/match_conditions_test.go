@@ -55,6 +55,11 @@ func TestReferencesNamespaceObject(t *testing.T) {
 			want:       true,
 		},
 		{
+			name:       "root-qualified reference",
+			expression: ".namespaceObject.metadata.name != 'default'",
+			want:       true,
+		},
+		{
 			name:       "unparsable expression is conservatively kept on the Kyverno side",
 			expression: "namespaceObject.metadata.",
 			want:       true,
