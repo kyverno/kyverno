@@ -30,9 +30,9 @@ results:
   kind: Pod
   policy: image-volumes-from-trusted-registry
   resources:
-  - trusted-volume
   - no-image-volume
   - null-volumes
+  - trusted-volume
   result: pass
 - isImageValidatingPolicy: true
   kind: Pod
@@ -44,7 +44,7 @@ results:
   kind: Pod
   policy: image-volumes-required
   resources:
-  - trusted-volume
   - no-image-volume
   - null-volumes
+  - trusted-volume
   result: pass
