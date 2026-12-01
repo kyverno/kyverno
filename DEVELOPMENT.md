@@ -96,13 +96,13 @@ To run fast local checks on only the Go files and packages you changed (typicall
 make precommit
 ```
 
-`make precommit` runs non-destructive checks against your branch and working tree changes relative to `upstream/main` or `origin/main` (override with `PRECOMMIT_BASE=<ref>`):
+`make precommit` inspects the working-tree state of Go files and packages touched on your branch or working tree relative to `upstream/main` or `origin/main` (override with `PRECOMMIT_BASE=<ref>`, or disable the module check with `PRECOMMIT_MOD_TIDY=0`):
 
 - `gofmt -l` and `goimports -l` on changed Go files
-- `go vet` on changed Go packages
+- `go vet` on directly changed Go packages (reverse dependents are intentionally left to `make vet` / `make test-unit` / CI so single-package checks finish in seconds)
 - `go mod tidy -diff` on `go.mod` / `go.sum`
 
-To also run `golangci-lint` (`--new-from-rev`) on the changed Go packages, set `PRECOMMIT_LINT=1`:
+To also run `golangci-lint` (`--new-from-rev`) on the directly changed Go packages, set `PRECOMMIT_LINT=1`:
 
 ```console
 make precommit PRECOMMIT_LINT=1
@@ -110,12 +110,12 @@ make precommit PRECOMMIT_LINT=1
 
 ### Optional Git `pre-commit` hook
 
-You can wire `make precommit` into a local Git `pre-commit` hook so every commit is checked automatically before it is created:
+You can wire `make precommit` into a local Git `pre-commit` hook (`PRECOMMIT_HOOK=1` scopes checks to staged index changes and rejects unstaged edits on staged Go/module files so the checked snapshot matches the commit):
 
 ```sh
 cat <<'EOF' > .git/hooks/pre-commit
 #!/usr/bin/env bash
-exec make precommit
+exec make precommit PRECOMMIT_HOOK=1
 EOF
 chmod +x .git/hooks/pre-commit
 ```
