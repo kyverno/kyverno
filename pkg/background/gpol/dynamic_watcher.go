@@ -1078,33 +1078,27 @@ func downstreamOwnerReferences(source, downstream *unstructured.Unstructured) []
 // one just listed, so no extra API call is needed; if live and cached disagree
 // the write repairs the live state and refreshes the cache.
 //
-// For SSA, when the whole-object hash checks fail (e.g. because a foreign
-// controller added annotations that the server preserves on the returned object
-// but Kyverno did not apply), we also check whether the Kyverno-owned subset of
-// the object already matches. This escape avoids re-applying when only
-// foreign-owned metadata differs. The cache hash remains whole-object so
+// For SSA, whenever either whole-object hash check (cached or live) fails
+// (e.g. because a foreign controller added annotations that the server preserves
+// on the returned object, causing both the live object and the post-apply
+// cached hash to differ from desired), we check whether the Kyverno-owned
+// subset of the object already matches. This escape avoids re-applying when
+// only foreign-owned metadata differs. The cache hash remains whole-object so
 // handleUpdate's drift check is unchanged.
 func downstreamUpToDate(serverSideApply bool, newResource, downstream *unstructured.Unstructured, cachedHash string) bool {
 	desiredHash := reportutils.CalculateResourceHash(*newResource)
-	if desiredHash != cachedHash {
-		return false
-	}
-	if reportutils.CalculateResourceHash(*downstream) != desiredHash {
-		// If the live downstream's hash doesn't match but we're using SSA,
-		// check whether the Kyverno-owned subset already matches. This avoids
-		// re-applying when only foreign-owned metadata (e.g. Crossplane's
-		// annotation on a Usage) differs on the returned object.
+	if desiredHash == cachedHash && reportutils.CalculateResourceHash(*downstream) == desiredHash {
 		if serverSideApply {
-			if ssaOwnedMatches(newResource, downstream) {
-				return true
-			}
+			return true
 		}
-		return false
+		return equality.Semantic.DeepEqual(newResource.GetOwnerReferences(), downstream.GetOwnerReferences())
 	}
-	if serverSideApply {
+	// Either whole-hash check failed. On the SSA path, the owned subset may
+	// still match (only foreign-owned metadata differs) — skip then.
+	if serverSideApply && ssaOwnedMatches(newResource, downstream) {
 		return true
 	}
-	return equality.Semantic.DeepEqual(newResource.GetOwnerReferences(), downstream.GetOwnerReferences())
+	return false
 }
 
 // ssaOwnedMatches reports whether the Kyverno-owned subset of the live downstream
@@ -1140,6 +1134,16 @@ func ssaOwnedMatches(newResource, downstream *unstructured.Unstructured) bool {
 		return false
 	}
 
+	// Every annotation in the desired configuration must already be present
+	// with the same value on the live downstream (including newly added source
+	// annotations not yet recorded in managedFields).
+	liveAnns := liveCfg.GetAnnotations()
+	for k, v := range desiredCfg.GetAnnotations() {
+		if lv, exists := liveAnns[k]; !exists || lv != v {
+			return false
+		}
+	}
+
 	// Check that the generate-owned annotations on the live downstream match
 	// the desired annotations. If there is no generate apply record, we cannot
 	// prove ownership, so the escape does not apply.
@@ -1148,7 +1152,7 @@ func ssaOwnedMatches(newResource, downstream *unstructured.Unstructured) bool {
 		return false
 	}
 	desiredOwnedAnnotations := onlyKeys(desiredCfg.GetAnnotations(), applied.annotations)
-	liveOwnedAnnotations := onlyKeys(liveCfg.GetAnnotations(), applied.annotations)
+	liveOwnedAnnotations := onlyKeys(liveAnns, applied.annotations)
 	return equality.Semantic.DeepEqual(desiredOwnedAnnotations, liveOwnedAnnotations)
 }
 
