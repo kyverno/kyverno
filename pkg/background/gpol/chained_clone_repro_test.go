@@ -53,6 +53,11 @@ type chainReproClient struct {
 	// context.TODO().
 	updateCtx context.Context
 	applyCtx  context.Context
+	// failWriteOnceFor, when set to a "namespace/name" key, makes the next
+	// UpdateResource/ApplyResource call for that target return failWriteErr
+	// without writing or queueing an event, then clears both fields.
+	failWriteOnceFor string
+	failWriteErr     error
 }
 
 // listFailForUIDConfig selects per-source-UID list failures injected into the fake.
@@ -147,11 +152,27 @@ func (c *chainReproClient) CreateResource(_ context.Context, _, _, _ string, obj
 
 func (c *chainReproClient) UpdateResource(ctx context.Context, _, _, _ string, obj interface{}, _ bool, _ ...string) (*unstructured.Unstructured, error) {
 	c.updateCtx = ctx
+	out := obj.(*unstructured.Unstructured)
+	key := out.GetNamespace() + "/" + out.GetName()
+	if c.failWriteOnceFor == key && c.failWriteErr != nil {
+		err := c.failWriteErr
+		c.failWriteOnceFor = ""
+		c.failWriteErr = nil
+		return nil, err
+	}
 	return c.write(obj, true)
 }
 
 func (c *chainReproClient) ApplyResource(ctx context.Context, _, _, _, _ string, obj interface{}, _ bool, _ string, _ ...string) (*unstructured.Unstructured, error) {
 	c.applyCtx = ctx
+	out := obj.(*unstructured.Unstructured)
+	key := out.GetNamespace() + "/" + out.GetName()
+	if c.failWriteOnceFor == key && c.failWriteErr != nil {
+		err := c.failWriteErr
+		c.failWriteOnceFor = ""
+		c.failWriteErr = nil
+		return nil, err
+	}
 	return c.write(obj, false)
 }
 
@@ -159,7 +180,7 @@ func TestChainedCloneSynchronization(t *testing.T) {
 	previous := libs.LibraryContext
 	t.Cleanup(func() { libs.LibraryContext = previous })
 	for _, ssa := range []bool{false, true} {
-		for _, scenario := range []string{"single-hop-control", "two-hop-chain", "tamper-control", "deferred-accepted", "deferred-tampered", "deferred-invalidated", "deferred-removed", "no-op-convergence", "invalidated-entry", "invalidated-downstream", "list-error", "list-error-recovery", "list-error-retry", "list-error-retry-hub-hop", "sync-disabled-downstream", "aliased-clone-data", "downstream-metadata-preserved", "write-context-bounded", "no-cached-downstream", "owner-reference-only-change-cross-namespace", "live-drift-repaired"} {
+		for _, scenario := range []string{"single-hop-control", "two-hop-chain", "tamper-control", "deferred-accepted", "deferred-tampered", "deferred-invalidated", "deferred-removed", "no-op-convergence", "invalidated-entry", "invalidated-downstream", "list-error", "list-error-recovery", "list-error-retry", "list-error-retry-hub-hop", "sync-disabled-downstream", "aliased-clone-data", "downstream-metadata-preserved", "write-context-bounded", "no-cached-downstream", "owner-reference-only-change-cross-namespace", "live-drift-repaired", "downstream-write-error"} {
 			t.Run(fmt.Sprintf("%s/ssa=%t", scenario, ssa), func(t *testing.T) {
 				ctx := context.Background()
 				gvr := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
@@ -571,6 +592,38 @@ func TestChainedCloneSynchronization(t *testing.T) {
 					deadline, ok := wc.Deadline()
 					require.True(t, ok, "the write context must carry a deadline (context.TODO() has none)")
 					require.Less(t, time.Until(deadline), 6*time.Second, "the write context deadline must be within the 5s bound")
+					t.Logf("hub=%s leaf=%s watcherWrites=%v", version("hub"), version("leaf"), client.writes)
+					return
+				}
+				// downstream-write-error: a downstream write fails after the hub
+				// reaches v2. The error is logged, the cache is not updated, and the
+				// leaf stays at v1. Replaying the hub event after clearing the error
+				// (one-shot already consumed) converges the leaf to v2.
+				if scenario == "downstream-write-error" {
+					client.failWriteOnceFor = "leaf/settings"
+					client.failWriteErr = fmt.Errorf("transient write failure")
+					changed := seed.DeepCopy()
+					require.NoError(t, unstructured.SetNestedField(changed.Object, "v2", "data", "version"))
+					_, err = client.UpdateResource(ctx, "v1", "ConfigMap", changed.GetNamespace(), changed, false)
+					require.NoError(t, err)
+					client.writes = nil // count only watcher writes
+					drain()
+					require.Equal(t, "v2", version("hub"), "the first hop must succeed")
+					require.Equal(t, "v1", version("leaf"), "a failed downstream write must leave the leaf at v1")
+					// The leaf's cache entry must be unchanged (still the v1 hash).
+					cachedLeaf := w.metadataCache[leaf.GetUID()]
+					require.Equal(t, reportutils.CalculateResourceHash(*leaf), cachedLeaf.Hash, "the leaf cache entry must be unchanged after a failed write")
+					// No v2 leaf write was recorded.
+					for _, wr := range client.writes {
+						require.False(t, strings.HasPrefix(wr.key, "leaf/") && wr.version == "v2", "no v2 leaf write may be recorded after a failed write")
+					}
+					// Clear the error (one-shot already consumed) and replay the hub event.
+					client.failWriteOnceFor = ""
+					client.failWriteErr = nil
+					client.writes = nil
+					wm.handleUpdate(client.objects["hub/settings"].DeepCopy(), gvr)
+					drain()
+					require.Equal(t, "v2", version("leaf"), "replaying the hub event must propagate the accepted hub state to the leaf")
 					t.Logf("hub=%s leaf=%s watcherWrites=%v", version("hub"), version("leaf"), client.writes)
 					return
 				}
