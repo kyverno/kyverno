@@ -491,7 +491,10 @@ func restrictMatchConditionsToCreate(conditions []admissionregistrationv1.MatchC
 
 func generateName(name string, policy policiesv1beta1.GenericPolicy) string {
 	if ns := policy.GetNamespace(); ns != "" {
-		return name + "-" + ns + "-" + policy.GetName()
+		// A namespace is a DNS label and cannot contain ".", so "." separates it from the policy
+		// name unambiguously. Joining with "-" made namespace "a" + policy "b-c" and namespace
+		// "a-b" + policy "c" produce the same webhook name, which the API server rejects.
+		return name + "-" + ns + "." + policy.GetName()
 	}
 
 	return name + "-" + policy.GetName()
