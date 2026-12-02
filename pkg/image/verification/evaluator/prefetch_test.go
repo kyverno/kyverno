@@ -175,3 +175,86 @@ func TestCompilePrefetchSignatures(t *testing.T) {
 		})
 	}
 }
+
+// countingImageContext wraps the real image context and records how many image
+// fetches ran at once, which only exceeds 1 when the prefetch runs.
+type countingImageContext struct {
+	imagedataloader.ImageContext
+	mu       sync.Mutex
+	inflight int
+	peak     int
+}
+
+func (c *countingImageContext) Get(ctx context.Context, image string, authOpts []remote.Option, nameOpts []name.Option) (*imagedataloader.ImageData, error) {
+	c.mu.Lock()
+	c.inflight++
+	c.peak = max(c.peak, c.inflight)
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.inflight--
+		c.mu.Unlock()
+	}()
+	return c.ImageContext.Get(ctx, image, authOpts, nameOpts)
+}
+
+// TestEvaluatePrefetchSameOutcome runs real signature verification through the
+// compiled evaluator, against the same signed and unsigned test images as the
+// other evaluator tests, and checks that prefetching in parallel gives the same
+// result, message and request-wide verification results as verifying one image
+// at a time. That each prefetched outcome is consumed without a second
+// verification is asserted with counting verifiers in pkg/cel/libs/imageverify,
+// where the verifiers can be replaced.
+// Not parallel: the concurrency is process-wide.
+func TestEvaluatePrefetchSameOutcome(t *testing.T) {
+	notary := ivpol.Spec.Attestors[0]
+	tests := []struct {
+		name       string
+		images     []string
+		wantResult bool
+	}{
+		{name: "all signed", images: []string{signedImage, signedImageDigest}, wantResult: true},
+		{name: "signed and unsigned", images: []string{signedImage, unsignedImage, signedImageDigest}},
+	}
+	type outcome struct {
+		result   bool
+		message  string
+		verified []bool
+		peak     int
+	}
+	evaluate := func(t *testing.T, images []string, concurrency int) outcome {
+		t.Helper()
+		imageverify.SetPrefetchConcurrency(concurrency)
+		p := prefetchPolicy("images.all.map(image, verifyImageSignatures(image, [attestors.notary])).all(e, e > 0)", *notary.Notary.Certs)
+		p.Spec.MatchImageReferences = []policiesv1beta1.MatchImageReference{{Glob: "ghcr.io/*"}}
+		compiled, errs := NewCompiler(nil).Compile(p, nil)
+		require.Empty(t, errs)
+		loader, err := imagedataloader.NewImageContext(nil, nil, nil)
+		require.NoError(t, err)
+		imgCtx := &countingImageContext{ImageContext: loader}
+		object := map[string]any{"images": images}
+		results := imageverify.NewImageVerificationResults()
+		result, err := compiled.Evaluate(context.Background(), imgCtx, nil, results, nil, object, nil, false, nil, nil)
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		out := outcome{result: result.Result, message: result.Message, peak: imgCtx.peak}
+		for _, image := range images {
+			verified, _ := results.Status(image)
+			out.verified = append(out.verified, verified)
+		}
+		return out
+	}
+	defer imageverify.SetPrefetchConcurrency(1)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sequential := evaluate(t, tt.images, 1)
+			parallel := evaluate(t, tt.images, 10)
+			require.Equal(t, tt.wantResult, sequential.result)
+			require.Equal(t, sequential.result, parallel.result, "the policy result must not change")
+			require.Equal(t, sequential.message, parallel.message, "the message and its verification details must not change")
+			require.Equal(t, sequential.verified, parallel.verified, "request-wide verification results must not change")
+			require.LessOrEqual(t, sequential.peak, 1, "images must be fetched one at a time")
+			require.Greater(t, parallel.peak, 1, "images must be fetched in parallel")
+		})
+	}
+}
