@@ -32,6 +32,11 @@ type Inputs struct {
 // import.
 var resourceCallPrefixes = []string{"resource_get_", "resource_list_", "list_resources_", "resource_post_"}
 
+// InputsOf returns what e reads. e may come from a parsed or a checked AST.
+func InputsOf(e celast.Expr) Inputs {
+	return inputsOf(e, nil, nil)
+}
+
 // inputsOf returns what e reads. references is the AST's reference map, which holds the overload
 // IDs of a checked AST; an AST that was only parsed has none, and the resource calls are then
 // recognized by their name. bound is what each name bound in the expression reads (see
