@@ -1,5 +1,13 @@
 ## Unreleased
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:041ca2938d3c33c8daef674d7854120183544b19e8ecfe4b857d04233e95184d -->
+
+- feat(cel): add opt-in in-memory caching for image.GetMetadata lookups in the admission, reports, and background controllers (#18610)
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 - fix(policy): scope background lists of namespaced triggers for generating and mutating policies to the policy namespace, while retaining matches for the policy's own Namespace (#18841)
 <!-- coderabbit-ai-generated:v1 -->
 
