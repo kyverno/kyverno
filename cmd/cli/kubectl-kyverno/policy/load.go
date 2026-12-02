@@ -23,6 +23,7 @@ import (
 	resourceloader "github.com/kyverno/kyverno/ext/resource/loader"
 	extyaml "github.com/kyverno/kyverno/ext/yaml"
 	"github.com/kyverno/kyverno/pkg/admissionpolicy"
+	celpolicies "github.com/kyverno/kyverno/pkg/cel/policies"
 	pkgdeprecations "github.com/kyverno/kyverno/pkg/deprecations"
 	"github.com/kyverno/kyverno/pkg/utils/git"
 	"github.com/pkg/errors"
@@ -339,6 +340,11 @@ func processDocumentItem(path string, gvk schema.GroupVersionKind, untyped *unst
 			typed, err := convert.To[policiesv1beta1.NamespacedValidatingPolicy](*untyped)
 			if err != nil {
 				return err
+			}
+			// the authz processors only take cluster-scoped policies, so skip other controllers' modes
+			if !celpolicies.IsKyvernoOwned(typed.Spec) {
+				results.addWarning(path, fmt.Sprintf("skipping %s %s: evaluation mode %q is not supported by Kyverno", gvk.Kind, typed.GetName(), typed.Spec.EvaluationMode()))
+				return nil
 			}
 			results.ValidatingPolicies = append(results.ValidatingPolicies, typed)
 		case ivpV1alpha1, ivpV1beta1, ivpV1:

@@ -533,3 +533,55 @@ spec:
 		assert.Empty(t, res.PolicyCelExceptions)
 	}
 }
+
+func TestLoad_NamespacedValidatingPolicyEvaluationModes(t *testing.T) {
+	tests := []struct {
+		mode        string
+		wantLoaded  bool
+		wantWarning bool
+	}{
+		{mode: "", wantLoaded: true},
+		{mode: "Kubernetes", wantLoaded: true},
+		{mode: "JSON", wantLoaded: true},
+		{mode: "Envoy", wantWarning: true},
+		{mode: "HTTP", wantWarning: true},
+	}
+	for _, tt := range tests {
+		t.Run("mode "+tt.mode, func(t *testing.T) {
+			evaluation := ""
+			if tt.mode != "" {
+				evaluation = "\n  evaluation:\n    mode: " + tt.mode
+			}
+			content := `
+apiVersion: policies.kyverno.io/v1beta1
+kind: NamespacedValidatingPolicy
+metadata:
+  name: check-labels
+  namespace: default
+spec:` + evaluation + `
+  validations:
+  - expression: "true"
+`
+			dir := t.TempDir()
+			path := filepath.Join(dir, "policy.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+
+			res, err := Load(nil, "", path)
+			require.NoError(t, err)
+			require.NotNil(t, res)
+			if tt.wantLoaded {
+				assert.Len(t, res.ValidatingPolicies, 1)
+			} else {
+				assert.Empty(t, res.ValidatingPolicies)
+			}
+			assert.Empty(t, res.EnvoyPolicies)
+			assert.Empty(t, res.HTTPPolicies)
+			if tt.wantWarning {
+				require.Len(t, res.Warnings, 1)
+				assert.Contains(t, res.Warnings[0].Warning, tt.mode)
+			} else {
+				assert.Empty(t, res.Warnings)
+			}
+		})
+	}
+}
