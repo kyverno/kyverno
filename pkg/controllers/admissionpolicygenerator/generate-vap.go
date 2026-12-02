@@ -176,6 +176,7 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 	vapSpecUpdated := !needVAPCreate && !datautils.DeepEqual(observedVAP.Spec, desiredVAP.Spec)
 	needBindingCreate := observedVAPbinding.ResourceVersion == ""
 	needBindingUpdate := !needBindingCreate && !datautils.DeepEqual(observedVAPbinding, desiredBinding)
+	bindingSpecUpdated := !needBindingCreate && !datautils.DeepEqual(observedVAPbinding.Spec, desiredBinding.Spec)
 
 	preservedWarnings := func(vap *admissionregistrationv1.ValidatingAdmissionPolicy) string {
 		if needVAPCreate || vapSpecUpdated || vap == nil || vap.DeletionTimestamp != nil {
@@ -254,10 +255,14 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 	}
 
 	vapReady, condMsg, typeCheckMsg := admissionpolicy.EvaluateValidatingAdmissionPolicyStatus(policy.GetUID(), policy.GetName(), resultVAP, resultBinding)
-	if vapSpecUpdated && vapReady {
+	if (vapSpecUpdated || needBindingCreate || bindingSpecUpdated) && vapReady {
 		vapReady = false
-		condMsg = fmt.Sprintf("Generated ValidatingAdmissionPolicy %q spec was updated and has not yet been observed by the API server.", vapName)
-		typeCheckMsg = ""
+		if vapSpecUpdated {
+			condMsg = fmt.Sprintf("Generated ValidatingAdmissionPolicy %q spec was updated and has not yet been observed by the API server.", vapName)
+			typeCheckMsg = ""
+		} else {
+			condMsg = fmt.Sprintf("Generated ValidatingAdmissionPolicyBinding %q was updated and is awaiting observation.", vapBindingName)
+		}
 	}
 	if err := c.updateValidatingPolicyStatus(ctx, pol, true, typeCheckMsg, vapReady, condMsg); err != nil {
 		return err

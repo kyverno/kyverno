@@ -466,8 +466,10 @@ func TestHandleVAPGeneration_BindingFailureAfterVAPUpdateClearsReady(t *testing.
 		specChanged.Spec.ValidationAction = []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny}
 
 		c, kubeClient, kyvernoClient := newVAPTestController(t, specChanged, observedVAP, observedBinding)
+		var vapUpdateCalled bool
 		var readyWhenVAPUpdated bool
 		kubeClient.PrependReactor("update", "validatingadmissionpolicies", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			vapUpdateCalled = true
 			cur, getErr := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
 			require.NoError(t, getErr)
 			readyWhenVAPUpdated = cur.Status.ConditionStatus.IsReady()
@@ -480,6 +482,7 @@ func TestHandleVAPGeneration_BindingFailureAfterVAPUpdateClearsReady(t *testing.
 		err := c.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(specChanged))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "simulated binding update failure")
+		require.True(t, vapUpdateCalled, "expected ValidatingAdmissionPolicy update reactor to run")
 		assert.False(t, readyWhenVAPUpdated, "readiness must be cleared before updating the live VAP in the API server")
 
 		afterErr, getErr := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
@@ -539,6 +542,33 @@ func TestHandleVAPGeneration_BindingFailureAfterVAPUpdateClearsReady(t *testing.
 		assert.Equal(t, "ValidatingAdmissionPolicy type-checking warnings: spec.validations[0].expression: existing warning", afterErr.Status.ConditionStatus.Message)
 	})
 
+	t.Run("binding-only spec update keeps ready false until observed and preserves warnings", func(t *testing.T) {
+		t.Parallel()
+		vpol, observedVAP, observedBinding := newFixtures(t)
+		bindingOnlyChanged := vpol.DeepCopy()
+		bindingOnlyChanged.Spec.ValidationAction = []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny}
+
+		c, kubeClient, kyvernoClient := newVAPTestController(t, bindingOnlyChanged, observedVAP, observedBinding)
+		var bindingUpdateCalled bool
+		var readyWhenBindingUpdated bool
+		kubeClient.PrependReactor("update", "validatingadmissionpolicybindings", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			bindingUpdateCalled = true
+			cur, getErr := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
+			require.NoError(t, getErr)
+			readyWhenBindingUpdated = cur.Status.ConditionStatus.IsReady()
+			return false, nil, nil
+		})
+
+		require.NoError(t, c.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(bindingOnlyChanged)))
+		require.True(t, bindingUpdateCalled, "expected ValidatingAdmissionPolicyBinding update reactor to run")
+		assert.False(t, readyWhenBindingUpdated, "readiness must be cleared before updating the live binding")
+
+		afterUpdate, getErr := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
+		require.NoError(t, getErr)
+		assert.False(t, afterUpdate.Status.ConditionStatus.IsReady(), "ready must remain false until policystatus observes the updated binding")
+		assert.Equal(t, "ValidatingAdmissionPolicy type-checking warnings: spec.validations[0].expression: existing warning", afterUpdate.Status.ConditionStatus.Message)
+	})
+
 	t.Run("deleting generated VAP clears ready before deleting live VAP", func(t *testing.T) {
 		t.Parallel()
 		vpol, observedVAP, observedBinding := newFixtures(t)
@@ -546,8 +576,10 @@ func TestHandleVAPGeneration_BindingFailureAfterVAPUpdateClearsReady(t *testing.
 		disabled.Spec.AutogenConfiguration.ValidatingAdmissionPolicy.Enabled = ptr.To(false)
 
 		c, kubeClient, kyvernoClient := newVAPTestController(t, disabled, observedVAP, observedBinding)
+		var vapDeleteCalled bool
 		var readyWhenVAPDeleted bool
 		kubeClient.PrependReactor("delete", "validatingadmissionpolicies", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			vapDeleteCalled = true
 			cur, getErr := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
 			require.NoError(t, getErr)
 			readyWhenVAPDeleted = cur.Status.ConditionStatus.IsReady()
@@ -555,6 +587,7 @@ func TestHandleVAPGeneration_BindingFailureAfterVAPUpdateClearsReady(t *testing.
 		})
 
 		require.NoError(t, c.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(disabled)))
+		require.True(t, vapDeleteCalled, "expected ValidatingAdmissionPolicy delete reactor to run")
 		assert.False(t, readyWhenVAPDeleted, "readiness must be cleared before deleting the live VAP")
 
 		reverted, getErr := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
