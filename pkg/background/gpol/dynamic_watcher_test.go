@@ -2691,4 +2691,53 @@ func TestDownstreamUpToDate(t *testing.T) {
 		assert.False(t, downstreamUpToDate(false, newResource, downstream, matchingHash))
 		assert.False(t, downstreamUpToDate(true, newResource, downstream, matchingHash))
 	})
+
+	t.Run("SSA with stale cachedHash and matching owned subset skips write", func(t *testing.T) {
+		newResource := baseObj(nil)
+		newResource.SetAnnotations(map[string]string{
+			"kyverno.io/owned": "yes",
+		})
+		downstream := baseObj(nil)
+		downstream.SetAnnotations(map[string]string{
+			"kyverno.io/owned":    "yes",
+			"example.com/foreign": "keep-me",
+		})
+		downstream.SetManagedFields([]metav1.ManagedFieldsEntry{
+			{
+				Manager:     "kyverno-generate",
+				Operation:   metav1.ManagedFieldsOperationApply,
+				Subresource: "",
+				FieldsType:  "FieldsV1",
+				FieldsV1: &metav1.FieldsV1{
+					Raw: []byte(`{"f:metadata":{"f:annotations":{"f:kyverno.io/owned":{}}}}`),
+				},
+			},
+		})
+		assert.True(t, downstreamUpToDate(true, newResource, downstream, "stale-cached-hash"))
+	})
+
+	t.Run("SSA with stale cachedHash and differing content requires write", func(t *testing.T) {
+		newResource := baseObj(nil)
+		newResource.SetAnnotations(map[string]string{
+			"kyverno.io/owned": "yes",
+		})
+		downstream := baseObj(nil)
+		require.NoError(t, unstructured.SetNestedField(downstream.Object, "tampered", "data", "version"))
+		downstream.SetAnnotations(map[string]string{
+			"kyverno.io/owned":    "yes",
+			"example.com/foreign": "keep-me",
+		})
+		downstream.SetManagedFields([]metav1.ManagedFieldsEntry{
+			{
+				Manager:     "kyverno-generate",
+				Operation:   metav1.ManagedFieldsOperationApply,
+				Subresource: "",
+				FieldsType:  "FieldsV1",
+				FieldsV1: &metav1.FieldsV1{
+					Raw: []byte(`{"f:metadata":{"f:annotations":{"f:kyverno.io/owned":{}}}}`),
+				},
+			},
+		})
+		assert.False(t, downstreamUpToDate(true, newResource, downstream, "stale-cached-hash"))
+	})
 }
