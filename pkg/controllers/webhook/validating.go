@@ -50,6 +50,7 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 	// process fine grained policies
 	if len(fineGrained) != 0 {
 		var fineGrainedIgnoreList, fineGrainedFailList []admissionregistrationv1.ValidatingWebhook
+		usedWebhookNames := sets.New[string]()
 		for _, policy := range fineGrained {
 			p := extractGenericPolicy(policy)
 			webhook := admissionregistrationv1.ValidatingWebhook{
@@ -163,7 +164,7 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 			}
 			if p.GetFailurePolicy(toggle.FromContext(context.TODO()).ForceFailurePolicyIgnore()) == admissionregistrationv1.Ignore {
 				webhook.FailurePolicy = ptr.To(admissionregistrationv1.Ignore)
-				webhook.Name = generateName(name+"-ignore-finegrained", p)
+				webhook.Name = uniqueName(generateName(name+"-ignore-finegrained", p), usedWebhookNames)
 				webhook.ClientConfig = newClientConfig(server, servicePort, caBundle, path.Join(queryPath, p.GetName()))
 				webhook.NamespaceSelector = resolveNamespaceSelector(p, cfg)
 				webhook.ObjectSelector = mergeLabelSelectors(
@@ -173,7 +174,7 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 				fineGrainedIgnoreList = append(fineGrainedIgnoreList, webhook)
 			} else {
 				webhook.FailurePolicy = ptr.To(admissionregistrationv1.Fail)
-				webhook.Name = generateName(name+"-fail-finegrained", p)
+				webhook.Name = uniqueName(generateName(name+"-fail-finegrained", p), usedWebhookNames)
 				webhook.ClientConfig = newClientConfig(server, servicePort, caBundle, path.Join(queryPath, p.GetName()))
 				webhook.NamespaceSelector = resolveNamespaceSelector(p, cfg)
 				webhook.ObjectSelector = mergeLabelSelectors(
@@ -510,4 +511,23 @@ func generateName(name string, policy policiesv1beta1.GenericPolicy) string {
 	suffix := hex.EncodeToString(sum[:])[:16]
 	base := strings.TrimRight(full[:maxWebhookNameLength-len(suffix)-1], "-.")
 	return base + "-" + suffix
+}
+
+// uniqueName returns name, or a deterministic variant of it, that is not in used, and records the
+// result. A shortened name is a valid policy name too, so a policy can be named to equal another
+// policy's shortened webhook name; the policies are processed in sorted order, so the policy that
+// comes second always gets the variant.
+func uniqueName(name string, used sets.Set[string]) string {
+	candidate := name
+	for i := 1; used.Has(candidate); i++ {
+		sum := sha256.Sum256([]byte(fmt.Sprintf("%s#%d", name, i)))
+		suffix := hex.EncodeToString(sum[:])[:16]
+		stem := name
+		if len(stem) > maxWebhookNameLength-len(suffix)-1 {
+			stem = stem[:maxWebhookNameLength-len(suffix)-1]
+		}
+		candidate = strings.TrimRight(stem, "-.") + "-" + suffix
+	}
+	used.Insert(candidate)
+	return candidate
 }

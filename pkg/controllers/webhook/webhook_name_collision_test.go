@@ -54,6 +54,54 @@ func TestBuildWebhookRules_FineGrainedNamespacedNamesDoNotCollide(t *testing.T) 
 	}
 }
 
+// TestBuildWebhookRules_ShortenedNameCannotBeClaimedByAnotherPolicy: a shortened name is itself a
+// valid policy name, so a policy can be named to equal another policy's shortened webhook name.
+// The API server would reject the duplicate, so the second must get a different name.
+func TestBuildWebhookRules_ShortenedNameCannotBeClaimedByAnotherPolicy(t *testing.T) {
+	nvpol := func(namespace, name string) engineapi.GenericPolicy {
+		return engineapi.NewNamespacedValidatingPolicy(&policiesv1beta1.NamespacedValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
+			Spec: policiesv1beta1.ValidatingPolicySpec{
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					MatchPolicy: ptr.To(admissionregistrationv1.Exact),
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+							Rule: admissionregistrationv1.Rule{
+								APIGroups:   []string{""},
+								APIVersions: []string{"v1"},
+								Resources:   []string{"pods"},
+							},
+						},
+					}},
+				},
+			},
+		})
+	}
+	base := config.NamespacedValidatingPolicyWebhookName + "-fail-finegrained"
+	long := nvpol("ns", strings.Repeat("p", 250))
+	shortened := generateName(base, extractGenericPolicy(long))
+	require.LessOrEqual(t, len(shortened), maxWebhookNameLength)
+	require.Less(t, len(shortened), len(base)+len("-ns.")+250, "the name must have been shortened")
+	// the second policy's own name is the tail of the shortened webhook name, so its unchanged
+	// webhook name equals the shortened one
+	claimant := nvpol("ns", strings.TrimPrefix(shortened, base+"-ns."))
+	require.Equal(t, shortened, generateName(base, extractGenericPolicy(claimant)))
+
+	webhooks := buildWebhookRules(
+		config.NewDefaultConfiguration(false),
+		"", config.NamespacedValidatingPolicyWebhookName, "/nvpol", 0, nil,
+		[]engineapi.GenericPolicy{long, claimant},
+		NewExpressionCache(),
+	)
+	require.Len(t, webhooks, 2)
+	assert.NotEqual(t, webhooks[0].Name, webhooks[1].Name)
+	for i, w := range webhooks {
+		assert.LessOrEqual(t, len(w.Name), maxWebhookNameLength)
+		assert.Empty(t, validation.IsFullyQualifiedName(field.NewPath("webhooks").Index(i).Child("name"), w.Name))
+	}
+}
+
 // TestGenerateName_Bounds covers the longest valid inputs: a 63 character namespace and a policy
 // name sized so the joined name is exactly at, and one past, the 253 character API server limit.
 func TestGenerateName_Bounds(t *testing.T) {
