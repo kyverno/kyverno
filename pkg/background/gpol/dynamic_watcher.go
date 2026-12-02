@@ -15,6 +15,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	reportutils "github.com/kyverno/kyverno/pkg/utils/report"
 	restmapperutils "github.com/kyverno/kyverno/pkg/utils/restmapper"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -964,11 +965,8 @@ func (wm *WatchManager) syncSourceDownstreams(watcher *watcher, obj *unstructure
 		// has no resourceVersion, which used to leave every CRD downstream unsynced.
 		newResource.SetResourceVersion(downstream.GetResourceVersion())
 		newResource.SetOwnerReferences(downstreamOwnerReferences(obj, &downstream))
-		// Skip the write when the downstream already holds exactly this content. A
-		// clone cycle (A->B->A) otherwise re-emits a Modified event on every hop and
-		// never converges. For SSA downstreams the stored hash may differ (other
-		// managers' fields), so a mismatch simply proceeds exactly as today.
-		if reportutils.CalculateResourceHash(*newResource) == cached.Hash {
+		// Skip the write when the downstream already holds the desired state.
+		if downstreamUpToDate(cached.ServerSideApply, newResource, &downstream, cached.Hash) {
 			wm.log.V(4).Info("downstream resource already up to date, skipping write", "name", downstream.GetName(), "namespace", downstream.GetNamespace())
 			continue
 		}
@@ -1066,6 +1064,21 @@ func downstreamOwnerReferences(source, downstream *unstructured.Unstructured) []
 		}
 	}
 	return refs
+}
+
+// downstreamUpToDate reports whether a downstream already matches the desired
+// state and its write can be skipped to avoid clone-cycle churn. The content
+// hash must always match; on the non-SSA path the owner references must also
+// match so a source owner-reference-only change still propagates, whereas SSA
+// stays hash-only because the apply reconciles managed fields itself.
+func downstreamUpToDate(serverSideApply bool, newResource, downstream *unstructured.Unstructured, cachedHash string) bool {
+	if reportutils.CalculateResourceHash(*newResource) != cachedHash {
+		return false
+	}
+	if serverSideApply {
+		return true
+	}
+	return equality.Semantic.DeepEqual(newResource.GetOwnerReferences(), downstream.GetOwnerReferences())
 }
 
 // propagateToDownstream writes a changed source's content to one of its downstreams. A policy
