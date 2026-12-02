@@ -13,6 +13,7 @@ import (
 	policiesv1beta1listers "github.com/kyverno/kyverno/pkg/client/listers/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/kyverno/kyverno/pkg/controllers"
+	"github.com/kyverno/kyverno/pkg/controllers/webhook"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	"github.com/kyverno/kyverno/pkg/event"
 	"github.com/kyverno/kyverno/pkg/logging"
@@ -65,8 +66,9 @@ type controller struct {
 	// queue
 	queue workqueue.TypedRateLimitingInterface[any]
 
-	eventGen event.Interface
-	checker  checker.AuthChecker
+	eventGen      event.Interface
+	checker       checker.AuthChecker
+	stateRecorder webhook.StateRecorder
 
 	// polexEnabled and exceptionNamespace mirror the runtime PolicyException gates
 	// (--enablePolicyException / --exceptionNamespace) so generated VAP/MAP resources
@@ -94,6 +96,7 @@ func NewController(
 	mapbindingAlphaInformer admissionregistrationv1alpha1informers.MutatingAdmissionPolicyBindingInformer,
 	eventGen event.Interface,
 	checker checker.AuthChecker,
+	stateRecorder webhook.StateRecorder,
 	polexEnabled bool,
 	exceptionNamespace string,
 ) controllers.Controller {
@@ -113,6 +116,7 @@ func NewController(
 		queue:           queue,
 		eventGen:        eventGen,
 		checker:         checker,
+		stateRecorder:   stateRecorder,
 
 		polexEnabled:       polexEnabled,
 		exceptionNamespace: exceptionNamespace,
@@ -264,8 +268,12 @@ func (c *controller) updatePolicyStatus(ctx context.Context, policy engineapi.Ge
 		return c.updateValidatingPolicyStatus(ctx, vpol, generated, msg, false, "")
 	} else if mpol := policy.AsMutatingPolicy(); mpol != nil {
 		latest := mpol.DeepCopy()
+		wasGenerated := latest.Status.Generated
 		latest.Status.Generated = generated
 		latest.Status.GetConditionStatus().Message = msg
+		if c.stateRecorder != nil && (generated || wasGenerated) {
+			c.stateRecorder.Unrecord(webhook.BuildRecorderKey(webhook.MutatingPolicyType, mpol.GetName(), ""))
+		}
 
 		new, err := c.kyvernoClient.PoliciesV1beta1().MutatingPolicies().UpdateStatus(ctx, latest, metav1.UpdateOptions{})
 		if err != nil {
@@ -306,6 +314,14 @@ func (c *controller) updateValidatingPolicyStatus(
 		latest.Status.ConditionStatus.SetReadyByCondition(policiesv1beta1.PolicyConditionTypeWebhookConfigured, metav1.ConditionFalse, "Policy is not configured in the webhook.")
 		ready := false
 		latest.Status.ConditionStatus.Ready = &ready
+	}
+
+	// Invalidate any cached webhook readiness entry whenever enforcement is delegated to a
+	// generated VAP or handed back to Kyverno's webhook, so policystatus cannot flip
+	// WebhookConfigured=True from a stale recorder entry before the webhook controller has
+	// stored the restored ValidatingWebhookConfiguration.
+	if c.stateRecorder != nil && (generated || wasGenerated) {
+		c.stateRecorder.Unrecord(webhook.BuildRecorderKey(webhook.ValidatingPolicyType, vpol.GetName(), ""))
 	}
 
 	if datautils.DeepEqual(vpol.Status, latest.Status) {

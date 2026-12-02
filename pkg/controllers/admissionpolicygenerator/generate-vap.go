@@ -174,15 +174,40 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 		vapSpecUpdated = !datautils.DeepEqual(observedVAP.Spec, resultVAP.Spec)
 	}
 
+	invalidateReadyOnBindingError := func(bindingErr error) error {
+		if pol.GetStatus().Generated {
+			var condMsg string
+			switch {
+			case vapSpecUpdated:
+				condMsg = fmt.Sprintf("Generated ValidatingAdmissionPolicy %q spec was updated and has not yet been observed by the API server.", vapName)
+			case resultVAP == nil || resultVAP.DeletionTimestamp != nil:
+				condMsg = fmt.Sprintf("Generated ValidatingAdmissionPolicy %q is not yet available.", vapName)
+			case resultVAP.Status.ObservedGeneration <= 0 || resultVAP.Status.ObservedGeneration < resultVAP.Generation:
+				condMsg = fmt.Sprintf(
+					"Generated ValidatingAdmissionPolicy %q has not yet been observed by the API server (observedGeneration=%d, generation=%d).",
+					vapName,
+					resultVAP.Status.ObservedGeneration,
+					resultVAP.Generation,
+				)
+			default:
+				condMsg = fmt.Sprintf("Generated ValidatingAdmissionPolicyBinding %q failed to reconcile: %v", vapBindingName, bindingErr)
+			}
+			if statusErr := c.updateValidatingPolicyStatus(ctx, pol, true, "", false, condMsg); statusErr != nil {
+				return errors.Join(bindingErr, statusErr)
+			}
+		}
+		return bindingErr
+	}
+
 	var resultBinding *admissionregistrationv1.ValidatingAdmissionPolicyBinding
 	if observedVAPbinding.ResourceVersion == "" {
 		err := admissionpolicy.BuildValidatingAdmissionPolicyBinding(observedVAPbinding, policy)
 		if err != nil {
-			return fmt.Errorf("failed to build validatingadmissionpolicybinding %s: %v", observedVAPbinding.GetName(), err)
+			return invalidateReadyOnBindingError(fmt.Errorf("failed to build validatingadmissionpolicybinding %s: %v", observedVAPbinding.GetName(), err))
 		}
 		resultBinding, err = c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Create(ctx, observedVAPbinding, metav1.CreateOptions{})
 		if err != nil {
-			return fmt.Errorf("failed to create validatingadmissionpolicybinding %s: %v", observedVAPbinding.GetName(), err)
+			return invalidateReadyOnBindingError(fmt.Errorf("failed to create validatingadmissionpolicybinding %s: %v", observedVAPbinding.GetName(), err))
 		}
 	} else {
 		var err error
@@ -194,7 +219,7 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 				return admissionpolicy.BuildValidatingAdmissionPolicyBinding(observed, policy)
 			})
 		if err != nil {
-			return fmt.Errorf("failed to update validatingadmissionpolicybinding %s: %v", observedVAPbinding.GetName(), err)
+			return invalidateReadyOnBindingError(fmt.Errorf("failed to update validatingadmissionpolicybinding %s: %v", observedVAPbinding.GetName(), err))
 		}
 	}
 

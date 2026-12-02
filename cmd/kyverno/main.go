@@ -330,6 +330,7 @@ func createrLeaderControllers(
 			mapBindingAlphaInformer,
 			eventGenerator,
 			checker,
+			stateRecorder,
 			internal.PolicyExceptionEnabled(),
 			internal.ExceptionNamespace(),
 		)
