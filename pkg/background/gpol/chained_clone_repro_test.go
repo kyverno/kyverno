@@ -1078,6 +1078,10 @@ func TestChainedCloneSynchronization(t *testing.T) {
 					require.Less(t, len(client.events), 10, "the self-reference must converge within the drain cap (no feedback loop)")
 					require.Equal(t, string(seed.GetUID()), client.objects["seed/settings"].GetLabels()[common.GenerateSourceUIDLabel], "the source-uid tracking label must be unchanged")
 					require.Equal(t, kyverno.ValueKyvernoApp, client.objects["seed/settings"].GetLabels()[kyverno.LabelAppManagedBy], "the managed-by tracking label must be unchanged")
+					// Assert that every watcher write during drift correction carries the trusted v1 value
+					for _, wr := range client.writes {
+						require.Equal(t, "v1", wr.version, "every watcher write must carry the trusted v1 value, not the unauthorized v2")
+					}
 					client.writes = nil
 					wm.handleUpdate(client.objects["seed/settings"].DeepCopy(), gvr)
 					drain()
@@ -1117,6 +1121,10 @@ func TestChainedCloneSynchronization(t *testing.T) {
 					require.Equal(t, string(seed.GetUID()), client.objects["hub/settings"].GetLabels()[common.GenerateSourceUIDLabel], "the hub's source-uid tracking label must be unchanged")
 					require.Equal(t, string(hub.GetUID()), client.objects["seed/settings"].GetLabels()[common.GenerateSourceUIDLabel], "the seed's source-uid tracking label must be unchanged")
 					require.Equal(t, kyverno.ValueKyvernoApp, client.objects["seed/settings"].GetLabels()[kyverno.LabelAppManagedBy], "the managed-by tracking label must be unchanged")
+					// Assert that every watcher write during drift correction carries the trusted v1 value
+					for _, wr := range client.writes {
+						require.Equal(t, "v1", wr.version, "every watcher write must carry the trusted v1 value, not the unauthorized v2")
+					}
 					client.writes = nil
 					wm.handleUpdate(client.objects["hub/settings"].DeepCopy(), gvr)
 					wm.handleUpdate(client.objects["seed/settings"].DeepCopy(), gvr)
