@@ -2629,3 +2629,148 @@ func TestHandleUpdate_SourcePropagation_OwnerReferences(t *testing.T) {
 	assert.Equal(t, []metav1.OwnerReference{srcOwner}, src.GetOwnerReferences())
 	assert.Equal(t, map[string]interface{}{"foo": "YWZ0ZXIh"}, src.Object["data"])
 }
+
+// clonedConfigMap returns a ConfigMap clone of repro-src/ca the way it looks in namespace ns
+// after Kyverno generated it. Each clone carries its own trigger label, so a clone restored
+// with another clone's metadata is told apart by its labels as well as its namespace.
+func clonedConfigMap(ns string, uid types.UID, value string) *unstructured.Unstructured {
+	labels := map[string]string{
+		kyverno.LabelAppManagedBy:      kyverno.ValueKyvernoApp,
+		common.GenerateSourceUIDLabel:  "src-uid",
+		common.GeneratePolicyLabel:     "repro-clone",
+		common.GenerateTriggerUIDLabel: ns + "-uid",
+	}
+	u := makeUnstructured("100", "", "v1", "ConfigMap", "ca", ns, uid, labels)
+	u.Object["data"] = map[string]interface{}{"ca.crt": value}
+	return u
+}
+
+var cloneNamespaces = []string{"a-target", "b-target", "c-target"}
+
+// propagatedClones sets up three synchronized clones of repro-src/ca, updates the source to v2
+// and returns the watch manager after the update was propagated. Every write the mock client
+// receives is recorded in writes, as a copy taken at the time of the call.
+func propagatedClones(t *testing.T, serverSideApply bool) (*WatchManager, schema.GroupVersionResource, *MockClient, *[]*unstructured.Unstructured) {
+	t.Helper()
+	gvr := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
+	cache := map[types.UID]Resource{}
+	var listed []unstructured.Unstructured
+	for _, ns := range cloneNamespaces {
+		ds := clonedConfigMap(ns, types.UID(ns+"-clone-uid"), "v1")
+		listed = append(listed, *ds)
+		cache[ds.GetUID()] = Resource{
+			Name:            ds.GetName(),
+			Namespace:       ds.GetNamespace(),
+			Labels:          ds.GetLabels(),
+			Hash:            reportutils.CalculateResourceHash(*ds),
+			Data:            ds.DeepCopy(),
+			ServerSideApply: serverSideApply,
+		}
+	}
+	writes := &[]*unstructured.Unstructured{}
+	record := func(obj interface{}) {
+		if u, ok := obj.(*unstructured.Unstructured); ok {
+			*writes = append(*writes, u.DeepCopy())
+		}
+	}
+	mc := &MockClient{
+		listItems: listed,
+		updateFn:  record,
+		applyFn:   func(_ string, obj interface{}) { record(obj) },
+		createFn: func(_ context.Context, _, _, _ string, obj interface{}, _ bool) (*unstructured.Unstructured, error) {
+			record(obj)
+			return nil, nil
+		},
+	}
+	wm := &WatchManager{
+		log:             logging.WithName("test"),
+		client:          mc,
+		dynamicWatchers: map[schema.GroupVersionResource]*watcher{gvr: {metadataCache: cache}},
+	}
+
+	src := makeUnstructured("500", "", "v1", "ConfigMap", "ca", "repro-src", "src-uid", nil)
+	src.Object["data"] = map[string]interface{}{"ca.crt": "v2"}
+	wm.handleUpdate(src, gvr)
+
+	// precondition: the update reached every clone
+	var written []string
+	for _, w := range *writes {
+		written = append(written, w.GetNamespace())
+		value, _, _ := unstructured.NestedString(w.Object, "data", "ca.crt")
+		require.Equal(t, "v2", value, "%s gets the updated source content", w.GetNamespace())
+	}
+	require.ElementsMatch(t, cloneNamespaces, written, "the source update is propagated to every clone")
+
+	*writes = nil
+	mc.applied, mc.created, mc.updated = nil, nil, nil
+	return wm, gvr, mc, writes
+}
+
+// TestHandleUpdate_SourcePropagation_EveryDownstreamSelfHeals is the regression test for
+// https://github.com/kyverno/kyverno/issues/18487. After a source update is propagated to several
+// downstreams, each downstream's cache entry holds its own desired state, so a deleted downstream
+// is recreated in its own namespace and a modified one is reverted in place.
+func TestHandleUpdate_SourcePropagation_EveryDownstreamSelfHeals(t *testing.T) {
+	for _, serverSideApply := range []bool{false, true} {
+		t.Run(fmt.Sprintf("serverSideApply=%t", serverSideApply), func(t *testing.T) {
+			t.Run("each cache entry holds its own downstream", func(t *testing.T) {
+				wm, gvr, _, _ := propagatedClones(t, serverSideApply)
+				cache := wm.dynamicWatchers[gvr].metadataCache
+				for _, ns := range cloneNamespaces {
+					expected := clonedConfigMap(ns, "", "v2")
+					entry := cache[types.UID(ns+"-clone-uid")]
+					require.NotNil(t, entry.Data)
+					assert.Equal(t, ns, entry.Data.GetNamespace(), "the cached desired state of %s is its own", ns)
+					assert.Equal(t, expected.GetLabels(), entry.Data.GetLabels(), "the cached desired state of %s keeps its own labels", ns)
+					value, _, _ := unstructured.NestedString(entry.Data.Object, "data", "ca.crt")
+					assert.Equal(t, "v2", value)
+				}
+			})
+
+			t.Run("deleted clone is recreated in its own namespace", func(t *testing.T) {
+				wm, gvr, mc, writes := propagatedClones(t, serverSideApply)
+
+				wm.handleDelete(clonedConfigMap("a-target", "a-target-clone-uid", "v2"), gvr)
+
+				require.Len(t, *writes, 1, "the deleted clone is recreated")
+				recreated := (*writes)[0]
+				assert.Equal(t, "a-target", recreated.GetNamespace())
+				assert.Equal(t, "ca", recreated.GetName())
+				assert.Equal(t, "a-target-uid", recreated.GetLabels()[common.GenerateTriggerUIDLabel])
+				value, _, _ := unstructured.NestedString(recreated.Object, "data", "ca.crt")
+				assert.Equal(t, "v2", value)
+				if serverSideApply {
+					assert.Equal(t, []string{"ConfigMap/a-target/ca"}, mc.applied)
+					assert.Empty(t, mc.created)
+				} else {
+					assert.Equal(t, []string{"ConfigMap/a-target"}, mc.created)
+					assert.Empty(t, mc.applied)
+				}
+			})
+
+			t.Run("modified clone is reverted in place", func(t *testing.T) {
+				wm, gvr, mc, writes := propagatedClones(t, serverSideApply)
+
+				tampered := clonedConfigMap("b-target", "b-target-clone-uid", "tampered")
+				tampered.SetResourceVersion("900")
+				wm.handleUpdate(tampered, gvr)
+
+				require.Len(t, *writes, 1, "the modified clone is reverted")
+				reverted := (*writes)[0]
+				assert.Equal(t, "b-target", reverted.GetNamespace())
+				assert.Equal(t, "ca", reverted.GetName())
+				assert.Equal(t, "b-target-uid", reverted.GetLabels()[common.GenerateTriggerUIDLabel])
+				value, _, _ := unstructured.NestedString(reverted.Object, "data", "ca.crt")
+				assert.Equal(t, "v2", value)
+				if serverSideApply {
+					assert.Equal(t, []string{"ConfigMap/b-target/ca"}, mc.applied)
+					assert.Empty(t, mc.updated)
+				} else {
+					assert.Equal(t, []string{"ConfigMap/b-target"}, mc.updated)
+					assert.Empty(t, mc.applied)
+					assert.Equal(t, "900", reverted.GetResourceVersion(), "the revert carries the live resourceVersion")
+				}
+			})
+		})
+	}
+}
