@@ -77,8 +77,8 @@ github.com/AzureAD/microsoft-authentication-extensions-for-go/cache v0.1.1/go.mo
 github.com/AzureAD/microsoft-authentication-library-for-go v1.8.0 h1:Nljr4q1GRA/5vCrMONS+g4u4LRHNgOXVSh3O43J2CnI=
 github.com/AzureAD/microsoft-authentication-library-for-go v1.8.0/go.mod h1:Y33QHnf0FfdVewFFISOGe20mkZbxX4H839o955/PoeI=
 github.com/BurntSushi/toml v0.3.1/go.mod h1:xHWCNGjB5oqiDr8zfno3MHue2Ht5sIBksp03qcyfWMU=
-github.com/JimBugwadia/kyverno-api v0.0.0-20261202203410-530adcf5854f h1:sBEKIR6K6dlFclED7fIlT6wesdLO2eS8wVvyMus/WC8=
-github.com/JimBugwadia/kyverno-api v0.0.0-20261202203410-530adcf5854f/go.mod h1:NX2FGlNWUJSeis4/me9egO7rEPvRFQQdCkzRv0b8rmc=
+github.com/JimBugwadia/kyverno-api v0.0.0-20261202204711-2aa6fba46bad h1:BuBAfUmXRObCFC3WQIUCm7BnesNfPaEXaMP+1QhXu9U=
+github.com/JimBugwadia/kyverno-api v0.0.0-20261202204711-2aa6fba46bad/go.mod h1:NX2FGlNWUJSeis4/me9egO7rEPvRFQQdCkzRv0b8rmc=
 github.com/JimBugwadia/kyverno-authz v0.0.0-20261113234047-ffe25ad28c80 h1:UWhh0uvYFNP5kz+WBDdbn6G2o9U7PxXPCNF8KIsHxCM=
 github.com/JimBugwadia/kyverno-authz v0.0.0-20261113234047-ffe25ad28c80/go.mod h1:iwpXhAbLL6Y15ojW0HamS9uFqDlByub60zBraWuHPxg=
 github.com/JimBugwadia/kyverno-sdk v0.0.0-20261113233747-e156495a4e04 h1:fFYqenFNr94ZMclaCSqpXv17TTtd/eGWBlixKpG4mkA=
