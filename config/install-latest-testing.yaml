@@ -90553,11 +90553,6 @@ rules:
       - generatingpolicies
       - imagevalidatingpolicies
       - mutatingpolicies
-      - namespaceddeletingpolicies
-      - namespacedgeneratingpolicies
-      - namespacedimagevalidatingpolicies
-      - namespacedmutatingpolicies
-      - namespacedvalidatingpolicies
       - policyexceptions
       - validatingpolicies
     verbs:
