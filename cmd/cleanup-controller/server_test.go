@@ -170,6 +170,11 @@ func TestServerTtlValidatingWebhook(t *testing.T) {
 			wantWarningContain: "cleanup.kyverno.io/ttl label value cannot be parsed as any recognizable format",
 		},
 		{
+			name:               "null object returns unmarshal warning without panicking",
+			object:             []byte(`null`),
+			wantWarningContain: "unexpected end of JSON input",
+		},
+		{
 			name:               "invalid metadata shape returns unmarshal warning",
 			object:             []byte(`{"apiVersion":"v1","kind":"ConfigMap","metadata":{"labels":"not-a-map"}}`),
 			wantWarningContain: "cannot unmarshal string into Go struct field",

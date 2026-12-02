@@ -68,6 +68,11 @@ func TestValidate(t *testing.T) {
 			wantWarningContain: "cleanup.kyverno.io/ttl label value cannot be parsed as any recognizable format",
 		},
 		{
+			name:      "null object raw allows admission without panicking",
+			checker:   mockAuthChecker{allowed: true},
+			rawObject: []byte(`null`),
+		},
+		{
 			name:               "malformed object raw returns unmarshal warning without denying",
 			checker:            mockAuthChecker{allowed: true},
 			rawObject:          []byte(`{invalid-json`),
