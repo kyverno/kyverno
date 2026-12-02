@@ -159,7 +159,7 @@ func TestChainedCloneSynchronization(t *testing.T) {
 	previous := libs.LibraryContext
 	t.Cleanup(func() { libs.LibraryContext = previous })
 	for _, ssa := range []bool{false, true} {
-		for _, scenario := range []string{"single-hop-control", "two-hop-chain", "tamper-control", "deferred-accepted", "deferred-tampered", "deferred-invalidated", "deferred-removed", "no-op-convergence", "invalidated-entry", "invalidated-downstream", "list-error", "list-error-recovery", "list-error-retry", "list-error-retry-hub-hop", "sync-disabled-downstream", "aliased-clone-data", "downstream-metadata-preserved", "write-context-bounded", "no-cached-downstream", "owner-reference-only-change-cross-namespace"} {
+		for _, scenario := range []string{"single-hop-control", "two-hop-chain", "tamper-control", "deferred-accepted", "deferred-tampered", "deferred-invalidated", "deferred-removed", "no-op-convergence", "invalidated-entry", "invalidated-downstream", "list-error", "list-error-recovery", "list-error-retry", "list-error-retry-hub-hop", "sync-disabled-downstream", "aliased-clone-data", "downstream-metadata-preserved", "write-context-bounded", "no-cached-downstream", "owner-reference-only-change-cross-namespace", "live-drift-repaired"} {
 			t.Run(fmt.Sprintf("%s/ssa=%t", scenario, ssa), func(t *testing.T) {
 				ctx := context.Background()
 				gvr := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
@@ -571,6 +571,39 @@ func TestChainedCloneSynchronization(t *testing.T) {
 					deadline, ok := wc.Deadline()
 					require.True(t, ok, "the write context must carry a deadline (context.TODO() has none)")
 					require.Less(t, time.Until(deadline), 6*time.Second, "the write context deadline must be within the 5s bound")
+					t.Logf("hub=%s leaf=%s watcherWrites=%v", version("hub"), version("leaf"), client.writes)
+					return
+				}
+				// live-drift-repaired: converge the chain to v2, then tamper the leaf's
+				// live data DIRECTLY in client.objects (set data.version to "tampered",
+				// do NOT queue any watch event — this models a missed watch event).
+				// Re-deliver the hub's current accepted state via wm.handleUpdate, drain,
+				// and assert the leaf is repaired to v2 and a leaf write occurred.
+				if scenario == "live-drift-repaired" {
+					changed := seed.DeepCopy()
+					require.NoError(t, unstructured.SetNestedField(changed.Object, "v2", "data", "version"))
+					_, err = client.UpdateResource(ctx, "v1", "ConfigMap", changed.GetNamespace(), changed, false)
+					require.NoError(t, err)
+					drain()
+					require.Equal(t, "v2", version("hub"), "the first hop must succeed")
+					require.Equal(t, "v2", version("leaf"), "an accepted hub update must propagate to the second policy's clone")
+					// Tamper the leaf's live data directly (no watch event queued).
+					leafObj := client.objects["leaf/settings"]
+					require.NotNil(t, leafObj, "the leaf must exist after convergence")
+					require.NoError(t, unstructured.SetNestedField(leafObj.Object, "tampered", "data", "version"))
+					client.writes = nil // count only writes from the repair
+					// Re-deliver the hub's current accepted state.
+					wm.handleUpdate(client.objects["hub/settings"].DeepCopy(), gvr)
+					drain()
+					require.Equal(t, "v2", version("leaf"), "the leaf must be repaired to v2 after live drift is detected")
+					leafWrites := 0
+					for _, wr := range client.writes {
+						if strings.HasPrefix(wr.key, "leaf/") {
+							leafWrites++
+							require.Equal(t, "v2", wr.version, "the repair write must carry the trusted v2 value")
+						}
+					}
+					require.Greater(t, leafWrites, 0, "a leaf write must occur to repair the live drift")
 					t.Logf("hub=%s leaf=%s watcherWrites=%v", version("hub"), version("leaf"), client.writes)
 					return
 				}

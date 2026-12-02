@@ -2683,4 +2683,12 @@ func TestDownstreamUpToDate(t *testing.T) {
 		assert.False(t, downstreamUpToDate(false, newResource, downstream, "stale-hash"))
 		assert.False(t, downstreamUpToDate(true, newResource, downstream, "stale-hash"))
 	})
+
+	t.Run("live content differs from desired while cached hash matches requires write", func(t *testing.T) {
+		newResource := baseObj([]metav1.OwnerReference{ownerA})
+		downstream := baseObj([]metav1.OwnerReference{ownerA})
+		require.NoError(t, unstructured.SetNestedField(downstream.Object, "tampered", "data", "version"))
+		assert.False(t, downstreamUpToDate(false, newResource, downstream, matchingHash))
+		assert.False(t, downstreamUpToDate(true, newResource, downstream, matchingHash))
+	})
 }
