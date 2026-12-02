@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/cel-go/cel"
 	"github.com/google/cel-go/common/ast"
@@ -914,91 +915,127 @@ func TestOrValueCompat_LazyShortCircuitAndSemantics(t *testing.T) {
 		assert.Equal(t, "direct-eval", node.Eval(interpreter.EmptyActivation()).Value())
 		assert.Equal(t, int64(0), rhsEvalCalls.Load())
 
-		t.Run("resource error LHS preserves error and skips RHS", func(t *testing.T) {
-			rhsEvalCalls.Store(0)
-			resErr := types.WrapErr(ErrCostLimitExceeded)
-			n := &lazyOrValue{
-				id:  10,
-				lhs: interpreter.NewConstValue(11, resErr),
-				rhs: countingRHS,
-			}
-			out := n.Eval(interpreter.EmptyActivation())
-			assert.Equal(t, int64(0), rhsEvalCalls.Load())
-			require.True(t, types.IsError(out))
-			errVal, ok := out.(*types.Err)
-			require.True(t, ok)
-			assert.ErrorIs(t, errVal.Unwrap(), ErrCostLimitExceeded)
-		})
+		var nilOpt *types.Optional
+		var nilErr *types.Err
+		unk := types.NewUnknown(1, nil)
 
-		t.Run("types.Unknown LHS returns unknown and skips RHS", func(t *testing.T) {
-			rhsEvalCalls.Store(0)
-			unk := types.NewUnknown(1, nil)
-			n := &lazyOrValue{
-				id:  20,
-				lhs: interpreter.NewConstValue(21, unk),
-				rhs: countingRHS,
-			}
-			out := n.Eval(interpreter.EmptyActivation())
-			assert.Equal(t, int64(0), rhsEvalCalls.Load())
-			assert.Equal(t, unk, out)
-		})
+		cases := []struct {
+			name      string
+			lhsVal    ref.Val
+			wantCalls int64
+			wantErr   error
+			wantVal   ref.Val
+		}{
+			{
+				name:      "resource error LHS preserves error and skips RHS",
+				lhsVal:    types.WrapErr(ErrCostLimitExceeded),
+				wantCalls: 0,
+				wantErr:   ErrCostLimitExceeded,
+			},
+			{
+				name:      "context.Canceled Err LHS preserves error and skips RHS",
+				lhsVal:    types.WrapErr(context.Canceled),
+				wantCalls: 0,
+				wantErr:   context.Canceled,
+			},
+			{
+				name:      "context.DeadlineExceeded Err LHS preserves error and skips RHS",
+				lhsVal:    types.WrapErr(context.DeadlineExceeded),
+				wantCalls: 0,
+				wantErr:   context.DeadlineExceeded,
+			},
+			{
+				name:      "types.Unknown LHS returns unknown and skips RHS",
+				lhsVal:    unk,
+				wantCalls: 0,
+				wantVal:   unk,
+			},
+			{
+				name:      "ordinary error LHS evaluates counting RHS once",
+				lhsVal:    types.NewErr("no such key"),
+				wantCalls: 1,
+				wantVal:   types.String("fallback"),
+			},
+			{
+				name:      "typed-nil optional LHS evaluates counting RHS once",
+				lhsVal:    nilOpt,
+				wantCalls: 1,
+				wantVal:   types.String("fallback"),
+			},
+			{
+				name:      "typed-nil Err LHS evaluates counting RHS once without panicking",
+				lhsVal:    nilErr,
+				wantCalls: 1,
+				wantVal:   types.String("fallback"),
+			},
+		}
 
-		t.Run("ordinary error LHS evaluates counting RHS once", func(t *testing.T) {
-			rhsEvalCalls.Store(0)
-			n := &lazyOrValue{
-				id:  30,
-				lhs: interpreter.NewConstValue(31, types.NewErr("no such key")),
-				rhs: countingRHS,
-			}
-			out := n.Eval(interpreter.EmptyActivation())
-			assert.Equal(t, int64(1), rhsEvalCalls.Load())
-			assert.Equal(t, "fallback", out.Value())
-		})
-
-		t.Run("typed-nil optional LHS evaluates counting RHS once", func(t *testing.T) {
-			rhsEvalCalls.Store(0)
-			var nilOpt *types.Optional
-			n := &lazyOrValue{
-				id:  40,
-				lhs: interpreter.NewConstValue(41, nilOpt),
-				rhs: countingRHS,
-			}
-			out := n.Eval(interpreter.EmptyActivation())
-			assert.Equal(t, int64(1), rhsEvalCalls.Load())
-			assert.Equal(t, "fallback", out.Value())
-		})
-
-		t.Run("typed-nil Err LHS evaluates counting RHS once without panicking", func(t *testing.T) {
-			rhsEvalCalls.Store(0)
-			var nilErr *types.Err
-			n := &lazyOrValue{
-				id:  42,
-				lhs: interpreter.NewConstValue(43, nilErr),
-				rhs: countingRHS,
-			}
-			out := n.Eval(interpreter.EmptyActivation())
-			assert.Equal(t, int64(1), rhsEvalCalls.Load())
-			assert.Equal(t, "fallback", out.Value())
-		})
+		for idx, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				rhsEvalCalls.Store(0)
+				n := &lazyOrValue{
+					id:  int64(10 + idx*2),
+					lhs: interpreter.NewConstValue(int64(11+idx*2), tc.lhsVal),
+					rhs: countingRHS,
+				}
+				out := n.Eval(interpreter.EmptyActivation())
+				assert.Equal(t, tc.wantCalls, rhsEvalCalls.Load())
+				if tc.wantErr != nil {
+					require.True(t, types.IsError(out))
+					errVal, ok := out.(*types.Err)
+					require.True(t, ok)
+					assert.ErrorIs(t, errVal.Unwrap(), tc.wantErr)
+					return
+				}
+				assert.Equal(t, tc.wantVal, out)
+			})
+		}
 	})
 
-	t.Run("canceled context on LHS comprehension preserves cancellation and skips RHS probe", func(t *testing.T) {
+	t.Run("canceled or timed-out context on LHS comprehension preserves error and skips RHS probe", func(t *testing.T) {
 		compiledAST, compileErr := Compile(env, `lists.range(200).all(i, i >= 0).orValue(probe("fallback") == "x")`)
 		require.Nil(t, compileErr)
 		prog, err := NewProgram(env, compiledAST, cel.InterruptCheckFrequency(1))
 		require.NoError(t, err)
 
-		rhsCalls.Store(0)
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
+		ctxCases := []struct {
+			name    string
+			makeCtx func() (context.Context, context.CancelFunc)
+			wantErr error
+		}{
+			{
+				name: "context.Canceled",
+				makeCtx: func() (context.Context, context.CancelFunc) {
+					ctx, cancel := context.WithCancel(context.Background())
+					cancel()
+					return ctx, cancel
+				},
+				wantErr: context.Canceled,
+			},
+			{
+				name: "context.DeadlineExceeded",
+				makeCtx: func() (context.Context, context.CancelFunc) {
+					return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+				},
+				wantErr: context.DeadlineExceeded,
+			},
+		}
 
-		_, _, evalErr := prog.ContextEval(ctx, map[string]any{
-			"object":  map[string]any{},
-			"request": map[string]any{},
-		})
-		require.Error(t, evalErr)
-		assert.ErrorIs(t, evalErr, context.Canceled)
-		assert.Equal(t, int64(0), rhsCalls.Load())
+		for _, tc := range ctxCases {
+			t.Run(tc.name, func(t *testing.T) {
+				rhsCalls.Store(0)
+				ctx, cancel := tc.makeCtx()
+				defer cancel()
+
+				_, _, evalErr := prog.ContextEval(ctx, map[string]any{
+					"object":  map[string]any{},
+					"request": map[string]any{},
+				})
+				require.Error(t, evalErr)
+				assert.ErrorIs(t, evalErr, tc.wantErr)
+				assert.Equal(t, int64(0), rhsCalls.Load())
+			})
+		}
 	})
 }
 

@@ -1,6 +1,7 @@
 package compiler
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -435,6 +436,9 @@ func orValueCompatDecorator(i interpreter.InterpretableV2) (interpreter.Interpre
 		return i, nil
 	}
 	args := call.Args()
+	if len(args) != 2 {
+		return i, nil
+	}
 	return &lazyOrValue{
 		id:  call.ID(),
 		lhs: args[0],
@@ -463,7 +467,7 @@ func (e *lazyOrValue) Exec(frame *interpreter.ExecutionFrame) ref.Val {
 		// otherwise an expensive or canceled LHS would silently select the fallback.
 		// Type and presence errors, the idiom this macro exists for, keep the
 		// v0.27-compatible absorb-to-default behavior.
-		if v != nil && (IsResourceError(v) || errors.Is(v, interpreter.InterruptError{})) {
+		if v != nil && (IsResourceError(v) || errors.Is(v, interpreter.InterruptError{}) || errors.Is(v, context.Canceled) || errors.Is(v, context.DeadlineExceeded)) {
 			return v
 		}
 	default:
