@@ -224,12 +224,12 @@ func TestBuildResourceWebhookConfigurations_FoldMatchConditions(t *testing.T) {
 			}},
 		}
 	}
-	newController := func(policyName string, conditions []admissionregistrationv1.MatchCondition) *controller {
+	newController := func(t *testing.T, policyName string, failurePolicy *admissionregistrationv1.FailurePolicyType, conditions []admissionregistrationv1.MatchCondition) *controller {
 		return newResourceWebhookTestController(t, kubefake.NewClientset(), cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}),
 			[]any{&policiesv1beta1.ValidatingPolicy{
 				ObjectMeta: metav1.ObjectMeta{Name: policyName},
 				Spec: policiesv1beta1.ValidatingPolicySpec{
-					FailurePolicy:    ptr.To(admissionregistrationv1.Fail),
+					FailurePolicy:    failurePolicy,
 					MatchConstraints: matchConstraints(),
 					MatchConditions:  conditions,
 				},
@@ -237,7 +237,7 @@ func TestBuildResourceWebhookConfigurations_FoldMatchConditions(t *testing.T) {
 			[]any{&policiesv1beta1.MutatingPolicy{
 				ObjectMeta: metav1.ObjectMeta{Name: policyName},
 				Spec: policiesv1beta1.MutatingPolicySpec{
-					FailurePolicy:    ptr.To(admissionregistrationv1.Fail),
+					FailurePolicy:    failurePolicy,
 					MatchConstraints: matchConstraints(),
 					MatchConditions:  conditions,
 				},
@@ -252,34 +252,78 @@ func TestBuildResourceWebhookConfigurations_FoldMatchConditions(t *testing.T) {
 		assert.Contains(t, actual[0].Expression, conditions[1].Expression)
 	}
 
+	validatingConditions := func(cfg *admissionregistrationv1.ValidatingWebhookConfiguration, policyName string) []admissionregistrationv1.MatchCondition {
+		for _, webhook := range cfg.Webhooks {
+			if strings.Contains(webhook.Name, policyName) {
+				return webhook.MatchConditions
+			}
+		}
+		return nil
+	}
+	mutatingConditions := func(cfg *admissionregistrationv1.MutatingWebhookConfiguration, policyName string) []admissionregistrationv1.MatchCondition {
+		for _, webhook := range cfg.Webhooks {
+			if strings.Contains(webhook.Name, policyName) {
+				return webhook.MatchConditions
+			}
+		}
+		return nil
+	}
+
 	ctx := t.Context()
-	c := newController("fold-policy", conditions)
+	c := newController(t, "fold-policy", ptr.To(admissionregistrationv1.Fail), conditions)
 	vcfg, _, err := c.buildResourceValidatingWebhookConfigurationWithPolicies(ctx, c.configuration, []byte("ca"))
 	require.NoError(t, err)
 	mcfg, _, err := c.buildResourceMutatingWebhookConfigurationWithPolicies(ctx, c.configuration, []byte("ca"))
 	require.NoError(t, err)
 
-	var validating, mutating []admissionregistrationv1.MatchCondition
-	for _, webhook := range vcfg.Webhooks {
-		if strings.Contains(webhook.Name, "fold-policy") {
-			validating = webhook.MatchConditions
-		}
-	}
-	for _, webhook := range mcfg.Webhooks {
-		if strings.Contains(webhook.Name, "fold-policy") {
-			mutating = webhook.MatchConditions
-		}
-	}
+	validating := validatingConditions(vcfg, "fold-policy")
+	mutating := mutatingConditions(mcfg, "fold-policy")
 	require.NotNil(t, validating, "validating configuration must contain the policy webhook")
 	require.NotNil(t, mutating, "mutating configuration must contain the policy webhook")
 	assertFolded(t, validating)
 	assertFolded(t, mutating)
 
+	// The bootstrap exclusion is appended before folding, so even a policy at exactly the
+	// API server limit keeps the untouched exclusion in its reserved final slot. An Ignore
+	// webhook never receives the exclusion and passes its conditions through unchanged.
+	for _, tt := range []struct {
+		name          string
+		failurePolicy *admissionregistrationv1.FailurePolicyType
+	}{
+		{name: "fail", failurePolicy: ptr.To(admissionregistrationv1.Fail)},
+		{name: "unset"},
+		{name: "ignore", failurePolicy: ptr.To(admissionregistrationv1.Ignore)},
+	} {
+		t.Run("bootstrap-"+tt.name, func(t *testing.T) {
+			t.Parallel()
+			policyName := "bootstrap-" + tt.name
+			source := conditionsWithExpressions(maxMatchConditionsPerWebhook, podConditions())
+			bootstrap := newController(t, policyName, tt.failurePolicy, source)
+			bootstrap.excludeBootstrapResources = true
+			vcfg, _, err := bootstrap.buildResourceValidatingWebhookConfigurationWithPolicies(ctx, bootstrap.configuration, []byte("ca"))
+			require.NoError(t, err)
+			mcfg, _, err := bootstrap.buildResourceMutatingWebhookConfigurationWithPolicies(ctx, bootstrap.configuration, []byte("ca"))
+			require.NoError(t, err)
+			for _, actual := range [][]admissionregistrationv1.MatchCondition{
+				validatingConditions(vcfg, policyName),
+				mutatingConditions(mcfg, policyName),
+			} {
+				require.NotNil(t, actual, "both builders must contain the policy webhook")
+				if tt.failurePolicy != nil && *tt.failurePolicy == admissionregistrationv1.Ignore {
+					assert.Equal(t, source, actual)
+					continue
+				}
+				require.Len(t, actual, maxMatchConditionsPerWebhook)
+				assert.Equal(t, bootstrapExclusionMatchConditions(true)[0], actual[len(actual)-1])
+			}
+		})
+	}
+
 	// The fold reuses the chunk head's name, so duplicate names in the input can only be
 	// caught by the fold's compile check; the builders must surface that error.
 	duplicated := conditionsWithExpressions(maxMatchConditionsPerWebhook+1, podConditions())
 	duplicated[2].Name = duplicated[0].Name
-	dup := newController("fold-duplicate", duplicated)
+	dup := newController(t, "fold-duplicate", ptr.To(admissionregistrationv1.Fail), duplicated)
 	_, _, err = dup.buildResourceValidatingWebhookConfigurationWithPolicies(ctx, dup.configuration, []byte("ca"))
 	require.ErrorContains(t, err, "failed to fold match conditions for webhook")
 	_, _, err = dup.buildResourceMutatingWebhookConfigurationWithPolicies(ctx, dup.configuration, []byte("ca"))
