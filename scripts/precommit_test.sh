@@ -43,21 +43,17 @@ EOF
   chmod +x "${goimports_bin}"
 fi
 
-# Provide a lightweight golangci-lint shim if .tools/golangci-lint (v2) is absent.
-# System PATH runners may ship golangci-lint v1, which rejects Kyverno's v2 .golangci.yml.
-golangci_bin="${PRECOMMIT_TEST_GOLANGCI_LINT:-${repo_root}/.tools/golangci-lint}"
-if [[ ! -x "${golangci_bin}" ]] && command -v golangci-lint >/dev/null 2>&1 && [[ "${PRECOMMIT_TEST_FORCE_SHIMS:-0}" != "1" ]]; then
-  candidate_lint="$(command -v golangci-lint)"
-  if "${candidate_lint}" --version 2>/dev/null | grep -Eq 'version v?2\.'; then
-    golangci_bin="${candidate_lint}"
-  fi
-fi
-if [[ ! -x "${golangci_bin}" ]]; then
-  golangci_bin="${work}/bin/golangci-lint-shim"
-  mkdir -p "${work}/bin"
-  cat <<'EOF' > "${golangci_bin}"
+# Create an offline golangci-lint shim that also records invocations when
+# PRECOMMIT_TEST_LINT_LOG is set so tests can assert --new-from-rev arguments
+# deterministically even when a real golangci-lint binary is installed.
+mkdir -p "${work}/bin"
+lint_shim_bin="${work}/bin/golangci-lint-shim"
+cat <<'EOF' > "${lint_shim_bin}"
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ -n "${PRECOMMIT_TEST_LINT_LOG:-}" ]]; then
+  printf '%s: %s\n' "$(pwd -P)" "$*" >> "${PRECOMMIT_TEST_LINT_LOG}"
+fi
 pkgs=()
 for arg in "$@"; do
   case "$arg" in
@@ -73,7 +69,19 @@ for pkg in "${pkgs[@]}"; do
   fi
 done
 EOF
-  chmod +x "${golangci_bin}"
+chmod +x "${lint_shim_bin}"
+
+# Use real .tools/golangci-lint (v2) when available unless offline shims are forced;
+# system PATH runners may ship golangci-lint v1, which rejects Kyverno's v2 .golangci.yml.
+golangci_bin="${PRECOMMIT_TEST_GOLANGCI_LINT:-${repo_root}/.tools/golangci-lint}"
+if [[ ! -x "${golangci_bin}" ]] && command -v golangci-lint >/dev/null 2>&1 && [[ "${PRECOMMIT_TEST_FORCE_SHIMS:-0}" != "1" ]]; then
+  candidate_lint="$(command -v golangci-lint)"
+  if "${candidate_lint}" --version 2>/dev/null | grep -Eq 'version v?2\.'; then
+    golangci_bin="${candidate_lint}"
+  fi
+fi
+if [[ ! -x "${golangci_bin}" ]]; then
+  golangci_bin="${lint_shim_bin}"
 fi
 
 # init_repo <dir> initializes a clean minimal Go module git repo with origin/main.
@@ -316,11 +324,11 @@ expect_fail "untidy go.mod fails go mod tidy -diff" "go.mod or go.sum is not tid
 # 7b. PRECOMMIT_MOD_TIDY=0 skips go mod tidy -diff, and Makefile forwards precommit env vars.
 run_precommit "${repo_mod}" PRECOMMIT_MOD_TIDY=0
 expect_ok "PRECOMMIT_MOD_TIDY=0 skips go mod tidy -diff"
-make_dry="$(make -n -C "${repo_root}" precommit GOIMPORTS="${goimports_bin}" PRECOMMIT_MOD_TIDY=0 PRECOMMIT_HOOK=1 GOLANGCI_CONFIG=.golangci.yml)"
-if [[ "${make_dry}" == *'PRECOMMIT_MOD_TIDY="0"'* && "${make_dry}" == *'PRECOMMIT_HOOK="1"'* ]]; then
-  pass "Makefile precommit recipe forwards PRECOMMIT_MOD_TIDY and PRECOMMIT_HOOK"
+make_dry="$(make -n -C "${repo_root}" precommit GOIMPORTS="${goimports_bin}" GOLANGCI_LINT="${work}/missing-golangci-lint" PRECOMMIT_LINT=TRUE PRECOMMIT_MOD_TIDY=0 PRECOMMIT_HOOK=1 GOLANGCI_CONFIG=.golangci.yml)"
+if [[ "${make_dry}" == *'PRECOMMIT_MOD_TIDY="0"'* && "${make_dry}" == *'PRECOMMIT_HOOK="1"'* && "${make_dry}" == *'golangci-lint'* ]]; then
+  pass "Makefile precommit recipe forwards env vars and honors uppercase PRECOMMIT_LINT=TRUE"
 else
-  fail "Makefile precommit recipe did not forward expected variables: ${make_dry}"
+  fail "Makefile precommit recipe did not forward expected variables or lint prerequisite: ${make_dry}"
 fi
 
 # 8. Fork layout: stale origin/main vs up-to-date upstream/main picks upstream/main.
@@ -471,6 +479,38 @@ run_precommit "${repo_nested}"
 expect_ok "clean nested module under hack/ passes"
 run_precommit "${repo_nested}" PRECOMMIT_LINT=1
 expect_ok "PRECOMMIT_LINT=1 passes on clean nested module under hack/"
+
+# 12b. Verify --new-from-rev arguments passed to golangci-lint for root, nested, and hook runs.
+lint_log="${work}/lint_invocations.log"
+: > "${lint_log}"
+fork_mb="$(cd "${repo_fork}" && git merge-base HEAD upstream/main)"
+run_precommit "${repo_fork}" PRECOMMIT_LINT=1 GOLANGCI_LINT="${lint_shim_bin}" PRECOMMIT_TEST_LINT_LOG="${lint_log}"
+expect_ok "recorded root PRECOMMIT_LINT=1 invocation"
+if grep -Fq -- "--new-from-rev=${fork_mb}" "${lint_log}"; then
+  pass "root PRECOMMIT_LINT=1 passes selected merge-base to --new-from-rev"
+else
+  fail "root PRECOMMIT_LINT=1 missing --new-from-rev=${fork_mb}: $(cat "${lint_log}")"
+fi
+
+: > "${lint_log}"
+nested_mb="$(cd "${repo_nested}" && git merge-base HEAD origin/main)"
+run_precommit "${repo_nested}" PRECOMMIT_LINT=1 GOLANGCI_LINT="${lint_shim_bin}" PRECOMMIT_TEST_LINT_LOG="${lint_log}"
+expect_ok "recorded nested module PRECOMMIT_LINT=1 invocation"
+if grep -Fq -- "hack/subtool:" "${lint_log}" && grep -Fq -- "--new-from-rev=${nested_mb}" "${lint_log}"; then
+  pass "nested PRECOMMIT_LINT=1 passes selected merge-base to --new-from-rev"
+else
+  fail "nested PRECOMMIT_LINT=1 missing hack/subtool or --new-from-rev=${nested_mb}: $(cat "${lint_log}")"
+fi
+
+: > "${lint_log}"
+hook_head="$(cd "${repo_hook}" && git rev-parse HEAD)"
+run_precommit "${repo_hook}" PRECOMMIT_HOOK=1 PRECOMMIT_LINT=1 GOLANGCI_LINT="${lint_shim_bin}" PRECOMMIT_TEST_LINT_LOG="${lint_log}"
+expect_ok "recorded PRECOMMIT_HOOK=1 PRECOMMIT_LINT=1 invocation"
+if grep -Fq -- "--new-from-rev=${hook_head}" "${lint_log}"; then
+  pass "PRECOMMIT_HOOK=1 PRECOMMIT_LINT=1 passes HEAD revision to --new-from-rev"
+else
+  fail "hook PRECOMMIT_LINT=1 missing --new-from-rev=${hook_head}: $(cat "${lint_log}")"
+fi
 
 cat <<'EOF' > "${repo_nested}/hack/subtool/with_init.go"
 package main
