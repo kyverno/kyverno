@@ -1,0 +1,28 @@
+apiVersion: policies.kyverno.io/v1
+kind: PolicyException
+metadata:
+  name: test-exception-unknown-field
+spec:
+  unknownField: invalid
+  policyRefs:
+  - name: check-deployment-labels
+    kind: ValidatingPolicy
+  matchConditions:
+  - name: check-namespace
+    expression: "object.metadata.namespace == 'test-ns'"
+---
+apiVersion: policies.kyverno.io/v1alpha1
+kind: AuthorizingPolicy
+metadata:
+  name: owner-writes
+spec:
+  matchResources:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        resources: ["configmaps"]
+        verbs: ["*"]
+  rules:
+    - name: owner-writes
+      effect: Allow
+      expression: "object.metadata.labels.owner == request.user"
