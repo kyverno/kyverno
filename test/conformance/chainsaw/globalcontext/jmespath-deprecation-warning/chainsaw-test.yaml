@@ -14,6 +14,7 @@ spec:
               kubectl delete -f jmespath-v2beta1.yaml --ignore-not-found
               kubectl apply -f jmespath-v2beta1.yaml
             check:
+              ($error == null): true
               (contains($stderr, 'spec.projections[0].jmesPath is deprecated and planned for removal in 1.24')): true
       finally:
         - script:
@@ -26,6 +27,7 @@ spec:
               kubectl delete -f jmespath-v2.yaml --ignore-not-found
               kubectl apply -f jmespath-v2.yaml
             check:
+              ($error == null): true
               (contains($stderr, 'spec.projections[0].jmesPath is deprecated and planned for removal in 1.24')): true
       finally:
         - script:

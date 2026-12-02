@@ -44,6 +44,12 @@ func Validate(ctx context.Context, logger logr.Logger, gctx *kyvernov2beta1.Glob
 	}
 
 	if version == DenyVersion {
+		// The apiserver prunes jmesPath from v2alpha1 requests before admission; reject it here too if it ever arrives.
+		for i, p := range gctx.Spec.Projections {
+			if p.JMESPath != "" && p.Expression == "" {
+				errs = append(errs, field.Required(path.Index(i).Child("expression"), "A projection entry requires an expression"))
+			}
+		}
 		// v2alpha1 has no jmesPath, so a projection without expression needs only expression.
 		// v2beta1's "neither field set" error is the Required error on the projection itself
 		// (spec.projections[i]), not on a child field.

@@ -189,3 +189,38 @@ func Test_Validate_V2alpha1MissingExpressionMessage(t *testing.T) {
 	assert.Assert(t, strings.Contains(err.Error(), "spec.projections[0].expression: Required value: A projection entry requires an expression"), err)
 	assert.Assert(t, !strings.Contains(err.Error(), "jmesPath"), err)
 }
+
+const validSpecEntry = `{"apiVersion":"kyverno.io/%s","kind":"GlobalContextEntry","metadata":{"name":"gce-valid"},"spec":{"apiCall":{"service":{"url":"https://svc.kyverno/example","caBundle":"x"},"refreshInterval":"10m"},"projections":[{"name":"count",%s}]}}`
+
+// With a valid resource config and projection name, an invalid CEL expression is the only problem:
+// it denies v2alpha1 and is a warning naming the expression field on v2beta1 and v2.
+func Test_Validate_InvalidCELOnly(t *testing.T) {
+	for version, wantErr := range map[string]bool{"v2alpha1": true, "v2beta1": false, "v2": false} {
+		t.Run(version, func(t *testing.T) {
+			gctx, err := admissionutils.UnmarshalGlobalContextEntry([]byte(fmt.Sprintf(validSpecEntry, version, `"expression":"object.items.sizee()"`)))
+			assert.NilError(t, err)
+			assert.Equal(t, len(gctx.Validate()), 0)
+			warnings, err := Validate(context.Background(), logging.GlobalLogger(), gctx, version)
+			assert.Equal(t, err != nil, wantErr)
+			if wantErr {
+				return
+			}
+			assert.Equal(t, len(warnings), 1)
+			assert.Assert(t, strings.Contains(warnings[0], "spec.projections[0].expression"), warnings[0])
+		})
+	}
+}
+
+// A raw v2alpha1 payload that still carries jmesPath is denied like the apply path; v2beta1 only warns.
+func Test_Validate_V2alpha1RejectsJMESPath(t *testing.T) {
+	gctx, err := admissionutils.UnmarshalGlobalContextEntry([]byte(fmt.Sprintf(validSpecEntry, "v2alpha1", `"jmesPath":"items | length(@)"`)))
+	assert.NilError(t, err)
+	_, err = Validate(context.Background(), logging.GlobalLogger(), gctx, "v2alpha1")
+	assert.Assert(t, err != nil)
+	assert.Assert(t, strings.Contains(err.Error(), "spec.projections[0].expression: Required value: A projection entry requires an expression"), err)
+
+	gctx, err = admissionutils.UnmarshalGlobalContextEntry([]byte(fmt.Sprintf(validSpecEntry, "v2beta1", `"jmesPath":"items | length(@)"`)))
+	assert.NilError(t, err)
+	_, err = Validate(context.Background(), logging.GlobalLogger(), gctx, "v2beta1")
+	assert.NilError(t, err)
+}
