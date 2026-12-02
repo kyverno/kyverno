@@ -101,7 +101,7 @@ func (r Runtime) PrefetchImageSignatures(images []string, attestors []v1beta1.At
 	}
 	ctx := f.requestContext()
 	seen := make(map[string]struct{}, len(images))
-	sem := make(chan struct{}, concurrency)
+sem := make(chan struct{}, min(concurrency, len(images)))
 	var wg sync.WaitGroup
 	for _, image := range images {
 		if _, dup := seen[image]; dup {
