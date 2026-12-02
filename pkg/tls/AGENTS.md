@@ -5,12 +5,14 @@ Creates and renews the self-signed CA and serving certificates (`renewer.go`). `
 
 ## CA rotation invariants
 
-- A CA renewal normally reuses the CA private key, so the new CA also verifies certificates signed under the old one.
-  The old CA certificate is dropped from the bundle at renewal.
-- When the requested key algorithm differs from the CA key, a new key is generated. The old CA must then stay in the
-  bundle until it really expires, because only it verifies the current serving certificate.
-- For such a change, the CA becomes due at least three renewal intervals before it expires, and the serving
-  certificate is re-signed two intervals before it stops verifying. The gap lets the new bundle reach the webhook
-  configurations before the API server sees a certificate signed by the new CA.
-- A serving certificate that becomes due before the CA does gets a key of the requested algorithm, signed by the old
-  CA key. This is a valid chain.
+Webhook configurations receive the CA bundle asynchronously, so the serving certificate must always verify against
+the bundle they already hold.
+
+- A due CA renewal reuses the CA private key, even if a different algorithm is requested, so the new CA also
+  verifies certificates signed under the old one. The old CA certificate is dropped from the bundle.
+- A new key is added only by `migrateCAKey`, next to the old CA, and only while the serving certificate stays
+  verifiable for at least three renewal intervals.
+- `RenewTLS` keeps serving a certificate signed under a previous CA key until the newest CA is one renewal interval
+  old, even if the certificate is inside `renewBefore`. It then re-signs it.
+- If the serving certificate or its CA is too close to expiry to wait, it is renewed under the existing CA key first
+  and the new key is added on a later run.

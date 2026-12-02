@@ -109,19 +109,9 @@ func (c *certRenewer) RenewCA(ctx context.Context) error {
 	if err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("failed to read CA (%w)", err)
 	}
-	keyChanged := key != nil && getKeyAlgorithm(key) != c.keyAlgorithm
-	renewBefore := c.renewBefore
-	if keyChanged {
-		// changing the key needs the old and new CA to overlap for a few controller runs,
-		// which a renewBefore shorter than the renewal interval would not guarantee
-		renewBefore = max(renewBefore, 3*c.certRenewalInterval)
-	}
-	now := time.Now().Add(renewBefore)
+	now := time.Now().Add(c.renewBefore)
 	if !allCertificatesExpired(now, certs...) {
-		if keyChanged && isSecretManagedByKyverno(secret) {
-			logging.WithName("tls").Info("CA key algorithm differs from the requested one, it will change at the next CA renewal", "current", getKeyAlgorithm(key), "requested", c.keyAlgorithm)
-		}
-		return nil
+		return c.migrateCAKey(ctx, secret, key, certs)
 	}
 	if !isSecretManagedByKyverno(secret) {
 		return fmt.Errorf("tls is not valid but certificates are not managed by kyverno, we can't renew them")
@@ -129,15 +119,14 @@ func (c *certRenewer) RenewCA(ctx context.Context) error {
 	if secret != nil && secret.Type != corev1.SecretTypeTLS {
 		return c.client.Delete(ctx, secret.Name, metav1.DeleteOptions{})
 	}
-	if keyChanged {
-		// a CA with a new key cannot verify the serving certificate signed by the old one,
-		// so the old CA stays in the bundle until it really expires
-		key = nil
-		certs = removeExpiredCertificates(time.Now(), certs...)
-	} else {
-		certs = removeExpiredCertificates(now, certs...)
+	certs = removeExpiredCertificates(now, certs...)
+	// a due renewal keeps the existing key, so the new CA also verifies the current serving
+	// certificate. A different requested algorithm is applied afterwards by migrateCAKey
+	algorithm := c.keyAlgorithm
+	if key != nil {
+		algorithm = getKeyAlgorithm(key)
 	}
-	caKey, caCert, err := generateCA(key, c.caValidityDuration, c.keyAlgorithm)
+	caKey, caCert, err := generateCA(key, c.caValidityDuration, algorithm)
 	if err != nil {
 		return fmt.Errorf("failed to generate CA (%w)", err)
 	}
@@ -158,6 +147,37 @@ func (c *certRenewer) RenewCA(ctx context.Context) error {
 	return nil
 }
 
+// migrateCAKey adds a CA with a new key to the bundle when the requested key algorithm differs from the
+// stored one. The old CA stays, and RenewTLS moves the serving certificate over later.
+func (c *certRenewer) migrateCAKey(ctx context.Context, secret *corev1.Secret, key crypto.PrivateKey, certs []*x509.Certificate) error {
+	if secret == nil || key == nil || getKeyAlgorithm(key) == c.keyAlgorithm {
+		return nil
+	}
+	if !isSecretManagedByKyverno(secret) || secret.Type != corev1.SecretTypeTLS {
+		return nil
+	}
+	_, _, cert, err := c.decodeTLSSecret(ctx)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("failed to read TLS (%w)", err)
+	}
+	now := time.Now()
+	certs = removeExpiredCertificates(now, certs...)
+	// the serving certificate has to stay verifiable while the new CA propagates. If it would not,
+	// wait until it, or the CA that signed it, has been renewed
+	if !validateCert(now.Add(3*c.certRenewalInterval), cert, certs...) {
+		return nil
+	}
+	logging.WithName("tls").Info("adding a CA for the requested key algorithm", "current", getKeyAlgorithm(key), "requested", c.keyAlgorithm)
+	caKey, caCert, err := generateCA(nil, c.caValidityDuration, c.keyAlgorithm)
+	if err != nil {
+		return fmt.Errorf("failed to generate CA (%w)", err)
+	}
+	if err := c.writeCASecret(ctx, caKey, append(certs, caCert)...); err != nil {
+		return fmt.Errorf("failed to write CA (%w)", err)
+	}
+	return nil
+}
+
 // RenewTLS renews the TLS certificate if needed
 func (c *certRenewer) RenewTLS(ctx context.Context) error {
 	_, caKey, caCerts, err := c.decodeCASecret(ctx)
@@ -173,10 +193,15 @@ func (c *certRenewer) RenewTLS(ctx context.Context) error {
 		valid, err := c.ValidateCert(ctx)
 		if err != nil {
 			return fmt.Errorf("failed to validate cert: %w", err)
-		} else if valid && !allCertificatesExpired(now.Add(c.renewBefore), cert) {
-			// after a CA key change the old CA can expire before the certificate it signed.
-			// Re-sign shortly before that, leaving time for the new CA bundle to propagate.
-			if validateCert(now.Add(2*c.certRenewalInterval), cert, caCerts...) {
+		} else if valid {
+			newest := caCerts[len(caCerts)-1]
+			if isSecretManagedByKyverno(secret) && !validateCert(now, cert, newest) {
+				// signed under a previous CA key: keep serving it until the newest CA has been in the
+				// bundle long enough to reach the webhook configurations
+				if now.Before(newest.NotBefore.Add(certBackdate + c.certRenewalInterval)) {
+					return nil
+				}
+			} else if !allCertificatesExpired(now.Add(c.renewBefore), cert) {
 				return nil
 			}
 		}

@@ -2,6 +2,7 @@ package tls
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"testing"
 	"time"
@@ -15,21 +16,33 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 )
 
-const day = 24 * time.Hour
+const (
+	day = 24 * time.Hour
+	// elapsed is a renewal interval short enough that the wait for a new CA to propagate is already over
+	elapsed = time.Nanosecond
+)
 
-type renewerFactory func(algorithm KeyAlgorithm, caValidity, tlsValidity, renewBefore, interval time.Duration) *certRenewer
+type renewerFactory func(algorithm KeyAlgorithm, renewBefore, interval time.Duration) *certRenewer
 
-// existingInstall creates the CA and serving certificate secrets with the given algorithm.
+type certState struct {
+	caAlgorithm   KeyAlgorithm
+	bundle        []*x509.Certificate
+	leafAlgorithm KeyAlgorithm
+	leaf          *x509.Certificate
+}
+
+// existingInstall creates the CA and serving certificate secrets with the given algorithm and validities.
+// Renewers returned by the factory issue certificates valid for a year.
 func existingInstall(t *testing.T, algorithm KeyAlgorithm, caValidity, tlsValidity time.Duration) (*fake.Clientset, renewerFactory) {
 	t.Helper()
 	ctx := context.Background()
 	clientset := fake.NewClientset()
 	secrets := clientset.CoreV1().Secrets("kyverno")
-	renewer := func(algorithm KeyAlgorithm, caValidity, tlsValidity, renewBefore, interval time.Duration) *certRenewer {
+	newRenewer := func(algorithm KeyAlgorithm, caValidity, tlsValidity, renewBefore, interval time.Duration) *certRenewer {
 		return NewCertRenewer(secrets, interval, caValidity, tlsValidity, renewBefore,
 			"", "kyverno-svc", []string{"kyverno-svc.kyverno.svc"}, "kyverno", "ca", "tls", algorithm)
 	}
-	old := renewer(algorithm, caValidity, tlsValidity, 0, CertRenewalInterval)
+	old := newRenewer(algorithm, caValidity, tlsValidity, 0, CertRenewalInterval)
 	// the first call on an empty cluster fails until the TLS secret exists
 	_ = old.RenewCA(ctx)
 	require.NoError(t, old.RenewTLS(ctx))
@@ -41,7 +54,49 @@ func existingInstall(t *testing.T, algorithm KeyAlgorithm, caValidity, tlsValidi
 		_, err = secrets.Update(ctx, secret, metav1.UpdateOptions{})
 		require.NoError(t, err)
 	}
-	return clientset, renewer
+	return clientset, func(algorithm KeyAlgorithm, renewBefore, interval time.Duration) *certRenewer {
+		return newRenewer(algorithm, 365*day, 365*day, renewBefore, interval)
+	}
+}
+
+func readState(t *testing.T, r *certRenewer) certState {
+	t.Helper()
+	ctx := context.Background()
+	_, caKey, bundle, err := r.decodeCASecret(ctx)
+	require.NoError(t, err)
+	_, key, leaf, err := r.decodeTLSSecret(ctx)
+	require.NoError(t, err)
+	return certState{getKeyAlgorithm(caKey), bundle, getKeyAlgorithm(key), leaf}
+}
+
+// renew runs one reconcile the way the certmanager controller does. Webhook configurations may still hold
+// the previous CA bundle afterwards, so the serving certificate must verify against it as well as the new one.
+func renew(t *testing.T, r *certRenewer) (certState, certState) {
+	t.Helper()
+	ctx := context.Background()
+	before := readState(t, r)
+	require.NoError(t, r.RenewCA(ctx))
+	require.NoError(t, r.RenewTLS(ctx))
+	after := readState(t, r)
+	assert.True(t, validateCert(time.Now(), after.leaf, after.bundle...), "serving certificate does not verify against the new bundle")
+	assert.True(t, validateCert(time.Now(), after.leaf, before.bundle...), "serving certificate does not verify against the previous bundle")
+	return before, after
+}
+
+// assertMigrated checks that a CA with the new algorithm was added without touching the serving certificate.
+func assertMigrated(t *testing.T, before, after certState, algorithm KeyAlgorithm) {
+	t.Helper()
+	assert.Equal(t, algorithm, after.caAlgorithm)
+	require.Len(t, after.bundle, len(before.bundle)+1)
+	assert.Equal(t, before.bundle[0].Raw, after.bundle[0].Raw)
+	assert.Equal(t, before.leaf.Raw, after.leaf.Raw)
+}
+
+// assertMovedOver checks that the serving certificate was re-signed by the newest CA.
+func assertMovedOver(t *testing.T, after certState, algorithm KeyAlgorithm) {
+	t.Helper()
+	assert.Equal(t, algorithm, after.leafAlgorithm)
+	assert.True(t, validateCert(time.Now(), after.leaf, after.bundle[len(after.bundle)-1]))
 }
 
 func TestCertRenewerKeyAlgorithmChange(t *testing.T) {
@@ -55,25 +110,10 @@ func TestCertRenewerKeyAlgorithmChange(t *testing.T) {
 			t.Run(string(from)+" to "+string(to), func(t *testing.T) {
 				t.Parallel()
 				ctx := context.Background()
+				clientset, renewer := existingInstall(t, from, 365*day, 365*day)
+				changed := renewer(to, 15*day, CertRenewalInterval)
 
-				// existing install with 10 days left on its CA
-				clientset, renewer := existingInstall(t, from, 10*day, 365*day)
-				old := renewer(from, 10*day, 365*day, 0, CertRenewalInterval)
-				_, _, oldCerts, err := old.decodeCASecret(ctx)
-				require.NoError(t, err)
-				_, _, oldLeaf, err := old.decodeTLSSecret(ctx)
-				require.NoError(t, err)
-
-				// not due yet: nothing changes
-				early := renewer(to, 365*day, 365*day, 5*day, CertRenewalInterval)
-				require.NoError(t, early.RenewCA(ctx))
-				_, key, certs, err := early.decodeCASecret(ctx)
-				require.NoError(t, err)
-				assert.Equal(t, from, getKeyAlgorithm(key))
-				assert.Len(t, certs, 1)
-
-				// due, but storing the new CA fails: the stored key and bundle are left as they were
-				due := renewer(to, 365*day, 365*day, 15*day, CertRenewalInterval)
+				// storing the new CA fails: the stored key and bundle are left as they were
 				failWrite := true
 				clientset.PrependReactor("update", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
 					update, ok := action.(k8stesting.UpdateAction)
@@ -85,76 +125,116 @@ func TestCertRenewerKeyAlgorithmChange(t *testing.T) {
 					}
 					return false, nil, nil
 				})
-				require.Error(t, due.RenewCA(ctx))
-				_, key, certs, err = due.decodeCASecret(ctx)
-				require.NoError(t, err)
-				assert.Equal(t, from, getKeyAlgorithm(key))
-				require.Len(t, certs, 1)
-				assert.Equal(t, oldCerts[0].Raw, certs[0].Raw)
+				unchanged := readState(t, changed)
+				require.Error(t, changed.RenewCA(ctx))
+				assert.Equal(t, unchanged, readState(t, changed))
 				failWrite = false
 
-				// retry: new CA key, old CA kept, serving certificate untouched while the bundle propagates
-				require.NoError(t, due.RenewCA(ctx))
-				require.NoError(t, due.RenewTLS(ctx))
-				_, key, certs, err = due.decodeCASecret(ctx)
-				require.NoError(t, err)
-				assert.Equal(t, to, getKeyAlgorithm(key))
-				require.Len(t, certs, 2)
-				assert.Equal(t, oldCerts[0].Raw, certs[0].Raw)
-				_, _, leaf, err := due.decodeTLSSecret(ctx)
-				require.NoError(t, err)
-				assert.Equal(t, oldLeaf.Raw, leaf.Raw)
-				assert.True(t, validateCert(time.Now(), leaf, certs...))
+				// retry: the new CA is added next to the old one
+				before, after := renew(t, changed)
+				assertMigrated(t, before, after, to)
 
-				// old CA about to expire (simulated with a wider interval): re-signed by the new CA
-				late := renewer(to, 365*day, 365*day, 15*day, 6*day)
-				require.NoError(t, late.RenewTLS(ctx))
-				_, key, leaf, err = late.decodeTLSSecret(ctx)
-				require.NoError(t, err)
-				assert.Equal(t, to, getKeyAlgorithm(key))
-				assert.True(t, validateCert(time.Now(), leaf, certs[1]))
+				// nothing more happens while the new bundle propagates
+				before, after = renew(t, changed)
+				assert.Equal(t, before, after)
+
+				// once it has, the serving certificate moves over
+				_, after = renew(t, renewer(to, 15*day, elapsed))
+				assert.Len(t, after.bundle, 2)
+				assertMovedOver(t, after, to)
 			})
 		}
 	}
 }
 
-func TestCertRenewerKeyAlgorithmChangeServingCertificateDueFirst(t *testing.T) {
+func TestCertRenewerKeyAlgorithmChangeServingCertificateInsideRenewBefore(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
 	_, renewer := existingInstall(t, RSA, 365*day, 10*day)
-	changed := renewer(ECDSA, 365*day, 150*day, 15*day, CertRenewalInterval)
 
-	require.NoError(t, changed.RenewCA(ctx))
-	require.NoError(t, changed.RenewTLS(ctx))
+	before, after := renew(t, renewer(ECDSA, 15*day, CertRenewalInterval))
+	assertMigrated(t, before, after, ECDSA)
 
-	// the CA is not due, so it keeps its key and signs a serving certificate with the new algorithm
-	_, caKey, caCerts, err := changed.decodeCASecret(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, RSA, getKeyAlgorithm(caKey))
-	require.Len(t, caCerts, 1)
-	_, key, leaf, err := changed.decodeTLSSecret(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, ECDSA, getKeyAlgorithm(key))
-	assert.True(t, validateCert(time.Now(), leaf, caCerts...))
+	_, after = renew(t, renewer(ECDSA, 15*day, elapsed))
+	assertMovedOver(t, after, ECDSA)
+}
+
+func TestCertRenewerKeyAlgorithmChangeServingCertificateAboutToExpire(t *testing.T) {
+	t.Parallel()
+	_, renewer := existingInstall(t, RSA, 365*day, 20*time.Hour)
+	changed := renewer(ECDSA, 15*day, CertRenewalInterval)
+
+	// too little time to propagate a new CA, so the serving certificate is renewed under the old one first
+	_, after := renew(t, changed)
+	assert.Equal(t, RSA, after.caAlgorithm)
+	assert.Len(t, after.bundle, 1)
+	assert.Equal(t, ECDSA, after.leafAlgorithm)
+
+	before, after := renew(t, changed)
+	assertMigrated(t, before, after, ECDSA)
+}
+
+func TestCertRenewerKeyAlgorithmChangeCAAboutToExpire(t *testing.T) {
+	t.Parallel()
+	tests := map[string]time.Duration{"about to expire": 20 * time.Hour, "already expired": -time.Minute}
+	for name, caValidity := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			_, renewer := existingInstall(t, RSA, caValidity, 365*day)
+			changed := renewer(ECDSA, 15*day, CertRenewalInterval)
+			initial := readState(t, changed)
+
+			// the due renewal keeps the existing key, so the serving certificate stays verifiable
+			require.NoError(t, changed.RenewCA(ctx))
+			require.NoError(t, changed.RenewTLS(ctx))
+			renewed := readState(t, changed)
+			assert.Equal(t, RSA, renewed.caAlgorithm)
+			assert.Len(t, renewed.bundle, 1)
+			assert.Equal(t, initial.leaf.Raw, renewed.leaf.Raw)
+			assert.True(t, validateCert(time.Now(), renewed.leaf, renewed.bundle...))
+
+			// the next reconcile adds the new key, with a long lived CA to fall back on
+			before, after := renew(t, changed)
+			assertMigrated(t, before, after, ECDSA)
+		})
+	}
 }
 
 func TestCertRenewerKeyAlgorithmChangeShortRenewBefore(t *testing.T) {
 	t.Parallel()
+	_, renewer := existingInstall(t, RSA, 20*time.Hour, 365*day)
+
+	// neither due nor enough time to propagate: wait for the renewal
+	before, after := renew(t, renewer(ECDSA, time.Hour, CertRenewalInterval))
+	assert.Equal(t, before, after)
+}
+
+func TestCertRenewerKeyAlgorithmChangeReverted(t *testing.T) {
+	t.Parallel()
+	_, renewer := existingInstall(t, RSA, 365*day, 365*day)
+	renew(t, renewer(ECDSA, 15*day, CertRenewalInterval))
+
+	// changed back before the serving certificate moved over
+	before, after := renew(t, renewer(RSA, 15*day, CertRenewalInterval))
+	assertMigrated(t, before, after, RSA)
+
+	_, after = renew(t, renewer(RSA, 15*day, elapsed))
+	assertMovedOver(t, after, RSA)
+}
+
+func TestCertRenewerKeyAlgorithmChangeUnmanagedSecrets(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	_, renewer := existingInstall(t, RSA, 30*time.Hour, 365*day)
-	changed := renewer(ECDSA, 365*day, 365*day, time.Hour, CertRenewalInterval)
-	_, _, oldLeaf, err := changed.decodeTLSSecret(ctx)
-	require.NoError(t, err)
+	clientset, renewer := existingInstall(t, RSA, 365*day, 365*day)
+	secrets := clientset.CoreV1().Secrets("kyverno")
+	for _, name := range []string{"ca", "tls"} {
+		secret, err := secrets.Get(ctx, name, metav1.GetOptions{})
+		require.NoError(t, err)
+		secret.Labels = nil
+		_, err = secrets.Update(ctx, secret, metav1.UpdateOptions{})
+		require.NoError(t, err)
+	}
 
-	require.NoError(t, changed.RenewCA(ctx))
-	require.NoError(t, changed.RenewTLS(ctx))
-
-	// rotated ahead of the one hour window, leaving the old serving certificate in place for now
-	_, caKey, caCerts, err := changed.decodeCASecret(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, ECDSA, getKeyAlgorithm(caKey))
-	assert.Len(t, caCerts, 2)
-	_, _, leaf, err := changed.decodeTLSSecret(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, oldLeaf.Raw, leaf.Raw)
+	before, after := renew(t, renewer(ECDSA, 15*day, CertRenewalInterval))
+	assert.Equal(t, before, after)
 }
