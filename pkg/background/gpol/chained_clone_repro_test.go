@@ -48,16 +48,29 @@ type chainReproClient struct {
 	// listCalls counts ListResource invocations so tests can assert the
 	// downstream list is gated on the in-memory cache.
 	listCalls int
-	// updateCtx/applyCtx capture the context passed to UpdateResource/ApplyResource
-	// so tests can assert downstream writes are bounded by a deadline instead of
-	// context.TODO().
-	updateCtx context.Context
-	applyCtx  context.Context
+	// updateCtx/applyCtx capture the contexts passed to UpdateResource/ApplyResource
+	// at the moment of each call, so tests can assert downstream writes are bounded
+	// by a deadline instead of context.TODO(). Never judge the context after drain()
+	// — the production helper has already canceled it by then.
+	updateCtx []*writeCtxRecord
+	applyCtx  []*writeCtxRecord
 	// failWriteOnceFor, when set to a "namespace/name" key, makes the next
 	// UpdateResource/ApplyResource call for that target return failWriteErr
 	// without writing or queueing an event, then clears both fields.
 	failWriteOnceFor string
 	failWriteErr     error
+	// listDelay, when positive, makes ListResource sleep that long before
+	// returning. Used by delayed-list-write-budget.
+	listDelay time.Duration
+}
+
+// writeCtxRecord captures the state of a write context at the moment the
+// API call is made, so tests can assert the context was live and had a
+// fresh deadline at entry time.
+type writeCtxRecord struct {
+	ctx       context.Context
+	err       error
+	remaining time.Duration
 }
 
 // listFailForUIDConfig selects per-source-UID list failures injected into the fake.
@@ -81,6 +94,9 @@ func (c *chainReproClient) GetResource(_ context.Context, _, _kind, namespace, n
 
 func (c *chainReproClient) ListResource(_ context.Context, _, _, namespace string, selector *metav1.LabelSelector) (*unstructured.UnstructuredList, error) {
 	c.listCalls++
+	if c.listDelay > 0 {
+		time.Sleep(c.listDelay)
+	}
 	if c.listFailForUID != nil && c.listFailForUID.remaining > 0 &&
 		listSelectorMatchesSourceUID(selector, c.listFailForUID.uid) {
 		c.listFailForUID.remaining--
@@ -151,7 +167,7 @@ func (c *chainReproClient) CreateResource(_ context.Context, _, _, _ string, obj
 }
 
 func (c *chainReproClient) UpdateResource(ctx context.Context, _, _, _ string, obj interface{}, _ bool, _ ...string) (*unstructured.Unstructured, error) {
-	c.updateCtx = ctx
+	c.updateCtx = append(c.updateCtx, recordWriteCtx(ctx))
 	out := obj.(*unstructured.Unstructured)
 	key := out.GetNamespace() + "/" + out.GetName()
 	if c.failWriteOnceFor == key && c.failWriteErr != nil {
@@ -164,7 +180,7 @@ func (c *chainReproClient) UpdateResource(ctx context.Context, _, _, _ string, o
 }
 
 func (c *chainReproClient) ApplyResource(ctx context.Context, _, _, _, _ string, obj interface{}, _ bool, _ string, _ ...string) (*unstructured.Unstructured, error) {
-	c.applyCtx = ctx
+	c.applyCtx = append(c.applyCtx, recordWriteCtx(ctx))
 	out := obj.(*unstructured.Unstructured)
 	key := out.GetNamespace() + "/" + out.GetName()
 	if c.failWriteOnceFor == key && c.failWriteErr != nil {
@@ -176,11 +192,20 @@ func (c *chainReproClient) ApplyResource(ctx context.Context, _, _, _, _ string,
 	return c.write(obj, false)
 }
 
+// recordWriteCtx captures the context state at the moment of the API call.
+func recordWriteCtx(ctx context.Context) *writeCtxRecord {
+	rec := &writeCtxRecord{ctx: ctx, err: ctx.Err()}
+	if deadline, ok := ctx.Deadline(); ok {
+		rec.remaining = time.Until(deadline)
+	}
+	return rec
+}
+
 func TestChainedCloneSynchronization(t *testing.T) {
 	previous := libs.LibraryContext
 	t.Cleanup(func() { libs.LibraryContext = previous })
 	for _, ssa := range []bool{false, true} {
-		for _, scenario := range []string{"single-hop-control", "two-hop-chain", "tamper-control", "deferred-accepted", "deferred-tampered", "deferred-invalidated", "deferred-removed", "no-op-convergence", "invalidated-entry", "invalidated-downstream", "list-error", "list-error-recovery", "list-error-retry", "list-error-retry-hub-hop", "sync-disabled-downstream", "aliased-clone-data", "downstream-metadata-preserved", "write-context-bounded", "no-cached-downstream", "owner-reference-only-change-cross-namespace", "live-drift-repaired", "downstream-write-error"} {
+		for _, scenario := range []string{"single-hop-control", "two-hop-chain", "tamper-control", "deferred-accepted", "deferred-tampered", "deferred-invalidated", "deferred-removed", "no-op-convergence", "invalidated-entry", "invalidated-downstream", "list-error", "list-error-recovery", "list-error-retry", "list-error-retry-hub-hop", "sync-disabled-downstream", "aliased-clone-data", "downstream-metadata-preserved", "write-context-bounded", "no-cached-downstream", "owner-reference-only-change-cross-namespace", "live-drift-repaired", "downstream-write-error", "delayed-list-write-budget", "write-deadline-expired"} {
 			t.Run(fmt.Sprintf("%s/ssa=%t", scenario, ssa), func(t *testing.T) {
 				ctx := context.Background()
 				gvr := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
@@ -571,8 +596,10 @@ func TestChainedCloneSynchronization(t *testing.T) {
 					return
 				}
 				// write-context-bounded: the context passed to UpdateResource/ApplyResource
-				// must carry a deadline instead of context.TODO(), so a hung downstream
-				// write cannot block watch events behind wm.lock indefinitely.
+				// must carry a deadline and be live at entry time (err == nil, remaining > 0),
+				// so a hung downstream write cannot block watch events behind wm.lock
+				// indefinitely. The old < 6s upper bound alone is not sufficient because
+				// an expired deadline is negative and also passes it.
 				if scenario == "write-context-bounded" {
 					changed := seed.DeepCopy()
 					require.NoError(t, unstructured.SetNestedField(changed.Object, "v2", "data", "version"))
@@ -582,16 +609,73 @@ func TestChainedCloneSynchronization(t *testing.T) {
 					drain()
 					require.Equal(t, "v2", version("hub"), "the first hop must succeed")
 					require.Equal(t, "v2", version("leaf"), "an accepted hub update must propagate to the second policy's clone")
-					var wc context.Context
+					var rec *writeCtxRecord
 					if ssa {
-						wc = client.applyCtx
+						require.NotEmpty(t, client.applyCtx, "the downstream write must receive a context")
+						rec = client.applyCtx[len(client.applyCtx)-1]
 					} else {
-						wc = client.updateCtx
+						require.NotEmpty(t, client.updateCtx, "the downstream write must receive a context")
+						rec = client.updateCtx[len(client.updateCtx)-1]
 					}
-					require.NotNil(t, wc, "the downstream write must receive a context")
-					deadline, ok := wc.Deadline()
-					require.True(t, ok, "the write context must carry a deadline (context.TODO() has none)")
-					require.Less(t, time.Until(deadline), 6*time.Second, "the write context deadline must be within the 5s bound")
+					require.NotNil(t, rec, "the downstream write must receive a context")
+					require.NoError(t, rec.err, "the write context must be live at entry time (not already canceled)")
+					require.Greater(t, rec.remaining, time.Duration(0), "the write context must have positive remaining budget at entry")
+					require.LessOrEqual(t, rec.remaining, 5*time.Second, "the write context deadline must be within the 5s bound")
+					t.Logf("hub=%s leaf=%s watcherWrites=%v remaining=%v", version("hub"), version("leaf"), client.writes, rec.remaining)
+					return
+				}
+				// delayed-list-write-budget: a 4s list delay must not consume the
+				// write budget. The write context is created AFTER listing completes,
+				// so the recorded remaining budget at the leaf write must be > 4s
+				// (a pre-list 5s context would have under 1s left).
+				if scenario == "delayed-list-write-budget" {
+					client.listDelay = 4 * time.Second
+					changed := seed.DeepCopy()
+					require.NoError(t, unstructured.SetNestedField(changed.Object, "v2", "data", "version"))
+					_, err = client.UpdateResource(ctx, "v1", "ConfigMap", changed.GetNamespace(), changed, false)
+					require.NoError(t, err)
+					client.writes = nil
+					drain()
+					require.Equal(t, "v2", version("hub"), "the first hop must succeed")
+					require.Equal(t, "v2", version("leaf"), "an accepted hub update must propagate to the second policy's clone")
+					var rec *writeCtxRecord
+					if ssa {
+						require.NotEmpty(t, client.applyCtx, "the downstream write must receive a context")
+						rec = client.applyCtx[len(client.applyCtx)-1]
+					} else {
+						require.NotEmpty(t, client.updateCtx, "the downstream write must receive a context")
+						rec = client.updateCtx[len(client.updateCtx)-1]
+					}
+					require.NotNil(t, rec, "the downstream write must receive a context")
+					require.NoError(t, rec.err, "the write context must be live at entry time")
+					require.Greater(t, rec.remaining, 4*time.Second, "the write context must have > 4s remaining, proving it was created after the 4s list delay")
+					t.Logf("hub=%s leaf=%s watcherWrites=%v remaining=%v", version("hub"), version("leaf"), client.writes, rec.remaining)
+					return
+				}
+				// write-deadline-expired: a downstream write fails with
+				// context.DeadlineExceeded. The error is logged, the cache is not
+				// updated, and the leaf stays at v1. Replaying the hub event after
+				// clearing the error converges the leaf to v2.
+				if scenario == "write-deadline-expired" {
+					client.failWriteOnceFor = "leaf/settings"
+					client.failWriteErr = context.DeadlineExceeded
+					changed := seed.DeepCopy()
+					require.NoError(t, unstructured.SetNestedField(changed.Object, "v2", "data", "version"))
+					_, err = client.UpdateResource(ctx, "v1", "ConfigMap", changed.GetNamespace(), changed, false)
+					require.NoError(t, err)
+					client.writes = nil // count only watcher writes
+					drain()
+					require.Equal(t, "v2", version("hub"), "the first hop must succeed")
+					require.Equal(t, "v1", version("leaf"), "a deadline-exceeded write must leave the leaf at v1")
+					cachedLeaf := w.metadataCache[leaf.GetUID()]
+					require.Equal(t, reportutils.CalculateResourceHash(*leaf), cachedLeaf.Hash, "the leaf cache entry must be unchanged after a deadline-exceeded write")
+					// Clear the error (one-shot already consumed) and replay the hub event.
+					client.failWriteOnceFor = ""
+					client.failWriteErr = nil
+					client.writes = nil
+					wm.handleUpdate(client.objects["hub/settings"].DeepCopy(), gvr)
+					drain()
+					require.Equal(t, "v2", version("leaf"), "replaying the hub event must propagate the accepted hub state to the leaf")
 					t.Logf("hub=%s leaf=%s watcherWrites=%v", version("hub"), version("leaf"), client.writes)
 					return
 				}
