@@ -899,6 +899,10 @@ func (wm *WatchManager) syncSourceDownstreams(watcher *watcher, obj *unstructure
 	// exceeds the 300ms max backoff plus three healthy list latencies.
 	ctx, cancel := context.WithTimeout(context.TODO(), 5*time.Second)
 	defer cancel()
+	// separate write context: list retries must not consume the write budget,
+	// and a hung downstream write must not block watch events behind wm.lock.
+	writeCtx, writeCancel := context.WithTimeout(context.TODO(), 5*time.Second)
+	defer writeCancel()
 	var downstreams *unstructured.UnstructuredList
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
@@ -952,7 +956,7 @@ func (wm *WatchManager) syncSourceDownstreams(watcher *watcher, obj *unstructure
 			wm.log.V(4).Info("downstream resource already up to date, skipping write", "name", downstream.GetName(), "namespace", downstream.GetNamespace())
 			continue
 		}
-		written, err := wm.propagateToDownstream(cached.ServerSideApply, &downstream, newResource)
+		written, err := wm.propagateToDownstream(writeCtx, cached.ServerSideApply, &downstream, newResource)
 		if err != nil {
 			wm.log.Error(err, "failed to update downstream resource", "name", downstream.GetName(), "namespace", downstream.GetNamespace())
 		} else {
@@ -983,6 +987,10 @@ func (wm *WatchManager) syncSourceDownstreams(watcher *watcher, obj *unstructure
 func (wm *WatchManager) revertDownstream(watcher *watcher, uid types.UID, obj *unstructured.Unstructured) {
 	wm.log.V(4).Info("downstream resource updated by user, reverting changes", "name", obj.GetName(), "namespace", obj.GetNamespace())
 	cached := watcher.metadataCache[uid]
+	// bound the write so a hung downstream call cannot block watch events behind
+	// wm.lock indefinitely; both the update and the apply path use it.
+	ctx, cancel := context.WithTimeout(context.TODO(), 5*time.Second)
+	defer cancel()
 	var err error
 	if cached.ServerSideApply {
 		// Apply what the generate field manager applied before. Server-side apply leaves
@@ -990,7 +998,7 @@ func (wm *WatchManager) revertDownstream(watcher *watcher, uid types.UID, obj *u
 		// is not written, so sync does not fight a controller that keeps its own metadata
 		// on the downstream, like the annotation Crossplane keeps on a Usage.
 		var applied *unstructured.Unstructured
-		if applied, err = wm.applyDownstream(appliedConfiguration(cached.Data, obj)); err == nil && applied != nil {
+		if applied, err = wm.applyDownstream(ctx, appliedConfiguration(cached.Data, obj)); err == nil && applied != nil {
 			// Track the object as the apply left it, with what other managers own still on it,
 			// so their next update is not taken for drift again. The desired content stays as
 			// the policy generated it.
@@ -1014,7 +1022,7 @@ func (wm *WatchManager) revertDownstream(watcher *watcher, uid types.UID, obj *u
 		// set them, such as the finalizer Crossplane adds to a Usage, so keep the live ones.
 		downstream.SetFinalizers(obj.GetFinalizers())
 		downstream.SetOwnerReferences(obj.GetOwnerReferences())
-		_, err = wm.client.UpdateResource(context.TODO(), downstream.GetAPIVersion(), downstream.GetKind(), downstream.GetNamespace(), downstream, false)
+		_, err = wm.client.UpdateResource(ctx, downstream.GetAPIVersion(), downstream.GetKind(), downstream.GetNamespace(), downstream, false)
 	}
 	if err != nil {
 		wm.log.Error(err, "failed to revert downstream resource", "name", obj.GetName(), "namespace", obj.GetNamespace())
@@ -1049,11 +1057,13 @@ func downstreamOwnerReferences(source, downstream *unstructured.Unstructured) []
 // only the ones Kyverno applied, along with the owner references and finalizers Kyverno applied
 // before, since leaving those out of the apply would remove them. Otherwise the downstream is
 // replaced with an update, which keeps the live downstream's finalizers and leaves owner
-// references as the caller set them (via downstreamOwnerReferences).
-func (wm *WatchManager) propagateToDownstream(serverSideApply bool, downstream, newResource *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+// references as the caller set them (via downstreamOwnerReferences). ctx bounds the write so a
+// hung downstream call cannot block watch events, cache invalidation and generate-window
+// cleanup behind wm.lock indefinitely.
+func (wm *WatchManager) propagateToDownstream(ctx context.Context, serverSideApply bool, downstream, newResource *unstructured.Unstructured) (*unstructured.Unstructured, error) {
 	if !serverSideApply {
 		newResource.SetFinalizers(downstream.GetFinalizers())
-		return wm.client.UpdateResource(context.TODO(), newResource.GetAPIVersion(), newResource.GetKind(), newResource.GetNamespace(), newResource, false)
+		return wm.client.UpdateResource(ctx, newResource.GetAPIVersion(), newResource.GetKind(), newResource.GetNamespace(), newResource, false)
 	}
 	cfg := applyConfiguration(newResource)
 	if applied, ok := appliedByGenerate(downstream); ok {
@@ -1063,12 +1073,12 @@ func (wm *WatchManager) propagateToDownstream(serverSideApply bool, downstream, 
 	} else {
 		cfg.SetLabels(generateLabels(cfg.GetLabels()))
 	}
-	return wm.applyDownstream(cfg)
+	return wm.applyDownstream(ctx, cfg)
 }
 
 // applyDownstream server-side applies cfg as the field manager generate uses.
-func (wm *WatchManager) applyDownstream(cfg *unstructured.Unstructured) (*unstructured.Unstructured, error) {
-	return wm.client.ApplyResource(context.TODO(), cfg.GetAPIVersion(), cfg.GetKind(), cfg.GetNamespace(), cfg.GetName(), cfg, false, "generate")
+func (wm *WatchManager) applyDownstream(ctx context.Context, cfg *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	return wm.client.ApplyResource(ctx, cfg.GetAPIVersion(), cfg.GetKind(), cfg.GetNamespace(), cfg.GetName(), cfg, false, "generate")
 }
 
 // applyConfiguration returns the content of a generated object to apply: its name, namespace,
@@ -1277,7 +1287,9 @@ func (wm *WatchManager) handleDelete(obj *unstructured.Unstructured, gvr schema.
 				var err error
 				if resource.ServerSideApply {
 					// recreate it the way the policy generates it, so it carries Kyverno's apply record
-					created, err = wm.applyDownstream(appliedConfiguration(resource.Data, resource.Data))
+					ctx, cancel := context.WithTimeout(context.TODO(), 5*time.Second)
+					defer cancel()
+					created, err = wm.applyDownstream(ctx, appliedConfiguration(resource.Data, resource.Data))
 				} else {
 					// create a copy of the resource to avoid modifying the cache
 					downstream := resource.Data.DeepCopy()

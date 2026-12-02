@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
@@ -44,6 +45,11 @@ type chainReproClient struct {
 	// selector matches the given source UID (other selectors untouched), then
 	// succeeds. Used by list-error-retry-hub-hop; listFailCount is preserved.
 	listFailForUID *listFailForUIDConfig
+	// updateCtx/applyCtx capture the context passed to UpdateResource/ApplyResource
+	// so tests can assert downstream writes are bounded by a deadline instead of
+	// context.TODO().
+	updateCtx context.Context
+	applyCtx  context.Context
 }
 
 // listFailForUIDConfig selects per-source-UID list failures injected into the fake.
@@ -135,11 +141,13 @@ func (c *chainReproClient) CreateResource(_ context.Context, _, _, _ string, obj
 	return c.write(obj, false)
 }
 
-func (c *chainReproClient) UpdateResource(_ context.Context, _, _, _ string, obj interface{}, _ bool, _ ...string) (*unstructured.Unstructured, error) {
+func (c *chainReproClient) UpdateResource(ctx context.Context, _, _, _ string, obj interface{}, _ bool, _ ...string) (*unstructured.Unstructured, error) {
+	c.updateCtx = ctx
 	return c.write(obj, true)
 }
 
-func (c *chainReproClient) ApplyResource(_ context.Context, _, _, _, _ string, obj interface{}, _ bool, _ string, _ ...string) (*unstructured.Unstructured, error) {
+func (c *chainReproClient) ApplyResource(ctx context.Context, _, _, _, _ string, obj interface{}, _ bool, _ string, _ ...string) (*unstructured.Unstructured, error) {
+	c.applyCtx = ctx
 	return c.write(obj, false)
 }
 
@@ -147,7 +155,7 @@ func TestChainedCloneSynchronization(t *testing.T) {
 	previous := libs.LibraryContext
 	t.Cleanup(func() { libs.LibraryContext = previous })
 	for _, ssa := range []bool{false, true} {
-		for _, scenario := range []string{"single-hop-control", "two-hop-chain", "tamper-control", "deferred-accepted", "deferred-tampered", "deferred-invalidated", "deferred-removed", "no-op-convergence", "invalidated-entry", "invalidated-downstream", "list-error", "list-error-recovery", "list-error-retry", "list-error-retry-hub-hop", "sync-disabled-downstream", "aliased-clone-data", "downstream-metadata-preserved"} {
+		for _, scenario := range []string{"single-hop-control", "two-hop-chain", "tamper-control", "deferred-accepted", "deferred-tampered", "deferred-invalidated", "deferred-removed", "no-op-convergence", "invalidated-entry", "invalidated-downstream", "list-error", "list-error-recovery", "list-error-retry", "list-error-retry-hub-hop", "sync-disabled-downstream", "aliased-clone-data", "downstream-metadata-preserved", "write-context-bounded"} {
 			t.Run(fmt.Sprintf("%s/ssa=%t", scenario, ssa), func(t *testing.T) {
 				ctx := context.Background()
 				gvr := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
@@ -534,6 +542,31 @@ func TestChainedCloneSynchronization(t *testing.T) {
 							require.NotEqual(t, "hub-owner", o.Name, "the leaf must not carry the hub's owner reference")
 						}
 					}
+					t.Logf("hub=%s leaf=%s watcherWrites=%v", version("hub"), version("leaf"), client.writes)
+					return
+				}
+				// write-context-bounded: the context passed to UpdateResource/ApplyResource
+				// must carry a deadline instead of context.TODO(), so a hung downstream
+				// write cannot block watch events behind wm.lock indefinitely.
+				if scenario == "write-context-bounded" {
+					changed := seed.DeepCopy()
+					require.NoError(t, unstructured.SetNestedField(changed.Object, "v2", "data", "version"))
+					_, err = client.UpdateResource(ctx, "v1", "ConfigMap", changed.GetNamespace(), changed, false)
+					require.NoError(t, err)
+					client.writes = nil
+					drain()
+					require.Equal(t, "v2", version("hub"), "the first hop must succeed")
+					require.Equal(t, "v2", version("leaf"), "an accepted hub update must propagate to the second policy's clone")
+					var wc context.Context
+					if ssa {
+						wc = client.applyCtx
+					} else {
+						wc = client.updateCtx
+					}
+					require.NotNil(t, wc, "the downstream write must receive a context")
+					deadline, ok := wc.Deadline()
+					require.True(t, ok, "the write context must carry a deadline (context.TODO() has none)")
+					require.Less(t, time.Until(deadline), 6*time.Second, "the write context deadline must be within the 5s bound")
 					t.Logf("hub=%s leaf=%s watcherWrites=%v", version("hub"), version("leaf"), client.writes)
 					return
 				}
