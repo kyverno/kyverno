@@ -599,17 +599,42 @@ func (c controller) reconcileBeta1Conditions(ctx context.Context, policy enginea
 	}
 
 	if vapGenerated {
-		vap, binding, err := c.getGeneratedVAPResources(ctx, policy.GetName())
-		if err != nil {
-			return nil, err
-		}
-		vapReady, condMsg, typeCheckMsg := admissionpolicy.EvaluateValidatingAdmissionPolicyStatus(policy.GetUID(), policy.GetName(), vap, binding)
-		if vapReady {
-			status.SetReadyByCondition(policiesv1beta1.PolicyConditionTypeWebhookConfigured, metav1.ConditionTrue, condMsg)
+		vpol := policy.AsValidatingPolicy()
+		vapExplicitlyDisabled := vpol != nil &&
+			vpol.Spec.AutogenConfiguration != nil &&
+			vpol.Spec.AutogenConfiguration.ValidatingAdmissionPolicy != nil &&
+			vpol.Spec.AutogenConfiguration.ValidatingAdmissionPolicy.Enabled != nil &&
+			!*vpol.Spec.AutogenConfiguration.ValidatingAdmissionPolicy.Enabled
+		if admissionpolicy.IsWebhookConfiguredReconciling(status) {
+			// Preserve the durable Reconciling marker set by admissionpolicy-generator while
+			// it is updating/deleting generated resources (or retrying a failed write).
+			ready := false
+			status.Ready = &ready
+		} else if vapExplicitlyDisabled || len(autogenMatchConstraints) > 0 {
+			status.SetReadyByCondition(
+				policiesv1beta1.PolicyConditionTypeWebhookConfigured,
+				metav1.ConditionFalse,
+				"Removing generated ValidatingAdmissionPolicy; waiting for webhook reconciliation.",
+			)
 		} else {
-			status.SetReadyByCondition(policiesv1beta1.PolicyConditionTypeWebhookConfigured, metav1.ConditionFalse, condMsg)
+			vap, binding, err := c.getGeneratedVAPResources(ctx, policy.GetName())
+			if err != nil {
+				return nil, err
+			}
+			vapReady, condMsg, typeCheckMsg := admissionpolicy.EvaluateValidatingAdmissionPolicyStatusForGeneration(
+				policy.GetUID(),
+				policy.GetName(),
+				policy.GetGeneration(),
+				vap,
+				binding,
+			)
+			if vapReady {
+				status.SetReadyByCondition(policiesv1beta1.PolicyConditionTypeWebhookConfigured, metav1.ConditionTrue, condMsg)
+			} else {
+				status.SetReadyByCondition(policiesv1beta1.PolicyConditionTypeWebhookConfigured, metav1.ConditionFalse, condMsg)
+			}
+			status.Message = typeCheckMsg
 		}
-		status.Message = typeCheckMsg
 	} else if !backgroundOnly {
 		if ready, ok := c.polStateRecorder.Ready(key); ready {
 			status.SetReadyByCondition(policiesv1beta1.PolicyConditionTypeWebhookConfigured, metav1.ConditionTrue, "Webhook configured.")

@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-logr/logr"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	"github.com/kyverno/kyverno/pkg/admissionpolicy"
 	auth "github.com/kyverno/kyverno/pkg/auth/checker"
 	versionedfake "github.com/kyverno/kyverno/pkg/client/clientset/versioned/fake"
 	kyvernoinformers "github.com/kyverno/kyverno/pkg/client/informers/externalversions"
@@ -936,4 +937,117 @@ func TestNewController_VAPInformerEventsEnqueueOwningPolicy(t *testing.T) {
 
 	require.NoError(t, kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, "vpol-owned-vpol-binding", metav1.DeleteOptions{}))
 	drainExpectedKey()
+}
+
+func TestReconcile_ValidatingPolicy_HonorsDurableReconcilingAndOutdatedGeneration(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	newObservedControllers := func(t *testing.T, vpol *policiesv1beta1.ValidatingPolicy) (controller, *versionedfake.Clientset) {
+		t.Helper()
+		vapIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+		require.NoError(t, vapIndexer.Add(&admissionregistrationv1.ValidatingAdmissionPolicy{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "vpol-" + vpol.Name,
+				Generation:  1,
+				Annotations: map[string]string{admissionpolicy.AnnotationPolicyGeneration: "1"},
+			},
+			Status: admissionregistrationv1.ValidatingAdmissionPolicyStatus{ObservedGeneration: 1},
+		}))
+		bindingIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+		require.NoError(t, bindingIndexer.Add(&admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "vpol-" + vpol.Name + "-binding",
+				Annotations: map[string]string{admissionpolicy.AnnotationPolicyGeneration: "1"},
+			},
+			Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{PolicyName: "vpol-" + vpol.Name},
+		}))
+		dc := dclient.NewEmptyFakeClient()
+		kyvernoClient := versionedfake.NewSimpleClientset(vpol)
+		c := controller{
+			dclient:          dc,
+			client:           kyvernoClient,
+			authChecker:      auth.NewSubjectChecker(dc.GetKubeClient().AuthorizationV1().SubjectAccessReviews(), "", nil),
+			polStateRecorder: webhook.NewStateRecorder(nil),
+			vapLister:        admissionregistrationv1listers.NewValidatingAdmissionPolicyLister(vapIndexer),
+			vapbindingLister: admissionregistrationv1listers.NewValidatingAdmissionPolicyBindingLister(bindingIndexer),
+		}
+		return c, kyvernoClient
+	}
+
+	t.Run("preserves Reconciling condition while generator mutation is in flight", func(t *testing.T) {
+		t.Parallel()
+		vpol := &policiesv1beta1.ValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "require-labels", Generation: 1},
+			Spec: policiesv1beta1.ValidatingPolicySpec{
+				MatchConstraints: emptyMatchResources,
+				EvaluationConfiguration: &policiesv1beta1.EvaluationConfiguration{
+					Background: &policiesv1beta1.BackgroundConfiguration{Enabled: boolPtr(false)},
+				},
+			},
+			Status: policiesv1beta1.ValidatingPolicyStatus{Generated: true},
+		}
+		admissionpolicy.SetWebhookConfiguredReconciling(&vpol.Status.ConditionStatus, "Updating generated ValidatingAdmissionPolicy \"vpol-require-labels\"; waiting for API server observation.")
+
+		c, kyvernoClient := newObservedControllers(t, vpol)
+		key := webhook.BuildRecorderKey(webhook.ValidatingPolicyType, vpol.Name, "")
+		require.NoError(t, c.reconcile(ctx, logr.Discard(), key, "", ""))
+
+		updated, err := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.False(t, updated.Status.ConditionStatus.IsReady(), "policystatus must not flip ready=true while Reconciling marker is present")
+		assert.True(t, admissionpolicy.IsWebhookConfiguredReconciling(&updated.Status.ConditionStatus))
+	})
+
+	t.Run("keeps ready false when policy generation advances ahead of generated VAP annotation", func(t *testing.T) {
+		t.Parallel()
+		vpol := &policiesv1beta1.ValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "require-labels", Generation: 2},
+			Spec: policiesv1beta1.ValidatingPolicySpec{
+				MatchConstraints: emptyMatchResources,
+				EvaluationConfiguration: &policiesv1beta1.EvaluationConfiguration{
+					Background: &policiesv1beta1.BackgroundConfiguration{Enabled: boolPtr(false)},
+				},
+			},
+			Status: policiesv1beta1.ValidatingPolicyStatus{Generated: true},
+		}
+
+		c, kyvernoClient := newObservedControllers(t, vpol)
+		key := webhook.BuildRecorderKey(webhook.ValidatingPolicyType, vpol.Name, "")
+		require.NoError(t, c.reconcile(ctx, logr.Discard(), key, "", ""))
+
+		updated, err := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.False(t, updated.Status.ConditionStatus.IsReady())
+		cond := findCondition(updated.Status.ConditionStatus.Conditions, policiesv1beta1.PolicyConditionTypeWebhookConfigured)
+		require.NotNil(t, cond)
+		assert.Contains(t, cond.Message, "outdated for policy generation 2")
+	})
+
+	t.Run("keeps ready false when VAP generation was explicitly disabled pending deletion", func(t *testing.T) {
+		t.Parallel()
+		vpol := &policiesv1beta1.ValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "require-labels", Generation: 1},
+			Spec: policiesv1beta1.ValidatingPolicySpec{
+				MatchConstraints: emptyMatchResources,
+				AutogenConfiguration: &policiesv1beta1.ValidatingPolicyAutogenConfiguration{
+					ValidatingAdmissionPolicy: &policiesv1beta1.VapGenerationConfiguration{
+						Enabled: boolPtr(false),
+					},
+				},
+				EvaluationConfiguration: &policiesv1beta1.EvaluationConfiguration{
+					Background: &policiesv1beta1.BackgroundConfiguration{Enabled: boolPtr(false)},
+				},
+			},
+			Status: policiesv1beta1.ValidatingPolicyStatus{Generated: true},
+		}
+
+		c, kyvernoClient := newObservedControllers(t, vpol)
+		key := webhook.BuildRecorderKey(webhook.ValidatingPolicyType, vpol.Name, "")
+		require.NoError(t, c.reconcile(ctx, logr.Discard(), key, "", ""))
+
+		updated, err := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.False(t, updated.Status.ConditionStatus.IsReady())
+	})
 }

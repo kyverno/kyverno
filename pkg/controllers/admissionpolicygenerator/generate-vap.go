@@ -79,7 +79,8 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 
 	if shouldDelete {
 		hasGeneratedResources := vapErr == nil || vapBindingErr == nil
-		if hasGeneratedResources && pol.GetStatus().Generated && pol.GetStatus().ConditionStatus.IsReady() {
+		if hasGeneratedResources && pol.GetStatus().Generated &&
+			(pol.GetStatus().ConditionStatus.IsReady() || !admissionpolicy.IsWebhookConfiguredReconciling(&pol.GetStatus().ConditionStatus)) {
 			updatedPol, statusErr := c.updateValidatingPolicyStatusWithResult(
 				ctx,
 				pol,
@@ -87,6 +88,7 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 				pol.GetStatus().ConditionStatus.Message,
 				false,
 				"Removing generated ValidatingAdmissionPolicy; waiting for webhook reconciliation.",
+				true,
 			)
 			if statusErr != nil {
 				return statusErr
@@ -188,11 +190,14 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 		return admissionpolicy.FormatTypeCheckingWarnings(vap.Status.TypeChecking)
 	}
 
-	// Clear readiness before mutating existing generated VAP/binding resources in the API
-	// server so clients never observe ready=true while a new VAP generation or binding is in flight.
-	if pol.GetStatus().Generated && pol.GetStatus().ConditionStatus.IsReady() && (needVAPCreate || vapSpecUpdated || needBindingCreate || needBindingUpdate) {
+	// Clear readiness with a durable Reconciling marker before mutating existing generated
+	// VAP/binding resources so neither clients nor policystatus observe ready=true while a
+	// new VAP generation or binding update is in flight (or retrying after an error).
+	if pol.GetStatus().Generated &&
+		(pol.GetStatus().ConditionStatus.IsReady() || !admissionpolicy.IsWebhookConfiguredReconciling(&pol.GetStatus().ConditionStatus)) &&
+		(needVAPCreate || vapSpecUpdated || needBindingCreate || bindingSpecUpdated) {
 		preMsg := fmt.Sprintf("Updating generated ValidatingAdmissionPolicy %q; waiting for API server observation.", vapName)
-		updatedPol, statusErr := c.updateValidatingPolicyStatusWithResult(ctx, pol, true, preservedWarnings(observedVAP), false, preMsg)
+		updatedPol, statusErr := c.updateValidatingPolicyStatusWithResult(ctx, pol, true, preservedWarnings(observedVAP), false, preMsg, true)
 		if statusErr != nil {
 			return statusErr
 		}
@@ -232,7 +237,7 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 			default:
 				condMsg = fmt.Sprintf("Generated ValidatingAdmissionPolicyBinding %q failed to reconcile: %v", vapBindingName, bindingErr)
 			}
-			if statusErr := c.updateValidatingPolicyStatus(ctx, pol, true, preservedWarnings(resultVAP), false, condMsg); statusErr != nil {
+			if _, statusErr := c.updateValidatingPolicyStatusWithResult(ctx, pol, true, preservedWarnings(resultVAP), false, condMsg, true); statusErr != nil {
 				return errors.Join(bindingErr, statusErr)
 			}
 		}

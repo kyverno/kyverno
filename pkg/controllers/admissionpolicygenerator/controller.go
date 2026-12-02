@@ -7,6 +7,7 @@ import (
 
 	"github.com/go-logr/logr"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	"github.com/kyverno/kyverno/pkg/admissionpolicy"
 	"github.com/kyverno/kyverno/pkg/auth/checker"
 	kyvernoclient "github.com/kyverno/kyverno/pkg/client/clientset/versioned"
 	policiesv1beta1informers "github.com/kyverno/kyverno/pkg/client/informers/externalversions/policies.kyverno.io/v1beta1"
@@ -294,7 +295,7 @@ func (c *controller) updateValidatingPolicyStatus(
 	vapReady bool,
 	vapConditionMsg string,
 ) error {
-	_, err := c.updateValidatingPolicyStatusWithResult(ctx, vpol, generated, msg, vapReady, vapConditionMsg)
+	_, err := c.updateValidatingPolicyStatusWithResult(ctx, vpol, generated, msg, vapReady, vapConditionMsg, false)
 	return err
 }
 
@@ -305,9 +306,11 @@ func (c *controller) updateValidatingPolicyStatusWithResult(
 	msg string,
 	vapReady bool,
 	vapConditionMsg string,
+	reconciling bool,
 ) (*policiesv1beta1.ValidatingPolicy, error) {
 	latest := vpol.DeepCopy()
 	wasGenerated := latest.Status.Generated
+	wasReconciling := admissionpolicy.IsWebhookConfiguredReconciling(&latest.Status.ConditionStatus)
 	latest.Status.Generated = generated
 	latest.Status.GetConditionStatus().Message = msg
 
@@ -319,7 +322,21 @@ func (c *controller) updateValidatingPolicyStatusWithResult(
 		if vapConditionMsg == "" {
 			vapConditionMsg = "Generated ValidatingAdmissionPolicy \"vpol-" + vpol.GetName() + "\" is not yet ready."
 		}
-		latest.Status.ConditionStatus.SetReadyByCondition(policiesv1beta1.PolicyConditionTypeWebhookConfigured, metav1.ConditionFalse, vapConditionMsg)
+		if reconciling {
+			admissionpolicy.SetWebhookConfiguredReconciling(&latest.Status.ConditionStatus, vapConditionMsg)
+		} else {
+			latest.Status.ConditionStatus.SetReadyByCondition(policiesv1beta1.PolicyConditionTypeWebhookConfigured, metav1.ConditionFalse, vapConditionMsg)
+			ready := false
+			latest.Status.ConditionStatus.Ready = &ready
+		}
+	} else if generated && vapReady && wasReconciling {
+		// Clear a lingering Reconciling marker from a previous interrupted reconcile so
+		// policystatus can re-evaluate both VAP readiness and RBAC permissions cleanly.
+		latest.Status.ConditionStatus.SetReadyByCondition(
+			policiesv1beta1.PolicyConditionTypeWebhookConfigured,
+			metav1.ConditionFalse,
+			"Generated ValidatingAdmissionPolicy resources reconciled; awaiting status verification.",
+		)
 		ready := false
 		latest.Status.ConditionStatus.Ready = &ready
 	} else if wasGenerated && !generated && vpol.Spec.AdmissionEnabled() {

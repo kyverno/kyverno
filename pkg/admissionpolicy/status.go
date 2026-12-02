@@ -2,10 +2,14 @@ package admissionpolicy
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
+	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -15,6 +19,13 @@ const (
 	ValidatingPolicyKind = "ValidatingPolicy"
 	// VAPEnforcedMessage is the WebhookConfigured condition message when a generated VAP is active without warnings.
 	VAPEnforcedMessage = "Admission is enforced by the generated ValidatingAdmissionPolicy."
+	// VAPReconcilingReason is recorded on the WebhookConfigured condition while the generator is
+	// updating or deleting generated VAP/binding resources (or retrying a failed mutation), so
+	// policystatus does not restore ready=true from an unchanged informer entry mid-handoff.
+	VAPReconcilingReason = "Reconciling"
+	// AnnotationPolicyGeneration records the owning ValidatingPolicy metadata.generation that a
+	// generated ValidatingAdmissionPolicy or ValidatingAdmissionPolicyBinding was built from.
+	AnnotationPolicyGeneration = "policies.kyverno.io/policy-generation"
 	// maxConditionMessageLength matches metav1.Condition.Message's CRD OpenAPI maxLength (32768 bytes).
 	maxConditionMessageLength = 32768
 )
@@ -46,6 +57,34 @@ func OwningValidatingPolicyName(obj metav1.Object) (string, bool) {
 	return "", false
 }
 
+// SetWebhookConfiguredReconciling sets the WebhookConfigured condition to False with
+// Reason=VAPReconcilingReason and clears Ready=false, recording a durable handoff marker
+// while admissionpolicy-generator is updating or deleting generated resources.
+func SetWebhookConfiguredReconciling(status *policiesv1beta1.ConditionStatus, message string) {
+	if status == nil {
+		return
+	}
+	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+		Type:               string(policiesv1beta1.PolicyConditionTypeWebhookConfigured),
+		Status:             metav1.ConditionFalse,
+		Reason:             VAPReconcilingReason,
+		Message:            truncateUTF8(message, maxConditionMessageLength),
+		LastTransitionTime: metav1.NewTime(time.Now().Truncate(time.Second)),
+	})
+	ready := false
+	status.Ready = &ready
+}
+
+// IsWebhookConfiguredReconciling reports whether the WebhookConfigured condition currently
+// carries the durable VAPReconcilingReason marker.
+func IsWebhookConfiguredReconciling(status *policiesv1beta1.ConditionStatus) bool {
+	if status == nil {
+		return false
+	}
+	cond := meta.FindStatusCondition(status.Conditions, string(policiesv1beta1.PolicyConditionTypeWebhookConfigured))
+	return cond != nil && cond.Status == metav1.ConditionFalse && cond.Reason == VAPReconcilingReason
+}
+
 // EvaluateValidatingAdmissionPolicyStatus evaluates whether the generated ValidatingAdmissionPolicy
 // and ValidatingAdmissionPolicyBinding for a ValidatingPolicy exist, belong to the current policy
 // instance, and have been observed by the Kubernetes API server at their current generation.
@@ -58,6 +97,19 @@ func EvaluateValidatingAdmissionPolicyStatus(
 	vap *admissionregistrationv1.ValidatingAdmissionPolicy,
 	binding *admissionregistrationv1.ValidatingAdmissionPolicyBinding,
 ) (ready bool, conditionMessage string, typeCheckMessage string) {
+	return EvaluateValidatingAdmissionPolicyStatusForGeneration(policyUID, policyName, 0, vap, binding)
+}
+
+// EvaluateValidatingAdmissionPolicyStatusForGeneration evaluates generated VAP/binding readiness
+// and, when policyGeneration > 0, additionally verifies any recorded policy-generation annotation
+// on the VAP and binding is at least policyGeneration.
+func EvaluateValidatingAdmissionPolicyStatusForGeneration(
+	policyUID types.UID,
+	policyName string,
+	policyGeneration int64,
+	vap *admissionregistrationv1.ValidatingAdmissionPolicy,
+	binding *admissionregistrationv1.ValidatingAdmissionPolicyBinding,
+) (ready bool, conditionMessage string, typeCheckMessage string) {
 	vapName := GeneratedValidatingAdmissionPolicyName(policyName)
 	bindingName := GeneratedValidatingAdmissionPolicyBindingName(policyName)
 
@@ -67,6 +119,11 @@ func EvaluateValidatingAdmissionPolicyStatus(
 	if hasMismatchedOwnerUID(vap.OwnerReferences, policyName, policyUID) {
 		return false, fmt.Sprintf("Generated ValidatingAdmissionPolicy %q belongs to an older policy instance.", vapName), ""
 	}
+	if policyGeneration > 0 {
+		if vapGen, ok := parseGenerationAnnotation(vap.Annotations); ok && vapGen < policyGeneration {
+			return false, fmt.Sprintf("Generated ValidatingAdmissionPolicy %q is outdated for policy generation %d (built from generation %d).", vapName, policyGeneration, vapGen), ""
+		}
+	}
 	if binding == nil || binding.DeletionTimestamp != nil {
 		return false, fmt.Sprintf("Generated ValidatingAdmissionPolicyBinding %q is not yet available.", bindingName), ""
 	}
@@ -75,6 +132,11 @@ func EvaluateValidatingAdmissionPolicyStatus(
 	}
 	if binding.Spec.PolicyName != vapName {
 		return false, fmt.Sprintf("Generated ValidatingAdmissionPolicyBinding %q targets policy %q instead of %q.", bindingName, binding.Spec.PolicyName, vapName), ""
+	}
+	if policyGeneration > 0 {
+		if bindGen, ok := parseGenerationAnnotation(binding.Annotations); ok && bindGen < policyGeneration {
+			return false, fmt.Sprintf("Generated ValidatingAdmissionPolicyBinding %q is outdated for policy generation %d (built from generation %d).", bindingName, policyGeneration, bindGen), ""
+		}
 	}
 	if vap.Status.ObservedGeneration <= 0 || vap.Status.ObservedGeneration < vap.Generation {
 		return false, fmt.Sprintf(
@@ -134,6 +196,21 @@ func hasMismatchedOwnerUID(refs []metav1.OwnerReference, policyName string, poli
 		}
 	}
 	return false
+}
+
+func parseGenerationAnnotation(annotations map[string]string) (int64, bool) {
+	if len(annotations) == 0 {
+		return 0, false
+	}
+	raw, ok := annotations[AnnotationPolicyGeneration]
+	if !ok || raw == "" {
+		return 0, false
+	}
+	gen, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return gen, true
 }
 
 func truncateUTF8(s string, maxBytes int) string {

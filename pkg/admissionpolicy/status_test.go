@@ -5,6 +5,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
@@ -263,4 +264,47 @@ func TestOwningValidatingPolicyName(t *testing.T) {
 	name, ok = OwningValidatingPolicyName(owned)
 	assert.True(t, ok)
 	assert.Equal(t, "require-labels", name)
+}
+
+func TestEvaluateValidatingAdmissionPolicyStatusForGeneration_AndReconcilingMarker(t *testing.T) {
+	t.Parallel()
+
+	vap := &admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "vpol-require-labels",
+			Generation:  1,
+			Annotations: map[string]string{AnnotationPolicyGeneration: "1"},
+		},
+		Status: admissionregistrationv1.ValidatingAdmissionPolicyStatus{ObservedGeneration: 1},
+	}
+	binding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "vpol-require-labels-binding",
+			Annotations: map[string]string{AnnotationPolicyGeneration: "1"},
+		},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{PolicyName: "vpol-require-labels"},
+	}
+
+	ready, msg, _ := EvaluateValidatingAdmissionPolicyStatusForGeneration("uid-1", "require-labels", 1, vap, binding)
+	assert.True(t, ready)
+	assert.Equal(t, VAPEnforcedMessage, msg)
+
+	// Advancing policyGeneration to 2 makes the generation-1 VAP report outdated.
+	ready, msg, _ = EvaluateValidatingAdmissionPolicyStatusForGeneration("uid-1", "require-labels", 2, vap, binding)
+	assert.False(t, ready)
+	assert.Contains(t, msg, "outdated for policy generation 2")
+
+	// Updating VAP annotation to 2 while binding is still 1 makes the binding report outdated.
+	vapGen2 := vap.DeepCopy()
+	vapGen2.Annotations[AnnotationPolicyGeneration] = "2"
+	ready, msg, _ = EvaluateValidatingAdmissionPolicyStatusForGeneration("uid-1", "require-labels", 2, vapGen2, binding)
+	assert.False(t, ready)
+	assert.Contains(t, msg, "outdated for policy generation 2")
+
+	// Durable Reconciling marker round-trip.
+	var cs policiesv1beta1.ConditionStatus
+	assert.False(t, IsWebhookConfiguredReconciling(&cs))
+	SetWebhookConfiguredReconciling(&cs, "Updating generated ValidatingAdmissionPolicy.")
+	assert.True(t, IsWebhookConfiguredReconciling(&cs))
+	assert.False(t, cs.IsReady())
 }
