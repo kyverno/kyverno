@@ -315,3 +315,52 @@ func TestPrefetchSkipsCachedImages(t *testing.T) {
 		})
 	}
 }
+
+// panickingVerifier panics for one image and records the images it verified.
+type panickingVerifier struct {
+	images *latencyImages
+	panics string
+	mu     sync.Mutex
+	done   map[string]bool
+}
+
+func (v *panickingVerifier) VerifyImageSignature(_ context.Context, img *imagedataloader.ImageData, _ *policiesv1beta1.Attestor) error {
+	image := v.images.nameOf(img)
+	if image == v.panics {
+		panic("verifier bug")
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.done[image] = true
+	return nil
+}
+
+func (v *panickingVerifier) VerifyAttestationSignature(context.Context, *imagedataloader.ImageData, *policiesv1beta1.Attestation, *policiesv1beta1.Attestor) error {
+	return errors.New("not used")
+}
+
+// TestPrefetchRecoversFromPanic checks that a panic while prefetching one image
+// does not take the process down, leaves no result for that image, and does not
+// stop the other images from being prefetched.
+func TestPrefetchRecoversFromPanic(t *testing.T) {
+	t.Parallel()
+	env, err := cel.NewEnv(Lib())
+	require.NoError(t, err)
+	policy := &policiesv1beta1.ImageValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "panic", UID: "panic"}}
+	ivFuncs := mustNewIvFuncs(t, logr.Discard(), policy, nil, env.CELTypeAdapter(), nil)
+	images, _ := podImages(4)
+	imgs := newLatencyImages(0)
+	verifier := &panickingVerifier{images: imgs, panics: images[1], done: map[string]bool{}}
+	r := NewRuntimeForPolicy(context.Background(), ivFuncs, imgs, nil, NewImageVerificationResults())
+	r.functions.cosignVerifier = verifier
+	attestor := policiesv1beta1.Attestor{Name: "cosign-key", Cosign: &policiesv1beta1.Cosign{}}
+
+	require.NotPanics(t, func() { r.PrefetchImageSignatures(images, []policiesv1beta1.Attestor{attestor}, 4) })
+	for i, image := range images {
+		key, ok := prefetchKey(image, attestor)
+		require.True(t, ok)
+		_, found := r.functions.prefetched.take(key)
+		require.Equal(t, i != 1, found, image)
+		require.Equal(t, i != 1, verifier.done[image], image)
+	}
+}

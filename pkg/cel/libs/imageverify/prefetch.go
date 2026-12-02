@@ -3,6 +3,7 @@ package imageverify
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"sync"
 	"sync/atomic"
 
@@ -117,6 +118,15 @@ func (r Runtime) PrefetchImageSignatures(images []string, attestors []v1beta1.At
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
+			// A panic in this goroutine would not be recovered by the request
+			// handler and would stop the process. Drop the prefetch instead:
+			// verifyImageSignatures then verifies the image on the request
+			// goroutine, as it does without prefetching.
+			defer func() {
+				if r := recover(); r != nil {
+					f.logger.Error(fmt.Errorf("panic: %v", r), "prefetch: signature verification panicked, verification will retry", "image", image)
+				}
+			}()
 			f.prefetchImage(ctx, image, usable)
 		}()
 	}
