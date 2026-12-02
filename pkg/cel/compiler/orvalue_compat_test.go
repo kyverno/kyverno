@@ -625,18 +625,56 @@ func TestOrValueCompat_StaticTypesAndCompileChecks(t *testing.T) {
 				}
 
 				ann := admissionregistrationv1.AuditAnnotation{
-					Key:             "workload-user",
-					ValueExpression: `request.userInfo.?username.orValue("unnamed")`,
+					Key:             "workload-name",
+					ValueExpression: `object.metadata.?name.orValue("unnamed")`,
 				}
 				compiledAnn, errs := CompileAuditAnnotations(field.NewPath("spec", "auditAnnotations"), baseEnv, ann)
 				require.Empty(t, errs)
-				require.Contains(t, compiledAnn, "workload-user")
-				annOut, _, annErr := compiledAnn["workload-user"].ContextEval(context.Background(), map[string]any{
+				require.Contains(t, compiledAnn, "workload-name")
+				annOut, _, annErr := compiledAnn["workload-name"].ContextEval(context.Background(), map[string]any{
 					"object":  map[string]any{"metadata": map[string]any{}},
 					"request": map[string]any{},
 				})
 				require.NoError(t, annErr)
 				assert.Equal(t, "unnamed", annOut.Value())
+
+				bareValRule := admissionregistrationv1.Validation{
+					Expression:        `object.spec.?securityContext.?runAsNonRoot.orValue(false)`,
+					MessageExpression: `object.metadata.?name.orValue("unnamed")`,
+				}
+				bareCompiledVal, bareErrs := CompileValidation(field.NewPath("spec", "validations").Index(1), baseEnv, bareValRule, traceMode)
+				require.Empty(t, bareErrs, "bare CompileValidation(trace=%v) failed", traceMode)
+				bareOut, _, bareEvalErr := bareCompiledVal.Program.ContextEval(context.Background(), map[string]any{
+					"object":  map[string]any{"metadata": map[string]any{}, "spec": map[string]any{}},
+					"request": map[string]any{},
+				})
+				require.NoError(t, bareEvalErr)
+				assert.Equal(t, false, bareOut.Value())
+				bareMsgOut, _, bareMsgErr := bareCompiledVal.MessageExpression.ContextEval(context.Background(), map[string]any{
+					"object":  map[string]any{"metadata": map[string]any{}},
+					"request": map[string]any{},
+				})
+				require.NoError(t, bareMsgErr)
+				assert.Equal(t, "unnamed", bareMsgOut.Value())
+
+				chainedMsgRule := admissionregistrationv1.Validation{
+					Expression:        `object.spec.?securityContext.?runAsNonRoot.orValue(false)`,
+					MessageExpression: `object.metadata.?name.orValue(object.metadata.?generateName.orValue("unnamed"))`,
+				}
+				chainedCompiled, chainedErrs := CompileValidation(field.NewPath("spec", "validations").Index(2), baseEnv, chainedMsgRule, false)
+				require.Empty(t, chainedErrs)
+				chainedMsgOut, _, chainedMsgErr := chainedCompiled.MessageExpression.ContextEval(context.Background(), map[string]any{
+					"object":  map[string]any{"metadata": map[string]any{}},
+					"request": map[string]any{},
+				})
+				require.NoError(t, chainedMsgErr)
+				assert.Equal(t, "unnamed", chainedMsgOut.Value())
+
+				_, badFallbackErrs := CompileValidation(field.NewPath("spec", "validations").Index(3), baseEnv, admissionregistrationv1.Validation{
+					Expression: `object.spec.?securityContext.?runAsNonRoot.orValue(123)`,
+				}, false)
+				require.NotEmpty(t, badFallbackErrs)
+				assert.Contains(t, badFallbackErrs.ToAggregate().Error(), "output is expected to be of type bool")
 			})
 		}
 	})

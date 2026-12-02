@@ -94,8 +94,8 @@ func TestOrValueCompat_AllPolicyCompilers(t *testing.T) {
 						}},
 						Validations: []admissionregistrationv1.Validation{
 							{
-								Expression:        `object.spec.?securityContext.?runAsNonRoot.orValue(false) == true`,
-								MessageExpression: `object.metadata.?name.orValue(object.metadata.generateName) + " must set runAsNonRoot"`,
+								Expression:        `object.spec.?securityContext.?runAsNonRoot.orValue(false)`,
+								MessageExpression: `object.metadata.?name.orValue("unnamed")`,
 							},
 							{
 								Expression: `!request.?dryRun.orValue(false)`,
@@ -122,7 +122,7 @@ func TestOrValueCompat_AllPolicyCompilers(t *testing.T) {
 				require.NoError(t, err)
 				require.NotNil(t, failRes)
 				assert.False(t, failRes.Result)
-				assert.Contains(t, failRes.Message, "web-1 must set runAsNonRoot")
+				assert.Equal(t, "unnamed", failRes.Message)
 
 				badPol := &policiesv1beta1.ValidatingPolicy{
 					ObjectMeta: metav1.ObjectMeta{Name: "vpol-bad-orvalue"},
@@ -135,6 +135,30 @@ func TestOrValueCompat_AllPolicyCompilers(t *testing.T) {
 				_, badErrs := vpolcompiler.NewCompiler().Compile(badPol, nil)
 				require.NotEmpty(t, badErrs)
 				assert.Contains(t, badErrs.ToAggregate().Error(), "found no matching overload for 'orValue'")
+
+				badFallbackPol := &policiesv1beta1.ValidatingPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: "vpol-bad-dyn-fallback"},
+					Spec: policiesv1beta1.ValidatingPolicySpec{
+						Validations: []admissionregistrationv1.Validation{{
+							Expression: `object.spec.?securityContext.?runAsNonRoot.orValue(123)`,
+						}},
+					},
+				}
+				_, badFallbackErrs := vpolcompiler.NewCompiler().Compile(badFallbackPol, nil)
+				require.NotEmpty(t, badFallbackErrs)
+				assert.Contains(t, badFallbackErrs.ToAggregate().Error(), "output is expected to be of type bool")
+
+				badDynPol := &policiesv1beta1.ValidatingPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: "vpol-bad-plain-dyn"},
+					Spec: policiesv1beta1.ValidatingPolicySpec{
+						Validations: []admissionregistrationv1.Validation{{
+							Expression: `object.metadata.name`,
+						}},
+					},
+				}
+				_, badDynErrs := vpolcompiler.NewCompiler().Compile(badDynPol, nil)
+				require.NotEmpty(t, badDynErrs)
+				assert.Contains(t, badDynErrs.ToAggregate().Error(), "output is expected to be of type bool")
 			},
 		},
 		{
@@ -193,7 +217,7 @@ func TestOrValueCompat_AllPolicyCompilers(t *testing.T) {
 						},
 						MatchConditions: []admissionregistrationv1.MatchCondition{{
 							Name:       "has-flag",
-							Expression: `object.?enabled.orValue(false) == true`,
+							Expression: `object.?enabled.orValue(false)`,
 						}},
 						Mutations: []admissionregistrationv1alpha1.Mutation{{
 							PatchType: admissionregistrationv1alpha1.PatchTypeJSONPatch,
@@ -250,7 +274,7 @@ func TestOrValueCompat_AllPolicyCompilers(t *testing.T) {
 					Spec: policiesv1beta1.GeneratingPolicySpec{
 						MatchConditions: []admissionregistrationv1.MatchCondition{{
 							Name:       "nonroot",
-							Expression: `object.spec.?securityContext.?runAsNonRoot.orValue(false) == true`,
+							Expression: `object.spec.?securityContext.?runAsNonRoot.orValue(false)`,
 						}},
 						Generation: []policiesv1beta1.Generation{{
 							Expression: `generator.Apply(object.metadata.?namespace.orValue(object.metadata.missingNs), [{"apiVersion": dyn("v1"), "kind": dyn("ConfigMap"), "metadata": dyn({"name": "gen-cm"})}])`,
@@ -312,7 +336,7 @@ func TestOrValueCompat_AllPolicyCompilers(t *testing.T) {
 							},
 							{
 								Name:       "nonroot",
-								Expression: `object.spec.?securityContext.?runAsNonRoot.orValue(false) == true`,
+								Expression: `object.spec.?securityContext.?runAsNonRoot.orValue(false)`,
 							},
 						},
 					},

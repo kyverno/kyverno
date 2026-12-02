@@ -427,6 +427,39 @@ func isContainerKind(t *types.Type) bool {
 	return t.Kind() == types.ListKind || t.Kind() == types.MapKind || t.Kind() == types.OpaqueKind
 }
 
+// hasOrValueCompatOutputType reports whether a dyn-typed AST has an __orValueCompat__
+// root whose fallback branch resolves to one of expectedTypes. This lets top-level policy
+// expressions on untyped dyn receivers (e.g. object.spec.?runAsNonRoot.orValue(false)
+// and object.metadata.?name.orValue("unnamed")) satisfy policy output-type boundaries
+// without narrowing dyn receivers inside enclosing expressions.
+func hasOrValueCompatOutputType(celAST *cel.Ast, expectedTypes ...*types.Type) bool {
+	if celAST == nil {
+		return false
+	}
+	nativeAST := celAST.NativeRep()
+	root := nativeAST.Expr()
+	if root.Kind() != ast.CallKind || root.AsCall().FunctionName() != orValueCompatFuncName || len(root.AsCall().Args()) != 2 {
+		return false
+	}
+	return orValueFallbackMatches(nativeAST, root.AsCall().Args()[1], expectedTypes...)
+}
+
+func orValueFallbackMatches(nativeAST *ast.AST, e ast.Expr, expectedTypes ...*types.Type) bool {
+	t := nativeAST.GetType(e.ID())
+	if t == nil {
+		return false
+	}
+	for _, exp := range expectedTypes {
+		if t.IsExactType(exp) {
+			return true
+		}
+	}
+	if t.IsExactType(types.DynType) && e.Kind() == ast.CallKind && e.AsCall().FunctionName() == orValueCompatFuncName && len(e.AsCall().Args()) == 2 {
+		return orValueFallbackMatches(nativeAST, e.AsCall().Args()[1], expectedTypes...)
+	}
+	return false
+}
+
 // orValueCompatDecorator replaces strict __orValueCompat__ call nodes with lazyOrValue
 // interpretables so that rhs is never evaluated when lhs already yields a value or a
 // resource error.
