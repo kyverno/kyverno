@@ -888,6 +888,22 @@ func (wm *WatchManager) syncSourceDownstreams(watcher *watcher, obj *unstructure
 	source.SetCreationTimestamp(metav1.Time{})
 	source.SetManagedFields(nil)
 	source.SetResourceVersion("")
+	// gate the cluster-wide downstream list on the in-memory cache: if no cached
+	// downstream carries this source's UID on the source-UID label, the list can
+	// find nothing to sync, so skip the API call entirely. The list path already
+	// skips any downstream not in the cache, so the gate is behavior-preserving.
+	hasCachedDownstream := false
+	for _, cached := range watcher.metadataCache {
+		if cached.Labels[common.GenerateSourceUIDLabel] == string(uid) {
+			hasCachedDownstream = true
+			break
+		}
+	}
+	if !hasCachedDownstream {
+		wm.log.V(4).Info("no cached downstream clones from this source, skipping downstream list",
+			"source", obj.GetName(), "namespace", obj.GetNamespace())
+		return
+	}
 	// fetch downstreams that have the source UID label.
 	sourceLabel := map[string]string{
 		common.GenerateSourceUIDLabel: string(uid),
