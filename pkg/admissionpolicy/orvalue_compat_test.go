@@ -38,8 +38,9 @@ func TestAdmissionPolicyCompiler_OrValueCompat(t *testing.T) {
 		{
 			name: "top-level bool and lazy fallback pass through NewCompositedCompiler when LHS present",
 			expressions: []string{
-				`object.spec.?securityContext.?runAsNonRoot.orValue(false)`,
+				`object.spec.?securityContext.?runAsNonRoot.orValue(false) == true`,
 				`object.metadata.?name.orValue(object.metadata.generateName) == "web-1"`,
+				`!request.?dryRun.orValue(false)`,
 			},
 			podObject: basePod(
 				map[string]any{"name": "web-1", "namespace": "default"},
@@ -66,7 +67,7 @@ func TestAdmissionPolicyCompiler_OrValueCompat(t *testing.T) {
 		{
 			name: "top-level bool fallback evaluates false and fails rule when field absent",
 			expressions: []string{
-				`object.spec.?securityContext.?runAsNonRoot.orValue(false)`,
+				`object.spec.?securityContext.?runAsNonRoot.orValue(false) == true`,
 			},
 			podObject: basePod(
 				map[string]any{"name": "web-3", "namespace": "default"},
@@ -111,6 +112,19 @@ func TestAdmissionPolicyCompiler_OrValueCompat(t *testing.T) {
 			},
 			podObject: basePod(
 				map[string]any{"name": "web-6", "namespace": "default"},
+				map[string]any{
+					"containers": []any{map[string]any{"name": "nginx", "image": "nginx:1.27"}},
+				},
+			),
+			wantStatus: engineapi.RuleStatusPass,
+		},
+		{
+			name: "optional dyn receiver with string fallback preserves dyn for enclosing arithmetic",
+			expressions: []string{
+				`object.metadata.?count.orValue('missing') + 1 == 8`,
+			},
+			podObject: basePod(
+				map[string]any{"name": "web-7", "namespace": "default", "count": 7},
 				map[string]any{
 					"containers": []any{map[string]any{"name": "nginx", "image": "nginx:1.27"}},
 				},

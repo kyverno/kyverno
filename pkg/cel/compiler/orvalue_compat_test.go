@@ -51,34 +51,84 @@ func TestOrValueCompat_StaticTypesAndCompileChecks(t *testing.T) {
 		wantType *cel.Type
 	}{
 		{
-			name:     "optional chain with bool fallback keeps bool type",
-			expr:     `object.spec.?securityContext.?runAsNonRoot.orValue(false)`,
+			name:     "typed optional bool with bool fallback keeps bool type",
+			expr:     `request.?dryRun.orValue(false)`,
 			wantType: types.BoolType,
 		},
 		{
-			name:     "optional chain with string fallback keeps string type",
-			expr:     `object.metadata.?name.orValue("unnamed")`,
+			name:     "typed optional string with string fallback keeps string type",
+			expr:     `request.userInfo.?username.orValue("unnamed")`,
 			wantType: types.StringType,
 		},
 		{
-			name:     "optional map lookup with string fallback keeps string type",
-			expr:     `object.metadata.?labels[?'env'].orValue('default')`,
+			name:     "typed optional map lookup with string fallback keeps string type",
+			expr:     `{"env": "prod"}[?'env'].orValue('default')`,
 			wantType: types.StringType,
 		},
 		{
-			name:     "optional int fallback keeps int type",
-			expr:     `object.spec.?replicas.orValue(1)`,
+			name:     "typed optional int with int fallback keeps int type",
+			expr:     `optional.of(3).orValue(1)`,
 			wantType: types.IntType,
 		},
 		{
-			name:     "optional list fallback keeps list(string) type",
-			expr:     `object.spec.?finalizers.orValue(['kubernetes'])`,
+			name:     "typed optional list with list fallback keeps list(string) type",
+			expr:     `optional.of(['kubernetes']).orValue(['default'])`,
 			wantType: cel.ListType(types.StringType),
 		},
 		{
-			name:     "concrete non-optional dyn LHS with bool fallback preserves bool type",
-			expr:     `object.spec.runAsNonRoot.orValue(true)`,
+			name:     "optional dyn receiver with bool fallback preserves dyn type",
+			expr:     `object.spec.?securityContext.?runAsNonRoot.orValue(false)`,
+			wantType: types.DynType,
+		},
+		{
+			name:     "optional dyn receiver with string fallback preserves dyn type",
+			expr:     `object.?count.orValue('missing')`,
+			wantType: types.DynType,
+		},
+		{
+			name:     "optional dyn receiver with string fallback compiles in arithmetic expression",
+			expr:     `object.?count.orValue('missing') + 1 == 8`,
 			wantType: types.BoolType,
+		},
+		{
+			name:     "optional dyn metadata name preserves dyn type",
+			expr:     `object.metadata.?name.orValue("unnamed")`,
+			wantType: types.DynType,
+		},
+		{
+			name:     "optional dyn map lookup preserves dyn type",
+			expr:     `object.metadata.?labels[?'env'].orValue('default')`,
+			wantType: types.DynType,
+		},
+		{
+			name:     "optional dyn int fallback preserves dyn type",
+			expr:     `object.spec.?replicas.orValue(1)`,
+			wantType: types.DynType,
+		},
+		{
+			name:     "optional dyn list fallback preserves dyn type",
+			expr:     `object.spec.?finalizers.orValue(['kubernetes'])`,
+			wantType: types.DynType,
+		},
+		{
+			name:     "concrete non-optional dyn LHS preserves dyn type",
+			expr:     `object.spec.runAsNonRoot.orValue(true)`,
+			wantType: types.DynType,
+		},
+		{
+			name:     "list with dyn element and string list fallback preserves list(dyn)",
+			expr:     `[object.x].orValue(['a'])`,
+			wantType: cel.ListType(types.DynType),
+		},
+		{
+			name:     "map with dyn value and int map fallback preserves map(string, dyn)",
+			expr:     `{"k": object.v}.orValue({"k": 1})`,
+			wantType: cel.MapType(types.StringType, types.DynType),
+		},
+		{
+			name:     "empty list with string list fallback narrows TypeParam to list(string)",
+			expr:     `[].orValue(['a'])`,
+			wantType: cel.ListType(types.StringType),
 		},
 		{
 			name:     "concrete optional LHS paired with dyn RHS retains LHS type bool",
@@ -101,9 +151,9 @@ func TestOrValueCompat_StaticTypesAndCompileChecks(t *testing.T) {
 			wantType: types.StringType,
 		},
 		{
-			name:     "chained orValue retains exact type",
+			name:     "chained optional dyn orValue preserves dyn type",
 			expr:     `object.metadata.?name.orValue(object.metadata.?generateName.orValue("gen-"))`,
-			wantType: types.StringType,
+			wantType: types.DynType,
 		},
 		{
 			name:     "compatible concrete list with empty list literal retains list(int)",
@@ -341,6 +391,60 @@ func TestOrValueCompat_StaticTypesAndCompileChecks(t *testing.T) {
 				object: map[string]any{},
 				want:   int64(3),
 			},
+			{
+				name:   "optional dyn receiver with string fallback preserves dyn and executes arithmetic on runtime int",
+				expr:   `object.?count.orValue('missing') + 1 == 8`,
+				object: map[string]any{"count": 7},
+				want:   true,
+			},
+			{
+				name:   "concrete dyn receiver with string fallback preserves dyn and executes arithmetic on runtime int",
+				expr:   `object.count.orValue('missing') + 1 == 8`,
+				object: map[string]any{"count": 7},
+				want:   true,
+			},
+			{
+				name:   "dyn receiver with empty list fallback preserves dyn and executes arithmetic on runtime int",
+				expr:   `object.fallback.orValue([]) + 1 == 8`,
+				object: map[string]any{"fallback": 7},
+				want:   true,
+			},
+			{
+				name:   "list with dyn element and string list fallback preserves list(dyn) for runtime int",
+				expr:   `[object.x].orValue(['missing'])[0] + 1 == 8`,
+				object: map[string]any{"x": 7},
+				want:   true,
+			},
+			{
+				name:   "map with dyn value and string map fallback preserves map(string, dyn) for runtime int",
+				expr:   `{"k": object.v}.orValue({"k": "missing"})["k"] + 1 == 8`,
+				object: map[string]any{"v": 7},
+				want:   true,
+			},
+			{
+				name:   "optional.none receiver with optional container fallback resolves inner value",
+				expr:   `optional.none().orValue(optional.of("x")).orValue("y")`,
+				object: map[string]any{},
+				want:   "x",
+			},
+			{
+				name:   "concrete null receiver with optional container fallback returns null",
+				expr:   `null.orValue(optional.of("x"))`,
+				object: map[string]any{},
+				want:   types.NullValue,
+			},
+			{
+				name:   "null list element paired with dyn list widens slot to dyn",
+				expr:   `[null].orValue([object.x])[0]`,
+				object: map[string]any{"x": 7},
+				want:   types.NullValue,
+			},
+			{
+				name:   "null list element paired with dyn list compiles enclosing arithmetic",
+				expr:   `optional.none().orValue([object.x])[0] + 1 == 8`,
+				object: map[string]any{"x": 7},
+				want:   true,
+			},
 		}
 		for _, tc := range execCases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -426,8 +530,11 @@ func TestOrValueCompat_StaticTypesAndCompileChecks(t *testing.T) {
 			{name: "chained empty list orValue preserves list(dyn) and rejects bool", expr: `[].orValue([]).orValue(false)`, wantErr: "found no matching overload for 'orValue' applied to '(list(dyn), bool)'"},
 			{name: "chained empty map orValue preserves map(dyn, dyn) and rejects bool", expr: `{}.orValue({}).orValue(false)`, wantErr: "found no matching overload for 'orValue' applied to '(map(dyn, dyn), bool)'"},
 			{name: "chained empty list with dyn fallback preserves list(dyn) and rejects bool", expr: `[].orValue(object.fallback).orValue(false)`, wantErr: "found no matching overload for 'orValue' applied to '(list(dyn), bool)'"},
-			{name: "chained dyn LHS with empty list fallback preserves list(dyn) and rejects bool", expr: `object.fallback.orValue([]).orValue(false)`, wantErr: "found no matching overload for 'orValue' applied to '(list(dyn), bool)'"},
-			{name: "chained nested optional(dyn) preserves opaque optional type and rejects bool", expr: `optional.of(optional.none()).orValue(optional.of(optional.none())).orValue(false)`, wantErr: "found no matching overload for 'orValue' applied to '(optional_type(optional_type(dyn)), bool)'"},
+			{name: "list with dyn element and empty list fallback preserves list(dyn) and rejects bool", expr: `[object.x].orValue([]).orValue(false)`, wantErr: "found no matching overload for 'orValue' applied to '(list(dyn), bool)'"},
+			{name: "optional.none with string fallback narrows TypeParam and rejects int addition", expr: `optional.none().orValue("missing") + 1`, wantErr: "found no matching overload for '_+_'"},
+			{name: "empty list with string list fallback narrows TypeParam and rejects int addition", expr: `[].orValue(["missing"])[0] + 1`, wantErr: "found no matching overload for '_+_'"},
+			{name: "null with optional(string) fallback preserves optional(string) and rejects int orValue", expr: `null.orValue(optional.of("x")).orValue(123)`, wantErr: "found no matching overload for 'orValue'"},
+			{name: "chained nested optional(string) preserves opaque optional type and rejects bool", expr: `optional.of(optional.of("x")).orValue(optional.of("y")).orValue(false)`, wantErr: "found no matching overload for 'orValue' applied to '(optional_type(string), bool)'"},
 		}
 		for _, tc := range badCases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -517,13 +624,13 @@ func TestOrValueCompat_StaticTypesAndCompileChecks(t *testing.T) {
 				}
 
 				ann := admissionregistrationv1.AuditAnnotation{
-					Key:             "workload-name",
-					ValueExpression: `object.metadata.?name.orValue("unnamed")`,
+					Key:             "workload-user",
+					ValueExpression: `request.userInfo.?username.orValue("unnamed")`,
 				}
 				compiledAnn, errs := CompileAuditAnnotations(field.NewPath("spec", "auditAnnotations"), baseEnv, ann)
 				require.Empty(t, errs)
-				require.Contains(t, compiledAnn, "workload-name")
-				annOut, _, annErr := compiledAnn["workload-name"].ContextEval(context.Background(), map[string]any{
+				require.Contains(t, compiledAnn, "workload-user")
+				annOut, _, annErr := compiledAnn["workload-user"].ContextEval(context.Background(), map[string]any{
 					"object":  map[string]any{"metadata": map[string]any{}},
 					"request": map[string]any{},
 				})
@@ -854,6 +961,19 @@ func TestOrValueCompat_LazyShortCircuitAndSemantics(t *testing.T) {
 			n := &lazyOrValue{
 				id:  40,
 				lhs: interpreter.NewConstValue(41, nilOpt),
+				rhs: countingRHS,
+			}
+			out := n.Eval(interpreter.EmptyActivation())
+			assert.Equal(t, int64(1), rhsEvalCalls.Load())
+			assert.Equal(t, "fallback", out.Value())
+		})
+
+		t.Run("typed-nil Err LHS evaluates counting RHS once without panicking", func(t *testing.T) {
+			rhsEvalCalls.Store(0)
+			var nilErr *types.Err
+			n := &lazyOrValue{
+				id:  42,
+				lhs: interpreter.NewConstValue(43, nilErr),
 				rhs: countingRHS,
 			}
 			out := n.Eval(interpreter.EmptyActivation())

@@ -68,6 +68,7 @@ func TestOrValueCompat_AllPolicyCompilers(t *testing.T) {
 				"name":      "web-1",
 				"namespace": "default",
 				"labels":    map[string]any{"app": "web"},
+				"count":     int64(7),
 			},
 			"spec": map[string]any{
 				"securityContext": map[string]any{
@@ -91,10 +92,18 @@ func TestOrValueCompat_AllPolicyCompilers(t *testing.T) {
 							Name:       "has-name-or-gen",
 							Expression: `object.metadata.?name.orValue(object.metadata.generateName) == "web-1"`,
 						}},
-						Validations: []admissionregistrationv1.Validation{{
-							Expression:        `object.spec.?securityContext.?runAsNonRoot.orValue(false)`,
-							MessageExpression: `object.metadata.?name.orValue(object.metadata.generateName) + " must set runAsNonRoot"`,
-						}},
+						Validations: []admissionregistrationv1.Validation{
+							{
+								Expression:        `object.spec.?securityContext.?runAsNonRoot.orValue(false) == true`,
+								MessageExpression: `object.metadata.?name.orValue(object.metadata.generateName) + " must set runAsNonRoot"`,
+							},
+							{
+								Expression: `!request.?dryRun.orValue(false)`,
+							},
+							{
+								Expression: `object.metadata.?count.orValue('missing') + 1 == 8`,
+							},
+						},
 					},
 				}
 				compiled, errs := vpolcompiler.NewCompiler().Compile(pol, nil)
@@ -184,7 +193,7 @@ func TestOrValueCompat_AllPolicyCompilers(t *testing.T) {
 						},
 						MatchConditions: []admissionregistrationv1.MatchCondition{{
 							Name:       "has-flag",
-							Expression: `object.?enabled.orValue(false)`,
+							Expression: `object.?enabled.orValue(false) == true`,
 						}},
 						Mutations: []admissionregistrationv1alpha1.Mutation{{
 							PatchType: admissionregistrationv1alpha1.PatchTypeJSONPatch,
@@ -241,7 +250,7 @@ func TestOrValueCompat_AllPolicyCompilers(t *testing.T) {
 					Spec: policiesv1beta1.GeneratingPolicySpec{
 						MatchConditions: []admissionregistrationv1.MatchCondition{{
 							Name:       "nonroot",
-							Expression: `object.spec.?securityContext.?runAsNonRoot.orValue(false)`,
+							Expression: `object.spec.?securityContext.?runAsNonRoot.orValue(false) == true`,
 						}},
 						Generation: []policiesv1beta1.Generation{{
 							Expression: `generator.Apply(object.metadata.?namespace.orValue(object.metadata.missingNs), [{"apiVersion": dyn("v1"), "kind": dyn("ConfigMap"), "metadata": dyn({"name": "gen-cm"})}])`,
@@ -303,7 +312,7 @@ func TestOrValueCompat_AllPolicyCompilers(t *testing.T) {
 							},
 							{
 								Name:       "nonroot",
-								Expression: `object.spec.?securityContext.?runAsNonRoot.orValue(false)`,
+								Expression: `object.spec.?securityContext.?runAsNonRoot.orValue(false) == true`,
 							},
 						},
 					},

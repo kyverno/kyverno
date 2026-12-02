@@ -329,71 +329,97 @@ func compatibleOrValueTypes(a, b *types.Type) bool {
 	}
 }
 
-// refineOrValueType resolves the static result type from dyn while preserving known
-// container structure (list, map, opaque) even when element/key/value parameters are
-// dynamic, null, or unbound type parameters.
+// refineOrValueType resolves the static result type from dyn while preserving dynamic
+// receivers and known container structure (list, map, opaque). Unbound placeholders
+// (optional.none(), empty list/map literals) and null placeholders adopt the
+// complementary concrete type, whereas dyn receivers remain dyn because they can
+// supply any runtime type when present.
 func refineOrValueType(lhsInner, rhsType *types.Type, lhsExpr ast.Expr) *types.Type {
+	if isOptionalNoneCall(lhsExpr) {
+		if rhsType.Kind() == types.DynKind {
+			return nil
+		}
+		return rhsType
+	}
+	if isEmptyListLiteral(lhsExpr) && rhsType.Kind() == types.ListKind {
+		return rhsType
+	}
+	if isEmptyMapLiteral(lhsExpr) && rhsType.Kind() == types.MapKind {
+		return rhsType
+	}
 	if refined := refineContainerOrConcreteType(lhsInner, rhsType); refined != nil {
 		return refined
 	}
-	if rhsType.Kind() == types.NullTypeKind &&
-		(lhsInner.Kind() == types.NullTypeKind || (lhsExpr.Kind() == ast.CallKind && lhsExpr.AsCall().FunctionName() == "optional.none")) {
+	if rhsType.Kind() == types.NullTypeKind && lhsInner.Kind() == types.NullTypeKind {
 		return types.NullType
 	}
 	return nil
+}
+
+func isOptionalNoneCall(e ast.Expr) bool {
+	return e.Kind() == ast.CallKind && e.AsCall().FunctionName() == "optional.none"
+}
+
+func isEmptyListLiteral(e ast.Expr) bool {
+	return e.Kind() == ast.ListKind && len(e.AsList().Elements()) == 0
+}
+
+func isEmptyMapLiteral(e ast.Expr) bool {
+	return e.Kind() == ast.MapKind && len(e.AsMap().Entries()) == 0
 }
 
 func refineContainerOrConcreteType(a, b *types.Type) *types.Type {
 	if !hasNullOrDynamicOrTypeParam(a) {
 		return a
 	}
-	if !hasNullOrDynamicOrTypeParam(b) {
-		return b
+	// Preserve dynamic receiver types: a dyn receiver (e.g. optional(dyn) from object.?field)
+	// can yield any concrete value at runtime regardless of the fallback's static type.
+	if a.Kind() == types.DynKind {
+		return nil
 	}
 	if a.Kind() == b.Kind() {
 		switch a.Kind() {
 		case types.ListKind:
 			ap, bp := a.Parameters(), b.Parameters()
 			if len(ap) == 1 && len(bp) == 1 {
-				elem := ap[0]
-				if r := refineContainerOrConcreteType(ap[0], bp[0]); r != nil {
-					elem = r
-				}
-				return cel.ListType(elem)
+				return cel.ListType(refineContainerSlot(ap[0], bp[0]))
 			}
 		case types.MapKind:
 			ap, bp := a.Parameters(), b.Parameters()
 			if len(ap) == 2 && len(bp) == 2 {
-				k, v := ap[0], ap[1]
-				if rk := refineContainerOrConcreteType(ap[0], bp[0]); rk != nil {
-					k = rk
-				}
-				if rv := refineContainerOrConcreteType(ap[1], bp[1]); rv != nil {
-					v = rv
-				}
-				return cel.MapType(k, v)
+				return cel.MapType(refineContainerSlot(ap[0], bp[0]), refineContainerSlot(ap[1], bp[1]))
 			}
 		case types.OpaqueKind:
 			if a.TypeName() == b.TypeName() && len(a.Parameters()) == len(b.Parameters()) {
 				ap, bp := a.Parameters(), b.Parameters()
 				params := make([]*types.Type, len(ap))
 				for i := range ap {
-					params[i] = ap[i]
-					if r := refineContainerOrConcreteType(ap[i], bp[i]); r != nil {
-						params[i] = r
-					}
+					params[i] = refineContainerSlot(ap[i], bp[i])
 				}
 				return cel.OpaqueType(a.TypeName(), params...)
 			}
 		}
 	}
+	if !hasNullOrDynamicOrTypeParam(b) {
+		return b
+	}
 	if isContainerKind(a) && (b.Kind() == types.NullTypeKind || isDynamicOrTypeParam(b) || b.Kind() == types.AnyKind) {
 		return a
 	}
-	if isContainerKind(b) && (a.Kind() == types.NullTypeKind || isDynamicOrTypeParam(a) || a.Kind() == types.AnyKind) {
+	if isContainerKind(b) && (a.Kind() == types.NullTypeKind || a.Kind() == types.TypeParamKind) {
 		return b
 	}
 	return nil
+}
+
+func refineContainerSlot(a, b *types.Type) *types.Type {
+	if r := refineContainerOrConcreteType(a, b); r != nil {
+		return r
+	}
+	if (a.Kind() == types.NullTypeKind || a.Kind() == types.TypeParamKind) && isDynamicOrTypeParam(b) {
+		return types.DynType
+	}
+	return a
 }
 
 func isContainerKind(t *types.Type) bool {
@@ -437,7 +463,7 @@ func (e *lazyOrValue) Exec(frame *interpreter.ExecutionFrame) ref.Val {
 		// otherwise an expensive or canceled LHS would silently select the fallback.
 		// Type and presence errors, the idiom this macro exists for, keep the
 		// v0.27-compatible absorb-to-default behavior.
-		if IsResourceError(v) || errors.Is(v, interpreter.InterruptError{}) {
+		if v != nil && (IsResourceError(v) || errors.Is(v, interpreter.InterruptError{})) {
 			return v
 		}
 	default:
