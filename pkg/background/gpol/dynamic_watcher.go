@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/kyverno/kyverno/api/kyverno"
@@ -14,6 +15,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	reportutils "github.com/kyverno/kyverno/pkg/utils/report"
 	restmapperutils "github.com/kyverno/kyverno/pkg/utils/restmapper"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -139,9 +141,29 @@ func (wm *WatchManager) BeginGenerate(policyName string, triggerUID types.UID) f
 				if !ok {
 					continue
 				}
-				if cached, ok := watcher.metadataCache[uid]; ok && cached.Hash != "" && cached.Hash != reportutils.CalculateResourceHash(*s.obj) {
-					wm.revertDownstream(watcher, uid, s.obj)
+				cached, ok := watcher.metadataCache[uid]
+				if !ok {
+					// the cache entry was dropped while the window was open;
+					// there is nothing to revert or replay.
+					continue
 				}
+				if cached.Hash == "" {
+					// the entry was invalidated (see InvalidateDownstreams) while the
+					// window was open; an invalidated entry must never propagate from
+					// either path, so skip it without reverting or replaying.
+					continue
+				}
+				if cached.Hash != "" && cached.Hash != reportutils.CalculateResourceHash(*s.obj) {
+					// a real (unauthorized) edit was skipped inside the window:
+					// revert it so its transient value is not distributed.
+					wm.revertDownstream(watcher, uid, s.obj)
+					continue
+				}
+				// The skipped object matches the refreshed cache: it was an
+				// accepted hub update that arrived while the generate write for
+				// this downstream was in flight. Forward it to downstreams that
+				// clone from this object now that the cache is settled.
+				wm.syncSourceDownstreams(watcher, s.obj, uid)
 			}
 		})
 	}
@@ -818,95 +840,170 @@ func (wm *WatchManager) handleUpdate(obj *unstructured.Unstructured, gvr schema.
 
 	wm.log.V(4).Info("Resource updated", "name", obj.GetName(), "namespace", obj.GetNamespace())
 	watcher, exists := wm.dynamicWatchers[gvr]
-	if exists {
-		uid := obj.GetUID()
-		// the metadata cache is used to track the generated resources.
-		// if the resource is not in the cache, it means it is one of the following:
-		// - it is the source resource with sync enabled, and we need to update the downstream resources.
-		// - it is the source resource with sync disabled, and we do nothing.
-		// - it is the downstream resource with sync disabled, and we do nothing.
-		if _, ok := watcher.metadataCache[uid]; !ok {
-			source := obj.DeepCopy()
-			// clean up parameters that shouldn't be copied
-			source.SetUID("")
-			source.SetSelfLink("")
-			source.SetCreationTimestamp(metav1.Time{})
-			source.SetManagedFields(nil)
-			source.SetResourceVersion("")
-			// fetch downstreams that have the source UID label.
-			sourceLabel := map[string]string{
-				common.GenerateSourceUIDLabel: string(uid),
+	if !exists {
+		return
+	}
+	uid := obj.GetUID()
+	if _, ok := watcher.metadataCache[uid]; ok {
+		// if the resource is already in the cache, then it is the downstream resource that has been updated and it is sync enabled.
+		hash := watcher.metadataCache[uid].Hash
+		// if the cached resource has not been invalidated and is different from the hash of the resource,
+		// then we need to revert the downstream resource as it means that it has been updated by the user.
+		if hash != "" && hash != reportutils.CalculateResourceHash(*obj) {
+			cached := watcher.metadataCache[uid]
+			cachedLabels := cached.Labels
+			policyKey := cached.PolicyKey
+			if policyKey == "" {
+				policyKey = cachedLabels[common.GeneratePolicyLabel]
 			}
-			selector := &metav1.LabelSelector{MatchLabels: sourceLabel}
-			downstreams, err := wm.client.ListResource(context.TODO(), obj.GetAPIVersion(), obj.GetKind(), "", selector)
-			if err != nil {
-				wm.log.Error(err, "failed to list downstream resources")
+			key := generateKey(policyKey, types.UID(cachedLabels[common.GenerateTriggerUIDLabel]))
+			if pending := wm.pendingGenerates[key]; pending != nil {
+				// Likely Kyverno's own write racing the cache refresh (see
+				// BeginGenerate); re-checked when the window closes.
+				pending.skipped[uid] = skippedUpdate{gvr: gvr, obj: obj.DeepCopy()}
+				wm.log.V(4).Info("downstream resource changed while its own generate write is in flight, skipping revert", "name", obj.GetName(), "namespace", obj.GetNamespace())
+				return
 			}
-			for _, downstream := range downstreams.Items {
-				// if the downstream doesn't exist in the metadata cache, it means sync is disabled.
-				cached, exists := watcher.metadataCache[downstream.GetUID()]
-				if !exists {
-					continue
-				}
-				// update the downstream resources with the source information. Copy the source for
-				// each downstream, since the metadata set below differs per downstream.
-				newResource := source.DeepCopy()
-				newResource.SetName(downstream.GetName())
-				newResource.SetNamespace(downstream.GetNamespace())
-				newResource.SetKind(downstream.GetKind())
-				newResource.SetAPIVersion(downstream.GetAPIVersion())
-				newResource.SetLabels(downstream.GetLabels())
-				// The content comes from the source, whose resourceVersion means nothing for the
-				// downstream, so carry the downstream's own. Custom resources reject an update that
-				// has no resourceVersion, which used to leave every CRD downstream unsynced.
-				newResource.SetResourceVersion(downstream.GetResourceVersion())
-				newResource.SetOwnerReferences(downstreamOwnerReferences(obj, &downstream))
-				written, err := wm.propagateToDownstream(cached.ServerSideApply, &downstream, newResource)
-				if err != nil {
-					wm.log.Error(err, "failed to update downstream resource", "name", downstream.GetName(), "namespace", downstream.GetNamespace())
-				} else {
-					wm.log.V(4).Info("downstream resource updated", "name", downstream.GetName(), "namespace", downstream.GetNamespace())
-					hash := reportutils.CalculateResourceHash(*newResource)
-					if cached.ServerSideApply && written != nil {
-						// the apply keeps what other managers own on the downstream, so track the
-						// object it returned rather than the source content alone
-						hash = reportutils.CalculateResourceHash(*written)
-					}
-					// update the metadata cache for the downstream resource
-					watcher.metadataCache[downstream.GetUID()] = Resource{
-						Name:            downstream.GetName(),
-						Namespace:       downstream.GetNamespace(),
-						Labels:          downstream.GetLabels(),
-						Hash:            hash,
-						Data:            newResource,
-						ServerSideApply: cached.ServerSideApply,
-						PolicyKey:       cached.PolicyKey,
-					}
-					wm.log.V(4).Info("resource metadata updated", "name", downstream.GetName(), "namespace", downstream.GetNamespace(), "hash", hash)
-				}
+			wm.revertDownstream(watcher, uid, obj)
+			// an unauthorized transient value must not be distributed as a clone source
+			return
+		}
+		// An invalidated entry (Hash == "") is no longer valid and should not be
+		// restored from the cache or used as a clone source. It is kept only so it
+		// can be deleted later, so never propagate it downstream.
+		if hash == "" {
+			return
+		}
+	}
+	// if the resource is not in the cache, it is a source resource (with or without sync enabled).
+	// if it is in the cache and was not reverted, it is an accepted downstream state that may also
+	// be the clone source for another policy. In both cases, update downstreams that clone from it.
+	wm.syncSourceDownstreams(watcher, obj, uid)
+}
+
+func (wm *WatchManager) syncSourceDownstreams(watcher *watcher, obj *unstructured.Unstructured, uid types.UID) {
+	source := obj.DeepCopy()
+	// clean up parameters that shouldn't be copied
+	source.SetUID("")
+	source.SetSelfLink("")
+	source.SetCreationTimestamp(metav1.Time{})
+	source.SetManagedFields(nil)
+	source.SetResourceVersion("")
+	// gate the cluster-wide downstream list on the in-memory cache: if no cached
+	// downstream carries this source's UID on the source-UID label, the list can
+	// find nothing to sync, so skip the API call entirely. The list path already
+	// skips any downstream not in the cache, so the gate is behavior-preserving.
+	hasCachedDownstream := false
+	for _, cached := range watcher.metadataCache {
+		if cached.Labels[common.GenerateSourceUIDLabel] == string(uid) {
+			hasCachedDownstream = true
+			break
+		}
+	}
+	if !hasCachedDownstream {
+		wm.log.V(4).Info("no cached downstream clones from this source, skipping downstream list",
+			"source", obj.GetName(), "namespace", obj.GetNamespace())
+		return
+	}
+	// fetch downstreams that have the source UID label.
+	sourceLabel := map[string]string{
+		common.GenerateSourceUIDLabel: string(uid),
+	}
+	selector := &metav1.LabelSelector{MatchLabels: sourceLabel}
+	// The whole list+retry sequence is bounded so a hung API call cannot block
+	// SyncWatchers, cache invalidation and unrelated watch events behind wm.lock
+	// indefinitely. A healthy API server answers in milliseconds; 5s comfortably
+	// exceeds the 300ms max backoff plus three healthy list latencies.
+	// Each downstream write gets its own fresh 5s context, created after listing
+	// completes, so list latency and backoff do not consume the write budget.
+	ctx, cancel := context.WithTimeout(context.TODO(), 5*time.Second)
+	defer cancel()
+	var downstreams *unstructured.UnstructuredList
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			backoff := time.Duration(attempt) * 100 * time.Millisecond
+			wm.log.Info("retrying downstream resource list", "attempt", attempt+1, "backoff", backoff)
+			select {
+			case <-time.After(backoff):
+			case <-ctx.Done():
+				wm.log.Error(nil, "downstream list retry abandoned after timeout", "timeout", 5*time.Second)
+				return
 			}
+		}
+		downstreams, err = wm.client.ListResource(ctx, obj.GetAPIVersion(), obj.GetKind(), "", selector)
+		if err == nil {
+			break
+		}
+	}
+	if err != nil {
+		wm.log.Error(err, "failed to list downstream resources")
+		return
+	}
+	for _, downstream := range downstreams.Items {
+		// if the downstream doesn't exist in the metadata cache, it means sync is disabled.
+		cached, exists := watcher.metadataCache[downstream.GetUID()]
+		if !exists {
+			continue
+		}
+		if cached.Hash == "" {
+			// invalidated by InvalidateDownstreams: kept only so it can be
+			// deleted later; never restore it with source content.
+			continue
+		}
+		// update the downstream resources with the source information.
+		newResource := source.DeepCopy()
+		newResource.SetName(downstream.GetName())
+		newResource.SetNamespace(downstream.GetNamespace())
+		newResource.SetKind(downstream.GetKind())
+		newResource.SetAPIVersion(downstream.GetAPIVersion())
+		newResource.SetLabels(downstream.GetLabels())
+		// The content comes from the source, whose resourceVersion means nothing for the
+		// downstream, so carry the downstream's own. Custom resources reject an update that
+		// has no resourceVersion, which used to leave every CRD downstream unsynced.
+		newResource.SetResourceVersion(downstream.GetResourceVersion())
+		newResource.SetOwnerReferences(downstreamOwnerReferences(obj, &downstream))
+		// Skip the write when the downstream already holds the desired state.
+		cachedLabels := cachedDesiredLabels(cached)
+		if downstreamUpToDate(cached.ServerSideApply, newResource, &downstream, cached.Hash, cachedLabels) {
+			wm.log.V(4).Info("downstream resource already up to date, skipping write", "name", downstream.GetName(), "namespace", downstream.GetNamespace())
+			continue
+		}
+		// Each downstream write gets its own fresh 5s context, created after
+		// listing completes, so a slow list cannot leave later siblings with an
+		// expired write budget.
+		wctx, wcancel := context.WithTimeout(context.TODO(), 5*time.Second)
+		written, err := wm.propagateToDownstream(wctx, cached.ServerSideApply, &downstream, newResource, cachedLabels)
+		wcancel()
+		if err != nil {
+			wm.log.Error(err, "failed to update downstream resource", "name", downstream.GetName(), "namespace", downstream.GetNamespace())
 		} else {
-			// if the resource is already in the cache, then it is the downstream resource that has been updated and it is sync enabled.
-			hash := watcher.metadataCache[uid].Hash
-			// if the cached resource has not been invalidated and is different from the hash of the resource,
-			// then we need to revert the downstream resource as it means that it has been updated by the user.
-			if hash != "" && hash != reportutils.CalculateResourceHash(*obj) {
-				cached := watcher.metadataCache[uid]
-				cachedLabels := cached.Labels
-				policyKey := cached.PolicyKey
-				if policyKey == "" {
-					policyKey = cachedLabels[common.GeneratePolicyLabel]
+			wm.log.V(4).Info("downstream resource updated", "name", downstream.GetName(), "namespace", downstream.GetNamespace())
+			hash := reportutils.CalculateResourceHash(*newResource)
+			cachedLabelsForUpdate := newResource.GetLabels()
+			if cached.ServerSideApply {
+				if written != nil {
+					// the apply keeps what other managers own on the downstream, so track the
+					// object it returned rather than the source content alone
+					hash = reportutils.CalculateResourceHash(*written)
+					cachedLabelsForUpdate = written.GetLabels()
+					newResource.SetLabels(cachedLabelsForUpdate)
+				} else if cachedLabels != nil {
+					cachedLabelsForUpdate = cachedLabels
+					newResource.SetLabels(cachedLabelsForUpdate)
 				}
-				key := generateKey(policyKey, types.UID(cachedLabels[common.GenerateTriggerUIDLabel]))
-				if pending := wm.pendingGenerates[key]; pending != nil {
-					// Likely Kyverno's own write racing the cache refresh (see
-					// BeginGenerate); re-checked when the window closes.
-					pending.skipped[uid] = skippedUpdate{gvr: gvr, obj: obj.DeepCopy()}
-					wm.log.V(4).Info("downstream resource changed while its own generate write is in flight, skipping revert", "name", obj.GetName(), "namespace", obj.GetNamespace())
-					return
-				}
-				wm.revertDownstream(watcher, uid, obj)
 			}
+			// update the metadata cache for the downstream resource
+			watcher.metadataCache[downstream.GetUID()] = Resource{
+				Name:            downstream.GetName(),
+				Namespace:       downstream.GetNamespace(),
+				Labels:          cachedLabelsForUpdate,
+				Hash:            hash,
+				Data:            newResource,
+				ServerSideApply: cached.ServerSideApply,
+				PolicyKey:       cached.PolicyKey,
+			}
+			wm.log.V(4).Info("resource metadata updated", "name", downstream.GetName(), "namespace", downstream.GetNamespace(), "hash", hash)
 		}
 	}
 }
@@ -916,6 +1013,10 @@ func (wm *WatchManager) handleUpdate(obj *unstructured.Unstructured, gvr schema.
 func (wm *WatchManager) revertDownstream(watcher *watcher, uid types.UID, obj *unstructured.Unstructured) {
 	wm.log.V(4).Info("downstream resource updated by user, reverting changes", "name", obj.GetName(), "namespace", obj.GetNamespace())
 	cached := watcher.metadataCache[uid]
+	// bound the write so a hung downstream call cannot block watch events behind
+	// wm.lock indefinitely; both the update and the apply path use it.
+	ctx, cancel := context.WithTimeout(context.TODO(), 5*time.Second)
+	defer cancel()
 	var err error
 	if cached.ServerSideApply {
 		// Apply what the generate field manager applied before. Server-side apply leaves
@@ -923,7 +1024,7 @@ func (wm *WatchManager) revertDownstream(watcher *watcher, uid types.UID, obj *u
 		// is not written, so sync does not fight a controller that keeps its own metadata
 		// on the downstream, like the annotation Crossplane keeps on a Usage.
 		var applied *unstructured.Unstructured
-		if applied, err = wm.applyDownstream(appliedConfiguration(cached.Data, obj)); err == nil && applied != nil {
+		if applied, err = wm.applyDownstream(ctx, appliedConfiguration(cached.Data, obj)); err == nil && applied != nil {
 			// Track the object as the apply left it, with what other managers own still on it,
 			// so their next update is not taken for drift again. The desired content stays as
 			// the policy generated it.
@@ -947,7 +1048,7 @@ func (wm *WatchManager) revertDownstream(watcher *watcher, uid types.UID, obj *u
 		// set them, such as the finalizer Crossplane adds to a Usage, so keep the live ones.
 		downstream.SetFinalizers(obj.GetFinalizers())
 		downstream.SetOwnerReferences(obj.GetOwnerReferences())
-		_, err = wm.client.UpdateResource(context.TODO(), downstream.GetAPIVersion(), downstream.GetKind(), downstream.GetNamespace(), downstream, false)
+		_, err = wm.client.UpdateResource(ctx, downstream.GetAPIVersion(), downstream.GetKind(), downstream.GetNamespace(), downstream, false)
 	}
 	if err != nil {
 		wm.log.Error(err, "failed to revert downstream resource", "name", obj.GetName(), "namespace", obj.GetNamespace())
@@ -977,29 +1078,141 @@ func downstreamOwnerReferences(source, downstream *unstructured.Unstructured) []
 	return refs
 }
 
+// downstreamUpToDate reports whether a downstream already matches the desired
+// state and its write can be skipped to avoid clone-cycle churn. The content
+// hash must match both the cached hash and the live listed downstream's hash;
+// on the non-SSA path the owner references must also match so a source
+// owner-reference-only change still propagates, whereas SSA stays hash-only
+// because the apply reconciles managed fields itself. The live object is the
+// one just listed, so no extra API call is needed; if live and cached disagree
+// the write repairs the live state and refreshes the cache.
+//
+// For SSA, whenever either whole-object hash check (cached or live) fails
+// (e.g. because a foreign controller added annotations that the server preserves
+// on the returned object, causing both the live object and the post-apply
+// cached hash to differ from desired), we check whether the Kyverno-owned
+// subset of the object already matches. This escape avoids re-applying when
+// only foreign-owned metadata differs. The cache hash remains whole-object so
+// handleUpdate's drift check is unchanged.
+func cachedDesiredLabels(cached Resource) map[string]string {
+	if cached.Data != nil {
+		return cached.Data.GetLabels()
+	}
+	return cached.Labels
+}
+
+func downstreamUpToDate(serverSideApply bool, newResource, downstream *unstructured.Unstructured, cachedHash string, cachedLabels map[string]string) bool {
+	desiredHash := reportutils.CalculateResourceHash(*newResource)
+	if desiredHash == cachedHash && reportutils.CalculateResourceHash(*downstream) == desiredHash {
+		if serverSideApply {
+			return true
+		}
+		return equality.Semantic.DeepEqual(newResource.GetOwnerReferences(), downstream.GetOwnerReferences())
+	}
+	// Either whole-hash check failed. On the SSA path, the owned subset may
+	// still match (only foreign-owned metadata differs) — skip then.
+	if serverSideApply && ssaOwnedMatches(newResource, downstream, cachedLabels) {
+		return true
+	}
+	return false
+}
+
+// ssaOwnedMatches reports whether the Kyverno-owned subset of the live downstream
+// already matches the desired state. It is only consulted when the whole-hash
+// checks fail on the SSA path. The comparison covers the non-metadata content
+// (spec, etc.), the generate-owned annotations, and the generate-owned labels
+// (comparing the live downstream against cachedLabels, since newResource carries
+// the live downstream's labels). Owner references and finalizers are excluded
+// because SSA leaves them to managed-fields reconciliation. The check fails
+// safe: if cachedLabels is nil or appliedByGenerate finds no managedFields
+// entry, the escape is not taken.
+func ssaOwnedMatches(newResource, downstream *unstructured.Unstructured, cachedLabels map[string]string) bool {
+	if cachedLabels == nil {
+		return false
+	}
+
+	// Compare non-metadata content (everything except metadata and status).
+	// We use applyConfiguration to extract the desired shape but only compare
+	// the non-metadata fields, since applyConfiguration also copies labels and
+	// annotations which may differ due to foreign-owned metadata.
+	desiredCfg := applyConfiguration(newResource)
+	liveCfg := applyConfiguration(downstream)
+
+	// Compare non-metadata fields by removing metadata and status from the comparison.
+	desiredContent := make(map[string]interface{})
+	for k, v := range desiredCfg.Object {
+		if k != "metadata" && k != "status" {
+			desiredContent[k] = v
+		}
+	}
+	liveContent := make(map[string]interface{})
+	for k, v := range liveCfg.Object {
+		if k != "metadata" && k != "status" {
+			liveContent[k] = v
+		}
+	}
+	if !equality.Semantic.DeepEqual(desiredContent, liveContent) {
+		return false
+	}
+
+	// Every annotation in the desired configuration must already be present
+	// with the same value on the live downstream (including newly added source
+	// annotations not yet recorded in managedFields).
+	liveAnns := liveCfg.GetAnnotations()
+	for k, v := range desiredCfg.GetAnnotations() {
+		if lv, exists := liveAnns[k]; !exists || lv != v {
+			return false
+		}
+	}
+
+	// Check that the generate-owned annotations and labels on the live
+	// downstream match the desired state. If there is no generate apply
+	// record, we cannot prove ownership, so the escape does not apply.
+	applied, ok := appliedByGenerate(downstream)
+	if !ok {
+		return false
+	}
+	desiredOwnedAnnotations := onlyKeys(desiredCfg.GetAnnotations(), applied.annotations)
+	liveOwnedAnnotations := onlyKeys(liveAnns, applied.annotations)
+	if !equality.Semantic.DeepEqual(desiredOwnedAnnotations, liveOwnedAnnotations) {
+		return false
+	}
+	desiredOwnedLabels := onlyKeys(cachedLabels, applied.labels)
+	liveOwnedLabels := onlyKeys(liveCfg.GetLabels(), applied.labels)
+	return equality.Semantic.DeepEqual(desiredOwnedLabels, liveOwnedLabels)
+}
+
 // propagateToDownstream writes a changed source's content to one of its downstreams. A policy
-// using server-side apply applies it. The labels are the live downstream's, so the apply keeps
-// only the ones Kyverno applied, along with the owner references and finalizers Kyverno applied
-// before, since leaving those out of the apply would remove them. Otherwise the downstream is
-// replaced with an update.
-func (wm *WatchManager) propagateToDownstream(serverSideApply bool, downstream, newResource *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+// using server-side apply applies it with the cached desired labels for generate-owned keys
+// (so any tampered owned label is repaired), along with the owner references and finalizers
+// Kyverno applied before, since leaving those out of the apply would remove them. Otherwise
+// the downstream is replaced with an update, which keeps the live downstream's finalizers and
+// leaves owner references as the caller set them (via downstreamOwnerReferences). ctx bounds
+// the write so a hung downstream call cannot block watch events, cache invalidation and
+// generate-window cleanup behind wm.lock indefinitely.
+func (wm *WatchManager) propagateToDownstream(ctx context.Context, serverSideApply bool, downstream, newResource *unstructured.Unstructured, cachedLabels map[string]string) (*unstructured.Unstructured, error) {
 	if !serverSideApply {
-		return wm.client.UpdateResource(context.TODO(), newResource.GetAPIVersion(), newResource.GetKind(), newResource.GetNamespace(), newResource, false)
+		newResource.SetFinalizers(downstream.GetFinalizers())
+		return wm.client.UpdateResource(ctx, newResource.GetAPIVersion(), newResource.GetKind(), newResource.GetNamespace(), newResource, false)
 	}
 	cfg := applyConfiguration(newResource)
+	sourceLabels := cachedLabels
+	if sourceLabels == nil {
+		sourceLabels = cfg.GetLabels()
+	}
 	if applied, ok := appliedByGenerate(downstream); ok {
-		cfg.SetLabels(onlyKeys(cfg.GetLabels(), applied.labels))
+		cfg.SetLabels(onlyKeys(sourceLabels, applied.labels))
 		cfg.SetOwnerReferences(applied.ownerReferencesOf(downstream))
 		cfg.SetFinalizers(applied.finalizersOf(downstream))
 	} else {
-		cfg.SetLabels(generateLabels(cfg.GetLabels()))
+		cfg.SetLabels(generateLabels(sourceLabels))
 	}
-	return wm.applyDownstream(cfg)
+	return wm.applyDownstream(ctx, cfg)
 }
 
 // applyDownstream server-side applies cfg as the field manager generate uses.
-func (wm *WatchManager) applyDownstream(cfg *unstructured.Unstructured) (*unstructured.Unstructured, error) {
-	return wm.client.ApplyResource(context.TODO(), cfg.GetAPIVersion(), cfg.GetKind(), cfg.GetNamespace(), cfg.GetName(), cfg, false, "generate")
+func (wm *WatchManager) applyDownstream(ctx context.Context, cfg *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	return wm.client.ApplyResource(ctx, cfg.GetAPIVersion(), cfg.GetKind(), cfg.GetNamespace(), cfg.GetName(), cfg, false, "generate")
 }
 
 // applyConfiguration returns the content of a generated object to apply: its name, namespace,
@@ -1208,7 +1421,9 @@ func (wm *WatchManager) handleDelete(obj *unstructured.Unstructured, gvr schema.
 				var err error
 				if resource.ServerSideApply {
 					// recreate it the way the policy generates it, so it carries Kyverno's apply record
-					created, err = wm.applyDownstream(appliedConfiguration(resource.Data, resource.Data))
+					ctx, cancel := context.WithTimeout(context.TODO(), 5*time.Second)
+					defer cancel()
+					created, err = wm.applyDownstream(ctx, appliedConfiguration(resource.Data, resource.Data))
 				} else {
 					// create a copy of the resource to avoid modifying the cache
 					downstream := resource.Data.DeepCopy()
