@@ -32,12 +32,14 @@ func TestCompileGeneratingPolicies_NamespacedPolicyOnlyAcceptsOwnNamespaceExcept
 		ObjectMeta: metav1.ObjectMeta{Name: "own", Namespace: "tenant-a"},
 		Spec: policiesv1beta1.PolicyExceptionSpec{
 			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "guard", Kind: "NamespacedGeneratingPolicy"}},
+			Namespaces: []string{"tenant-a"},
 		},
 	}
 	foreignException := &policiesv1beta1.PolicyException{
 		ObjectMeta: metav1.ObjectMeta{Name: "foreign", Namespace: "tenant-b"},
 		Spec: policiesv1beta1.PolicyExceptionSpec{
 			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "guard", Kind: "NamespacedGeneratingPolicy"}},
+			Namespaces: []string{"tenant-a"},
 		},
 	}
 
@@ -70,6 +72,51 @@ func TestCompileGeneratingPolicies_NamespacedPolicyOnlyAcceptsOwnNamespaceExcept
 	assert.Equal(t, "tenant-a", result.Exceptions[0].GetNamespace())
 }
 
+// TestCompileGeneratingPolicies_NamespacesFieldExcludesUnlistedNamespace pins that spec.namespaces
+// is honoured: an exception filed in the policy's own namespace that lists only a different
+// namespace must not be compiled in. Only the Namespaces filter can exclude it, since ownership passes.
+func TestCompileGeneratingPolicies_NamespacesFieldExcludesUnlistedNamespace(t *testing.T) {
+	ngpol := &policiesv1beta1.NamespacedGeneratingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "guard", Namespace: "tenant-a"},
+	}
+	ngpol.TypeMeta.Kind = "NamespacedGeneratingPolicy"
+
+	unlisted := &policiesv1beta1.PolicyException{
+		ObjectMeta: metav1.ObjectMeta{Name: "own-unlisted", Namespace: "tenant-a"},
+		Spec: policiesv1beta1.PolicyExceptionSpec{
+			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "guard", Kind: "NamespacedGeneratingPolicy"}},
+			Namespaces: []string{"tenant-b"},
+		},
+	}
+
+	compiled, err := compileGeneratingPolicies(
+		[]policiesv1beta1.GeneratingPolicyLike{ngpol},
+		[]*policiesv1beta1.PolicyException{unlisted},
+	)
+	require.NoError(t, err)
+	require.Len(t, compiled, 1)
+
+	res := unstructured.Unstructured{}
+	res.SetGroupVersionKind(schema.GroupVersionKind{})
+	res.SetName("trigger")
+	res.SetNamespace("tenant-a")
+
+	attr := admission.NewAttributesRecord(
+		&res, &res, schema.GroupVersionKind{}, res.GetNamespace(), res.GetName(),
+		schema.GroupVersionResource{}, "", admission.Connect, &res, false, &user.DefaultInfo{},
+	)
+	req := admissionv1.AdmissionRequest{
+		UID:       "test",
+		Namespace: res.GetNamespace(),
+		UserInfo:  authenticationv1.UserInfo{},
+	}
+
+	result, err := compiled[0].CompiledPolicy.Evaluate(context.TODO(), attr, &req, &res, &libs.FakeContextProvider{})
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assert.Empty(t, result.Exceptions, "an exception that does not list tenant-a in spec.namespaces must not apply")
+}
+
 // TestCompileGeneratingPolicies_SameNamePoliciesEachKeepTheirOwnException compiles two
 // same-named NamespacedGeneratingPolicies, one per tenant, in the same call and asserts each
 // compiled policy only receives its own tenant's exception. A single-policy case cannot catch
@@ -88,12 +135,14 @@ func TestCompileGeneratingPolicies_SameNamePoliciesEachKeepTheirOwnException(t *
 		ObjectMeta: metav1.ObjectMeta{Name: "exc-a", Namespace: "tenant-a"},
 		Spec: policiesv1beta1.PolicyExceptionSpec{
 			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "guard", Kind: "NamespacedGeneratingPolicy"}},
+			Namespaces: []string{"tenant-a"},
 		},
 	}
 	exceptionB := &policiesv1beta1.PolicyException{
 		ObjectMeta: metav1.ObjectMeta{Name: "exc-b", Namespace: "tenant-b"},
 		Spec: policiesv1beta1.PolicyExceptionSpec{
 			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "guard", Kind: "NamespacedGeneratingPolicy"}},
+			Namespaces: []string{"tenant-b"},
 		},
 	}
 
