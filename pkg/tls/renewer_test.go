@@ -2,6 +2,8 @@ package tls
 
 import (
 	"context"
+	"crypto"
+	"crypto/rand"
 	"crypto/x509"
 	"errors"
 	"testing"
@@ -69,6 +71,23 @@ func readState(t *testing.T, r *certRenewer) certState {
 	return certState{getKeyAlgorithm(caKey), bundle, getKeyAlgorithm(key), leaf}
 }
 
+// ageNewestCA re-issues the newest CA, with the same key, as if it had been generated age ago.
+func ageNewestCA(t *testing.T, r *certRenewer, age time.Duration) {
+	t.Helper()
+	ctx := context.Background()
+	_, key, certs, err := r.decodeCASecret(ctx)
+	require.NoError(t, err)
+	signer, ok := key.(crypto.Signer)
+	require.True(t, ok)
+	templ := *certs[len(certs)-1]
+	templ.NotBefore = time.Now().Add(-certBackdate - age)
+	der, err := x509.CreateCertificate(rand.Reader, &templ, &templ, signer.Public(), key)
+	require.NoError(t, err)
+	certs[len(certs)-1], err = x509.ParseCertificate(der)
+	require.NoError(t, err)
+	require.NoError(t, r.writeCASecret(ctx, key, certs...))
+}
+
 // renew runs one reconcile the way the certmanager controller does. Webhook configurations may still hold
 // the previous CA bundle afterwards, so the serving certificate must verify against it as well as the new one.
 func renew(t *testing.T, r *certRenewer) (certState, certState) {
@@ -114,13 +133,13 @@ func TestCertRenewerKeyAlgorithmChange(t *testing.T) {
 				changed := renewer(to, 15*day, CertRenewalInterval)
 
 				// storing the new CA fails: the stored key and bundle are left as they were
-				failWrite := true
+				rejected := "ca"
 				clientset.PrependReactor("update", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
 					update, ok := action.(k8stesting.UpdateAction)
 					if !ok {
 						return false, nil, nil
 					}
-					if secret, ok := update.GetObject().(*corev1.Secret); ok && failWrite && secret.Name == "ca" {
+					if secret, ok := update.GetObject().(*corev1.Secret); ok && secret.Name == rejected {
 						return true, nil, errors.New("update rejected")
 					}
 					return false, nil, nil
@@ -128,7 +147,7 @@ func TestCertRenewerKeyAlgorithmChange(t *testing.T) {
 				unchanged := readState(t, changed)
 				require.Error(t, changed.RenewCA(ctx))
 				assert.Equal(t, unchanged, readState(t, changed))
-				failWrite = false
+				rejected = ""
 
 				// retry: the new CA is added next to the old one
 				before, after := renew(t, changed)
@@ -138,8 +157,23 @@ func TestCertRenewerKeyAlgorithmChange(t *testing.T) {
 				before, after = renew(t, changed)
 				assert.Equal(t, before, after)
 
-				// once it has, the serving certificate moves over
-				_, after = renew(t, renewer(to, 15*day, elapsed))
+				// still nothing just before the new CA is one renewal interval old
+				ageNewestCA(t, changed, CertRenewalInterval-time.Minute)
+				before, after = renew(t, changed)
+				assert.Equal(t, before, after)
+
+				// just after, storing the new serving certificate fails: the old one stays and still verifies
+				ageNewestCA(t, changed, CertRenewalInterval+time.Minute)
+				rejected = "tls"
+				unchanged = readState(t, changed)
+				require.NoError(t, changed.RenewCA(ctx))
+				require.Error(t, changed.RenewTLS(ctx))
+				assert.Equal(t, unchanged, readState(t, changed))
+				assert.True(t, validateCert(time.Now(), unchanged.leaf, unchanged.bundle...))
+				rejected = ""
+
+				// retry: the serving certificate moves over
+				_, after = renew(t, changed)
 				assert.Len(t, after.bundle, 2)
 				assertMovedOver(t, after, to)
 			})
@@ -224,17 +258,23 @@ func TestCertRenewerKeyAlgorithmChangeReverted(t *testing.T) {
 
 func TestCertRenewerKeyAlgorithmChangeUnmanagedSecrets(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
-	clientset, renewer := existingInstall(t, RSA, 365*day, 365*day)
-	secrets := clientset.CoreV1().Secrets("kyverno")
-	for _, name := range []string{"ca", "tls"} {
-		secret, err := secrets.Get(ctx, name, metav1.GetOptions{})
-		require.NoError(t, err)
-		secret.Labels = nil
-		_, err = secrets.Update(ctx, secret, metav1.UpdateOptions{})
-		require.NoError(t, err)
-	}
+	tests := map[string][]string{"both": {"ca", "tls"}, "CA only": {"ca"}, "serving certificate only": {"tls"}}
+	for name, unmanaged := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			clientset, renewer := existingInstall(t, RSA, 365*day, 365*day)
+			secrets := clientset.CoreV1().Secrets("kyverno")
+			for _, name := range unmanaged {
+				secret, err := secrets.Get(ctx, name, metav1.GetOptions{})
+				require.NoError(t, err)
+				secret.Labels = nil
+				_, err = secrets.Update(ctx, secret, metav1.UpdateOptions{})
+				require.NoError(t, err)
+			}
 
-	before, after := renew(t, renewer(ECDSA, 15*day, CertRenewalInterval))
-	assert.Equal(t, before, after)
+			before, after := renew(t, renewer(ECDSA, 15*day, CertRenewalInterval))
+			assert.Equal(t, before, after)
+		})
+	}
 }

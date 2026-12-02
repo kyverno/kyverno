@@ -156,9 +156,13 @@ func (c *certRenewer) migrateCAKey(ctx context.Context, secret *corev1.Secret, k
 	if !isSecretManagedByKyverno(secret) || secret.Type != corev1.SecretTypeTLS {
 		return nil
 	}
-	_, _, cert, err := c.decodeTLSSecret(ctx)
+	tlsSecret, _, cert, err := c.decodeTLSSecret(ctx)
 	if err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("failed to read TLS (%w)", err)
+	}
+	// a serving certificate we can't re-sign would be stranded under the old CA key
+	if !isSecretManagedByKyverno(tlsSecret) {
+		return nil
 	}
 	now := time.Now()
 	certs = removeExpiredCertificates(now, certs...)

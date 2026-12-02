@@ -10,8 +10,8 @@ the bundle they already hold.
 
 - A due CA renewal reuses the CA private key, even if a different algorithm is requested, so the new CA also
   verifies certificates signed under the old one. The old CA certificate is dropped from the bundle.
-- A new key is added only by `migrateCAKey`, next to the old CA, and only while the serving certificate stays
-  verifiable for at least three renewal intervals.
+- A new key is added only by `migrateCAKey`, next to the old CA, only when Kyverno manages both secrets, and only
+  while the serving certificate stays verifiable for at least three renewal intervals.
 - `RenewTLS` keeps serving a certificate signed under a previous CA key until the newest CA is one renewal interval
   old, even if the certificate is inside `renewBefore`. It then re-signs it.
 - If the serving certificate or its CA is too close to expiry to wait, it is renewed under the existing CA key first
