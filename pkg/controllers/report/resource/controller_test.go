@@ -6,6 +6,7 @@ import (
 	"sort"
 	"testing"
 
+	reportutils "github.com/kyverno/kyverno/pkg/utils/report"
 	restmapperutils "github.com/kyverno/kyverno/pkg/utils/restmapper"
 	"gotest.tools/v3/assert"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
@@ -70,6 +71,62 @@ func TestKindsFromPolicyAndAutogen(t *testing.T) {
 			want := append([]string{}, tt.wantKinds...)
 			sort.Strings(want)
 			assert.DeepEqual(t, kinds, want)
+		})
+	}
+}
+
+func TestListResourceHashesPaginates(t *testing.T) {
+	objects := []unstructured.Unstructured{
+		{Object: map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "ConfigMap",
+			"metadata": map[string]interface{}{
+				"uid": "uid-a", "name": "config-a", "namespace": "namespace-a", "resourceVersion": "11",
+			},
+			"data": map[string]interface{}{"value": "a"},
+		}},
+		{Object: map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "ConfigMap",
+			"metadata": map[string]interface{}{
+				"uid": "uid-b", "name": "config-b", "namespace": "namespace-b", "resourceVersion": "12",
+			},
+			"data": map[string]interface{}{"value": "b"},
+		}},
+	}
+	calls := 0
+	list := func(_ context.Context, opts metav1.ListOptions) (*unstructured.UnstructuredList, error) {
+		calls++
+		if calls > len(objects) {
+			return nil, fmt.Errorf("unexpected LIST call %d", calls)
+		}
+		wantContinue := ""
+		if calls == 2 {
+			wantContinue = "next"
+		}
+		if opts.Limit != 500 || opts.Continue != wantContinue {
+			return nil, fmt.Errorf("LIST options = %+v, want limit=500 and continue=%q", opts, wantContinue)
+		}
+		page := &unstructured.UnstructuredList{
+			Items: []unstructured.Unstructured{objects[calls-1]},
+		}
+		page.SetResourceVersion("100")
+		if calls == 1 {
+			page.SetContinue("next")
+		}
+		return page, nil
+	}
+
+	hashes, rv, err := listResourceHashes(t.Context(), list)
+	assert.NilError(t, err)
+	assert.Equal(t, calls, 2)
+	assert.Equal(t, rv, "100")
+	assert.Equal(t, len(hashes), 2)
+	for _, obj := range objects {
+		assert.DeepEqual(t, hashes[obj.GetUID()], Resource{
+			Hash:      reportutils.CalculateResourceHash(obj),
+			Name:      obj.GetName(),
+			Namespace: obj.GetNamespace(),
 		})
 	}
 }
