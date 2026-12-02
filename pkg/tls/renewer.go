@@ -109,8 +109,14 @@ func (c *certRenewer) RenewCA(ctx context.Context) error {
 	if err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("failed to read CA (%w)", err)
 	}
-	now := time.Now().Add(c.renewBefore)
 	keyChanged := key != nil && getKeyAlgorithm(key) != c.keyAlgorithm
+	renewBefore := c.renewBefore
+	if keyChanged {
+		// changing the key needs the old and new CA to overlap for a few controller runs,
+		// which a renewBefore shorter than the renewal interval would not guarantee
+		renewBefore = max(renewBefore, 3*c.certRenewalInterval)
+	}
+	now := time.Now().Add(renewBefore)
 	if !allCertificatesExpired(now, certs...) {
 		if keyChanged && isSecretManagedByKyverno(secret) {
 			logging.WithName("tls").Info("CA key algorithm differs from the requested one, it will change at the next CA renewal", "current", getKeyAlgorithm(key), "requested", c.keyAlgorithm)
@@ -170,7 +176,7 @@ func (c *certRenewer) RenewTLS(ctx context.Context) error {
 		} else if valid && !allCertificatesExpired(now.Add(c.renewBefore), cert) {
 			// after a CA key change the old CA can expire before the certificate it signed.
 			// Re-sign shortly before that, leaving time for the new CA bundle to propagate.
-			if validateCert(now.Add(min(c.renewBefore, 2*c.certRenewalInterval)), cert, caCerts...) {
+			if validateCert(now.Add(2*c.certRenewalInterval), cert, caCerts...) {
 				return nil
 			}
 		}
