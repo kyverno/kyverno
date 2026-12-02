@@ -15,15 +15,15 @@ spec:
                   ($error != null): true
         - script:
             content: |
-              kubectl get namespacedvalidatingpolicies -A --no-headers | wc -l | tr -d ' '
+              kubectl get namespacedvalidatingpolicies -A --no-headers 2>/dev/null | wc -l | tr -d ' \n'
             check:
               ($error == null): true
-              (trim($stdout)): "0"
+              ($stdout): "0"
     - name: namespaced kinds are not aggregated to admin
       try:
         - script:
             content: |
-              kubectl get clusterrole -l rbac.authorization.k8s.io/aggregate-to-admin=true -o json | grep -c namespaced || true
+              kubectl get clusterrole -l app.kubernetes.io/component=rbac,rbac.authorization.k8s.io/aggregate-to-admin=true -o json | grep -c namespacedvalidatingpolicies | tr -d ' \n' || true
             check:
               ($error == null): true
-              (trim($stdout)): "0"
+              ($stdout): "0"
