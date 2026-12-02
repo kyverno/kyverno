@@ -22,6 +22,7 @@
 
 set -euo pipefail
 
+ORIG_PWD="$(pwd -P)"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
 ROOT_DIR="${PRECOMMIT_ROOT:-${REPO_ROOT}}"
@@ -29,6 +30,55 @@ ROOT_DIR="$(cd "${ROOT_DIR}" && pwd -P)"
 cd "${ROOT_DIR}"
 
 export CGO_ENABLED="${CGO_ENABLED:-0}"
+
+resolve_exec_path() {
+  local bin="$1"
+  local candidate=""
+  if [[ "${bin}" == */* ]]; then
+    if [[ "${bin}" == /* ]]; then
+      candidate="${bin}"
+    elif [[ -f "${ROOT_DIR}/${bin}" && -x "${ROOT_DIR}/${bin}" ]]; then
+      candidate="${ROOT_DIR}/${bin}"
+    elif [[ -f "${ORIG_PWD}/${bin}" && -x "${ORIG_PWD}/${bin}" ]]; then
+      candidate="${ORIG_PWD}/${bin}"
+    else
+      return 1
+    fi
+  else
+    candidate="$(command -v "${bin}" 2>/dev/null)" || return 1
+    if [[ "${candidate}" != /* ]]; then
+      if [[ -f "${ROOT_DIR}/${candidate}" && -x "${ROOT_DIR}/${candidate}" ]]; then
+        candidate="${ROOT_DIR}/${candidate}"
+      elif [[ -f "${ORIG_PWD}/${candidate}" && -x "${ORIG_PWD}/${candidate}" ]]; then
+        candidate="${ORIG_PWD}/${candidate}"
+      else
+        return 1
+      fi
+    fi
+  fi
+  if [[ ! -f "${candidate}" || ! -x "${candidate}" ]]; then
+    return 1
+  fi
+  printf '%s/%s\n' "$(cd "$(dirname "${candidate}")" && pwd -P)" "$(basename "${candidate}")"
+}
+
+resolve_file_path() {
+  local file="$1"
+  local candidate=""
+  if [[ "${file}" == /* ]]; then
+    candidate="${file}"
+  elif [[ -f "${ROOT_DIR}/${file}" ]]; then
+    candidate="${ROOT_DIR}/${file}"
+  elif [[ -f "${ORIG_PWD}/${file}" ]]; then
+    candidate="${ORIG_PWD}/${file}"
+  else
+    return 1
+  fi
+  if [[ ! -f "${candidate}" ]]; then
+    return 1
+  fi
+  printf '%s/%s\n' "$(cd "$(dirname "${candidate}")" && pwd -P)" "$(basename "${candidate}")"
+}
 
 GOIMPORTS="${GOIMPORTS:-}"
 if [[ -z "${GOIMPORTS}" ]]; then
@@ -58,8 +108,8 @@ if [[ -z "${GOLANGCI_CONFIG:-}" ]]; then
   else
     GOLANGCI_CONFIG="${REPO_ROOT}/.golangci.yml"
   fi
-elif [[ "${GOLANGCI_CONFIG}" != /* && -f "${ROOT_DIR}/${GOLANGCI_CONFIG}" ]]; then
-  GOLANGCI_CONFIG="${ROOT_DIR}/${GOLANGCI_CONFIG}"
+elif resolved_cfg="$(resolve_file_path "${GOLANGCI_CONFIG}")"; then
+  GOLANGCI_CONFIG="${resolved_cfg}"
 fi
 
 PRECOMMIT_BASE="${PRECOMMIT_BASE:-}"
@@ -331,7 +381,7 @@ fi
 
 # 1 & 2. gofmt -l and goimports -l on existing changed Go files.
 if [[ ${#existing_go_files[@]} -gt 0 ]]; then
-  if ! command -v "${GOIMPORTS}" >/dev/null 2>&1 && [[ ! -x "${GOIMPORTS}" ]]; then
+  if ! goimports_bin="$(resolve_exec_path "${GOIMPORTS}")"; then
     err "goimports not found (${GOIMPORTS}). Run 'make precommit' or 'make install-tools' first."
     exit 1
   fi
@@ -349,7 +399,7 @@ if [[ ${#existing_go_files[@]} -gt 0 ]]; then
 
   log "running goimports -l on ${#existing_go_files[@]} file(s)..."
   goimports_rc=0
-  bad_imports="$(printf '%s\0' "${existing_go_files[@]}" | xargs -0 "${GOIMPORTS}" -l)" || goimports_rc=$?
+  bad_imports="$(printf '%s\0' "${existing_go_files[@]}" | xargs -0 "${goimports_bin}" -l)" || goimports_rc=$?
   if [[ "${goimports_rc}" -ne 0 || -n "${bad_imports}" ]]; then
     if [[ -n "${bad_imports}" ]]; then
       printf '%s\n' "${bad_imports}" >&2
@@ -417,13 +467,9 @@ fi
 # 5. Optional golangci-lint on directly changed packages (root and nested modules).
 if is_enabled "${PRECOMMIT_LINT}"; then
   if [[ ${#root_pkgs[@]} -gt 0 || ${#submod_entries[@]} -gt 0 ]]; then
-    if ! command -v "${GOLANGCI_LINT}" >/dev/null 2>&1 && [[ ! -x "${GOLANGCI_LINT}" ]]; then
+    if ! lint_bin="$(resolve_exec_path "${GOLANGCI_LINT}")"; then
       err "golangci-lint not found (${GOLANGCI_LINT}). Run 'make precommit PRECOMMIT_LINT=1' or 'make install-tools' first."
       exit 1
-    fi
-    lint_bin="${GOLANGCI_LINT}"
-    if [[ "${lint_bin}" != /* ]]; then
-      lint_bin="$(command -v "${lint_bin}")"
     fi
     lint_args=(run)
     if [[ -f "${GOLANGCI_CONFIG}" ]]; then

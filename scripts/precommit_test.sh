@@ -527,6 +527,20 @@ else
   fail "hook PRECOMMIT_LINT=1 missing --new-from-rev=${hook_head}: $(cat "${lint_log}")"
 fi
 
+# 12c. Relative GOLANGCI_LINT and GOLANGCI_CONFIG paths resolve to absolute paths before cd into nested modules.
+mkdir -p "${repo_nested}/.tools"
+cp "${lint_shim_bin}" "${repo_nested}/.tools/rel-golangci-lint"
+chmod +x "${repo_nested}/.tools/rel-golangci-lint"
+echo 'version: "2"' > "${repo_nested}/.tools/rel-golangci.yml"
+: > "${lint_log}"
+run_precommit "${repo_nested}" PRECOMMIT_LINT=1 GOLANGCI_LINT="./.tools/rel-golangci-lint" GOLANGCI_CONFIG="./.tools/rel-golangci.yml" PRECOMMIT_TEST_LINT_LOG="${lint_log}"
+expect_ok "relative GOLANGCI_LINT and GOLANGCI_CONFIG succeed in nested module"
+if grep -Fq -- "-c ${repo_nested}/.tools/rel-golangci.yml" "${lint_log}"; then
+  pass "relative GOLANGCI_CONFIG resolves to absolute path for nested module lint"
+else
+  fail "nested module lint did not receive absolute config path: $(cat "${lint_log}")"
+fi
+
 cat <<'EOF' > "${repo_nested}/hack/subtool/with_init.go"
 package main
 
