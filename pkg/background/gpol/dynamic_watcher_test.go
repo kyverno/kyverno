@@ -2630,3 +2630,57 @@ func TestHandleUpdate_SourcePropagation_OwnerReferences(t *testing.T) {
 	assert.Equal(t, []metav1.OwnerReference{srcOwner}, src.GetOwnerReferences())
 	assert.Equal(t, map[string]interface{}{"foo": "YWZ0ZXIh"}, src.Object["data"])
 }
+
+func TestDownstreamUpToDate(t *testing.T) {
+	ownerA := metav1.OwnerReference{APIVersion: "v1", Kind: "ConfigMap", Name: "owner-a", UID: "uid-a"}
+	ownerB := metav1.OwnerReference{APIVersion: "v1", Kind: "ConfigMap", Name: "owner-b", UID: "uid-b"}
+
+	baseObj := func(refs []metav1.OwnerReference) *unstructured.Unstructured {
+		u := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"metadata": map[string]interface{}{
+					"name":      "settings",
+					"namespace": "app",
+				},
+				"data": map[string]interface{}{"version": "v1"},
+			},
+		}
+		if len(refs) > 0 {
+			u.SetOwnerReferences(refs)
+		}
+		return u
+	}
+
+	matchingHash := reportutils.CalculateResourceHash(*baseObj(nil))
+
+	t.Run("same-namespace owner-ref-only change requires write on non-SSA", func(t *testing.T) {
+		newResource := baseObj([]metav1.OwnerReference{ownerA})
+		downstream := baseObj(nil)
+		assert.False(t, downstreamUpToDate(false, newResource, downstream, matchingHash))
+	})
+
+	t.Run("unchanged refs and matching hash skips write", func(t *testing.T) {
+		newResource := baseObj([]metav1.OwnerReference{ownerA})
+		downstream := baseObj([]metav1.OwnerReference{ownerA})
+		assert.True(t, downstreamUpToDate(false, newResource, downstream, matchingHash))
+
+		// Owner reference order/nil-vs-empty semantic equality also skips.
+		assert.True(t, downstreamUpToDate(false, baseObj(nil), baseObj([]metav1.OwnerReference{}), matchingHash))
+		_ = ownerB
+	})
+
+	t.Run("SSA with matching hash and changed refs still skips write", func(t *testing.T) {
+		newResource := baseObj([]metav1.OwnerReference{ownerA, ownerB})
+		downstream := baseObj([]metav1.OwnerReference{ownerA})
+		assert.True(t, downstreamUpToDate(true, newResource, downstream, matchingHash))
+	})
+
+	t.Run("hash mismatch requires write", func(t *testing.T) {
+		newResource := baseObj([]metav1.OwnerReference{ownerA})
+		downstream := baseObj([]metav1.OwnerReference{ownerA})
+		assert.False(t, downstreamUpToDate(false, newResource, downstream, "stale-hash"))
+		assert.False(t, downstreamUpToDate(true, newResource, downstream, "stale-hash"))
+	})
+}

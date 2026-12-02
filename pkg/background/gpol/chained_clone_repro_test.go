@@ -159,7 +159,7 @@ func TestChainedCloneSynchronization(t *testing.T) {
 	previous := libs.LibraryContext
 	t.Cleanup(func() { libs.LibraryContext = previous })
 	for _, ssa := range []bool{false, true} {
-		for _, scenario := range []string{"single-hop-control", "two-hop-chain", "tamper-control", "deferred-accepted", "deferred-tampered", "deferred-invalidated", "deferred-removed", "no-op-convergence", "invalidated-entry", "invalidated-downstream", "list-error", "list-error-recovery", "list-error-retry", "list-error-retry-hub-hop", "sync-disabled-downstream", "aliased-clone-data", "downstream-metadata-preserved", "write-context-bounded", "no-cached-downstream"} {
+		for _, scenario := range []string{"single-hop-control", "two-hop-chain", "tamper-control", "deferred-accepted", "deferred-tampered", "deferred-invalidated", "deferred-removed", "no-op-convergence", "invalidated-entry", "invalidated-downstream", "list-error", "list-error-recovery", "list-error-retry", "list-error-retry-hub-hop", "sync-disabled-downstream", "aliased-clone-data", "downstream-metadata-preserved", "write-context-bounded", "no-cached-downstream", "owner-reference-only-change-cross-namespace"} {
 			t.Run(fmt.Sprintf("%s/ssa=%t", scenario, ssa), func(t *testing.T) {
 				ctx := context.Background()
 				gvr := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
@@ -594,6 +594,34 @@ func TestChainedCloneSynchronization(t *testing.T) {
 					require.Equal(t, "v1", version("leaf"), "the leaf must stay at v1")
 					require.Equal(t, "v2", version("seed"), "the seed update itself is applied")
 					t.Logf("hub=%s leaf=%s listCalls=%d watcherWrites=%v", version("hub"), version("leaf"), client.listCalls, client.writes)
+					return
+				}
+				// owner-reference-only-change-cross-namespace: per #18979, owner references
+				// must not cross namespaces (seed -> hub -> leaf are in distinct namespaces).
+				// After an owner-reference-only change on the hub, downstreamOwnerReferences
+				// returns the leaf's existing owner references unchanged, so the new refs
+				// check must cause no spurious write and no cross-namespace owner leak in
+				// either SSA mode. Same-namespace propagation is covered by TestDownstreamUpToDate.
+				if scenario == "owner-reference-only-change-cross-namespace" {
+					changed := seed.DeepCopy()
+					require.NoError(t, unstructured.SetNestedField(changed.Object, "v2", "data", "version"))
+					_, err = client.UpdateResource(ctx, "v1", "ConfigMap", changed.GetNamespace(), changed, false)
+					require.NoError(t, err)
+					drain()
+					require.Equal(t, "v2", version("hub"), "the first hop must succeed")
+					require.Equal(t, "v2", version("leaf"), "an accepted hub update must propagate to the second policy's clone")
+					client.writes = nil // convergence complete; count only writes from the owner-reference change
+					hubObj := client.objects["hub/settings"]
+					require.NotNil(t, hubObj, "the hub must exist after convergence")
+					hubObj.SetOwnerReferences([]metav1.OwnerReference{{Name: "hub-owner", APIVersion: "v1", Kind: "ConfigMap", UID: "uid-hub-owner"}})
+					_, err = client.UpdateResource(ctx, "v1", "ConfigMap", hubObj.GetNamespace(), hubObj, false)
+					require.NoError(t, err)
+					client.writes = nil // do not count the direct owner-reference write on the hub
+					drain()
+					require.Empty(t, client.writes, "cross-namespace owner-reference-only change must cause zero watcher writes")
+					require.Empty(t, client.objects["leaf/settings"].GetOwnerReferences(), "leaf must keep its existing owner references (none) across namespaces")
+					require.Equal(t, "v2", version("leaf"), "leaf must stay at v2")
+					t.Logf("hub=%s leaf=%s watcherWrites=%v", version("hub"), version("leaf"), client.writes)
 					return
 				}
 				require.NoError(t, unstructured.SetNestedField(changed.Object, value, "data", "version"))
