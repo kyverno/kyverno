@@ -11,6 +11,8 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/julienschmidt/httprouter"
+	resourcehandlers "github.com/kyverno/kyverno/cmd/cleanup-controller/handlers/admission/resource"
+	"github.com/kyverno/kyverno/pkg/auth/checker"
 	"github.com/kyverno/kyverno/pkg/config"
 	"github.com/kyverno/kyverno/pkg/metrics"
 	"github.com/kyverno/kyverno/pkg/webhooks"
@@ -28,30 +30,50 @@ type mockMetricsConfig struct {
 
 func (m *mockMetricsConfig) Config() config.MetricsConfiguration { return nil }
 
-type mockProbes struct{}
+type mockProbes struct {
+	ready bool
+	live  bool
+}
 
-func (mockProbes) IsReady(context.Context) bool { return true }
-func (mockProbes) IsLive(context.Context) bool  { return true }
+func (p mockProbes) IsReady(context.Context) bool { return p.ready }
+func (p mockProbes) IsLive(context.Context) bool  { return p.live }
 
-// buildTestServer wires NewServer the same way cmd/cleanup-controller/main.go does: a
-// success-only inner validation handler decorated by WithLegacyPolicyDenial() one layer up
-// (see server.go), so any denial observed here comes from the decorator, not the handler.
-func buildTestServer(t *testing.T) *httprouter.Router {
+type mockServerAuthChecker struct {
+	allowed bool
+}
+
+func (m mockServerAuthChecker) Check(_ context.Context, _, _, _, _, _, _, _ string) (*checker.AuthResult, error) {
+	return &checker.AuthResult{Allowed: m.allowed}, nil
+}
+
+// buildTestServerWith wires NewServer with the given label validation handler and probes.
+func buildTestServerWith(t *testing.T, labelHandler LabelValidationHandler, probes Probes) *httprouter.Router {
 	t.Helper()
 	successOnly := func(_ context.Context, _ logr.Logger, request handlers.AdmissionRequest, _ time.Time) handlers.AdmissionResponse {
 		return handlers.AdmissionResponse{UID: request.UID, Allowed: true}
 	}
+	if labelHandler == nil {
+		labelHandler = successOnly
+	}
 	tlsProvider := func() ([]byte, []byte, error) { return []byte("cert"), []byte("key"), nil }
 	s := NewServer(
-		tlsProvider, successOnly, successOnly,
+		tlsProvider, successOnly, labelHandler,
 		&mockMetricsConfig{}, webhooks.DebugModeOptions{DumpPayload: false},
-		mockProbes{}, config.NewDefaultConfiguration(false),
+		probes, config.NewDefaultConfiguration(false),
 	)
 	srv, ok := s.(*server)
 	require.True(t, ok, "NewServer must return a *server")
 	router, ok := srv.server.Handler.(*httprouter.Router)
 	require.True(t, ok, "server handler must be an httprouter.Router")
 	return router
+}
+
+// buildTestServer wires NewServer the same way cmd/cleanup-controller/main.go does: a
+// success-only inner validation handler decorated by WithLegacyPolicyDenial() one layer up
+// (see server.go), so any denial observed here comes from the decorator, not the handler.
+func buildTestServer(t *testing.T) *httprouter.Router {
+	t.Helper()
+	return buildTestServerWith(t, nil, mockProbes{ready: true, live: true})
 }
 
 // TestServerLegacyPolicyDenial proves the cleanup-controller's validating route denies legacy
@@ -123,6 +145,123 @@ func TestServerLegacyPolicyDenial(t *testing.T) {
 			require.NotNil(t, review.Response)
 			assert.Equal(t, request.UID, review.Response.UID)
 			assert.Equal(t, test.allowed, review.Response.Allowed)
+		})
+	}
+}
+
+func TestServerTtlValidatingWebhook(t *testing.T) {
+	t.Parallel()
+	ttlHandler := resourcehandlers.New(mockServerAuthChecker{allowed: true})
+	router := buildTestServerWith(t, ttlHandler.Validate, mockProbes{ready: true, live: true})
+
+	tests := []struct {
+		name               string
+		subResource        string
+		object             []byte
+		wantWarningContain string
+	}{
+		{
+			name:   "valid duration ttl label",
+			object: []byte(`{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm","labels":{"cleanup.kyverno.io/ttl":"1h"}}}`),
+		},
+		{
+			name:               "invalid ttl label returns warning",
+			object:             []byte(`{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm","labels":{"cleanup.kyverno.io/ttl":"invalid"}}}`),
+			wantWarningContain: "cleanup.kyverno.io/ttl label value cannot be parsed as any recognizable format",
+		},
+		{
+			name:               "invalid metadata shape returns unmarshal warning",
+			object:             []byte(`{"apiVersion":"v1","kind":"ConfigMap","metadata":{"labels":"not-a-map"}}`),
+			wantWarningContain: "cannot unmarshal string into Go struct field",
+		},
+		{
+			name:        "subresource request is filtered as allowed without calling ttl validator",
+			subResource: "status",
+			object:      []byte(`{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm","labels":{"cleanup.kyverno.io/ttl":"invalid"}}}`),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			request := &admissionv1.AdmissionRequest{
+				UID:         "ttl-webhook-test",
+				Operation:   admissionv1.Create,
+				SubResource: tt.subResource,
+				Resource:    metav1.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"},
+				Kind:        metav1.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"},
+				Object:      runtime.RawExtension{Raw: tt.object},
+			}
+			body, err := json.Marshal(admissionv1.AdmissionReview{
+				TypeMeta: metav1.TypeMeta{APIVersion: "admission.k8s.io/v1", Kind: "AdmissionReview"},
+				Request:  request,
+			})
+			require.NoError(t, err)
+
+			httpRequest := httptest.NewRequest(http.MethodPost, config.TtlValidatingWebhookServicePath, bytes.NewReader(body))
+			httpRequest.Header.Set("Content-Type", "application/json")
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, httpRequest)
+
+			require.Equal(t, http.StatusOK, response.Code)
+			var review admissionv1.AdmissionReview
+			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &review))
+			require.NotNil(t, review.Response)
+			assert.Equal(t, request.UID, review.Response.UID)
+			assert.True(t, review.Response.Allowed)
+			if tt.wantWarningContain != "" {
+				require.Len(t, review.Response.Warnings, 1)
+				assert.Contains(t, review.Response.Warnings[0], tt.wantWarningContain)
+			} else {
+				assert.Empty(t, review.Response.Warnings)
+			}
+		})
+	}
+}
+
+func TestServerProbes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		probes         mockProbes
+		path           string
+		wantStatusCode int
+	}{
+		{
+			name:           "liveness healthy",
+			probes:         mockProbes{live: true},
+			path:           config.LivenessServicePath,
+			wantStatusCode: http.StatusOK,
+		},
+		{
+			name:           "liveness unhealthy",
+			probes:         mockProbes{live: false},
+			path:           config.LivenessServicePath,
+			wantStatusCode: http.StatusInternalServerError,
+		},
+		{
+			name:           "readiness healthy",
+			probes:         mockProbes{ready: true},
+			path:           config.ReadinessServicePath,
+			wantStatusCode: http.StatusOK,
+		},
+		{
+			name:           "readiness unhealthy",
+			probes:         mockProbes{ready: false},
+			path:           config.ReadinessServicePath,
+			wantStatusCode: http.StatusInternalServerError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			router := buildTestServerWith(t, nil, tt.probes)
+			req := httptest.NewRequest(http.MethodGet, tt.path, nil)
+			resp := httptest.NewRecorder()
+			router.ServeHTTP(resp, req)
+			assert.Equal(t, tt.wantStatusCode, resp.Code)
 		})
 	}
 }
