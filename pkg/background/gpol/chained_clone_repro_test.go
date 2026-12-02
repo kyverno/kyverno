@@ -45,6 +45,11 @@ type chainReproClient struct {
 	// selector matches the given source UID (other selectors untouched), then
 	// succeeds. Used by list-error-retry-hub-hop; listFailCount is preserved.
 	listFailForUID *listFailForUIDConfig
+	// listBlockForUID, when set, makes ListResource wait for ctx.Done() and
+	// return (nil, ctx.Err()) for calls whose selector matches the given
+	// source UID. Used by list-cancelled to exercise context cancellation of
+	// the downstream list for a specific hop.
+	listBlockForUID *listBlockForUIDConfig
 	// listCalls counts ListResource invocations so tests can assert the
 	// downstream list is gated on the in-memory cache.
 	listCalls int
@@ -62,6 +67,11 @@ type chainReproClient struct {
 	// listDelay, when positive, makes ListResource sleep that long before
 	// returning. Used by delayed-list-write-budget.
 	listDelay time.Duration
+}
+
+// listBlockForUIDConfig selects per-source-UID list blocking injected into the fake.
+type listBlockForUIDConfig struct {
+	uid types.UID
 }
 
 // writeCtxRecord captures the state of a write context at the moment the
@@ -92,10 +102,15 @@ func (c *chainReproClient) GetResource(_ context.Context, _, _kind, namespace, n
 	return nil, apierrors.NewNotFound(schema.GroupResource{Resource: "configmaps"}, name)
 }
 
-func (c *chainReproClient) ListResource(_ context.Context, _, _, namespace string, selector *metav1.LabelSelector) (*unstructured.UnstructuredList, error) {
+func (c *chainReproClient) ListResource(ctx context.Context, _, _, namespace string, selector *metav1.LabelSelector) (*unstructured.UnstructuredList, error) {
 	c.listCalls++
 	if c.listDelay > 0 {
 		time.Sleep(c.listDelay)
+	}
+	if c.listBlockForUID != nil &&
+		listSelectorMatchesSourceUID(selector, c.listBlockForUID.uid) {
+		<-ctx.Done()
+		return nil, ctx.Err()
 	}
 	if c.listFailForUID != nil && c.listFailForUID.remaining > 0 &&
 		listSelectorMatchesSourceUID(selector, c.listFailForUID.uid) {
@@ -205,7 +220,7 @@ func TestChainedCloneSynchronization(t *testing.T) {
 	previous := libs.LibraryContext
 	t.Cleanup(func() { libs.LibraryContext = previous })
 	for _, ssa := range []bool{false, true} {
-		for _, scenario := range []string{"single-hop-control", "two-hop-chain", "tamper-control", "deferred-accepted", "deferred-tampered", "deferred-invalidated", "deferred-removed", "no-op-convergence", "invalidated-entry", "invalidated-downstream", "list-error", "list-error-recovery", "list-error-retry", "list-error-retry-hub-hop", "sync-disabled-downstream", "aliased-clone-data", "downstream-metadata-preserved", "write-context-bounded", "no-cached-downstream", "owner-reference-only-change-cross-namespace", "live-drift-repaired", "downstream-write-error", "delayed-list-write-budget", "write-deadline-expired"} {
+		for _, scenario := range []string{"single-hop-control", "two-hop-chain", "tamper-control", "deferred-accepted", "deferred-tampered", "deferred-invalidated", "deferred-removed", "no-op-convergence", "invalidated-entry", "invalidated-downstream", "list-error", "list-error-recovery", "list-error-retry", "list-error-retry-hub-hop", "sync-disabled-downstream", "aliased-clone-data", "downstream-metadata-preserved", "write-context-bounded", "no-cached-downstream", "owner-reference-only-change-cross-namespace", "live-drift-repaired", "downstream-write-error", "delayed-list-write-budget", "write-deadline-expired", "list-cancelled", "ssa-foreign-annotation-no-churn"} {
 			t.Run(fmt.Sprintf("%s/ssa=%t", scenario, ssa), func(t *testing.T) {
 				ctx := context.Background()
 				gvr := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
@@ -244,6 +259,14 @@ func TestChainedCloneSynchronization(t *testing.T) {
 					v, found, err := unstructured.NestedString(client.objects[namespace+"/settings"].Object, "data", "version")
 					require.NoError(t, err)
 					require.True(t, found)
+					return v
+				}
+				getAnnotation := func(namespace, key string) string {
+					v, found, err := unstructured.NestedString(client.objects[namespace+"/settings"].Object, "metadata", "annotations", key)
+					require.NoError(t, err)
+					if !found {
+						return ""
+					}
 					return v
 				}
 				drain := func() {
@@ -676,6 +699,125 @@ func TestChainedCloneSynchronization(t *testing.T) {
 					wm.handleUpdate(client.objects["hub/settings"].DeepCopy(), gvr)
 					drain()
 					require.Equal(t, "v2", version("leaf"), "replaying the hub event must propagate the accepted hub state to the leaf")
+					t.Logf("hub=%s leaf=%s watcherWrites=%v", version("hub"), version("leaf"), client.writes)
+					return
+				}
+				// list-cancelled: the downstream list for the hub's clones is
+				// blocked on context cancellation. The seed v2 update is delivered,
+				// the seed-hop list succeeds (hub reaches v2), but the hub-hop
+				// list waits for ctx.Done(). The hub stays at v2 (accepted), leaf
+				// stays at v1, no leaf watcher writes occur, and the cache entries
+				// are unchanged (hub hash is v2, leaf hash is v1). When the block is
+				// cleared and the hub event is replayed, the hub-hop list succeeds
+				// and the leaf reaches v2.
+				if scenario == "list-cancelled" {
+					// Block the hub-hop list (source UID = hub)
+					client.listBlockForUID = &listBlockForUIDConfig{uid: types.UID("uid-hub")}
+					changed := seed.DeepCopy()
+					require.NoError(t, unstructured.SetNestedField(changed.Object, "v2", "data", "version"))
+					_, err = client.UpdateResource(ctx, "v1", "ConfigMap", changed.GetNamespace(), changed, false)
+					require.NoError(t, err)
+					client.writes = nil // count only watcher writes
+					drain()
+					// Hub write is expected (seed-hop succeeded), but no leaf write
+					for _, wr := range client.writes {
+						require.False(t, strings.HasPrefix(wr.key, "leaf/"), "a cancelled hub-hop list must not cause leaf writes")
+					}
+					require.Equal(t, "v2", version("hub"), "the hub update is applied (seed-hop list succeeded)")
+					require.Equal(t, "v1", version("leaf"), "a cancelled hub-hop list must leave the leaf unchanged")
+					// cache entries must have hub at v2 hash, leaf at v1 hash
+					cachedHub := w.metadataCache[hub.GetUID()]
+					cachedLeaf := w.metadataCache[leaf.GetUID()]
+					require.Equal(t, reportutils.CalculateResourceHash(*client.objects["hub/settings"]), cachedHub.Hash, "hub cache entry must be v2 hash")
+					require.Equal(t, reportutils.CalculateResourceHash(*leaf), cachedLeaf.Hash, "leaf cache entry must be unchanged v1 hash")
+					// Clear the block and replay the hub event.
+					client.listBlockForUID = nil
+					client.writes = nil
+					wm.handleUpdate(client.objects["hub/settings"].DeepCopy(), gvr)
+					drain()
+					require.Equal(t, "v2", version("leaf"), "replaying the hub event must propagate the accepted hub state to the leaf")
+					t.Logf("hub=%s leaf=%s watcherWrites=%v", version("hub"), version("leaf"), client.writes)
+					return
+				}
+				// ssa-foreign-annotation-no-churn: after the chain converges with an
+				// owned annotation present, add a foreign annotation directly to the
+				// live leaf (no watch event) AND set managedFields with a generate
+				// apply entry listing ONLY the owned annotation key. Re-deliver the
+				// hub's accepted state; SSA must skip the write (zero watcher writes),
+				// the leaf stays at v2, and the foreign annotation remains. Non-SSA
+				// replaces the object, so a write occurs and the foreign annotation
+				// is wiped (pins existing non-SSA semantic). Phase 3: change the
+				// OWNED annotation's value on the source, deliver, drain, assert the
+				// leaf carries the new value (the escape does not swallow real changes).
+				if scenario == "ssa-foreign-annotation-no-churn" {
+					// Phase 1: converge with an owned annotation on the seed.
+					seedV2 := seed.DeepCopy()
+					require.NoError(t, unstructured.SetNestedField(seedV2.Object, "v2", "data", "version"))
+					require.NoError(t, unstructured.SetNestedField(seedV2.Object, "yes", "metadata", "annotations", "kyverno.io/owned"))
+					_, err = client.UpdateResource(ctx, "v1", "ConfigMap", seedV2.GetNamespace(), seedV2, false)
+					require.NoError(t, err)
+					drain()
+					require.Equal(t, "v2", version("hub"), "phase 1: the first hop must succeed")
+					require.Equal(t, "v2", version("leaf"), "phase 1: an accepted hub update must propagate to the second policy's clone")
+					require.Equal(t, "yes", getAnnotation("leaf", "kyverno.io/owned"), "phase 1: leaf must have the owned annotation")
+					client.writes = nil // convergence complete
+					// Phase 2: add a foreign annotation DIRECTLY to the live leaf and
+					// set managedFields with a generate apply entry listing ONLY the
+					// owned annotation key. The foreign key must NOT be listed.
+					leafObj := client.objects["leaf/settings"]
+					require.NotNil(t, leafObj, "the leaf must exist after convergence")
+					leafObj.SetAnnotations(map[string]string{
+						"kyverno.io/owned":    "yes",
+						"example.com/foreign": "keep-me",
+					})
+					// Set managedFields with a generate apply entry that lists only
+					// the owned annotation key (kyverno.io/owned) in f:metadata/f:annotations.
+					leafObj.SetManagedFields([]metav1.ManagedFieldsEntry{
+						{
+							Manager:     "kyverno-generate",
+							Operation:   metav1.ManagedFieldsOperationApply,
+							Subresource: "",
+							FieldsType:  "FieldsV1",
+							FieldsV1: &metav1.FieldsV1{
+								Raw: []byte(`{"f:metadata":{"f:annotations":{"f:kyverno.io/owned":{}}}}`),
+							},
+						},
+					})
+					// Re-deliver the hub's current accepted state via handleUpdate.
+					wm.handleUpdate(client.objects["hub/settings"].DeepCopy(), gvr)
+					drain()
+					if ssa {
+						// SSA: zero watcher writes, leaf stays at v2, foreign annotation remains.
+						require.Empty(t, client.writes, "phase 2 SSA: re-delivering converged hub state must cause no watcher writes")
+						require.Equal(t, "v2", version("leaf"), "phase 2 SSA: leaf must stay at v2")
+						require.Equal(t, "keep-me", getAnnotation("leaf", "example.com/foreign"), "phase 2 SSA: foreign annotation must remain")
+						require.Equal(t, "yes", getAnnotation("leaf", "kyverno.io/owned"), "phase 2 SSA: owned annotation must remain intact")
+					} else {
+						// Non-SSA: the full update REPLACES the object by design, so a
+						// foreign annotation is wiped — assert a leaf write occurs and
+						// the leaf is at v2 (pins the existing non-SSA semantic).
+						leafWrites := 0
+						for _, wr := range client.writes {
+							if strings.HasPrefix(wr.key, "leaf/") {
+								leafWrites++
+							}
+						}
+						require.Greater(t, leafWrites, 0, "phase 2 non-SSA: a leaf write must occur (full object replacement)")
+						require.Equal(t, "v2", version("leaf"), "phase 2 non-SSA: leaf must be at v2")
+					}
+					t.Logf("hub=%s leaf=%s watcherWrites=%v", version("hub"), version("leaf"), client.writes)
+					// Phase 3: change the OWNED annotation's value on the source (seed),
+					// deliver, drain, assert the leaf carries the new value.
+					// Use the current seed from client.objects to avoid stale resourceVersion.
+					seedV3 := client.objects["seed/settings"].DeepCopy()
+					require.NoError(t, unstructured.SetNestedField(seedV3.Object, "v2", "data", "version"))
+					require.NoError(t, unstructured.SetNestedField(seedV3.Object, "changed", "metadata", "annotations", "kyverno.io/owned"))
+					_, err = client.UpdateResource(ctx, "v1", "ConfigMap", seedV3.GetNamespace(), seedV3, false)
+					require.NoError(t, err)
+					client.writes = nil // count only phase 3 writes
+					drain()
+					require.Equal(t, "changed", getAnnotation("leaf", "kyverno.io/owned"), "phase 3: leaf must carry the new owned annotation value")
+					require.Equal(t, "v2", version("leaf"), "phase 3: leaf content must be at v2")
 					t.Logf("hub=%s leaf=%s watcherWrites=%v", version("hub"), version("leaf"), client.writes)
 					return
 				}
