@@ -124,11 +124,17 @@ func TestUnrecordAndResetScope(t *testing.T) {
 		<-notifyChan
 	}
 
-	// Unrecord marks a single key not-ready (ok=true, ready=false) and re-notifies on next Record.
+	// Unrecord marks a single key not-ready (ok=true, ready=false) and notifies on the ready->not-ready transition.
 	recorder.Unrecord(vpolA)
 	ready, ok := recorder.Ready(vpolA)
 	assert.True(t, ok)
 	assert.False(t, ready)
+	select {
+	case got := <-notifyChan:
+		assert.Equal(t, vpolA, got)
+	case <-time.After(time.Second):
+		t.Fatal("expected notification when Unrecord transitions ready->false")
+	}
 
 	recorder.Record(vpolA)
 	select {
@@ -138,8 +144,22 @@ func TestUnrecordAndResetScope(t *testing.T) {
 		t.Fatal("expected notification when re-recording after Unrecord")
 	}
 
-	// ResetScope clears removed validating policies without touching active ones or mutating policies.
+	// ResetScope clears removed validating policies, notifies transitioned keys, and leaves active/other-scope keys intact.
 	recorder.ResetScope(isValidatingWebhookPolicyType, vpolB)
+	select {
+	case got := <-notifyChan:
+		assert.Equal(t, vpolA, got)
+	case <-time.After(time.Second):
+		t.Fatal("expected notification when ResetScope transitions ready->false")
+	}
+
+	// Calling ResetScope again with the same active set does not re-notify already-false keys.
+	recorder.ResetScope(isValidatingWebhookPolicyType, vpolB)
+	select {
+	case got := <-notifyChan:
+		t.Fatalf("unexpected notification on idempotent ResetScope: %s", got)
+	case <-time.After(50 * time.Millisecond):
+	}
 
 	readyA, okA := recorder.Ready(vpolA)
 	assert.True(t, okA)

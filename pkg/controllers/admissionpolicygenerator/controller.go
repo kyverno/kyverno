@@ -294,6 +294,18 @@ func (c *controller) updateValidatingPolicyStatus(
 	vapReady bool,
 	vapConditionMsg string,
 ) error {
+	_, err := c.updateValidatingPolicyStatusWithResult(ctx, vpol, generated, msg, vapReady, vapConditionMsg)
+	return err
+}
+
+func (c *controller) updateValidatingPolicyStatusWithResult(
+	ctx context.Context,
+	vpol *policiesv1beta1.ValidatingPolicy,
+	generated bool,
+	msg string,
+	vapReady bool,
+	vapConditionMsg string,
+) (*policiesv1beta1.ValidatingPolicy, error) {
 	latest := vpol.DeepCopy()
 	wasGenerated := latest.Status.Generated
 	latest.Status.Generated = generated
@@ -325,15 +337,15 @@ func (c *controller) updateValidatingPolicyStatus(
 	}
 
 	if datautils.DeepEqual(vpol.Status, latest.Status) {
-		return nil
+		return latest, nil
 	}
 
 	newPol, err := c.kyvernoClient.PoliciesV1beta1().ValidatingPolicies().UpdateStatus(ctx, latest, metav1.UpdateOptions{})
 	if err != nil {
 		logging.Error(err, "failed to update validating policy status", "name", vpol.GetName(), "status", latest.Status)
-		return err
+		return nil, err
 	}
 
 	logging.V(3).Info("updated validating policy status", "name", vpol.GetName(), "status", newPol.Status)
-	return nil
+	return newPol, nil
 }

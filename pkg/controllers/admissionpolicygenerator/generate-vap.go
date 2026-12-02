@@ -12,7 +12,6 @@ import (
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	"github.com/kyverno/kyverno/pkg/event"
 	"github.com/kyverno/kyverno/pkg/toggle"
-	controllerutils "github.com/kyverno/kyverno/pkg/utils/controller"
 	datautils "github.com/kyverno/kyverno/pkg/utils/data"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -79,19 +78,34 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 	observedVAPbinding, vapBindingErr := c.getValidatingAdmissionPolicyBinding(vapBindingName)
 
 	if shouldDelete {
+		hasGeneratedResources := vapErr == nil || vapBindingErr == nil
+		if hasGeneratedResources && pol.GetStatus().Generated && pol.GetStatus().ConditionStatus.IsReady() {
+			updatedPol, statusErr := c.updateValidatingPolicyStatusWithResult(
+				ctx,
+				pol,
+				true,
+				pol.GetStatus().ConditionStatus.Message,
+				false,
+				"Removing generated ValidatingAdmissionPolicy; waiting for webhook reconciliation.",
+			)
+			if statusErr != nil {
+				return statusErr
+			}
+			pol = updatedPol
+		}
 		// delete the ValidatingAdmissionPolicy if exist
 		if vapErr == nil {
-			if err := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies().Delete(ctx, vapName, metav1.DeleteOptions{}); err != nil {
+			if err := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies().Delete(ctx, vapName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 				return err
 			}
 		}
 		// delete the ValidatingAdmissionPolicyBinding if exist
 		if vapBindingErr == nil {
-			if err := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, vapBindingName, metav1.DeleteOptions{}); err != nil {
+			if err := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, vapBindingName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 				return err
 			}
 		}
-		return c.updatePolicyStatus(ctx, policy, false, reason)
+		return c.updatePolicyStatus(ctx, engineapi.NewValidatingPolicy(pol), false, reason)
 	}
 
 	// Expiry is armed before these permission checks, which return an error so the workqueue retains a retry.
@@ -148,30 +162,55 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 		buildPolicy = engineapi.NewValidatingPolicy(&policyCopy)
 	}
 
-	var resultVAP *admissionregistrationv1.ValidatingAdmissionPolicy
-	var vapSpecUpdated bool
-	if observedVAP.ResourceVersion == "" {
-		err := admissionpolicy.BuildValidatingAdmissionPolicy(c.discoveryClient, observedVAP, buildPolicy, genericExceptions)
-		if err != nil {
-			return fmt.Errorf("failed to build validatingadmissionpolicy %s: %v", observedVAP.GetName(), err)
+	desiredVAP := observedVAP.DeepCopy()
+	if err := admissionpolicy.BuildValidatingAdmissionPolicy(c.discoveryClient, desiredVAP, buildPolicy, genericExceptions); err != nil {
+		return fmt.Errorf("failed to build validatingadmissionpolicy %s: %v", observedVAP.GetName(), err)
+	}
+	desiredBinding := observedVAPbinding.DeepCopy()
+	if err := admissionpolicy.BuildValidatingAdmissionPolicyBinding(desiredBinding, policy); err != nil {
+		return fmt.Errorf("failed to build validatingadmissionpolicybinding %s: %v", observedVAPbinding.GetName(), err)
+	}
+
+	needVAPCreate := observedVAP.ResourceVersion == ""
+	needVAPUpdate := !needVAPCreate && !datautils.DeepEqual(observedVAP, desiredVAP)
+	vapSpecUpdated := !needVAPCreate && !datautils.DeepEqual(observedVAP.Spec, desiredVAP.Spec)
+	needBindingCreate := observedVAPbinding.ResourceVersion == ""
+	needBindingUpdate := !needBindingCreate && !datautils.DeepEqual(observedVAPbinding, desiredBinding)
+
+	preservedWarnings := func(vap *admissionregistrationv1.ValidatingAdmissionPolicy) string {
+		if needVAPCreate || vapSpecUpdated || vap == nil || vap.DeletionTimestamp != nil {
+			return ""
 		}
-		resultVAP, err = c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies().Create(ctx, observedVAP, metav1.CreateOptions{})
-		if err != nil {
-			return fmt.Errorf("failed to create validatingadmissionpolicy %s: %v", observedVAP.GetName(), err)
+		if vap.Status.ObservedGeneration <= 0 || vap.Status.ObservedGeneration < vap.Generation {
+			return ""
 		}
-	} else {
+		return admissionpolicy.FormatTypeCheckingWarnings(vap.Status.TypeChecking)
+	}
+
+	// Clear readiness before mutating existing generated VAP/binding resources in the API
+	// server so clients never observe ready=true while a new VAP generation or binding is in flight.
+	if pol.GetStatus().Generated && pol.GetStatus().ConditionStatus.IsReady() && (needVAPCreate || vapSpecUpdated || needBindingCreate || needBindingUpdate) {
+		preMsg := fmt.Sprintf("Updating generated ValidatingAdmissionPolicy %q; waiting for API server observation.", vapName)
+		updatedPol, statusErr := c.updateValidatingPolicyStatusWithResult(ctx, pol, true, preservedWarnings(observedVAP), false, preMsg)
+		if statusErr != nil {
+			return statusErr
+		}
+		pol = updatedPol
+	}
+
+	resultVAP := desiredVAP
+	if needVAPCreate {
 		var err error
-		resultVAP, err = controllerutils.Update(
-			ctx,
-			observedVAP,
-			c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies(),
-			func(observed *admissionregistrationv1.ValidatingAdmissionPolicy) error {
-				return admissionpolicy.BuildValidatingAdmissionPolicy(c.discoveryClient, observed, buildPolicy, genericExceptions)
-			})
+		resultVAP, err = c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies().Create(ctx, desiredVAP, metav1.CreateOptions{})
 		if err != nil {
-			return fmt.Errorf("failed to update validatingadmissionpolicy %s: %v", observedVAP.GetName(), err)
+			return fmt.Errorf("failed to create validatingadmissionpolicy %s: %v", desiredVAP.GetName(), err)
 		}
-		vapSpecUpdated = !datautils.DeepEqual(observedVAP.Spec, resultVAP.Spec)
+	} else if needVAPUpdate {
+		var err error
+		resultVAP, err = c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies().Update(ctx, desiredVAP, metav1.UpdateOptions{})
+		if err != nil {
+			return fmt.Errorf("failed to update validatingadmissionpolicy %s: %v", desiredVAP.GetName(), err)
+		}
 	}
 
 	invalidateReadyOnBindingError := func(bindingErr error) error {
@@ -192,34 +231,25 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 			default:
 				condMsg = fmt.Sprintf("Generated ValidatingAdmissionPolicyBinding %q failed to reconcile: %v", vapBindingName, bindingErr)
 			}
-			if statusErr := c.updateValidatingPolicyStatus(ctx, pol, true, "", false, condMsg); statusErr != nil {
+			if statusErr := c.updateValidatingPolicyStatus(ctx, pol, true, preservedWarnings(resultVAP), false, condMsg); statusErr != nil {
 				return errors.Join(bindingErr, statusErr)
 			}
 		}
 		return bindingErr
 	}
 
-	var resultBinding *admissionregistrationv1.ValidatingAdmissionPolicyBinding
-	if observedVAPbinding.ResourceVersion == "" {
-		err := admissionpolicy.BuildValidatingAdmissionPolicyBinding(observedVAPbinding, policy)
-		if err != nil {
-			return invalidateReadyOnBindingError(fmt.Errorf("failed to build validatingadmissionpolicybinding %s: %v", observedVAPbinding.GetName(), err))
-		}
-		resultBinding, err = c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Create(ctx, observedVAPbinding, metav1.CreateOptions{})
-		if err != nil {
-			return invalidateReadyOnBindingError(fmt.Errorf("failed to create validatingadmissionpolicybinding %s: %v", observedVAPbinding.GetName(), err))
-		}
-	} else {
+	resultBinding := desiredBinding
+	if needBindingCreate {
 		var err error
-		resultBinding, err = controllerutils.Update(
-			ctx,
-			observedVAPbinding,
-			c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings(),
-			func(observed *admissionregistrationv1.ValidatingAdmissionPolicyBinding) error {
-				return admissionpolicy.BuildValidatingAdmissionPolicyBinding(observed, policy)
-			})
+		resultBinding, err = c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Create(ctx, desiredBinding, metav1.CreateOptions{})
 		if err != nil {
-			return invalidateReadyOnBindingError(fmt.Errorf("failed to update validatingadmissionpolicybinding %s: %v", observedVAPbinding.GetName(), err))
+			return invalidateReadyOnBindingError(fmt.Errorf("failed to create validatingadmissionpolicybinding %s: %v", desiredBinding.GetName(), err))
+		}
+	} else if needBindingUpdate {
+		var err error
+		resultBinding, err = c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Update(ctx, desiredBinding, metav1.UpdateOptions{})
+		if err != nil {
+			return invalidateReadyOnBindingError(fmt.Errorf("failed to update validatingadmissionpolicybinding %s: %v", desiredBinding.GetName(), err))
 		}
 	}
 
