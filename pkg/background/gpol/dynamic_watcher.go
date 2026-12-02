@@ -1077,18 +1077,79 @@ func downstreamOwnerReferences(source, downstream *unstructured.Unstructured) []
 // because the apply reconciles managed fields itself. The live object is the
 // one just listed, so no extra API call is needed; if live and cached disagree
 // the write repairs the live state and refreshes the cache.
+//
+// For SSA, when the whole-object hash checks fail (e.g. because a foreign
+// controller added annotations that the server preserves on the returned object
+// but Kyverno did not apply), we also check whether the Kyverno-owned subset of
+// the object already matches. This escape avoids re-applying when only
+// foreign-owned metadata differs. The cache hash remains whole-object so
+// handleUpdate's drift check is unchanged.
 func downstreamUpToDate(serverSideApply bool, newResource, downstream *unstructured.Unstructured, cachedHash string) bool {
 	desiredHash := reportutils.CalculateResourceHash(*newResource)
 	if desiredHash != cachedHash {
 		return false
 	}
 	if reportutils.CalculateResourceHash(*downstream) != desiredHash {
+		// If the live downstream's hash doesn't match but we're using SSA,
+		// check whether the Kyverno-owned subset already matches. This avoids
+		// re-applying when only foreign-owned metadata (e.g. Crossplane's
+		// annotation on a Usage) differs on the returned object.
+		if serverSideApply {
+			if ssaOwnedMatches(newResource, downstream) {
+				return true
+			}
+		}
 		return false
 	}
 	if serverSideApply {
 		return true
 	}
 	return equality.Semantic.DeepEqual(newResource.GetOwnerReferences(), downstream.GetOwnerReferences())
+}
+
+// ssaOwnedMatches reports whether the Kyverno-owned subset of the live downstream
+// already matches the desired state. It is only consulted when the whole-hash
+// checks fail on the SSA path. The comparison covers the non-metadata content
+// (spec, etc.) and the generate-owned annotations. Owner references and
+// finalizers are excluded because SSA leaves them to managed-fields
+// reconciliation; labels are trivially equal by construction (newResource
+// carries the live downstream's labels). The check fails safe: if
+// appliedByGenerate finds no managedFields entry, the escape is not taken.
+func ssaOwnedMatches(newResource, downstream *unstructured.Unstructured) bool {
+	// Compare non-metadata content (everything except metadata and status).
+	// We use applyConfiguration to extract the desired shape but only compare
+	// the non-metadata fields, since applyConfiguration also copies labels and
+	// annotations which may differ due to foreign-owned metadata.
+	desiredCfg := applyConfiguration(newResource)
+	liveCfg := applyConfiguration(downstream)
+
+	// Compare non-metadata fields by removing metadata and status from the comparison.
+	desiredContent := make(map[string]interface{})
+	for k, v := range desiredCfg.Object {
+		if k != "metadata" && k != "status" {
+			desiredContent[k] = v
+		}
+	}
+	liveContent := make(map[string]interface{})
+	for k, v := range liveCfg.Object {
+		if k != "metadata" && k != "status" {
+			liveContent[k] = v
+		}
+	}
+	if !equality.Semantic.DeepEqual(desiredContent, liveContent) {
+		return false
+	}
+
+	// Check that the generate-owned annotations on the live downstream match
+	// the desired annotations. If there is no generate apply record, we cannot
+	// prove ownership, so the escape does not apply.
+	applied, ok := appliedByGenerate(downstream)
+	if !ok {
+		return false
+	}
+	desiredOwnedAnnotations := onlyKeys(desiredCfg.GetAnnotations(), applied.annotations)
+	liveOwnedAnnotations := onlyKeys(liveCfg.GetAnnotations(), applied.annotations)
+	return equality.Semantic.DeepEqual(desiredOwnedAnnotations, liveOwnedAnnotations)
 }
 
 // propagateToDownstream writes a changed source's content to one of its downstreams. A policy
