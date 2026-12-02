@@ -1071,11 +1071,18 @@ func downstreamOwnerReferences(source, downstream *unstructured.Unstructured) []
 
 // downstreamUpToDate reports whether a downstream already matches the desired
 // state and its write can be skipped to avoid clone-cycle churn. The content
-// hash must always match; on the non-SSA path the owner references must also
-// match so a source owner-reference-only change still propagates, whereas SSA
-// stays hash-only because the apply reconciles managed fields itself.
+// hash must match both the cached hash and the live listed downstream's hash;
+// on the non-SSA path the owner references must also match so a source
+// owner-reference-only change still propagates, whereas SSA stays hash-only
+// because the apply reconciles managed fields itself. The live object is the
+// one just listed, so no extra API call is needed; if live and cached disagree
+// the write repairs the live state and refreshes the cache.
 func downstreamUpToDate(serverSideApply bool, newResource, downstream *unstructured.Unstructured, cachedHash string) bool {
-	if reportutils.CalculateResourceHash(*newResource) != cachedHash {
+	desiredHash := reportutils.CalculateResourceHash(*newResource)
+	if desiredHash != cachedHash {
+		return false
+	}
+	if reportutils.CalculateResourceHash(*downstream) != desiredHash {
 		return false
 	}
 	if serverSideApply {
