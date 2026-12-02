@@ -2529,3 +2529,103 @@ func TestHandleUpdate_SourcePropagationErrorKeepsCache(t *testing.T) {
 	require.Len(t, mc.applied, 1)
 	assert.Equal(t, entry, wm.dynamicWatchers[gvr].metadataCache["ds-uid"])
 }
+
+func TestDownstreamOwnerReferences(t *testing.T) {
+	srcOwner := metav1.OwnerReference{APIVersion: "v1", Kind: "ConfigMap", Name: "owner", UID: "src-owner-uid"}
+	dsOwner := metav1.OwnerReference{APIVersion: "v1", Kind: "ConfigMap", Name: "ds-owner", UID: "ds-owner-uid"}
+	tests := []struct {
+		name         string
+		sourceNS     string
+		sourceRefs   []metav1.OwnerReference
+		downstreamNS string
+		dsRefs       []metav1.OwnerReference
+		want         []metav1.OwnerReference
+	}{
+		{name: "cross namespace drops the source's references", sourceNS: "source", sourceRefs: []metav1.OwnerReference{srcOwner}, downstreamNS: "target", want: nil},
+		{name: "cross namespace keeps the downstream's references", sourceNS: "source", sourceRefs: []metav1.OwnerReference{srcOwner}, downstreamNS: "target", dsRefs: []metav1.OwnerReference{dsOwner}, want: []metav1.OwnerReference{dsOwner}},
+		{name: "same namespace carries the source's references", sourceNS: "shared", sourceRefs: []metav1.OwnerReference{srcOwner}, downstreamNS: "shared", want: []metav1.OwnerReference{srcOwner}},
+		{name: "same namespace merges both", sourceNS: "shared", sourceRefs: []metav1.OwnerReference{srcOwner}, downstreamNS: "shared", dsRefs: []metav1.OwnerReference{dsOwner}, want: []metav1.OwnerReference{dsOwner, srcOwner}},
+		{name: "same namespace does not duplicate a shared owner", sourceNS: "shared", sourceRefs: []metav1.OwnerReference{srcOwner}, downstreamNS: "shared", dsRefs: []metav1.OwnerReference{srcOwner}, want: []metav1.OwnerReference{srcOwner}},
+		{name: "cluster-scoped source carries the source's references", sourceRefs: []metav1.OwnerReference{srcOwner}, want: []metav1.OwnerReference{srcOwner}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			src := makeUnstructured("", "", "v1", "Secret", "credentials", tt.sourceNS, "src-uid", nil)
+			src.SetOwnerReferences(tt.sourceRefs)
+			ds := makeUnstructured("", "", "v1", "Secret", "credentials", tt.downstreamNS, "ds-uid", nil)
+			ds.SetOwnerReferences(tt.dsRefs)
+			assert.Equal(t, tt.want, downstreamOwnerReferences(src, ds))
+		})
+	}
+}
+
+// TestHandleUpdate_SourcePropagation_OwnerReferences is the regression test for
+// https://github.com/kyverno/kyverno/issues/18671: propagating a changed source must not carry its
+// namespaced owner into another namespace, where the garbage collector would delete the downstream.
+// The cached copy is checked too, since a deleted downstream is recreated from it.
+func TestHandleUpdate_SourcePropagation_OwnerReferences(t *testing.T) {
+	gvr := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}
+	srcOwner := metav1.OwnerReference{APIVersion: "v1", Kind: "ConfigMap", Name: "owner", UID: "src-owner-uid"}
+	dsOwner := metav1.OwnerReference{APIVersion: "v1", Kind: "ConfigMap", Name: "ds-owner", UID: "ds-owner-uid"}
+	src := makeUnstructured("500", "", "v1", "Secret", "credentials", "source", "src-uid", nil)
+	src.SetOwnerReferences([]metav1.OwnerReference{srcOwner})
+	src.Object["data"] = map[string]interface{}{"foo": "YWZ0ZXIh"}
+	labels := map[string]string{common.GenerateSourceUIDLabel: "src-uid"}
+	// The same-namespace downstream is listed first, so a source shared between downstreams
+	// would carry its owner into the cross-namespace one.
+	sameNS := makeUnstructured("305", "", "v1", "Secret", "credentials-copy", "source", "same-uid", labels)
+	crossNS := makeUnstructured("306", "", "v1", "Secret", "credentials", "target", "cross-uid", labels)
+	crossNS.SetOwnerReferences([]metav1.OwnerReference{dsOwner})
+
+	captured := map[string]*unstructured.Unstructured{}
+	mc := &MockClient{
+		updateFn: func(obj interface{}) {
+			u := obj.(*unstructured.Unstructured)
+			captured[u.GetNamespace()] = u.DeepCopy()
+		},
+		listItems: []unstructured.Unstructured{*sameNS, *crossNS},
+	}
+	wm := &WatchManager{
+		log:    logging.WithName("test"),
+		client: mc,
+		dynamicWatchers: map[schema.GroupVersionResource]*watcher{
+			gvr: {metadataCache: map[types.UID]Resource{
+				"same-uid":  {Name: "credentials-copy", Namespace: "source", Labels: labels, Hash: "stale", Data: sameNS},
+				"cross-uid": {Name: "credentials", Namespace: "target", Labels: labels, Hash: "stale", Data: crossNS},
+			}},
+		},
+	}
+
+	wm.handleUpdate(src, gvr)
+
+	require.Len(t, captured, 2)
+	assert.Equal(t, []metav1.OwnerReference{srcOwner}, captured["source"].GetOwnerReferences(),
+		"a same-namespace downstream carries the source's owner")
+	assert.Equal(t, []metav1.OwnerReference{dsOwner}, captured["target"].GetOwnerReferences(),
+		"a cross-namespace downstream keeps only its own owner")
+	assert.Equal(t, map[string]interface{}{"foo": "YWZ0ZXIh"}, captured["target"].Object["data"],
+		"the source's content is still propagated")
+	// The cache holds the copy a deleted downstream is recreated from. Check both entries, since a
+	// copy shared between downstreams would leave the first entry with the last one's metadata.
+	cache := wm.dynamicWatchers[gvr].metadataCache
+	sameCached, crossCached := cache["same-uid"].Data, cache["cross-uid"].Data
+	require.NotNil(t, sameCached)
+	require.NotNil(t, crossCached)
+	assert.Equal(t, "credentials-copy", sameCached.GetName())
+	assert.Equal(t, "source", sameCached.GetNamespace())
+	assert.Equal(t, []metav1.OwnerReference{srcOwner}, sameCached.GetOwnerReferences(),
+		"the cached same-namespace copy carries the source's owner")
+	assert.Equal(t, "credentials", crossCached.GetName())
+	assert.Equal(t, "target", crossCached.GetNamespace())
+	assert.Equal(t, []metav1.OwnerReference{dsOwner}, crossCached.GetOwnerReferences(),
+		"the cached cross-namespace copy has no source owner")
+	assert.Equal(t, []metav1.OwnerReference{srcOwner}, src.GetOwnerReferences(), "the watched source is not modified")
+
+	// Mutating one cached copy must not reach the other copy or the source.
+	sameCached.SetOwnerReferences(nil)
+	sameCached.Object["data"].(map[string]interface{})["foo"] = "changed"
+	assert.Equal(t, []metav1.OwnerReference{dsOwner}, crossCached.GetOwnerReferences())
+	assert.Equal(t, map[string]interface{}{"foo": "YWZ0ZXIh"}, crossCached.Object["data"])
+	assert.Equal(t, []metav1.OwnerReference{srcOwner}, src.GetOwnerReferences())
+	assert.Equal(t, map[string]interface{}{"foo": "YWZ0ZXIh"}, src.Object["data"])
+}

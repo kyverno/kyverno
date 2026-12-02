@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"fmt"
 	"slices"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
@@ -12,6 +13,7 @@ import (
 
 // ExceptionScope is the --exceptionNamespace value. "" accepts no exception, "*" accepts every
 // namespace, anything else accepts exactly that namespace and treats it as the central one.
+// A namespaced policy additionally needs its namespace in the exception's spec.namespaces.
 type ExceptionScope string
 
 const (
@@ -20,7 +22,7 @@ const (
 )
 
 // Applies reports whether polex may apply to the policy identified by kind, name and
-// namespace (empty for a cluster-scoped policy).
+// namespace (empty for a cluster-scoped policy, which ignores spec.namespaces).
 func (s ExceptionScope) Applies(polex *policiesv1beta1.PolicyException, kind, name, namespace string) bool {
 	if polex.IsExpired() {
 		return false
@@ -42,6 +44,10 @@ func (s ExceptionScope) Applies(polex *policiesv1beta1.PolicyException, kind, na
 			return false
 		}
 	}
+	// spec.namespaces only narrows the reach granted above; it never widens it.
+	if namespace != "" && !slices.Contains(polex.Spec.Namespaces, namespace) {
+		return false
+	}
 	return slices.ContainsFunc(polex.Spec.PolicyRefs, func(ref policiesv1beta1.PolicyRef) bool {
 		return ref.Name == name && ref.Kind == kind
 	})
@@ -56,6 +62,27 @@ func (s ExceptionScope) Select(exceptions []*policiesv1beta1.PolicyException, ki
 		}
 	}
 	return out
+}
+
+// NamespacedPolicyNameIndex is a cache-only field index used by PolicyException
+// handlers to find same-named namespaced policies without listing all policies.
+// A PolicyRef contains no namespace, so candidate lookups span namespaces;
+// ExceptionScope still controls which exceptions apply when each policy compiles.
+const NamespacedPolicyNameIndex = "policyException.policyName"
+
+// IndexPolicyName extracts the name for the namespaced policy cache index.
+func IndexPolicyName(obj client.Object) []string {
+	return []string{obj.GetName()}
+}
+
+// RegisterNamespacedPolicyNameIndex installs the cache-only name index that
+// PolicyException handlers use across all three CEL policy engines.
+// It must be called before the controller-runtime manager starts.
+func RegisterNamespacedPolicyNameIndex(ctx context.Context, indexer client.FieldIndexer, policy client.Object) error {
+	if err := indexer.IndexField(ctx, policy, NamespacedPolicyNameIndex, IndexPolicyName); err != nil {
+		return fmt.Errorf("failed to index namespaced policy %T by name: %w", policy, err)
+	}
+	return nil
 }
 
 type PolicyExceptionLister interface {

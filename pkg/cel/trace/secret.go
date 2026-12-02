@@ -32,6 +32,11 @@ type Inputs struct {
 // import.
 var resourceCallPrefixes = []string{"resource_get_", "resource_list_", "list_resources_", "resource_post_"}
 
+// InputsOf returns what e reads. e may come from a parsed or a checked AST.
+func InputsOf(e celast.Expr) Inputs {
+	return inputsOf(e, nil, nil)
+}
+
 // inputsOf returns what e reads. references is the AST's reference map, which holds the overload
 // IDs of a checked AST; an AST that was only parsed has none, and the resource calls are then
 // recognized by their name. bound is what each name bound in the expression reads (see
@@ -53,7 +58,7 @@ func inputsOf(e celast.Expr, references map[int64]*celast.ReferenceInfo, bound m
 				in.Secret = true
 			}
 		case celast.IdentKind:
-			if _, ok := named[n.ID()]; !ok && n.AsIdent() == "variables" {
+			if _, ok := named[n.ID()]; !ok && isRootName(n, "variables") {
 				in.AnyVariable = true
 			}
 			if b, ok := bound[n.AsIdent()]; ok {
@@ -153,10 +158,17 @@ func namedVariable(e celast.Expr) (string, celast.Expr, bool) {
 	default:
 		return "", nil, false
 	}
-	if operand.Kind() != celast.IdentKind || operand.AsIdent() != "variables" {
+	if !isRootName(operand, "variables") {
 		return "", nil, false
 	}
 	return name, operand, true
+}
+
+// isRootName reports whether e is the identifier name, written as name or root-qualified as
+// .name. cel-go keeps the leading dot in the identifier of a parsed AST, and in a checked one
+// when a local binding shadows the name.
+func isRootName(e celast.Expr, name string) bool {
+	return e.Kind() == celast.IdentKind && strings.TrimPrefix(e.AsIdent(), ".") == name
 }
 
 // isResourceCall reports whether e calls resource.Get, List or Post.
@@ -172,7 +184,7 @@ func isResourceCall(e celast.Expr, reference *celast.ReferenceInfo) bool {
 		return false
 	}
 	call := e.AsCall()
-	if !call.IsMemberFunction() || call.Target().Kind() != celast.IdentKind || call.Target().AsIdent() != "resource" {
+	if !call.IsMemberFunction() || !isRootName(call.Target(), "resource") {
 		return false
 	}
 	switch call.FunctionName() {

@@ -43,6 +43,7 @@ func (c *compilerImpl) compileForJSON(policy policiesv1beta1.MutatingPolicyLike,
 	if len(errs) > 0 {
 		return nil, errs
 	}
+	result.independentVariables = objectIndependentVariables(env, spec.Variables)
 	result.matchConditions, result.tracedMatchConditions, errs = celcompiler.CompileMatchConditionsWithTrace(path.Child("matchConditions"), env, c.trace, spec.MatchConditions...)
 	if len(errs) > 0 {
 		return nil, errs
