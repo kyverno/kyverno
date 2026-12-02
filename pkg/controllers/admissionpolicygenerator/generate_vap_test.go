@@ -6,6 +6,7 @@ import (
 
 	"github.com/go-logr/logr"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	"github.com/kyverno/kyverno/pkg/admissionpolicy"
 	"github.com/kyverno/kyverno/pkg/auth/checker"
 	versionedfake "github.com/kyverno/kyverno/pkg/client/clientset/versioned/fake"
 	policiesv1beta1listers "github.com/kyverno/kyverno/pkg/client/listers/policies.kyverno.io/v1beta1"
@@ -287,4 +288,109 @@ func TestReconcile_ValidatingPolicy_VAPListersUnavailable(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestHandleVAPGeneration_ClearsStaleReadyUntilVAPObserved verifies that when a ValidatingPolicy
+// previously marked ready by Kyverno's own webhook transitions to generated=true before the API
+// server has observed the generated ValidatingAdmissionPolicy (observedGeneration=0), the status
+// update atomically clears ready=false and WebhookConfigured=False so clients never observe
+// generated=true with ready=true before native enforcement is active.
+func TestHandleVAPGeneration_ClearsStaleReadyUntilVAPObserved(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	vpol := disallowPrivilegeEscalationVpol(nil)
+	vpol.Spec.AutogenConfiguration.PodControllers.Controllers = []string{}
+	vpol.Status.ConditionStatus.SetReadyByCondition(policiesv1beta1.PolicyConditionTypeWebhookConfigured, metav1.ConditionTrue, "Webhook configured.")
+	vpol.Status.ConditionStatus.Ready = ptr.To(true)
+
+	c, _, kyvernoClient := newVAPTestController(t, vpol)
+	require.NoError(t, c.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(vpol)))
+
+	updated, err := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.True(t, updated.Status.Generated)
+	assert.False(t, updated.Status.ConditionStatus.IsReady(), "ready must be false until the API server observes the generated VAP")
+
+	var webhookCond *metav1.Condition
+	for i := range updated.Status.ConditionStatus.Conditions {
+		if updated.Status.ConditionStatus.Conditions[i].Type == string(policiesv1beta1.PolicyConditionTypeWebhookConfigured) {
+			webhookCond = &updated.Status.ConditionStatus.Conditions[i]
+			break
+		}
+	}
+	require.NotNil(t, webhookCond)
+	assert.Equal(t, metav1.ConditionFalse, webhookCond.Status)
+
+	// Simulate an already-observed VAP with a type-checking warning on a no-op reconcile,
+	// verifying that ready=true and the type-checking warning are preserved.
+	readyVPol := updated.DeepCopy()
+	readyVPol.Status.ConditionStatus.SetReadyByCondition(policiesv1beta1.PolicyConditionTypeWebhookConfigured, metav1.ConditionTrue, admissionpolicy.VAPEnforcedMessage)
+	readyVPol.Status.ConditionStatus.Ready = ptr.To(true)
+
+	observedVAP := &admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "vpol-" + vpol.Name,
+			ResourceVersion: "2",
+			Generation:      1,
+		},
+		Status: admissionregistrationv1.ValidatingAdmissionPolicyStatus{
+			ObservedGeneration: 1,
+			TypeChecking: &admissionregistrationv1.TypeChecking{
+				ExpressionWarnings: []admissionregistrationv1.ExpressionWarning{
+					{FieldRef: "spec.validations[0].expression", Warning: "sample warning"},
+				},
+			},
+		},
+	}
+	buildCopy := *readyVPol
+	failurePolicy := readyVPol.GetFailurePolicy(false)
+	buildCopy.Spec.FailurePolicy = &failurePolicy
+	require.NoError(t, admissionpolicy.BuildValidatingAdmissionPolicy(
+		dclient.NewEmptyFakeClient().Discovery(),
+		observedVAP,
+		engineapi.NewValidatingPolicy(&buildCopy),
+		nil,
+	))
+
+	observedBinding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "vpol-" + vpol.Name + "-binding",
+			ResourceVersion: "2",
+		},
+	}
+	require.NoError(t, admissionpolicy.BuildValidatingAdmissionPolicyBinding(observedBinding, engineapi.NewValidatingPolicy(readyVPol)))
+
+	cNoop, _, kyvernoNoop := newVAPTestController(t, readyVPol, observedVAP, observedBinding)
+	require.NoError(t, cNoop.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(readyVPol)))
+	afterNoop, err := kyvernoNoop.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.True(t, afterNoop.Status.ConditionStatus.IsReady())
+	assert.Equal(t, "ValidatingAdmissionPolicy type-checking warnings: spec.validations[0].expression: sample warning", afterNoop.Status.ConditionStatus.Message)
+
+	// Now mutate the ValidatingPolicy spec so the generated VAP spec is updated, and verify
+	// ready is cleared until the API server observes the updated VAP generation.
+	specChangedVPol := afterNoop.DeepCopy()
+	specChangedVPol.Spec.MatchConditions = append(specChangedVPol.Spec.MatchConditions, admissionregistrationv1.MatchCondition{
+		Name:       "extra-condition",
+		Expression: "true",
+	})
+	cSpecChange, _, kyvernoSpecChange := newVAPTestController(t, specChangedVPol, observedVAP, observedBinding)
+	require.NoError(t, cSpecChange.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(specChangedVPol)))
+	afterSpecChange, err := kyvernoSpecChange.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.False(t, afterSpecChange.Status.ConditionStatus.IsReady(), "ready must be cleared when generated VAP spec changes until re-observed")
+	assert.Empty(t, afterSpecChange.Status.ConditionStatus.Message)
+
+	// Also verify the reverse transition (generated=true -> generated=false) clears stale VAP readiness.
+	updated.Spec.AutogenConfiguration.ValidatingAdmissionPolicy.Enabled = ptr.To(false)
+	updated.Status.ConditionStatus.SetReadyByCondition(policiesv1beta1.PolicyConditionTypeWebhookConfigured, metav1.ConditionTrue, "Admission is enforced by the generated ValidatingAdmissionPolicy.")
+	updated.Status.ConditionStatus.Ready = ptr.To(true)
+	c2, _, kyvernoClient2 := newVAPTestController(t, updated)
+	require.NoError(t, c2.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(updated)))
+
+	reverted, err := kyvernoClient2.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.False(t, reverted.Status.Generated)
+	assert.False(t, reverted.Status.ConditionStatus.IsReady(), "ready must be cleared when deleting generated VAP before webhook re-registers")
 }
