@@ -64,6 +64,13 @@ type chainReproClient struct {
 	// without writing or queueing an event, then clears both fields.
 	failWriteOnceFor string
 	failWriteErr     error
+	// failWriteCommitThenFor, when set to a "namespace/name" key, makes the next
+	// UpdateResource/ApplyResource call for that target persist the object
+	// (store it, bump the resourceVersion, queue its event) and then return
+	// failWriteCommitThenErr instead of the written object. Models a write that
+	// storage acknowledged but whose response reports context.DeadlineExceeded.
+	failWriteCommitThenFor string
+	failWriteCommitThenErr error
 	// listDelay, when positive, makes ListResource sleep that long before
 	// returning. Used by delayed-list-write-budget.
 	listDelay time.Duration
@@ -191,7 +198,17 @@ func (c *chainReproClient) UpdateResource(ctx context.Context, _, _, _ string, o
 		c.failWriteErr = nil
 		return nil, err
 	}
-	return c.write(obj, true)
+	written, err := c.write(obj, true)
+	if err != nil {
+		return nil, err
+	}
+	if c.failWriteCommitThenFor == key && c.failWriteCommitThenErr != nil {
+		err := c.failWriteCommitThenErr
+		c.failWriteCommitThenFor = ""
+		c.failWriteCommitThenErr = nil
+		return nil, err
+	}
+	return written, nil
 }
 
 func (c *chainReproClient) ApplyResource(ctx context.Context, _, _, _, _ string, obj interface{}, _ bool, _ string, _ ...string) (*unstructured.Unstructured, error) {
@@ -204,7 +221,17 @@ func (c *chainReproClient) ApplyResource(ctx context.Context, _, _, _, _ string,
 		c.failWriteErr = nil
 		return nil, err
 	}
-	return c.write(obj, false)
+	written, err := c.write(obj, false)
+	if err != nil {
+		return nil, err
+	}
+	if c.failWriteCommitThenFor == key && c.failWriteCommitThenErr != nil {
+		err := c.failWriteCommitThenErr
+		c.failWriteCommitThenFor = ""
+		c.failWriteCommitThenErr = nil
+		return nil, err
+	}
+	return written, nil
 }
 
 // recordWriteCtx captures the context state at the moment of the API call.
@@ -220,7 +247,7 @@ func TestChainedCloneSynchronization(t *testing.T) {
 	previous := libs.LibraryContext
 	t.Cleanup(func() { libs.LibraryContext = previous })
 	for _, ssa := range []bool{false, true} {
-		for _, scenario := range []string{"single-hop-control", "two-hop-chain", "tamper-control", "deferred-accepted", "deferred-tampered", "deferred-invalidated", "deferred-removed", "no-op-convergence", "invalidated-entry", "invalidated-downstream", "list-error", "list-error-recovery", "list-error-retry", "list-error-retry-hub-hop", "sync-disabled-downstream", "aliased-clone-data", "downstream-metadata-preserved", "write-context-bounded", "no-cached-downstream", "owner-reference-only-change-cross-namespace", "live-drift-repaired", "downstream-write-error", "delayed-list-write-budget", "write-deadline-expired", "list-cancelled", "ssa-foreign-annotation-no-churn", "ssa-tampered-owned-label"} {
+		for _, scenario := range []string{"single-hop-control", "two-hop-chain", "tamper-control", "deferred-accepted", "deferred-tampered", "deferred-invalidated", "deferred-removed", "no-op-convergence", "invalidated-entry", "invalidated-downstream", "list-error", "list-error-recovery", "list-error-retry", "list-error-retry-hub-hop", "sync-disabled-downstream", "aliased-clone-data", "downstream-metadata-preserved", "write-context-bounded", "no-cached-downstream", "owner-reference-only-change-cross-namespace", "live-drift-repaired", "downstream-write-error", "delayed-list-write-budget", "write-deadline-expired", "write-deadline-after-persist", "list-cancelled", "ssa-foreign-annotation-no-churn", "ssa-tampered-owned-label", "self-reference", "two-policy-cycle"} {
 			t.Run(fmt.Sprintf("%s/ssa=%t", scenario, ssa), func(t *testing.T) {
 				ctx := context.Background()
 				gvr := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
@@ -987,6 +1014,115 @@ func TestChainedCloneSynchronization(t *testing.T) {
 					require.Empty(t, client.objects["leaf/settings"].GetOwnerReferences(), "leaf must keep its existing owner references (none) across namespaces")
 					require.Equal(t, "v2", version("leaf"), "leaf must stay at v2")
 					t.Logf("hub=%s leaf=%s watcherWrites=%v", version("hub"), version("leaf"), client.writes)
+					return
+				}
+				// write-deadline-after-persist: the leaf write persists (object stored,
+				// resourceVersion bumped, event queued) and then reports
+				// context.DeadlineExceeded. The cache is not updated, so the queued leaf
+				// event arrives while the cache still holds v1, is treated as drift, and
+				// is reverted to v1. Clearing the error and replaying the hub event
+				// recovers and converges the leaf to v2.
+				if scenario == "write-deadline-after-persist" {
+					client.failWriteCommitThenFor = "leaf/settings"
+					client.failWriteCommitThenErr = context.DeadlineExceeded
+					changed := seed.DeepCopy()
+					require.NoError(t, unstructured.SetNestedField(changed.Object, "v2", "data", "version"))
+					_, err = client.UpdateResource(ctx, "v1", "ConfigMap", changed.GetNamespace(), changed, false)
+					require.NoError(t, err)
+					client.writes = nil // count only watcher writes
+					drain()
+					require.Equal(t, "v2", version("hub"), "the first hop must succeed")
+					// the committed-then-errored leaf write is recorded (storage acknowledged v2),
+					// then the leaf's own event arrives while the cache still holds v1, is treated
+					// as drift, and is reverted to the trusted v1 value
+					require.Equal(t, "v1", version("leaf"), "commit-then-error: leaf reverts to trusted v1 once its own event is handled")
+					var leafVersions []string
+					for _, wr := range client.writes {
+						if strings.HasPrefix(wr.key, "leaf/") {
+							leafVersions = append(leafVersions, wr.version)
+						}
+					}
+					require.Equal(t, []string{"v2", "v1"}, leafVersions, "commit-then-error: the committed v2 write is recorded, then the drift revert writes v1")
+					cachedLeaf := w.metadataCache[leaf.GetUID()]
+					require.Equal(t, reportutils.CalculateResourceHash(*leaf), cachedLeaf.Hash, "the leaf cache entry must be unchanged after commit-then-error")
+					// recovery: clear the error and replay the accepted hub state
+					client.failWriteCommitThenFor = ""
+					client.failWriteCommitThenErr = nil
+					client.writes = nil
+					wm.handleUpdate(client.objects["hub/settings"].DeepCopy(), gvr)
+					drain()
+					require.Equal(t, "v2", version("leaf"), "replaying the hub event after commit-then-error must converge the leaf to v2")
+					t.Logf("hub=%s leaf=%s watcherWrites=%v", version("hub"), version("leaf"), client.writes)
+					return
+				}
+				// self-reference: a policy clones seed/settings onto itself (target
+				// namespace == source namespace). The object is both the clone source and
+				// a tracked downstream of its own policy, so a direct edit is drift
+				// reverted (the trusted cached state wins) and must not feed back into
+				// itself as a source.
+				if scenario == "self-reference" {
+					downstream := seed.DeepCopy()
+					downstream.SetLabels(map[string]string{
+						common.GenerateSourceUIDLabel: string(seed.GetUID()),
+						kyverno.LabelAppManagedBy:     kyverno.ValueKyvernoApp,
+					})
+					client.objects["seed/settings"] = downstream
+					w.metadataCache[seed.GetUID()] = cached(downstream)
+					changed := seed.DeepCopy()
+					require.NoError(t, unstructured.SetNestedField(changed.Object, "v2", "data", "version"))
+					_, err = client.UpdateResource(ctx, "v1", "ConfigMap", changed.GetNamespace(), changed, false)
+					require.NoError(t, err)
+					client.writes = nil // count only watcher writes
+					drain()
+					require.Equal(t, "v1", version("seed"), "a self-referential downstream edit must be reverted to the trusted state")
+					require.Less(t, len(client.events), 10, "the self-reference must converge within the drain cap (no feedback loop)")
+					require.Equal(t, string(seed.GetUID()), client.objects["seed/settings"].GetLabels()[common.GenerateSourceUIDLabel], "the source-uid tracking label must be unchanged")
+					require.Equal(t, kyverno.ValueKyvernoApp, client.objects["seed/settings"].GetLabels()[kyverno.LabelAppManagedBy], "the managed-by tracking label must be unchanged")
+					client.writes = nil
+					wm.handleUpdate(client.objects["seed/settings"].DeepCopy(), gvr)
+					drain()
+					require.Empty(t, client.writes, "re-delivering converged self-referential state must cause no watcher writes")
+					t.Logf("seed=%s watcherWrites=%v", version("seed"), client.writes)
+					return
+				}
+				// two-policy-cycle: seed-to-hub (hub is P1's downstream,
+				// source-uid=seed UID) plus hub-to-seed (seed is P2's downstream,
+				// source-uid=hub UID). Both objects are tracked downstreams and clone
+				// sources for each other. A direct seed edit is reverted by drift
+				// control and must NOT propagate around the cycle.
+				if scenario == "two-policy-cycle" {
+					hubCycle := hub.DeepCopy()
+					hubCycle.SetLabels(map[string]string{
+						common.GenerateSourceUIDLabel: string(seed.GetUID()),
+						kyverno.LabelAppManagedBy:     kyverno.ValueKyvernoApp,
+					})
+					seedCycle := seed.DeepCopy()
+					seedCycle.SetLabels(map[string]string{
+						common.GenerateSourceUIDLabel: string(hub.GetUID()),
+						kyverno.LabelAppManagedBy:     kyverno.ValueKyvernoApp,
+					})
+					client.objects["hub/settings"] = hubCycle
+					client.objects["seed/settings"] = seedCycle
+					w.metadataCache[hub.GetUID()] = cached(hubCycle)
+					w.metadataCache[seed.GetUID()] = cached(seedCycle)
+					changed := seedCycle.DeepCopy()
+					require.NoError(t, unstructured.SetNestedField(changed.Object, "v2", "data", "version"))
+					_, err = client.UpdateResource(ctx, "v1", "ConfigMap", changed.GetNamespace(), changed, false)
+					require.NoError(t, err)
+					client.writes = nil // count only watcher writes
+					drain()
+					require.Equal(t, "v1", version("seed"), "the seed update must be reverted (drift control wins in the cycle)")
+					require.Equal(t, "v1", version("hub"), "the hub must stay at v1 (no propagation around the cycle)")
+					require.Less(t, len(client.events), 10, "the two-policy cycle must converge within the drain cap (no feedback loop)")
+					require.Equal(t, string(seed.GetUID()), client.objects["hub/settings"].GetLabels()[common.GenerateSourceUIDLabel], "the hub's source-uid tracking label must be unchanged")
+					require.Equal(t, string(hub.GetUID()), client.objects["seed/settings"].GetLabels()[common.GenerateSourceUIDLabel], "the seed's source-uid tracking label must be unchanged")
+					require.Equal(t, kyverno.ValueKyvernoApp, client.objects["seed/settings"].GetLabels()[kyverno.LabelAppManagedBy], "the managed-by tracking label must be unchanged")
+					client.writes = nil
+					wm.handleUpdate(client.objects["hub/settings"].DeepCopy(), gvr)
+					wm.handleUpdate(client.objects["seed/settings"].DeepCopy(), gvr)
+					drain()
+					require.Empty(t, client.writes, "re-delivering converged cycle state must cause no watcher writes")
+					t.Logf("hub=%s seed=%s watcherWrites=%v", version("hub"), version("seed"), client.writes)
 					return
 				}
 				require.NoError(t, unstructured.SetNestedField(changed.Object, value, "data", "version"))
