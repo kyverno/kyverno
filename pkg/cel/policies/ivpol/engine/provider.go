@@ -122,8 +122,11 @@ func NewKubeProvider(
 	if err := ivpolBuilder.Complete(reconciler); err != nil {
 		return nil, fmt.Errorf("failed to construct imagevalidatingpolicy manager: %w", err)
 	}
-	if err := nivpolBuilder.Complete(reconciler); err != nil {
-		return nil, fmt.Errorf("failed to construct namespacedimagevalidatingpolicy manager: %w", err)
+	// The reconciler also drops namespaced requests, so the disabled state holds even if one is enqueued.
+	if namespacedPoliciesEnabled() {
+		if err := nivpolBuilder.Complete(reconciler); err != nil {
+			return nil, fmt.Errorf("failed to construct namespacedimagevalidatingpolicy manager: %w", err)
+		}
 	}
 	return reconciler, nil
 }

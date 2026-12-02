@@ -136,8 +136,11 @@ func NewKubeProvider(
 	if err := vpolBuilder.Complete(reconciler); err != nil {
 		return nil, fmt.Errorf("failed to construct validatingpolicy controller: %w", err)
 	}
-	if err := nvpolBuilder.Complete(reconciler); err != nil {
-		return nil, fmt.Errorf("failed to construct namespacedvalidatingpolicy controller: %w", err)
+	// The reconciler also drops namespaced requests, so the disabled state holds even if one is enqueued.
+	if namespacedPoliciesEnabled() {
+		if err := nvpolBuilder.Complete(reconciler); err != nil {
+			return nil, fmt.Errorf("failed to construct namespacedvalidatingpolicy controller: %w", err)
+		}
 	}
 
 	return reconciler, nil
