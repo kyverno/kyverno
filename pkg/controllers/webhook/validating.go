@@ -489,13 +489,25 @@ func restrictMatchConditionsToCreate(conditions []admissionregistrationv1.MatchC
 	return wrapped
 }
 
+// maxWebhookNameLength is the longest webhook name the API server accepts: it validates every
+// webhook name with IsFullyQualifiedName, a DNS-1123 subdomain.
+const maxWebhookNameLength = 253
+
 func generateName(name string, policy policiesv1beta1.GenericPolicy) string {
+	full := name + "-" + policy.GetName()
 	if ns := policy.GetNamespace(); ns != "" {
 		// A namespace is a DNS label and cannot contain ".", so "." separates it from the policy
 		// name unambiguously. Joining with "-" made namespace "a" + policy "b-c" and namespace
 		// "a-b" + policy "c" produce the same webhook name, which the API server rejects.
-		return name + "-" + ns + "." + policy.GetName()
+		full = name + "-" + ns + "." + policy.GetName()
 	}
-
-	return name + "-" + policy.GetName()
+	if len(full) <= maxWebhookNameLength {
+		return full
+	}
+	// Too long for the API server: truncate and append a hash of the full name, so the result
+	// stays unique and deterministic.
+	sum := sha256.Sum256([]byte(full))
+	suffix := hex.EncodeToString(sum[:])[:16]
+	base := strings.TrimRight(full[:maxWebhookNameLength-len(suffix)-1], "-.")
+	return base + "-" + suffix
 }

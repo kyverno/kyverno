@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"strings"
 	"testing"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
@@ -51,4 +52,29 @@ func TestBuildWebhookRules_FineGrainedNamespacedNamesDoNotCollide(t *testing.T) 
 	for i, w := range webhooks {
 		assert.Empty(t, validation.IsFullyQualifiedName(field.NewPath("webhooks").Index(i).Child("name"), w.Name))
 	}
+}
+
+// TestGenerateName_Bounds covers the longest valid inputs: a 63 character namespace and a policy
+// name sized so the joined name is exactly at, and one past, the 253 character API server limit.
+func TestGenerateName_Bounds(t *testing.T) {
+	base := config.NamespacedValidatingPolicyWebhookName + "-fail-finegrained"
+	namespace := strings.Repeat("n", 63)
+	policy := func(name string) engineapi.GenericPolicy {
+		return engineapi.NewNamespacedValidatingPolicy(&policiesv1beta1.NamespacedValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
+		})
+	}
+	// base + "-" + namespace + "." + name
+	atLimit := strings.Repeat("p", maxWebhookNameLength-len(base)-len(namespace)-2)
+	for _, name := range []string{atLimit, atLimit + "p", atLimit + "q", strings.Repeat("p", 253)} {
+		got := generateName(base, extractGenericPolicy(policy(name)))
+		assert.LessOrEqual(t, len(got), maxWebhookNameLength)
+		assert.Empty(t, validation.IsFullyQualifiedName(field.NewPath("name"), got), got)
+		assert.Equal(t, got, generateName(base, extractGenericPolicy(policy(name))), "must be deterministic")
+	}
+	assert.Len(t, generateName(base, extractGenericPolicy(policy(atLimit))), maxWebhookNameLength)
+	assert.NotEqual(t,
+		generateName(base, extractGenericPolicy(policy(atLimit+"p"))),
+		generateName(base, extractGenericPolicy(policy(atLimit+"q"))),
+		"two over-long names sharing a prefix must stay unique")
 }
