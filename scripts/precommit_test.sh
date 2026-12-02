@@ -282,6 +282,26 @@ EOF
 run_precommit "${repo_revdep}"
 expect_ok "directly changed package passes without expanding unchanged reverse dependents"
 
+# 5d. Build-tag-only package (e.g. //go:build integration) skips go vet/lint cleanly while still checking gofmt/goimports.
+repo_tags="${work}/repo_tags"
+init_repo "${repo_tags}"
+mkdir -p "${repo_tags}/test/integration/sample"
+cat <<'EOF' > "${repo_tags}/test/integration/sample/sample_test.go"
+//go:build integration
+
+package sample_test
+
+import "testing"
+
+func TestIntegrationOnly(t *testing.T) {}
+EOF
+run_precommit "${repo_tags}" PRECOMMIT_LINT=1
+expect_ok "build-constraint-excluded package skips vet and lint without failing"
+
+printf '//go:build integration\n\npackage sample_test\nfunc   BadTaggedFormat( ) {}\n' > "${repo_tags}/test/integration/sample/sample_test.go"
+run_precommit "${repo_tags}"
+expect_fail "build-constraint-excluded Go file still fails gofmt check" "gofmt check failed"
+
 # 6. Deleting an unused Go file succeeds; deleting a referenced file fails go vet.
 repo_del="${work}/repo_del"
 init_repo "${repo_del}"
@@ -344,6 +364,13 @@ if [[ "${nolint_dry}" != *'Install golangci-lint'* && "${nolint_dry}" != *'go in
   pass "Makefile precommit skips golangci-lint prerequisite when PRECOMMIT_LINT=0"
 else
   fail "Makefile precommit ran golangci-lint prerequisite when PRECOMMIT_LINT=0: ${nolint_dry}"
+fi
+
+bare_dry="$(make -n -C "${repo_root}" precommit GOIMPORTS="goimports" GOLANGCI_LINT="golangci-lint" TOOLS_DIR="${work}/empty-tools" PRECOMMIT_LINT=1 GOLANGCI_CONFIG=.golangci.yml)"
+if [[ "${bare_dry}" != *'Install goimports'* && "${bare_dry}" != *'Install golangci-lint'* ]]; then
+  pass "Makefile precommit skips .tools installation when bare PATH binaries are configured"
+else
+  fail "Makefile precommit ran .tools install despite bare PATH binaries: ${bare_dry}"
 fi
 
 # 8. Fork layout: stale origin/main vs up-to-date upstream/main picks upstream/main.
@@ -539,6 +566,15 @@ if grep -Fq -- "-c ${repo_nested}/.tools/rel-golangci.yml" "${lint_log}"; then
   pass "relative GOLANGCI_CONFIG resolves to absolute path for nested module lint"
 else
   fail "nested module lint did not receive absolute config path: $(cat "${lint_log}")"
+fi
+
+: > "${lint_log}"
+run_precommit "${repo_nested}" PATH=".tools:${PATH}" PRECOMMIT_LINT=1 GOLANGCI_LINT="rel-golangci-lint" GOLANGCI_CONFIG="./.tools/rel-golangci.yml" PRECOMMIT_TEST_LINT_LOG="${lint_log}"
+expect_ok "bare GOLANGCI_LINT resolved via relative PATH entry succeeds in nested module"
+if grep -Fq -- "hack/subtool:" "${lint_log}"; then
+  pass "bare GOLANGCI_LINT via relative PATH ran inside nested module"
+else
+  fail "bare GOLANGCI_LINT via relative PATH did not log nested module run: $(cat "${lint_log}")"
 fi
 
 cat <<'EOF' > "${repo_nested}/hack/subtool/with_init.go"

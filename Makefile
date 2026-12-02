@@ -210,7 +210,7 @@ imports-check: imports
 
 .PHONY: precommit
 precommit: ## Run fast pre-commit checks on directly changed Go files and packages (set PRECOMMIT_LINT=1 to include golangci-lint)
-precommit: $(GOIMPORTS) $(if $(filter 1 true TRUE yes YES,$(PRECOMMIT_LINT)),$(GOLANGCI_LINT))
+precommit: $(if $(findstring /,$(GOIMPORTS)),$(GOIMPORTS)) $(if $(filter 1 true TRUE yes YES,$(PRECOMMIT_LINT)),$(if $(findstring /,$(GOLANGCI_LINT)),$(GOLANGCI_LINT)))
 	@CGO_ENABLED=$(CGO_ENABLED) GOIMPORTS="$(GOIMPORTS)" GOLANGCI_LINT="$(GOLANGCI_LINT)" GOLANGCI_CONFIG="$(GOLANGCI_CONFIG)" PRECOMMIT_BASE="$(PRECOMMIT_BASE)" PRECOMMIT_LINT="$(PRECOMMIT_LINT)" PRECOMMIT_MOD_TIDY="$(PRECOMMIT_MOD_TIDY)" PRECOMMIT_HOOK="$(PRECOMMIT_HOOK)" ./scripts/precommit.sh
 
 .PHONY: lint
