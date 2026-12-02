@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/kyverno/kyverno/api/kyverno"
+	"github.com/kyverno/kyverno/pkg/logging"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -109,8 +110,11 @@ func (c *certRenewer) RenewCA(ctx context.Context) error {
 		return fmt.Errorf("failed to read CA (%w)", err)
 	}
 	now := time.Now().Add(c.renewBefore)
-	certs = removeExpiredCertificates(now, certs...)
+	keyChanged := key != nil && getKeyAlgorithm(key) != c.keyAlgorithm
 	if !allCertificatesExpired(now, certs...) {
+		if keyChanged && isSecretManagedByKyverno(secret) {
+			logging.WithName("tls").Info("CA key algorithm differs from the requested one, it will change at the next CA renewal", "current", getKeyAlgorithm(key), "requested", c.keyAlgorithm)
+		}
 		return nil
 	}
 	if !isSecretManagedByKyverno(secret) {
@@ -118,6 +122,14 @@ func (c *certRenewer) RenewCA(ctx context.Context) error {
 	}
 	if secret != nil && secret.Type != corev1.SecretTypeTLS {
 		return c.client.Delete(ctx, secret.Name, metav1.DeleteOptions{})
+	}
+	if keyChanged {
+		// a CA with a new key cannot verify the serving certificate signed by the old one,
+		// so the old CA stays in the bundle until it really expires
+		key = nil
+		certs = removeExpiredCertificates(time.Now(), certs...)
+	} else {
+		certs = removeExpiredCertificates(now, certs...)
 	}
 	caKey, caCert, err := generateCA(key, c.caValidityDuration, c.keyAlgorithm)
 	if err != nil {
@@ -156,7 +168,11 @@ func (c *certRenewer) RenewTLS(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("failed to validate cert: %w", err)
 		} else if valid && !allCertificatesExpired(now.Add(c.renewBefore), cert) {
-			return nil
+			// after a CA key change the old CA can expire before the certificate it signed.
+			// Re-sign shortly before that, leaving time for the new CA bundle to propagate.
+			if validateCert(now.Add(min(c.renewBefore, 2*c.certRenewalInterval)), cert, caCerts...) {
+				return nil
+			}
 		}
 	}
 
