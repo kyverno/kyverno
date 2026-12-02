@@ -391,6 +391,7 @@ func namespacedDenyMissingTeamLabelPolicy(name, namespace string) *policiesv1bet
 // exceptions filed in its own namespace, never a foreign one. It fails if Reconcile ever stops
 // passing policy.GetNamespace() through to the exception lookup.
 func TestReconcile_NamespacedPolicyOnlyAcceptsOwnNamespaceExceptions(t *testing.T) {
+	setNamespacedPolicies(t, true)
 	ctx := context.Background()
 	policy := namespacedDenyMissingTeamLabelPolicy("require-team", "tenant-a")
 	ownException := policiesv1beta1.PolicyException{

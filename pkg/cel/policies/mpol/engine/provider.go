@@ -100,8 +100,11 @@ func NewKubeProvider(
 	if err := mpolBuilder.Complete(reconciler); err != nil {
 		return nil, typeConverter, fmt.Errorf("failed to construct mutatingpolicy manager: %w", err)
 	}
-	if err := nmpolBuilder.Complete(reconciler); err != nil {
-		return nil, typeConverter, fmt.Errorf("failed to construct mutatingpolicies manager: %w", err)
+	// The reconciler also drops namespaced requests, so the disabled state holds even if one is enqueued.
+	if namespacedPoliciesEnabled() {
+		if err := nmpolBuilder.Complete(reconciler); err != nil {
+			return nil, typeConverter, fmt.Errorf("failed to construct mutatingpolicies manager: %w", err)
+		}
 	}
 
 	return reconciler, typeConverter, nil
