@@ -238,14 +238,29 @@ find_module_root() {
   printf '.\n'
 }
 
+path_in_array() {
+  local needle="$1"
+  shift
+  local item
+  for item in "$@"; do
+    if [[ "${item}" == "${needle}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 all_go_paths=()
 while IFS= read -r -d '' path; do
   [[ -z "${path}" ]] && continue
   if is_ignored_tree "${path}"; then
     continue
   fi
+  if [[ ${#all_go_paths[@]} -gt 0 ]] && path_in_array "${path}" "${all_go_paths[@]}"; then
+    continue
+  fi
   all_go_paths+=("${path}")
-done < <(collect_touched_go_files | sort -zu)
+done < <(collect_touched_go_files)
 
 existing_go_files=()
 raw_pkg_dirs=()
@@ -300,9 +315,11 @@ while IFS= read -r -d '' mod_file; do
   fi
   mod_dir="$(dirname "${mod_file}")"
   if [[ "${mod_dir}" != "." && -f "${ROOT_DIR}/${mod_dir}/go.mod" ]]; then
-    touched_submods+=("${mod_dir}")
+    if [[ ${#touched_submods[@]} -eq 0 ]] || ! path_in_array "${mod_dir}" "${touched_submods[@]}"; then
+      touched_submods+=("${mod_dir}")
+    fi
   fi
-done < <(collect_touched_mod_files | sort -zu)
+done < <(collect_touched_mod_files)
 
 status=0
 

@@ -321,14 +321,29 @@ run_precommit "${repo_mod}"
 expect_fail "untidy go.mod fails go mod tidy -diff" "go.mod or go.sum is not tidy"
 [[ "$(cat "${repo_mod}/go.mod")" == "${before_mod}" ]] || fail "precommit rewrote go.mod in place"
 
-# 7b. PRECOMMIT_MOD_TIDY=0 skips go mod tidy -diff, and Makefile forwards precommit env vars.
+# 7b. PRECOMMIT_MOD_TIDY=0 skips go mod tidy -diff, and Makefile forwards env vars & lint prerequisites.
 run_precommit "${repo_mod}" PRECOMMIT_MOD_TIDY=0
 expect_ok "PRECOMMIT_MOD_TIDY=0 skips go mod tidy -diff"
-make_dry="$(make -n -C "${repo_root}" precommit GOIMPORTS="${goimports_bin}" GOLANGCI_LINT="${work}/missing-golangci-lint" PRECOMMIT_LINT=TRUE PRECOMMIT_MOD_TIDY=0 PRECOMMIT_HOOK=1 GOLANGCI_CONFIG=.golangci.yml)"
-if [[ "${make_dry}" == *'PRECOMMIT_MOD_TIDY="0"'* && "${make_dry}" == *'PRECOMMIT_HOOK="1"'* && "${make_dry}" == *'golangci-lint'* ]]; then
-  pass "Makefile precommit recipe forwards env vars and honors uppercase PRECOMMIT_LINT=TRUE"
+make_dry="$(make -n -C "${repo_root}" precommit GOIMPORTS="${goimports_bin}" PRECOMMIT_MOD_TIDY=0 PRECOMMIT_HOOK=1 GOLANGCI_CONFIG=.golangci.yml)"
+if [[ "${make_dry}" == *'PRECOMMIT_MOD_TIDY="0"'* && "${make_dry}" == *'PRECOMMIT_HOOK="1"'* && "${make_dry}" == *'GOLANGCI_CONFIG=".golangci.yml"'* ]]; then
+  pass "Makefile precommit recipe forwards PRECOMMIT_MOD_TIDY, PRECOMMIT_HOOK, and GOLANGCI_CONFIG"
 else
-  fail "Makefile precommit recipe did not forward expected variables or lint prerequisite: ${make_dry}"
+  fail "Makefile precommit recipe did not forward expected variables: ${make_dry}"
+fi
+
+mkdir -p "${work}/empty-tools"
+lint_dry="$(make -n -C "${repo_root}" precommit GOIMPORTS="${goimports_bin}" TOOLS_DIR="${work}/empty-tools" PRECOMMIT_LINT=TRUE GOLANGCI_CONFIG=.golangci.yml)"
+if [[ "${lint_dry}" == *'Install golangci-lint'* && "${lint_dry}" == *'go install github.com/golangci/golangci-lint'* ]]; then
+  pass "Makefile precommit runs golangci-lint prerequisite when PRECOMMIT_LINT=TRUE"
+else
+  fail "Makefile precommit did not run golangci-lint prerequisite when PRECOMMIT_LINT=TRUE: ${lint_dry}"
+fi
+
+nolint_dry="$(make -n -C "${repo_root}" precommit GOIMPORTS="${goimports_bin}" TOOLS_DIR="${work}/empty-tools" PRECOMMIT_LINT=0 GOLANGCI_CONFIG=.golangci.yml)"
+if [[ "${nolint_dry}" != *'Install golangci-lint'* && "${nolint_dry}" != *'go install github.com/golangci/golangci-lint'* ]]; then
+  pass "Makefile precommit skips golangci-lint prerequisite when PRECOMMIT_LINT=0"
+else
+  fail "Makefile precommit ran golangci-lint prerequisite when PRECOMMIT_LINT=0: ${nolint_dry}"
 fi
 
 # 8. Fork layout: stale origin/main vs up-to-date upstream/main picks upstream/main.
