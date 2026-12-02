@@ -220,7 +220,7 @@ func TestChainedCloneSynchronization(t *testing.T) {
 	previous := libs.LibraryContext
 	t.Cleanup(func() { libs.LibraryContext = previous })
 	for _, ssa := range []bool{false, true} {
-		for _, scenario := range []string{"single-hop-control", "two-hop-chain", "tamper-control", "deferred-accepted", "deferred-tampered", "deferred-invalidated", "deferred-removed", "no-op-convergence", "invalidated-entry", "invalidated-downstream", "list-error", "list-error-recovery", "list-error-retry", "list-error-retry-hub-hop", "sync-disabled-downstream", "aliased-clone-data", "downstream-metadata-preserved", "write-context-bounded", "no-cached-downstream", "owner-reference-only-change-cross-namespace", "live-drift-repaired", "downstream-write-error", "delayed-list-write-budget", "write-deadline-expired", "list-cancelled", "ssa-foreign-annotation-no-churn"} {
+		for _, scenario := range []string{"single-hop-control", "two-hop-chain", "tamper-control", "deferred-accepted", "deferred-tampered", "deferred-invalidated", "deferred-removed", "no-op-convergence", "invalidated-entry", "invalidated-downstream", "list-error", "list-error-recovery", "list-error-retry", "list-error-retry-hub-hop", "sync-disabled-downstream", "aliased-clone-data", "downstream-metadata-preserved", "write-context-bounded", "no-cached-downstream", "owner-reference-only-change-cross-namespace", "live-drift-repaired", "downstream-write-error", "delayed-list-write-budget", "write-deadline-expired", "list-cancelled", "ssa-foreign-annotation-no-churn", "ssa-tampered-owned-label"} {
 			t.Run(fmt.Sprintf("%s/ssa=%t", scenario, ssa), func(t *testing.T) {
 				ctx := context.Background()
 				gvr := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
@@ -819,6 +819,59 @@ func TestChainedCloneSynchronization(t *testing.T) {
 					require.Equal(t, "changed", getAnnotation("leaf", "kyverno.io/owned"), "phase 3: leaf must carry the new owned annotation value")
 					require.Equal(t, "v2", version("leaf"), "phase 3: leaf content must be at v2")
 					t.Logf("hub=%s leaf=%s watcherWrites=%v", version("hub"), version("leaf"), client.writes)
+					return
+				}
+				// ssa-tampered-owned-label: after the chain converges under SSA,
+				// tamper a generate-owned label directly on the live leaf (no watch
+				// event). Re-delivering the hub's accepted state must NOT skip the
+				// write and must repair the label to the cached desired value.
+				if scenario == "ssa-tampered-owned-label" {
+					if !ssa {
+						return
+					}
+					seedV2 := seed.DeepCopy()
+					require.NoError(t, unstructured.SetNestedField(seedV2.Object, "v2", "data", "version"))
+					_, err = client.UpdateResource(ctx, "v1", "ConfigMap", seedV2.GetNamespace(), seedV2, false)
+					require.NoError(t, err)
+					drain()
+					require.Equal(t, "v2", version("leaf"), "phase 1: leaf must converge to v2")
+					client.writes = nil
+
+					leafObj := client.objects["leaf/settings"]
+					require.NotNil(t, leafObj, "the leaf must exist after convergence")
+					labels := leafObj.GetLabels()
+					require.Equal(t, kyverno.ValueKyvernoApp, labels[kyverno.LabelAppManagedBy])
+					labels[kyverno.LabelAppManagedBy] = "tampered"
+					leafObj.SetLabels(labels)
+					leafObj.SetManagedFields([]metav1.ManagedFieldsEntry{
+						{
+							Manager:     "kyverno-generate",
+							Operation:   metav1.ManagedFieldsOperationApply,
+							Subresource: "",
+							FieldsType:  "FieldsV1",
+							FieldsV1: &metav1.FieldsV1{
+								Raw: []byte(`{"f:metadata":{"f:labels":{"f:app.kubernetes.io/managed-by":{},"f:generate.kyverno.io/source-uid":{}}}}`),
+							},
+						},
+					})
+
+					wm.handleUpdate(client.objects["hub/settings"].DeepCopy(), gvr)
+					drain()
+
+					leafWrites := 0
+					for _, wr := range client.writes {
+						if strings.HasPrefix(wr.key, "leaf/") {
+							leafWrites++
+						}
+					}
+					require.Greater(t, leafWrites, 0, "tampered owned label must trigger a repair write, not skip via SSA escape")
+					require.Equal(t, kyverno.ValueKyvernoApp, client.objects["leaf/settings"].GetLabels()[kyverno.LabelAppManagedBy], "repair write must restore cached desired label value")
+
+					// Re-delivering hub state after repair must not churn.
+					client.writes = nil
+					wm.handleUpdate(client.objects["hub/settings"].DeepCopy(), gvr)
+					drain()
+					require.Empty(t, client.writes, "after repair, re-delivering hub state must cause no watcher writes")
 					return
 				}
 				// downstream-write-error: a downstream write fails after the hub

@@ -2658,46 +2658,57 @@ func TestDownstreamUpToDate(t *testing.T) {
 	t.Run("same-namespace owner-ref-only change requires write on non-SSA", func(t *testing.T) {
 		newResource := baseObj([]metav1.OwnerReference{ownerA})
 		downstream := baseObj(nil)
-		assert.False(t, downstreamUpToDate(false, newResource, downstream, matchingHash))
+		assert.False(t, downstreamUpToDate(false, newResource, downstream, matchingHash, nil))
 	})
 
 	t.Run("unchanged refs and matching hash skips write", func(t *testing.T) {
 		newResource := baseObj([]metav1.OwnerReference{ownerA})
 		downstream := baseObj([]metav1.OwnerReference{ownerA})
-		assert.True(t, downstreamUpToDate(false, newResource, downstream, matchingHash))
+		assert.True(t, downstreamUpToDate(false, newResource, downstream, matchingHash, nil))
 
 		// Owner reference order/nil-vs-empty semantic equality also skips.
-		assert.True(t, downstreamUpToDate(false, baseObj(nil), baseObj([]metav1.OwnerReference{}), matchingHash))
+		assert.True(t, downstreamUpToDate(false, baseObj(nil), baseObj([]metav1.OwnerReference{}), matchingHash, nil))
 		_ = ownerB
 	})
 
 	t.Run("SSA with matching hash and changed refs still skips write", func(t *testing.T) {
 		newResource := baseObj([]metav1.OwnerReference{ownerA, ownerB})
 		downstream := baseObj([]metav1.OwnerReference{ownerA})
-		assert.True(t, downstreamUpToDate(true, newResource, downstream, matchingHash))
+		assert.True(t, downstreamUpToDate(true, newResource, downstream, matchingHash, nil))
 	})
 
 	t.Run("hash mismatch requires write", func(t *testing.T) {
 		newResource := baseObj([]metav1.OwnerReference{ownerA})
 		downstream := baseObj([]metav1.OwnerReference{ownerA})
-		assert.False(t, downstreamUpToDate(false, newResource, downstream, "stale-hash"))
-		assert.False(t, downstreamUpToDate(true, newResource, downstream, "stale-hash"))
+		assert.False(t, downstreamUpToDate(false, newResource, downstream, "stale-hash", nil))
+		assert.False(t, downstreamUpToDate(true, newResource, downstream, "stale-hash", nil))
 	})
 
 	t.Run("live content differs from desired while cached hash matches requires write", func(t *testing.T) {
 		newResource := baseObj([]metav1.OwnerReference{ownerA})
 		downstream := baseObj([]metav1.OwnerReference{ownerA})
 		require.NoError(t, unstructured.SetNestedField(downstream.Object, "tampered", "data", "version"))
-		assert.False(t, downstreamUpToDate(false, newResource, downstream, matchingHash))
-		assert.False(t, downstreamUpToDate(true, newResource, downstream, matchingHash))
+		assert.False(t, downstreamUpToDate(false, newResource, downstream, matchingHash, nil))
+		assert.False(t, downstreamUpToDate(true, newResource, downstream, matchingHash, nil))
 	})
 
 	t.Run("SSA with stale cachedHash and matching owned subset skips write", func(t *testing.T) {
+		cachedLabels := map[string]string{
+			"app.kubernetes.io/managed-by": "kyverno",
+		}
 		newResource := baseObj(nil)
+		newResource.SetLabels(map[string]string{
+			"app.kubernetes.io/managed-by": "kyverno",
+			"example.com/foreign-label":    "keep-me",
+		})
 		newResource.SetAnnotations(map[string]string{
 			"kyverno.io/owned": "yes",
 		})
 		downstream := baseObj(nil)
+		downstream.SetLabels(map[string]string{
+			"app.kubernetes.io/managed-by": "kyverno",
+			"example.com/foreign-label":    "keep-me",
+		})
 		downstream.SetAnnotations(map[string]string{
 			"kyverno.io/owned":    "yes",
 			"example.com/foreign": "keep-me",
@@ -2709,14 +2720,15 @@ func TestDownstreamUpToDate(t *testing.T) {
 				Subresource: "",
 				FieldsType:  "FieldsV1",
 				FieldsV1: &metav1.FieldsV1{
-					Raw: []byte(`{"f:metadata":{"f:annotations":{"f:kyverno.io/owned":{}}}}`),
+					Raw: []byte(`{"f:metadata":{"f:labels":{"f:app.kubernetes.io/managed-by":{}},"f:annotations":{"f:kyverno.io/owned":{}}}}`),
 				},
 			},
 		})
-		assert.True(t, downstreamUpToDate(true, newResource, downstream, "stale-cached-hash"))
+		assert.True(t, downstreamUpToDate(true, newResource, downstream, "stale-cached-hash", cachedLabels))
 	})
 
 	t.Run("SSA with stale cachedHash and differing content requires write", func(t *testing.T) {
+		cachedLabels := map[string]string{}
 		newResource := baseObj(nil)
 		newResource.SetAnnotations(map[string]string{
 			"kyverno.io/owned": "yes",
@@ -2738,6 +2750,169 @@ func TestDownstreamUpToDate(t *testing.T) {
 				},
 			},
 		})
-		assert.False(t, downstreamUpToDate(true, newResource, downstream, "stale-cached-hash"))
+		assert.False(t, downstreamUpToDate(true, newResource, downstream, "stale-cached-hash", cachedLabels))
+	})
+
+	t.Run("SSA with stale cachedHash and desired omitting owned annotation requires write", func(t *testing.T) {
+		cachedLabels := map[string]string{}
+		newResource := baseObj(nil)
+		downstream := baseObj(nil)
+		downstream.SetAnnotations(map[string]string{
+			"kyverno.io/owned":    "yes",
+			"example.com/foreign": "keep-me",
+		})
+		downstream.SetManagedFields([]metav1.ManagedFieldsEntry{
+			{
+				Manager:     "kyverno-generate",
+				Operation:   metav1.ManagedFieldsOperationApply,
+				Subresource: "",
+				FieldsType:  "FieldsV1",
+				FieldsV1: &metav1.FieldsV1{
+					Raw: []byte(`{"f:metadata":{"f:annotations":{"f:kyverno.io/owned":{}}}}`),
+				},
+			},
+		})
+		assert.False(t, downstreamUpToDate(true, newResource, downstream, "stale-cached-hash", cachedLabels))
+	})
+
+	t.Run("SSA with stale cachedHash and desired annotation missing from live requires write", func(t *testing.T) {
+		cachedLabels := map[string]string{}
+		newResource := baseObj(nil)
+		newResource.SetAnnotations(map[string]string{
+			"kyverno.io/owned": "yes",
+		})
+		downstream := baseObj(nil)
+		downstream.SetAnnotations(map[string]string{
+			"example.com/foreign": "keep-me",
+		})
+		downstream.SetManagedFields([]metav1.ManagedFieldsEntry{
+			{
+				Manager:     "kyverno-generate",
+				Operation:   metav1.ManagedFieldsOperationApply,
+				Subresource: "",
+				FieldsType:  "FieldsV1",
+				FieldsV1: &metav1.FieldsV1{
+					Raw: []byte(`{"f:metadata":{"f:annotations":{"f:kyverno.io/owned":{}}}}`),
+				},
+			},
+		})
+		assert.False(t, downstreamUpToDate(true, newResource, downstream, "stale-cached-hash", cachedLabels))
+	})
+
+	t.Run("SSA with stale cachedHash and malformed or inapplicable managedFields requires write", func(t *testing.T) {
+		cachedLabels := map[string]string{}
+		newResource := baseObj(nil)
+		newResource.SetAnnotations(map[string]string{
+			"kyverno.io/owned": "yes",
+		})
+		cases := []struct {
+			name  string
+			entry metav1.ManagedFieldsEntry
+		}{
+			{
+				name: "malformed JSON",
+				entry: metav1.ManagedFieldsEntry{
+					Manager:     "kyverno-generate",
+					Operation:   metav1.ManagedFieldsOperationApply,
+					Subresource: "",
+					FieldsType:  "FieldsV1",
+					FieldsV1:    &metav1.FieldsV1{Raw: []byte(`{bad-json`)},
+				},
+			},
+			{
+				name: "non-object FieldsV1 JSON",
+				entry: metav1.ManagedFieldsEntry{
+					Manager:     "kyverno-generate",
+					Operation:   metav1.ManagedFieldsOperationApply,
+					Subresource: "",
+					FieldsType:  "FieldsV1",
+					FieldsV1:    &metav1.FieldsV1{Raw: []byte(`123`)},
+				},
+			},
+			{
+				name: "different manager",
+				entry: metav1.ManagedFieldsEntry{
+					Manager:     "other-controller",
+					Operation:   metav1.ManagedFieldsOperationApply,
+					Subresource: "",
+					FieldsType:  "FieldsV1",
+					FieldsV1:    &metav1.FieldsV1{Raw: []byte(`{"f:metadata":{"f:annotations":{"f:kyverno.io/owned":{}}}}`)},
+				},
+			},
+			{
+				name: "wrong operation",
+				entry: metav1.ManagedFieldsEntry{
+					Manager:     "kyverno-generate",
+					Operation:   metav1.ManagedFieldsOperationUpdate,
+					Subresource: "",
+					FieldsType:  "FieldsV1",
+					FieldsV1:    &metav1.FieldsV1{Raw: []byte(`{"f:metadata":{"f:annotations":{"f:kyverno.io/owned":{}}}}`)},
+				},
+			},
+			{
+				name: "non-empty subresource",
+				entry: metav1.ManagedFieldsEntry{
+					Manager:     "kyverno-generate",
+					Operation:   metav1.ManagedFieldsOperationApply,
+					Subresource: "status",
+					FieldsType:  "FieldsV1",
+					FieldsV1:    &metav1.FieldsV1{Raw: []byte(`{"f:metadata":{"f:annotations":{"f:kyverno.io/owned":{}}}}`)},
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				downstream := baseObj(nil)
+				downstream.SetAnnotations(map[string]string{
+					"kyverno.io/owned":    "yes",
+					"example.com/foreign": "keep-me",
+				})
+				downstream.SetManagedFields([]metav1.ManagedFieldsEntry{tc.entry})
+				assert.False(t, downstreamUpToDate(true, newResource, downstream, "stale-cached-hash", cachedLabels))
+			})
+		}
+	})
+
+	t.Run("SSA with stale cachedHash and tampered owned label requires write", func(t *testing.T) {
+		cachedLabels := map[string]string{
+			"app.kubernetes.io/managed-by": "kyverno",
+		}
+		newResource := baseObj(nil)
+		newResource.SetLabels(map[string]string{
+			"app.kubernetes.io/managed-by": "tampered",
+		})
+		downstream := baseObj(nil)
+		downstream.SetLabels(map[string]string{
+			"app.kubernetes.io/managed-by": "tampered",
+		})
+		downstream.SetManagedFields([]metav1.ManagedFieldsEntry{
+			{
+				Manager:     "kyverno-generate",
+				Operation:   metav1.ManagedFieldsOperationApply,
+				Subresource: "",
+				FieldsType:  "FieldsV1",
+				FieldsV1: &metav1.FieldsV1{
+					Raw: []byte(`{"f:metadata":{"f:labels":{"f:app.kubernetes.io/managed-by":{}}}}`),
+				},
+			},
+		})
+		assert.False(t, downstreamUpToDate(true, newResource, downstream, "stale-cached-hash", cachedLabels))
+	})
+
+	t.Run("SSA with stale cachedHash and nil cachedLabels fails safe", func(t *testing.T) {
+		newResource := baseObj(nil)
+		downstream := baseObj(nil)
+		downstream.SetManagedFields([]metav1.ManagedFieldsEntry{
+			{
+				Manager:     "kyverno-generate",
+				Operation:   metav1.ManagedFieldsOperationApply,
+				Subresource: "",
+				FieldsType:  "FieldsV1",
+				FieldsV1: &metav1.FieldsV1{
+					Raw: []byte(`{"f:metadata":{"f:labels":{"f:app.kubernetes.io/managed-by":{}}}}`),
+				},
+			},
+		})
+		assert.False(t, downstreamUpToDate(true, newResource, downstream, "stale-cached-hash", nil))
 	})
 }

@@ -964,7 +964,8 @@ func (wm *WatchManager) syncSourceDownstreams(watcher *watcher, obj *unstructure
 		newResource.SetResourceVersion(downstream.GetResourceVersion())
 		newResource.SetOwnerReferences(downstreamOwnerReferences(obj, &downstream))
 		// Skip the write when the downstream already holds the desired state.
-		if downstreamUpToDate(cached.ServerSideApply, newResource, &downstream, cached.Hash) {
+		cachedLabels := cachedDesiredLabels(cached)
+		if downstreamUpToDate(cached.ServerSideApply, newResource, &downstream, cached.Hash, cachedLabels) {
 			wm.log.V(4).Info("downstream resource already up to date, skipping write", "name", downstream.GetName(), "namespace", downstream.GetNamespace())
 			continue
 		}
@@ -972,23 +973,31 @@ func (wm *WatchManager) syncSourceDownstreams(watcher *watcher, obj *unstructure
 		// listing completes, so a slow list cannot leave later siblings with an
 		// expired write budget.
 		wctx, wcancel := context.WithTimeout(context.TODO(), 5*time.Second)
-		written, err := wm.propagateToDownstream(wctx, cached.ServerSideApply, &downstream, newResource)
+		written, err := wm.propagateToDownstream(wctx, cached.ServerSideApply, &downstream, newResource, cachedLabels)
 		wcancel()
 		if err != nil {
 			wm.log.Error(err, "failed to update downstream resource", "name", downstream.GetName(), "namespace", downstream.GetNamespace())
 		} else {
 			wm.log.V(4).Info("downstream resource updated", "name", downstream.GetName(), "namespace", downstream.GetNamespace())
 			hash := reportutils.CalculateResourceHash(*newResource)
-			if cached.ServerSideApply && written != nil {
-				// the apply keeps what other managers own on the downstream, so track the
-				// object it returned rather than the source content alone
-				hash = reportutils.CalculateResourceHash(*written)
+			cachedLabelsForUpdate := newResource.GetLabels()
+			if cached.ServerSideApply {
+				if written != nil {
+					// the apply keeps what other managers own on the downstream, so track the
+					// object it returned rather than the source content alone
+					hash = reportutils.CalculateResourceHash(*written)
+					cachedLabelsForUpdate = written.GetLabels()
+					newResource.SetLabels(cachedLabelsForUpdate)
+				} else if cachedLabels != nil {
+					cachedLabelsForUpdate = cachedLabels
+					newResource.SetLabels(cachedLabelsForUpdate)
+				}
 			}
 			// update the metadata cache for the downstream resource
 			watcher.metadataCache[downstream.GetUID()] = Resource{
 				Name:            downstream.GetName(),
 				Namespace:       downstream.GetNamespace(),
-				Labels:          downstream.GetLabels(),
+				Labels:          cachedLabelsForUpdate,
 				Hash:            hash,
 				Data:            newResource,
 				ServerSideApply: cached.ServerSideApply,
@@ -1085,7 +1094,14 @@ func downstreamOwnerReferences(source, downstream *unstructured.Unstructured) []
 // subset of the object already matches. This escape avoids re-applying when
 // only foreign-owned metadata differs. The cache hash remains whole-object so
 // handleUpdate's drift check is unchanged.
-func downstreamUpToDate(serverSideApply bool, newResource, downstream *unstructured.Unstructured, cachedHash string) bool {
+func cachedDesiredLabels(cached Resource) map[string]string {
+	if cached.Data != nil {
+		return cached.Data.GetLabels()
+	}
+	return cached.Labels
+}
+
+func downstreamUpToDate(serverSideApply bool, newResource, downstream *unstructured.Unstructured, cachedHash string, cachedLabels map[string]string) bool {
 	desiredHash := reportutils.CalculateResourceHash(*newResource)
 	if desiredHash == cachedHash && reportutils.CalculateResourceHash(*downstream) == desiredHash {
 		if serverSideApply {
@@ -1095,7 +1111,7 @@ func downstreamUpToDate(serverSideApply bool, newResource, downstream *unstructu
 	}
 	// Either whole-hash check failed. On the SSA path, the owned subset may
 	// still match (only foreign-owned metadata differs) — skip then.
-	if serverSideApply && ssaOwnedMatches(newResource, downstream) {
+	if serverSideApply && ssaOwnedMatches(newResource, downstream, cachedLabels) {
 		return true
 	}
 	return false
@@ -1104,12 +1120,17 @@ func downstreamUpToDate(serverSideApply bool, newResource, downstream *unstructu
 // ssaOwnedMatches reports whether the Kyverno-owned subset of the live downstream
 // already matches the desired state. It is only consulted when the whole-hash
 // checks fail on the SSA path. The comparison covers the non-metadata content
-// (spec, etc.) and the generate-owned annotations. Owner references and
-// finalizers are excluded because SSA leaves them to managed-fields
-// reconciliation; labels are trivially equal by construction (newResource
-// carries the live downstream's labels). The check fails safe: if
-// appliedByGenerate finds no managedFields entry, the escape is not taken.
-func ssaOwnedMatches(newResource, downstream *unstructured.Unstructured) bool {
+// (spec, etc.), the generate-owned annotations, and the generate-owned labels
+// (comparing the live downstream against cachedLabels, since newResource carries
+// the live downstream's labels). Owner references and finalizers are excluded
+// because SSA leaves them to managed-fields reconciliation. The check fails
+// safe: if cachedLabels is nil or appliedByGenerate finds no managedFields
+// entry, the escape is not taken.
+func ssaOwnedMatches(newResource, downstream *unstructured.Unstructured, cachedLabels map[string]string) bool {
+	if cachedLabels == nil {
+		return false
+	}
+
 	// Compare non-metadata content (everything except metadata and status).
 	// We use applyConfiguration to extract the desired shape but only compare
 	// the non-metadata fields, since applyConfiguration also copies labels and
@@ -1144,38 +1165,47 @@ func ssaOwnedMatches(newResource, downstream *unstructured.Unstructured) bool {
 		}
 	}
 
-	// Check that the generate-owned annotations on the live downstream match
-	// the desired annotations. If there is no generate apply record, we cannot
-	// prove ownership, so the escape does not apply.
+	// Check that the generate-owned annotations and labels on the live
+	// downstream match the desired state. If there is no generate apply
+	// record, we cannot prove ownership, so the escape does not apply.
 	applied, ok := appliedByGenerate(downstream)
 	if !ok {
 		return false
 	}
 	desiredOwnedAnnotations := onlyKeys(desiredCfg.GetAnnotations(), applied.annotations)
 	liveOwnedAnnotations := onlyKeys(liveAnns, applied.annotations)
-	return equality.Semantic.DeepEqual(desiredOwnedAnnotations, liveOwnedAnnotations)
+	if !equality.Semantic.DeepEqual(desiredOwnedAnnotations, liveOwnedAnnotations) {
+		return false
+	}
+	desiredOwnedLabels := onlyKeys(cachedLabels, applied.labels)
+	liveOwnedLabels := onlyKeys(liveCfg.GetLabels(), applied.labels)
+	return equality.Semantic.DeepEqual(desiredOwnedLabels, liveOwnedLabels)
 }
 
 // propagateToDownstream writes a changed source's content to one of its downstreams. A policy
-// using server-side apply applies it. The labels are the live downstream's, so the apply keeps
-// only the ones Kyverno applied, along with the owner references and finalizers Kyverno applied
-// before, since leaving those out of the apply would remove them. Otherwise the downstream is
-// replaced with an update, which keeps the live downstream's finalizers and leaves owner
-// references as the caller set them (via downstreamOwnerReferences). ctx bounds the write so a
-// hung downstream call cannot block watch events, cache invalidation and generate-window
-// cleanup behind wm.lock indefinitely.
-func (wm *WatchManager) propagateToDownstream(ctx context.Context, serverSideApply bool, downstream, newResource *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+// using server-side apply applies it with the cached desired labels for generate-owned keys
+// (so any tampered owned label is repaired), along with the owner references and finalizers
+// Kyverno applied before, since leaving those out of the apply would remove them. Otherwise
+// the downstream is replaced with an update, which keeps the live downstream's finalizers and
+// leaves owner references as the caller set them (via downstreamOwnerReferences). ctx bounds
+// the write so a hung downstream call cannot block watch events, cache invalidation and
+// generate-window cleanup behind wm.lock indefinitely.
+func (wm *WatchManager) propagateToDownstream(ctx context.Context, serverSideApply bool, downstream, newResource *unstructured.Unstructured, cachedLabels map[string]string) (*unstructured.Unstructured, error) {
 	if !serverSideApply {
 		newResource.SetFinalizers(downstream.GetFinalizers())
 		return wm.client.UpdateResource(ctx, newResource.GetAPIVersion(), newResource.GetKind(), newResource.GetNamespace(), newResource, false)
 	}
 	cfg := applyConfiguration(newResource)
+	sourceLabels := cachedLabels
+	if sourceLabels == nil {
+		sourceLabels = cfg.GetLabels()
+	}
 	if applied, ok := appliedByGenerate(downstream); ok {
-		cfg.SetLabels(onlyKeys(cfg.GetLabels(), applied.labels))
+		cfg.SetLabels(onlyKeys(sourceLabels, applied.labels))
 		cfg.SetOwnerReferences(applied.ownerReferencesOf(downstream))
 		cfg.SetFinalizers(applied.finalizersOf(downstream))
 	} else {
-		cfg.SetLabels(generateLabels(cfg.GetLabels()))
+		cfg.SetLabels(generateLabels(sourceLabels))
 	}
 	return wm.applyDownstream(ctx, cfg)
 }
