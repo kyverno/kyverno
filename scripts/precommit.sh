@@ -411,21 +411,93 @@ else
   log "no changed Go files to check with gofmt/goimports"
 fi
 
-# 3. go vet on directly changed Go packages (intentionally scoped to modified package
-# directories rather than reverse dependents so single-package checks finish in seconds).
-if [[ ${#root_pkgs[@]} -gt 0 ]]; then
-  log "running go vet on ${#root_pkgs[@]} directly changed package(s)..."
-  if ! go vet "${root_pkgs[@]}"; then
-    err "go vet failed on changed packages."
-    status=1
+# Filter out package directories whose Go files are all excluded by active build
+# constraints (such as //go:build integration in test/integration/*), matching
+# 'go vet ./...' and 'golangci-lint run ./...'. Formatting and import checks above
+# still inspect those Go files directly.
+filter_active_pkgs() {
+  local mod_rel="$1"
+  shift
+  local pkgs=("$@")
+  local cur_dir="${ROOT_DIR}"
+  if [[ "${mod_rel}" != "." ]]; then
+    cur_dir="${ROOT_DIR}/${mod_rel}"
   fi
+  cur_dir="$(cd "${cur_dir}" && pwd -P)"
+
+  local list_out=""
+  local excluded_dirs=()
+  if list_out="$(cd "${cur_dir}" && go list -e -f '{{if and (not .GoFiles) (not .CgoFiles) (not .TestGoFiles) (not .XTestGoFiles) .Error}}{{.Dir}}|{{.Error.Err}}{{end}}' "${pkgs[@]}" 2>/dev/null)"; then
+    while IFS= read -r line; do
+      [[ -z "${line}" ]] && continue
+      local pdir="${line%%|*}"
+      local perr="${line#*|}"
+      if [[ "${perr}" == *"build constraints exclude all Go files"* ]]; then
+        if [[ "${pdir}" == "${cur_dir}" ]]; then
+          excluded_dirs+=(".")
+        else
+          excluded_dirs+=("./${pdir#"${cur_dir}/"}")
+        fi
+      fi
+    done <<< "${list_out}"
+  fi
+
+  local pkg
+  for pkg in "${pkgs[@]}"; do
+    if [[ ${#excluded_dirs[@]} -gt 0 ]] && path_in_array "${pkg}" "${excluded_dirs[@]}"; then
+      if [[ "${mod_rel}" == "." ]]; then
+        log "skipping ${pkg} (excluded by active build constraints)"
+      else
+        log "skipping ${mod_rel}/${pkg#./} (excluded by active build constraints)"
+      fi
+      continue
+    fi
+    printf '%s\n' "${pkg}"
+  done
+}
+
+active_root_pkgs=()
+if [[ ${#root_pkgs[@]} -gt 0 ]]; then
+  while IFS= read -r apkg; do
+    [[ -z "${apkg}" ]] && continue
+    active_root_pkgs+=("${apkg}")
+  done < <(filter_active_pkgs "." "${root_pkgs[@]}")
 fi
 
+active_submod_entries=()
 if [[ ${#submod_entries[@]} -gt 0 ]]; then
   while IFS= read -r mod_root; do
     [[ -z "${mod_root}" ]] && continue
     mod_pkgs=()
     for entry in "${submod_entries[@]}"; do
+      if [[ "${entry%%:*}" == "${mod_root}" ]]; then
+        mod_pkgs+=("${entry#*:}")
+      fi
+    done
+    if [[ ${#mod_pkgs[@]} -gt 0 ]]; then
+      while IFS= read -r apkg; do
+        [[ -z "${apkg}" ]] && continue
+        active_submod_entries+=("${mod_root}:${apkg}")
+      done < <(filter_active_pkgs "${mod_root}" "${mod_pkgs[@]}")
+    fi
+  done < <(printf '%s\n' "${touched_submods[@]}" | sort -u)
+fi
+
+# 3. go vet on directly changed Go packages (intentionally scoped to modified package
+# directories rather than reverse dependents so single-package checks finish in seconds).
+if [[ ${#active_root_pkgs[@]} -gt 0 ]]; then
+  log "running go vet on ${#active_root_pkgs[@]} directly changed package(s)..."
+  if ! go vet "${active_root_pkgs[@]}"; then
+    err "go vet failed on changed packages."
+    status=1
+  fi
+fi
+
+if [[ ${#active_submod_entries[@]} -gt 0 ]]; then
+  while IFS= read -r mod_root; do
+    [[ -z "${mod_root}" ]] && continue
+    mod_pkgs=()
+    for entry in "${active_submod_entries[@]}"; do
       if [[ "${entry%%:*}" == "${mod_root}" ]]; then
         mod_pkgs+=("${entry#*:}")
       fi
@@ -440,7 +512,7 @@ if [[ ${#submod_entries[@]} -gt 0 ]]; then
   done < <(printf '%s\n' "${touched_submods[@]}" | sort -u)
 fi
 
-if [[ ${#root_pkgs[@]} -eq 0 && ${#submod_entries[@]} -eq 0 ]]; then
+if [[ ${#active_root_pkgs[@]} -eq 0 && ${#active_submod_entries[@]} -eq 0 ]]; then
   log "no changed Go packages to vet"
 fi
 
@@ -466,7 +538,7 @@ fi
 
 # 5. Optional golangci-lint on directly changed packages (root and nested modules).
 if is_enabled "${PRECOMMIT_LINT}"; then
-  if [[ ${#root_pkgs[@]} -gt 0 || ${#submod_entries[@]} -gt 0 ]]; then
+  if [[ ${#active_root_pkgs[@]} -gt 0 || ${#active_submod_entries[@]} -gt 0 ]]; then
     if ! lint_bin="$(resolve_exec_path "${GOLANGCI_LINT}")"; then
       err "golangci-lint not found (${GOLANGCI_LINT}). Run 'make precommit PRECOMMIT_LINT=1' or 'make install-tools' first."
       exit 1
@@ -479,19 +551,19 @@ if is_enabled "${PRECOMMIT_LINT}"; then
       lint_args+=(--new-from-rev="${merge_base}")
     fi
 
-    if [[ ${#root_pkgs[@]} -gt 0 ]]; then
-      log "running golangci-lint on ${#root_pkgs[@]} package(s)..."
-      if ! "${lint_bin}" "${lint_args[@]}" "${root_pkgs[@]}"; then
+    if [[ ${#active_root_pkgs[@]} -gt 0 ]]; then
+      log "running golangci-lint on ${#active_root_pkgs[@]} package(s)..."
+      if ! "${lint_bin}" "${lint_args[@]}" "${active_root_pkgs[@]}"; then
         err "golangci-lint failed on changed packages."
         status=1
       fi
     fi
 
-    if [[ ${#submod_entries[@]} -gt 0 ]]; then
+    if [[ ${#active_submod_entries[@]} -gt 0 ]]; then
       while IFS= read -r mod_root; do
         [[ -z "${mod_root}" ]] && continue
         mod_pkgs=()
-        for entry in "${submod_entries[@]}"; do
+        for entry in "${active_submod_entries[@]}"; do
           if [[ "${entry%%:*}" == "${mod_root}" ]]; then
             mod_pkgs+=("${entry#*:}")
           fi
