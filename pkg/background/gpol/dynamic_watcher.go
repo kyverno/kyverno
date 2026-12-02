@@ -914,12 +914,10 @@ func (wm *WatchManager) syncSourceDownstreams(watcher *watcher, obj *unstructure
 	// SyncWatchers, cache invalidation and unrelated watch events behind wm.lock
 	// indefinitely. A healthy API server answers in milliseconds; 5s comfortably
 	// exceeds the 300ms max backoff plus three healthy list latencies.
+	// Each downstream write gets its own fresh 5s context, created after listing
+	// completes, so list latency and backoff do not consume the write budget.
 	ctx, cancel := context.WithTimeout(context.TODO(), 5*time.Second)
 	defer cancel()
-	// separate write context: list retries must not consume the write budget,
-	// and a hung downstream write must not block watch events behind wm.lock.
-	writeCtx, writeCancel := context.WithTimeout(context.TODO(), 5*time.Second)
-	defer writeCancel()
 	var downstreams *unstructured.UnstructuredList
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
@@ -970,7 +968,12 @@ func (wm *WatchManager) syncSourceDownstreams(watcher *watcher, obj *unstructure
 			wm.log.V(4).Info("downstream resource already up to date, skipping write", "name", downstream.GetName(), "namespace", downstream.GetNamespace())
 			continue
 		}
-		written, err := wm.propagateToDownstream(writeCtx, cached.ServerSideApply, &downstream, newResource)
+		// Each downstream write gets its own fresh 5s context, created after
+		// listing completes, so a slow list cannot leave later siblings with an
+		// expired write budget.
+		wctx, wcancel := context.WithTimeout(context.TODO(), 5*time.Second)
+		written, err := wm.propagateToDownstream(wctx, cached.ServerSideApply, &downstream, newResource)
+		wcancel()
 		if err != nil {
 			wm.log.Error(err, "failed to update downstream resource", "name", downstream.GetName(), "namespace", downstream.GetNamespace())
 		} else {
