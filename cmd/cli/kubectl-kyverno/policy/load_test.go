@@ -546,6 +546,7 @@ func TestLoad_RejectsAuthorizingPolicy(t *testing.T) {
 		{name: "standalone", path: "testdata/authorizingpolicy.yaml"},
 		{name: "alongside a supported policy", path: "testdata/validatingpolicy-and-authorizingpolicy.yaml"},
 		{name: "inside a List", path: "testdata/list-authorizingpolicy.yaml"},
+		{name: "after a document with an unknown field", path: "testdata/unknown-field-then-authorizingpolicy.yaml"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

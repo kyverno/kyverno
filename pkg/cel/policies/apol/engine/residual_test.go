@@ -123,3 +123,27 @@ func TestTruncate(t *testing.T) {
 }
 
 var errTest = errors.New("test error")
+
+// A comprehension variable named `variables` or `request` shadows the policy
+// identifier, so its fields are not captured.
+func TestResidualIgnoresShadowingIterators(t *testing.T) {
+	t.Parallel()
+	vars := []admissionregistrationv1.Variable{
+		{Name: "prefix", Expression: "request.user + '-'"},
+		{Name: "bad", Expression: "request.extra['missing'][0]"},
+	}
+	e := newEngine(t, policy("p", vars,
+		rule("a", allowE, "true"),
+		rule("d", denyE, "object.spec.containers.exists(variables, variables.image.startsWith('evil/')) && "+
+			"object.spec.containers.all(c, c.name.startsWith(variables.prefix)) && "+
+			"object.spec.containers.exists(request, request.name == 'x')"),
+	))
+	d := e.Authorize(context.Background(), sar("create", "dev"), true)
+	require.Equal(t, typeMap, d.Type, "%+v", d)
+	require.Len(t, d.ConditionsMap.DenyConditions, 1)
+	cond := d.ConditionsMap.DenyConditions[0].Condition
+	require.Contains(t, cond, `"prefix": dyn("alice-")`)
+	require.NotContains(t, cond, `"image"`)
+	require.NotContains(t, cond, `"bad"`)
+	require.NotContains(t, cond, "cel.bind(request")
+}

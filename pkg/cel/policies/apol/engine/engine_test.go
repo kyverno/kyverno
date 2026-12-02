@@ -199,8 +199,16 @@ func TestAuthorizeIsOrderIndependent(t *testing.T) {
 	t.Parallel()
 	a := policy("a", nil, rule("r1", allowE, "object.metadata.name == 'x'"))
 	b := policy("b", nil, rule("r2", denyE, "object.metadata.name == 'y'"))
-	d1 := newEngine(t, a, b).Authorize(context.Background(), sar("create", "dev"), true)
-	d2 := newEngine(t, b, a).Authorize(context.Background(), sar("create", "dev"), true)
+	pols := compileAll(t, a, b)
+	// Build the snapshots directly: NewSnapshot sorts by name, which would hide
+	// an order dependency in the engine.
+	unsorted := func(order ...CompiledPolicy) Provider {
+		s := &Snapshot{generation: 1, policies: order}
+		return ProviderFunc(func(context.Context) (*Snapshot, error) { return s, nil })
+	}
+	d1 := engineWith(t, unsorted(pols[0], pols[1])).Authorize(context.Background(), sar("create", "dev"), true)
+	d2 := engineWith(t, unsorted(pols[1], pols[0])).Authorize(context.Background(), sar("create", "dev"), true)
+	require.Equal(t, typeMap, d1.Type, "%+v", d1)
 	require.Equal(t, d1, d2)
 }
 

@@ -135,8 +135,13 @@ expect_absent() {
   kind=$1
   shift
   for n in "$@"; do
-    if kubectl -n "${NAMESPACE}" get "${kind}" "${n}" >/dev/null 2>&1; then
+    if out=$(kubectl -n "${NAMESPACE}" get "${kind}" "${n}" 2>&1); then
       echo "FAIL: ${kind}/${n} exists but its creation should have been rejected" >&2
+      return 1
+    fi
+    # Only NotFound confirms absence; a timeout or Forbidden proves nothing.
+    if ! echo "${out}" | grep -q '(NotFound)'; then
+      echo "FAIL: could not check ${kind}/${n}: ${out}" >&2
       return 1
     fi
   done

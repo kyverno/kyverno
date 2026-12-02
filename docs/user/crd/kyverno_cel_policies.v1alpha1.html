@@ -3894,7 +3894,8 @@ applicable policies are merged and combined with Deny &gt; NoOpinion &gt; Allow 
           <p>Resources is the list of resources, using the same syntax as admission rules:
 &quot;pods&quot; matches pods but not its subresources, &quot;pods/exec&quot; matches one subresource,
 &quot;pods/<em>&quot; matches pods and all of its subresources, &quot;</em>/scale&quot; matches the scale subresource
-of every resource, &quot;<em>&quot; matches every resource but no subresources, and &quot;</em>/*&quot; matches everything.</p>
+of every resource, &quot;<em>&quot; matches every resource but no subresources, and &quot;</em>/*&quot; matches everything.
+An entry contains at most one &quot;/&quot;.</p>
 
 
           
@@ -4641,8 +4642,9 @@ The conditions array, the reason and message fields contain more detail about th
         <td>
           
 
-          <p>Message is a human readable message indicating details about the generation of ValidatingAdmissionPolicy/MutatingAdmissionPolicy
-It is an empty string when ValidatingAdmissionPolicy/MutatingAdmissionPolicy is successfully generated.</p>
+          <p>Message is a human-readable message with details about the policy status, such as a compilation
+error or a failure to generate a ValidatingAdmissionPolicy or MutatingAdmissionPolicy.
+It is an empty string when there is nothing to report.</p>
 
 
           

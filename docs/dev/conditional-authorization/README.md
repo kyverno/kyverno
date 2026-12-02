@@ -118,17 +118,24 @@ spec:
         apiVersions: ["*"]
         resources: ["configmaps"]
         verbs: ["*"]
+  variables:
+    - name: write
+      expression: "request.resourceAttributes.verb in ['create', 'update', 'patch', 'delete']"
   rules:                         # unordered; Deny > NoOpinion > Allow
     - name: owner-writes
       effect: Allow
       expression: >-
-        has(object.metadata.labels) && 'owner' in object.metadata.labels &&
-        object.metadata.labels.owner == request.user
+        variables.write &&
+        (object == null || (has(object.metadata.labels) && 'owner' in object.metadata.labels &&
+          object.metadata.labels.owner == request.user)) &&
+        (oldObject == null || (has(oldObject.metadata.labels) && 'owner' in oldObject.metadata.labels &&
+          oldObject.metadata.labels.owner == request.user))
     - name: protected
       effect: Deny
       expression: >-
-        request.resourceAttributes.verb in ['create', 'update', 'patch', 'delete'] &&
-        has(object.metadata.labels) && 'protected' in object.metadata.labels
+        variables.write &&
+        ((object != null && has(object.metadata.labels) && 'protected' in object.metadata.labels) ||
+         (oldObject != null && has(oldObject.metadata.labels) && 'protected' in oldObject.metadata.labels))
     - name: reads
       effect: Allow
       expression: "request.resourceAttributes.verb in ['get', 'list', 'watch']"
@@ -141,6 +148,10 @@ or `oldObject` into a condition that kube-apiserver checks during admission.
 Scope object-dependent Deny rules to write verbs, as the `protected` rule does.
 On reads `object` is never known, so an unscoped object-dependent Deny denies
 every read.
+
+Check both `object` and `oldObject` in write rules. `object` is null on delete
+and `oldObject` is null on create. If a rule checks only `object`, an update can
+remove the `protected` label or take over a ConfigMap that another user owns.
 
 [`examples/label-selector-reads.yaml`](examples/label-selector-reads.yaml)
 shows a read rule that uses the label selector of a list or watch request.

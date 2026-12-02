@@ -28,3 +28,5 @@ spec:
                 kubectl -n "$NAMESPACE" get configmaps --as system:serviceaccount:kube-system:chainsaw-sa-reader
               expect_forbidden "list configmaps as an unlisted service account" \
                 kubectl -n "$NAMESPACE" get configmaps --as system:serviceaccount:default:chainsaw-other
+              expect_forbidden "list configmaps as the same service account name in another namespace" \
+                kubectl -n "$NAMESPACE" get configmaps --as system:serviceaccount:other:chainsaw-sa-reader

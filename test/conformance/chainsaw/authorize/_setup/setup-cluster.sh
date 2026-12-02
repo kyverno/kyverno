@@ -19,11 +19,26 @@ set -euo pipefail
 
 KIND_NAME=${KIND_NAME:-authz-138}
 KIND_IMAGE=${KIND_IMAGE:-kindest/node:v1.38.0-beta.0}
-AUTHZ_DIR=${AUTHZ_DIR:-$(mktemp -d)}
 SETUP_DIR=$(cd "$(dirname "$0")" && pwd)
 NODE=${KIND_NAME}-control-plane
 KUBECTL=(kubectl --context "kind-${KIND_NAME}")
 KIND=${KIND:-$(command -v kind)}
+
+# An existing cluster (a resumed setup) keeps the directory it was created
+# with, so write to that one instead of a new temporary directory.
+if "${KIND}" get clusters | grep -qx "${KIND_NAME}"; then
+  mounted=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/etc/kubernetes/authz"}}{{.Source}}{{end}}{{end}}' "${NODE}")
+  if [ -z "${mounted}" ]; then
+    echo "cluster ${KIND_NAME} exists but ${NODE} has no /etc/kubernetes/authz mount; delete it and rerun" >&2
+    exit 1
+  fi
+  if [ -n "${AUTHZ_DIR:-}" ] && [ "$(cd "${AUTHZ_DIR}" 2>/dev/null && pwd -P)" != "$(cd "${mounted}" && pwd -P)" ]; then
+    echo "AUTHZ_DIR=${AUTHZ_DIR} does not match ${mounted}, which cluster ${KIND_NAME} mounts" >&2
+    exit 1
+  fi
+  AUTHZ_DIR=${mounted}
+fi
+AUTHZ_DIR=${AUTHZ_DIR:-$(mktemp -d)}
 
 echo "AUTHZ_DIR=${AUTHZ_DIR}"
 mkdir -p "${AUTHZ_DIR}"

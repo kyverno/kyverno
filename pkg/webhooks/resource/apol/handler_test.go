@@ -169,10 +169,8 @@ func TestUpstreamRoundTripConditional(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got, reason, err := a.EvaluateConditions(ctx, d, conditionsData{object: configMap(tt.labels)})
 			require.Equal(t, tt.want, got, "reason=%q err=%v", reason, err)
-			if tt.want != authorizer.DecisionDeny {
-				// Upstream rejects mismatched UIDs and malformed responses with an error.
-				require.NoError(t, err)
-			}
+			// Upstream rejects mismatched UIDs and malformed responses with an error.
+			require.NoError(t, err)
 		})
 	}
 }

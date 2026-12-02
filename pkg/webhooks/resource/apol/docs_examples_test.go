@@ -14,6 +14,7 @@ import (
 	policiesv1alpha1 "github.com/kyverno/api/api/policies.kyverno.io/v1alpha1"
 	apolcompiler "github.com/kyverno/kyverno/pkg/cel/policies/apol/compiler"
 	"github.com/stretchr/testify/require"
+	admissionv1 "k8s.io/api/admission/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
@@ -22,6 +23,7 @@ import (
 	crdcel "k8s.io/apiextensions-apiserver/pkg/apiserver/schema/cel"
 	crdvalidation "k8s.io/apiextensions-apiserver/pkg/apiserver/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
@@ -101,6 +103,35 @@ func TestDocsExamplePolicy(t *testing.T) {
 	}
 	require.Equal(t, authorizationv1.ConditionsAwareDecisionTypeAllow, h.engine.Authorize(context.Background(), spec("list"), true).Type)
 	require.Equal(t, authorizationv1.ConditionsAwareDecisionTypeConditionsMap, h.engine.Authorize(context.Background(), spec("update"), true).Type)
+
+	cm := func(labels string) string {
+		return `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm","namespace":"a","labels":` + labels + `}}`
+	}
+	tests := []struct {
+		name, verb, object, oldObject string
+		want                          authorizationv1.ConditionsAwareDecisionType
+	}{
+		{"create own", "create", cm(`{"owner":"alice"}`), "", authorizationv1.ConditionsAwareDecisionTypeAllow},
+		{"update own", "update", cm(`{"owner":"alice"}`), cm(`{"owner":"alice"}`), authorizationv1.ConditionsAwareDecisionTypeAllow},
+		{"delete own", "delete", "", cm(`{"owner":"alice"}`), authorizationv1.ConditionsAwareDecisionTypeAllow},
+		{"take over", "update", cm(`{"owner":"alice"}`), cm(`{"owner":"bob"}`), authorizationv1.ConditionsAwareDecisionTypeNoOpinion},
+		{"create protected", "create", cm(`{"owner":"alice","protected":"yes"}`), "", authorizationv1.ConditionsAwareDecisionTypeDeny},
+		{"remove protection", "update", cm(`{"owner":"alice"}`), cm(`{"owner":"alice","protected":"yes"}`), authorizationv1.ConditionsAwareDecisionTypeDeny},
+		{"delete protected", "delete", "", cm(`{"owner":"alice","protected":"yes"}`), authorizationv1.ConditionsAwareDecisionTypeDeny},
+	}
+	for _, tt := range tests {
+		d := h.engine.Authorize(context.Background(), spec(tt.verb), true)
+		require.Equal(t, authorizationv1.ConditionsAwareDecisionTypeConditionsMap, d.Type, tt.name)
+		req := &admissionv1.AdmissionRequest{}
+		if tt.object != "" {
+			req.Object = runtime.RawExtension{Raw: []byte(tt.object)}
+		}
+		if tt.oldObject != "" {
+			req.OldObject = runtime.RawExtension{Raw: []byte(tt.oldObject)}
+		}
+		got := h.engine.EvaluateConditions(context.Background(), &d, req)
+		require.Equal(t, tt.want, got.Type, "%s: %+v", tt.name, got)
+	}
 }
 
 //nolint:paralleltest // mutates the global feature gate
@@ -239,4 +270,5 @@ func TestDocsPolicyAuthorRBAC(t *testing.T) {
 	}
 	require.Equal(t, role.Name, binding.RoleRef.Name)
 	require.Equal(t, "ClusterRole", binding.RoleRef.Kind)
+	require.Equal(t, []rbacv1.Subject{{APIGroup: rbacv1.GroupName, Kind: rbacv1.GroupKind, Name: "platform-admins"}}, binding.Subjects)
 }

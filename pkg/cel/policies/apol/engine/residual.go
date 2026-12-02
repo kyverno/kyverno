@@ -104,46 +104,90 @@ type reference struct {
 }
 
 // freeReferences returns the uses of `request` and `variables` in an
-// expression. A comprehension variable with the same name is over-approximated
-// as a reference, which only captures a value that is not needed.
+// expression. A comprehension variable with the same name shadows the
+// identifier inside the comprehension, so its uses are not references.
 func freeReferences(expr ast.Expr) map[string]*reference {
-	idents := map[string]int{}
-	selects := map[string]int{}
-	out := map[string]*reference{}
-	ast.PreOrderVisit(expr, ast.NewExprVisitor(func(e ast.Expr) {
-		switch e.Kind() {
-		case ast.IdentKind:
-			name := e.AsIdent()
-			if name == celcompiler.RequestKey || name == celcompiler.VariablesKey {
-				idents[name]++
-				if out[name] == nil {
-					out[name] = &reference{}
-				}
-			}
-		case ast.SelectKind:
-			sel := e.AsSelect()
-			if sel.Operand().Kind() != ast.IdentKind {
-				return
-			}
-			name := sel.Operand().AsIdent()
-			if name == celcompiler.RequestKey || name == celcompiler.VariablesKey {
-				selects[name]++
-				if out[name] == nil {
-					out[name] = &reference{}
-				}
-				if !slices.Contains(out[name].fields, sel.FieldName()) {
-					out[name].fields = append(out[name].fields, sel.FieldName())
-				}
-			}
-		}
-	}))
-	for name, r := range out {
-		if idents[name] > selects[name] {
+	w := referenceWalker{idents: map[string]int{}, selects: map[string]int{}, out: map[string]*reference{}}
+	w.walk(expr, nil)
+	for name, r := range w.out {
+		if w.idents[name] > w.selects[name] {
 			r.whole = true
 		}
 		slices.Sort(r.fields)
 	}
-	return out
+	return w.out
+}
+
+type referenceWalker struct {
+	idents  map[string]int
+	selects map[string]int
+	out     map[string]*reference
+}
+
+// free reports whether name is `request` or `variables` and not shadowed by
+// a comprehension variable.
+func free(name string, shadowed []string) bool {
+	return (name == celcompiler.RequestKey || name == celcompiler.VariablesKey) && !slices.Contains(shadowed, name)
+}
+
+func (w *referenceWalker) ref(name string) *reference {
+	if w.out[name] == nil {
+		w.out[name] = &reference{}
+	}
+	return w.out[name]
+}
+
+func (w *referenceWalker) walk(e ast.Expr, shadowed []string) {
+	switch e.Kind() {
+	case ast.IdentKind:
+		if name := e.AsIdent(); free(name, shadowed) {
+			w.idents[name]++
+			w.ref(name)
+		}
+	case ast.SelectKind:
+		sel := e.AsSelect()
+		if op := sel.Operand(); op.Kind() == ast.IdentKind && free(op.AsIdent(), shadowed) {
+			name := op.AsIdent()
+			w.selects[name]++
+			r := w.ref(name)
+			if !slices.Contains(r.fields, sel.FieldName()) {
+				r.fields = append(r.fields, sel.FieldName())
+			}
+		}
+		w.walk(sel.Operand(), shadowed)
+	case ast.CallKind:
+		call := e.AsCall()
+		if call.IsMemberFunction() {
+			w.walk(call.Target(), shadowed)
+		}
+		for _, arg := range call.Args() {
+			w.walk(arg, shadowed)
+		}
+	case ast.ListKind:
+		for _, elem := range e.AsList().Elements() {
+			w.walk(elem, shadowed)
+		}
+	case ast.MapKind:
+		for _, entry := range e.AsMap().Entries() {
+			w.walk(entry.AsMapEntry().Key(), shadowed)
+			w.walk(entry.AsMapEntry().Value(), shadowed)
+		}
+	case ast.StructKind:
+		for _, field := range e.AsStruct().Fields() {
+			w.walk(field.AsStructField().Value(), shadowed)
+		}
+	case ast.ComprehensionKind:
+		c := e.AsComprehension()
+		w.walk(c.IterRange(), shadowed)
+		w.walk(c.AccuInit(), shadowed)
+		inner := append(slices.Clip(shadowed), c.IterVar(), c.AccuVar())
+		if c.HasIterVar2() {
+			inner = append(inner, c.IterVar2())
+		}
+		w.walk(c.LoopCondition(), inner)
+		w.walk(c.LoopStep(), inner)
+		w.walk(c.Result(), inner)
+	}
 }
 
 // captureRequest returns the part of the request a residual uses.

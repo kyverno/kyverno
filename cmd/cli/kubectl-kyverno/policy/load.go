@@ -226,9 +226,7 @@ func kubectlValidateLoader() loader {
 							return nil, err
 						}
 						if errors.Is(err, ErrUnsupportedPolicyKind) {
-							if pendingErr == nil {
-								pendingErr = err
-							}
+							pendingErr = keepPending(pendingErr, err)
 							continue
 						}
 						results.addError(path, fmt.Errorf("failed to process List: %w", err))
@@ -244,16 +242,12 @@ func kubectlValidateLoader() loader {
 				// The CLI has no schema for kinds it cannot evaluate, so they fail to load here.
 				// Report them as fatal instead of dropping them as non-Kubernetes YAML.
 				if unsupportedErr, ok := buildUnsupportedKindError(gvk); ok {
-					if pendingErr == nil {
-						pendingErr = unsupportedErr
-					}
+					pendingErr = keepPending(pendingErr, unsupportedErr)
 					continue
 				}
 				msg := err.Error()
 				if strings.Contains(msg, "Invalid value: value provided for unknown field") {
-					if pendingErr == nil {
-						pendingErr = err
-					}
+					pendingErr = keepPending(pendingErr, err)
 					continue
 				}
 				// skip non-Kubernetes YAMLs and invalid types
@@ -271,9 +265,7 @@ func kubectlValidateLoader() loader {
 				if pkgdeprecations.IsLegacyPolicyBlockError(err) {
 					return nil, wrapped
 				}
-				if pendingErr == nil {
-					pendingErr = wrapped
-				}
+				pendingErr = keepPending(pendingErr, wrapped)
 			}
 		}
 		return results, pendingErr
@@ -538,4 +530,17 @@ func stdinLoad(loader loader) (*LoaderResults, error) {
 		policyStr = policyStr + scanner.Text() + "\n"
 	}
 	return loader("-", []byte(policyStr))
+}
+
+// keepPending returns the first pending error. It also keeps an
+// ErrUnsupportedPolicyKind error that arrives later, so callers that look for
+// it with errors.Is don't skip a file that also has an earlier, ordinary error.
+func keepPending(pending, err error) error {
+	if pending == nil {
+		return err
+	}
+	if errors.Is(err, ErrUnsupportedPolicyKind) && !errors.Is(pending, ErrUnsupportedPolicyKind) {
+		return fmt.Errorf("%w; %w", pending, err)
+	}
+	return pending
 }

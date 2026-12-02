@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"cel.dev/cel-go/cel"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -22,12 +23,12 @@ func TestWarmUpCheckerConcurrentCompile(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			_, iss := env.Compile("missing.field == 1")
-			require.Error(t, iss.Err())
+			assert.Error(t, iss.Err())
 		}()
 		go func() {
 			defer wg.Done()
 			_, iss := env.Compile("[1, 2].all(x, x > 0)")
-			require.NoError(t, iss.Err())
+			assert.NoError(t, iss.Err())
 		}()
 	}
 	wg.Wait()

@@ -14,6 +14,26 @@ spec:
       try:
         - apply:
             file: policies.yaml
+        # expect_forbidden does not retry, so both policies must be active
+        # before the decisions step.
+        - assert:
+            resource:
+              apiVersion: policies.kyverno.io/v1alpha1
+              kind: AuthorizingPolicy
+              metadata:
+                name: chainsaw-a-allow
+              status:
+                conditionStatus:
+                  ready: true
+        - assert:
+            resource:
+              apiVersion: policies.kyverno.io/v1alpha1
+              kind: AuthorizingPolicy
+              metadata:
+                name: chainsaw-z-restrict
+              status:
+                conditionStatus:
+                  ready: true
     - name: decisions
       try:
         - script:

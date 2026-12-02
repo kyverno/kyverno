@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 
 	"cel.dev/cel-go/common/ast"
@@ -65,7 +66,9 @@ func (b *literalBuilder) build(val ref.Val, depth int) (ast.Expr, error) {
 	case types.Bool, types.Bytes, types.Int, types.Null, types.String, types.Uint:
 		return b.factory.NewLiteral(b.id(), v), nil
 	case types.Duration:
-		return b.factory.NewCall(b.id(), "duration", b.factory.NewLiteral(b.id(), v.ConvertToType(types.StringType))), nil
+		// Integer nanoseconds: the string conversion goes through float seconds
+		// and loses precision for durations longer than about 104 days.
+		return b.factory.NewCall(b.id(), "duration", b.factory.NewLiteral(b.id(), types.String(strconv.FormatInt(v.Nanoseconds(), 10)+"ns"))), nil
 	case types.Timestamp:
 		return b.factory.NewCall(b.id(), "timestamp", b.factory.NewLiteral(b.id(), v.ConvertToType(types.StringType))), nil
 	}

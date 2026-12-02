@@ -140,9 +140,8 @@ func TestInvalidSubjectAccessReviewSpecsAreDenied(t *testing.T) {
 			st := reviewSAR(t, h, `{"apiVersion":"authorization.k8s.io/v1","kind":"SubjectAccessReview","spec":`+tt.spec+`}`)
 			require.False(t, st.Allowed, "%+v", st)
 			require.Nil(t, st.ConditionalDecision)
-			if st.Denied {
-				require.NotEmpty(t, st.EvaluationError)
-			}
+			require.True(t, st.Denied, "%+v", st)
+			require.NotEmpty(t, st.EvaluationError)
 		})
 	}
 }

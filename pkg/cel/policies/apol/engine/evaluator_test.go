@@ -639,7 +639,7 @@ func TestLiteralBuilder(t *testing.T) {
 	val := types.DefaultTypeAdapter.NativeToValue(map[string]any{
 		"s": "quote\" and \\ and \n and é", "i": int64(-3), "u": uint64(4), "f": 1.5, "b": true, "n": nil,
 		"l": []any{"a", int64(1), nil, map[string]any{}}, "m": map[string]any{"k": []any{}},
-		"bytes": []byte{0, 1}, "dur": 3 * time.Second, "ts": time.Unix(0, 0).UTC(),
+		"bytes": []byte{0, 1}, "dur": 3 * time.Second, "longDur": 100000000*time.Second + time.Nanosecond, "ts": time.Unix(0, 0).UTC(),
 	})
 	src, err := newLiteralBuilder(8).render(val)
 	require.NoError(t, err)
