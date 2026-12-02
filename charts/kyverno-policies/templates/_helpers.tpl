@@ -184,11 +184,56 @@ matchConditions:
 {{- end -}}
 {{- end -}}
 
+{{/* Resolve whether native ValidatingAdmissionPolicy generation is enabled for a policy.
+     Per-policy entry (validatingAdmissionPolicyByPolicy.<name>) overrides the global default (validatingAdmissionPolicy).
+     Receives dict with "name" (policy name) and "values" (.Values). */}}
+{{- define "kyverno-policies.policyValidatingAdmissionPolicy" -}}
+{{- $policyName := index . "name" -}}
+{{- $values := index . "values" -}}
+{{- $byPolicy := $values.validatingAdmissionPolicyByPolicy | default dict -}}
+{{- if hasKey $byPolicy $policyName -}}
+  {{- if index $byPolicy $policyName -}}true{{- else -}}false{{- end -}}
+{{- else if $values.validatingAdmissionPolicy -}}
+  {{- true -}}
+{{- else -}}
+  {{- false -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Emit spec.autogen block for a ValidatingPolicy when native ValidatingAdmissionPolicy generation is enabled.
+     Pod-controller autogen is disabled so Kyverno's admissionpolicy-generator controller can generate the VAP.
+     Requires Kubernetes >= 1.30 (admissionregistration.k8s.io/v1 ValidatingAdmissionPolicy GA).
+     Receives dict with "name" (policy name), "values" (.Values), and "Capabilities" (.Capabilities). */}}
+{{- define "kyverno-policies.policyAutogen" -}}
+{{- if eq (include "kyverno-policies.policyValidatingAdmissionPolicy" .) "true" -}}
+  {{- $caps := index . "Capabilities" -}}
+  {{- if semverCompare "<1.30.0-0" $caps.KubeVersion.Version -}}
+    {{- fail (printf "validatingAdmissionPolicy requires Kubernetes >= 1.30.0, got %s" $caps.KubeVersion.Version) -}}
+  {{- end }}
+autogen:
+  podControllers:
+    enabled: false
+  validatingAdmissionPolicy:
+    enabled: true
+{{- end -}}
+{{- end -}}
+
+{{/* Emit matchConstraints resource list for Pod policies.
+     Includes pods/ephemeralcontainers when native ValidatingAdmissionPolicy generation is enabled so
+     ephemeral-container updates are validated natively without pod-controller autogen. */}}
+{{- define "kyverno-policies.podResources" -}}
+{{- if eq (include "kyverno-policies.policyValidatingAdmissionPolicy" .) "true" -}}
+[pods, pods/ephemeralcontainers]
+{{- else -}}
+[pods]
+{{- end -}}
+{{- end -}}
+
 {{/* Generate a single CEL expression fragment for one subject entry.
      Supported kinds: User, Group, ServiceAccount.
      - User:           request.userInfo.username == '<name>'
      - Group:          '<name>' in request.userInfo.groups
-     - ServiceAccount: (parseServiceAccount(request.userInfo.username).Namespace == '<ns>' && parseServiceAccount(request.userInfo.username).Name == '<name>')
+     - ServiceAccount: request.userInfo.username == 'system:serviceaccount:<ns>:<name>'
 */}}
 {{- define "kyverno-policies.celSubjectFragment" -}}
 {{- $kind := .kind | required "excludeSubjects entries must have a 'kind' (User, Group, or ServiceAccount)" -}}
@@ -199,7 +244,7 @@ matchConditions:
   '{{ $name }}' in request.userInfo.groups
 {{- else if eq $kind "ServiceAccount" -}}
   {{- $ns := .namespace | required "excludeSubjects ServiceAccount entries must have a 'namespace'" -}}
-  (parseServiceAccount(request.userInfo.username).Namespace == '{{ $ns }}' && parseServiceAccount(request.userInfo.username).Name == '{{ $name }}')
+  request.userInfo.username == 'system:serviceaccount:{{ $ns }}:{{ $name }}'
 {{- else -}}
   {{- fail (printf "excludeSubjects: unsupported kind '%s' — must be User, Group, or ServiceAccount" $kind) -}}
 {{- end -}}
