@@ -45,6 +45,9 @@ type chainReproClient struct {
 	// selector matches the given source UID (other selectors untouched), then
 	// succeeds. Used by list-error-retry-hub-hop; listFailCount is preserved.
 	listFailForUID *listFailForUIDConfig
+	// listCalls counts ListResource invocations so tests can assert the
+	// downstream list is gated on the in-memory cache.
+	listCalls int
 	// updateCtx/applyCtx capture the context passed to UpdateResource/ApplyResource
 	// so tests can assert downstream writes are bounded by a deadline instead of
 	// context.TODO().
@@ -72,6 +75,7 @@ func (c *chainReproClient) GetResource(_ context.Context, _, _kind, namespace, n
 }
 
 func (c *chainReproClient) ListResource(_ context.Context, _, _, namespace string, selector *metav1.LabelSelector) (*unstructured.UnstructuredList, error) {
+	c.listCalls++
 	if c.listFailForUID != nil && c.listFailForUID.remaining > 0 &&
 		listSelectorMatchesSourceUID(selector, c.listFailForUID.uid) {
 		c.listFailForUID.remaining--
@@ -155,7 +159,7 @@ func TestChainedCloneSynchronization(t *testing.T) {
 	previous := libs.LibraryContext
 	t.Cleanup(func() { libs.LibraryContext = previous })
 	for _, ssa := range []bool{false, true} {
-		for _, scenario := range []string{"single-hop-control", "two-hop-chain", "tamper-control", "deferred-accepted", "deferred-tampered", "deferred-invalidated", "deferred-removed", "no-op-convergence", "invalidated-entry", "invalidated-downstream", "list-error", "list-error-recovery", "list-error-retry", "list-error-retry-hub-hop", "sync-disabled-downstream", "aliased-clone-data", "downstream-metadata-preserved", "write-context-bounded"} {
+		for _, scenario := range []string{"single-hop-control", "two-hop-chain", "tamper-control", "deferred-accepted", "deferred-tampered", "deferred-invalidated", "deferred-removed", "no-op-convergence", "invalidated-entry", "invalidated-downstream", "list-error", "list-error-recovery", "list-error-retry", "list-error-retry-hub-hop", "sync-disabled-downstream", "aliased-clone-data", "downstream-metadata-preserved", "write-context-bounded", "no-cached-downstream"} {
 			t.Run(fmt.Sprintf("%s/ssa=%t", scenario, ssa), func(t *testing.T) {
 				ctx := context.Background()
 				gvr := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
@@ -568,6 +572,28 @@ func TestChainedCloneSynchronization(t *testing.T) {
 					require.True(t, ok, "the write context must carry a deadline (context.TODO() has none)")
 					require.Less(t, time.Until(deadline), 6*time.Second, "the write context deadline must be within the 5s bound")
 					t.Logf("hub=%s leaf=%s watcherWrites=%v", version("hub"), version("leaf"), client.writes)
+					return
+				}
+				// no-cached-downstream: a source update that no cached downstream
+				// clones from must not issue the cluster-wide downstream list or any
+				// writes. Only the leaf is cached, and it clones from the hub, not
+				// from the seed being updated.
+				if scenario == "no-cached-downstream" {
+					// single-hop shape: only the leaf is cached; the hub is not tracked
+					delete(w.metadataCache, hub.GetUID())
+					changed := seed.DeepCopy()
+					require.NoError(t, unstructured.SetNestedField(changed.Object, "v2", "data", "version"))
+					_, err = client.UpdateResource(ctx, "v1", "ConfigMap", changed.GetNamespace(), changed, false)
+					require.NoError(t, err)
+					client.writes = nil
+					client.listCalls = 0
+					drain()
+					require.Equal(t, 0, client.listCalls, "no cached downstream clones from the seed, so no downstream list may be issued")
+					require.Empty(t, client.writes, "no cached downstream clones from the seed, so no watcher writes may occur")
+					require.Equal(t, "v1", version("hub"), "the hub must stay at v1 when nothing caches it as a downstream")
+					require.Equal(t, "v1", version("leaf"), "the leaf must stay at v1")
+					require.Equal(t, "v2", version("seed"), "the seed update itself is applied")
+					t.Logf("hub=%s leaf=%s listCalls=%d watcherWrites=%v", version("hub"), version("leaf"), client.listCalls, client.writes)
 					return
 				}
 				require.NoError(t, unstructured.SetNestedField(changed.Object, value, "data", "version"))
