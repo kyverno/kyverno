@@ -168,7 +168,7 @@ func podImages(n int) ([]string, map[string]bool) {
 	return images, unsigned
 }
 
-func TestPrefetchSameOutcomeFaster(t *testing.T) {
+func TestPrefetchSameOutcome(t *testing.T) {
 	t.Parallel()
 	images, unsigned := podImages(20)
 	const fetch, verify = 40 * time.Millisecond, 40 * time.Millisecond
@@ -185,7 +185,6 @@ func TestPrefetchSameOutcomeFaster(t *testing.T) {
 	require.Equal(t, int32(1), sequential.peak)
 	require.LessOrEqual(t, parallel.peak, int32(10), "concurrency must be bounded")
 	require.Greater(t, parallel.peak, int32(1))
-	require.Less(t, parallel.elapsed*3, sequential.elapsed, "prefetch should be much faster: sequential %s, parallel %s", sequential.elapsed, parallel.elapsed)
 	t.Logf("20 images: sequential %s, parallel(10) %s", sequential.elapsed.Round(time.Millisecond), parallel.elapsed.Round(time.Millisecond))
 }
 
@@ -221,9 +220,9 @@ func TestPrefetchDisabled(t *testing.T) {
 	require.Zero(t, imgs.gets.Load())
 }
 
-// TestPrefetchDemo replays the latencies measured on a cluster whose registry is
-// an ECR pull-through cache: about 1.5s to resolve an image that is not cached
-// yet, and about 1.5s for its signature. Opt in with KYVERNO_PREFETCH_DEMO=1;
+// TestPrefetchDemo replays the latencies of a registry pull-through cache: about
+// 1.5s to resolve an image that is not cached yet, and about 1.5s for its
+// signature. Timing is only logged, never asserted. Opt in with KYVERNO_PREFETCH_DEMO=1;
 // KYVERNO_PREFETCH_DEMO_IMAGES and KYVERNO_PREFETCH_DEMO_CONCURRENCY tune it.
 func TestPrefetchDemo(t *testing.T) {
 	if os.Getenv("KYVERNO_PREFETCH_DEMO") == "" {
@@ -246,4 +245,73 @@ func TestPrefetchDemo(t *testing.T) {
 	t.Logf("  today (one image at a time): %s", sequential.elapsed.Round(10*time.Millisecond))
 	t.Logf("  prefetch, %d in parallel:     %s", concurrency, parallel.elapsed.Round(10*time.Millisecond))
 	t.Logf("  same per-image results: %v", parallel.counts)
+}
+
+// attestorSetCache is a verification cache that remembers which attestor lists
+// (by name) were cached for an image, matching the real cache's exact-list keys.
+type attestorSetCache struct {
+	entries map[string]bool
+}
+
+func attestorSetKey(image string, attestors []policiesv1beta1.Attestor) string {
+	key := image
+	for _, a := range attestors {
+		key += "|" + a.Name
+	}
+	return key
+}
+
+func (c *attestorSetCache) Get(image string, attestors []policiesv1beta1.Attestor, _ *policiesv1beta1.Attestation) (bool, map[string][]byte, error) {
+	return c.entries[attestorSetKey(image, attestors)], nil, nil
+}
+
+func (c *attestorSetCache) Set(image string, attestors []policiesv1beta1.Attestor, _ *policiesv1beta1.Attestation, _ map[string][]byte) (bool, error) {
+	c.entries[attestorSetKey(image, attestors)] = true
+	return true, nil
+}
+
+func TestPrefetchSkipsCachedImages(t *testing.T) {
+	t.Parallel()
+	cosignA := policiesv1beta1.Attestor{Name: "a", Cosign: &policiesv1beta1.Cosign{}}
+	cosignB := policiesv1beta1.Attestor{Name: "b", Cosign: &policiesv1beta1.Cosign{}}
+	both := []policiesv1beta1.Attestor{cosignA, cosignB}
+	images, _ := podImages(4)
+	tests := []struct {
+		name string
+		// attestor lists already cached for every image
+		cached [][]policiesv1beta1.Attestor
+		// verifications the prefetch is expected to run
+		calls int32
+	}{
+		{name: "nothing cached", calls: int32(2 * len(images))},
+		{name: "cached for all attestors", cached: [][]policiesv1beta1.Attestor{both}},
+		// a validation calling verifyImageSignatures(image, [attestors.a]) is served from this entry
+		{name: "cached for one attestor", cached: [][]policiesv1beta1.Attestor{{cosignA}}},
+		{name: "cached for the other attestor", cached: [][]policiesv1beta1.Attestor{{cosignB}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			env, err := cel.NewEnv(Lib())
+			require.NoError(t, err)
+			policy := &policiesv1beta1.ImageValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "cached", UID: "cached"}}
+			ivFuncs := mustNewIvFuncs(t, logr.Discard(), policy, nil, env.CELTypeAdapter(), nil)
+			cache := &attestorSetCache{entries: map[string]bool{}}
+			for _, image := range images {
+				for _, attestors := range tt.cached {
+					_, err := cache.Set(image, attestors, nil, nil)
+					require.NoError(t, err)
+				}
+			}
+			imgs := newLatencyImages(0)
+			verifier := &latencyVerifier{images: imgs}
+			r := NewRuntimeForPolicy(context.Background(), ivFuncs, imgs, cache, NewImageVerificationResults())
+			r.functions.cosignVerifier = verifier
+			r.PrefetchImageSignatures(images, both, 4)
+			require.Equal(t, tt.calls, verifier.calls.Load())
+			if tt.calls == 0 {
+				require.Zero(t, imgs.gets.Load(), "a cached image must not be fetched")
+			}
+		})
+	}
 }

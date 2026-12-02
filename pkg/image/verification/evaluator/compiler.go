@@ -2,7 +2,6 @@ package evaluator
 
 import (
 	"context"
-	"strings"
 
 	"github.com/google/cel-go/cel"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
@@ -220,16 +219,29 @@ func (c *compilerImpl) Compile(ivpolicy policiesv1beta1.ImageValidatingPolicyLik
 		tracedMatchConditions: tracedMatchConditions,
 		tracedVariables:       tracedVariables,
 		ivFuncs:               ivFuncs,
-		prefetchSignatures:    callsVerifyImageSignatures(spec.Validations),
+		prefetchSignatures:    callsVerifyImageSignatures(env, spec.Validations, spec.Variables),
 	}, nil
 }
 
-// callsVerifyImageSignatures reports whether any validation calls
+// callsVerifyImageSignatures reports whether any validation or variable calls
 // verifyImageSignatures. Only then is it worth verifying image signatures ahead
-// of CEL evaluation.
-func callsVerifyImageSignatures(validations []admissionregistrationv1.Validation) bool {
+// of CEL evaluation. The expressions are parsed, which expands the library macros,
+// so string literals or comments that merely mention the name do not count.
+func callsVerifyImageSignatures(env *cel.Env, validations []admissionregistrationv1.Validation, variables []admissionregistrationv1.Variable) bool {
+	expressions := make([]string, 0, len(validations)+len(variables))
 	for _, v := range validations {
-		if strings.Contains(v.Expression, "verifyImageSignatures") {
+		expressions = append(expressions, v.Expression)
+	}
+	for _, v := range variables {
+		expressions = append(expressions, v.Expression)
+	}
+	for _, expression := range expressions {
+		ast, issues := env.Parse(expression)
+		if issues.Err() != nil {
+			// already compiled successfully above, so this does not happen
+			continue
+		}
+		if callsRuntimeFunction(ast, "verifyImageSignatures") {
 			return true
 		}
 	}

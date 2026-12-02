@@ -101,7 +101,8 @@ func (r Runtime) PrefetchImageSignatures(images []string, attestors []v1beta1.At
 	}
 	ctx := f.requestContext()
 	seen := make(map[string]struct{}, len(images))
-sem := make(chan struct{}, min(concurrency, len(images)))
+	// never more slots than images, whatever the configured concurrency
+	sem := make(chan struct{}, min(concurrency, len(images)))
 	var wg sync.WaitGroup
 	for _, image := range images {
 		if _, dup := seen[image]; dup {
@@ -126,11 +127,9 @@ func (f *IvFuncs) prefetchImage(ctx context.Context, image string, attestors []v
 	if ctx.Err() != nil {
 		return
 	}
-	if f.ivCache != nil {
-		if found, _, err := f.ivCache.Get(image, attestors, nil); err == nil && found {
-			// verifyImageSignatures will be served from the cache
-			return
-		}
+	if f.cached(image, attestors) {
+		// verifyImageSignatures will be served from the cache
+		return
 	}
 	img, err := f.imgCtx.Get(ctx, image, WithRequestContext(ctx, f.authOpts), f.nameOpts)
 	if err != nil {
@@ -144,6 +143,30 @@ func (f *IvFuncs) prefetchImage(ctx context.Context, image string, attestors []v
 		}
 		f.prefetched.put(key, f.verifyAttestorSignature(ctx, img, attestor))
 	}
+}
+
+// cached reports whether the verification cache already holds a result for the
+// image that a verifyImageSignatures call could be served from. The cache is keyed
+// on the exact attestor list of the call, and a validation may pass all of the
+// policy's attestors or just one of them (for example [attestors.cosign]), so
+// both forms are probed. On a hit the image is left to verifyImageSignatures,
+// which is then sequential for that image at worst, never wrong.
+func (f *IvFuncs) cached(image string, attestors []v1beta1.Attestor) bool {
+	if f.ivCache == nil {
+		return false
+	}
+	if found, _, err := f.ivCache.Get(image, attestors, nil); err == nil && found {
+		return true
+	}
+	if len(attestors) < 2 {
+		return false
+	}
+	for i := range attestors {
+		if found, _, err := f.ivCache.Get(image, attestors[i:i+1], nil); err == nil && found {
+			return true
+		}
+	}
+	return false
 }
 
 // verifyAttestorSignature runs one attestor's signature verification against

@@ -25,6 +25,13 @@ import (
 // explain it: the re-run would repeat the network calls, could get a different answer than the
 // one that decided, and could record a verification the decision never made.
 func callsImageVerification(ast *cel.Ast) bool {
+	return callsRuntimeFunction(ast, "")
+}
+
+// callsRuntimeFunction reports whether the expression makes a member call on the imageverify
+// runtime. With a non-empty function, only a call to that library function (for example
+// "verifyImageSignatures") counts; with an empty one, any runtime call does.
+func callsRuntimeFunction(ast *cel.Ast, function string) bool {
 	if ast == nil {
 		return false
 	}
@@ -33,7 +40,12 @@ func callsImageVerification(ast *cel.Ast) bool {
 		if e.Kind() != celast.CallKind {
 			return
 		}
-		if call := e.AsCall(); call.IsMemberFunction() && call.Target().Kind() == celast.IdentKind && call.Target().AsIdent() == imageverify.RuntimeKey {
+		call := e.AsCall()
+		if !call.IsMemberFunction() || call.Target().Kind() != celast.IdentKind || call.Target().AsIdent() != imageverify.RuntimeKey {
+			return
+		}
+		// the macros rename a library function f to the runtime member function __f
+		if function == "" || call.FunctionName() == "__"+function {
 			found = true
 		}
 	}))
