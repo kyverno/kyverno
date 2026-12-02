@@ -147,3 +147,25 @@ func TestResidualIgnoresShadowingIterators(t *testing.T) {
 	require.NotContains(t, cond, `"bad"`)
 	require.NotContains(t, cond, "cel.bind(request")
 }
+
+// Optional variables are captured as optional.of or optional.none, so the
+// residual decides the request the same way the original rule would.
+func TestResidualCapturesOptionalVariables(t *testing.T) {
+	t.Parallel()
+	vars := []admissionregistrationv1.Variable{
+		{Name: "user", Expression: "request.?user"},
+		{Name: "missing", Expression: "request.?nope"},
+	}
+	e := newEngine(t, policy("p", vars,
+		rule("a", allowE, "object.spec.containers.all(c, c.name == variables.user.orValue('') && !variables.missing.hasValue())"),
+	))
+	ok := admission(`{"metadata":{"name":"x"},"spec":{"containers":[{"name":"alice"}]}}`, "")
+	bad := admission(`{"metadata":{"name":"x"},"spec":{"containers":[{"name":"bob"}]}}`, "")
+	d := e.Authorize(context.Background(), sar("create", "dev"), true)
+	require.Equal(t, typeMap, d.Type, "%+v", d)
+	cond := d.ConditionsMap.AllowConditions[0].Condition
+	require.Contains(t, cond, `optional.of(dyn("alice"))`)
+	require.Contains(t, cond, "optional.none()")
+	require.Equal(t, typeAllow, e.EvaluateConditions(context.Background(), &d, ok).Type)
+	require.NotEqual(t, typeAllow, e.EvaluateConditions(context.Background(), &d, bad).Type)
+}

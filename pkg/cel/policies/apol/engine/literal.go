@@ -69,6 +69,15 @@ func (b *literalBuilder) build(val ref.Val, depth int) (ast.Expr, error) {
 		// Integer nanoseconds: the string conversion goes through float seconds
 		// and loses precision for durations longer than about 104 days.
 		return b.factory.NewCall(b.id(), "duration", b.factory.NewLiteral(b.id(), types.String(strconv.FormatInt(v.Nanoseconds(), 10)+"ns"))), nil
+	case *types.Optional:
+		if !v.HasValue() {
+			return b.factory.NewCall(b.id(), "optional.none"), nil
+		}
+		inner, err := b.dyn(v.GetValue(), depth+1)
+		if err != nil {
+			return nil, err
+		}
+		return b.factory.NewCall(b.id(), "optional.of", inner), nil
 	case types.Timestamp:
 		return b.factory.NewCall(b.id(), "timestamp", b.factory.NewLiteral(b.id(), v.ConvertToType(types.StringType))), nil
 	}
