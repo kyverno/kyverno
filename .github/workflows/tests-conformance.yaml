@@ -616,13 +616,14 @@ jobs:
         kyverno-configs: [standard, default, force-failure-policy-ignore]
         k8s-version: ${{ fromJSON(needs.kubernetes-matrix.outputs.versions) }}
         # Only the standard config enables namespaced policies; assert the matching RBAC shape.
+        # Chainsaw names tests `dir[name]` (fullName: true), so match up to the `[`.
         include:
           - kyverno-configs: standard
-            chainsaw-tests: '^(aggregate-to-admin|aggregate-to-admin-policies-namespaced-enabled|aggregate-to-view)$'
+            chainsaw-tests: '^(aggregate-to-admin|aggregate-to-admin-policies-namespaced-enabled|aggregate-to-view)\['
           - kyverno-configs: default
-            chainsaw-tests: '^(aggregate-to-admin|aggregate-to-admin-policies-namespaced-disabled|aggregate-to-view)$'
+            chainsaw-tests: '^(aggregate-to-admin|aggregate-to-admin-policies-namespaced-disabled|aggregate-to-view)\['
           - kyverno-configs: force-failure-policy-ignore
-            chainsaw-tests: '^(aggregate-to-admin|aggregate-to-admin-policies-namespaced-disabled|aggregate-to-view)$'
+            chainsaw-tests: '^(aggregate-to-admin|aggregate-to-admin-policies-namespaced-disabled|aggregate-to-view)\['
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
