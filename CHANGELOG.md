@@ -16,7 +16,7 @@
 
 ### Deprecated
 
-- Deprecated `jmesPath` in `kyverno.io/v2beta1` and `kyverno.io/v2` `GlobalContextEntry` projections. Both are planned for removal in 1.22. This is a maintainer-approved exception to the notice windows in `docs/context/shared/api-versioning.md` (two releases for beta, three for stable): it shortens the notice to one release, 1.21, because 1.20 only warned `v2alpha1` writers. `v2beta1` is the storage version, so the field has to leave both schemas in the same release. Clusters upgrading to 1.22 must migrate their entries to `expression` first, because the API server prunes `jmesPath` from stored entries once the field leaves the schema. The JMESPath function registry and the `go-jmespath` dependency are removed with it. It still works. Migrate to `expression` (CEL); a manifest sets one of the two fields, not both, so rewrite `jmesPath` as `expression` instead of adding it.
+- Deprecated `jmesPath` in `kyverno.io/v2beta1` and `kyverno.io/v2` `GlobalContextEntry` projections. It still works. Both are planned for removal in 1.22. This is a maintainer-approved exception to the notice windows in `docs/context/shared/api-versioning.md` (two releases for beta, three for stable): it shortens the notice to one release, 1.21, because 1.20 only warned `v2alpha1` writers. `v2beta1` is the storage version, so the field has to leave both schemas in the same release. Clusters upgrading to 1.22 must migrate their entries to `expression` first, because the API server prunes `jmesPath` from stored entries once the field leaves the schema. The JMESPath function registry and the `go-jmespath` dependency are removed with it. Migrate to `expression` (CEL); a manifest sets one of the two fields, not both, so rewrite `jmesPath` as `expression` instead of adding it.
 - Deprecated the `kyverno test` fields `globalContextEntries[].fieldPath` and `globalContextEntries[].projections[].path` (planned removal in 1.22). `kyverno test` prints a warning when either is set.
 
 ### Changed
@@ -24,7 +24,6 @@
 - The `GlobalContextEntry` validating webhook now matches `v2alpha1`, `v2beta1`, and `v2`, with `failurePolicy: Ignore` (it was `Fail` on `v2alpha1`). Validation errors deny `v2alpha1` requests only. For `v2beta1` and `v2` they are returned as warnings and the write is allowed. The webhook rule converges once a 1.21 admission controller holds leadership; during a rolling upgrade a 1.20 leader can briefly restore the old rule. No action is needed.
 - A `GlobalContextEntry` projection that cannot be compiled (an invalid CEL expression or JMESPath query, or neither field set) now removes the previously cached entry on update instead of leaving stale data readable.
 - Events regarding a `GlobalContextEntry` now carry its kind and apiVersion, so `kubectl describe gctxentry` shows them.
-- `kyverno_globalcontextentry_projection_language` and `kyverno_globalcontextentry_jmespath_function_usage` are unchanged; use the `jmespath` label to track the remaining `jmesPath` projections.
 
 ### How you are notified about `jmesPath`
 
@@ -49,7 +48,7 @@ kubectl get globalcontextentries -o json | jq -r '.items[] | select(any(.spec.pr
 
 - Changed `--exceptionNamespace` so that leaving it unset now accepts no `PolicyException` resources, instead of behaving like `*`. Set it to a concrete namespace to keep exceptions working; `*` also works, but under `*` a namespaced policy only accepts exceptions filed in its own namespace, not from an arbitrary shared namespace.
 - Breaking: a `policies.kyverno.io` `PolicyException` that references a `Namespaced*Policy` kind must now set `spec.namespaces` to include the policy's namespace. Admission rejects such an exception without it, and existing ones without it stop applying. Cluster-scoped policy references ignore the field. Upgrade the CRDs before the controllers: an old CRD prunes `spec.namespaces`.
-- Writes through the deprecated `kyverno.io/v2alpha1` version to a `GlobalContextEntry` that still uses `jmesPath` are rejected, including patches, while the admission webhook is available. Its failure policy is `Ignore`, so while it is unavailable a `v2alpha1` write that omits `expression` is accepted and drops `jmesPath` from the stored entry; the controller then reports an error and stops serving the entry. Use `v2beta1` or `v2` for such entries, or migrate them to `expression`.
+- Writes through the deprecated `kyverno.io/v2alpha1` version to a `GlobalContextEntry` that still uses `jmesPath` are rejected, including patches, while the admission webhook is available. Its failure policy is `Ignore`, so while it is unavailable a `v2alpha1` update or patch that omits `expression` is accepted and drops `jmesPath` from the stored entry (a create is always rejected by the `v2alpha1` schema); the controller then reports an error and stops serving the entry. Use `v2beta1` or `v2` for such entries, or migrate them to `expression`.
 
 ## v1.13.0
 
