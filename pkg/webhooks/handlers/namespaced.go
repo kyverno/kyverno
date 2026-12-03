@@ -36,47 +36,54 @@ func IsNamespacedPolicyKind(group, kind string) bool {
 }
 
 // WithNamespacedPolicyDenial denies creates, and updates that change spec, of namespaced
-// policy kinds when the EnableNamespacedPolicies toggle is off. Deletes and metadata-only
-// updates (labels, annotations, finalizers, no-op GitOps re-applies) delegate to the inner
-// handler so existing objects can still be managed and removed. It is chained inside
-// WithSubResourceFilter(), so status subresource writes never reach it.
+// policy kinds when the EnableNamespacedPolicies toggle is off. Deletes delegate to the inner
+// handler. Updates that leave spec unchanged (labels, annotations, finalizers, no-op GitOps
+// re-applies) are allowed without delegating, so the inactive spec is not revalidated and a
+// policy that fails validation can still be relabeled or have its finalizers removed. It is
+// chained inside WithSubResourceFilter(), so status subresource writes never reach it.
 func (inner AdmissionHandler) WithNamespacedPolicyDenial(ctx context.Context) AdmissionHandler {
 	return inner.withNamespacedPolicyDenial(toggle.FromContext(ctx).EnableNamespacedPolicies).WithTrace("NAMESPACED")
 }
 
 func (inner AdmissionHandler) withNamespacedPolicyDenial(enabled func() bool) AdmissionHandler {
 	return func(ctx context.Context, logger logr.Logger, request AdmissionRequest, startTime time.Time) AdmissionResponse {
-		if err := decideNamespacedPolicyWrite(request.AdmissionRequest, enabled()); err != nil {
+		allowed, err := decideNamespacedPolicyWrite(request.AdmissionRequest, enabled())
+		if err != nil {
 			logger.V(2).Info("namespaced policy write denied", "kind", request.Kind.Kind, "namespace", request.Namespace, "name", request.Name, "reason", err.Error())
 			return admissionutils.Response(request.UID, err)
+		}
+		if allowed {
+			return admissionutils.ResponseSuccess(request.UID)
 		}
 		return inner(ctx, logger, request, startTime)
 	}
 }
 
-// decideNamespacedPolicyWrite returns a non-nil error when the request must be denied.
-func decideNamespacedPolicyWrite(request admissionv1.AdmissionRequest, enabled bool) error {
+// decideNamespacedPolicyWrite returns a non-nil error when the request must be denied, and
+// allowed=true when it must be answered with success without reaching the inner handler
+// (an unchanged-spec update of a disabled namespaced policy). Otherwise the inner handler decides.
+func decideNamespacedPolicyWrite(request admissionv1.AdmissionRequest, enabled bool) (allowed bool, err error) {
 	if enabled || !IsNamespacedPolicyKind(request.Kind.Group, request.Kind.Kind) {
-		return nil
+		return false, nil
 	}
 	switch request.Operation {
 	case admissionv1.Delete, admissionv1.Connect:
-		return nil
+		return false, nil
 	}
 	// Policies owned by another controller, such as Kyverno Authz, are not served by Kyverno and
 	// are not gated. The policy webhook's match condition already filters them; this keeps the
 	// gate correct if that condition is ever not applied.
 	if !ownedByKyverno(request.Object.Raw) {
-		return nil
+		return false, nil
 	}
 	switch request.Operation {
 	case admissionv1.Update:
 		if changed, err := specChanged(request); err == nil && !changed {
-			return nil
+			return true, nil
 		}
 		// A decode error falls through to the same deny as a spec change.
 	}
-	return namespacedPolicyDisabledError(request.Kind.Kind)
+	return false, namespacedPolicyDisabledError(request.Kind.Kind)
 }
 
 func namespacedPolicyDisabledError(kind string) error {
