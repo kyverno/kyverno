@@ -99,6 +99,23 @@ func TestExceptionScope_Select(t *testing.T) {
 		policyKind: "foo",
 		policyName: "bar",
 	}, {
+		name: "wildcard match",
+		lister: &fakePolicyExceptionLister{
+			exceptions: []*policiesv1beta1.PolicyException{exceptionWithRef("", "foo", "bar-*")},
+			scope:      ExceptionScopeAll,
+		},
+		policyKind: "foo",
+		policyName: "bar-baz",
+		want:       []*policiesv1beta1.PolicyException{exceptionWithRef("", "foo", "bar-*")},
+	}, {
+		name: "wildcard no match",
+		lister: &fakePolicyExceptionLister{
+			exceptions: []*policiesv1beta1.PolicyException{exceptionWithRef("", "foo", "bar-*")},
+			scope:      ExceptionScopeAll,
+		},
+		policyKind: "foo",
+		policyName: "other",
+	}, {
 		name: "scope none rejects everything",
 		lister: &fakePolicyExceptionLister{
 			exceptions: []*policiesv1beta1.PolicyException{exceptionWithRef("", "foo", "bar")},
@@ -155,6 +172,12 @@ func TestExceptionScope_Applies(t *testing.T) {
 			return p
 		}(), policyNS: "ns-a", want: false},
 		{name: "no matching ref rejected", scope: ExceptionScopeAll, polex: exceptionWithRef("ns-a", "other", "other"), policyNS: "ns-a", want: false},
+		// Wildcard pattern matching
+		{name: "wildcard matches policy name", scope: ExceptionScopeAll, polex: exceptionWithRef("", refKind, "require-*"), policyNS: "", want: true},
+		{name: "wildcard does not match unrelated policy name", scope: ExceptionScopeAll, polex: exceptionWithRef("", refKind, "disallow-*"), policyNS: "", want: false},
+		{name: "match-all wildcard matches any policy name", scope: ExceptionScopeAll, polex: exceptionWithRef("", refKind, "*"), policyNS: "", want: true},
+		{name: "wildcard with question mark", scope: ExceptionScopeAll, polex: exceptionWithRef("", refKind, "require-tea?"), policyNS: "", want: true},
+		{name: "exact name still works", scope: ExceptionScopeAll, polex: exceptionWithRef("", refKind, "require-team"), policyNS: "", want: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

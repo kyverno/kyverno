@@ -10,6 +10,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/cel/engine"
 	"github.com/kyverno/kyverno/pkg/cel/policies/vpol/autogen"
 	vpolcompiler "github.com/kyverno/kyverno/pkg/cel/policies/vpol/compiler"
+	"github.com/kyverno/kyverno/ext/wildcard"
 	"github.com/kyverno/kyverno/pkg/logging"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/util/workqueue"
@@ -130,6 +131,8 @@ type policyExceptionQueue = workqueue.TypedRateLimitingInterface[reconcile.Reque
 // newPolicyExceptionHandler requeues the policies a PolicyException refers to.
 // Policy refs carry no namespace, so a ref to a namespaced policy requeues every
 // NamespacedValidatingPolicy with that name.
+// When the ref name contains a wildcard pattern (e.g. "disallow-*"), all matching
+// policies are resolved and enqueued.
 func newPolicyExceptionHandler(c client.Client) *handler.Funcs {
 	enqueue := func(ctx context.Context, obj client.Object, q policyExceptionQueue) {
 		polex, ok := obj.(*policiesv1beta1.PolicyException)
@@ -139,16 +142,42 @@ func newPolicyExceptionHandler(c client.Client) *handler.Funcs {
 		for _, ref := range polex.Spec.PolicyRefs {
 			switch ref.Kind {
 			case policieskyvernoio.ValidatingPolicyKind:
-				q.Add(reconcile.Request{NamespacedName: client.ObjectKey{Name: ref.Name}})
-			case policieskyvernoio.NamespacedValidatingPolicyKind:
-				var policies policiesv1beta1.NamespacedValidatingPolicyList
-				if err := c.List(ctx, &policies, client.MatchingFields{engine.NamespacedPolicyNameIndex: ref.Name}); err != nil {
-					logging.Error(err, "failed to list namespaced validating policies", "policy", ref.Name)
-					continue
+				if wildcard.ContainsWildcard(ref.Name) {
+					var policies policiesv1beta1.ValidatingPolicyList
+					if err := c.List(ctx, &policies); err != nil {
+						logging.Error(err, "failed to list validating policies for wildcard expansion", "pattern", ref.Name)
+						continue
+					}
+					for _, policy := range policies.Items {
+						if wildcard.Match(ref.Name, policy.Name) {
+							q.Add(reconcile.Request{NamespacedName: client.ObjectKey{Name: policy.Name}})
+						}
+					}
+				} else {
+					q.Add(reconcile.Request{NamespacedName: client.ObjectKey{Name: ref.Name}})
 				}
-				for _, policy := range policies.Items {
-					if policy.Name == ref.Name {
-						q.Add(reconcile.Request{NamespacedName: client.ObjectKey{Namespace: policy.Namespace, Name: policy.Name}})
+			case policieskyvernoio.NamespacedValidatingPolicyKind:
+				if wildcard.ContainsWildcard(ref.Name) {
+					var policies policiesv1beta1.NamespacedValidatingPolicyList
+					if err := c.List(ctx, &policies); err != nil {
+						logging.Error(err, "failed to list namespaced validating policies for wildcard expansion", "pattern", ref.Name)
+						continue
+					}
+					for _, policy := range policies.Items {
+						if wildcard.Match(ref.Name, policy.Name) {
+							q.Add(reconcile.Request{NamespacedName: client.ObjectKey{Namespace: policy.Namespace, Name: policy.Name}})
+						}
+					}
+				} else {
+					var policies policiesv1beta1.NamespacedValidatingPolicyList
+					if err := c.List(ctx, &policies, client.MatchingFields{engine.NamespacedPolicyNameIndex: ref.Name}); err != nil {
+						logging.Error(err, "failed to list namespaced validating policies", "policy", ref.Name)
+						continue
+					}
+					for _, policy := range policies.Items {
+						if policy.Name == ref.Name {
+							q.Add(reconcile.Request{NamespacedName: client.ObjectKey{Namespace: policy.Namespace, Name: policy.Name}})
+						}
 					}
 				}
 			}

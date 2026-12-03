@@ -12,6 +12,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/cel/matching"
 	"github.com/kyverno/kyverno/pkg/cel/policies/mpol/autogen"
 	"github.com/kyverno/kyverno/pkg/cel/policies/mpol/compiler"
+	"github.com/kyverno/kyverno/ext/wildcard"
 	"github.com/kyverno/kyverno/pkg/logging"
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -96,6 +97,8 @@ type policyExceptionQueue = workqueue.TypedRateLimitingInterface[reconcile.Reque
 // newPolicyExceptionHandler requeues the policies a PolicyException refers to.
 // Policy refs carry no namespace, so a ref to a namespaced policy requeues every
 // NamespacedMutatingPolicy with that name.
+// When the ref name contains a wildcard pattern (e.g. "disallow-*"), all matching
+// policies are resolved and enqueued.
 func newPolicyExceptionHandler(c client.Client) *handler.Funcs {
 	enqueue := func(ctx context.Context, obj client.Object, q policyExceptionQueue) {
 		polex, ok := obj.(*policiesv1beta1.PolicyException)
@@ -105,16 +108,42 @@ func newPolicyExceptionHandler(c client.Client) *handler.Funcs {
 		for _, ref := range polex.Spec.PolicyRefs {
 			switch ref.Kind {
 			case "MutatingPolicy":
-				q.Add(reconcile.Request{NamespacedName: client.ObjectKey{Name: ref.Name}})
-			case "NamespacedMutatingPolicy":
-				var policies policiesv1beta1.NamespacedMutatingPolicyList
-				if err := c.List(ctx, &policies, client.MatchingFields{engine.NamespacedPolicyNameIndex: ref.Name}); err != nil {
-					logging.Error(err, "failed to list namespaced mutating policies", "policy", ref.Name)
-					continue
+				if wildcard.ContainsWildcard(ref.Name) {
+					var policies policiesv1beta1.MutatingPolicyList
+					if err := c.List(ctx, &policies); err != nil {
+						logging.Error(err, "failed to list mutating policies for wildcard expansion", "pattern", ref.Name)
+						continue
+					}
+					for _, policy := range policies.Items {
+						if wildcard.Match(ref.Name, policy.Name) {
+							q.Add(reconcile.Request{NamespacedName: client.ObjectKey{Name: policy.Name}})
+						}
+					}
+				} else {
+					q.Add(reconcile.Request{NamespacedName: client.ObjectKey{Name: ref.Name}})
 				}
-				for _, policy := range policies.Items {
-					if policy.Name == ref.Name {
-						q.Add(reconcile.Request{NamespacedName: client.ObjectKey{Namespace: policy.Namespace, Name: policy.Name}})
+			case "NamespacedMutatingPolicy":
+				if wildcard.ContainsWildcard(ref.Name) {
+					var policies policiesv1beta1.NamespacedMutatingPolicyList
+					if err := c.List(ctx, &policies); err != nil {
+						logging.Error(err, "failed to list namespaced mutating policies for wildcard expansion", "pattern", ref.Name)
+						continue
+					}
+					for _, policy := range policies.Items {
+						if wildcard.Match(ref.Name, policy.Name) {
+							q.Add(reconcile.Request{NamespacedName: client.ObjectKey{Namespace: policy.Namespace, Name: policy.Name}})
+						}
+					}
+				} else {
+					var policies policiesv1beta1.NamespacedMutatingPolicyList
+					if err := c.List(ctx, &policies, client.MatchingFields{engine.NamespacedPolicyNameIndex: ref.Name}); err != nil {
+						logging.Error(err, "failed to list namespaced mutating policies", "policy", ref.Name)
+						continue
+					}
+					for _, policy := range policies.Items {
+						if policy.Name == ref.Name {
+							q.Add(reconcile.Request{NamespacedName: client.ObjectKey{Namespace: policy.Namespace, Name: policy.Name}})
+						}
 					}
 				}
 			}
