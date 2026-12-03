@@ -101,12 +101,6 @@ func TestScanResource_NamespacedImageValidatingPolicy(t *testing.T) {
 	results := newTestScanner(t).ScanResource(t.Context(), resource, gvr, "", nil, nil, nil, nil, policy)
 
 	assert.Len(t, results, 1, "NamespacedImageValidatingPolicy must not be silently skipped by the scanner")
-	for _, result := range results {
-		assert.NoError(t, result.Error)
-		if assert.NotNil(t, result.EngineResponse) {
-			assert.NotEmpty(t, result.EngineResponse.PolicyResponse.Rules, "same-namespace NamespacedImageValidatingPolicy must be evaluated")
-		}
-	}
 }
 
 func TestScanResource_RejectsNamespacedPoliciesForOtherResourceNamespaces(t *testing.T) {
@@ -276,6 +270,30 @@ func TestScanResource_NamespacedMutatingPolicyStillEvaluatesInItsNamespace(t *te
 		require.NotNil(t, result.EngineResponse)
 		require.NotEmpty(t, result.EngineResponse.PolicyResponse.Rules, "same-namespace NamespacedMutatingPolicy must be evaluated")
 	}
+}
+
+func TestScanResource_NamespacedImageValidatingPolicyStillEvaluatesInItsNamespace(t *testing.T) {
+	resource, gvr := newPodResource()
+	resource.SetNamespace("tenant-a")
+	resource.Object["spec"] = map[string]any{
+		"containers": []any{map[string]any{"name": "app", "image": "example.invalid/k2:latest"}},
+	}
+	policy := &policiesv1beta1.NamespacedImageValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "tenant-a-nivpol", Namespace: "tenant-a", ResourceVersion: "1"},
+		Spec:       podMatchSpec,
+	}
+	policyRef := engineapi.NewNamespacedImageValidatingPolicy(policy)
+	results := newTestScanner(t).ScanResource(t.Context(), resource, gvr, "", nil, nil, nil, nil, policyRef)
+	require.Len(t, results, 1, "same-namespace NamespacedImageValidatingPolicy must reach the evaluator")
+	var result ScanResult
+	for _, candidate := range results {
+		result = candidate
+	}
+	require.NoError(t, result.Error)
+	require.NotNil(t, result.EngineResponse)
+	require.NotEmpty(t, result.EngineResponse.PolicyResponse.Rules)
+	assert.Equal(t, engineapi.RuleStatusFail, result.EngineResponse.PolicyResponse.Rules[0].Status())
+	assert.Equal(t, "image example.invalid/k2:latest does not have a digest", result.EngineResponse.PolicyResponse.Rules[0].Message())
 }
 
 func TestScanResource_ClusterScopedValidatingPolicyStillEvaluatesClusterResource(t *testing.T) {
