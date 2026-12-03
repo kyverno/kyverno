@@ -96,3 +96,64 @@ func TestSettingHintsMatchChartValues(t *testing.T) {
 	require.Equal(t, "upgrade.acknowledgeNamespacedPoliciesNotEnforced=true", acknowledgeSettingHint)
 	require.Equal(t, "features.namespacedPolicies.enabled=true", enableSettingHint)
 }
+
+func TestRun_ListsServedVersionNotStorageVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		versions []apiextensionsv1.CustomResourceDefinitionVersion
+		listed   string
+	}{
+		{
+			name: "stored v1beta1 but only v1 served",
+			versions: []apiextensionsv1.CustomResourceDefinitionVersion{
+				{Name: "v1", Served: true},
+				{Name: "v1beta1", Served: false, Storage: true},
+			},
+			listed: "v1",
+		},
+		{
+			name: "several served prefers v1",
+			versions: []apiextensionsv1.CustomResourceDefinitionVersion{
+				{Name: "v1alpha1", Served: true},
+				{Name: "v1beta1", Served: true, Storage: true},
+				{Name: "v1", Served: true},
+			},
+			listed: "v1",
+		},
+		{
+			name: "v1beta1 and v1alpha1 served prefers v1beta1",
+			versions: []apiextensionsv1.CustomResourceDefinitionVersion{
+				{Name: "v1alpha1", Served: true, Storage: true},
+				{Name: "v1beta1", Served: true},
+			},
+			listed: "v1beta1",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var crds []runtime.Object
+			listKinds := map[schema.GroupVersionResource]string{}
+			for _, k := range kinds {
+				crd := crdFor(k.Kind, k.Plural)
+				crd.Spec.Versions = tc.versions
+				crds = append(crds, crd)
+				// Only the expected version is registered, so listing any other one panics.
+				listKinds[schema.GroupVersionResource{Group: policiesGroup, Version: tc.listed, Resource: k.Plural}] = k.Kind + "List"
+			}
+			o := obj("NamespacedValidatingPolicy", "tenant-a", "nvpol-1")
+			o.SetAPIVersion(policiesGroup + "/" + tc.listed)
+			dyn := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, o)
+			var out bytes.Buffer
+			err := run(context.Background(), &out, apiextensionsfake.NewSimpleClientset(crds...), dyn)
+			require.Error(t, err)
+			require.Contains(t, out.String(), "tenant-a/nvpol-1")
+		})
+	}
+}
+
+func TestRun_FailsWhenNoVersionServed(t *testing.T) {
+	crd := crdFor("NamespacedValidatingPolicy", "namespacedvalidatingpolicies")
+	crd.Spec.Versions = []apiextensionsv1.CustomResourceDefinitionVersion{{Name: "v1beta1", Storage: true}}
+	err := run(context.Background(), &bytes.Buffer{}, apiextensionsfake.NewSimpleClientset(crd),
+		fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds()))
+	require.ErrorContains(t, err, "no served version")
+}
