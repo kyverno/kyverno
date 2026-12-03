@@ -445,7 +445,8 @@ jobs:
              * The open tracking issues of this branch, found the way the
              * failure-issue action finds them: by label and by the marker in
              * the body. The second label finds an issue whose
-             * workflow-failure label was removed by hand.
+             * workflow-failure label was removed by hand, and the unfiltered
+             * list one that has neither label.
              */
             async function trackingIssues() {
               const marker = `<!-- workflow-failure:${context.workflow}:${context.ref} -->`;
@@ -458,6 +459,23 @@ jobs:
                   if (!issue.pull_request && issue.body && issue.body.includes(marker)) {
                     found.set(issue.number, issue);
                   }
+                }
+              }
+              // An issue that lost both labels, or a label list that came
+              // back empty, is only visible in the unfiltered list: the
+              // action looks there too, and a run that cannot see the issue
+              // would never let it close. Read to the end, as the action does.
+              for (let page = 1; ; page++) {
+                const { data } = await github.rest.issues.listForRepo({
+                  owner, repo, state: 'open', per_page: 100, page
+                });
+                for (const issue of data) {
+                  if (!issue.pull_request && issue.body && issue.body.includes(marker)) {
+                    found.set(issue.number, issue);
+                  }
+                }
+                if (data.length < 100) {
+                  break;
                 }
               }
               return [...found.values()];
