@@ -10,7 +10,7 @@
   {{- $kinds := list "NamespacedValidatingPolicy" "NamespacedMutatingPolicy" "NamespacedGeneratingPolicy" "NamespacedImageValidatingPolicy" "NamespacedDeletingPolicy" -}}
   {{- range $kind := $kinds -}}
     {{- $apiVersion := "" -}}
-    {{- range $v := list "v1beta1" "v1alpha1" -}}
+    {{- range $v := list "v1" "v1beta1" "v1alpha1" -}}
       {{- if and (eq $apiVersion "") ($.Capabilities.APIVersions.Has (printf "policies.kyverno.io/%s/%s" $v $kind)) -}}
         {{- $apiVersion = printf "policies.kyverno.io/%s" $v -}}
       {{- end -}}
