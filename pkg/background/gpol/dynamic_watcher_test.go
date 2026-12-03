@@ -2815,6 +2815,7 @@ func TestHandleSourceEvent_DownstreamListError(t *testing.T) {
 				}
 			})
 
+			require.NotEmpty(t, dyn.Actions(), "the handler lists the downstreams, so the injected failure is reached")
 			for _, action := range dyn.Actions() {
 				assert.Equal(t, "list", action.GetVerb(), "nothing is written when the downstreams cannot be listed")
 			}
