@@ -73,7 +73,7 @@ never narrow these values to tidy them up; `pkg/controllers/webhook/legacy_apive
 exists to stop exactly that.
 
 `BuildProjectionWarning(paths)` builds the `jmesPath` deprecation text for `GlobalContextEntry`
-projections with the single planned removal release (1.24, for `v2beta1` and `v2` together). The admission webhook, `kyverno apply`, and the controller's `DeprecatedFieldPresent` Event share it.
+projections with the single planned removal release (1.22, for `v2beta1` and `v2` together, a maintainer-approved exception to the api-versioning notice windows). The admission webhook, `kyverno apply`, and the controller's `DeprecatedFieldPresent` Event share it.
 
 Related: [`pkg/utils/admission`](../utils/admission/AGENTS.md), [`pkg/toggle`](../toggle/AGENTS.md),
 [`pkg/webhooks`](../webhooks/AGENTS.md).

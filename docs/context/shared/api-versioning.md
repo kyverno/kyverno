@@ -75,8 +75,9 @@ different kind. Check what a version actually contains before assuming any one k
 The `jmesPath` projection field shows the tiers in practice (1.21): `v2alpha1`, whose one-release notice had
 elapsed (the 1.20 warning reached its writers), drops the field and requires `expression`. `v2beta1` and `v2` had no
 published notice in 1.20, so 1.21 starts their clock: the field is marked `// Deprecated:` in Go and in the CRD
-description, a CHANGELOG entry gives the planned removal (1.24 for both: `v2` needs three notice releases, and `v2beta1`
-is the storage version, so the field cannot leave it earlier), and admission warnings and a Warning Event reach users meanwhile. Nothing is
-removed or made stricter at beta or stable. Removing a field from the storage version removes it from every
+description, a CHANGELOG entry gives the planned removal, and admission warnings and a Warning Event reach users meanwhile.
+The planned removal is 1.22 for both `v2beta1` and `v2`. That is a maintainer-approved exception, not what this
+rule requires (two notice releases for beta and three for stable): it shortens the notice to one release, 1.21,
+because 1.20 warned `v2alpha1` writers only. Nothing is removed or made stricter at beta or stable in 1.21. Removing a field from the storage version removes it from every
 served version (the apiserver prunes against the storage schema on write and on read), so a field deprecated at
 several tiers is removed in the latest tier's release unless the storage version moves first.

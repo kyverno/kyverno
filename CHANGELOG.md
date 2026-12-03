@@ -15,9 +15,9 @@
 
 ### Deprecated
 
-- Deprecated `jmesPath` in `kyverno.io/v2beta1` and `kyverno.io/v2` `GlobalContextEntry` projections. Both are planned for removal in 1.24: `v2` needs three releases of notice, and `v2beta1` is the storage version, so the field has to leave both schemas in the same release. `kyverno jp`, the JMESPath function registry, and the `go-jmespath` dependency are removed with it. It still works. Migrate to `expression` (CEL); a manifest sets one of the two fields, not both, so rewrite `jmesPath` as `expression` instead of adding it.
+- Deprecated `jmesPath` in `kyverno.io/v2beta1` and `kyverno.io/v2` `GlobalContextEntry` projections. Both are planned for removal in 1.22. This is a maintainer-approved exception to the notice windows in `docs/context/shared/api-versioning.md` (two releases for beta, three for stable): it shortens the notice to one release, 1.21, because 1.20 only warned `v2alpha1` writers. `v2beta1` is the storage version, so the field has to leave both schemas in the same release. Clusters upgrading to 1.22 must migrate their entries to `expression` first, because the API server prunes `jmesPath` from stored entries once the field leaves the schema. `kyverno jp`, the JMESPath function registry, and the `go-jmespath` dependency are removed with it. It still works. Migrate to `expression` (CEL); a manifest sets one of the two fields, not both, so rewrite `jmesPath` as `expression` instead of adding it.
 - Deprecated the `kyverno test` fields `globalContextEntries[].fieldPath` and `globalContextEntries[].projections[].path` (planned removal in 1.22). `kyverno test` prints a warning when either is set.
-- Moved the planned removal of `kyverno jp` from 1.21 to 1.24, together with `jmesPath` in `v2beta1` and `v2`. The 1.20 notice about "removed in 1.21" applied to `v2alpha1` writes only.
+- Moved the planned removal of `kyverno jp` from 1.21 to 1.22, together with `jmesPath` in `v2beta1` and `v2`. The 1.20 notice about "removed in 1.21" applied to `v2alpha1` writes only.
 
 ### Changed
 

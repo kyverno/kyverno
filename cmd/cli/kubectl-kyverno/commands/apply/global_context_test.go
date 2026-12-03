@@ -288,7 +288,7 @@ func TestRecordGlobalContextEntryDeprecationWarnings(t *testing.T) {
 		require.Len(t, c.deprecationWarnings, 1)
 		assert.Contains(t, c.deprecationWarnings[0], "legacy")
 		assert.Contains(t, c.deprecationWarnings[0], "spec.projections[0].jmesPath")
-		assert.Contains(t, c.deprecationWarnings[0], "planned for removal in 1.24")
+		assert.Contains(t, c.deprecationWarnings[0], "planned for removal in 1.22")
 		assert.Contains(t, out.String(), "Warning: ")
 	})
 

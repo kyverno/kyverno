@@ -228,7 +228,7 @@ func ptr[T any](v T) *T {
 
 func TestBuildProjectionWarning(t *testing.T) {
 	msg := BuildProjectionWarning([]string{"spec.projections[0].jmesPath"}).Message
-	want := "spec.projections[0].jmesPath is deprecated and planned for removal in 1.24; migrate to expression (CEL)"
+	want := "spec.projections[0].jmesPath is deprecated and planned for removal in 1.22; migrate to expression (CEL)"
 	if msg != want {
 		t.Errorf("unexpected message %q, want %q", msg, want)
 	}

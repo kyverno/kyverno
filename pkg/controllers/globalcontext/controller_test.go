@@ -262,7 +262,7 @@ func TestReportDeprecations(t *testing.T) {
 			assert.Equal(t, "Warning", events.infos[0].Type)
 			assert.Equal(t, "GlobalContextEntry", events.infos[0].Regarding.Kind)
 			assert.Contains(t, events.infos[0].Message, "spec.projections[0].jmesPath is deprecated")
-			assert.Contains(t, events.infos[0].Message, "planned for removal in 1.24")
+			assert.Contains(t, events.infos[0].Message, "planned for removal in 1.22")
 		})
 	}
 }

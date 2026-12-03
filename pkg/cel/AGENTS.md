@@ -72,7 +72,7 @@ interpolated and must evaluate to a scalar; placeholders are not supported in ma
 Kyverno CEL libraries are registered, so a projection expression can read the value `globalContext.Get(name)`
 returned (via `object`) but can't make further API calls or re-enter global context from inside a projection. This
 is alongside the deprecated `jmesPath` field on `GlobalContextEntryProjection` in `api/kyverno/v2` and
-`v2beta1` (removal planned for 1.24, both at once); `v2alpha1` no longer has `jmesPath`. In `v2` and `v2beta1` a
+`v2beta1` (removal planned for 1.22, both at once); `v2alpha1` no longer has `jmesPath`. In `v2` and `v2beta1` a
 projection accepts exactly one of the two, enforced by a `+kubebuilder:validation:XValidation` marker on the
 type and by `GlobalContextEntryProjection.Validate()`; in `v2alpha1` `expression` is required.
 `pkg/validation/globalcontext/validate.go` is the only webhook-side CEL compile check, since CEL compilation can't

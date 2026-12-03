@@ -147,7 +147,7 @@ func ProjectionLanguage(jmesPath, expression string) string {
 
 // ProjectionJMESPathRemoval is the release that removes GlobalContextEntry projection jmesPath from
 // both kyverno.io/v2beta1 and kyverno.io/v2 (v2beta1 is the storage version, so they leave together).
-const ProjectionJMESPathRemoval = "1.24"
+const ProjectionJMESPathRemoval = "1.22"
 
 // BuildProjectionWarning returns a field-level deprecation warning naming the given
 // GlobalContextEntry projection field paths (for example "spec.projections[0].jmesPath")

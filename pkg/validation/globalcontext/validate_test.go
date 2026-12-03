@@ -155,7 +155,7 @@ func Test_Validate_JMESPathWarnsPerVersion(t *testing.T) {
 			assert.NilError(t, err)
 			assert.Equal(t, len(warnings), 1)
 			assert.Assert(t, strings.Contains(warnings[0], "spec.projections[0].jmesPath is deprecated"), warnings[0])
-			assert.Assert(t, strings.Contains(warnings[0], "planned for removal in 1.24"), warnings[0])
+			assert.Assert(t, strings.Contains(warnings[0], "planned for removal in 1.22"), warnings[0])
 		})
 	}
 }
