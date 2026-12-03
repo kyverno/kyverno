@@ -1,0 +1,51 @@
+apiVersion: kyverno.io/v1
+kind: Policy
+metadata:
+  name: pol-mutate-existing-target-identity
+  namespace: pol-mutate-existing-target-identity-a
+spec:
+  rules:
+  - name: rewrite-target-identity
+    match:
+      any:
+      - resources:
+          kinds:
+          - ConfigMap
+          names:
+          - trigger
+    mutate:
+      mutateExistingOnPolicyUpdate: false
+      targets:
+      - apiVersion: v1
+        kind: ConfigMap
+        name: target
+        namespace: pol-mutate-existing-target-identity-a
+      patchesJson6902: |-
+        - op: replace
+          path: /metadata/namespace
+          value: pol-mutate-existing-target-identity-b
+        - op: remove
+          path: /metadata/uid
+        - op: remove
+          path: /metadata/resourceVersion
+        - op: replace
+          path: /data/key
+          value: rewritten
+  - name: patch-target-data
+    match:
+      any:
+      - resources:
+          kinds:
+          - ConfigMap
+          names:
+          - trigger
+    mutate:
+      mutateExistingOnPolicyUpdate: false
+      targets:
+      - apiVersion: v1
+        kind: ConfigMap
+        name: target-ok
+        namespace: pol-mutate-existing-target-identity-a
+      patchStrategicMerge:
+        data:
+          patched: "true"
