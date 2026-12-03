@@ -106,6 +106,14 @@ test('latest-run-only: paging stops once this run is reached', async () => {
   assert.deepEqual(closed(r.calls), [5]);
 });
 
+test('latest-run-only: if the page cap is hit before this run is reached, the issue is left unchanged', async () => {
+  const pages = Array.from({ length: 10 }, (_, p) => Array.from({ length: 100 }, (_, i) => wfRun(2000 - p * 100 - i, 'cancelled', { head_branch: 'release-1.20' })));
+  const r = await run({ conclusion: 'success', latestRunOnly: 'true', runPages: pages, open: [issue(5, BOTH)] });
+  assert.equal(r.writes, 0);
+  assert.equal(r.calls.runPages.length, 10);
+  assert.ok(r.log.some(l => l.startsWith('warning:') && l.includes('Did not reach run #10')));
+});
+
 test('latest-run-only: if the runs cannot be listed, the run acts and warns', async () => {
   const r = await run({ conclusion: 'success', latestRunOnly: 'true', runsError: true, open: [issue(5, BOTH)] });
   assert.deepEqual(closed(r.calls), [5]);
