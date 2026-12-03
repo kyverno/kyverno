@@ -9,6 +9,7 @@ import (
 
 	"github.com/kyverno/kyverno/pkg/config"
 	"github.com/spf13/cobra"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apiextensionsclientset "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -106,6 +107,30 @@ func run(ctx context.Context, out io.Writer, apiServerClient apiextensionsclient
 	return nil
 }
 
+// versionPreference orders the served versions to list through, newest first.
+var versionPreference = []string{"v1", "v1beta1", "v1alpha1"}
+
+// pickServedVersion returns a served version, not the storage version: a CRD can store one
+// version while serving another, and the API server converts on list.
+func pickServedVersion(crd *apiextensionsv1.CustomResourceDefinition) string {
+	served := map[string]bool{}
+	first := ""
+	for _, v := range crd.Spec.Versions {
+		if v.Served {
+			served[v.Name] = true
+			if first == "" {
+				first = v.Name
+			}
+		}
+	}
+	for _, name := range versionPreference {
+		if served[name] {
+			return name
+		}
+	}
+	return first
+}
+
 // countKind counts one kind across all namespaces. An absent CRD counts as zero; any other
 // error is returned so a failed list cannot pass the gate as a false zero.
 func countKind(ctx context.Context, apiServerClient apiextensionsclientset.Interface, dynamicClient dynamic.Interface, kind, plural string) (kindResult, error) {
@@ -117,21 +142,15 @@ func countKind(ctx context.Context, apiServerClient apiextensionsclientset.Inter
 		}
 		return kindResult{}, fmt.Errorf("checking CRD %s: %w", crdName, err)
 	}
-	var storedVersion string
-	for i := range crd.Spec.Versions {
-		if crd.Spec.Versions[i].Storage {
-			storedVersion = crd.Spec.Versions[i].Name
-			break
-		}
+	servedVersion := pickServedVersion(crd)
+	if servedVersion == "" {
+		return kindResult{}, fmt.Errorf("CRD %s: no served version found", crdName)
 	}
-	if storedVersion == "" {
-		return kindResult{}, fmt.Errorf("CRD %s: no stored version found", crdName)
-	}
-	gvr := schema.GroupVersionResource{Group: policiesGroup, Version: storedVersion, Resource: plural}
+	gvr := schema.GroupVersionResource{Group: policiesGroup, Version: servedVersion, Resource: plural}
 	var list *unstructured.UnstructuredList
 	list, err = dynamicClient.Resource(gvr).Namespace(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
 	if err != nil {
-		return kindResult{}, fmt.Errorf("listing %s/%s %s: %w", policiesGroup, storedVersion, plural, err)
+		return kindResult{}, fmt.Errorf("listing %s/%s %s: %w", policiesGroup, servedVersion, plural, err)
 	}
 	names := make([]string, 0, len(list.Items))
 	for i := range list.Items {
