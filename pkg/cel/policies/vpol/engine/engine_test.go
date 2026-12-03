@@ -437,6 +437,181 @@ func TestHandle_ExtractionMode_TemplateNamespaceDoesNotEscapeMatchConditions(t *
 	}
 }
 
+// workloadWithLatestImage builds a Deployment or JobSet running bash:latest, so the policy from
+// buildDisallowLatestTagPolicy fails it unless an exception applies.
+func workloadWithLatestImage(kind, name string, labels, templateMetadata map[string]any) *unstructured.Unstructured {
+	podTemplate := map[string]any{
+		"spec": map[string]any{
+			"containers": []any{map[string]any{"name": "worker", "image": "bash:latest"}},
+		},
+	}
+	if templateMetadata != nil {
+		podTemplate["metadata"] = templateMetadata
+	}
+	metadata := map[string]any{"name": name, "namespace": "default"}
+	if labels != nil {
+		metadata["labels"] = labels
+	}
+	if kind == "Deployment" {
+		return &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata":   metadata,
+			"spec":       map[string]any{"template": podTemplate},
+		}}
+	}
+	jobSet := jobSetWithImage("bash:latest")
+	jobSet.Object["metadata"] = metadata
+	replicatedJob := jobSet.Object["spec"].(map[string]any)["replicatedJobs"].([]any)[0].(map[string]any)
+	replicatedJob["template"].(map[string]any)["spec"].(map[string]any)["template"] = podTemplate
+	return jobSet
+}
+
+// An exception must match a custom workload the way it matches a built-in pod controller: autogen
+// keeps an exception's object.metadata on the controller, so in extraction mode it must be the
+// workload's metadata too, not the pod template's (which the workload's author can set to
+// anything), while object.spec still reads the pod spec.
+func TestHandle_ExtractionMode_ExceptionsMatchTheWorkload(t *testing.T) {
+	const (
+		byName  = "object.metadata.name == 'legacy-app'"
+		byLabel = "object.metadata.?labels.?exempt.orValue('') == 'true'"
+	)
+	exempt := map[string]any{"exempt": "true"}
+	tests := []struct {
+		name             string
+		exception        string
+		workloadName     string
+		labels           map[string]any
+		templateMetadata map[string]any
+		want             engineapi.RuleStatus
+	}{{
+		name:             "a template cannot claim the name of an exempt workload",
+		exception:        byName,
+		workloadName:     "attacker",
+		templateMetadata: map[string]any{"name": "legacy-app"},
+		want:             engineapi.RuleStatusFail,
+	}, {
+		name:             "the workload's own name is matched, whatever its template claims",
+		exception:        byName,
+		workloadName:     "legacy-app",
+		templateMetadata: map[string]any{"name": "something-else"},
+		want:             engineapi.RuleStatusSkip,
+	}, {
+		name:         "the workload's labels are matched",
+		exception:    byLabel,
+		workloadName: "app",
+		labels:       exempt,
+		want:         engineapi.RuleStatusSkip,
+	}, {
+		name:             "the template's labels alone are not matched",
+		exception:        byLabel,
+		workloadName:     "app",
+		templateMetadata: map[string]any{"labels": exempt},
+		want:             engineapi.RuleStatusFail,
+	}, {
+		name:         "object.spec is still the pod spec",
+		exception:    "object.spec.containers.exists(c, c.name == 'worker')",
+		workloadName: "app",
+		want:         engineapi.RuleStatusSkip,
+	}}
+	for _, tt := range tests {
+		for _, kind := range []string{"Deployment", "JobSet"} {
+			t.Run(kind+"/"+tt.name, func(t *testing.T) {
+				policy := buildDisallowLatestTagPolicy()
+				policy.Spec.AutogenConfiguration.PodControllers.Controllers = []string{"deployments", "jobsets.v1alpha2.jobset.x-k8s.io"}
+				polex := buildException("default", "polex", policy.GetName())
+				polex.Spec.MatchConditions = []admissionregistrationv1.MatchCondition{{Name: "exempt", Expression: tt.exception}}
+				provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, []*policiesv1beta1.PolicyException{polex}, celengine.ExceptionScopeAll)
+				require.NoError(t, err)
+				eng := NewEngine(provider, func(string) *corev1.Namespace { return nil }, matching.NewMatcher())
+
+				gvk := schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "Deployment"}
+				gvr := schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
+				if kind == "JobSet" {
+					gvk = schema.GroupVersionKind{Group: "jobset.x-k8s.io", Version: "v1alpha2", Kind: "JobSet"}
+					gvr = schema.GroupVersionResource{Group: "jobset.x-k8s.io", Version: "v1alpha2", Resource: "jobsets"}
+				}
+				req := celengine.Request(
+					nil,
+					gvk,
+					gvr,
+					"",
+					tt.workloadName,
+					"default",
+					admissionv1.Create,
+					authenticationv1.UserInfo{},
+					workloadWithLatestImage(kind, tt.workloadName, tt.labels, tt.templateMetadata),
+					nil,
+					false,
+					nil,
+				)
+				resp, err := eng.Handle(context.Background(), req, nil)
+				require.NoError(t, err)
+				var fired []celengine.ValidatingPolicyResponse
+				for _, p := range resp.Policies {
+					if len(p.Rules) > 0 {
+						fired = append(fired, p)
+					}
+				}
+				require.Len(t, fired, 1)
+				require.Len(t, fired[0].Rules, 1)
+				rule := fired[0].Rules[0]
+				assert.Equal(t, tt.want, rule.Status(), "message: %s", rule.Message())
+			})
+		}
+	}
+}
+
+// On a DELETE the workload only exists as oldObject, so that is what its exceptions see.
+func TestHandle_ExtractionMode_ExceptionsMatchTheDeletedWorkload(t *testing.T) {
+	policy := buildDisallowLatestTagPolicy()
+	policy.Spec.MatchConstraints.ResourceRules[0].Operations = []admissionregistrationv1.OperationType{admissionregistrationv1.Delete}
+	policy.Spec.Validations = []admissionregistrationv1.Validation{
+		{Expression: "oldObject.spec.containers.all(c, !c.image.endsWith(':latest'))"},
+	}
+	polex := buildException("default", "polex", policy.GetName())
+	polex.Spec.MatchConditions = []admissionregistrationv1.MatchCondition{
+		{Name: "exempt", Expression: "object == null && oldObject.metadata.name == 'legacy-app'"},
+	}
+	provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, []*policiesv1beta1.PolicyException{polex}, celengine.ExceptionScopeAll)
+	require.NoError(t, err)
+	eng := NewEngine(provider, func(string) *corev1.Namespace { return nil }, matching.NewMatcher())
+
+	for name, want := range map[string]engineapi.RuleStatus{
+		"legacy-app": engineapi.RuleStatusSkip,
+		"attacker":   engineapi.RuleStatusFail,
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := celengine.Request(
+				nil,
+				schema.GroupVersionKind{Group: "jobset.x-k8s.io", Version: "v1alpha2", Kind: "JobSet"},
+				schema.GroupVersionResource{Group: "jobset.x-k8s.io", Version: "v1alpha2", Resource: "jobsets"},
+				"",
+				name,
+				"default",
+				admissionv1.Delete,
+				authenticationv1.UserInfo{},
+				nil,
+				workloadWithLatestImage("JobSet", name, nil, map[string]any{"name": "legacy-app"}),
+				false,
+				nil,
+			)
+			resp, err := eng.Handle(context.Background(), req, nil)
+			require.NoError(t, err)
+			var fired []celengine.ValidatingPolicyResponse
+			for _, p := range resp.Policies {
+				if len(p.Rules) > 0 {
+					fired = append(fired, p)
+				}
+			}
+			require.Len(t, fired, 1)
+			require.Len(t, fired[0].Rules, 1)
+			rule := fired[0].Rules[0]
+			assert.Equal(t, want, rule.Status(), "message: %s", rule.Message())
+		})
+	}
+}
+
 func TestWithValidationIndex(t *testing.T) {
 	t.Run("nil props", func(t *testing.T) {
 		out := withValidationIndex(nil, 3)

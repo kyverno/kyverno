@@ -367,6 +367,11 @@ func (e *engineImpl) evaluateExtracted(ctx context.Context, policy Policy, attr 
 			otherByPath[t.Path] = t
 		}
 	}
+	// exceptions match the workload's own admission request, not the synthesized Pod's; built
+	// at most once, and only if an exception is evaluated
+	workloadRequest := sync.OnceValues(func() (map[string]any, error) {
+		return celcompiler.BuildRawRequestMap(request)
+	})
 	var (
 		last          *compiler.EvaluationResult
 		lastSkipped   *compiler.EvaluationResult
@@ -377,20 +382,22 @@ func (e *engineImpl) evaluateExtracted(ctx context.Context, policy Policy, attr 
 		if o, ok := otherByPath[tpl.Path]; ok {
 			otherTpl = &o
 		}
-		var synthAttr admission.Attributes
+		newTpl, oldTpl := &tpl, otherTpl
 		if usingOld {
 			// The template found belongs to oldObject; keep it there so the
 			// synthesized Pod mirrors a real DELETE (object nil, oldObject set).
-			synthAttr = extract.SynthesizePodAttributes(otherTpl, &tpl, attr)
-		} else {
-			synthAttr = extract.SynthesizePodAttributes(&tpl, otherTpl, attr)
+			newTpl, oldTpl = otherTpl, &tpl
 		}
+		synthAttr := extract.SynthesizePodAttributes(newTpl, oldTpl, attr)
 		synthRequest := extract.SynthesizePodAdmissionRequest(request, synthAttr)
+		// The policy evaluates the synthesized Pod, but its exceptions keep
+		// matching the workload, as they do for the built-in pod controllers.
+		tplCtx := celcompiler.WithExceptionTarget(ctx, extract.ExceptionTarget(newTpl, oldTpl, newObj, oldObj, workloadRequest))
 		// nil requestMap: the synthesized request embeds a different
 		// object/oldObject than the outer hoisted map, so it must be
 		// rebuilt from scratch for each synthetic Pod (see prepareK8sData's
 		// nil-fallback).
-		result, err := policy.CompiledPolicy.Evaluate(ctx, nil, synthAttr, synthRequest, namespace, nil, context)
+		result, err := policy.CompiledPolicy.Evaluate(tplCtx, nil, synthAttr, synthRequest, namespace, nil, context)
 		if err != nil {
 			err = fmt.Errorf("pod template at %s: %w", tpl.Path, err)
 			// result is nil here unless tracing is on, in which case it carries what was traced

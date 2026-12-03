@@ -212,6 +212,104 @@ func TestHandleValidating_ExtractionMode_TemplateNamespaceDoesNotEscapeMatchCond
 	}
 }
 
+// Exceptions match the workload, not the Pod synthesized from its template, so they behave the
+// way they do for a built-in pod controller: object.metadata and request are the workload's,
+// and the template's metadata cannot claim an exemption the workload does not have.
+func TestHandleValidating_ExtractionMode_ExceptionsMatchTheWorkload(t *testing.T) {
+	const byName = "object.metadata.name == 'legacy-app'"
+	exempt := map[string]any{"exempt": "true"}
+	tests := []struct {
+		name             string
+		exception        string
+		workloadName     string
+		labels           map[string]any
+		templateMetadata map[string]any
+		want             engineapi.RuleStatus
+	}{{
+		name:             "a template cannot claim the name of an exempt workload",
+		exception:        byName,
+		workloadName:     "attacker",
+		templateMetadata: map[string]any{"name": "legacy-app"},
+		want:             engineapi.RuleStatusFail,
+	}, {
+		name:             "the workload's own name is matched, whatever its template claims",
+		exception:        byName,
+		workloadName:     "legacy-app",
+		templateMetadata: map[string]any{"name": "something-else"},
+		want:             engineapi.RuleStatusSkip,
+	}, {
+		name:         "the workload's labels are matched",
+		exception:    "object.metadata.?labels.?exempt.orValue('') == 'true'",
+		workloadName: "app",
+		labels:       exempt,
+		want:         engineapi.RuleStatusSkip,
+	}, {
+		name:             "the template's labels alone are not matched",
+		exception:        "object.metadata.?labels.?exempt.orValue('') == 'true'",
+		workloadName:     "app",
+		templateMetadata: map[string]any{"labels": exempt},
+		want:             engineapi.RuleStatusFail,
+	}, {
+		name:         "request is the workload's",
+		exception:    "request.kind.kind == 'JobSet' && request.name == 'legacy-app'",
+		workloadName: "legacy-app",
+		want:         engineapi.RuleStatusSkip,
+	}, {
+		name:         "object.spec is still the pod spec",
+		exception:    "object.spec.containers.exists(c, c.name == 'worker')",
+		workloadName: "app",
+		want:         engineapi.RuleStatusSkip,
+	}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			policy := buildExtractionModeRequestPolicy()
+			polex := &policiesv1beta1.PolicyException{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "polex"},
+				Spec: policiesv1beta1.PolicyExceptionSpec{
+					PolicyRefs:      []policiesv1beta1.PolicyRef{{Name: policy.GetName(), Kind: "ImageValidatingPolicy"}},
+					MatchConditions: []admissionregistrationv1.MatchCondition{{Name: "exempt", Expression: tt.exception}},
+				},
+			}
+			provider, err := NewProvider(iveval.NewCompiler(nil), []policiesv1beta1.ImageValidatingPolicyLike{policy}, []*policiesv1beta1.PolicyException{polex}, engine.ExceptionScopeAll)
+			require.NoError(t, err)
+			eng := NewEngine(provider, nsResolver, matching.NewMatcher(), nil, nil, config.NewDefaultConfiguration(false)).(*engineImpl)
+			eng.newImageContext = func() (imagedataloader.ImageContext, error) {
+				return fakeImageContext{}, nil
+			}
+
+			obj := jobSetWithImage("bash:latest")
+			metadata := map[string]any{"name": tt.workloadName, "namespace": "default"}
+			if tt.labels != nil {
+				metadata["labels"] = tt.labels
+			}
+			obj.Object["metadata"] = metadata
+			if tt.templateMetadata != nil {
+				replicatedJob := obj.Object["spec"].(map[string]any)["replicatedJobs"].([]any)[0].(map[string]any)
+				podTemplate := replicatedJob["template"].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)
+				podTemplate["metadata"] = tt.templateMetadata
+			}
+			raw, err := obj.MarshalJSON()
+			require.NoError(t, err)
+			req := engine.EngineRequest{
+				Request: v1.AdmissionRequest{
+					Operation:       v1.Create,
+					Kind:            metav1.GroupVersionKind{Group: "jobset.x-k8s.io", Version: "v1alpha2", Kind: "JobSet"},
+					Resource:        metav1.GroupVersionResource{Group: "jobset.x-k8s.io", Version: "v1alpha2", Resource: "jobsets"},
+					RequestResource: &metav1.GroupVersionResource{Group: "jobset.x-k8s.io", Version: "v1alpha2", Resource: "jobsets"},
+					Namespace:       "default",
+					Name:            tt.workloadName,
+					Object:          apiruntime.RawExtension{Raw: raw},
+				},
+			}
+			resp, err := eng.HandleValidating(context.Background(), req, nil)
+			require.NoError(t, err)
+			require.Len(t, resp.Policies, 1)
+			rule := resp.Policies[0].Result
+			assert.Equal(t, tt.want, rule.Status(), "message: %s", rule.Message())
+		})
+	}
+}
+
 // jobSetWithNTemplates builds a JobSet with n independent replicatedJobs
 // entries, each containing exactly one pod template -- so
 // extract.ExtractPodTemplates(obj) finds exactly n templates.

@@ -80,3 +80,38 @@ func TestSynthesizePodAttributesNamespace(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkloadView(t *testing.T) {
+	podSpec := map[string]any{"containers": []any{container("worker", "nginx")}}
+	tpl := &Extracted{
+		Template: map[string]any{
+			"metadata": map[string]any{"name": "legacy-app", "labels": map[string]any{"exempt": "true"}},
+			"spec":     podSpec,
+		},
+		Path: "spec.template",
+	}
+	workloadMetadata := map[string]any{"name": "my-jobset", "namespace": "default"}
+	workload := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "jobset.x-k8s.io/v1alpha2",
+		"kind":       "JobSet",
+		"metadata":   workloadMetadata,
+		"spec":       map[string]any{"replicatedJobs": []any{}},
+		"status":     map[string]any{"active": int64(1)},
+	}}
+
+	view := WorkloadView(tpl, workload)
+	// the workload's identity, with the pod spec in place of its own spec
+	assert.Equal(t, map[string]any{
+		"apiVersion": "jobset.x-k8s.io/v1alpha2",
+		"kind":       "JobSet",
+		"metadata":   workloadMetadata,
+		"spec":       podSpec,
+		"status":     map[string]any{"active": int64(1)},
+	}, view)
+	// the workload is left untouched
+	assert.Equal(t, map[string]any{"replicatedJobs": []any{}}, workload.Object["spec"])
+
+	assert.Nil(t, WorkloadView(nil, workload), "no template")
+	assert.Nil(t, WorkloadView(tpl, nil), "no workload")
+	assert.Nil(t, WorkloadView(tpl, &unstructured.Unstructured{Object: map[string]any{}}), "empty workload, as on a DELETE's object")
+}
