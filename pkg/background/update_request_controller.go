@@ -18,6 +18,8 @@ import (
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/kyverno/kyverno/pkg/config"
 	"github.com/kyverno/kyverno/pkg/event"
+	policyutils "github.com/kyverno/kyverno/pkg/policy"
+	"github.com/kyverno/kyverno/pkg/toggle"
 	reportutils "github.com/kyverno/kyverno/pkg/utils/report"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -303,6 +305,15 @@ func defaultRetryBackoff(retryCount int) time.Duration {
 
 func (c *controller) processUR(ur *kyvernov2.UpdateRequest) error {
 	statusControl := common.NewStatusControl(c.kyvernoClient, c.urLister)
+	// Namespaced policies are inactive while the toggle is off, so their backlog can never complete;
+	// complete it here so it is deleted and stops counting toward updateRequestThreshold.
+	if t := ur.Spec.GetRequestType(); t == kyvernov2.CELGenerate || t == kyvernov2.CELMutate {
+		if _, ns := policyutils.ParsePolicyKey(ur.Spec.GetPolicyKey()); ns != "" && !toggle.EnableNamespacedPolicies.Enabled() {
+			logger.V(2).Info("retiring update request for disabled namespaced policy", "ur", ur.GetName(), "policy", ur.Spec.GetPolicyKey())
+			_, err := statusControl.Success(ur.GetName(), nil)
+			return err
+		}
+	}
 	switch t := ur.Spec.GetRequestType(); t {
 	case kyvernov2.CELGenerate:
 		ctrl := gpol.NewCELGenerateController(c.client, c.kyvernoClient, c.context, c.gpolEngine, c.gpolProvider, c.watchManager, statusControl, c.eventGen, logger, c.configuration)

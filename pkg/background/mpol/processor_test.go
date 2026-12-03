@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -20,9 +21,11 @@ import (
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/kyverno/kyverno/pkg/config"
 	"github.com/kyverno/kyverno/pkg/event"
+	"github.com/kyverno/kyverno/pkg/toggle"
 	reportutils "github.com/kyverno/kyverno/pkg/utils/report"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	admissionregistrationv1alpha1 "k8s.io/api/admissionregistration/v1alpha1"
@@ -938,6 +941,7 @@ func backgroundScanSpec() policiesv1beta1.MutatingPolicySpec {
 }
 
 func TestProcess_PolicyNotYetCompiled_RetriesWithoutEvaluating(t *testing.T) {
+	setNamespacedPoliciesEnabled(t, true)
 	nmpol := &policiesv1beta1.NamespacedMutatingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-nmpol-background-scan", Namespace: "test-nmpol-background-scan-ns"},
 		Spec:       backgroundScanSpec(),
@@ -1075,6 +1079,7 @@ func namespacedTargetPolicy(name, namespace string, groups, resources []string) 
 //
 // Set iteration order decides which kind is visited first, so this runs several times.
 func TestProcess_ResourceRulesConfinesNamespacedPolicyToItsOwnNamespace(t *testing.T) {
+	setNamespacedPoliciesEnabled(t, true)
 	crdGV := schema.GroupVersion{Group: "foo.example.com", Version: "v1"}
 	rbacGV := schema.GroupVersion{Group: "rbac.authorization.k8s.io", Version: "v1"}
 	scheme := runtime.NewScheme()
@@ -1153,6 +1158,7 @@ func TestProcess_ResourceRulesConfinesNamespacedPolicyToItsOwnNamespace(t *testi
 // having done nothing, leaving the operator no signal. The expression arm already records a
 // failure for the same condition.
 func TestProcess_ResourceRulesRecordsFailureForDroppedClusterScopedKind(t *testing.T) {
+	setNamespacedPoliciesEnabled(t, true)
 	scheme := runtime.NewScheme()
 	scheme.AddKnownTypeWithName(schema.GroupVersionKind{Version: "v1", Kind: "Namespace"}, &unstructured.Unstructured{})
 	scheme.AddKnownTypeWithName(schema.GroupVersionKind{Version: "v1", Kind: "NamespaceList"}, &unstructured.UnstructuredList{})
@@ -1471,6 +1477,7 @@ func TestCollectGVK_RejectsClusterScopedKindForNamespacedPolicy(t *testing.T) {
 // key doesn't match its own reported metadata) that doesn't keep the two in lockstep. The guard
 // must not trust the resolved object's self-reported fields without checking them.
 func TestProcess_RejectsExpressionTargetInAnotherNamespace(t *testing.T) {
+	setNamespacedPoliciesEnabled(t, true)
 	oldLibCtx := libs.LibraryContext
 	libCtx := libs.NewFakeContextProvider()
 	libs.LibraryContext = libCtx
@@ -1563,6 +1570,7 @@ func TestProcess_RejectsExpressionTargetInAnotherNamespace(t *testing.T) {
 // resource.Get/List/Post result verbatim to compile at all, so the fetch target is registered
 // under the fake context provider and returned via resource.Get.
 func TestProcess_RejectsExpressionTargetClusterScoped(t *testing.T) {
+	setNamespacedPoliciesEnabled(t, true)
 	oldLibCtx := libs.LibraryContext
 	libCtx := libs.NewFakeContextProvider()
 	libs.LibraryContext = libCtx
@@ -1650,6 +1658,7 @@ func TestProcess_RejectsExpressionTargetClusterScoped(t *testing.T) {
 // independently confirm the mutation didn't redirect itself to a different object before calling
 // UpdateResource.
 func TestProcess_RejectsMutationThatRedirectsTargetIdentity(t *testing.T) {
+	setNamespacedPoliciesEnabled(t, true)
 	scheme := runtime.NewScheme()
 	scheme.AddKnownTypeWithName(schema.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"}, &unstructured.Unstructured{})
 	scheme.AddKnownTypeWithName(schema.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMapList"}, &unstructured.UnstructuredList{})
@@ -1762,4 +1771,40 @@ func (m *mockUpdateTrackingClient) UpdateResource(ctx context.Context, apiVersio
 		return m.updateResource(ctx, apiVersion, kind, namespace, obj, dryRun, subresources...)
 	}
 	return m.Interface.UpdateResource(ctx, apiVersion, kind, namespace, obj, dryRun, subresources...)
+}
+
+// TestProcess_LegacyBareNameNamespacedPolicyRetiredWhenDisabled verifies that a legacy bare-name
+// UR that resolves to a NamespacedMutatingPolicy completes instead of staying Pending while
+// namespaced policies are disabled.
+func TestProcess_LegacyBareNameNamespacedPolicyRetiredWhenDisabled(t *testing.T) {
+	setNamespacedPoliciesEnabled(t, false)
+
+	nmpol := &policiesv1beta1.NamespacedMutatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "my-nmpol", Namespace: "my-ns"}}
+	sc := &fakeStatusControl{}
+	p := NewProcessor(
+		dclient.NewEmptyFakeClient(),
+		fake.NewSimpleClientset(nmpol),
+		&fakeEngine{},
+		meta.NewDefaultRESTMapper(nil),
+		&libs.FakeContextProvider{},
+		sc,
+		event.NewFake(),
+		nil,
+	)
+	ur := &kyvernov2.UpdateRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "ur-legacy", Namespace: "kyverno"},
+		Spec: kyvernov2.UpdateRequestSpec{
+			Policy:  "my-nmpol",
+			Context: kyvernov2.UpdateRequestSpecContext{AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{AdmissionRequest: &admissionv1.AdmissionRequest{Namespace: "my-ns"}}},
+		},
+	}
+	require.NoError(t, p.Process(ur))
+	assert.True(t, sc.successCalled)
+	assert.False(t, sc.failedCalled)
+}
+
+func setNamespacedPoliciesEnabled(t *testing.T, enabled bool) {
+	t.Helper()
+	require.NoError(t, toggle.EnableNamespacedPolicies.Parse(fmt.Sprint(enabled)))
+	t.Cleanup(func() { _ = toggle.EnableNamespacedPolicies.Parse("") })
 }
