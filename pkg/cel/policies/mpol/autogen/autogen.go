@@ -57,13 +57,9 @@ func generateRuleForControllers(spec *policiesv1beta1.MutatingPolicySpec, config
 		if config == nil {
 			continue
 		}
-		// A name ConfigsMap does not already map is only on the built-in path
-		// because ResolveMutatingConfig remapped its explicit canonical form
-		// (e.g. "deployments.v1.apps") to that built-in config.
-		remapped := autogen.ConfigsMap[name] == nil
 		generated := spec.DeepCopy()
 		if config.ReplacementsRef != autogen.ExtractionReplacementsRef {
-			if reason, ok := convertPodToTemplate(generated, config.ReplacementsRef, remapped); !ok {
+			if reason, ok := convertPodToTemplate(generated, config.ReplacementsRef); !ok {
 				// Not every mutation can be rewritten to the pod template
 				// safely, and convertPodToTemplate rewrites variables and match
 				// conditions in place before it reaches the mutation it cannot
@@ -127,25 +123,19 @@ func generateRuleForControllers(spec *policiesv1beta1.MutatingPolicySpec, config
 // is no constructor to wrap. Variables are rewritten per consumer, see
 // convertVariables.
 //
-// remappedToBuiltIn reports that the target is on the built-in path only through
-// ResolveMutatingConfig's explicit canonical form remapping. JSONPatch path and
-// from pointers are not rewritten for the pod template yet, so such a target
-// must stay in extraction mode: a Pod patch to /metadata/labels/checked would
-// otherwise label the workload itself. A name that was already built-in keeps
-// its existing JSONPatch behaviour, which this change does not alter.
-//
 // A false result is all-or-nothing: the caller discards the spec this function
 // rewrote, so a target is either fully converted or falls back to extraction
 // mode with its original spec intact. The returned reason explains the
 // fallback and is empty on success.
-func convertPodToTemplate(spec *policiesv1beta1.MutatingPolicySpec, config string, remappedToBuiltIn bool) (string, bool) {
+func convertPodToTemplate(spec *policiesv1beta1.MutatingPolicySpec, config string) (string, bool) {
 	for i := range spec.MatchConditions {
 		if spec.MatchConditions[i].Expression != "" {
 			spec.MatchConditions[i].Expression = string(autogen.ApplyMutatingCEL([]byte(spec.MatchConditions[i].Expression), config))
 		}
 	}
 
-	// A JSONPatch keeps patching the workload itself, so its value keeps the
+	// A JSONPatch reaches the pod template through its pointers, which
+	// ApplyMutatingJSONPatchCEL moves at evaluation time, so its value keeps the
 	// constructor types its author wrote. Only a converted ApplyConfiguration
 	// mutation is nested under the template.
 	var jsonPatchExpressions, templateExpressions []string
@@ -153,10 +143,8 @@ func convertPodToTemplate(spec *policiesv1beta1.MutatingPolicySpec, config strin
 	for i := range spec.Mutations {
 		mutation := &spec.Mutations[i]
 		if mutation.JSONPatch != nil {
-			if remappedToBuiltIn {
-				return "JSONPatch pointers are not rewritten for the pod template", false
-			}
 			jsonPatchExpressions = append(jsonPatchExpressions, mutation.JSONPatch.Expression)
+			mutation.JSONPatch.Expression = string(autogen.ApplyMutatingJSONPatchCEL([]byte(mutation.JSONPatch.Expression), config))
 			continue
 		}
 		if mutation.ApplyConfiguration != nil && mutation.ApplyConfiguration.Expression != "" {

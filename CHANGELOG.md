@@ -1,5 +1,6 @@
 ## Unreleased
 
+- fix(mpol): autogen moves JSONPatch mutations to the pod template, so a Pod JSONPatch rule no longer errors on Deployments, Jobs and CronJobs or patches the workload itself (#18518)
 - fix(policy): scope background lists of namespaced triggers for generating and mutating policies to the policy namespace, while retaining matches for the policy's own Namespace (#18841)
 <!-- coderabbit-ai-generated:v1 -->
 
@@ -11,6 +12,7 @@
 
 ### Note
 
+- Changed MutatingPolicy autogen so a Pod JSONPatch rule patches the generated workload's pod template. `/spec` and `/metadata` pointers move under the template, except `/metadata/name` and `/metadata/namespace`, and a pointer already under `/spec/template` or `/spec/jobTemplate` is left as written. A controller named in its explicit form, such as `deployments.v1.apps`, now gets the same rule instead of being skipped.
 - Changed `--exceptionNamespace` so that leaving it unset now accepts no `PolicyException` resources, instead of behaving like `*`. Set it to a concrete namespace to keep exceptions working; `*` also works, but under `*` a namespaced policy only accepts exceptions filed in its own namespace, not from an arbitrary shared namespace.
 - Breaking: a `policies.kyverno.io` `PolicyException` that references a `Namespaced*Policy` kind must now set `spec.namespaces` to include the policy's namespace. Admission rejects such an exception without it, and existing ones without it stop applying. Cluster-scoped policy references ignore the field. Upgrade the CRDs before the controllers: an old CRD prunes `spec.namespaces`.
 

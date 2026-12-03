@@ -603,7 +603,7 @@ func TestEvaluateAutogenDescendantMetadataConstructor(t *testing.T) {
 // applies the rule autogen generates for a bare built-in Deployment whose
 // mutations are a JSONPatch followed by a no-op ApplyConfiguration. The no-op
 // must not push the target into extraction mode, where the engine skips
-// mutations: the JSONPatch has to keep labelling the Deployment.
+// mutations: the JSONPatch has to keep labelling the pod template.
 func TestEvaluateAutogenKeepsJSONPatchBesideNoOpApplyConfiguration(t *testing.T) {
 	ctx := context.TODO()
 	jsonPatch := `[JSONPatch{op: "add", path: "/metadata/labels/checked", value: "true"}]`
@@ -688,8 +688,10 @@ func TestEvaluateAutogenKeepsJSONPatchBesideNoOpApplyConfiguration(t *testing.T)
 					},
 					"spec": map[string]any{
 						"template": map[string]any{
-							"metadata": map[string]any{},
-							"spec":     map[string]any{"containers": []any{}},
+							"metadata": map[string]any{
+								"labels": map[string]any{"app": "nginx"},
+							},
+							"spec": map[string]any{"containers": []any{}},
 						},
 					},
 				}},
@@ -701,13 +703,14 @@ func TestEvaluateAutogenKeepsJSONPatchBesideNoOpApplyConfiguration(t *testing.T)
 
 			patched := res.PatchedResource
 			require.NotNil(t, patched)
-			labels, found, err := unstructured.NestedStringMap(patched.Object, "metadata", "labels")
+			templateLabels, found, err := unstructured.NestedStringMap(patched.Object, "spec", "template", "metadata", "labels")
 			require.NoError(t, err)
-			require.True(t, found, "expected the Deployment labels to be patched: %v", patched.Object)
-			assert.Equal(t, "true", labels["checked"])
+			require.True(t, found, "expected the pod template labels to be patched: %v", patched.Object)
+			assert.Equal(t, map[string]string{"app": "nginx", "checked": "true"}, templateLabels)
 
-			_, templateLabels, _ := unstructured.NestedStringMap(patched.Object, "spec", "template", "metadata", "labels")
-			assert.False(t, templateLabels, "the no-op ApplyConfiguration must not patch the pod template")
+			labels, _, err := unstructured.NestedStringMap(patched.Object, "metadata", "labels")
+			require.NoError(t, err)
+			assert.Equal(t, map[string]string{"app": "nginx"}, labels, "the Deployment's own labels must stay as they were")
 		})
 	}
 }
@@ -764,8 +767,10 @@ func autogenDeploymentAttributes() *typedAttributes {
 			},
 			"spec": map[string]any{
 				"template": map[string]any{
-					"metadata": map[string]any{},
-					"spec":     map[string]any{"containers": []any{}},
+					"metadata": map[string]any{
+						"labels": map[string]any{"app": "nginx"},
+					},
+					"spec": map[string]any{"containers": []any{}},
 				},
 			},
 		}},
@@ -788,10 +793,11 @@ func evaluateAutogenRule(t *testing.T, rule v1beta1.MutatingPolicyAutogen) *Eval
 }
 
 // TestEvaluateAutogenJSONPatchVariableConstructorTypes covers a JSONPatch-only
-// policy that builds its value from a constructor variable. The patch is applied
-// to the workload itself, so the variable keeps the constructor type names the
-// author wrote: qualifying them for the pod template makes the compiler's
-// type-path check reject a patch that was valid.
+// policy that builds its value from a constructor variable. The patch reaches
+// the pod template through its pointer, not by nesting its value, so the
+// variable keeps the constructor type names the author wrote: qualifying them
+// for the pod template makes the compiler's type-path check reject a patch that
+// was valid.
 func TestEvaluateAutogenJSONPatchVariableConstructorTypes(t *testing.T) {
 	expression := `Object{metadata: Object.metadata{labels: {'team': 'dev'}}}`
 	for _, reference := range []string{
@@ -818,9 +824,9 @@ func TestEvaluateAutogenJSONPatchVariableConstructorTypes(t *testing.T) {
 			res := evaluateAutogenRule(t, rule)
 			require.NoError(t, res.Error)
 			require.NotNil(t, res.PatchedResource)
-			labels, found, err := unstructured.NestedMap(res.PatchedResource.Object, "metadata", "labels")
+			labels, found, err := unstructured.NestedMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
 			require.NoError(t, err)
-			require.True(t, found, "expected the JSONPatch value to be applied: %v", res.PatchedResource.Object)
+			require.True(t, found, "expected the JSONPatch value to be applied to the pod template: %v", res.PatchedResource.Object)
 			assert.Equal(t, map[string]any{
 				"metadata": map[string]any{"labels": map[string]any{"team": "dev"}},
 			}, labels)
@@ -900,12 +906,12 @@ func TestEvaluateAutogenSharedVariableServesBothConsumers(t *testing.T) {
 	require.NoError(t, res.Error)
 	require.NotNil(t, res.PatchedResource)
 	// The JSONPatch applied the object the pod-shaped variable built.
-	patchedLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "metadata", "labels", "metadata", "labels")
+	patchedLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels", "metadata", "labels")
 	require.NoError(t, err)
 	require.True(t, found, "expected the JSONPatch to apply its value: %v", res.PatchedResource.Object)
 	assert.Equal(t, "dev", patchedLabels["team"])
 	// The converted mutation applied the template-qualified copy.
-	templateLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
+	templateLabels, found, err := unstructured.NestedMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
 	require.NoError(t, err)
 	require.True(t, found, "expected the pod template labels to be patched: %v", res.PatchedResource.Object)
 	assert.Equal(t, "dev", templateLabels["team"])
@@ -995,11 +1001,11 @@ func TestEvaluateAutogenOptionalSelectorSharedVariable(t *testing.T) {
 	res := evaluateAutogenRule(t, rule)
 	require.NoError(t, res.Error)
 	require.NotNil(t, res.PatchedResource)
-	patchedLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "metadata", "labels", "metadata", "labels")
+	patchedLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels", "metadata", "labels")
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.Equal(t, "dev", patchedLabels["team"])
-	templateLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
+	templateLabels, found, err := unstructured.NestedMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.Equal(t, "dev", templateLabels["team"])
@@ -1033,11 +1039,11 @@ func TestEvaluateAutogenSharedDependencyChain(t *testing.T) {
 	res := evaluateAutogenRule(t, rule)
 	require.NoError(t, res.Error)
 	require.NotNil(t, res.PatchedResource)
-	patchedLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "metadata", "labels", "metadata", "labels")
+	patchedLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels", "metadata", "labels")
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.Equal(t, "dev", patchedLabels["team"])
-	templateLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
+	templateLabels, found, err := unstructured.NestedMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.Equal(t, "dev", templateLabels["team"])
@@ -1070,11 +1076,11 @@ func TestEvaluateAutogenChainedVariableDeclarationOrder(t *testing.T) {
 	res := evaluateAutogenRule(t, rule)
 	require.NoError(t, res.Error)
 	require.NotNil(t, res.PatchedResource)
-	patchedLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "metadata", "labels", "metadata", "labels")
+	patchedLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels", "metadata", "labels")
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.Equal(t, "dev", patchedLabels["team"])
-	templateLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
+	templateLabels, found, err := unstructured.NestedMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.Equal(t, "dev", templateLabels["team"])
@@ -1105,7 +1111,7 @@ func TestEvaluateAutogenIndirectVariableAccess(t *testing.T) {
 
 		res := evaluateAutogenRule(t, rule)
 		require.NoError(t, res.Error)
-		patchedLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "metadata", "labels", "metadata", "labels")
+		patchedLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels", "metadata", "labels")
 		require.NoError(t, err)
 		require.True(t, found)
 		assert.Equal(t, "dev", patchedLabels["team"])
@@ -1134,11 +1140,11 @@ func TestEvaluateAutogenIndirectVariableAccess(t *testing.T) {
 		rule := autogenDeploymentRule(t, policy)
 		res := evaluateAutogenRule(t, rule)
 		require.NoError(t, res.Error)
-		patchedLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "metadata", "labels", "metadata", "labels")
+		patchedLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels", "metadata", "labels")
 		require.NoError(t, err)
 		require.True(t, found)
 		assert.Equal(t, "dev", patchedLabels["team"])
-		templateLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
+		templateLabels, found, err := unstructured.NestedMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
 		require.NoError(t, err)
 		require.True(t, found)
 		assert.Equal(t, "dev", templateLabels["team"])
@@ -1167,11 +1173,11 @@ func TestEvaluateAutogenIndirectVariableAccess(t *testing.T) {
 		rule := autogenDeploymentRule(t, policy)
 		res := evaluateAutogenRule(t, rule)
 		require.NoError(t, res.Error)
-		patchedLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "metadata", "labels", "metadata", "labels")
+		patchedLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels", "metadata", "labels")
 		require.NoError(t, err)
 		require.True(t, found)
 		assert.Equal(t, "dev", patchedLabels["team"])
-		templateLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
+		templateLabels, found, err := unstructured.NestedMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
 		require.NoError(t, err)
 		require.True(t, found)
 		assert.Equal(t, "dev", templateLabels["team"])
@@ -1200,11 +1206,11 @@ func TestEvaluateAutogenIndirectVariableAccess(t *testing.T) {
 		rule := autogenDeploymentRule(t, policy)
 		res := evaluateAutogenRule(t, rule)
 		require.NoError(t, res.Error)
-		patchedLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "metadata", "labels", "metadata", "labels")
+		patchedLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels", "metadata", "labels")
 		require.NoError(t, err)
 		require.True(t, found)
 		assert.Equal(t, "dev", patchedLabels["team"])
-		templateLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
+		templateLabels, found, err := unstructured.NestedMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
 		require.NoError(t, err)
 		require.True(t, found)
 		assert.Equal(t, "dev", templateLabels["team"])
@@ -1238,11 +1244,11 @@ func TestEvaluateAutogenScopedVariablesComprehension(t *testing.T) {
 	rule := autogenDeploymentRule(t, policy)
 	res := evaluateAutogenRule(t, rule)
 	require.NoError(t, res.Error)
-	localVal, found, err := unstructured.NestedString(res.PatchedResource.Object, "metadata", "labels", "local")
+	localVal, found, err := unstructured.NestedString(res.PatchedResource.Object, "spec", "template", "metadata", "labels", "local")
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.Equal(t, "local-ok", localVal)
-	templateLabels, found, err := unstructured.NestedStringMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
+	templateLabels, found, err := unstructured.NestedMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.Equal(t, "dev", templateLabels["team"])
@@ -1293,7 +1299,7 @@ func TestEvaluateAutogenSharedLeafReadEvaluatesOnce(t *testing.T) {
 	res := evaluateAutogenRule(t, rule)
 	require.NoError(t, res.Error)
 	assert.Equal(t, int32(1), posts.Load())
-	label, _, err := unstructured.NestedString(res.PatchedResource.Object, "metadata", "labels", "team")
+	label, _, err := unstructured.NestedString(res.PatchedResource.Object, "spec", "template", "metadata", "labels", "team")
 	require.NoError(t, err)
 	selector, _, err := unstructured.NestedString(res.PatchedResource.Object, "spec", "template", "spec", "nodeSelector", "team")
 	require.NoError(t, err)
@@ -1329,7 +1335,7 @@ func TestEvaluateAutogenLabelsKeyHoldingConstructor(t *testing.T) {
 
 	res := evaluateAutogenRule(t, rule)
 	require.NoError(t, res.Error)
-	labels, _, err := unstructured.NestedStringMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
+	labels, _, err := unstructured.NestedMap(res.PatchedResource.Object, "spec", "template", "metadata", "labels")
 	require.NoError(t, err)
 	assert.Equal(t, "dev", labels["team"])
 }
