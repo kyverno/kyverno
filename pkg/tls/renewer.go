@@ -27,7 +27,14 @@ const (
 	// TLSValidityDuration is the valid duration for TLS certificates
 	TLSValidityDuration = 150 * 24 * time.Hour
 	rootCAKey           = "rootCA.crt"
+	// keyMigrationAnnotation is set on the CA secret to the start time of the process that last added a
+	// CA for a different key algorithm
+	keyMigrationAnnotation = "cert.kyverno.io/key-migrated-by-process-started-at"
 )
+
+// shortcut: a replica of the old setting that restarts mid-rollout counts as newer and can migrate back
+// once. Use the pod template revision if that ever matters
+var processStartedAt = time.Now()
 
 type CertValidator interface {
 	// ValidateCert checks the certificates validity
@@ -66,6 +73,9 @@ type certRenewer struct {
 	caSecret     string
 	pairSecret   string
 	keyAlgorithm KeyAlgorithm
+
+	// startedAt orders replicas that disagree on keyAlgorithm
+	startedAt time.Time
 
 	// caPublished, if set, holds back the move to a new CA key until the clients have the new CA
 	caPublished CAPublishedFunc
@@ -109,6 +119,7 @@ func NewCertRenewer(
 		caSecret:            caSecret,
 		pairSecret:          pairSecret,
 		keyAlgorithm:        keyAlgorithm,
+		startedAt:           processStartedAt,
 	}
 }
 
@@ -175,10 +186,9 @@ func (c *certRenewer) migrateCAKey(ctx context.Context, secret *corev1.Secret, k
 	}
 	now := time.Now()
 	certs = removeExpiredCertificates(now, certs...)
-	// going back to an algorithm the bundle already holds is what replicas with different settings do
-	// during a rollout, as every metrics replica runs a renewer on the same secrets. Waiting two
-	// intervals lets the serving certificate move over first and stops the bundle growing on every run
-	if hasKeyAlgorithm(certs, c.keyAlgorithm) && now.Before(certs[len(certs)-1].NotBefore.Add(certBackdate+2*c.certRenewalInterval)) {
+	// every metrics replica runs a renewer on the same secrets, so during a rollout replicas disagree.
+	// A process older than the one that last migrated has the outdated setting and must not undo it
+	if migratedBy, err := time.Parse(time.RFC3339Nano, secret.Annotations[keyMigrationAnnotation]); err == nil && !c.startedAt.After(migratedBy) {
 		return nil
 	}
 	// the serving certificate has to stay verifiable while the new CA propagates. If it would not,
@@ -191,7 +201,8 @@ func (c *certRenewer) migrateCAKey(ctx context.Context, secret *corev1.Secret, k
 	if err != nil {
 		return fmt.Errorf("failed to generate CA (%w)", err)
 	}
-	if err := c.writeCASecret(ctx, caKey, append(certs, caCert)...); err != nil {
+	annotations := map[string]string{keyMigrationAnnotation: c.startedAt.UTC().Format(time.RFC3339Nano)}
+	if err := c.writeSecret(ctx, c.caSecret, caKey, annotations, append(certs, caCert)...); err != nil {
 		return fmt.Errorf("failed to write CA (%w)", err)
 	}
 	return nil
@@ -316,7 +327,7 @@ func (c *certRenewer) decodeTLSSecret(ctx context.Context) (*corev1.Secret, cryp
 	}
 }
 
-func (c *certRenewer) writeSecret(ctx context.Context, name string, key crypto.PrivateKey, certs ...*x509.Certificate) error {
+func (c *certRenewer) writeSecret(ctx context.Context, name string, key crypto.PrivateKey, annotations map[string]string, certs ...*x509.Certificate) error {
 	secret, err := c.getSecret(ctx, name)
 	if err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("failed to get CA secret (%w)", err)
@@ -334,6 +345,9 @@ func (c *certRenewer) writeSecret(ctx context.Context, name string, key crypto.P
 		}
 	}
 	secret.Type = corev1.SecretTypeTLS
+	for k, v := range annotations {
+		metav1.SetMetaDataAnnotation(&secret.ObjectMeta, k, v)
+	}
 	keyPem, err := privateKeyToPem(key)
 	if err != nil {
 		return fmt.Errorf("failed to encode private key (%w)", err)
@@ -356,10 +370,10 @@ func (c *certRenewer) writeSecret(ctx context.Context, name string, key crypto.P
 
 // writeCASecret stores the CA cert in secret
 func (c *certRenewer) writeCASecret(ctx context.Context, key crypto.PrivateKey, certs ...*x509.Certificate) error {
-	return c.writeSecret(ctx, c.caSecret, key, certs...)
+	return c.writeSecret(ctx, c.caSecret, key, nil, certs...)
 }
 
 // writeTLSSecret Writes the pair of TLS certificate and key to the specified secret.
 func (c *certRenewer) writeTLSSecret(ctx context.Context, key crypto.PrivateKey, cert *x509.Certificate) error {
-	return c.writeSecret(ctx, c.pairSecret, key, cert)
+	return c.writeSecret(ctx, c.pairSecret, key, nil, cert)
 }

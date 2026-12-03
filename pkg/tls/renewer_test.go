@@ -249,39 +249,35 @@ func TestCertRenewerKeyAlgorithmChangeReverted(t *testing.T) {
 	_, renewer := existingInstall(t, RSA, 365*day, 365*day)
 	renew(t, renewer(ECDSA, 15*day, CertRenewalInterval))
 
-	// changed back before the serving certificate moved over: RSA is still in the bundle, so wait
+	// changed back before the serving certificate moved over, by a process started after the first change
 	reverted := renewer(RSA, 15*day, CertRenewalInterval)
+	reverted.startedAt = reverted.startedAt.Add(time.Minute)
 	before, after := renew(t, reverted)
-	assert.Equal(t, before, after)
-
-	// once the ECDSA CA has propagated the serving certificate moves to it, and only later is RSA added back
-	ageNewestCA(t, reverted, CertRenewalInterval+time.Minute)
-	_, after = renew(t, reverted)
-	assert.Equal(t, ECDSA, after.caAlgorithm)
-	assertMovedOver(t, after, RSA) // an RSA serving key, signed by the ECDSA CA
-
-	ageNewestCA(t, reverted, 2*CertRenewalInterval+time.Minute)
-	before, after = renew(t, reverted)
-	assert.Equal(t, RSA, after.caAlgorithm)
-	require.Len(t, after.bundle, len(before.bundle)+1)
+	assertMigrated(t, before, after, RSA)
 
 	_, after = renew(t, renewer(RSA, 15*day, elapsed))
 	assertMovedOver(t, after, RSA)
 }
 
-// every metrics replica runs a renewer on the same secrets, so during a rollout two settings take turns
+// every metrics replica runs a renewer on the same secrets, so replicas disagree during a rollout
 func TestCertRenewerKeyAlgorithmChangeReplicasDisagree(t *testing.T) {
 	t.Parallel()
 	_, renewer := existingInstall(t, RSA, 365*day, 365*day)
 	oldReplica := renewer(RSA, 15*day, CertRenewalInterval)
 	newReplica := renewer(ECDSA, 15*day, CertRenewalInterval)
+	newReplica.startedAt = oldReplica.startedAt.Add(time.Minute)
+
+	renew(t, newReplica)
+	// however long the rollout stalls, the older replica never migrates back
 	for range 5 {
-		renew(t, newReplica)
+		ageNewestCA(t, newReplica, 3*CertRenewalInterval)
 		renew(t, oldReplica)
+		renew(t, newReplica)
+		state := readState(t, newReplica)
+		assert.Len(t, state.bundle, 2)
+		assert.Equal(t, ECDSA, state.caAlgorithm)
+		assertMovedOver(t, state, state.leafAlgorithm)
 	}
-	state := readState(t, newReplica)
-	assert.Len(t, state.bundle, 2)
-	assert.Equal(t, ECDSA, state.caAlgorithm)
 }
 
 func TestCertRenewerKeyAlgorithmChangeWaitsForPublishedCA(t *testing.T) {
