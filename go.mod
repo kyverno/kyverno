@@ -35,7 +35,7 @@ require (
 	github.com/julienschmidt/httprouter v1.3.0
 	github.com/kataras/tablewriter v0.0.0-20180708051242-e063d29b7c23
 	github.com/klauspost/compress v1.20.3
-	github.com/kyverno/api v0.0.1-alpha.5
+	github.com/kyverno/api v0.0.1-alpha.6
 	github.com/kyverno/go-jmespath v0.4.1-0.20231124160150-95e59c162877
 	github.com/kyverno/kyverno-authz v0.4.1-0.20260701230957-9101a3ffd44f
 	github.com/kyverno/pkg/ext v0.0.0-20250303002756-48769d003e55
@@ -380,5 +380,3 @@ require (
 )
 
 replace k8s.io/pod-security-admission => github.com/kyverno/pod-security-admission v0.0.0-20251031094455-46f20778634f
-
-replace github.com/kyverno/api => github.com/aditip149209/api v0.0.0-20261004022431-748cf374f575
