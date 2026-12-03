@@ -310,6 +310,64 @@ func TestHandleValidating_ExtractionMode_ExceptionsMatchTheWorkload(t *testing.T
 	}
 }
 
+// On a DELETE the workload only exists as oldObject, so that is what its exceptions see, and
+// request is the workload's DELETE request.
+func TestHandleValidating_ExtractionMode_ExceptionsMatchTheDeletedWorkload(t *testing.T) {
+	policy := buildExtractionModeRequestPolicy()
+	policy.Spec.MatchConstraints.ResourceRules[0].Operations = []admissionregistrationv1.OperationType{admissionregistrationv1.Delete}
+	policy.Spec.Validations = []admissionregistrationv1.Validation{
+		{Expression: "oldObject.spec.containers.all(c, !c.image.endsWith(':latest'))"},
+	}
+	polex := &policiesv1beta1.PolicyException{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "polex"},
+		Spec: policiesv1beta1.PolicyExceptionSpec{
+			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: policy.GetName(), Kind: "ImageValidatingPolicy"}},
+			MatchConditions: []admissionregistrationv1.MatchCondition{{
+				Name:       "exempt",
+				Expression: "object == null && oldObject.metadata.name == 'legacy-app' && request.operation == 'DELETE'",
+			}},
+		},
+	}
+	provider, err := NewProvider(iveval.NewCompiler(nil), []policiesv1beta1.ImageValidatingPolicyLike{policy}, []*policiesv1beta1.PolicyException{polex}, engine.ExceptionScopeAll)
+	require.NoError(t, err)
+	eng := NewEngine(provider, nsResolver, matching.NewMatcher(), nil, nil, config.NewDefaultConfiguration(false)).(*engineImpl)
+	eng.newImageContext = func() (imagedataloader.ImageContext, error) {
+		return fakeImageContext{}, nil
+	}
+
+	for name, want := range map[string]engineapi.RuleStatus{
+		"legacy-app": engineapi.RuleStatusSkip,
+		// only the deleted template claims the exempt name
+		"attacker": engineapi.RuleStatusFail,
+	} {
+		t.Run(name, func(t *testing.T) {
+			obj := jobSetWithImage("bash:latest")
+			obj.Object["metadata"] = map[string]any{"name": name, "namespace": "default"}
+			replicatedJob := obj.Object["spec"].(map[string]any)["replicatedJobs"].([]any)[0].(map[string]any)
+			podTemplate := replicatedJob["template"].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)
+			podTemplate["metadata"] = map[string]any{"name": "legacy-app"}
+			raw, err := obj.MarshalJSON()
+			require.NoError(t, err)
+			req := engine.EngineRequest{
+				Request: v1.AdmissionRequest{
+					Operation:       v1.Delete,
+					Kind:            metav1.GroupVersionKind{Group: "jobset.x-k8s.io", Version: "v1alpha2", Kind: "JobSet"},
+					Resource:        metav1.GroupVersionResource{Group: "jobset.x-k8s.io", Version: "v1alpha2", Resource: "jobsets"},
+					RequestResource: &metav1.GroupVersionResource{Group: "jobset.x-k8s.io", Version: "v1alpha2", Resource: "jobsets"},
+					Namespace:       "default",
+					Name:            name,
+					OldObject:       apiruntime.RawExtension{Raw: raw},
+				},
+			}
+			resp, err := eng.HandleValidating(context.Background(), req, nil)
+			require.NoError(t, err)
+			require.Len(t, resp.Policies, 1)
+			rule := resp.Policies[0].Result
+			assert.Equal(t, want, rule.Status(), "message: %s", rule.Message())
+		})
+	}
+}
+
 // jobSetWithNTemplates builds a JobSet with n independent replicatedJobs
 // entries, each containing exactly one pod template -- so
 // extract.ExtractPodTemplates(obj) finds exactly n templates.

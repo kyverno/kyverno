@@ -480,6 +480,7 @@ func TestHandle_ExtractionMode_ExceptionsMatchTheWorkload(t *testing.T) {
 	tests := []struct {
 		name             string
 		exception        string
+		validation       string
 		workloadName     string
 		labels           map[string]any
 		templateMetadata map[string]any
@@ -513,6 +514,20 @@ func TestHandle_ExtractionMode_ExceptionsMatchTheWorkload(t *testing.T) {
 		exception:    "object.spec.containers.exists(c, c.name == 'worker')",
 		workloadName: "app",
 		want:         engineapi.RuleStatusSkip,
+	}, {
+		name:             "a template cannot satisfy a compensating control",
+		exception:        "true",
+		validation:       byName,
+		workloadName:     "attacker",
+		templateMetadata: map[string]any{"name": "legacy-app"},
+		want:             engineapi.RuleStatusFail,
+	}, {
+		name:             "a compensating control checks the workload's own name",
+		exception:        "true",
+		validation:       byName,
+		workloadName:     "legacy-app",
+		templateMetadata: map[string]any{"name": "something-else"},
+		want:             engineapi.RuleStatusSkip,
 	}}
 	for _, tt := range tests {
 		for _, kind := range []string{"Deployment", "JobSet"} {
@@ -521,6 +536,9 @@ func TestHandle_ExtractionMode_ExceptionsMatchTheWorkload(t *testing.T) {
 				policy.Spec.AutogenConfiguration.PodControllers.Controllers = []string{"deployments", "jobsets.v1alpha2.jobset.x-k8s.io"}
 				polex := buildException("default", "polex", policy.GetName())
 				polex.Spec.MatchConditions = []admissionregistrationv1.MatchCondition{{Name: "exempt", Expression: tt.exception}}
+				if tt.validation != "" {
+					polex.Spec.Validations = []admissionregistrationv1.Validation{{Expression: tt.validation}}
+				}
 				provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, []*policiesv1beta1.PolicyException{polex}, celengine.ExceptionScopeAll)
 				require.NoError(t, err)
 				eng := NewEngine(provider, func(string) *corev1.Namespace { return nil }, matching.NewMatcher())
