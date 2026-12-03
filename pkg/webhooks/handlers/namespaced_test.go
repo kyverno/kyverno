@@ -35,6 +35,8 @@ func TestDecideNamespacedPolicyWrite(t *testing.T) {
 		enabled bool
 		request admissionv1.AdmissionRequest
 		deny    bool
+		// allowed means success without delegating to the inner handler
+		allowed bool
 	}{
 		{name: "enabled allows create", enabled: true, request: nsPolicyRequest(policiesGroup, "NamespacedValidatingPolicy", admissionv1.Create, "", spec)},
 		{name: "enabled allows spec update", enabled: true, request: nsPolicyRequest(policiesGroup, "NamespacedMutatingPolicy", admissionv1.Update, spec, specNew)},
@@ -44,8 +46,8 @@ func TestDecideNamespacedPolicyWrite(t *testing.T) {
 		{name: "disabled denies create nivpol", request: nsPolicyRequest(policiesGroup, "NamespacedImageValidatingPolicy", admissionv1.Create, "", spec), deny: true},
 		{name: "disabled denies create ndpol", request: nsPolicyRequest(policiesGroup, "NamespacedDeletingPolicy", admissionv1.Create, "", spec), deny: true},
 		{name: "disabled denies spec update", request: nsPolicyRequest(policiesGroup, "NamespacedValidatingPolicy", admissionv1.Update, spec, specNew), deny: true},
-		{name: "disabled allows metadata-only update", request: nsPolicyRequest(policiesGroup, "NamespacedValidatingPolicy", admissionv1.Update, spec, specLabel)},
-		{name: "disabled allows re-apply with reordered keys", request: nsPolicyRequest(policiesGroup, "NamespacedValidatingPolicy", admissionv1.Update, spec, specKeys)},
+		{name: "disabled allows metadata-only update", request: nsPolicyRequest(policiesGroup, "NamespacedValidatingPolicy", admissionv1.Update, spec, specLabel), allowed: true},
+		{name: "disabled allows re-apply with reordered keys", request: nsPolicyRequest(policiesGroup, "NamespacedValidatingPolicy", admissionv1.Update, spec, specKeys), allowed: true},
 		{name: "disabled denies update with undecodable old object", request: nsPolicyRequest(policiesGroup, "NamespacedValidatingPolicy", admissionv1.Update, "{", spec), deny: true},
 		{name: "disabled allows delete", request: nsPolicyRequest(policiesGroup, "NamespacedValidatingPolicy", admissionv1.Delete, spec, "")},
 		{name: "disabled ignores cluster-scoped kind", request: nsPolicyRequest(policiesGroup, "ValidatingPolicy", admissionv1.Create, "", spec)},
@@ -56,7 +58,8 @@ func TestDecideNamespacedPolicyWrite(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := decideNamespacedPolicyWrite(tt.request, tt.enabled)
+			allowed, err := decideNamespacedPolicyWrite(tt.request, tt.enabled)
+			assert.Equal(t, tt.allowed, allowed)
 			if tt.deny {
 				assert.Error(t, err)
 				assert.Contains(t, err.Error(), tt.request.Kind.Kind)
@@ -69,7 +72,7 @@ func TestDecideNamespacedPolicyWrite(t *testing.T) {
 }
 
 // TestWithNamespacedPolicyDenialChain checks the decorator short-circuits a denied request,
-// delegates an allowed one, and is never reached by subresource requests when chained inside
+// delegates a delete, answers an unchanged-spec update itself, and is never reached by subresource requests when chained inside
 // WithSubResourceFilter() as server.go does.
 func TestWithNamespacedPolicyDenialChain(t *testing.T) {
 	tests := []struct {
@@ -81,6 +84,7 @@ func TestWithNamespacedPolicyDenialChain(t *testing.T) {
 	}{
 		{name: "create denied without reaching inner", operation: admissionv1.Create, wantAllowed: false},
 		{name: "delete delegates to inner", operation: admissionv1.Delete, wantInner: true, wantAllowed: true},
+		{name: "unchanged-spec update is allowed without reaching inner", operation: admissionv1.Update, wantAllowed: true},
 		{name: "status subresource is answered by the subresource filter", subResource: "status", operation: admissionv1.Update, wantAllowed: true},
 	}
 	for _, tt := range tests {
