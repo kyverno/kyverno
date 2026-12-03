@@ -18,7 +18,7 @@ controller docs.
 - `jmesPath` removal schedule: removed from `kyverno.io/v2alpha1` in 1.21 (`expression` is required there);
   deprecated in 1.21 and still evaluated in `v2beta1` and `v2` (removal planned 1.22 for both at once, because
   `v2beta1` is the storage version; a maintainer-approved exception to the api-versioning notice windows).
-  `kyverno jp`, `pkg/engine/jmespath`, and `go-jmespath` leave in 1.22 too. The admission webhook warns on `jmesPath` for
+  `pkg/engine/jmespath` and `go-jmespath` leave in 1.22 too (`kyverno jp` was removed in 1.21). The admission webhook warns on `jmesPath` for
   `v2beta1`/`v2` writes, the controller emits a `DeprecatedFieldPresent` Warning Event per reconcile, and
   `kyverno_globalcontextentry_projection_language{language="jmespath"}` counts the remaining projections.
 - Projections re-evaluate on the refresh path, not at read time: `k8sresource` recomputes on every
