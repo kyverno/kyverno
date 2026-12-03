@@ -6,7 +6,9 @@ import (
 	"github.com/kyverno/kyverno/pkg/cel/autogen"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/stretchr/testify/assert"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	fakediscovery "k8s.io/client-go/discovery/fake"
 	clienttesting "k8s.io/client-go/testing"
 )
@@ -34,4 +36,12 @@ func TestInstallAutogenResolvers(t *testing.T) {
 			assert.Equal(t, autogen.ExtractionReplacementsRef, config.ReplacementsRef)
 		}
 	}
+
+	// a resource discovery cannot map stays unresolved
+	installAutogenResolvers(meta.NewDefaultRESTMapper(nil))
+
+	assert.Nil(t, autogen.ResolveConfig("jobsets"))
+	kind, ok := autogen.KindResolver(schema.GroupVersionResource{Group: "jobset.x-k8s.io", Version: "v1alpha2", Resource: "jobsets"})
+	assert.False(t, ok)
+	assert.Empty(t, kind)
 }
