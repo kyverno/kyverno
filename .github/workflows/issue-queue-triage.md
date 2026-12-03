@@ -23,9 +23,7 @@ tools:
     allowed-repos: public
 
 safe-outputs:
-  # Preview: a run reports what it would add and writes nothing. Delete this line and recompile to go live.
-  staged: true
-  # gh-aw's own issue reporters stay off in preview: a failure shows as a failed run, not an issue.
+  # gh-aw's own issue reporters stay off: a failure shows as a failed run, not an issue.
   report-failure-as-issue: false
   report-missing-tool:
     create-issue: false
@@ -80,7 +78,7 @@ safe-outputs:
             REPO = os.environ["GITHUB_REPOSITORY"]
             QUEUES = ["triage:critical-review", "triage:needs-repro", "triage:verify-closure",
                       "triage:scope-review", "triage:decision"]
-            EXEMPT = ["no-stale", "hold", "security", "release-critical", "release-high", "workflow-failure"]
+            EXEMPT = ["no-stale", "hold", "security", "release-critical", "release-high", "workflow-failure", "flaky-test"]
             staged = os.environ.get("GH_AW_SAFE_OUTPUTS_STAGED") == "true"
             with open(os.environ["FACTS_FILE"]) as f:
                 selected = {i["issue"] for i in json.load(f)}
@@ -167,7 +165,7 @@ jobs:
           OWNER, NAME = REPO.split("/")
           QUEUES = ["triage:critical-review", "triage:needs-repro", "triage:verify-closure",
                     "triage:scope-review", "triage:decision"]
-          EXEMPT = ["no-stale", "hold", "security", "release-critical", "release-high", "workflow-failure"]
+          EXEMPT = ["no-stale", "hold", "security", "release-critical", "release-high", "workflow-failure", "flaky-test"]
           LIMIT = 20
 
           def gh(*args, required=False):

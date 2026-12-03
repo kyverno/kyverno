@@ -69,10 +69,7 @@ func ApplyMutatingCEL(data []byte, config string) []byte {
 func QualifyMutatingMetadataType(data []byte, config string) []byte {
 	_, metaRepl := mutatingTemplatePaths(config)
 	root := []byte("Object")
-	return transformCEL(data, func(data []byte, i int) (int, []byte, bool) {
-		if !bytes.HasPrefix(data[i:], root) || !isValidBoundary(data, i) {
-			return 0, nil, false
-		}
+	return transformRoots(data, [][]byte{root}, func(data []byte, i int, root []byte) (int, []byte, bool) {
 		// CEL permits whitespace and comments around the dot, so go through the
 		// same selector scanner the rewrite paths use instead of matching the
 		// literal "Object.metadata". Optional traversal is not a type name.
@@ -166,11 +163,7 @@ func mutatingTemplatePaths(config string) (specRepl, metaRepl string) {
 // rewriteField replaces occurrences of `roots` + `fromField` with `roots` + `toField`.
 // It preserves protected metadata fields (.name, .namespace) and already rewritten spec paths (.template, .jobTemplate).
 func rewriteField(data []byte, roots [][]byte, fromField, toField string) []byte {
-	return transformCEL(data, func(data []byte, i int) (int, []byte, bool) {
-		root, ok := matchRoot(data, i, roots)
-		if !ok {
-			return 0, nil, false
-		}
+	return transformRoots(data, roots, func(data []byte, i int, root []byte) (int, []byte, bool) {
 		rest := data[i+len(root):]
 		selector, matched := scanFieldSelector(rest, fromField)
 		if !matched {
@@ -200,11 +193,7 @@ func rewriteField(data []byte, roots [][]byte, fromField, toField string) []byte
 //  1. metadata.labels and metadata.annotations -> spec.template.metadata.labels/annotations
 //  2. spec -> spec.template.spec
 func rewriteMutatingCEL(data []byte, roots [][]byte, specRepl, metaRepl string) []byte {
-	return transformCEL(data, func(data []byte, i int) (int, []byte, bool) {
-		root, ok := matchRoot(data, i, roots)
-		if !ok {
-			return 0, nil, false
-		}
+	return transformRoots(data, roots, func(data []byte, i int, root []byte) (int, []byte, bool) {
 		rest := data[i+len(root):]
 
 		// 1. Check for metadata.labels or metadata.annotations
@@ -393,15 +382,42 @@ func transformCEL(data []byte, transform func(data []byte, i int) (int, []byte, 
 	return buf.Bytes()
 }
 
+// transformRoots runs transformCEL and calls rewrite wherever one of roots starts
+// at a valid root boundary.
+func transformRoots(data []byte, roots [][]byte, rewrite func(data []byte, i int, root []byte) (int, []byte, bool)) []byte {
+	// rootDots has an entry for each dot in the code, true when it qualifies a name
+	// from the root, as in `.object`, rather than selects a field of a preceding
+	// operand. Each dot is classified when the single pass reaches it, so a root
+	// never rescans what precedes it.
+	rootDots := map[int]bool{}
+	// last is the latest code byte that is not whitespace. transformCEL skips
+	// comments and string contents, so a string is seen as its opening quote.
+	// prev is the code byte before last. Both skip comments, so a boundary check
+	// sees the real neighbouring tokens even across a comment.
+	last, prev := -1, -1
+	return transformCEL(data, func(data []byte, i int) (int, []byte, bool) {
+		if root, ok := matchRoot(data, i, roots, last, prev, rootDots); ok {
+			if advance, repl, ok := rewrite(data, i, root); ok {
+				prev, last = -1, i+advance-1
+				return advance, repl, true
+			}
+		}
+		if data[i] == '.' {
+			rootDots[i] = !endsOperand(data, last)
+		}
+		if !isWhitespaceByte(data[i]) {
+			prev, last = last, i
+		}
+		return 0, nil, false
+	})
+}
+
 // matchRoot checks whether data[i:] begins with one of roots at a valid root boundary.
-func matchRoot(data []byte, i int, roots [][]byte) ([]byte, bool) {
-	if !isValidBoundary(data, i) {
-		return nil, false
-	}
+func matchRoot(data []byte, i int, roots [][]byte, last, prev int, rootDots map[int]bool) ([]byte, bool) {
 	for _, root := range roots {
 		if bytes.HasPrefix(data[i:], root) {
 			after := i + len(root)
-			if after == len(data) || !isIdentifierByte(data[after]) {
+			if (after == len(data) || !isIdentifierByte(data[after])) && isValidBoundary(data, i, last, prev, rootDots) {
 				return root, true
 			}
 		}
@@ -587,8 +603,9 @@ func isAlreadyRewrittenSpec(rest []byte) bool {
 // isValidBoundary reports whether data[i:] starts at a valid CEL root boundary.
 // It ensures that `object` or `oldObject` is a standalone root and not a field selection
 // of a preceding expression (e.g. `foo.object` or `foo . object` or `foo .? object`),
-// while preserving sanctioned access via `request.object` and `request.?object`.
-func isValidBoundary(data []byte, i int) bool {
+// while preserving sanctioned access via `request.object` and `request.?object`
+// and the root-qualified `.object`.
+func isValidBoundary(data []byte, i, last, prev int, rootDots map[int]bool) bool {
 	if i == 0 {
 		return true
 	}
@@ -596,24 +613,16 @@ func isValidBoundary(data []byte, i int) bool {
 	if isIdentifierByte(data[i-1]) {
 		return false
 	}
-
-	// Skip any whitespace backwards to inspect the preceding operator token
-	k := i - 1
-	for k >= 0 && isWhitespaceByte(data[k]) {
-		k--
-	}
-	if k < 0 {
+	// last and prev are the code bytes before i, so a comment between a selector
+	// and its operand does not hide the operator
+	if last < 0 {
 		return true
 	}
 
 	// Check if preceded by optional traversal operator: "?" or ".?"
-	if data[k] == '?' {
-		m := k - 1
-		for m >= 0 && isWhitespaceByte(data[m]) {
-			m--
-		}
-		if m >= 0 && data[m] == '.' {
-			return isRequestPrefix(data, m)
+	if data[last] == '?' {
+		if prev >= 0 && data[prev] == '.' {
+			return isRequestPrefix(data, prev, rootDots)
 		}
 		// Standalone '?' is a ternary operator (e.g. `cond ? object.spec : other`),
 		// where `object` is a valid root operand.
@@ -621,8 +630,8 @@ func isValidBoundary(data []byte, i int) bool {
 	}
 
 	// Check if preceded by dot operator: "."
-	if data[k] == '.' {
-		return isRequestPrefix(data, k)
+	if data[last] == '.' {
+		return rootDots[last] || isRequestPrefix(data, last, rootDots)
 	}
 
 	return true
@@ -630,7 +639,7 @@ func isValidBoundary(data []byte, i int) bool {
 
 // isRequestPrefix reports whether the token immediately preceding the dot at dotIdx
 // is `request` at a valid boundary (e.g. `request.` or `foo && request .`).
-func isRequestPrefix(data []byte, dotIdx int) bool {
+func isRequestPrefix(data []byte, dotIdx int, rootDots map[int]bool) bool {
 	m := dotIdx - 1
 	for m >= 0 && isWhitespaceByte(data[m]) {
 		m--
@@ -642,12 +651,36 @@ func isRequestPrefix(data []byte, dotIdx int) bool {
 	if beforeRequest < 0 {
 		return true
 	}
-	return !isIdentifierByte(data[beforeRequest]) && data[beforeRequest] != '.'
+	if data[beforeRequest] == '.' {
+		return rootDots[beforeRequest]
+	}
+	return !isIdentifierByte(data[beforeRequest])
+}
+
+// endsOperand reports whether the code byte at last ends an operand, so that a
+// dot following it selects a field. A negative last means no code precedes.
+func endsOperand(data []byte, last int) bool {
+	if last < 0 {
+		return false
+	}
+	switch data[last] {
+	case ')', ']', '}', '"', '\'', '`', '.':
+		return true
+	}
+	if !isIdentifierByte(data[last]) {
+		return false
+	}
+	// `in` is the only operator spelled like an identifier
+	start := last
+	for start > 0 && isIdentifierByte(data[start-1]) {
+		start--
+	}
+	return string(data[start:last+1]) != "in" || (start > 0 && data[start-1] == '.')
 }
 
 // isWhitespaceByte reports whether b is an ASCII whitespace character permitted in CEL syntax.
 func isWhitespaceByte(b byte) bool {
-	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '\f'
 }
 
 // isIdentifierByte reports whether b can be part of a CEL identifier segment.
@@ -746,10 +779,7 @@ func constructorFreeAt(expr ast.Expr, path []string) bool {
 func scanVariableSelectorsFallback(data []byte) []string {
 	var names []string
 	root := []byte("variables")
-	transformCEL(data, func(data []byte, i int) (int, []byte, bool) {
-		if !bytes.HasPrefix(data[i:], root) || !isValidBoundary(data, i) {
-			return 0, nil, false
-		}
+	transformRoots(data, [][]byte{root}, func(data []byte, i int, root []byte) (int, []byte, bool) {
 		selectors := data[i+len(root):]
 		dot := skipCELTrivia(selectors, 0)
 		if dot >= len(selectors) || selectors[dot] != '.' {
@@ -1110,10 +1140,7 @@ func rewriteVariableSelectorsFallback(data []byte, renames map[string]string) []
 	}
 	slices.Sort(names)
 	root := []byte("variables")
-	return transformCEL(data, func(data []byte, i int) (int, []byte, bool) {
-		if !bytes.HasPrefix(data[i:], root) || !isValidBoundary(data, i) {
-			return 0, nil, false
-		}
+	return transformRoots(data, [][]byte{root}, func(data []byte, i int, root []byte) (int, []byte, bool) {
 		rest := data[i+len(root):]
 		for _, name := range names {
 			selector, matched := scanDotSelector(rest, name)

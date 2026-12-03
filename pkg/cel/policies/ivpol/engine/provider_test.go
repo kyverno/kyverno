@@ -115,12 +115,14 @@ func TestNewProvider_NamespacedPolicyOnlyAcceptsOwnNamespaceExceptions(t *testin
 		ObjectMeta: metav1.ObjectMeta{Name: "own", Namespace: "tenant-a"},
 		Spec: policiesv1beta1.PolicyExceptionSpec{
 			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "guard", Kind: "NamespacedImageValidatingPolicy"}},
+			Namespaces: []string{"tenant-a"},
 		},
 	}
 	foreignException := &policiesv1beta1.PolicyException{
 		ObjectMeta: metav1.ObjectMeta{Name: "foreign", Namespace: "tenant-b"},
 		Spec: policiesv1beta1.PolicyExceptionSpec{
 			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "guard", Kind: "NamespacedImageValidatingPolicy"}},
+			Namespaces: []string{"tenant-a"},
 		},
 	}
 
@@ -152,12 +154,14 @@ func TestNewProvider_ScopeGatesExceptionSelection(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "own", Namespace: "tenant-a"},
 		Spec: policiesv1beta1.PolicyExceptionSpec{
 			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "guard", Kind: "NamespacedImageValidatingPolicy"}},
+			Namespaces: []string{"tenant-a"},
 		},
 	}
 	centralException := &policiesv1beta1.PolicyException{
 		ObjectMeta: metav1.ObjectMeta{Name: "central", Namespace: "central-ns"},
 		Spec: policiesv1beta1.PolicyExceptionSpec{
 			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "guard", Kind: "NamespacedImageValidatingPolicy"}},
+			Namespaces: []string{"tenant-a"},
 		},
 	}
 
@@ -192,6 +196,55 @@ func TestNewProvider_ScopeGatesExceptionSelection(t *testing.T) {
 				for i, name := range tt.expectedNames {
 					assert.Equal(t, name, p.Exceptions[i].GetName())
 				}
+			}
+		})
+	}
+}
+
+// TestNewProvider_NamespacesFieldExcludesUnlistedNamespace pins that spec.namespaces is honoured:
+// an exception that would otherwise reach the policy (central scope, or own namespace under scope "*")
+// but lists only tenant-b must not be returned for a policy in tenant-a.
+func TestNewProvider_NamespacesFieldExcludesUnlistedNamespace(t *testing.T) {
+	policy := namespacedAutogennablePolicy("guard", "tenant-a")
+	refs := []policiesv1beta1.PolicyRef{{Name: "guard", Kind: "NamespacedImageValidatingPolicy"}}
+	tests := []struct {
+		name      string
+		scope     engine.ExceptionScope
+		exception *policiesv1beta1.PolicyException
+	}{
+		{
+			name:  "central scope",
+			scope: engine.ExceptionScope("central-ns"),
+			exception: &policiesv1beta1.PolicyException{
+				ObjectMeta: metav1.ObjectMeta{Name: "central", Namespace: "central-ns"},
+				Spec:       policiesv1beta1.PolicyExceptionSpec{PolicyRefs: refs, Namespaces: []string{"tenant-b"}},
+			},
+		},
+		{
+			name:  "scope all, own namespace",
+			scope: engine.ExceptionScopeAll,
+			exception: &policiesv1beta1.PolicyException{
+				ObjectMeta: metav1.ObjectMeta{Name: "own", Namespace: "tenant-a"},
+				Spec:       policiesv1beta1.PolicyExceptionSpec{PolicyRefs: refs, Namespaces: []string{"tenant-b"}},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			provider, err := NewProvider(
+				iveval.NewCompiler(nil),
+				[]policiesv1beta1.ImageValidatingPolicyLike{policy},
+				[]*policiesv1beta1.PolicyException{tt.exception},
+				tt.scope,
+			)
+			require.NoError(t, err)
+
+			policies, err := provider(context.Background())
+			require.NoError(t, err)
+			require.NotEmpty(t, policies)
+			for _, p := range policies {
+				assert.Empty(t, p.Exceptions, "exception listing only tenant-b must not apply to tenant-a")
 			}
 		})
 	}
