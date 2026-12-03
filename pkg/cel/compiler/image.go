@@ -5,7 +5,7 @@ import (
 
 	"github.com/gobwas/glob"
 	"github.com/google/cel-go/cel"
-	"github.com/kyverno/sdk/extensions/cel/utils"
+	"github.com/kyverno/kyverno/pkg/sdk/extensions/cel/utils"
 )
 
 // Match takes a context so the CEL implementation can charge the request cost budget.

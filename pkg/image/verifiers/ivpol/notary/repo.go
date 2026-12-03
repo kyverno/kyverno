@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/kyverno/sdk/extensions/imagedataloader"
+	"github.com/kyverno/kyverno/pkg/sdk/extensions/imagedataloader"
 	notationregistry "github.com/notaryproject/notation-go/registry"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )

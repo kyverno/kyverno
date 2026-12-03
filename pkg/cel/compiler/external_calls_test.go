@@ -8,7 +8,7 @@ import (
 
 	"github.com/google/cel-go/cel"
 	"github.com/google/cel-go/common/types"
-	"github.com/kyverno/sdk/extensions/cel/libs/http"
+	"github.com/kyverno/kyverno/pkg/sdk/extensions/cel/libs/http"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"

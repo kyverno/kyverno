@@ -3,7 +3,7 @@ package store
 import (
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/apis/v1alpha1"
 	"github.com/kyverno/kyverno/pkg/globalcontext/store"
-	"github.com/kyverno/sdk/extensions/registryclient"
+	"github.com/kyverno/kyverno/pkg/sdk/extensions/registryclient"
 )
 
 // GCtxStore is the subset of the global context store the CLI needs.

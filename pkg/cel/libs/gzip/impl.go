@@ -9,7 +9,7 @@ import (
 
 	"github.com/google/cel-go/common/types"
 	"github.com/google/cel-go/common/types/ref"
-	"github.com/kyverno/sdk/extensions/cel/utils"
+	"github.com/kyverno/kyverno/pkg/sdk/extensions/cel/utils"
 )
 
 // ErrOutputTooLarge is a refusal, not an ordinary decompression error: the size cap fired,

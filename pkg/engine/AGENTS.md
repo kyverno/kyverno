@@ -35,7 +35,7 @@ an engine in its own right.
 - `mutate/patch`: strategic-merge and JSON-6902 patch generation (`strategicMergePatch.go`,
   `patchJSON6902.go`). Real importers are `pkg/webhooks/resource/ivpol/handler.go` and
   `pkg/webhooks/resource/mpol/handler.go` — it is on the live admission request path, not a CLI-only helper.
-- `adapters`: thin adapters from `pkg/clients/dclient` and `github.com/kyverno/sdk/extensions/registryclient`
+- `adapters`: thin adapters from `pkg/clients/dclient` and `pkg/sdk/extensions/registryclient`
   to the narrower `Client`/`ResourceClient`/`RegistryClient` interfaces in `api`. Imported by
   `pkg/admissionpolicy/{mutate,validate}.go` and `pkg/controllers/globalcontext/controller.go`.
 - `handlers`: down to `handler.go`'s single helper, `WithResponses(...)`, which filters nil `RuleResponse`s

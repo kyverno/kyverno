@@ -12,8 +12,8 @@ import (
 	"github.com/google/cel-go/cel"
 	"github.com/google/cel-go/ext"
 	localgzip "github.com/kyverno/kyverno/pkg/cel/libs/gzip"
-	"github.com/kyverno/sdk/extensions/cel/libs/random"
-	"github.com/kyverno/sdk/extensions/cel/libs/yaml"
+	"github.com/kyverno/kyverno/pkg/sdk/extensions/cel/libs/random"
+	"github.com/kyverno/kyverno/pkg/sdk/extensions/cel/libs/yaml"
 	"k8s.io/apiserver/pkg/cel/library"
 )
 
