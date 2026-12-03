@@ -21,7 +21,7 @@ func CompileMatchCondition(path *field.Path, env *cel.Env, matchCondition admiss
 			msg := fmt.Sprintf("output is expected to be of type %s", types.BoolType.TypeName())
 			return nil, append(allErrs, field.Invalid(path, matchCondition.Expression, msg))
 		}
-		prog, err := env.Program(ast)
+		prog, err := env.Program(ast) //nolint:forbidigo // generic sdk helper, not on a Kyverno policy engine path; engines use pkg/cel/compiler.NewProgram
 		if err != nil {
 			return nil, append(allErrs, field.Invalid(path, matchCondition.Expression, err.Error()))
 		}
@@ -51,7 +51,7 @@ func CompileVariable(path *field.Path, env *cel.Env, variablesProvider *Variable
 		if err := issues.Err(); err != nil {
 			return nil, append(allErrs, field.Invalid(path, variable.Expression, err.Error()))
 		}
-		prog, err := env.Program(ast)
+		prog, err := env.Program(ast) //nolint:forbidigo // generic sdk helper, not on a Kyverno policy engine path; engines use pkg/cel/compiler.NewProgram
 		if err != nil {
 			return nil, append(allErrs, field.Invalid(path, variable.Expression, err.Error()))
 		}
@@ -87,7 +87,7 @@ func CompileAuditAnnotation(path *field.Path, env *cel.Env, auditAnnotation admi
 			msg := fmt.Sprintf("output is expected to be either of type %s or %s", types.StringType.TypeName(), types.NullType.TypeName())
 			return nil, append(allErrs, field.Invalid(path, auditAnnotation.ValueExpression, msg))
 		}
-		prog, err := env.Program(ast)
+		prog, err := env.Program(ast) //nolint:forbidigo // generic sdk helper, not on a Kyverno policy engine path; engines use pkg/cel/compiler.NewProgram
 		if err != nil {
 			return nil, append(allErrs, field.Invalid(path, auditAnnotation.ValueExpression, err.Error()))
 		}
@@ -123,7 +123,7 @@ func CompileValidation(path *field.Path, env *cel.Env, rule admissionregistratio
 			msg := fmt.Sprintf("output is expected to be of type %s", types.BoolType.TypeName())
 			return Validation{}, append(allErrs, field.Invalid(path, rule.Expression, msg))
 		}
-		program, err := env.Program(ast)
+		program, err := env.Program(ast) //nolint:forbidigo // generic sdk helper, not on a Kyverno policy engine path; engines use pkg/cel/compiler.NewProgram
 		if err != nil {
 			return Validation{}, append(allErrs, field.Invalid(path, rule.Expression, err.Error()))
 		}
@@ -139,7 +139,7 @@ func CompileValidation(path *field.Path, env *cel.Env, rule admissionregistratio
 			msg := fmt.Sprintf("output is expected to be of type %s", types.StringType.TypeName())
 			return Validation{}, append(allErrs, field.Invalid(path, rule.MessageExpression, msg))
 		}
-		program, err := env.Program(ast)
+		program, err := env.Program(ast) //nolint:forbidigo // generic sdk helper, not on a Kyverno policy engine path; engines use pkg/cel/compiler.NewProgram
 		if err != nil {
 			return Validation{}, append(allErrs, field.Invalid(path, rule.MessageExpression, err.Error()))
 		}

@@ -483,8 +483,11 @@ func inspectActivationAssemblyErrors(path string, node *ast.File) []string {
 				errs = append(errs, fmt.Sprintf("Forbidden hand-rolled activation assembly in %s: engines must delegate to compiler.PrepareK8sActivation", path))
 			}
 		case "ConvertObjectToUnstructured":
+			// convert.go is where ObjectToResolveVal (the helper PrepareK8sActivation itself uses)
+			// is defined on top of ConvertObjectToUnstructured, not an engine.
 			if !strings.HasSuffix(norm, "/pkg/cel/compiler/requestmap.go") &&
-				!strings.HasSuffix(norm, "/pkg/admissionpolicy/mutate.go") {
+				!strings.HasSuffix(norm, "/pkg/admissionpolicy/mutate.go") &&
+				!strings.HasSuffix(norm, "/pkg/sdk/extensions/cel/utils/convert.go") {
 				errs = append(errs, fmt.Sprintf("Forbidden ConvertObjectToUnstructured call in %s: engines must delegate request map creation to compiler.PrepareK8sActivation", path))
 			}
 		case "BuildRawRequestMap", "BuildNormalizedRequestMap", "BuildNormalizedRequestMapFromResources":
