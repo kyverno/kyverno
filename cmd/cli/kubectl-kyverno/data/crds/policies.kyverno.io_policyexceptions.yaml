@@ -123,7 +123,8 @@ spec:
                       description: Kind is the kind of the policy
                       type: string
                     name:
-                      description: Name is the name of the policy
+                      description: Name is the name of the policy. Supports shell-style
+                        glob patterns (e.g. "disallow-*") for matching multiple policies.
                       type: string
                   required:
                   - kind
@@ -366,7 +367,8 @@ spec:
                       description: Kind is the kind of the policy
                       type: string
                     name:
-                      description: Name is the name of the policy
+                      description: Name is the name of the policy. Supports shell-style
+                        glob patterns (e.g. "disallow-*") for matching multiple policies.
                       type: string
                   required:
                   - kind
@@ -608,7 +610,8 @@ spec:
                       description: Kind is the kind of the policy
                       type: string
                     name:
-                      description: Name is the name of the policy
+                      description: Name is the name of the policy. Supports shell-style
+                        glob patterns (e.g. "disallow-*") for matching multiple policies.
                       type: string
                   required:
                   - kind
