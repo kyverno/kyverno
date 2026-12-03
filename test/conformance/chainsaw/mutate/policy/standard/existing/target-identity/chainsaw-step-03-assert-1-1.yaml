@@ -1,0 +1,10 @@
+apiVersion: kyverno.io/v2
+kind: UpdateRequest
+metadata:
+  namespace: kyverno
+spec:
+  policy: pol-mutate-existing-target-identity-a/pol-mutate-existing-target-identity
+  rule: rewrite-target-identity
+  requestType: mutate
+status:
+  (contains(message || '', 'mutate existing target identity changed')): true
