@@ -55,6 +55,45 @@ func ApplyMutatingCEL(data []byte, config string) []byte {
 	return rewriteMutatingCEL(data, roots, specRepl, metaRepl)
 }
 
+// ApplyMutatingJSONPatchCEL converts a pod-shaped JSONPatch expression for
+// config's pod template. Its object and oldObject selectors move the same way
+// ApplyMutatingCEL moves them, and every patch it returns has its path and from
+// pointers moved under the template at evaluation time, so computed pointers
+// and escaped string literals are mapped by their value. /spec and /metadata
+// move, the way an ApplyConfiguration places its whole value under the
+// template, except /metadata/name and /metadata/namespace, which identify the
+// workload as they do for the selector rewrite. A pointer already under
+// /spec/template or /spec/jobTemplate is left as written, like an already
+// rewritten selector. Object constructor type names are left as written too: a
+// JSONPatch value is not nested under the template, so its type paths do not
+// change.
+func ApplyMutatingJSONPatchCEL(data []byte, config string) []byte {
+	if len(bytes.TrimSpace(data)) == 0 {
+		return data
+	}
+	specRepl, metaRepl := mutatingTemplatePaths(config)
+	roots := [][]byte{[]byte("object"), []byte("oldObject")}
+	rewritten := rewriteMutatingCEL(data, roots, specRepl, metaRepl)
+	prefix := strconv.Quote("/" + strings.ReplaceAll(strings.TrimSuffix(metaRepl, ".metadata"), ".", "/"))
+	movePointer := func(pointer string) string {
+		under := func(root string) string {
+			return "(" + pointer + " == " + strconv.Quote(root) + " || " + pointer + ".startsWith(" + strconv.Quote(root+"/") + "))"
+		}
+		moved := under("/spec") + " && !" + under("/spec/template") + " && !" + under("/spec/jobTemplate") +
+			" || " + under("/metadata") + " && !" + under("/metadata/name") + " && !" + under("/metadata/namespace")
+		return "(" + moved + " ? " + prefix + " + " + pointer + " : " + pointer + ")"
+	}
+	var out bytes.Buffer
+	out.WriteString("(\n")
+	out.Write(rewritten)
+	out.WriteString("\n).map(patch, JSONPatch{op: patch.op, path: ")
+	out.WriteString(movePointer("patch.path"))
+	out.WriteString(", ?from: has(patch.from) ? optional.of(")
+	out.WriteString(movePointer("patch.from"))
+	out.WriteString(") : optional.none(), ?value: patch.?value})")
+	return out.Bytes()
+}
+
 // QualifyMutatingMetadataType rewrites the dynamic object type name of a
 // metadata constructor - Object.metadata{...} - to the pod template's type name
 // for config, e.g. Object.spec.template.metadata{...}. Only type names need
