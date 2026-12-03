@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
 	"github.com/kyverno/kyverno/pkg/auth/checker"
 	"github.com/kyverno/kyverno/pkg/webhooks/handlers"
@@ -88,7 +87,7 @@ func TestValidate(t *testing.T) {
 			name:           "permission check error logs without failing admission",
 			checker:        mockAuthChecker{err: errors.New("sar failed")},
 			rawObject:      []byte(`{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm","labels":{"cleanup.kyverno.io/ttl":"1h"}}}`),
-			wantLogContain: "doesn't have required permissions for deletion",
+			wantLogContain: "failed to check permissions",
 		},
 	}
 
@@ -139,6 +138,3 @@ func containsSubstring(lines []string, substr string) bool {
 	}
 	return false
 }
-
-// Ensure logger satisfies logr.Logger at compile time.
-var _ = logr.Discard()
