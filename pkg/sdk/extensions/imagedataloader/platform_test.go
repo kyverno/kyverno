@@ -172,6 +172,14 @@ func TestDescribesImage(t *testing.T) {
 		desc: gcrv1.Descriptor{MediaType: types.OCIManifestSchema1},
 		want: true,
 	}, {
+		name: "image whose artifact type is the oci config media type",
+		desc: gcrv1.Descriptor{MediaType: types.OCIManifestSchema1, ArtifactType: string(types.OCIConfigJSON)},
+		want: true,
+	}, {
+		name: "image whose artifact type is the docker config media type",
+		desc: gcrv1.Descriptor{MediaType: types.DockerManifestSchema2, ArtifactType: string(types.DockerConfigJSON)},
+		want: true,
+	}, {
 		name: "buildkit attestation",
 		desc: gcrv1.Descriptor{MediaType: types.OCIManifestSchema1, Platform: &gcrv1.Platform{OS: "unknown", Architecture: "unknown"}},
 		want: false,

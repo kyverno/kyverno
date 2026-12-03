@@ -5,6 +5,7 @@ import (
 	gcrv1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/partial"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/types"
 )
 
 const unknownPlatform = "unknown"
@@ -36,13 +37,19 @@ func imageForDescriptor(desc *remote.Descriptor) (gcrv1.Image, error) {
 	return index.Image(images[0].Digest)
 }
 
-// referrers carry an artifact type, buildkit attestations an unknown platform
+// referrers carry an artifact type, buildkit attestations an unknown platform. an artifact type
+// naming an image config media type does not make the child an artifact: go-containerregistry
+// (>= v0.22) fills ArtifactType with the config media type for ordinary images too.
 func describesImage(desc gcrv1.Descriptor) bool {
-	if !desc.MediaType.IsImage() || desc.ArtifactType != "" {
+	if !desc.MediaType.IsImage() || isArtifact(desc.ArtifactType) {
 		return false
 	}
 	if desc.Platform == nil {
 		return true
 	}
 	return desc.Platform.OS != unknownPlatform && desc.Platform.Architecture != unknownPlatform
+}
+
+func isArtifact(artifactType string) bool {
+	return artifactType != "" && !types.MediaType(artifactType).IsConfig()
 }
