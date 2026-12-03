@@ -308,7 +308,15 @@ runs:
           // open one while the newest result is a pass. A run is only ignored
           // when a newer one has already finished, so the freshest result
           // available always counts, however often the branch moves.
-          if (process.env.LATEST_RUN_ONLY === 'true' && branch.startsWith('refs/heads/')) {
+          //
+          // The check is repeated right before the issue is written: the
+          // reads in between take long enough for a newer run to finish.
+          //
+          // @returns {Promise<boolean>} true when this run must not write
+          async function supersededByNewerRun() {
+            if (process.env.LATEST_RUN_ONLY !== 'true' || !branch.startsWith('refs/heads/')) {
+              return false;
+            }
             try {
               const file = (/\/\.github\/workflows\/([^@/]+)@/.exec(process.env.GITHUB_WORKFLOW_REF || '') || [])[1];
               const branchName = branch.slice('refs/heads/'.length);
@@ -338,15 +346,19 @@ runs:
               }
               if (!newer && !reached) {
                 core.warning(`Did not reach run #${context.runNumber} within ${MAX_PAGES * 100} workflow runs, so it cannot be told whether a newer run has finished; this result does not change the tracking issue.`);
-                return;
+                return true;
               }
               if (newer) {
                 core.notice(`Run #${newer.run_number} (${newer.head_sha.slice(0, 9)}, ${newer.conclusion}) is newer than this one (#${context.runNumber}, ${headSha.slice(0, 9)}) and has finished, so this result does not change the tracking issue.`);
-                return;
+                return true;
               }
             } catch (err) {
               core.warning(`Could not list the runs of this workflow (${err.message || String(err)}); handling this run as the latest.`);
             }
+            return false;
+          }
+          if (await supersededByNewerRun()) {
+            return;
           }
 
           const listOptions = { owner, repo, state: 'open', per_page: 100 };
@@ -427,6 +439,9 @@ runs:
               `<!-- ${issueId} -->`
             ].join('\n');
 
+            if (await supersededByNewerRun()) {
+              return;
+            }
             // The oldest issue is kept: it carries the history.
             const existing = matches[0];
             if (existing) {
@@ -504,6 +519,9 @@ runs:
               }
             }
           } else {
+            if (await supersededByNewerRun()) {
+              return;
+            }
             // Every match, not only the first: see the duplicates above.
             for (const issue of matches) {
               await github.rest.issues.createComment({

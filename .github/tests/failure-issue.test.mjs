@@ -17,7 +17,7 @@ const wfRun = (run_number, conclusion, extra = {}) =>
 
 async function run({
   conclusion, labels = 'e2e-failure', note = '', commits = '', latestRunOnly = 'false',
-  runPages = [[]], runsError = false, runNumber = 10,
+  runPages = [[]], runPagesLater = null, runsError = false, runNumber = 10,
   open = [], hiddenFromLabelList = false,
 }) {
   const calls = { create: [], update: [], addLabels: [], comment: [], lists: [], runPages: [] };
@@ -31,7 +31,10 @@ async function run({
           assert.equal(a.workflow_id, 'check-tests.yaml');
           calls.runPages.push(a.page);
           if (runsError) throw new Error('nope');
-          return { data: { workflow_runs: runPages[a.page - 1] || [] } };
+          // runPagesLater: what the listing shows from the second look on.
+          const looks = calls.runPages.filter(p => p === 1).length;
+          const pages = runPagesLater && looks > 1 ? runPagesLater : runPages;
+          return { data: { workflow_runs: pages[a.page - 1] || [] } };
         },
       },
       issues: {
@@ -102,7 +105,8 @@ test('latest-run-only: a newer finished run beyond the first page of runs is fou
 test('latest-run-only: paging stops once this run is reached', async () => {
   const page = [...Array.from({ length: 99 }, (_, i) => wfRun(109 - i, 'cancelled')), wfRun(10, 'failure')];
   const r = await run({ conclusion: 'success', latestRunOnly: 'true', runPages: [page, [wfRun(9, 'success')]], open: [issue(5, BOTH)] });
-  assert.deepEqual(r.calls.runPages, [1]);
+  // One look before reading issues, one right before the write.
+  assert.deepEqual(r.calls.runPages, [1, 1]);
   assert.deepEqual(closed(r.calls), [5]);
 });
 
@@ -112,6 +116,18 @@ test('latest-run-only: if the page cap is hit before this run is reached, the is
   assert.equal(r.writes, 0);
   assert.equal(r.calls.runPages.length, 10);
   assert.ok(r.log.some(l => l.startsWith('warning:') && l.includes('Did not reach run #10')));
+});
+
+test('latest-run-only: a newer run that finishes while this one reads issues stops the write', async () => {
+  for (const conclusion of ['success', 'failure']) {
+    const r = await run({
+      conclusion, latestRunOnly: 'true', runPages: [[wfRun(10, 'failure')]],
+      runPagesLater: [[wfRun(11, conclusion === 'success' ? 'failure' : 'success'), wfRun(10, 'failure')]],
+      open: [issue(5, BOTH)],
+    });
+    assert.equal(r.writes, 0, conclusion);
+    assert.ok(r.log.some(l => l.startsWith('notice:') && l.includes('Run #11')), conclusion);
+  }
 });
 
 test('latest-run-only: if the runs cannot be listed, the run acts and warns', async () => {
