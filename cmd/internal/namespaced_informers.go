@@ -30,10 +30,11 @@ func DisableNamespacedPolicyInformers(factory kyvernoinformer.SharedInformerFact
 	empty := func(obj, list runtime.Object) {
 		factory.InformerFor(obj, func(_ versioned.Interface, resync time.Duration) cache.SharedIndexInformer {
 			return cache.NewSharedIndexInformer(
-				&cache.ListWatch{
-					ListFunc:  func(metav1.ListOptions) (runtime.Object, error) { return list.DeepCopyObject(), nil },
-					WatchFunc: func(metav1.ListOptions) (watch.Interface, error) { return watch.NewEmptyWatch(), nil },
-				},
+				&emptyListerWatcher{&cache.ListWatch{
+					ListFunc: func(metav1.ListOptions) (runtime.Object, error) { return list.DeepCopyObject(), nil },
+					// A fake watcher stays open until the reflector stops it, so it never counts as a short watch.
+					WatchFunc: func(metav1.ListOptions) (watch.Interface, error) { return watch.NewFake(), nil },
+				}},
 				obj, resync, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc},
 			)
 		})
@@ -44,3 +45,8 @@ func DisableNamespacedPolicyInformers(factory kyvernoinformer.SharedInformerFact
 	empty(&policiesv1beta1.NamespacedImageValidatingPolicy{}, &policiesv1beta1.NamespacedImageValidatingPolicyList{})
 	empty(&policiesv1beta1.NamespacedDeletingPolicy{}, &policiesv1beta1.NamespacedDeletingPolicyList{})
 }
+
+// emptyListerWatcher opts out of WatchList semantics: the synthetic source never sends the initial bookmark.
+type emptyListerWatcher struct{ *cache.ListWatch }
+
+func (*emptyListerWatcher) IsWatchListSemanticsUnSupported() bool { return true }
