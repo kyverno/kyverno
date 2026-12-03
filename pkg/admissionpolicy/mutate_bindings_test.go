@@ -342,3 +342,77 @@ func Test_Mutate_BindingMatchingUsesOriginalObject(t *testing.T) {
 		}
 	}
 }
+
+// Test_Mutate_ParamLookupFailureAfterProgress checks a parameter lookup that fails after an earlier
+// binding has already mutated the object: with failurePolicy Fail the request is rejected, so the
+// earlier mutation is rolled back and an error rule is reported; with failurePolicy Ignore the failing
+// binding is skipped and the earlier mutation is kept. Parameters are only looked up on the client path.
+func Test_Mutate_ParamLookupFailureAfterProgress(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name          string
+		failurePolicy admissionregistrationv1beta1.FailurePolicyType
+		wantErr       bool
+		wantReplicas  int64
+		wantStatuses  []engineapi.RuleStatus
+	}{
+		{
+			name:          "failurePolicy Fail",
+			failurePolicy: admissionregistrationv1beta1.Fail,
+			wantErr:       true,
+			wantReplicas:  1,
+			wantStatuses:  []engineapi.RuleStatus{engineapi.RuleStatusPass, engineapi.RuleStatusError},
+		},
+		{
+			name:          "failurePolicy Ignore",
+			failurePolicy: admissionregistrationv1beta1.Ignore,
+			wantReplicas:  2,
+			wantStatuses:  []engineapi.RuleStatus{engineapi.RuleStatusPass},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			policy := incrementReplicasPolicy(t)
+			policy.Spec.FailurePolicy = &tt.failurePolicy
+			policy.Spec.ParamKind = &admissionregistrationv1beta1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"}
+			policy.Spec.Mutations[0].ApplyConfiguration.Expression = "Object{ spec: Object.spec{ replicas: object.spec.replicas + int(params.data.increment) } }"
+
+			existing := incrementParam("inc-1", "1")
+			data := engineapi.NewMutatingAdmissionPolicyData(policy)
+			for _, paramName := range []string{"inc-1", "missing"} {
+				binding := newBinding("binding-" + paramName)
+				binding.Spec.ParamRef = &admissionregistrationv1beta1.ParamRef{Name: paramName, Namespace: "default"}
+				data.AddBinding(binding)
+			}
+			data.AddParam(existing)
+
+			resource, err := kubeutils.BytesToUnstructured([]byte(oneReplicaDeployment))
+			assert.NilError(t, err)
+
+			kube := kubefake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}})
+			dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+				runtime.NewScheme(),
+				map[schema.GroupVersionResource]string{{Version: "v1", Resource: "configmaps"}: "ConfigMapList"},
+				existing,
+			)
+			client := dclient.NewFakeClientWithDisco(dyn, kube, namespacedDiscovery{dclient.NewFakeDiscoveryClient(nil)})
+
+			resp, err := Mutate(data, *resource, resource.GroupVersionKind(), deploymentsGVR, map[string]map[string]string{}, client, nil, false, false)
+			if tt.wantErr {
+				assert.Assert(t, err != nil, "expected the parameter lookup error to be returned")
+			} else {
+				assert.NilError(t, err)
+			}
+
+			assert.Equal(t, replicasOf(t, resp.PatchedResource), tt.wantReplicas)
+			assert.Equal(t, replicasOf(t, resp.Resource), int64(1))
+
+			var statuses []engineapi.RuleStatus
+			for _, rule := range resp.PolicyResponse.Rules {
+				statuses = append(statuses, rule.Status())
+			}
+			assert.DeepEqual(t, statuses, tt.wantStatuses)
+		})
+	}
+}

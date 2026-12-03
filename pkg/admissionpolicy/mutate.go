@@ -159,7 +159,11 @@ func processMAPWithClient(policy *admissionregistrationv1beta1.MutatingAdmission
 			params, err := CollectParams(context.TODO(), adapters.Client(client), convertParamKind(policy.Spec.ParamKind), convertParamRef(binding.Spec.ParamRef), namespaceName)
 			if err != nil {
 				mapLogger.Error(err, "failed to collect params for mutatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
-				return failedBindingResponse(er, original, policy, &bindings[i], err), err
+				if failsClosed(policy) {
+					return failedBindingResponse(er, original, policy, &bindings[i], err), err
+				}
+				// with failurePolicy Ignore the binding is skipped and later bindings still run
+				continue
 			}
 			if len(params) == 0 {
 				continue
