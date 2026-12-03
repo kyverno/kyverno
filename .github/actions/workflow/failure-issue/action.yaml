@@ -310,7 +310,11 @@ runs:
           // available always counts, however often the branch moves.
           //
           // The check is repeated right before the issue is written: the
-          // reads in between take long enough for a newer run to finish.
+          // reads in between take long enough for a newer run to finish. A
+          // window of a few API calls remains between that check and the
+          // write; closing it would take serializing the runs of a branch.
+          // Checked live: a re-run of an old failing run after a newer run
+          // passed left the closed issue closed.
           //
           // @returns {Promise<boolean>} true when this run must not write
           async function supersededByNewerRun() {
