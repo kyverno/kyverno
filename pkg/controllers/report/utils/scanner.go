@@ -114,6 +114,9 @@ func (s *scanner) ScanResource(
 	var vpols, mpols, ivpols, vaps, maps []engineapi.GenericPolicy
 	// split policies per nature
 	for _, policy := range policies {
+		if policy.GetNamespace() != "" && resource.GetNamespace() != policy.GetNamespace() {
+			continue
+		}
 		if pol := policy.AsValidatingPolicyLike(); pol != nil {
 			vpols = append(vpols, policy)
 		} else if pol := policy.AsImageValidatingPolicyLike(); pol != nil {
