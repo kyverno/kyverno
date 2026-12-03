@@ -11,6 +11,7 @@ import (
 	vpolautogen "github.com/kyverno/kyverno/pkg/cel/policies/vpol/autogen"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	"github.com/kyverno/kyverno/pkg/event"
+	"github.com/kyverno/kyverno/pkg/toggle"
 	controllerutils "github.com/kyverno/kyverno/pkg/utils/controller"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -18,6 +19,21 @@ import (
 )
 
 func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.GenericPolicy) (err error) {
+	if c.vapLister == nil || c.vapbindingLister == nil {
+		logger.V(2).Info("No ValidatingAdmissionPolicy lister available, skipping VAP generation", "policy", policy.GetName())
+		pol := policy.AsValidatingPolicy()
+		if pol != nil && pol.GetSpec().GenerateValidatingAdmissionPolicyEnabled() {
+			if err := c.updatePolicyStatus(ctx, policy, false, "skip generating ValidatingAdmissionPolicy: requested but no ValidatingAdmissionPolicy API/informers are available."); err != nil {
+				if c.queue != nil {
+					c.queue.AddAfter("ValidatingPolicy/"+policy.GetName(), 10*time.Second)
+				}
+				return err
+			}
+			return nil
+		}
+		return nil
+	}
+
 	defer func() {
 		if err != nil && c.queue != nil {
 			c.queue.AddAfter("ValidatingPolicy/"+policy.GetName(), 10*time.Second)
@@ -41,7 +57,7 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 			shouldDelete = true
 			reason = "skip generating ValidatingAdmissionPolicy: pod controllers autogen is enabled."
 		} else {
-			celexceptions, err = c.getCELExceptions(policy.GetName(), pol.GetKind())
+			celexceptions, err = c.getCELExceptions(policy.GetName(), pol.GetKind(), pol.GetNamespace())
 			if err != nil {
 				return fmt.Errorf("failed to get celexceptions by name %s: %v", policy.GetName(), err)
 			}
@@ -120,8 +136,19 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 		}
 	}
 
+	// Build from a copy carrying the effective failure policy. The informer-cached policy must
+	// not be mutated, and an unset field would be defaulted by the API server to Fail.
+	buildPolicy := policy
+	if vpol := policy.AsValidatingPolicy(); vpol != nil {
+		failurePolicy := vpol.GetFailurePolicy(toggle.FromContext(ctx).ForceFailurePolicyIgnore())
+		policyCopy := *vpol
+		policyCopy.Spec = vpol.Spec
+		policyCopy.Spec.FailurePolicy = &failurePolicy
+		buildPolicy = engineapi.NewValidatingPolicy(&policyCopy)
+	}
+
 	if observedVAP.ResourceVersion == "" {
-		err := admissionpolicy.BuildValidatingAdmissionPolicy(c.discoveryClient, observedVAP, policy, genericExceptions)
+		err := admissionpolicy.BuildValidatingAdmissionPolicy(c.discoveryClient, observedVAP, buildPolicy, genericExceptions)
 		if err != nil {
 			return fmt.Errorf("failed to build validatingadmissionpolicy %s: %v", observedVAP.GetName(), err)
 		}
@@ -135,7 +162,7 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 			observedVAP,
 			c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies(),
 			func(observed *admissionregistrationv1.ValidatingAdmissionPolicy) error {
-				return admissionpolicy.BuildValidatingAdmissionPolicy(c.discoveryClient, observed, policy, genericExceptions)
+				return admissionpolicy.BuildValidatingAdmissionPolicy(c.discoveryClient, observed, buildPolicy, genericExceptions)
 			})
 		if err != nil {
 			return fmt.Errorf("failed to update validatingadmissionpolicy %s: %v", observedVAP.GetName(), err)
