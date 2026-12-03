@@ -22,6 +22,10 @@ func (c *controller) updateCELException(old, obj *policiesv1beta1.PolicyExceptio
 		return
 	}
 	logger.V(2).Info("policy exception updated", "uid", obj.GetUID(), "kind", obj.GetKind(), "name", obj.GetName())
+	// Enqueue both old and new refs so that policies matched only by the
+	// previous pattern (e.g. a wildcard that was narrowed or removed) are
+	// reconciled and stop applying the now-stale exception.
+	c.enqueueCELException(old)
 	c.enqueueCELException(obj)
 }
 

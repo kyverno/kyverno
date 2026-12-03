@@ -164,7 +164,6 @@ spec:
                         PolicyName identifies the policy to which the exception is applied.
                         The policy name uses the format <namespace>/<name> unless it
                         references a ClusterPolicy.
-                        Supports shell-style glob patterns (e.g. "disallow-*") for matching multiple policies.
                       type: string
                     ruleNames:
                       description: RuleNames identifies the rules to which the exception
@@ -809,7 +808,6 @@ spec:
                         PolicyName identifies the policy to which the exception is applied.
                         The policy name uses the format <namespace>/<name> unless it
                         references a ClusterPolicy.
-                        Supports shell-style glob patterns (e.g. "disallow-*") for matching multiple policies.
                       type: string
                     ruleNames:
                       description: RuleNames identifies the rules to which the exception

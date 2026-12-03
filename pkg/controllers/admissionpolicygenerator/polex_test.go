@@ -92,6 +92,155 @@ func TestEnqueueCELExceptionContinuesOnMissingPolicy(t *testing.T) {
 	assert.True(t, enqueuedPolicies["MutatingPolicy/mpol-1"], "mpol-1 should be enqueued despite mpol-missing error")
 }
 
+// TestEnqueueCELExceptionWildcardValidatingPolicy verifies that a wildcard
+// PolicyRef for ValidatingPolicy enqueues only matching policies.
+func TestEnqueueCELExceptionWildcardValidatingPolicy(t *testing.T) {
+	vpolIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	mpolIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+
+	vpolIndexer.Add(&policiesv1beta1.ValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "disallow-a"}})
+	vpolIndexer.Add(&policiesv1beta1.ValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "disallow-b"}})
+	vpolIndexer.Add(&policiesv1beta1.ValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "allow-c"}})
+
+	c := &controller{
+		vpolLister: policiesv1beta1listers.NewValidatingPolicyLister(vpolIndexer),
+		mpolLister: policiesv1beta1listers.NewMutatingPolicyLister(mpolIndexer),
+		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
+			workqueue.DefaultTypedControllerRateLimiter[any](),
+			workqueue.TypedRateLimitingQueueConfig[any]{Name: "test-wildcard-vpol"},
+		),
+	}
+
+	exception := &policiesv1beta1.PolicyException{
+		ObjectMeta: metav1.ObjectMeta{Name: "wildcard-exception"},
+		Spec: policiesv1beta1.PolicyExceptionSpec{
+			PolicyRefs: []policiesv1beta1.PolicyRef{
+				{Name: "disallow-*", Kind: "ValidatingPolicy"},
+			},
+		},
+	}
+	c.enqueueCELException(exception)
+
+	assert.Equal(t, 2, c.queue.Len(), "wildcard should match exactly 2 policies")
+
+	enqueuedPolicies := make(map[string]bool)
+	for c.queue.Len() > 0 {
+		item, _ := c.queue.Get()
+		enqueuedPolicies[item.(string)] = true
+		c.queue.Done(item)
+	}
+	assert.True(t, enqueuedPolicies["ValidatingPolicy/disallow-a"], "disallow-a should be enqueued")
+	assert.True(t, enqueuedPolicies["ValidatingPolicy/disallow-b"], "disallow-b should be enqueued")
+	assert.False(t, enqueuedPolicies["ValidatingPolicy/allow-c"], "allow-c should NOT be enqueued")
+}
+
+// TestEnqueueCELExceptionWildcardMutatingPolicy verifies that a wildcard
+// PolicyRef for MutatingPolicy enqueues only matching policies.
+func TestEnqueueCELExceptionWildcardMutatingPolicy(t *testing.T) {
+	vpolIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	mpolIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+
+	mpolIndexer.Add(&policiesv1beta1.MutatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "disallow-a"}})
+	mpolIndexer.Add(&policiesv1beta1.MutatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "disallow-b"}})
+	mpolIndexer.Add(&policiesv1beta1.MutatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "allow-c"}})
+
+	c := &controller{
+		vpolLister: policiesv1beta1listers.NewValidatingPolicyLister(vpolIndexer),
+		mpolLister: policiesv1beta1listers.NewMutatingPolicyLister(mpolIndexer),
+		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
+			workqueue.DefaultTypedControllerRateLimiter[any](),
+			workqueue.TypedRateLimitingQueueConfig[any]{Name: "test-wildcard-mpol"},
+		),
+	}
+
+	exception := &policiesv1beta1.PolicyException{
+		ObjectMeta: metav1.ObjectMeta{Name: "wildcard-exception"},
+		Spec: policiesv1beta1.PolicyExceptionSpec{
+			PolicyRefs: []policiesv1beta1.PolicyRef{
+				{Name: "disallow-*", Kind: "MutatingPolicy"},
+			},
+		},
+	}
+	c.enqueueCELException(exception)
+
+	assert.Equal(t, 2, c.queue.Len(), "wildcard should match exactly 2 policies")
+
+	enqueuedPolicies := make(map[string]bool)
+	for c.queue.Len() > 0 {
+		item, _ := c.queue.Get()
+		enqueuedPolicies[item.(string)] = true
+		c.queue.Done(item)
+	}
+	assert.True(t, enqueuedPolicies["MutatingPolicy/disallow-a"], "disallow-a should be enqueued")
+	assert.True(t, enqueuedPolicies["MutatingPolicy/disallow-b"], "disallow-b should be enqueued")
+	assert.False(t, enqueuedPolicies["MutatingPolicy/allow-c"], "allow-c should NOT be enqueued")
+}
+
+// TestEnqueueCELExceptionWildcardNoMatch verifies that a wildcard pattern
+// matching no policies enqueues nothing.
+func TestEnqueueCELExceptionWildcardNoMatch(t *testing.T) {
+	vpolIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	mpolIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+
+	vpolIndexer.Add(&policiesv1beta1.ValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "allow-c"}})
+
+	c := &controller{
+		vpolLister: policiesv1beta1listers.NewValidatingPolicyLister(vpolIndexer),
+		mpolLister: policiesv1beta1listers.NewMutatingPolicyLister(mpolIndexer),
+		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
+			workqueue.DefaultTypedControllerRateLimiter[any](),
+			workqueue.TypedRateLimitingQueueConfig[any]{Name: "test-wildcard-no-match"},
+		),
+	}
+
+	exception := &policiesv1beta1.PolicyException{
+		ObjectMeta: metav1.ObjectMeta{Name: "wildcard-exception"},
+		Spec: policiesv1beta1.PolicyExceptionSpec{
+			PolicyRefs: []policiesv1beta1.PolicyRef{
+				{Name: "disallow-*", Kind: "ValidatingPolicy"},
+			},
+		},
+	}
+	c.enqueueCELException(exception)
+
+	assert.Equal(t, 0, c.queue.Len(), "no policies should be enqueued when pattern matches nothing")
+}
+
+// TestEnqueueCELExceptionExactName verifies that an exact (non-wildcard)
+// reference continues to work alongside the new wildcard support.
+func TestEnqueueCELExceptionExactName(t *testing.T) {
+	vpolIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	mpolIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+
+	vpolIndexer.Add(&policiesv1beta1.ValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "disallow-a"}})
+	vpolIndexer.Add(&policiesv1beta1.ValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "disallow-b"}})
+
+	c := &controller{
+		vpolLister: policiesv1beta1listers.NewValidatingPolicyLister(vpolIndexer),
+		mpolLister: policiesv1beta1listers.NewMutatingPolicyLister(mpolIndexer),
+		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
+			workqueue.DefaultTypedControllerRateLimiter[any](),
+			workqueue.TypedRateLimitingQueueConfig[any]{Name: "test-exact-name"},
+		),
+	}
+
+	exception := &policiesv1beta1.PolicyException{
+		ObjectMeta: metav1.ObjectMeta{Name: "exact-exception"},
+		Spec: policiesv1beta1.PolicyExceptionSpec{
+			PolicyRefs: []policiesv1beta1.PolicyRef{
+				{Name: "disallow-a", Kind: "ValidatingPolicy"},
+			},
+		},
+	}
+	c.enqueueCELException(exception)
+
+	assert.Equal(t, 1, c.queue.Len(), "exact name should enqueue exactly 1 policy")
+
+	item, _ := c.queue.Get()
+	assert.Equal(t, "ValidatingPolicy/disallow-a", item.(string))
+	c.queue.Done(item)
+}
+
 // TestGetCELExceptionsIgnoresExpired is a regression guard for the expiry gate, which
 // already worked correctly before the exception-gating change. Its fixtures deliberately
 // share the same kind and name, differing only in ExpiresAt, so it keeps testing expiry
