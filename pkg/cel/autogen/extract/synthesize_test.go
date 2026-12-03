@@ -114,4 +114,35 @@ func TestWorkloadView(t *testing.T) {
 	assert.Nil(t, WorkloadView(nil, workload), "no template")
 	assert.Nil(t, WorkloadView(tpl, nil), "no workload")
 	assert.Nil(t, WorkloadView(tpl, &unstructured.Unstructured{Object: map[string]any{}}), "empty workload, as on a DELETE's object")
+
+	// a template without a spec leaves none, rather than the workload's own
+	noSpec := WorkloadView(&Extracted{Template: map[string]any{}}, workload)
+	assert.NotContains(t, noSpec, "spec")
+	assert.Equal(t, workloadMetadata, noSpec["metadata"])
+}
+
+func TestExceptionTarget(t *testing.T) {
+	newTpl := &Extracted{Template: map[string]any{"spec": map[string]any{"containers": []any{container("new", "nginx")}}}}
+	oldTpl := &Extracted{Template: map[string]any{"spec": map[string]any{"containers": []any{container("old", "nginx")}}}}
+	newObj := &unstructured.Unstructured{Object: map[string]any{"kind": "JobSet", "metadata": map[string]any{"name": "new"}}}
+	oldObj := &unstructured.Unstructured{Object: map[string]any{"kind": "JobSet", "metadata": map[string]any{"name": "old"}}}
+
+	t.Run("update", func(t *testing.T) {
+		request := map[string]any{"operation": "UPDATE"}
+		target := ExceptionTarget(newTpl, oldTpl, newObj, oldObj, func() (map[string]any, error) { return request, nil })
+		assert.Equal(t, WorkloadView(newTpl, newObj), target.Object)
+		assert.Equal(t, WorkloadView(oldTpl, oldObj), target.OldObject)
+		got, err := target.Request()
+		assert.NoError(t, err)
+		assert.Equal(t, request, got)
+	})
+
+	t.Run("delete", func(t *testing.T) {
+		// the workload only exists as oldObject, so only the old side has a template
+		target := ExceptionTarget(nil, oldTpl, &unstructured.Unstructured{Object: map[string]any{}}, oldObj, nil)
+		assert.Nil(t, target.Object)
+		assert.Equal(t, WorkloadView(oldTpl, oldObj), target.OldObject)
+		assert.Equal(t, map[string]any{"name": "old"}, target.OldObject["metadata"])
+		assert.Nil(t, target.Request)
+	})
 }
