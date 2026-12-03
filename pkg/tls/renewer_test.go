@@ -249,34 +249,32 @@ func TestCertRenewerKeyAlgorithmChangeReverted(t *testing.T) {
 	_, renewer := existingInstall(t, RSA, 365*day, 365*day)
 	renew(t, renewer(ECDSA, 15*day, CertRenewalInterval))
 
-	// changed back before the serving certificate moved over, by a process started after the first change
-	reverted := renewer(RSA, 15*day, CertRenewalInterval)
-	reverted.startedAt = reverted.startedAt.Add(time.Minute)
-	before, after := renew(t, reverted)
+	// changed back before the serving certificate moved over
+	before, after := renew(t, renewer(RSA, 15*day, CertRenewalInterval))
 	assertMigrated(t, before, after, RSA)
 
 	_, after = renew(t, renewer(RSA, 15*day, elapsed))
 	assertMovedOver(t, after, RSA)
 }
 
-// every metrics replica runs a renewer on the same secrets, so replicas disagree during a rollout
-func TestCertRenewerKeyAlgorithmChangeReplicasDisagree(t *testing.T) {
+func TestCertRenewerWithoutKeyMigration(t *testing.T) {
 	t.Parallel()
-	_, renewer := existingInstall(t, RSA, 365*day, 365*day)
-	oldReplica := renewer(RSA, 15*day, CertRenewalInterval)
-	newReplica := renewer(ECDSA, 15*day, CertRenewalInterval)
-	newReplica.startedAt = oldReplica.startedAt.Add(time.Minute)
-
-	renew(t, newReplica)
-	// however long the rollout stalls, the older replica never migrates back
-	for range 5 {
-		ageNewestCA(t, newReplica, 3*CertRenewalInterval)
-		renew(t, oldReplica)
-		renew(t, newReplica)
-		state := readState(t, newReplica)
-		assert.Len(t, state.bundle, 2)
-		assert.Equal(t, ECDSA, state.caAlgorithm)
-		assertMovedOver(t, state, state.leafAlgorithm)
+	tests := map[string]time.Duration{"valid CA": 365 * day, "CA due for renewal": 20 * time.Hour}
+	for name, caValidity := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			_, renewer := existingInstall(t, RSA, caValidity, 365*day)
+			changed := renewer(ECDSA, 15*day, CertRenewalInterval).WithoutKeyMigration()
+			for range 3 {
+				require.NoError(t, changed.RenewCA(ctx))
+				require.NoError(t, changed.RenewTLS(ctx))
+				state := readState(t, changed)
+				assert.Equal(t, RSA, state.caAlgorithm)
+				assert.Len(t, state.bundle, 1)
+				assert.True(t, validateCert(time.Now(), state.leaf, state.bundle...))
+			}
+		})
 	}
 }
 
