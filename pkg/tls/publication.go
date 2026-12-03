@@ -28,12 +28,13 @@ type mutatingWebhookLister interface {
 func WebhookCAPublished(validating validatingWebhookLister, mutating mutatingWebhookLister, server, namespace, service string) CAPublishedFunc {
 	return func(ctx context.Context, ca *x509.Certificate) (bool, error) {
 		stale := func(configuration string, clientConfig admissionregistrationv1.WebhookClientConfig) bool {
+			// in URL mode, the slash appended to the URL also matches one without a path
 			if server == "" {
 				ref := clientConfig.Service
 				if ref == nil || ref.Namespace != namespace || ref.Name != service {
 					return false
 				}
-			} else if clientConfig.URL == nil || !strings.HasPrefix(*clientConfig.URL, "https://"+server+"/") {
+			} else if clientConfig.URL == nil || !strings.HasPrefix(*clientConfig.URL+"/", "https://"+server+"/") {
 				return false
 			}
 			for _, cert := range pemToCertificates(clientConfig.CABundle) {

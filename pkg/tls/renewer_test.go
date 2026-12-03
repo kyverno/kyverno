@@ -318,6 +318,36 @@ func TestCertRenewerKeyAlgorithmChangeWaitsForPublishedCA(t *testing.T) {
 	assertMovedOver(t, readState(t, changed), ECDSA)
 }
 
+func TestWebhookCAPublishedByURL(t *testing.T) {
+	t.Parallel()
+	_, ca, err := generateCA(nil, day, ECDSA)
+	require.NoError(t, err)
+	tests := map[string]bool{
+		"https://example.com:9443":          false,
+		"https://example.com:9443/":         false,
+		"https://example.com:9443/validate": false,
+		// other servers don't have to trust our CA
+		"https://example.com:94430/validate":     true,
+		"https://example.com:9443.other.example": true,
+	}
+	for url, published := range tests {
+		t.Run(url, func(t *testing.T) {
+			t.Parallel()
+			clientset := fake.NewClientset(&admissionregistrationv1.ValidatingWebhookConfiguration{
+				ObjectMeta: metav1.ObjectMeta{Name: "kyverno"},
+				Webhooks: []admissionregistrationv1.ValidatingWebhook{{
+					Name:         "validate.kyverno.svc",
+					ClientConfig: admissionregistrationv1.WebhookClientConfig{URL: &url},
+				}},
+			})
+			check := WebhookCAPublished(clientset.AdmissionregistrationV1().ValidatingWebhookConfigurations(), nil, "example.com:9443", "kyverno", "kyverno-svc")
+			got, err := check(context.Background(), ca)
+			require.NoError(t, err)
+			assert.Equal(t, published, got)
+		})
+	}
+}
+
 func TestCertRenewerKeyAlgorithmChangeUnpublishedCAWithExpiringCertificate(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
