@@ -3,6 +3,7 @@ package http
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net"
@@ -333,8 +334,43 @@ func Test_impl_http_client_string(t *testing.T) {
 		"pem": pemExample,
 	})
 	assert.NoError(t, err)
-	reqProvider := out.Value().(*contextImpl)
+	reqProvider := out.Value().(Context)
 	assert.NotNil(t, reqProvider)
+}
+
+// the client returned by http.client must be usable as the receiver of a further call
+func Test_impl_http_client_string_chained_get(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"body": "ok"}`))
+	}))
+	defer server.Close()
+	caBundle := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}))
+
+	base, err := compiler.NewBaseEnv()
+	assert.NoError(t, err)
+
+	ctx := Context{NewHTTP()}
+	env, err := base.Extend(
+		cel.Variable("ca", types.StringType),
+		cel.Variable("url", types.StringType),
+		Lib(&ctx, version.MajorMinor(1, 18)),
+	)
+	assert.NoError(t, err)
+	ast, issues := env.Compile(`http.client(ca).Get(url)`)
+	assert.Nil(t, issues)
+	prog, err := env.Program(ast)
+	assert.NoError(t, err)
+
+	out, _, err := prog.Eval(map[string]any{
+		"http": ctx,
+		"ca":   caBundle,
+		"url":  server.URL,
+	})
+	assert.NoError(t, err)
+	body, ok := out.Value().(map[string]any)
+	assert.True(t, ok, "unexpected result %v", out)
+	assert.Equal(t, "ok", body["body"])
 }
 
 func Test_impl_http_client_string_error(t *testing.T) {
