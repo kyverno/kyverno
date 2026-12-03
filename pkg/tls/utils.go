@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/kyverno/kyverno/api/kyverno"
@@ -111,6 +112,13 @@ func validateCert(now time.Time, cert *x509.Certificate, caCerts ...*x509.Certif
 	}
 	_, err := cert.Verify(x509.VerifyOptions{Roots: pool, CurrentTime: now})
 	return err == nil
+}
+
+func hasKeyAlgorithm(certs []*x509.Certificate, algorithm KeyAlgorithm) bool {
+	want := map[KeyAlgorithm]x509.PublicKeyAlgorithm{RSA: x509.RSA, ECDSA: x509.ECDSA, Ed25519: x509.Ed25519}[algorithm]
+	return slices.ContainsFunc(certs, func(cert *x509.Certificate) bool {
+		return cert.PublicKeyAlgorithm == want
+	})
 }
 
 func isSecretManagedByKyverno(secret *corev1.Secret) bool {

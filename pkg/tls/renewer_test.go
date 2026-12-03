@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -248,12 +249,94 @@ func TestCertRenewerKeyAlgorithmChangeReverted(t *testing.T) {
 	_, renewer := existingInstall(t, RSA, 365*day, 365*day)
 	renew(t, renewer(ECDSA, 15*day, CertRenewalInterval))
 
-	// changed back before the serving certificate moved over
-	before, after := renew(t, renewer(RSA, 15*day, CertRenewalInterval))
-	assertMigrated(t, before, after, RSA)
+	// changed back before the serving certificate moved over: RSA is still in the bundle, so wait
+	reverted := renewer(RSA, 15*day, CertRenewalInterval)
+	before, after := renew(t, reverted)
+	assert.Equal(t, before, after)
+
+	// once the ECDSA CA has propagated the serving certificate moves to it, and only later is RSA added back
+	ageNewestCA(t, reverted, CertRenewalInterval+time.Minute)
+	_, after = renew(t, reverted)
+	assert.Equal(t, ECDSA, after.caAlgorithm)
+	assertMovedOver(t, after, RSA) // an RSA serving key, signed by the ECDSA CA
+
+	ageNewestCA(t, reverted, 2*CertRenewalInterval+time.Minute)
+	before, after = renew(t, reverted)
+	assert.Equal(t, RSA, after.caAlgorithm)
+	require.Len(t, after.bundle, len(before.bundle)+1)
 
 	_, after = renew(t, renewer(RSA, 15*day, elapsed))
 	assertMovedOver(t, after, RSA)
+}
+
+// every metrics replica runs a renewer on the same secrets, so during a rollout two settings take turns
+func TestCertRenewerKeyAlgorithmChangeReplicasDisagree(t *testing.T) {
+	t.Parallel()
+	_, renewer := existingInstall(t, RSA, 365*day, 365*day)
+	oldReplica := renewer(RSA, 15*day, CertRenewalInterval)
+	newReplica := renewer(ECDSA, 15*day, CertRenewalInterval)
+	for range 5 {
+		renew(t, newReplica)
+		renew(t, oldReplica)
+	}
+	state := readState(t, newReplica)
+	assert.Len(t, state.bundle, 2)
+	assert.Equal(t, ECDSA, state.caAlgorithm)
+}
+
+func TestCertRenewerKeyAlgorithmChangeWaitsForPublishedCA(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	clientset, renewer := existingInstall(t, RSA, 365*day, 365*day)
+	webhooks := clientset.AdmissionregistrationV1().ValidatingWebhookConfigurations()
+	changed := renewer(ECDSA, 15*day, CertRenewalInterval).WithCAPublishedCheck(
+		WebhookCAPublished(webhooks, clientset.AdmissionregistrationV1().MutatingWebhookConfigurations(), "", "kyverno", "kyverno-svc"))
+	configuration, err := webhooks.Create(ctx, &admissionregistrationv1.ValidatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "kyverno"},
+		Webhooks: []admissionregistrationv1.ValidatingWebhook{{
+			Name: "validate.kyverno.svc",
+			ClientConfig: admissionregistrationv1.WebhookClientConfig{
+				CABundle: certificateToPem(readState(t, changed).bundle...),
+				Service:  &admissionregistrationv1.ServiceReference{Namespace: "kyverno", Name: "kyverno-svc"},
+			},
+		}},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	before, after := renew(t, changed)
+	assertMigrated(t, before, after, ECDSA)
+
+	// old enough, but the webhook configuration still has the old bundle
+	ageNewestCA(t, changed, CertRenewalInterval+time.Minute)
+	before, after = renew(t, changed)
+	assert.Equal(t, before, after)
+
+	configuration.Webhooks[0].ClientConfig.CABundle = certificateToPem(after.bundle...)
+	_, err = webhooks.Update(ctx, configuration, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	require.NoError(t, changed.RenewTLS(ctx))
+	assertMovedOver(t, readState(t, changed), ECDSA)
+}
+
+func TestCertRenewerKeyAlgorithmChangeUnpublishedCAWithExpiringCertificate(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	_, renewer := existingInstall(t, RSA, 365*day, 40*time.Hour)
+	changed := renewer(ECDSA, 15*day, CertRenewalInterval).WithCAPublishedCheck(
+		func(context.Context, *x509.Certificate) (bool, error) { return false, nil })
+
+	before, after := renew(t, changed)
+	assertMigrated(t, before, after, ECDSA)
+	ageNewestCA(t, changed, 49*time.Hour)
+
+	// the certificate has more than an interval left: keep waiting for the CA to be published
+	require.NoError(t, changed.RenewTLS(ctx))
+	assert.Equal(t, before.leaf.Raw, readState(t, changed).leaf.Raw)
+
+	// less than an interval left, simulated by a longer interval: switch rather than let it expire
+	changed.certRenewalInterval = 48 * time.Hour
+	require.NoError(t, changed.RenewTLS(ctx))
+	assertMovedOver(t, readState(t, changed), ECDSA)
 }
 
 func TestCertRenewerKeyAlgorithmChangeUnmanagedSecrets(t *testing.T) {

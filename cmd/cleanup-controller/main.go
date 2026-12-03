@@ -270,7 +270,13 @@ func main() {
 					caSecretName,
 					tlsSecretName,
 					keyAlgorithm,
-				)
+				).WithCAPublishedCheck(tls.WebhookCAPublished(
+					setup.KubeClient.AdmissionregistrationV1().ValidatingWebhookConfigurations(),
+					nil, // no mutating webhooks, and no permission to list them
+					serverIP,
+					config.KyvernoNamespace(),
+					config.KyvernoServiceName(),
+				))
 				var certController internal.Controller
 				if !disableCertManagerController {
 					certController = internal.NewController(

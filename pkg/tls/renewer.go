@@ -66,6 +66,15 @@ type certRenewer struct {
 	caSecret     string
 	pairSecret   string
 	keyAlgorithm KeyAlgorithm
+
+	// caPublished, if set, holds back the move to a new CA key until the clients have the new CA
+	caPublished CAPublishedFunc
+}
+
+// WithCAPublishedCheck makes RenewTLS confirm a new CA is published before serving a certificate signed by it.
+func (c *certRenewer) WithCAPublishedCheck(check CAPublishedFunc) *certRenewer {
+	c.caPublished = check
+	return c
 }
 
 // NewCertRenewer returns an instance of CertRenewer
@@ -166,6 +175,12 @@ func (c *certRenewer) migrateCAKey(ctx context.Context, secret *corev1.Secret, k
 	}
 	now := time.Now()
 	certs = removeExpiredCertificates(now, certs...)
+	// going back to an algorithm the bundle already holds is what replicas with different settings do
+	// during a rollout, as every metrics replica runs a renewer on the same secrets. Waiting two
+	// intervals lets the serving certificate move over first and stops the bundle growing on every run
+	if hasKeyAlgorithm(certs, c.keyAlgorithm) && now.Before(certs[len(certs)-1].NotBefore.Add(certBackdate+2*c.certRenewalInterval)) {
+		return nil
+	}
 	// the serving certificate has to stay verifiable while the new CA propagates. If it would not,
 	// wait until it, or the CA that signed it, has been renewed
 	if !validateCert(now.Add(3*c.certRenewalInterval), cert, certs...) {
@@ -204,6 +219,17 @@ func (c *certRenewer) RenewTLS(ctx context.Context) error {
 				// bundle long enough to reach the webhook configurations
 				if now.Before(newest.NotBefore.Add(certBackdate + c.certRenewalInterval)) {
 					return nil
+				}
+				// age alone does not prove it arrived. Wait for it while the current certificate still
+				// has an interval left; after that, switching is no worse than letting it expire
+				if c.caPublished != nil && validateCert(now.Add(c.certRenewalInterval), cert, caCerts...) {
+					published, err := c.caPublished(ctx, newest)
+					if err != nil {
+						return fmt.Errorf("failed to check the CA is published (%w)", err)
+					}
+					if !published {
+						return nil
+					}
 				}
 			} else if !allCertificatesExpired(now.Add(c.renewBefore), cert) {
 				return nil

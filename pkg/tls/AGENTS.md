@@ -14,5 +14,9 @@ the bundle they already hold.
   while the serving certificate stays verifiable for at least three renewal intervals.
 - `RenewTLS` keeps serving a certificate signed under a previous CA key until the newest CA is one renewal interval
   old, even if the certificate is inside `renewBefore`. It then re-signs it.
+- For webhooks, age is not enough: `RenewTLS` also waits until every webhook configuration calling the server has
+  the new CA (`WebhookCAPublished`), unless the current certificate has less than one renewal interval left.
+- Going back to an algorithm the bundle already holds waits until the newest CA is two renewal intervals old. Every
+  metrics replica runs a renewer on the same secrets, so replicas with different settings must not take turns.
 - If the serving certificate or its CA is too close to expiry to wait, it is renewed under the existing CA key first
   and the new key is added on a later run.
