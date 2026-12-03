@@ -3,6 +3,7 @@ package loader
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -223,11 +224,14 @@ func TestWorkerPool_ResultChannelClosing(t *testing.T) {
 
 type blockingResourceClient struct {
 	dynamic.ResourceInterface
-	started chan struct{}
+	started     chan struct{}
+	startedOnce sync.Once
 }
 
 func (c *blockingResourceClient) List(ctx context.Context, opts v1.ListOptions) (*unstructured.UnstructuredList, error) {
-	close(c.started)
+	c.startedOnce.Do(func() {
+		close(c.started)
+	})
 	<-ctx.Done()
 	return nil, ctx.Err()
 }
@@ -393,4 +397,135 @@ func TestWorkerPool_IdempotentCloseAndConcurrentSubmit(t *testing.T) {
 
 	for range wp.GetResults() {
 	}
+}
+
+func TestWorkerPool_SubmitTaskBackpressureNoDrop(t *testing.T) {
+	logger := logrus.New()
+	wp := NewWorkerPool(WorkerPoolConfig{
+		Workers:   1,
+		QueueSize: 2,
+		Logger:    logger,
+	})
+	defer wp.Close(nil)
+
+	gvr := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}
+	gvk := schema.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"}
+	obj := &unstructured.Unstructured{}
+	obj.SetName("test-cm")
+	obj.SetNamespace("default")
+	obj.SetKind("ConfigMap")
+	obj.SetAPIVersion("v1")
+	resourceClient := createFakeClient(obj).Resource(gvr).Namespace("default")
+
+	const totalTasks = 10
+	go func() {
+		for i := 0; i < totalTasks; i++ {
+			wp.SubmitTask(context.Background(), LoadTask{
+				ID:        "task-" + string(rune('0'+i)),
+				GVK:       gvk,
+				GVR:       gvr,
+				Namespace: "default",
+				Client:    resourceClient,
+			})
+		}
+	}()
+
+	var results []LoadTaskResult
+	deadline := time.After(5 * time.Second)
+	for len(results) < totalTasks {
+		select {
+		case res, ok := <-wp.GetResults():
+			if !ok {
+				t.Fatalf("resultChan closed early after %d/%d results", len(results), totalTasks)
+			}
+			assert.NoError(t, res.Error)
+			results = append(results, res)
+		case <-deadline:
+			t.Fatalf("timed out waiting for result %d/%d; tasks were dropped", len(results)+1, totalTasks)
+		}
+	}
+	assert.Len(t, results, totalTasks)
+}
+
+func TestWorkerPool_SubmitTaskUnblocksOnCloseAndCancel(t *testing.T) {
+	t.Run("unblocks on Close without deadlocking RLock", func(t *testing.T) {
+		logger := logrus.New()
+		wp := NewWorkerPool(WorkerPoolConfig{
+			Workers:   1,
+			QueueSize: 1,
+			Logger:    logger,
+		})
+
+		blockingClient := &blockingResourceClient{started: make(chan struct{})}
+		// 1st task occupies the single worker; 2nd fills the queue of size 1.
+		wp.SubmitTask(context.Background(), LoadTask{ID: "in-flight", Namespace: "default", Client: blockingClient})
+		select {
+		case <-blockingClient.started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for blocking task to start")
+		}
+		wp.SubmitTask(context.Background(), LoadTask{ID: "queued", Namespace: "default", Client: blockingClient})
+
+		// 3rd task must block on full taskQueue, then unblock when Close(nil) is called.
+		submitDone := make(chan struct{})
+		go func() {
+			wp.SubmitTask(context.Background(), LoadTask{ID: "blocked-on-queue", Namespace: "default", Client: blockingClient})
+			close(submitDone)
+		}()
+
+		// Give the goroutine a moment to enter the blocking select on taskQueue.
+		time.Sleep(20 * time.Millisecond)
+
+		closeDone := make(chan struct{})
+		go func() {
+			wp.Close(nil)
+			close(closeDone)
+		}()
+
+		select {
+		case <-submitDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("SubmitTask remained blocked after Close(nil)")
+		}
+		select {
+		case <-closeDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close(nil) deadlocked with blocked SubmitTask")
+		}
+	})
+
+	t.Run("unblocks on caller context cancellation", func(t *testing.T) {
+		logger := logrus.New()
+		wp := NewWorkerPool(WorkerPoolConfig{
+			Workers:   1,
+			QueueSize: 1,
+			Logger:    logger,
+		})
+		defer wp.Close(nil)
+
+		blockingClient := &blockingResourceClient{started: make(chan struct{})}
+		wp.SubmitTask(context.Background(), LoadTask{ID: "in-flight", Namespace: "default", Client: blockingClient})
+		select {
+		case <-blockingClient.started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for blocking task to start")
+		}
+		wp.SubmitTask(context.Background(), LoadTask{ID: "queued", Namespace: "default", Client: blockingClient})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		submitDone := make(chan struct{})
+		go func() {
+			wp.SubmitTask(ctx, LoadTask{ID: "cancelled-submit", Namespace: "default", Client: blockingClient})
+			close(submitDone)
+		}()
+
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+
+		select {
+		case <-submitDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("SubmitTask remained blocked after caller context cancellation")
+		}
+	})
 }

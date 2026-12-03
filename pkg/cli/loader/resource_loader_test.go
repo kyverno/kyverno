@@ -339,4 +339,49 @@ func TestClusterLoader_executeTasks(t *testing.T) {
 		require.Len(t, results, 1)
 		assert.Equal(t, "task-0", results[0].TaskID)
 	})
+
+	t.Run("submits more tasks than queue capacity without dropping or deadlocking", func(t *testing.T) {
+		obj := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "v1",
+				"kind":       "Pod",
+				"metadata": map[string]interface{}{
+					"name":      "test-pod",
+					"namespace": "default",
+				},
+			},
+		}
+		client, err := dclient.NewFakeClient(runtime.NewScheme(), nil, obj)
+		require.NoError(t, err)
+
+		cl, err := NewClusterLoader(client, ResourceOptions{
+			ResourceTypes: []schema.GroupVersionKind{{Group: "", Version: "v1", Kind: "Pod"}},
+			Concurrency:   1, // QueueSize = 2
+			BatchSize:     100,
+			Namespace:     "default",
+			Timeout:       5 * time.Second,
+		})
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cl.Close(cancel)
+
+		gvr := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"}
+		gvk := schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Pod"}
+		resourceClient := client.GetDynamicInterface().Resource(gvr).Namespace("default")
+
+		var tasks []LoadTask
+		for i := 0; i < 10; i++ {
+			tasks = append(tasks, LoadTask{
+				ID:        "task-" + string(rune('0'+i)),
+				GVK:       gvk,
+				GVR:       gvr,
+				Namespace: "default",
+				Client:    resourceClient,
+			})
+		}
+
+		results, err := cl.executeTasks(ctx, tasks)
+		require.NoError(t, err)
+		assert.Len(t, results, 10)
+	})
 }

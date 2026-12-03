@@ -138,29 +138,39 @@ func (wp *WorkerPool) processTask(ctx context.Context, task LoadTask) LoadTaskRe
 
 func (wp *WorkerPool) SubmitTask(ctx context.Context, task LoadTask) {
 	wp.mu.RLock()
-	defer wp.mu.RUnlock()
-	if wp.closed {
-		wp.logger.Debug("worker pool is closed; ignoring submitted task: ", task.ID)
-		return
-	}
+	closed := wp.closed
 	var wpDone <-chan struct{}
 	if wp.ctx != nil {
 		wpDone = wp.ctx.Done()
 	}
+	wp.mu.RUnlock()
+
+	if closed {
+		wp.logger.Debug("worker pool is closed; ignoring submitted task: ", task.ID)
+		return
+	}
+
+	// Fast-path check so an already-cancelled context or closed pool never
+	// enqueues a task even when taskQueue has buffer capacity.
 	select {
 	case <-ctx.Done():
-		wp.logger.Debug("worker pool is closed; ignoring submitted task: ", task.ID)
+		wp.logger.Debug("context cancelled; ignoring submitted task: ", task.ID)
 		return
 	case <-wpDone:
 		wp.logger.Debug("worker pool is closed; ignoring submitted task: ", task.ID)
 		return
 	default:
-		select {
-		case wp.taskQueue <- task:
-			return
-		default:
-			wp.logger.Debug("task queue is full; ignoring submitted task: ", task.ID)
-		}
+	}
+
+	select {
+	case wp.taskQueue <- task:
+		return
+	case <-ctx.Done():
+		wp.logger.Debug("context cancelled; ignoring submitted task: ", task.ID)
+		return
+	case <-wpDone:
+		wp.logger.Debug("worker pool is closed; ignoring submitted task: ", task.ID)
+		return
 	}
 }
 
@@ -186,7 +196,6 @@ func (wp *WorkerPool) Close(cancel context.CancelFunc) {
 			wp.cancel()
 		}
 		wp.closed = true
-		close(wp.taskQueue)
 		wp.mu.Unlock()
 		wp.wg.Wait()
 		close(wp.resultChan)

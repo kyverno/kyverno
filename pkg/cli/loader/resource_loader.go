@@ -166,9 +166,21 @@ func (cl *ClusterLoader) executeTasks(ctx context.Context, tasks []LoadTask) ([]
 		return nil, nil
 	}
 
-	for _, task := range tasks {
-		cl.workerPool.SubmitTask(ctx, task)
-	}
+	submitCtx, cancelSubmit := context.WithCancel(ctx)
+	var submitWg sync.WaitGroup
+	defer submitWg.Wait()
+	defer cancelSubmit()
+
+	submitWg.Add(1)
+	go func() {
+		defer submitWg.Done()
+		for _, task := range tasks {
+			if submitCtx.Err() != nil {
+				return
+			}
+			cl.workerPool.SubmitTask(submitCtx, task)
+		}
+	}()
 
 	var results []LoadTaskResult
 	expectedResults := len(tasks)
