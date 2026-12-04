@@ -464,11 +464,42 @@ func (c *controller) enqueueVerifyWebhook() {
 	c.queue.Add(config.VerifyMutatingWebhookConfigurationName)
 }
 
-func (c *controller) recordPolicyState(policies ...engineapi.GenericPolicy) {
+func isValidatingWebhookPolicyType(policyType string) bool {
+	switch policyType {
+	case ValidatingPolicyType,
+		NamespacedValidatingPolicyType,
+		ImageValidatingPolicyType,
+		NamespacedImageValidatingPolicyType,
+		GeneratingPolicyType,
+		NamespacedGeneratingPolicyType:
+		return true
+	default:
+		return false
+	}
+}
+
+func isMutatingWebhookPolicyType(policyType string) bool {
+	switch policyType {
+	case MutatingPolicyType, NamespacedMutatingPolicyType:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *controller) recordPolicyState(isScope func(string) bool, policies ...engineapi.GenericPolicy) {
+	if c.stateRecorder == nil {
+		return
+	}
+	activeKeys := make([]string, 0, len(policies))
 	for _, policy := range policies {
 		if key := BuildRecorderKey(policy.GetKind(), policy.GetName(), policy.GetNamespace()); key != "" {
-			c.stateRecorder.Record(key)
+			activeKeys = append(activeKeys, key)
 		}
+	}
+	c.stateRecorder.ResetScope(isScope, activeKeys...)
+	for _, key := range activeKeys {
+		c.stateRecorder.Record(key)
 	}
 }
 
@@ -489,7 +520,7 @@ func (c *controller) reconcileResourceValidatingWebhookConfiguration(ctx context
 	if err := c.reconcileValidatingWebhookConfiguration(ctx, c.autoUpdateWebhooks, build); err != nil {
 		return err
 	}
-	c.recordPolicyState(policies...)
+	c.recordPolicyState(isValidatingWebhookPolicyType, policies...)
 	return nil
 }
 
@@ -508,7 +539,7 @@ func (c *controller) reconcileResourceMutatingWebhookConfiguration(ctx context.C
 	if err := c.reconcileMutatingWebhookConfiguration(ctx, c.autoUpdateWebhooks, build); err != nil {
 		return err
 	}
-	c.recordPolicyState(policies...)
+	c.recordPolicyState(isMutatingWebhookPolicyType, policies...)
 	return nil
 }
 

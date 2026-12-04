@@ -14,6 +14,8 @@ type Recorder struct {
 type StateRecorder interface {
 	Ready(string) (bool, bool)
 	Record(string)
+	Unrecord(string)
+	ResetScope(func(policyType string) bool, ...string)
 	Reset()
 	NotifyChannel() <-chan string
 }
@@ -44,6 +46,52 @@ func (s *Recorder) Record(key string) {
 
 	if s.notifyChan != nil && (!ok || !ready) {
 		s.notifyChan <- key
+	}
+}
+
+func (s *Recorder) Unrecord(key string) {
+	if key == "" {
+		return
+	}
+	s.lock.Lock()
+	wasReady, ok := s.data[key]
+	s.data[key] = false
+	s.lock.Unlock()
+
+	if s.notifyChan != nil && ok && wasReady {
+		s.notifyChan <- key
+	}
+}
+
+// ResetScope marks previously recorded keys matching isScope that are no longer
+// in activeKeys as not-ready, without disturbing active keys or other scopes, and
+// notifies listeners for each key that transitioned from ready to not-ready.
+func (s *Recorder) ResetScope(isScope func(policyType string) bool, activeKeys ...string) {
+	active := make(map[string]struct{}, len(activeKeys))
+	for _, k := range activeKeys {
+		if k != "" {
+			active[k] = struct{}{}
+		}
+	}
+	var transitioned []string
+	s.lock.Lock()
+	for k, wasReady := range s.data {
+		polType, _, _ := ParseRecorderKey(k)
+		if isScope(polType) {
+			if _, ok := active[k]; !ok {
+				s.data[k] = false
+				if wasReady {
+					transitioned = append(transitioned, k)
+				}
+			}
+		}
+	}
+	s.lock.Unlock()
+
+	if s.notifyChan != nil {
+		for _, k := range transitioned {
+			s.notifyChan <- k
+		}
 	}
 }
 

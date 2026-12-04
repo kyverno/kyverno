@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -114,7 +115,20 @@ func BuildValidatingAdmissionPolicy(
 	if _, ok := policyLabels[kyverno.LabelExcludeReporting]; ok {
 		vap.Labels[kyverno.LabelExcludeReporting] = "true"
 	}
+	setPolicyGenerationAnnotation(vap, policy.GetGeneration())
 	return nil
+}
+
+func setPolicyGenerationAnnotation(obj metav1.Object, generation int64) {
+	if generation <= 0 {
+		return
+	}
+	annotations := obj.GetAnnotations()
+	if annotations == nil {
+		annotations = make(map[string]string, 1)
+	}
+	annotations[AnnotationPolicyGeneration] = strconv.FormatInt(generation, 10)
+	obj.SetAnnotations(annotations)
 }
 
 func replaceExpressions(expr string, replacements map[string]string) string {
@@ -155,6 +169,7 @@ func BuildValidatingAdmissionPolicyBinding(
 	}
 	// set labels
 	controllerutils.SetManagedByKyvernoLabel(vapbinding)
+	setPolicyGenerationAnnotation(vapbinding, policy.GetGeneration())
 	return nil
 }
 

@@ -8,21 +8,25 @@ import (
 
 	"github.com/go-logr/logr"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	"github.com/kyverno/kyverno/pkg/admissionpolicy"
 	auth "github.com/kyverno/kyverno/pkg/auth/checker"
 	ivpolautogen "github.com/kyverno/kyverno/pkg/cel/policies/ivpol/autogen"
 	mpolautogen "github.com/kyverno/kyverno/pkg/cel/policies/mpol/autogen"
 	vpolautogen "github.com/kyverno/kyverno/pkg/cel/policies/vpol/autogen"
-	"github.com/kyverno/kyverno/pkg/client/clientset/versioned"
+	kyvernoclient "github.com/kyverno/kyverno/pkg/client/clientset/versioned"
 	policiesv1beta1informers "github.com/kyverno/kyverno/pkg/client/informers/externalversions/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/kyverno/kyverno/pkg/controllers"
 	"github.com/kyverno/kyverno/pkg/controllers/webhook"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	controllerutils "github.com/kyverno/kyverno/pkg/utils/controller"
+	datautils "github.com/kyverno/kyverno/pkg/utils/data"
 	"go.uber.org/multierr"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	admissionregistrationv1informers "k8s.io/client-go/informers/admissionregistration/v1"
+	admissionregistrationv1listers "k8s.io/client-go/listers/admissionregistration/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/client-go/util/workqueue"
@@ -40,15 +44,17 @@ type Controller interface {
 
 type controller struct {
 	dclient          dclient.Interface
-	client           versioned.Interface
+	client           kyvernoclient.Interface
 	queue            workqueue.TypedRateLimitingInterface[any]
 	authChecker      auth.AuthChecker
 	polStateRecorder webhook.StateRecorder
+	vapLister        admissionregistrationv1listers.ValidatingAdmissionPolicyLister
+	vapbindingLister admissionregistrationv1listers.ValidatingAdmissionPolicyBindingLister
 }
 
 func NewController(
 	dclient dclient.Interface,
-	client versioned.Interface,
+	client kyvernoclient.Interface,
 	vpolInformer policiesv1beta1informers.ValidatingPolicyInformer,
 	nvpolInformer policiesv1beta1informers.NamespacedValidatingPolicyInformer,
 	ivpolInformer policiesv1beta1informers.ImageValidatingPolicyInformer,
@@ -57,6 +63,8 @@ func NewController(
 	nmpolInformer policiesv1beta1informers.NamespacedMutatingPolicyInformer,
 	gpolInformer policiesv1beta1informers.GeneratingPolicyInformer,
 	ngpolInformer policiesv1beta1informers.NamespacedGeneratingPolicyInformer,
+	vapInformer admissionregistrationv1informers.ValidatingAdmissionPolicyInformer,
+	vapBindingInformer admissionregistrationv1informers.ValidatingAdmissionPolicyBindingInformer,
 	reportsSA string,
 	polStateRecorder webhook.StateRecorder,
 ) Controller {
@@ -208,7 +216,67 @@ func NewController(
 	if err != nil {
 		logger.Error(err, "failed to register event handlers for NamespacedGeneratingPolicy")
 	}
+
+	if vapInformer != nil {
+		c.vapLister = vapInformer.Lister()
+		_, err = controllerutils.AddEventHandlers(
+			vapInformer.Informer(),
+			c.enqueueOwningVPol,
+			func(oldObj, newObj interface{}) {
+				oldVAP, ok1 := oldObj.(*admissionregistrationv1.ValidatingAdmissionPolicy)
+				newVAP, ok2 := newObj.(*admissionregistrationv1.ValidatingAdmissionPolicy)
+				if !ok1 || !ok2 {
+					return
+				}
+				if oldVAP.GetResourceVersion() != newVAP.GetResourceVersion() ||
+					oldVAP.GetGeneration() != newVAP.GetGeneration() ||
+					!datautils.DeepEqual(oldVAP.Status, newVAP.Status) ||
+					!datautils.DeepEqual(oldVAP.GetDeletionTimestamp(), newVAP.GetDeletionTimestamp()) {
+					c.enqueueOwningVPol(newVAP)
+				}
+			},
+			c.enqueueOwningVPol,
+		)
+		if err != nil {
+			logger.Error(err, "failed to register event handlers for ValidatingAdmissionPolicy")
+		}
+	}
+
+	if vapBindingInformer != nil {
+		c.vapbindingLister = vapBindingInformer.Lister()
+		_, err = controllerutils.AddEventHandlers(
+			vapBindingInformer.Informer(),
+			c.enqueueOwningVPol,
+			func(oldObj, newObj interface{}) {
+				oldBinding, ok1 := oldObj.(*admissionregistrationv1.ValidatingAdmissionPolicyBinding)
+				newBinding, ok2 := newObj.(*admissionregistrationv1.ValidatingAdmissionPolicyBinding)
+				if !ok1 || !ok2 {
+					return
+				}
+				if oldBinding.GetResourceVersion() != newBinding.GetResourceVersion() ||
+					!datautils.DeepEqual(oldBinding.Spec, newBinding.Spec) ||
+					!datautils.DeepEqual(oldBinding.GetDeletionTimestamp(), newBinding.GetDeletionTimestamp()) {
+					c.enqueueOwningVPol(newBinding)
+				}
+			},
+			c.enqueueOwningVPol,
+		)
+		if err != nil {
+			logger.Error(err, "failed to register event handlers for ValidatingAdmissionPolicyBinding")
+		}
+	}
+
 	return c
+}
+
+func (c *controller) enqueueOwningVPol(raw interface{}) {
+	metaObj, ok := raw.(metav1.Object)
+	if !ok {
+		return
+	}
+	if vpolName, ok := admissionpolicy.OwningValidatingPolicyName(metaObj); ok {
+		c.queue.Add(webhook.BuildRecorderKey(webhook.ValidatingPolicyType, vpolName, ""))
+	}
 }
 
 func (c controller) Run(ctx context.Context, workers int) {
@@ -480,7 +548,7 @@ func (c controller) reconcileRBACPermissionsCondition(ctx context.Context, statu
 	}
 }
 
-func (c controller) reconcileBeta1Conditions(ctx context.Context, policy engineapi.GenericPolicy) *policiesv1beta1.ConditionStatus {
+func (c controller) reconcileBeta1Conditions(ctx context.Context, policy engineapi.GenericPolicy) (*policiesv1beta1.ConditionStatus, error) {
 	var key string
 	var matchConstraints admissionregistrationv1.MatchResources
 	// see the comment on autogenMatchConstraints in reconcileConditions
@@ -490,7 +558,8 @@ func (c controller) reconcileBeta1Conditions(ctx context.Context, policy enginea
 	// vapGenerated is true once a ValidatingAdmissionPolicy has been generated for
 	// this policy. Admission is then enforced by the generated VAP rather than
 	// Kyverno's own webhook, and the policy is deliberately no longer registered
-	// there, so Kyverno's webhook state must not gate its readiness.
+	// there, so readiness must reflect the generated VAP and binding state in the
+	// API server rather than Kyverno's webhook recorder.
 	vapGenerated := false
 	// backgroundEnabled gates the reports-controller RBAC permission check below:
 	// get/list/watch on the matched resources is only needed for background
@@ -503,14 +572,14 @@ func (c controller) reconcileBeta1Conditions(ctx context.Context, policy enginea
 		matchConstraints = policy.AsImageValidatingPolicy().GetMatchConstraints()
 		backgroundEnabled = policy.AsImageValidatingPolicy().GetSpec().BackgroundEnabled()
 		backgroundOnly = (!policy.AsImageValidatingPolicy().GetSpec().AdmissionEnabled() && backgroundEnabled)
-		status = &policy.AsImageValidatingPolicy().GetStatus().ConditionStatus
+		status = policy.AsImageValidatingPolicy().GetStatus().ConditionStatus.DeepCopy()
 		autogenMatchConstraints = c.resolveIvpolAutogenMatchConstraints(policy.AsImageValidatingPolicy())
 	case webhook.NamespacedImageValidatingPolicyType:
 		key = webhook.BuildRecorderKey(webhook.NamespacedImageValidatingPolicyType, policy.GetName(), policy.GetNamespace())
 		matchConstraints = policy.AsNamespacedImageValidatingPolicy().GetMatchConstraints()
 		backgroundEnabled = policy.AsNamespacedImageValidatingPolicy().GetSpec().BackgroundEnabled()
 		backgroundOnly = (!policy.AsNamespacedImageValidatingPolicy().GetSpec().AdmissionEnabled() && backgroundEnabled)
-		status = &policy.AsNamespacedImageValidatingPolicy().GetStatus().ConditionStatus
+		status = policy.AsNamespacedImageValidatingPolicy().GetStatus().ConditionStatus.DeepCopy()
 		autogenMatchConstraints = c.resolveIvpolAutogenMatchConstraints(policy.AsNamespacedImageValidatingPolicy())
 	case webhook.ValidatingPolicyType:
 		key = webhook.BuildRecorderKey(webhook.ValidatingPolicyType, policy.GetName(), "")
@@ -518,24 +587,54 @@ func (c controller) reconcileBeta1Conditions(ctx context.Context, policy enginea
 		backgroundEnabled = policy.AsValidatingPolicy().GetSpec().BackgroundEnabled()
 		backgroundOnly = (!policy.AsValidatingPolicy().GetSpec().AdmissionEnabled() && backgroundEnabled)
 		vapGenerated = policy.AsValidatingPolicy().GetStatus().Generated
-		status = &policy.AsValidatingPolicy().GetStatus().ConditionStatus
+		status = policy.AsValidatingPolicy().GetStatus().ConditionStatus.DeepCopy()
 		autogenMatchConstraints = c.resolveVpolAutogenMatchConstraints(policy.AsValidatingPolicy())
 	case webhook.NamespacedValidatingPolicyType:
 		key = webhook.BuildRecorderKey(webhook.NamespacedValidatingPolicyType, policy.GetName(), policy.GetNamespace())
 		matchConstraints = policy.AsNamespacedValidatingPolicy().GetMatchConstraints()
 		backgroundEnabled = policy.AsNamespacedValidatingPolicy().GetSpec().BackgroundEnabled()
 		backgroundOnly = (!policy.AsNamespacedValidatingPolicy().GetSpec().AdmissionEnabled() && backgroundEnabled)
-		vapGenerated = policy.AsNamespacedValidatingPolicy().GetStatus().Generated
-		status = &policy.AsNamespacedValidatingPolicy().GetStatus().ConditionStatus
+		status = policy.AsNamespacedValidatingPolicy().GetStatus().ConditionStatus.DeepCopy()
 		autogenMatchConstraints = c.resolveVpolAutogenMatchConstraints(policy.AsNamespacedValidatingPolicy())
 	}
 
 	if vapGenerated {
-		// explicitly mark the condition satisfied (rather than merely skipping the
-		// check) so a condition left over as False from before the VAP was
-		// generated - or before this recorder key was last recorded - gets
-		// corrected instead of sticking around stale.
-		status.SetReadyByCondition(policiesv1beta1.PolicyConditionTypeWebhookConfigured, metav1.ConditionTrue, "Admission is enforced by the generated ValidatingAdmissionPolicy.")
+		vpol := policy.AsValidatingPolicy()
+		vapExplicitlyDisabled := vpol != nil &&
+			vpol.Spec.AutogenConfiguration != nil &&
+			vpol.Spec.AutogenConfiguration.ValidatingAdmissionPolicy != nil &&
+			vpol.Spec.AutogenConfiguration.ValidatingAdmissionPolicy.Enabled != nil &&
+			!*vpol.Spec.AutogenConfiguration.ValidatingAdmissionPolicy.Enabled
+		if admissionpolicy.IsWebhookConfiguredReconciling(status) {
+			// Preserve the durable Reconciling marker set by admissionpolicy-generator while
+			// it is updating/deleting generated resources (or retrying a failed write).
+			ready := false
+			status.Ready = &ready
+		} else if vapExplicitlyDisabled || len(autogenMatchConstraints) > 0 {
+			status.SetReadyByCondition(
+				policiesv1beta1.PolicyConditionTypeWebhookConfigured,
+				metav1.ConditionFalse,
+				"Removing generated ValidatingAdmissionPolicy; waiting for webhook reconciliation.",
+			)
+		} else {
+			vap, binding, err := c.getGeneratedVAPResources(ctx, policy.GetName())
+			if err != nil {
+				return nil, err
+			}
+			vapReady, condMsg, typeCheckMsg := admissionpolicy.EvaluateValidatingAdmissionPolicyStatusForGeneration(
+				policy.GetUID(),
+				policy.GetName(),
+				policy.GetGeneration(),
+				vap,
+				binding,
+			)
+			if vapReady {
+				status.SetReadyByCondition(policiesv1beta1.PolicyConditionTypeWebhookConfigured, metav1.ConditionTrue, condMsg)
+			} else {
+				status.SetReadyByCondition(policiesv1beta1.PolicyConditionTypeWebhookConfigured, metav1.ConditionFalse, condMsg)
+			}
+			status.Message = typeCheckMsg
+		}
 	} else if !backgroundOnly {
 		if ready, ok := c.polStateRecorder.Ready(key); ready {
 			status.SetReadyByCondition(policiesv1beta1.PolicyConditionTypeWebhookConfigured, metav1.ConditionTrue, "Webhook configured.")
@@ -546,7 +645,47 @@ func (c controller) reconcileBeta1Conditions(ctx context.Context, policy enginea
 
 	c.reconcileRBACPermissionsCondition(ctx, status, matchConstraints, autogenMatchConstraints, backgroundEnabled)
 
-	return status
+	return status, nil
+}
+
+func (c controller) getGeneratedVAPResources(
+	ctx context.Context,
+	policyName string,
+) (*admissionregistrationv1.ValidatingAdmissionPolicy, *admissionregistrationv1.ValidatingAdmissionPolicyBinding, error) {
+	vapName := admissionpolicy.GeneratedValidatingAdmissionPolicyName(policyName)
+	bindingName := admissionpolicy.GeneratedValidatingAdmissionPolicyBindingName(policyName)
+
+	var vap *admissionregistrationv1.ValidatingAdmissionPolicy
+	var err error
+	switch {
+	case c.vapLister != nil:
+		vap, err = c.vapLister.Get(vapName)
+	case c.dclient != nil && c.dclient.GetKubeClient() != nil:
+		vap, err = c.dclient.GetKubeClient().AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, vapName, metav1.GetOptions{})
+	}
+	if err != nil {
+		if !errors.IsNotFound(err) {
+			return nil, nil, err
+		}
+		vap = nil
+	}
+
+	var binding *admissionregistrationv1.ValidatingAdmissionPolicyBinding
+	err = nil
+	switch {
+	case c.vapbindingLister != nil:
+		binding, err = c.vapbindingLister.Get(bindingName)
+	case c.dclient != nil && c.dclient.GetKubeClient() != nil:
+		binding, err = c.dclient.GetKubeClient().AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, bindingName, metav1.GetOptions{})
+	}
+	if err != nil {
+		if !errors.IsNotFound(err) {
+			return nil, nil, err
+		}
+		binding = nil
+	}
+
+	return vap, binding, nil
 }
 
 func (c controller) resolveGVRs(rules []admissionregistrationv1.NamedRuleWithOperations) []metav1.GroupVersionResource {

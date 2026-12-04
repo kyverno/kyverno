@@ -6,17 +6,21 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	"github.com/kyverno/kyverno/pkg/admissionpolicy"
 	"github.com/kyverno/kyverno/pkg/auth/checker"
-	"github.com/kyverno/kyverno/pkg/client/clientset/versioned"
+	kyvernoclient "github.com/kyverno/kyverno/pkg/client/clientset/versioned"
 	policiesv1beta1informers "github.com/kyverno/kyverno/pkg/client/informers/externalversions/policies.kyverno.io/v1beta1"
 	policiesv1beta1listers "github.com/kyverno/kyverno/pkg/client/listers/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/kyverno/kyverno/pkg/controllers"
+	"github.com/kyverno/kyverno/pkg/controllers/webhook"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	"github.com/kyverno/kyverno/pkg/event"
 	"github.com/kyverno/kyverno/pkg/logging"
 	"github.com/kyverno/kyverno/pkg/toggle"
 	controllerutils "github.com/kyverno/kyverno/pkg/utils/controller"
+	datautils "github.com/kyverno/kyverno/pkg/utils/data"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	admissionregistrationv1informers "k8s.io/client-go/informers/admissionregistration/v1"
@@ -42,7 +46,7 @@ const (
 type controller struct {
 	// clients
 	client          kubernetes.Interface
-	kyvernoClient   versioned.Interface
+	kyvernoClient   kyvernoclient.Interface
 	discoveryClient dclient.IDiscovery
 
 	// listers
@@ -63,8 +67,9 @@ type controller struct {
 	// queue
 	queue workqueue.TypedRateLimitingInterface[any]
 
-	eventGen event.Interface
-	checker  checker.AuthChecker
+	eventGen      event.Interface
+	checker       checker.AuthChecker
+	stateRecorder webhook.StateRecorder
 
 	// polexEnabled and exceptionNamespace mirror the runtime PolicyException gates
 	// (--enablePolicyException / --exceptionNamespace) so generated VAP/MAP resources
@@ -75,7 +80,7 @@ type controller struct {
 
 func NewController(
 	client kubernetes.Interface,
-	kyvernoClient versioned.Interface,
+	kyvernoClient kyvernoclient.Interface,
 	discoveryClient dclient.IDiscovery,
 	vpolInformer policiesv1beta1informers.ValidatingPolicyInformer,
 	nvpolInformer policiesv1beta1informers.NamespacedValidatingPolicyInformer,
@@ -92,6 +97,7 @@ func NewController(
 	mapbindingAlphaInformer admissionregistrationv1alpha1informers.MutatingAdmissionPolicyBindingInformer,
 	eventGen event.Interface,
 	checker checker.AuthChecker,
+	stateRecorder webhook.StateRecorder,
 	polexEnabled bool,
 	exceptionNamespace string,
 ) controllers.Controller {
@@ -111,6 +117,7 @@ func NewController(
 		queue:           queue,
 		eventGen:        eventGen,
 		checker:         checker,
+		stateRecorder:   stateRecorder,
 
 		polexEnabled:       polexEnabled,
 		exceptionNamespace: exceptionNamespace,
@@ -259,21 +266,15 @@ func (c *controller) reconcile(ctx context.Context, logger logr.Logger, key, nam
 
 func (c *controller) updatePolicyStatus(ctx context.Context, policy engineapi.GenericPolicy, generated bool, msg string) error {
 	if vpol := policy.AsValidatingPolicy(); vpol != nil {
-		latest := vpol.DeepCopy()
-		latest.Status.Generated = generated
-		latest.Status.GetConditionStatus().Message = msg
-
-		new, err := c.kyvernoClient.PoliciesV1beta1().ValidatingPolicies().UpdateStatus(ctx, latest, metav1.UpdateOptions{})
-		if err != nil {
-			logging.Error(err, "failed to update validating policy status", "name", vpol.GetName(), "status", latest.Status)
-			return err
-		}
-
-		logging.V(3).Info("updated validating policy status", "name", vpol.GetName(), "status", new.Status)
+		return c.updateValidatingPolicyStatus(ctx, vpol, generated, msg, false, "")
 	} else if mpol := policy.AsMutatingPolicy(); mpol != nil {
 		latest := mpol.DeepCopy()
+		wasGenerated := latest.Status.Generated
 		latest.Status.Generated = generated
 		latest.Status.GetConditionStatus().Message = msg
+		if c.stateRecorder != nil && (generated || wasGenerated) {
+			c.stateRecorder.Unrecord(webhook.BuildRecorderKey(webhook.MutatingPolicyType, mpol.GetName(), ""))
+		}
 
 		new, err := c.kyvernoClient.PoliciesV1beta1().MutatingPolicies().UpdateStatus(ctx, latest, metav1.UpdateOptions{})
 		if err != nil {
@@ -284,4 +285,84 @@ func (c *controller) updatePolicyStatus(ctx context.Context, policy engineapi.Ge
 		logging.V(3).Info("updated mutating policy status", "name", mpol.GetName(), "status", new.Status)
 	}
 	return nil
+}
+
+func (c *controller) updateValidatingPolicyStatus(
+	ctx context.Context,
+	vpol *policiesv1beta1.ValidatingPolicy,
+	generated bool,
+	msg string,
+	vapReady bool,
+	vapConditionMsg string,
+) error {
+	_, err := c.updateValidatingPolicyStatusWithResult(ctx, vpol, generated, msg, vapReady, vapConditionMsg, false)
+	return err
+}
+
+func (c *controller) updateValidatingPolicyStatusWithResult(
+	ctx context.Context,
+	vpol *policiesv1beta1.ValidatingPolicy,
+	generated bool,
+	msg string,
+	vapReady bool,
+	vapConditionMsg string,
+	reconciling bool,
+) (*policiesv1beta1.ValidatingPolicy, error) {
+	latest := vpol.DeepCopy()
+	wasGenerated := latest.Status.Generated
+	wasReconciling := admissionpolicy.IsWebhookConfiguredReconciling(&latest.Status.ConditionStatus)
+	latest.Status.Generated = generated
+	latest.Status.GetConditionStatus().Message = msg
+
+	// When handing enforcement off to a generated VAP that has not yet been observed by
+	// the API server (or back to Kyverno's webhook when deleting a generated VAP), clear
+	// readiness in the same status write so clients never observe generated=true with a
+	// stale ready=true from Kyverno's own webhook.
+	if generated && !vapReady {
+		if vapConditionMsg == "" {
+			vapConditionMsg = "Generated ValidatingAdmissionPolicy \"vpol-" + vpol.GetName() + "\" is not yet ready."
+		}
+		if reconciling {
+			admissionpolicy.SetWebhookConfiguredReconciling(&latest.Status.ConditionStatus, vapConditionMsg)
+		} else {
+			latest.Status.ConditionStatus.SetReadyByCondition(policiesv1beta1.PolicyConditionTypeWebhookConfigured, metav1.ConditionFalse, vapConditionMsg)
+			ready := false
+			latest.Status.ConditionStatus.Ready = &ready
+		}
+	} else if generated && vapReady && wasReconciling {
+		// Clear a lingering Reconciling marker from a previous interrupted reconcile so
+		// policystatus can re-evaluate both VAP readiness and RBAC permissions cleanly.
+		latest.Status.ConditionStatus.SetReadyByCondition(
+			policiesv1beta1.PolicyConditionTypeWebhookConfigured,
+			metav1.ConditionFalse,
+			"Generated ValidatingAdmissionPolicy resources reconciled; awaiting status verification.",
+		)
+		ready := false
+		latest.Status.ConditionStatus.Ready = &ready
+	} else if wasGenerated && !generated && vpol.Spec.AdmissionEnabled() {
+		latest.Status.ConditionStatus.SetReadyByCondition(policiesv1beta1.PolicyConditionTypeWebhookConfigured, metav1.ConditionFalse, "Policy is not configured in the webhook.")
+		ready := false
+		latest.Status.ConditionStatus.Ready = &ready
+	}
+
+	// Invalidate any cached webhook readiness entry whenever enforcement is delegated to a
+	// generated VAP or handed back to Kyverno's webhook, so policystatus cannot flip
+	// WebhookConfigured=True from a stale recorder entry before the webhook controller has
+	// stored the restored ValidatingWebhookConfiguration.
+	if c.stateRecorder != nil && (generated || wasGenerated) {
+		c.stateRecorder.Unrecord(webhook.BuildRecorderKey(webhook.ValidatingPolicyType, vpol.GetName(), ""))
+	}
+
+	if datautils.DeepEqual(vpol.Status, latest.Status) {
+		return latest, nil
+	}
+
+	newPol, err := c.kyvernoClient.PoliciesV1beta1().ValidatingPolicies().UpdateStatus(ctx, latest, metav1.UpdateOptions{})
+	if err != nil {
+		logging.Error(err, "failed to update validating policy status", "name", vpol.GetName(), "status", latest.Status)
+		return nil, err
+	}
+
+	logging.V(3).Info("updated validating policy status", "name", vpol.GetName(), "status", newPol.Status)
+	return newPol, nil
 }
