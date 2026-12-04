@@ -199,14 +199,14 @@ func (wp *WorkerPool) Cancel() {
 }
 
 func (wp *WorkerPool) Close(cancel context.CancelFunc) {
+	if cancel != nil {
+		cancel()
+	}
 	wp.closeOnce.Do(func() {
 		wp.mu.Lock()
 		wpCancel := wp.cancel
 		wp.closed = true
 		wp.mu.Unlock()
-		if cancel != nil {
-			cancel()
-		}
 		if wpCancel != nil {
 			wpCancel()
 		}

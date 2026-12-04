@@ -554,3 +554,19 @@ func TestWorkerPool_CloseWithReEntrantCancelCallback(t *testing.T) {
 		t.Fatal("WorkerPool.Close(wp.Cancel) deadlocked")
 	}
 }
+
+func TestWorkerPool_CloseInvokesCancelAfterPriorClose(t *testing.T) {
+	logger := logrus.New()
+	wp := NewWorkerPool(WorkerPoolConfig{
+		Workers:   1,
+		QueueSize: 1,
+		Logger:    logger,
+	})
+
+	wp.Close(nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	wp.Close(cancel)
+
+	assert.ErrorIs(t, ctx.Err(), context.Canceled, "caller cancel callback must run even after an earlier Close(nil)")
+}
