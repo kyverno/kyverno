@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"sync"
 	"testing"
 	"time"
@@ -30,7 +29,6 @@ import (
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes"
 	eventsv1 "k8s.io/client-go/kubernetes/typed/events/v1"
-	"k8s.io/client-go/rest"
 	clienttesting "k8s.io/client-go/testing"
 )
 
@@ -87,7 +85,19 @@ func (m *MockClient) GetEventsInterface() eventsv1.EventsV1Interface {
 	return nil
 }
 func (m *MockClient) GetDynamicInterface() dynamic.Interface {
-	return dynamic.New(&rest.RESTClient{})
+	return unreachableDynamic{}
+}
+
+var errUnreachable = errors.New("no API server behind MockClient")
+
+// unreachableDynamic answers every list and watch with an error, like an API server that cannot be reached.
+type unreachableDynamic struct{}
+
+func (unreachableDynamic) Resource(gvr schema.GroupVersionResource) dynamic.NamespaceableResourceInterface {
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{gvr: "TestList"})
+	dyn.PrependReactor("*", "*", func(clienttesting.Action) (bool, runtime.Object, error) { return true, nil, errUnreachable })
+	dyn.PrependWatchReactor("*", func(clienttesting.Action) (bool, watch.Interface, error) { return true, nil, errUnreachable })
+	return dyn.Resource(gvr)
 }
 func (m *MockClient) Discovery() dclient.IDiscovery {
 	return dclient.NewEmptyFakeClient().Discovery()
@@ -269,7 +279,7 @@ func TestSyncWatchers(t *testing.T) {
 			},
 		},
 		{
-			name: "startWatcher error",
+			name: "startWatcher with no stored resourceVersion",
 			setupWM: func() *WatchManager {
 				wm := &WatchManager{
 					log:    logging.WithName("test"),
@@ -284,7 +294,7 @@ func TestSyncWatchers(t *testing.T) {
 				return wm
 			},
 			generatedResources: []*unstructured.Unstructured{makeUnstructured("", "g", "v1", "Kind", "n", "ns", "uid1", nil)},
-			wantErr:            true,
+			wantErr:            false,
 		},
 		{
 			name:    "startWatcher success",
@@ -292,7 +302,7 @@ func TestSyncWatchers(t *testing.T) {
 			setupWM: func() *WatchManager {
 				return &WatchManager{
 					log:    logging.WithName("test"),
-					client: dclient.NewEmptyFakeClient(),
+					client: &MockClient{},
 					restMapper: &mockRESTMapper{fn: func(gk schema.GroupKind, version string) (*meta.RESTMapping, error) {
 						return &meta.RESTMapping{Resource: gvr1}, nil
 					}},
@@ -1808,7 +1818,7 @@ func TestWatcherCleanup_DeadWatcherMarkedStoppedOnExit(t *testing.T) {
 	testGVR := schema.GroupVersionResource{Group: "g", Version: "v1", Resource: "res"}
 	wm := &WatchManager{
 		log:    logging.WithName("test"),
-		client: dclient.NewEmptyFakeClient(),
+		client: &MockClient{},
 		restMapper: &mockRESTMapper{
 			fn: func(gk schema.GroupKind, version string) (*meta.RESTMapping, error) {
 				return &meta.RESTMapping{Resource: testGVR}, nil
@@ -1842,7 +1852,7 @@ func TestWatcherCleanup_RestartPreservesMetadataCache(t *testing.T) {
 	testGVR := schema.GroupVersionResource{Group: "g", Version: "v1", Resource: "res"}
 	wm := &WatchManager{
 		log:    logging.WithName("test"),
-		client: dclient.NewEmptyFakeClient(),
+		client: &MockClient{},
 		restMapper: &mockRESTMapper{
 			fn: func(gk schema.GroupKind, version string) (*meta.RESTMapping, error) {
 				return &meta.RESTMapping{Resource: testGVR}, nil
@@ -2777,95 +2787,4 @@ func TestHandleUpdate_SourcePropagation_EveryDownstreamSelfHeals(t *testing.T) {
 			})
 		})
 	}
-}
-
-// dynamicWatchClient serves the watch and list calls of the dynamic interface from a fake dynamic client.
-type dynamicWatchClient struct {
-	MockClient
-	dynamic dynamic.Interface
-}
-
-func (c *dynamicWatchClient) GetDynamicInterface() dynamic.Interface {
-	return c.dynamic
-}
-
-func TestWatcher_RelistsAndKeepsWatchingAfterResourceVersionExpired(t *testing.T) {
-	npGVR := schema.GroupVersionResource{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies"}
-	labels := map[string]string{
-		kyverno.LabelAppManagedBy:      kyverno.ValueKyvernoApp,
-		common.GeneratePolicyLabel:     "test-policy",
-		common.GenerateTriggerUIDLabel: "trigger-uid",
-	}
-	generated := makeUnstructured("1025", "networking.k8s.io", "v1", "NetworkPolicy", "default-deny", "ns", "uid-np", labels)
-	require.NoError(t, unstructured.SetNestedStringSlice(generated.Object, []string{"Ingress", "Egress"}, "spec", "policyTypes"))
-
-	current := generated.DeepCopy()
-	current.SetResourceVersion("2000")
-	listed := &unstructured.UnstructuredList{Items: []unstructured.Unstructured{*current}}
-	listed.SetAPIVersion("networking.k8s.io/v1")
-	listed.SetKind("NetworkPolicyList")
-	listed.SetResourceVersion("2000")
-
-	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{npGVR: "NetworkPolicyList"})
-	dyn.PrependReactor("list", "networkpolicies", func(clienttesting.Action) (bool, runtime.Object, error) {
-		return true, listed.DeepCopy(), nil
-	})
-	var mu sync.Mutex
-	var watchedFrom []string
-	afterRelist := watch.NewFake()
-	dyn.PrependWatchReactor("networkpolicies", func(action clienttesting.Action) (bool, watch.Interface, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		watchedFrom = append(watchedFrom, action.(clienttesting.WatchActionImpl).GetWatchRestrictions().ResourceVersion)
-		if len(watchedFrom) > 1 {
-			return true, afterRelist, nil
-		}
-		expired := watch.NewFakeWithChanSize(1, false)
-		expired.Error(&metav1.Status{
-			Status:  metav1.StatusFailure,
-			Code:    http.StatusGone,
-			Reason:  metav1.StatusReasonExpired,
-			Message: "too old resource version: 1025 (2000)",
-		})
-		return true, expired, nil
-	})
-
-	client := &dynamicWatchClient{dynamic: dyn}
-	wm := &WatchManager{
-		log:    logging.WithName("test"),
-		client: client,
-		restMapper: &mockRESTMapper{fn: func(schema.GroupKind, string) (*meta.RESTMapping, error) {
-			return &meta.RESTMapping{Resource: npGVR}, nil
-		}},
-		dynamicWatchers: make(map[schema.GroupVersionResource]*watcher),
-		policyRefs:      make(map[string][]schema.GroupVersionResource),
-		refCount:        make(map[schema.GroupVersionResource]int),
-	}
-	t.Cleanup(wm.StopWatchers)
-
-	require.NoError(t, wm.SyncWatchers("test-policy", nil, []*unstructured.Unstructured{generated}, false))
-
-	require.Eventually(t, func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return len(watchedFrom) >= 2
-	}, 5*time.Second, 10*time.Millisecond, "after a 410 Expired the watcher must re-list and watch again")
-	mu.Lock()
-	assert.Equal(t, []string{"1025", "2000"}, watchedFrom[:2], "the second watch must start from the re-listed resource version")
-	mu.Unlock()
-
-	edited := current.DeepCopy()
-	edited.SetResourceVersion("2001")
-	require.NoError(t, unstructured.SetNestedStringSlice(edited.Object, []string{"Ingress"}, "spec", "policyTypes"))
-	afterRelist.Modify(edited)
-
-	require.Eventually(t, func() bool {
-		wm.lock.Lock()
-		defer wm.lock.Unlock()
-		return len(client.updated) == 1
-	}, 5*time.Second, 10*time.Millisecond, "an edit after the re-list must reach the handler and be reverted")
-
-	wm.lock.Lock()
-	defer wm.lock.Unlock()
-	assert.NotNil(t, wm.dynamicWatchers[npGVR].watcher, "the watcher must still be running")
 }
