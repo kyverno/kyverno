@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	policiesv1alpha1 "github.com/kyverno/api/api/policies.kyverno.io/v1alpha1"
 	"github.com/stretchr/testify/require"
@@ -168,4 +169,25 @@ func TestResidualCapturesOptionalVariables(t *testing.T) {
 	require.Contains(t, cond, "optional.none()")
 	require.Equal(t, typeAllow, e.EvaluateConditions(context.Background(), &d, ok).Type)
 	require.NotEqual(t, typeAllow, e.EvaluateConditions(context.Background(), &d, bad).Type)
+}
+
+// A request waiting to compile a new condition gives up at its deadline
+// instead of queueing behind other compilations, and a later request compiles
+// and caches the same condition.
+func TestConditionsPoolHonorsDeadlineWhileCompiling(t *testing.T) {
+	t.Parallel()
+	pool, err := newConditionsPool(DefaultLimits())
+	require.NoError(t, err)
+	pool.compiling <- struct{}{}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, err = pool.program(ctx, "object == null")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	<-pool.compiling
+	prog, err := pool.program(context.Background(), "object == null")
+	require.NoError(t, err)
+	cached, err := pool.program(context.Background(), "object == null")
+	require.NoError(t, err)
+	require.Same(t, prog, cached)
 }

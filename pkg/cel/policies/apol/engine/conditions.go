@@ -72,7 +72,7 @@ func (e *engine) EvaluateConditions(ctx context.Context, decision *authorization
 		if err := ev.stopped(ctx); err != nil {
 			return false, err
 		}
-		prog, err := e.review.program(cond.GetCondition())
+		prog, err := e.review.program(ctx, cond.GetCondition())
 		if err != nil {
 			return false, err
 		}

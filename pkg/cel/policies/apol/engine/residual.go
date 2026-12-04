@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -27,10 +29,10 @@ import (
 // The result therefore never depends on later policy edits. If pruning fails,
 // the source expression is captured the same way, which evaluates exactly as
 // the full expression would.
-func (e *engine) residual(ev *evaluation, pol *apolcompiler.Policy, rule apolcompiler.CompiledRule, details *cel.EvalDetails, vars *lazy.MapValue) (string, error) {
+func (e *engine) residual(ctx context.Context, ev *evaluation, pol *apolcompiler.Policy, rule apolcompiler.CompiledRule, details *cel.EvalDetails, vars *lazy.MapValue) (string, error) {
 	expr, src, err := pruned(rule.AST, details)
 	if err == nil {
-		out, perr := e.selfContained(ev, pol, expr, src, vars)
+		out, perr := e.selfContained(ctx, ev, pol, expr, src, vars)
 		if perr == nil {
 			return out, nil
 		}
@@ -41,12 +43,12 @@ func (e *engine) residual(ev *evaluation, pol *apolcompiler.Policy, rule apolcom
 	// short-circuited it. Capture the unpruned source expression instead,
 	// which evaluates exactly as the full expression would.
 	logger.V(4).Info("pruned residual unusable, capturing the source expression", "policy", pol.Policy.Name, "rule", rule.Name, "error", err)
-	return e.selfContained(ev, pol, rule.AST.NativeRep().Expr(), rule.Expression, vars)
+	return e.selfContained(ctx, ev, pol, rule.AST.NativeRep().Expr(), rule.Expression, vars)
 }
 
 // selfContained binds the `request` and `variables` values an expression uses
 // and checks that the result compiles in the conditions environment.
-func (e *engine) selfContained(ev *evaluation, pol *apolcompiler.Policy, expr ast.Expr, src string, vars *lazy.MapValue) (string, error) {
+func (e *engine) selfContained(ctx context.Context, ev *evaluation, pol *apolcompiler.Policy, expr ast.Expr, src string, vars *lazy.MapValue) (string, error) {
 	refs := freeReferences(expr)
 	builder := newLiteralBuilder(ev.limits.MaxValueDepth)
 	if r, ok := refs[celcompiler.VariablesKey]; ok {
@@ -74,7 +76,7 @@ func (e *engine) selfContained(ev *evaluation, pol *apolcompiler.Policy, expr as
 	// The residual must compile in the conditions environment, which declares
 	// only object and oldObject: it is self-contained. Compiled programs are
 	// cached, so a repeated residual is not parsed again on the request path.
-	if _, err := e.authorize.program(src); err != nil {
+	if _, err := e.authorize.program(ctx, src); err != nil {
 		return "", fmt.Errorf("residual %q is not self-contained: %w", truncate(src, 256), err)
 	}
 	return src, nil
@@ -234,16 +236,44 @@ func toInterfaceMap(in map[string]ref.Val) map[string]any {
 }
 
 // program returns the cached program of a condition, compiling it in the
-// conditions environment on a cache miss.
-func (p *conditionsPool) program(expr string) (cel.Program, error) {
+// conditions environment on a cache miss. Concurrent misses for the same
+// condition share one compilation, and a caller whose context ends while it
+// waits to compile gets the context error instead of blocking.
+func (p *conditionsPool) program(ctx context.Context, expr string) (cel.Program, error) {
 	if cached, ok := p.programs.Get(expr); ok {
 		if prog, ok := cached.(cel.Program); ok {
 			return prog, nil
 		}
 	}
-	p.mu.Lock()
+	ch := p.inflight.DoChan(expr, func() (any, error) {
+		return p.compile(ctx, expr)
+	})
+	select {
+	case res := <-ch:
+		if res.Err == nil {
+			return res.Val.(cel.Program), nil
+		}
+		// The shared compilation ran under the context of the request that
+		// started it. If that request's deadline ended it, compile under this
+		// request's context instead.
+		if ctx.Err() == nil && (errors.Is(res.Err, context.Canceled) || errors.Is(res.Err, context.DeadlineExceeded)) {
+			return p.compile(ctx, expr)
+		}
+		return nil, res.Err
+	case <-ctx.Done():
+		return nil, fmt.Errorf("compiling condition: %w", ctx.Err())
+	}
+}
+
+// compile type-checks and plans a condition and caches the program.
+func (p *conditionsPool) compile(ctx context.Context, expr string) (cel.Program, error) {
+	select {
+	case p.compiling <- struct{}{}:
+	case <-ctx.Done():
+		return nil, fmt.Errorf("compiling condition: %w", ctx.Err())
+	}
 	checked, iss := p.env.Compile(expr)
-	p.mu.Unlock()
+	<-p.compiling
 	if iss.Err() != nil {
 		return nil, iss.Err()
 	}

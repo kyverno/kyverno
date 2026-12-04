@@ -25,7 +25,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 	"sync/atomic"
 
 	"cel.dev/cel-go/cel"
@@ -35,6 +34,7 @@ import (
 	celcompiler "github.com/kyverno/kyverno/pkg/cel/compiler"
 	apolcompiler "github.com/kyverno/kyverno/pkg/cel/policies/apol/compiler"
 	"github.com/kyverno/kyverno/pkg/logging"
+	"golang.org/x/sync/singleflight"
 	admissionv1 "k8s.io/api/admission/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	"k8s.io/apimachinery/pkg/util/json"
@@ -229,11 +229,15 @@ type conditionsPool struct {
 	env      *cel.Env
 	sem      chan struct{}
 	programs *lru.Cache
-	// mu serializes type-checking on the shared environment. cel.dev/cel-go
-	// v0.33.2 has a data race in checker.(*Env).Catalog when a shared env
-	// reports an undeclared reference concurrently (seen with go test -race).
-	// Compiled programs are cached, so the lock is held only on cache misses.
-	mu sync.Mutex
+	// compiling serializes type-checking on the shared environment.
+	// cel.dev/cel-go v0.33.2 has a data race in checker.(*Env).Catalog when a
+	// shared env reports an undeclared reference concurrently (seen with go
+	// test -race). Compiled programs are cached, so the lock is taken only on
+	// cache misses, and waiting for it honors the request deadline.
+	compiling chan struct{}
+	// inflight compiles a condition once when concurrent requests miss the
+	// cache for the same expression.
+	inflight singleflight.Group
 }
 
 func newConditionsPool(limits Limits) (*conditionsPool, error) {
@@ -243,9 +247,10 @@ func newConditionsPool(limits Limits) (*conditionsPool, error) {
 	}
 	celcompiler.WarmUpChecker(env)
 	return &conditionsPool{
-		env:      env,
-		sem:      make(chan struct{}, limits.MaxConcurrent),
-		programs: lru.New(limits.ConditionCacheSize),
+		env:       env,
+		sem:       make(chan struct{}, limits.MaxConcurrent),
+		programs:  lru.New(limits.ConditionCacheSize),
+		compiling: make(chan struct{}, 1),
 	}, nil
 }
 
@@ -424,7 +429,7 @@ func (e *engine) evaluatePolicy(ctx context.Context, ev *evaluation, p CompiledP
 		case err != nil:
 			res.addError(rule.Effect, id, err)
 		case types.IsUnknown(out):
-			expr, err := e.residual(ev, compiled, rule, details, lazyVars)
+			expr, err := e.residual(ctx, ev, compiled, rule, details, lazyVars)
 			if err != nil {
 				res.addError(rule.Effect, id, err)
 				continue
