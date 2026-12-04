@@ -3,6 +3,8 @@ package jmespath
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/md5" // #nosec G501
 	"crypto/rsa"
 	"crypto/sha1" // #nosec G505
@@ -16,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"net"
 	"net/url"
 	"path/filepath"
@@ -40,6 +43,21 @@ import (
 type PublicKey struct {
 	N string
 	E int
+}
+
+// ECDSAPublicKey is the x509_decode representation of an ECDSA public key.
+// The coordinates are decimal strings, like the RSA modulus in PublicKey,
+// so they keep their precision when decoded as JSON numbers would not.
+type ECDSAPublicKey struct {
+	Curve string
+	X     string
+	Y     string
+}
+
+// Ed25519PublicKey is the x509_decode representation of an Ed25519 public key.
+// Key holds the 32 raw key bytes, base64 encoded.
+type Ed25519PublicKey struct {
+	Key []byte
 }
 
 // function names
@@ -481,7 +499,7 @@ func GetFunctions(configuration config.Configuration) []FunctionEntry {
 			Handler: jpX509Decode,
 		},
 		ReturnType: []jpType{jpObject},
-		Note:       "decodes an x.509 certificate to an object. you may also use this in conjunction with `base64_decode` jmespath function to decode a base64-encoded certificate",
+		Note:       "decodes an x.509 certificate or certificate request with an RSA, ECDSA or Ed25519 public key to an object. you may also use this in conjunction with `base64_decode` jmespath function to decode a base64-encoded certificate",
 	}, {
 		FunctionEntry: gojmespath.FunctionEntry{
 			Name: timeToCron,
@@ -1195,7 +1213,8 @@ func encode[T any](in T) (any, error) {
 	return res, nil
 }
 
-func jpX509Decode(arguments []any) (any, error) {
+// decodePublicKey converts a parsed public key to the form x509_decode returns.
+func decodePublicKey(algorithm x509.PublicKeyAlgorithm, publicKey any, rawSubjectPublicKeyInfo []byte) (any, error) {
 	parseSubjectPublicKeyInfo := func(data []byte) (*rsa.PublicKey, error) {
 		spki := cryptobyte.String(data)
 		if !spki.ReadASN1(&spki, cryptobyte_asn1.SEQUENCE) {
@@ -1215,6 +1234,44 @@ func jpX509Decode(arguments []any) (any, error) {
 			return kk, nil
 		}
 	}
+	switch algorithm {
+	case x509.RSA:
+		pk, err := parseSubjectPublicKeyInfo(rawSubjectPublicKeyInfo)
+		if err != nil {
+			return nil, errors.New("failed to parse subject public key info")
+		}
+		return PublicKey{
+			N: pk.N.String(),
+			E: pk.E,
+		}, nil
+	case x509.ECDSA:
+		pk, ok := publicKey.(*ecdsa.PublicKey)
+		if !ok {
+			return nil, errors.New("failed to parse ecdsa public key")
+		}
+		// Bytes returns the uncompressed point: 0x04 || X || Y.
+		point, err := pk.Bytes()
+		if err != nil {
+			return nil, err
+		}
+		size := (len(point) - 1) / 2
+		return ECDSAPublicKey{
+			Curve: pk.Params().Name,
+			X:     new(big.Int).SetBytes(point[1 : 1+size]).String(),
+			Y:     new(big.Int).SetBytes(point[1+size:]).String(),
+		}, nil
+	case x509.Ed25519:
+		pk, ok := publicKey.(ed25519.PublicKey)
+		if !ok {
+			return nil, errors.New("failed to parse ed25519 public key")
+		}
+		return Ed25519PublicKey{Key: pk}, nil
+	default:
+		return nil, fmt.Errorf("unsupported public key algorithm %s, expected RSA, ECDSA or Ed25519", algorithm)
+	}
+}
+
+func jpX509Decode(arguments []any) (any, error) {
 	if input, err := validateArg(x509_decode, arguments, 0, reflect.String); err != nil {
 		return nil, err
 	} else if block, _ := pem.Decode([]byte(input.String())); block == nil {
@@ -1225,30 +1282,20 @@ func jpX509Decode(arguments []any) (any, error) {
 			var cert *x509.Certificate
 			if cert, err = x509.ParseCertificate(block.Bytes); err != nil {
 				return nil, err
-			} else if cert.PublicKeyAlgorithm != x509.RSA {
-				return nil, errors.New("certificate should use rsa algorithm")
-			} else if pk, err := parseSubjectPublicKeyInfo(cert.RawSubjectPublicKeyInfo); err != nil {
-				return nil, errors.New("failed to parse subject public key info")
+			} else if pk, err := decodePublicKey(cert.PublicKeyAlgorithm, cert.PublicKey, cert.RawSubjectPublicKeyInfo); err != nil {
+				return nil, err
 			} else {
-				cert.PublicKey = PublicKey{
-					N: pk.N.String(),
-					E: pk.E,
-				}
+				cert.PublicKey = pk
 				return encode(cert)
 			}
 		case "CERTIFICATE REQUEST":
 			var csr *x509.CertificateRequest
 			if csr, err = x509.ParseCertificateRequest(block.Bytes); err != nil {
 				return nil, err
-			} else if csr.PublicKeyAlgorithm != x509.RSA {
-				return nil, errors.New("certificate should use rsa algorithm")
-			} else if pk, err := parseSubjectPublicKeyInfo(csr.RawSubjectPublicKeyInfo); err != nil {
-				return nil, errors.New("failed to parse subject public key info")
+			} else if pk, err := decodePublicKey(csr.PublicKeyAlgorithm, csr.PublicKey, csr.RawSubjectPublicKeyInfo); err != nil {
+				return nil, err
 			} else {
-				csr.PublicKey = PublicKey{
-					N: pk.N.String(),
-					E: pk.E,
-				}
+				csr.PublicKey = pk
 				return encode(csr)
 			}
 		default:
