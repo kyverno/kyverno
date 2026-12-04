@@ -465,7 +465,7 @@ func isNoOpPodObject(expression string) bool {
 			return false
 		}
 	}
-	rest, ok := strings.CutPrefix(trimmed, "Object")
+	rest, ok := cutObjectType(trimmed)
 	if !ok {
 		return false
 	}
@@ -553,7 +553,7 @@ func wrapPodObjectConstructor(expression string, config string) (string, bool) {
 	}
 	leading := expression[:len(expression)-len(code)]
 
-	rest, ok := strings.CutPrefix(code, "Object")
+	rest, ok := cutObjectType(code)
 	if !ok {
 		return "", false
 	}
@@ -579,6 +579,17 @@ func wrapPodObjectConstructor(expression string, config string) (string, bool) {
 	innerContent := string(autogen.QualifyMutatingMetadataType([]byte(content[:endIndex]), config))
 	wrapper, closingBraces := podTemplateWrapper(config)
 	return leading + wrapper + innerContent + closingBraces + remaining, true
+}
+
+// cutObjectType strips the leading Object type name, which may be root-qualified
+// as in ".Object{...}".
+func cutObjectType(code string) (string, bool) {
+	if rest, ok := strings.CutPrefix(code, "."); ok {
+		if code, ok = trimLeftCELTrivia(rest); !ok {
+			return "", false
+		}
+	}
+	return strings.CutPrefix(code, "Object")
 }
 
 // podTemplateWrapper returns the constructor prefix and closing braces that nest
