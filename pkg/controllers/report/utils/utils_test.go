@@ -149,9 +149,9 @@ func TestGetIncludeReportingLabelRequirement(t *testing.T) {
 	assert.NotNil(t, req)
 }
 
-func TestFetchValidatingPolicies_SkipsPoliciesOwnedByOtherControllers(t *testing.T) {
+func TestFetchValidatingPolicies_SkipsPoliciesNotInKubernetesMode(t *testing.T) {
 	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
-	for name, mode := range map[string]string{"kyverno": "", "json": "JSON", "envoy": "Envoy", "http": "HTTP"} {
+	for name, mode := range map[string]string{"default": "", "kubernetes": "Kubernetes", "json": "JSON", "envoy": "Envoy", "http": "HTTP"} {
 		assert.NoError(t, indexer.Add(&policiesv1beta1.ValidatingPolicy{
 			ObjectMeta: metav1.ObjectMeta{Name: name},
 			Spec: policiesv1beta1.ValidatingPolicySpec{
@@ -165,7 +165,7 @@ func TestFetchValidatingPolicies_SkipsPoliciesOwnedByOtherControllers(t *testing
 	for _, policy := range policies {
 		names = append(names, policy.Name)
 	}
-	assert.ElementsMatch(t, []string{"kyverno", "json"}, names)
+	assert.ElementsMatch(t, []string{"default", "kubernetes"}, names)
 }
 
 // policyNames returns namespace/name for each policy, so tests can check which namespace it came from.

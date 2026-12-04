@@ -27,12 +27,24 @@ func warmUpTestScheme(t *testing.T) *kruntime.Scheme {
 	return scheme
 }
 
-// jsonPolicySpec is a ValidatingPolicy spec in JSON evaluation mode with the given validation, so it
-// compiles without needing a fully-populated match constraint.
-func jsonPolicySpec(expression string) policiesv1beta1.ValidatingPolicySpec {
+// testPolicySpec is a Kubernetes-mode ValidatingPolicy spec with the given validation. It matches
+// ConfigMaps, which have no autogen variants, so each policy compiles to a single cache entry.
+func testPolicySpec(expression string) policiesv1beta1.ValidatingPolicySpec {
 	return policiesv1beta1.ValidatingPolicySpec{
 		EvaluationConfiguration: &policiesv1beta1.EvaluationConfiguration{
-			Mode: policieskyvernoio.EvaluationModeJSON,
+			Mode: policieskyvernoio.EvaluationModeKubernetes,
+		},
+		MatchConstraints: &admissionregistrationv1.MatchResources{
+			ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+				RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+					Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+					Rule: admissionregistrationv1.Rule{
+						APIGroups:   []string{""},
+						APIVersions: []string{"v1"},
+						Resources:   []string{"configmaps"},
+					},
+				},
+			}},
 		},
 		Validations: []admissionregistrationv1.Validation{
 			{Expression: expression},
@@ -40,17 +52,17 @@ func jsonPolicySpec(expression string) policiesv1beta1.ValidatingPolicySpec {
 	}
 }
 
-func jsonPolicy(name string) *policiesv1beta1.ValidatingPolicy {
+func testPolicy(name string) *policiesv1beta1.ValidatingPolicy {
 	return &policiesv1beta1.ValidatingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
-		Spec:       jsonPolicySpec("true"),
+		Spec:       testPolicySpec("true"),
 	}
 }
 
-func namespacedJSONPolicy(name, namespace string) *policiesv1beta1.NamespacedValidatingPolicy {
+func namespacedTestPolicy(name, namespace string) *policiesv1beta1.NamespacedValidatingPolicy {
 	return &policiesv1beta1.NamespacedValidatingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
-		Spec:       jsonPolicySpec("true"),
+		Spec:       testPolicySpec("true"),
 	}
 }
 
@@ -72,7 +84,7 @@ func fetchedNames(t *testing.T, rec *reconciler) []string {
 func TestWarmUp_PopulatesPoliciesBeforeAnyReconcileEvent(t *testing.T) {
 	cl := fake.NewClientBuilder().
 		WithScheme(warmUpTestScheme(t)).
-		WithObjects(jsonPolicy("cluster-policy"), namespacedJSONPolicy("ns-policy", "default")).
+		WithObjects(testPolicy("cluster-policy"), namespacedTestPolicy("ns-policy", "default")).
 		Build()
 	rec := newReconciler(compiler.NewCompiler(), cl, nil, false)
 
@@ -96,11 +108,11 @@ func TestWarmUp_NoPolicies(t *testing.T) {
 func TestWarmUp_InvalidPolicyDoesNotBlockOthers(t *testing.T) {
 	broken := &policiesv1beta1.ValidatingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "a-broken-policy"},
-		Spec:       jsonPolicySpec("this is not ( valid cel"),
+		Spec:       testPolicySpec("this is not ( valid cel"),
 	}
 	cl := fake.NewClientBuilder().
 		WithScheme(warmUpTestScheme(t)).
-		WithObjects(broken, jsonPolicy("cluster-policy"), namespacedJSONPolicy("ns-policy", "default")).
+		WithObjects(broken, testPolicy("cluster-policy"), namespacedTestPolicy("ns-policy", "default")).
 		Build()
 	rec := newReconciler(compiler.NewCompiler(), cl, nil, false)
 
@@ -130,7 +142,7 @@ func (c *blockingCompiler) Compile(policy policiesv1beta1.ValidatingPolicyLike, 
 // not overwrite the newer one.
 func TestReconcile_ConcurrentReconcileDoesNotStoreStaleVersion(t *testing.T) {
 	ctx := context.Background()
-	policy := jsonPolicy("policy")
+	policy := testPolicy("policy")
 	policy.Labels = map[string]string{"version": "1"}
 	cl := fake.NewClientBuilder().WithScheme(warmUpTestScheme(t)).WithObjects(policy).Build()
 	blocking := &blockingCompiler{

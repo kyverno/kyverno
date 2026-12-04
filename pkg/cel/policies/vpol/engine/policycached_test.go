@@ -83,14 +83,14 @@ var policyKinds = []struct {
 	{
 		name: "ValidatingPolicy",
 		newPolicy: func(expression string) policiesv1beta1.ValidatingPolicyLike {
-			return &policiesv1beta1.ValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "p"}, Spec: jsonPolicySpec(expression)}
+			return &policiesv1beta1.ValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "p"}, Spec: testPolicySpec(expression)}
 		},
 		empty: func() policiesv1beta1.ValidatingPolicyLike { return &policiesv1beta1.ValidatingPolicy{} },
 	},
 	{
 		name: "NamespacedValidatingPolicy",
 		newPolicy: func(expression string) policiesv1beta1.ValidatingPolicyLike {
-			return &policiesv1beta1.NamespacedValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "default"}, Spec: jsonPolicySpec(expression)}
+			return &policiesv1beta1.NamespacedValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "default"}, Spec: testPolicySpec(expression)}
 		},
 		empty: func() policiesv1beta1.ValidatingPolicyLike { return &policiesv1beta1.NamespacedValidatingPolicy{} },
 	},
@@ -132,7 +132,7 @@ func TestReconcile_PolicyCachedCondition(t *testing.T) {
 			assert.Equal(t, rv, getPolicy(t, cl, key, kind.empty()).GetResourceVersion())
 
 			// fixing the policy sets the condition back to True
-			*got.GetValidatingPolicySpec() = jsonPolicySpec("true")
+			*got.GetValidatingPolicySpec() = testPolicySpec("true")
 			require.NoError(t, cl.Update(ctx, got))
 			require.NoError(t, reconcileVpol(t, rec, key))
 			got = getPolicy(t, cl, key, kind.empty())
@@ -225,32 +225,34 @@ func TestReconcile_PolicyCachedCondition_Generated(t *testing.T) {
 // PolicyCached condition while it owned the policy.
 func TestReconcile_PolicyCachedCondition_OtherController(t *testing.T) {
 	for _, kind := range policyKinds {
-		t.Run(kind.name, func(t *testing.T) {
-			ctx := context.Background()
-			policy := kind.newPolicy("object.(")
-			writes := 0
-			cl := policyCachedTestClient(t, &interceptor.Funcs{
-				SubResourceUpdate: func(ctx context.Context, c client.Client, subResource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
-					writes++
-					return c.SubResource(subResource).Update(ctx, obj, opts...)
-				},
-			}, policy)
-			rec := newPolicyCachedReconciler(compiler.NewCompiler(), cl)
-			key := client.ObjectKeyFromObject(policy)
+		for _, mode := range []policiesv1beta1.EvaluationMode{"Envoy", "JSON"} {
+			t.Run(kind.name+"/"+string(mode), func(t *testing.T) {
+				ctx := context.Background()
+				policy := kind.newPolicy("object.(")
+				writes := 0
+				cl := policyCachedTestClient(t, &interceptor.Funcs{
+					SubResourceUpdate: func(ctx context.Context, c client.Client, subResource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+						writes++
+						return c.SubResource(subResource).Update(ctx, obj, opts...)
+					},
+				}, policy)
+				rec := newPolicyCachedReconciler(compiler.NewCompiler(), cl)
+				key := client.ObjectKeyFromObject(policy)
 
-			require.NoError(t, reconcileVpol(t, rec, key))
-			require.Equal(t, 1, writes)
-			got := getPolicy(t, cl, key, kind.empty())
-			got.GetValidatingPolicySpec().EvaluationConfiguration.Mode = "Envoy"
-			require.NoError(t, cl.Update(ctx, got))
+				require.NoError(t, reconcileVpol(t, rec, key))
+				require.Equal(t, 1, writes)
+				got := getPolicy(t, cl, key, kind.empty())
+				got.GetValidatingPolicySpec().EvaluationConfiguration.Mode = mode
+				require.NoError(t, cl.Update(ctx, got))
 
-			require.NoError(t, reconcileVpol(t, rec, key))
-			assert.Equal(t, 1, writes)
-			cond := policyCachedCondition(getPolicy(t, cl, key, kind.empty()))
-			require.NotNil(t, cond)
-			assert.Equal(t, metav1.ConditionFalse, cond.Status)
-			assert.Empty(t, fetchedNames(t, rec))
-		})
+				require.NoError(t, reconcileVpol(t, rec, key))
+				assert.Equal(t, 1, writes)
+				cond := policyCachedCondition(getPolicy(t, cl, key, kind.empty()))
+				require.NotNil(t, cond)
+				assert.Equal(t, metav1.ConditionFalse, cond.Status)
+				assert.Empty(t, fetchedNames(t, rec))
+			})
+		}
 	}
 }
 

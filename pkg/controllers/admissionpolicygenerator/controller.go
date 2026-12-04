@@ -219,9 +219,9 @@ func (c *controller) reconcile(ctx context.Context, logger logr.Logger, key, nam
 			logger.Error(err, "unable to get the policy from policy informer")
 			return err
 		}
-		// policies owned by another controller, such as Kyverno Authz, are never generated, and
-		// resources generated before the policy changed owners are removed
-		if !celpolicies.IsKyvernoOwned(vpol.Spec) {
+		// JSON-mode policies and policies owned by another controller, such as Kyverno Authz, are
+		// never generated, and resources generated before the policy changed modes are removed
+		if !celpolicies.IsKubernetesMode(vpol.Spec) {
 			return c.deleteGeneratedVAP(ctx, vpol.GetName(), vpol.GetUID())
 		}
 		generateValidatingAdmissionPolicy := toggle.FromContext(ctx).GenerateValidatingAdmissionPolicy()
@@ -248,7 +248,7 @@ func (c *controller) reconcile(ctx context.Context, logger logr.Logger, key, nam
 			logger.Error(err, "unable to get the policy from policy informer")
 			return err
 		}
-		if !celpolicies.IsKyvernoOwned(mpol.Spec) {
+		if !celpolicies.IsKubernetesMode(mpol.Spec) {
 			return c.deleteGeneratedMAP(ctx, mpol.GetName(), mpol.GetUID())
 		}
 		generateMutatingAdmissionPolicy := toggle.FromContext(ctx).GenerateMutatingAdmissionPolicy()

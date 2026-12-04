@@ -13,6 +13,7 @@
 
 - Changed `--exceptionNamespace` so that leaving it unset now accepts no `PolicyException` resources, instead of behaving like `*`. Set it to a concrete namespace to keep exceptions working; `*` also works, but under `*` a namespaced policy only accepts exceptions filed in its own namespace, not from an arbitrary shared namespace.
 - Breaking: a `policies.kyverno.io` `PolicyException` that references a `Namespaced*Policy` kind must now set `spec.namespaces` to include the policy's namespace. Admission rejects such an exception without it, and existing ones without it stop applying. Cluster-scoped policy references ignore the field. Upgrade the CRDs before the controllers: an old CRD prunes `spec.namespaces`.
+- Breaking: the in-cluster Kyverno controllers no longer evaluate `policies.kyverno.io` policies with `spec.evaluation.mode: JSON`. Only the CLI evaluates JSON-mode policies. Kyverno still validates them when you create or update them, but doesn't cache them, register webhook rules for them, generate native admission policies from them, report on them, or write their status. Use `Kubernetes` mode, or omit the mode, for policies that you want Kyverno to enforce in a cluster.
 
 ## v1.13.0
 
