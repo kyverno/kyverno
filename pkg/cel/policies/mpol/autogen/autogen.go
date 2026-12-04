@@ -218,11 +218,21 @@ func convertPodToTemplate(spec *policiesv1beta1.MutatingPolicySpec, config strin
 	// has to name the field paths it reaches there. convertVariables keeps the
 	// pod-shaped expression for the JSONPatch and gives the converted mutations a
 	// template-qualified copy when a variable has both consumers.
+	// A variable a JSONPatch reads is rewritten as a selector like the patch
+	// itself, so one that declares object or oldObject as a local has the same
+	// problem and keeps the whole target in extraction mode.
+	jsonPatchVariables := resolveVariableConsumers(jsonPatchExpressions, spec.Variables, autogen.AnalyzeVariableSelectors)
+	for _, variable := range spec.Variables {
+		if jsonPatchVariables.Has(variable.Name) && autogen.BindsObjectLocally([]byte(variable.Expression)) {
+			return fmt.Sprintf("variable %q read by a JSONPatch binds object or oldObject locally, so its selectors cannot be moved to the pod template", variable.Name), false
+		}
+	}
+
 	typedSelectors := typedVariableSelectors(spec.Variables)
 	renamed, ok := convertVariables(
 		spec,
 		config,
-		resolveVariableConsumers(jsonPatchExpressions, spec.Variables, autogen.AnalyzeVariableSelectors),
+		jsonPatchVariables,
 		// only a read that carries constructor types needs a template-qualified copy
 		// shortcut: a variable both sides read as a typed object is still copied and
 		// evaluated twice; revisit if that has to hold for side-effecting variables.
