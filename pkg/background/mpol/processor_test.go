@@ -1015,14 +1015,16 @@ func TestProcess_SameNamedPolicyFromAnotherScope_DoesNotCountAsCompiled(t *testi
 
 func TestProcess_CompiledPolicyGenerationCheck(t *testing.T) {
 	tests := []struct {
-		name          string
-		policyGen     int64
-		compiledGen   int64
-		nilCompiled   bool
-		wantErr       bool
-		errContains   string
-		wantEvaluated bool
-		wantSuccess   bool
+		name              string
+		policyGen         int64
+		compiledGen       int64
+		compiledName      string
+		compiledNamespace string
+		nilCompiled       bool
+		wantErr           bool
+		errContains       string
+		wantEvaluated     bool
+		wantSuccess       bool
 	}{
 		{
 			name:          "stale compiled policy generation does not count as compiled",
@@ -1040,6 +1042,26 @@ func TestProcess_CompiledPolicyGenerationCheck(t *testing.T) {
 			wantErr:       false,
 			wantEvaluated: true,
 			wantSuccess:   true,
+		},
+		{
+			name:          "different compiled policy name with matching generation does not count as compiled",
+			policyGen:     2,
+			compiledGen:   2,
+			compiledName:  "other-mpol",
+			wantErr:       true,
+			errContains:   "mutating policy test-mpol is not compiled yet",
+			wantEvaluated: false,
+			wantSuccess:   false,
+		},
+		{
+			name:              "different compiled policy namespace with matching generation does not count as compiled",
+			policyGen:         2,
+			compiledGen:       2,
+			compiledNamespace: "other-ns",
+			wantErr:           true,
+			errContains:       "mutating policy test-mpol is not compiled yet",
+			wantEvaluated:     false,
+			wantSuccess:       false,
 		},
 		{
 			name:          "nil compiled policy does not count as compiled",
@@ -1066,13 +1088,30 @@ func TestProcess_CompiledPolicyGenerationCheck(t *testing.T) {
 			if tt.nilCompiled {
 				eng = &nilCompiledPolicyEngine{}
 			} else {
-				eng = &notCompiledEngine{compiled: &policiesv1beta1.MutatingPolicy{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:       "test-mpol",
-						Generation: tt.compiledGen,
-					},
-					Spec: backgroundScanSpec(),
-				}}
+				compiledName := tt.compiledName
+				if compiledName == "" {
+					compiledName = "test-mpol"
+				}
+				var compiled policiesv1beta1.MutatingPolicyLike
+				if tt.compiledNamespace != "" {
+					compiled = &policiesv1beta1.NamespacedMutatingPolicy{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:       compiledName,
+							Namespace:  tt.compiledNamespace,
+							Generation: tt.compiledGen,
+						},
+						Spec: backgroundScanSpec(),
+					}
+				} else {
+					compiled = &policiesv1beta1.MutatingPolicy{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:       compiledName,
+							Generation: tt.compiledGen,
+						},
+						Spec: backgroundScanSpec(),
+					}
+				}
+				eng = &notCompiledEngine{compiled: compiled}
 			}
 			sc := &fakeStatusControl{}
 			p := NewProcessor(fakeClient, kyvernoClient, eng, restMapper, &libs.FakeContextProvider{}, sc, event.NewFake(), config.NewDefaultConfiguration(false))
