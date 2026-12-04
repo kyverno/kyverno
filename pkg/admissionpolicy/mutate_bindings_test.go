@@ -343,10 +343,11 @@ func Test_Mutate_BindingMatchingUsesOriginalObject(t *testing.T) {
 	}
 }
 
-// Test_Mutate_ParamLookupFailureAfterProgress checks a parameter lookup that fails after an earlier
-// binding has already mutated the object: with failurePolicy Fail the request is rejected, so the
-// earlier mutation is rolled back and an error rule is reported; with failurePolicy Ignore the failing
-// binding is skipped and the earlier mutation is kept. Parameters are only looked up on the client path.
+// Test_Mutate_ParamLookupFailureAfterProgress checks a parameter lookup that fails between two
+// bindings that succeed: with failurePolicy Fail the request is rejected, so the earlier mutation is
+// rolled back and an error rule is reported; with failurePolicy Ignore the failing binding is skipped,
+// the earlier mutation is kept and the later binding still runs. Parameters are only looked up on the
+// client path.
 func Test_Mutate_ParamLookupFailureAfterProgress(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -366,8 +367,9 @@ func Test_Mutate_ParamLookupFailureAfterProgress(t *testing.T) {
 		{
 			name:          "failurePolicy Ignore",
 			failurePolicy: admissionregistrationv1beta1.Ignore,
-			wantReplicas:  2,
-			wantStatuses:  []engineapi.RuleStatus{engineapi.RuleStatusPass},
+			// 1 + 1 (inc-1) + 2 (inc-2)
+			wantReplicas: 4,
+			wantStatuses: []engineapi.RuleStatus{engineapi.RuleStatusPass, engineapi.RuleStatusPass},
 		},
 	}
 	for _, tt := range tests {
@@ -378,14 +380,16 @@ func Test_Mutate_ParamLookupFailureAfterProgress(t *testing.T) {
 			policy.Spec.ParamKind = &admissionregistrationv1beta1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"}
 			policy.Spec.Mutations[0].ApplyConfiguration.Expression = "Object{ spec: Object.spec{ replicas: object.spec.replicas + int(params.data.increment) } }"
 
-			existing := incrementParam("inc-1", "1")
+			existing := []*unstructured.Unstructured{incrementParam("inc-1", "1"), incrementParam("inc-2", "2")}
 			data := engineapi.NewMutatingAdmissionPolicyData(policy)
-			for _, paramName := range []string{"inc-1", "missing"} {
+			for _, paramName := range []string{"inc-1", "missing", "inc-2"} {
 				binding := newBinding("binding-" + paramName)
 				binding.Spec.ParamRef = &admissionregistrationv1beta1.ParamRef{Name: paramName, Namespace: "default"}
 				data.AddBinding(binding)
 			}
-			data.AddParam(existing)
+			for _, param := range existing {
+				data.AddParam(param)
+			}
 
 			resource, err := kubeutils.BytesToUnstructured([]byte(oneReplicaDeployment))
 			assert.NilError(t, err)
@@ -394,7 +398,7 @@ func Test_Mutate_ParamLookupFailureAfterProgress(t *testing.T) {
 			dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
 				runtime.NewScheme(),
 				map[schema.GroupVersionResource]string{{Version: "v1", Resource: "configmaps"}: "ConfigMapList"},
-				existing,
+				existing[0], existing[1],
 			)
 			client := dclient.NewFakeClientWithDisco(dyn, kube, namespacedDiscovery{dclient.NewFakeDiscoveryClient(nil)})
 
