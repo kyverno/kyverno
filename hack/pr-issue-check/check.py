@@ -33,8 +33,10 @@ query($owner: String!, $name: String!, $number: Int!) {
       createdAt
       baseRefName
       headRefName
+      headRepository { nameWithOwner }
       author { login __typename }
-      closingIssuesReferences(first: 50) {
+      closingIssuesReferences(first: 100) {
+        pageInfo { hasNextPage }
         nodes {
           number
           url
@@ -60,9 +62,16 @@ def is_triage_label(name):
     return name == "triage" or name.startswith("triage:")
 
 
-def cherry_pick_source(pr):
-    """Return the source PR number when the PR looks like a cherry-pick into a release branch, otherwise None."""
+def cherry_pick_source(pr, repo):
+    """Return the source PR number when the PR looks like a cherry-pick into a release branch, otherwise None.
+
+    Only same-repository branches qualify. Pushing to them requires write access, so a fork contributor can't claim
+    the exemption by naming a branch `cherry-pick-<merged PR>-...`.
+    """
     if not pr["baseRefName"].startswith("release-"):
+        return None
+    head_repo = (pr.get("headRepository") or {}).get("nameWithOwner") or ""
+    if head_repo.lower() != repo.lower():
         return None
     match = CHERRY_PICK_HEAD.match(pr["headRefName"])
     return int(match.group(1)) if match else None
@@ -79,7 +88,7 @@ def evaluate(pr, repo, source_merged=False, enforce_after=None):
     author = pr.get("author") or {}
     if author.get("__typename") == "Bot" or (author.get("login") or "").endswith("[bot]"):
         return EXEMPT, []
-    if cherry_pick_source(pr) is not None and source_merged:
+    if cherry_pick_source(pr, repo) is not None and source_merged:
         return EXEMPT, []
 
     issues = pr["closingIssuesReferences"]["nodes"]
@@ -95,7 +104,8 @@ def evaluate(pr, repo, source_merged=False, enforce_after=None):
     if in_triage:
         return TRIAGE, in_triage
 
-    if not any(i["state"] == "OPEN" for i in issues):
+    # A backport into a release branch links the original issue, which its main-branch fix usually closed already.
+    if not pr["baseRefName"].startswith("release-") and not any(i["state"] == "OPEN" for i in issues):
         return NOT_OPEN, issues
     return PASS, issues
 
@@ -156,7 +166,11 @@ def fetch_pr(repo, number):
         "-F", f"name={name}",
         "-F", f"number={number}",
     )
-    return json.loads(out)["data"]["repository"]["pullRequest"]
+    pr = json.loads(out)["data"]["repository"]["pullRequest"]
+    if pr["closingIssuesReferences"]["pageInfo"]["hasNextPage"]:
+        # Fail closed rather than evaluate a partial list that could hide a triage issue.
+        raise RuntimeError(f"PR #{number} links more than 100 issues; reduce the number of linked issues.")
+    return pr
 
 
 def is_merged(repo, number):
@@ -217,7 +231,7 @@ def main(argv=None):
         return 0
 
     enforce_after = enforcement_start(args.repo)
-    source = cherry_pick_source(pr)
+    source = cherry_pick_source(pr, args.repo)
     source_merged = source is not None and is_merged(args.repo, source)
 
     outcome, issues = evaluate(pr, args.repo, source_merged, enforce_after)

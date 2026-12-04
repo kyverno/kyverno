@@ -22,7 +22,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      issues: read # Reads labels of linked issues.
+      issues: write # Reads linked-issue labels and writes the PR comment through the issues API.
       pull-requests: write # Comments on and closes the PR.
     steps:
       - name: Checkout trusted tooling only
