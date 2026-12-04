@@ -191,3 +191,26 @@ func TestConditionsPoolHonorsDeadlineWhileCompiling(t *testing.T) {
 	require.NoError(t, err)
 	require.Same(t, prog, cached)
 }
+
+// A root-qualified reference that no comprehension variable shadows is
+// captured like an unqualified one.
+func TestResidualCapturesRootQualifiedReferences(t *testing.T) {
+	t.Parallel()
+	vars := []admissionregistrationv1.Variable{{Name: "prefix", Expression: ".request.user + '-'"}}
+	for _, expr := range []string{
+		"object.spec.containers.all(c, c.name.startsWith(.variables.prefix))",
+		"object.spec.containers.all(c, c.name.startsWith(.request.user + '-'))",
+	} {
+		t.Run(expr, func(t *testing.T) {
+			t.Parallel()
+			e := newEngine(t, policy("p", vars, rule("a", allowE, expr)))
+			d := e.Authorize(context.Background(), sar("create", "dev"), true)
+			require.Equal(t, typeMap, d.Type, "%+v", d)
+			other := engineWith(t, StaticProvider())
+			ok := admission(`{"metadata":{"name":"x"},"spec":{"containers":[{"name":"alice-a"}]}}`, "")
+			bad := admission(`{"metadata":{"name":"x"},"spec":{"containers":[{"name":"bob-a"}]}}`, "")
+			require.Equal(t, typeAllow, other.EvaluateConditions(context.Background(), &d, ok).Type)
+			require.NotEqual(t, typeAllow, other.EvaluateConditions(context.Background(), &d, bad).Type)
+		})
+	}
+}

@@ -111,6 +111,13 @@ Only pure libraries are available: the CEL standard library and the
 Kubernetes CEL libraries. Kyverno libraries that do I/O or read cluster state,
 such as `resource`, `http`, `image`, and `globalContext`, are not.
 
+A rule can't use a root-qualified `.request` or `.variables` inside a
+comprehension whose variable has the same name, such as
+`object.spec.containers.all(request, request.name == .request.user)`. Kyverno
+captures `request` and `variables` into a condition as local `cel.bind`
+variables, which a root-qualified name skips, so the policy fails to compile.
+Rename the comprehension variable instead.
+
 ## Evaluation
 
 1. A policy applies when the request matches `matchSubjects` and

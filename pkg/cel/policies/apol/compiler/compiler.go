@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	"cel.dev/cel-go/cel"
+	celast "cel.dev/cel-go/common/ast"
 	"cel.dev/cel-go/common/types"
 	"cel.dev/cel-go/ext"
 	policiesv1alpha1 "github.com/kyverno/api/api/policies.kyverno.io/v1alpha1"
@@ -166,6 +167,11 @@ func (c *compilerImpl) Compile(policy *policiesv1alpha1.AuthorizingPolicy) (*Pol
 			allErrs = append(allErrs, field.Invalid(rpath, rule.Expression, "must evaluate to bool"))
 			continue
 		}
+		if name, ok := shadowedRootReference(ast); ok {
+			allErrs = append(allErrs, field.Invalid(rpath, rule.Expression, fmt.Sprintf(
+				"uses .%[1]s inside a comprehension whose variable is named %[1]s; rename the comprehension variable", name)))
+			continue
+		}
 		prog, err := celcompiler.NewProgram(ruleEnv, ast, ProgramOptions(true)...)
 		if err != nil {
 			allErrs = append(allErrs, field.Invalid(rpath, rule.Expression, err.Error()))
@@ -189,4 +195,23 @@ func (c *compilerImpl) Compile(policy *policiesv1alpha1.AuthorizingPolicy) (*Pol
 		Variables: variables,
 		Rules:     rules,
 	}, nil
+}
+
+// shadowedRootReference returns the name of a root-qualified `.request` or
+// `.variables` reference made where a comprehension variable shadows the
+// name. A residual condition captures request and variables values with
+// cel.bind, which declares local variables that a root-qualified reference
+// skips, so such a rule cannot become a self-contained condition. The checked
+// AST keeps the leading dot only when a local variable shadows the name.
+func shadowedRootReference(checked *cel.Ast) (string, bool) {
+	for _, name := range []string{celcompiler.RequestKey, celcompiler.VariablesKey} {
+		root := "." + name
+		found := celast.MatchDescendants(celast.NavigateAST(checked.NativeRep()), func(e celast.NavigableExpr) bool {
+			return e.Kind() == celast.IdentKind && e.AsIdent() == root
+		})
+		if len(found) > 0 {
+			return name, true
+		}
+	}
+	return "", false
 }

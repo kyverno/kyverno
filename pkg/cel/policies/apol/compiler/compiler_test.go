@@ -44,6 +44,19 @@ func TestCompile(t *testing.T) {
 		name:  "cel.bind is available",
 		rules: []policiesv1alpha1.AuthorizingRule{allowRule("a", "cel.bind(u, request.user, u == 'alice')")},
 	}, {
+		name:  "root-qualified request",
+		vars:  []admissionregistrationv1.Variable{{Name: "u", Expression: ".request.user"}},
+		rules: []policiesv1alpha1.AuthorizingRule{allowRule("a", "object.spec.containers.all(c, c.name == .request.user && c.name == .variables.u)")},
+	}, {
+		name:       "root-qualified request shadowed by a comprehension variable",
+		rules:      []policiesv1alpha1.AuthorizingRule{allowRule("a", "object.spec.containers.all(request, request.name == .request.user)")},
+		wantFields: []string{"spec.rules[0].expression"},
+	}, {
+		name:       "root-qualified variables shadowed by a comprehension variable",
+		vars:       []admissionregistrationv1.Variable{{Name: "u", Expression: "request.user"}},
+		rules:      []policiesv1alpha1.AuthorizingRule{allowRule("a", "object.spec.containers.all(variables, variables.name == .variables.u)")},
+		wantFields: []string{"spec.rules[0].expression"},
+	}, {
 		name:       "syntax error",
 		rules:      []policiesv1alpha1.AuthorizingRule{allowRule("a", "this is not cel")},
 		wantFields: []string{"spec.rules[0].expression"},
