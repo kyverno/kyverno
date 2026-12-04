@@ -3,6 +3,7 @@ package compiler
 import (
 	"context"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
@@ -261,4 +262,55 @@ func nested(t *testing.T, value any, keys ...string) any {
 		}
 	}
 	return value
+}
+
+// TestEvaluateAutogenJSONPatchFailuresReadThePodTemplate checks the failure
+// paths against the pod template. A failing test op leaves the object
+// unchanged; it compares the pod label, so it would pass and let the add
+// through if it still read the workload, whose label holds the expected value.
+// A replace of a pointer the pod template lacks reports an error.
+func TestEvaluateAutogenJSONPatchFailuresReadThePodTemplate(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		expression string
+		check      func(t *testing.T, workload jsonPatchWorkload, res *EvaluationResult)
+	}{{
+		name:       "failing test op leaves the object unchanged",
+		expression: `[JSONPatch{op: "add", path: "/metadata/labels/checked", value: "true"}, JSONPatch{op: "test", path: "/metadata/labels/app", value: "workload"}]`,
+		check: func(t *testing.T, workload jsonPatchWorkload, res *EvaluationResult) {
+			require.NoError(t, res.Error)
+			require.NotNil(t, res.PatchedResource)
+			assert.Equal(t, workload.attributes().obj.(*unstructured.Unstructured).Object, res.PatchedResource.Object)
+		},
+	}, {
+		name:       "replace of a pointer the pod template lacks fails",
+		expression: `[JSONPatch{op: "replace", path: "/metadata/annotations/missing", value: "x"}]`,
+		check: func(t *testing.T, workload jsonPatchWorkload, res *EvaluationResult) {
+			require.Error(t, res.Error)
+			assert.Contains(t, res.Error.Error(), "/"+strings.Join(workload.template, "/")+"/metadata/annotations/missing")
+		},
+	}} {
+		for _, workload := range jsonPatchWorkloads {
+			t.Run(workload.controller+"/"+tt.name, func(t *testing.T) {
+				policy := autogenDeploymentPolicy([]admissionregistrationv1alpha1.Mutation{{
+					PatchType: admissionregistrationv1alpha1.PatchTypeJSONPatch,
+					JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: tt.expression},
+				}}, nil)
+				policy.Spec.AutogenConfiguration.PodControllers.Controllers = []string{workload.controller}
+
+				generated, err := mpolautogen.Autogen(policy)
+				require.NoError(t, err)
+				rule, ok := generated[workload.config]
+				require.True(t, ok, "expected %q, got %v", workload.config, generated)
+
+				compiled, errs := NewCompiler().Compile(&v1beta1.MutatingPolicy{Spec: v1beta1.MutatingPolicySpec{
+					Mutations: rule.Spec.Mutations,
+				}}, nil)
+				require.Empty(t, errs)
+				res := compiled.Evaluate(context.TODO(), workload.attributes(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}}, admissionv1.AdmissionRequest{}, &fakeTCM{}, nil, &libs.FakeContextProvider{})
+				require.NotNil(t, res)
+				tt.check(t, workload, res)
+			})
+		}
+	}
 }
