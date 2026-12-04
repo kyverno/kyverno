@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apiserver/pkg/admission"
 )
 
@@ -1018,6 +1019,8 @@ func TestProcess_CompiledPolicyGenerationCheck(t *testing.T) {
 		name              string
 		policyGen         int64
 		compiledGen       int64
+		policyUID         types.UID
+		compiledUID       types.UID
 		compiledName      string
 		compiledNamespace string
 		nilCompiled       bool
@@ -1036,12 +1039,25 @@ func TestProcess_CompiledPolicyGenerationCheck(t *testing.T) {
 			wantSuccess:   false,
 		},
 		{
-			name:          "matching compiled policy generation counts as compiled",
+			name:          "matching compiled policy generation and UID counts as compiled",
 			policyGen:     2,
 			compiledGen:   2,
+			policyUID:     "uid-1",
+			compiledUID:   "uid-1",
 			wantErr:       false,
 			wantEvaluated: true,
 			wantSuccess:   true,
+		},
+		{
+			name:          "stale compiled policy UID with matching generation does not count as compiled",
+			policyGen:     1,
+			compiledGen:   1,
+			policyUID:     "uid-new",
+			compiledUID:   "uid-old",
+			wantErr:       true,
+			errContains:   "mutating policy test-mpol is not compiled yet",
+			wantEvaluated: false,
+			wantSuccess:   false,
 		},
 		{
 			name:          "different compiled policy name with matching generation does not count as compiled",
@@ -1079,6 +1095,7 @@ func TestProcess_CompiledPolicyGenerationCheck(t *testing.T) {
 			mpol := &policiesv1beta1.MutatingPolicy{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:       "test-mpol",
+					UID:        tt.policyUID,
 					Generation: tt.policyGen,
 				},
 				Spec: backgroundScanSpec(),
@@ -1098,6 +1115,7 @@ func TestProcess_CompiledPolicyGenerationCheck(t *testing.T) {
 						ObjectMeta: metav1.ObjectMeta{
 							Name:       compiledName,
 							Namespace:  tt.compiledNamespace,
+							UID:        tt.compiledUID,
 							Generation: tt.compiledGen,
 						},
 						Spec: backgroundScanSpec(),
@@ -1106,6 +1124,7 @@ func TestProcess_CompiledPolicyGenerationCheck(t *testing.T) {
 					compiled = &policiesv1beta1.MutatingPolicy{
 						ObjectMeta: metav1.ObjectMeta{
 							Name:       compiledName,
+							UID:        tt.compiledUID,
 							Generation: tt.compiledGen,
 						},
 						Spec: backgroundScanSpec(),

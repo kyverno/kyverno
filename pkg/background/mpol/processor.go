@@ -126,12 +126,17 @@ func (p *processor) Process(ur *kyvernov2.UpdateRequest) error {
 		logger.V(2).Info("skipping update request for a mutating policy owned by another controller", "ur", ur.GetName(), "policy", ur.Spec.GetPolicyKey())
 		return updateURStatus(p.statusControl, *ur, nil, nil)
 	}
-	// The request for a new or updated policy can arrive before the engine has compiled that policy
-	// or its latest generation; return an error so it is retried with backoff, since evaluating now
-	// would match nothing or evaluate against a stale compiled policy and complete silently as a no-op.
-	// The lookup also matches bare names, so check the compiled policy is this one and on the same generation.
+	// The request for a new, updated, or recreated policy can arrive before the engine has compiled
+	// that policy or its latest generation; return an error so it is retried with backoff, since
+	// evaluating now would match nothing or evaluate against a stale compiled policy and complete
+	// silently as a no-op (or apply deleted rules if a policy was recreated with the same generation).
+	// The lookup also matches bare names, so check the compiled policy is this one (key, UID, and generation).
 	key := mpolengine.PolicyKey(mpol)
-	if compiled, err := p.engine.GetCompiledPolicy(key); err != nil || compiled.Policy == nil || mpolengine.PolicyKey(compiled.Policy) != key || (mpol.GetGeneration() != 0 && compiled.Policy.GetGeneration() != mpol.GetGeneration()) {
+	if compiled, err := p.engine.GetCompiledPolicy(key); err != nil ||
+		compiled.Policy == nil ||
+		mpolengine.PolicyKey(compiled.Policy) != key ||
+		(mpol.GetUID() != "" && compiled.Policy.GetUID() != mpol.GetUID()) ||
+		(mpol.GetGeneration() != 0 && compiled.Policy.GetGeneration() != mpol.GetGeneration()) {
 		return fmt.Errorf("mutating policy %s is not compiled yet", key)
 	}
 
