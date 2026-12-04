@@ -154,6 +154,26 @@ func TestAutogenBareBuiltInJSONPatchMovesToTemplate(t *testing.T) {
 	assert.Equal(t, templateJSONPatch(expression, autogen.AutogenDefaults), generated.Spec.Mutations[0].JSONPatch.Expression)
 }
 
+// A JSONPatch that declares object or oldObject as a local cannot have its
+// selectors moved safely, so the target falls back to extraction mode with its
+// original spec instead of reading the local as the pod template.
+func TestAutogenJSONPatchBindingObjectLocallyFallsBack(t *testing.T) {
+	expression := `[{'spec': {'image': 'nginx'}}].map(object, JSONPatch{op: "add", path: "/metadata/labels/image", value: object.spec.image})`
+	policy := newMutatingPolicyForController([]string{"deployments"}, []admissionregistrationv1alpha1.Mutation{
+		{JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: expression}},
+	})
+
+	result, err := Autogen(policy)
+	require.NoError(t, err)
+	require.Contains(t, result, ExtractionReplacementsRef, "got refs %v", sets.List(sets.KeySet(result)))
+	assert.NotContains(t, result, autogen.AutogenDefaults)
+	assert.Equal(t, expression, result[ExtractionReplacementsRef].Spec.Mutations[0].JSONPatch.Expression)
+
+	reason, ok := convertPodToTemplate(policy.Spec.DeepCopy(), autogen.AutogenDefaults)
+	assert.False(t, ok)
+	assert.Contains(t, reason, "binds object or oldObject locally")
+}
+
 // A supported pod-shaped mutation next to a JSONPatch keeps the bare target in
 // built-in mode: the ApplyConfiguration is wrapped for the pod template, the
 // JSONPatch pointers are moved to it, and the policy never moves to
