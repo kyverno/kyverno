@@ -23,8 +23,8 @@ This package implements concurrent cluster resource loading for the Kyverno CLI 
   - `WorkerPool` workers run under a managed cancellable context (`wp.ctx`, `wp.cancel`).
   - Active Kubernetes list operations (`task.Client.List(ctx, ...)`) receive this context and are immediately aborted when cancellation is triggered.
 - **Graceful, Idempotent, and Race-Safe Shutdown**:
-  - `WorkerPool.Close(cancel)` is guarded by `sync.Once` and executes a two-phase shutdown:
-    1. Under `wp.mu.Lock()`, it captures `wp.cancel` and marks the pool closed (`wp.closed = true`), then releases `wp.mu.Unlock()` before invoking caller `cancel()` and `wpCancel()` (preventing deadlocks if a callback re-enters `WorkerPool`, such as `wp.Close(wp.Cancel)`).
+  - `WorkerPool.Close(cancel)` invokes the caller's `cancel()` callback (even if the pool was already closed by an earlier `Close(nil)`), and executes a one-time (`sync.Once`) two-phase shutdown:
+    1. Under `wp.mu.Lock()`, it captures `wp.cancel` and marks the pool closed (`wp.closed = true`), releases `wp.mu.Unlock()`, and invokes `wpCancel()` (so callbacks run without holding `wp.mu` and can safely re-enter `WorkerPool`, such as `wp.Close(wp.Cancel)`).
     2. It waits for in-flight workers (`wp.wg.Wait()`) and any blocked submitters (`wp.submitWg.Wait()`), then closes and drains `taskQueue` before closing `resultChan` so no task or client reference can be stranded after `Close`.
   - When a worker's `processTask` finishes after `wp.ctx` is canceled, it performs a non-blocking send to `resultChan` so canceled tasks deterministically deliver their result when buffer capacity is available without blocking `Close()`.
   - `SubmitTask` attempts a fast-path cancellation check and non-blocking enqueue to `taskQueue` while holding `wp.mu.RLock()`; if the queue is full, it registers with `wp.submitWg.Add(1)`, releases `wp.mu.RUnlock()`, and performs a backpressure- and cancellation-aware send (`select` on `wp.taskQueue <- task`, `ctx.Done()`, and `wp.ctx.Done()`), safely handling `nil` `wp.ctx` in test-constructed pools.
