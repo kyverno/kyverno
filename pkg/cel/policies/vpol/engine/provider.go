@@ -86,11 +86,24 @@ func NewProvider(
 	}, nil
 }
 
+// KubeProviderOption configures the provider returned by NewKubeProvider.
+type KubeProviderOption func(*reconciler)
+
+// WithPolicyCachedCondition makes the provider record the result of compiling each policy in the
+// policy's PolicyCached condition. Only enable it in a controller that is allowed to update the
+// policy status.
+func WithPolicyCachedCondition() KubeProviderOption {
+	return func(r *reconciler) {
+		r.recordCompileStatus = true
+	}
+}
+
 func NewKubeProvider(
 	compiler vpolcompiler.Compiler,
 	mgr ctrl.Manager,
 	polexLister engine.PolicyExceptionLister,
 	polexEnabled bool,
+	opts ...KubeProviderOption,
 ) (KubeProvider, error) {
 	// Lets an unrecognized bare controller name (e.g. "jobsets") resolve via
 	// live discovery instead of requiring the explicit
@@ -106,6 +119,9 @@ func NewKubeProvider(
 	}
 
 	reconciler := newReconciler(compiler, mgr.GetClient(), polexLister, polexEnabled)
+	for _, opt := range opts {
+		opt(reconciler)
+	}
 
 	vpolBuilder := ctrl.NewControllerManagedBy(mgr).For(&policiesv1beta1.ValidatingPolicy{})
 	nvpolBuilder := ctrl.NewControllerManagedBy(mgr).For(&policiesv1beta1.NamespacedValidatingPolicy{})
