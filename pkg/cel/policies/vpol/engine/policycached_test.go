@@ -220,6 +220,40 @@ func TestReconcile_PolicyCachedCondition_Generated(t *testing.T) {
 	}
 }
 
+// TestReconcile_PolicyCachedCondition_OtherController verifies that Kyverno doesn't write the status
+// of a policy that moved to another controller, such as Kyverno Authz, even when it recorded a
+// PolicyCached condition while it owned the policy.
+func TestReconcile_PolicyCachedCondition_OtherController(t *testing.T) {
+	for _, kind := range policyKinds {
+		t.Run(kind.name, func(t *testing.T) {
+			ctx := context.Background()
+			policy := kind.newPolicy("object.(")
+			writes := 0
+			cl := policyCachedTestClient(t, &interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, c client.Client, subResource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					writes++
+					return c.SubResource(subResource).Update(ctx, obj, opts...)
+				},
+			}, policy)
+			rec := newPolicyCachedReconciler(compiler.NewCompiler(), cl)
+			key := client.ObjectKeyFromObject(policy)
+
+			require.NoError(t, reconcileVpol(t, rec, key))
+			require.Equal(t, 1, writes)
+			got := getPolicy(t, cl, key, kind.empty())
+			got.GetValidatingPolicySpec().EvaluationConfiguration.Mode = "Envoy"
+			require.NoError(t, cl.Update(ctx, got))
+
+			require.NoError(t, reconcileVpol(t, rec, key))
+			assert.Equal(t, 1, writes)
+			cond := policyCachedCondition(getPolicy(t, cl, key, kind.empty()))
+			require.NotNil(t, cond)
+			assert.Equal(t, metav1.ConditionFalse, cond.Status)
+			assert.Empty(t, fetchedNames(t, rec))
+		})
+	}
+}
+
 // autogenFailingCompiler compiles the base policy, which targets Pods, and fails every autogen
 // variant.
 type autogenFailingCompiler struct {

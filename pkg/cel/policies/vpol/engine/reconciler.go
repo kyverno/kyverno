@@ -79,8 +79,15 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 		policy = &nvp
 	}
-	// skip generated policies and policies owned by another controller, such as Kyverno Authz
-	if policy.GetStatus().Generated || !celpolicies.IsKyvernoOwned(policy.GetValidatingPolicySpec()) {
+	// skip policies owned by another controller, such as Kyverno Authz, and never write their status
+	if !celpolicies.IsKyvernoOwned(policy.GetValidatingPolicySpec()) {
+		r.lock.Lock()
+		delete(r.policies, req.NamespacedName.String())
+		r.lock.Unlock()
+		return ctrl.Result{}, nil
+	}
+	// skip generated policies
+	if policy.GetStatus().Generated {
 		r.lock.Lock()
 		delete(r.policies, req.NamespacedName.String())
 		r.lock.Unlock()
