@@ -202,6 +202,31 @@ class MainTest(unittest.TestCase):
         m["close_pr"].assert_not_called()
 
 
+class UpsertTest(unittest.TestCase):
+    def test_updates_first_and_deletes_duplicates(self):
+        with mock.patch.object(check, "sticky_comment_ids", return_value=["11", "12", "13"]), mock.patch.object(
+            check, "gh"
+        ) as gh:
+            check.upsert_comment(REPO, 1, "body")
+        calls = [c.args[:3] for c in gh.call_args_list]
+        self.assertEqual(
+            calls,
+            [
+                ("api", "-X", "PATCH"),
+                ("api", "-X", "DELETE"),
+                ("api", "-X", "DELETE"),
+            ],
+        )
+        self.assertIn("comments/11", gh.call_args_list[0].args[3])
+        self.assertEqual([c.args[3].rsplit("/", 1)[1] for c in gh.call_args_list[1:]], ["12", "13"])
+
+    def test_posts_when_no_comment_exists(self):
+        with mock.patch.object(check, "sticky_comment_ids", return_value=[]), mock.patch.object(check, "gh") as gh:
+            check.upsert_comment(REPO, 1, "body")
+        gh.assert_called_once()
+        self.assertEqual(gh.call_args.args[:4], ("api", "-X", "POST", f"repos/{REPO}/issues/1/comments"))
+
+
 class FetchTest(unittest.TestCase):
     def test_truncated_linked_issues_fail_closed(self):
         data = pr([issue(1)])

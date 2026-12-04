@@ -122,7 +122,8 @@ def message(outcome, issues):
             "sidebar. For more information, see [Linking a pull request to an issue]"
             "(https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/"
             "linking-a-pull-request-to-an-issue).\n\n"
-            "If no issue exists yet, open one first. This check runs again when you edit the PR description."
+            "If no issue exists yet, open one first. This check runs again when you edit the PR description or push "
+            "a commit. Linking from the sidebar doesn't rerun it, so edit the description or push afterward."
         )
     if outcome == NOT_OPEN:
         links = "\n".join(f"- {i['url']}" for i in issues)
@@ -131,7 +132,8 @@ def message(outcome, issues):
             "### Linked issue is closed\n\n"
             "This PR links only to closed issues:\n\n"
             f"{links}\n\n"
-            "Link an open issue that this PR resolves. This check runs again when you edit the PR description."
+            "Link an open issue that this PR resolves. This check runs again when you edit the PR description or "
+            "push a commit."
         )
     if outcome == TRIAGE:
         links = "\n".join(f"- {i['url']}" for i in issues)
@@ -204,6 +206,9 @@ def upsert_comment(repo, number, body):
     payload = json.dumps({"body": body})
     if ids:
         gh("api", "-X", "PATCH", f"repos/{repo}/issues/comments/{ids[0]}", "--input", "-", input_data=payload)
+        # Overlapping runs can each post a comment; keep only the one just updated.
+        for extra in ids[1:]:
+            gh("api", "-X", "DELETE", f"repos/{repo}/issues/comments/{extra}")
     else:
         gh("api", "-X", "POST", f"repos/{repo}/issues/{number}/comments", "--input", "-", input_data=payload)
 
