@@ -22,6 +22,12 @@ View all Kyverno [good first issues](https://github.com/kyverno/kyverno/issues?q
 
 In the process of submitting your PRs, please read and abide by the template provided to ensure the maintainers are able to understand your changes and quickly come up to speed. There are some important pieces that are required outside the code itself. Some of these are up to you, others are up to the maintainers.
 
+Every pull request must close an issue that is out of triage:
+
+- Link the issue in the PR description with `Closes #1234`, `Fixes #1234`, or `Resolves #1234`, or link it from the **Development** section of the PR sidebar. The `PR linked issue` check fails until you do.
+- New issues start with a `triage` label. Before you open a PR, ask a maintainer, on the issue or in the [Kyverno Slack channel](https://kubernetes.slack.com/), to triage the issue. A PR that links an issue with a `triage` or `triage:*` label is closed automatically. After the issue is triaged, reopen the PR.
+- Bot PRs and automated cherry-picks into `release-*` branches are exempt.
+
 1. Provide Proof Manifests allowing the maintainers and other contributors to verify your changes without requiring they understand the nuances of all your code.
 2. For new or changed functionality, this typically requires documentation, so raise a corresponding issue (or, better yet, raise a separate PR) on the [documentation repository](https://github.com/kyverno/website).
 3. Test your change with the [Kyverno CLI](https://kyverno.io/docs/kyverno-cli/) and provide a test manifest in the proper format. If your feature/fix does not work with the CLI, a separate issue requesting CLI support must be made. For changes that can be tested as an end user, we require conformance/e2e tests by using the `chainsaw` tool. See the [Chainsaw quick-start guide](https://kyverno.github.io/chainsaw/latest/quick-start/) for how and when to write these tests. If your change touches the CEL admission path (`pkg/cel/policies/*` or `pkg/webhooks/resource/{vpol,mpol}`), see [Performance benchmarks](docs/dev/README.md#performance-benchmarks) for how the `make check-perf` gate works (it runs post-merge, not per pull request) and what to do if it fails.

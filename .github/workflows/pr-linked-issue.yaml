@@ -1,0 +1,38 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+
+name: PR linked issue
+
+# Requires every PR to close an issue and closes PRs whose linked issue is still in triage.
+# pull_request_target is needed to comment on and close fork PRs. The job checks out only the trusted default
+# branch and reads PR metadata through the API; it never checks out or runs PR code.
+on:
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
+    types: [opened, reopened, edited, synchronize, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow_ref }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Linked issue
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read # Reads labels of linked issues.
+      pull-requests: write # Comments on and closes the PR.
+    steps:
+      - name: Checkout trusted tooling only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Check linked issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: python3 -B hack/pr-issue-check/check.py --repo "$REPOSITORY" --pr "$PR_NUMBER"
