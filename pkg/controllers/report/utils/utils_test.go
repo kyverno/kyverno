@@ -185,7 +185,7 @@ func policyNames[T any, P interface {
 // TestFetchPolicies_SkipsPoliciesOwnedByOtherControllers covers the other report fetch
 // functions that filter by evaluation mode. Each indexer holds a Kyverno-owned and a
 // foreign policy in two namespaces (or once, for cluster-scoped kinds).
-func TestFetchPolicies_SkipsPoliciesOwnedByOtherControllers(t *testing.T) {
+func TestFetchPolicies_SkipsPoliciesNotInKubernetesMode(t *testing.T) {
 	newIndexer := func() cache.Indexer {
 		return cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
 	}
@@ -199,7 +199,7 @@ func TestFetchPolicies_SkipsPoliciesOwnedByOtherControllers(t *testing.T) {
 		return policiesv1beta1.MutatingPolicySpec{EvaluationConfiguration: &policiesv1beta1.MutatingPolicyEvaluationConfiguration{Mode: mode}}
 	}
 	namespaces := []string{"ns1", "ns2"}
-	modes := map[string]policiesv1beta1.EvaluationMode{"kyverno": "Kubernetes", "envoy": "Envoy"}
+	modes := map[string]policiesv1beta1.EvaluationMode{"default": "", "kubernetes": "Kubernetes", "json": "JSON", "envoy": "Envoy", "http": "HTTP"}
 
 	t.Run("ImageValidatingPolicy", func(t *testing.T) {
 		indexer := newIndexer()
@@ -208,7 +208,7 @@ func TestFetchPolicies_SkipsPoliciesOwnedByOtherControllers(t *testing.T) {
 		}
 		policies, err := FetchImageVerificationPolicies(policiesv1beta1listers.NewImageValidatingPolicyLister(indexer))
 		assert.NoError(t, err)
-		assert.ElementsMatch(t, []string{"/kyverno"}, policyNames(policies))
+		assert.ElementsMatch(t, []string{"/default", "/kubernetes"}, policyNames(policies))
 	})
 
 	t.Run("MutatingPolicy", func(t *testing.T) {
@@ -218,15 +218,15 @@ func TestFetchPolicies_SkipsPoliciesOwnedByOtherControllers(t *testing.T) {
 		}
 		policies, err := FetchMutatingPolicies(policiesv1beta1listers.NewMutatingPolicyLister(indexer))
 		assert.NoError(t, err)
-		assert.ElementsMatch(t, []string{"/kyverno"}, policyNames(policies))
+		assert.ElementsMatch(t, []string{"/default", "/kubernetes"}, policyNames(policies))
 	})
 
 	namespacedTests := []struct {
 		namespace string
 		want      []string
 	}{
-		{namespace: "ns1", want: []string{"ns1/kyverno"}},
-		{namespace: "", want: []string{"ns1/kyverno", "ns2/kyverno"}},
+		{namespace: "ns1", want: []string{"ns1/default", "ns1/kubernetes"}},
+		{namespace: "", want: []string{"ns1/default", "ns1/kubernetes", "ns2/default", "ns2/kubernetes"}},
 	}
 
 	t.Run("NamespacedValidatingPolicy", func(t *testing.T) {
