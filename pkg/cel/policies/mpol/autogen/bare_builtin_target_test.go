@@ -174,6 +174,67 @@ func TestAutogenJSONPatchBindingObjectLocallyFallsBack(t *testing.T) {
 	assert.Contains(t, reason, "binds object or oldObject locally")
 }
 
+// A variable a JSONPatch reads, directly or through another variable, is
+// rewritten the same way as the patch, so one that declares object locally
+// sends the target to extraction mode with its original spec too.
+func TestAutogenJSONPatchVariableBindingObjectLocallyFallsBack(t *testing.T) {
+	localPatches := `[{'spec': {'image': 'nginx'}}].map(object, JSONPatch{op: "add", path: "/metadata/labels/image", value: object.spec.image})`
+	tests := []struct {
+		name      string
+		variables []admissionregistrationv1.Variable
+		patch     string
+	}{{
+		name:      "read directly",
+		variables: []admissionregistrationv1.Variable{{Name: "patches", Expression: localPatches}},
+		patch:     `variables.patches`,
+	}, {
+		name: "read through another variable",
+		variables: []admissionregistrationv1.Variable{
+			{Name: "patches", Expression: localPatches},
+			{Name: "all", Expression: `variables.patches + []`},
+		},
+		patch: `variables.all`,
+	}, {
+		name: "bound with cel.bind",
+		variables: []admissionregistrationv1.Variable{
+			{Name: "image", Expression: `cel.bind(object, {'spec': {'image': 'nginx'}}, object.spec.image)`},
+		},
+		patch: `[JSONPatch{op: "add", path: "/metadata/labels/image", value: variables.image}]`,
+	}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			policy := newMutatingPolicyForController([]string{"deployments.v1.apps"}, []admissionregistrationv1alpha1.Mutation{
+				{JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: tt.patch}},
+			})
+			policy.Spec.Variables = tt.variables
+
+			result, err := Autogen(policy)
+			require.NoError(t, err)
+			require.Contains(t, result, ExtractionReplacementsRef, "got refs %v", sets.List(sets.KeySet(result)))
+			assert.NotContains(t, result, autogen.AutogenDefaults)
+			assert.Equal(t, tt.variables, result[ExtractionReplacementsRef].Spec.Variables)
+
+			reason, ok := convertPodToTemplate(policy.Spec.DeepCopy(), autogen.AutogenDefaults)
+			assert.False(t, ok)
+			assert.Contains(t, reason, "binds object or oldObject locally")
+		})
+	}
+}
+
+// A variable no JSONPatch reads does not decide the JSONPatch fallback.
+func TestAutogenJSONPatchIgnoresUnreadVariableBindingObjectLocally(t *testing.T) {
+	jsonPatch := `[JSONPatch{op: "add", path: "/metadata/labels/checked", value: "true"}]`
+	policy := newMutatingPolicyForController([]string{"deployments"}, []admissionregistrationv1alpha1.Mutation{
+		{JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: jsonPatch}},
+	})
+	policy.Spec.Variables = []admissionregistrationv1.Variable{{Name: "unused", Expression: `[1].map(object, object + 1)`}}
+
+	result, err := Autogen(policy)
+	require.NoError(t, err)
+	require.Contains(t, result, autogen.AutogenDefaults, "got refs %v", sets.List(sets.KeySet(result)))
+	assert.NotContains(t, result, ExtractionReplacementsRef)
+}
+
 // A supported pod-shaped mutation next to a JSONPatch keeps the bare target in
 // built-in mode: the ApplyConfiguration is wrapped for the pod template, the
 // JSONPatch pointers are moved to it, and the policy never moves to
