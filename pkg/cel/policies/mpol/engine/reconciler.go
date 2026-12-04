@@ -9,11 +9,13 @@ import (
 	"github.com/kyverno/kyverno/pkg/cel/engine"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
 	"github.com/kyverno/kyverno/pkg/cel/matching"
+	celpolicies "github.com/kyverno/kyverno/pkg/cel/policies"
 	"github.com/kyverno/kyverno/pkg/cel/policies/mpol/autogen"
 	"github.com/kyverno/kyverno/pkg/cel/policies/mpol/compiler"
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apiserver/pkg/admission"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -32,6 +34,8 @@ type reconciler struct {
 	policies      map[string][]Policy
 	polexLister   engine.PolicyExceptionLister
 	polexEnabled  bool
+	// recordCompileStatus enables writing the PolicyCached condition, see engine.UpdatePolicyCachedCondition.
+	recordCompileStatus bool
 }
 
 func newReconciler(
@@ -89,11 +93,21 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 	}
 
-	if policy.GetStatus().Generated {
+	// skip policies owned by another controller, such as Kyverno Authz, and never write their status
+	if !celpolicies.IsKyvernoOwned(policy.GetSpec()) {
 		r.lock.Lock()
 		delete(r.policies, req.NamespacedName.String())
 		r.lock.Unlock()
 		return ctrl.Result{}, nil
+	}
+	// skip generated policies
+	if policy.GetStatus().Generated {
+		r.lock.Lock()
+		delete(r.policies, req.NamespacedName.String())
+		r.lock.Unlock()
+		// the generated MutatingAdmissionPolicy enforces the policy now, so a compile failure
+		// recorded earlier no longer applies
+		return ctrl.Result{}, r.recordCompileResult(ctx, policy, nil)
 	}
 
 	var exceptions []*policiesv1beta1.PolicyException
@@ -105,7 +119,7 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	compiled, errs := r.compiler.Compile(policy, exceptions)
 	if len(errs) > 0 {
-		return ctrl.Result{}, errs.ToAggregate()
+		return ctrl.Result{}, r.compileFailed(ctx, policy, errs.ToAggregate())
 	}
 	policies := []Policy{{
 		Policy:         policy,
@@ -128,7 +142,7 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			}
 			compiled, errs := r.compiler.Compile(autogenPolicy, rewrittenExceptions)
 			if len(errs) > 0 {
-				return ctrl.Result{}, errs.ToAggregate()
+				return ctrl.Result{}, r.compileFailed(ctx, policy, errs.ToAggregate())
 			}
 			policies = append(policies, Policy{
 				Policy:         autogenPolicy,
@@ -141,7 +155,26 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	r.lock.Lock()
 	r.policies[req.NamespacedName.String()] = policies
 	r.lock.Unlock()
-	return ctrl.Result{}, nil
+	return ctrl.Result{}, r.recordCompileResult(ctx, policy, nil)
+}
+
+// compileFailed records a compile error in the PolicyCached condition of the policy and returns
+// the compile error, so the policy is requeued with backoff.
+func (r *reconciler) compileFailed(ctx context.Context, policy policiesv1beta1.MutatingPolicyLike, compileErr error) error {
+	if err := r.recordCompileResult(ctx, policy, compileErr); err != nil {
+		return utilerrors.NewAggregate([]error{compileErr, err})
+	}
+	return compileErr
+}
+
+// recordCompileResult sets the PolicyCached condition of the policy from the result of compiling it.
+func (r *reconciler) recordCompileResult(ctx context.Context, policy policiesv1beta1.MutatingPolicyLike, compileErr error) error {
+	if !r.recordCompileStatus {
+		return nil
+	}
+	return engine.UpdatePolicyCachedCondition(ctx, r.client, policy, func(obj client.Object) *policiesv1beta1.ConditionStatus {
+		return &obj.(policiesv1beta1.MutatingPolicyLike).GetStatus().ConditionStatus
+	}, compileErr)
 }
 
 // WarmUp synchronously compiles every existing MutatingPolicy and NamespacedMutatingPolicy so that

@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	celpolicies "github.com/kyverno/kyverno/pkg/cel/policies"
 	policiesv1beta1listers "github.com/kyverno/kyverno/pkg/client/listers/policies.kyverno.io/v1beta1"
 	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -13,6 +14,7 @@ import (
 
 // ExceptionScope is the --exceptionNamespace value. "" accepts no exception, "*" accepts every
 // namespace, anything else accepts exactly that namespace and treats it as the central one.
+// A namespaced policy additionally needs its namespace in the exception's spec.namespaces.
 type ExceptionScope string
 
 const (
@@ -21,9 +23,10 @@ const (
 )
 
 // Applies reports whether polex may apply to the policy identified by kind, name and
-// namespace (empty for a cluster-scoped policy).
+// namespace (empty for a cluster-scoped policy, which ignores spec.namespaces). Exceptions
+// owned by another controller, such as Kyverno Authz, never apply.
 func (s ExceptionScope) Applies(polex *policiesv1beta1.PolicyException, kind, name, namespace string) bool {
-	if polex.IsExpired() {
+	if polex.IsExpired() || !celpolicies.IsKyvernoOwnedException(polex) {
 		return false
 	}
 	switch s {
@@ -42,6 +45,10 @@ func (s ExceptionScope) Applies(polex *policiesv1beta1.PolicyException, kind, na
 		if string(s) != polex.GetNamespace() {
 			return false
 		}
+	}
+	// spec.namespaces only narrows the reach granted above; it never widens it.
+	if namespace != "" && !slices.Contains(polex.Spec.Namespaces, namespace) {
+		return false
 	}
 	return slices.ContainsFunc(polex.Spec.PolicyRefs, func(ref policiesv1beta1.PolicyRef) bool {
 		return ref.Name == name && ref.Kind == kind
