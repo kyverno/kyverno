@@ -316,28 +316,40 @@ func TestWebhookCAPublishedByURL(t *testing.T) {
 	t.Parallel()
 	_, ca, err := generateCA(nil, day, ECDSA)
 	require.NoError(t, err)
-	tests := map[string]bool{
-		"https://example.com:9443":          false,
-		"https://example.com:9443/":         false,
-		"https://example.com:9443/validate": false,
+	tests := []struct {
+		server    string
+		url       string
+		published bool
+	}{
+		{server: "example.com:9443", url: "https://example.com:9443"},
+		{server: "example.com:9443", url: "https://example.com:9443/"},
+		{server: "example.com:9443", url: "https://example.com:9443/validate"},
+		// other spellings of the same server
+		{server: "example.com:9443", url: "HTTPS://EXAMPLE.COM:9443/validate"},
+		{server: "Example.com:9443", url: "https://example.com.:9443/validate"},
+		{server: "example.com", url: "https://example.com:443/validate"},
+		{server: "example.com:443", url: "https://EXAMPLE.com/validate"},
+		{server: "[2001:db8::1]:9443", url: "https://[2001:DB8:0::1]:9443/validate"},
 		// other servers don't have to trust our CA
-		"https://example.com:94430/validate":     true,
-		"https://example.com:9443.other.example": true,
+		{server: "example.com:9443", url: "https://example.com:94430/validate", published: true},
+		{server: "example.com:9443", url: "https://example.com:9443.other.example", published: true},
+		{server: "example.com:9443", url: "https://example.com/validate", published: true},
+		{server: "example.com", url: "https://other.example.com/validate", published: true},
 	}
-	for url, published := range tests {
-		t.Run(url, func(t *testing.T) {
+	for _, tt := range tests {
+		t.Run(tt.server+" "+tt.url, func(t *testing.T) {
 			t.Parallel()
 			clientset := fake.NewClientset(&admissionregistrationv1.ValidatingWebhookConfiguration{
 				ObjectMeta: metav1.ObjectMeta{Name: "kyverno"},
 				Webhooks: []admissionregistrationv1.ValidatingWebhook{{
 					Name:         "validate.kyverno.svc",
-					ClientConfig: admissionregistrationv1.WebhookClientConfig{URL: &url},
+					ClientConfig: admissionregistrationv1.WebhookClientConfig{URL: &tt.url},
 				}},
 			})
-			check := WebhookCAPublished(clientset.AdmissionregistrationV1().ValidatingWebhookConfigurations(), nil, "example.com:9443", "kyverno", "kyverno-svc")
+			check := WebhookCAPublished(clientset.AdmissionregistrationV1().ValidatingWebhookConfigurations(), nil, tt.server, "kyverno", "kyverno-svc")
 			got, err := check(context.Background(), ca)
 			require.NoError(t, err)
-			assert.Equal(t, published, got)
+			assert.Equal(t, tt.published, got)
 		})
 	}
 }

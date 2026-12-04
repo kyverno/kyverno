@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/x509"
 	"fmt"
+	"net"
+	"net/url"
 	"strings"
 
 	"github.com/kyverno/kyverno/pkg/logging"
@@ -27,15 +29,26 @@ type mutatingWebhookLister interface {
 // service or, when server is set, by URL, has the CA in its bundle. mutating may be nil.
 func WebhookCAPublished(validating validatingWebhookLister, mutating mutatingWebhookLister, server, namespace, service string) CAPublishedFunc {
 	return func(ctx context.Context, ca *x509.Certificate) (bool, error) {
+		var authority string
+		if server != "" {
+			var ok bool
+			if authority, ok = httpsAuthority("https://" + server); !ok {
+				return false, fmt.Errorf("invalid server address %q", server)
+			}
+		}
 		stale := func(configuration string, clientConfig admissionregistrationv1.WebhookClientConfig) bool {
-			// in URL mode, the slash appended to the URL also matches one without a path
 			if server == "" {
 				ref := clientConfig.Service
 				if ref == nil || ref.Namespace != namespace || ref.Name != service {
 					return false
 				}
-			} else if clientConfig.URL == nil || !strings.HasPrefix(*clientConfig.URL+"/", "https://"+server+"/") {
-				return false
+			} else {
+				if clientConfig.URL == nil {
+					return false
+				}
+				if got, ok := httpsAuthority(*clientConfig.URL); !ok || got != authority {
+					return false
+				}
 			}
 			for _, cert := range pemToCertificates(clientConfig.CABundle) {
 				if bytes.Equal(cert.Raw, ca.Raw) {
@@ -72,4 +85,22 @@ func WebhookCAPublished(validating validatingWebhookLister, mutating mutatingWeb
 		}
 		return true, nil
 	}
+}
+
+// httpsAuthority returns the host and port an https URL connects to, spelled one way, so that
+// webhook URLs written differently still compare equal.
+func httpsAuthority(raw string) (string, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
+		return "", false
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if ip := net.ParseIP(host); ip != nil {
+		host = ip.String()
+	}
+	port := u.Port()
+	if port == "" {
+		port = "443"
+	}
+	return net.JoinHostPort(host, port), true
 }
