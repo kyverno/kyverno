@@ -28,7 +28,7 @@ func TestPolicyExceptionHandler_RequeuesNamespacedPoliciesWithNamespace(t *testi
 		&policiesv1beta1.NamespacedValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "require-team", Namespace: "team-a"}},
 		&policiesv1beta1.NamespacedValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "require-team", Namespace: "team-b"}},
 		&policiesv1beta1.NamespacedValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "team-a"}},
-	).Build()
+	).WithIndex(&policiesv1beta1.NamespacedValidatingPolicy{}, celengine.NamespacedPolicyNameIndex, celengine.IndexPolicyName).Build()
 	polex := &policiesv1beta1.PolicyException{
 		ObjectMeta: metav1.ObjectMeta{Name: "exempt", Namespace: "team-a"},
 		Spec: policiesv1beta1.PolicyExceptionSpec{
@@ -256,12 +256,14 @@ func TestNewProvider_NamespacedPolicyOnlyAcceptsOwnNamespaceExceptions(t *testin
 		ObjectMeta: metav1.ObjectMeta{Name: "own", Namespace: "tenant-a"},
 		Spec: policiesv1beta1.PolicyExceptionSpec{
 			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "guard", Kind: "NamespacedValidatingPolicy"}},
+			Namespaces: []string{"tenant-a"},
 		},
 	}
 	foreignException := &policiesv1beta1.PolicyException{
 		ObjectMeta: metav1.ObjectMeta{Name: "foreign", Namespace: "tenant-b"},
 		Spec: policiesv1beta1.PolicyExceptionSpec{
 			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "guard", Kind: "NamespacedValidatingPolicy"}},
+			Namespaces: []string{"tenant-a"},
 		},
 	}
 
@@ -304,12 +306,14 @@ func TestNewProvider_ScopeGatesExceptionSelection(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "own", Namespace: "tenant-a"},
 		Spec: policiesv1beta1.PolicyExceptionSpec{
 			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "guard", Kind: "NamespacedValidatingPolicy"}},
+			Namespaces: []string{"tenant-a"},
 		},
 	}
 	centralException := &policiesv1beta1.PolicyException{
 		ObjectMeta: metav1.ObjectMeta{Name: "central", Namespace: "central-ns"},
 		Spec: policiesv1beta1.PolicyExceptionSpec{
 			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "guard", Kind: "NamespacedValidatingPolicy"}},
+			Namespaces: []string{"tenant-a"},
 		},
 	}
 
