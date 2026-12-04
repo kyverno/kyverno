@@ -492,6 +492,10 @@ func TestWorkerPool_SubmitTaskUnblocksOnCloseAndCancel(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("Close(nil) deadlocked with blocked SubmitTask")
 		}
+
+		assert.Empty(t, wp.taskQueue, "taskQueue should be drained after Close()")
+		_, ok := <-wp.taskQueue
+		assert.False(t, ok, "taskQueue should be closed after Close()")
 	})
 
 	t.Run("unblocks on caller context cancellation", func(t *testing.T) {
