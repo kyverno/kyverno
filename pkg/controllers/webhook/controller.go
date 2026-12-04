@@ -29,6 +29,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/sets"
 	admissionregistrationv1informers "k8s.io/client-go/informers/admissionregistration/v1"
 	appsv1informers "k8s.io/client-go/informers/apps/v1"
 	coordinationv1informers "k8s.io/client-go/informers/coordination/v1"
@@ -464,10 +465,49 @@ func (c *controller) enqueueVerifyWebhook() {
 	c.queue.Add(config.VerifyMutatingWebhookConfigurationName)
 }
 
-func (c *controller) recordPolicyState(policies ...engineapi.GenericPolicy) {
-	for _, policy := range policies {
+// builtPolicies are the policies a built webhook configuration covers. degraded holds the ones it
+// registers without their pod controller rules (see policyAutogenConfigs); they must not be
+// reported as configured.
+type builtPolicies struct {
+	policies []engineapi.GenericPolicy
+	degraded []engineapi.GenericPolicy
+}
+
+// collect keeps the degraded policies of a buildWebhookRules call and returns its webhooks.
+func (b *builtPolicies) collect(webhooks []admissionregistrationv1.ValidatingWebhook, degraded []engineapi.GenericPolicy) []admissionregistrationv1.ValidatingWebhook {
+	b.degraded = append(b.degraded, degraded...)
+	return webhooks
+}
+
+// configured returns the policies the configuration fully covers.
+func (b builtPolicies) configured() []engineapi.GenericPolicy {
+	if len(b.degraded) == 0 {
+		return b.policies
+	}
+	degraded := sets.New[string]()
+	for _, policy := range b.degraded {
+		degraded.Insert(BuildRecorderKey(policy.GetKind(), policy.GetName(), policy.GetNamespace()))
+	}
+	configured := make([]engineapi.GenericPolicy, 0, len(b.policies))
+	for _, policy := range b.policies {
+		if !degraded.Has(BuildRecorderKey(policy.GetKind(), policy.GetName(), policy.GetNamespace())) {
+			configured = append(configured, policy)
+		}
+	}
+	return configured
+}
+
+// recordPolicyState reports the fully covered policies as configured and the degraded ones as
+// not configured, so a policy that loses its pod controller rules stops reporting ready.
+func (c *controller) recordPolicyState(built builtPolicies) {
+	for _, policy := range built.configured() {
 		if key := BuildRecorderKey(policy.GetKind(), policy.GetName(), policy.GetNamespace()); key != "" {
 			c.stateRecorder.Record(key)
+		}
+	}
+	for _, policy := range built.degraded {
+		if key := BuildRecorderKey(policy.GetKind(), policy.GetName(), policy.GetNamespace()); key != "" {
+			c.stateRecorder.Forget(key)
 		}
 	}
 }
@@ -480,7 +520,7 @@ func (c *controller) reconcileResourceValidatingWebhookConfiguration(ctx context
 	if !c.autoUpdateWebhooks {
 		return c.reconcileValidatingWebhookConfiguration(ctx, c.autoUpdateWebhooks, c.buildDefaultResourceValidatingWebhookConfiguration)
 	}
-	var policies []engineapi.GenericPolicy
+	var policies builtPolicies
 	build := func(ctx context.Context, cfg config.Configuration, caBundle []byte) (*admissionregistrationv1.ValidatingWebhookConfiguration, error) {
 		webhookConfig, built, err := c.buildResourceValidatingWebhookConfigurationWithPolicies(ctx, cfg, caBundle)
 		policies = built
@@ -489,7 +529,7 @@ func (c *controller) reconcileResourceValidatingWebhookConfiguration(ctx context
 	if err := c.reconcileValidatingWebhookConfiguration(ctx, c.autoUpdateWebhooks, build); err != nil {
 		return err
 	}
-	c.recordPolicyState(policies...)
+	c.recordPolicyState(policies)
 	return nil
 }
 
@@ -499,7 +539,7 @@ func (c *controller) reconcileResourceMutatingWebhookConfiguration(ctx context.C
 	if !c.autoUpdateWebhooks {
 		return c.reconcileMutatingWebhookConfiguration(ctx, c.autoUpdateWebhooks, c.buildDefaultResourceMutatingWebhookConfiguration)
 	}
-	var policies []engineapi.GenericPolicy
+	var policies builtPolicies
 	build := func(ctx context.Context, cfg config.Configuration, caBundle []byte) (*admissionregistrationv1.MutatingWebhookConfiguration, error) {
 		webhookConfig, built, err := c.buildResourceMutatingWebhookConfigurationWithPolicies(ctx, cfg, caBundle)
 		policies = built
@@ -508,7 +548,7 @@ func (c *controller) reconcileResourceMutatingWebhookConfiguration(ctx context.C
 	if err := c.reconcileMutatingWebhookConfiguration(ctx, c.autoUpdateWebhooks, build); err != nil {
 		return err
 	}
-	c.recordPolicyState(policies...)
+	c.recordPolicyState(policies)
 	return nil
 }
 
@@ -868,7 +908,7 @@ func (c *controller) buildDefaultResourceMutatingWebhookConfiguration(_ context.
 // buildResourceMutatingWebhookConfigurationWithPolicies builds the resource mutating
 // configuration and returns the policies it covers, so the caller can record them once
 // the configuration is stored.
-func (c *controller) buildResourceMutatingWebhookConfigurationWithPolicies(_ context.Context, cfg config.Configuration, caBundle []byte) (*admissionregistrationv1.MutatingWebhookConfiguration, []engineapi.GenericPolicy, error) {
+func (c *controller) buildResourceMutatingWebhookConfigurationWithPolicies(_ context.Context, cfg config.Configuration, caBundle []byte) (*admissionregistrationv1.MutatingWebhookConfiguration, builtPolicies, error) {
 	result := &admissionregistrationv1.MutatingWebhookConfiguration{
 		ObjectMeta: objectMeta(config.MutatingWebhookConfigurationName, cfg.GetWebhookAnnotations(), cfg.GetWebhookLabels(), c.buildOwner()...),
 		Webhooks:   []admissionregistrationv1.MutatingWebhook{},
@@ -889,69 +929,70 @@ func (c *controller) buildResourceMutatingWebhookConfigurationWithPolicies(_ con
 	return result, policies, multierr.Combine(errs...)
 }
 
-func (c *controller) buildForJSONPoliciesMutation(cfg config.Configuration, caBundle []byte, result *admissionregistrationv1.MutatingWebhookConfiguration) ([]engineapi.GenericPolicy, error) {
+func (c *controller) buildForJSONPoliciesMutation(cfg config.Configuration, caBundle []byte, result *admissionregistrationv1.MutatingWebhookConfiguration) (builtPolicies, error) {
+	var built builtPolicies
 	if !c.watchdogCheck() {
-		return nil, nil
+		return built, nil
 	}
 
 	mpols, err := c.getMutatingPolicies()
 	if err != nil {
-		return nil, err
+		return builtPolicies{}, err
 	}
 
-	validate := buildWebhookRules(cfg,
+	validate := built.collect(buildWebhookRules(cfg,
 		c.server,
 		config.MutatingPolicyWebhookName,
 		"/mpol",
 		c.servicePort,
 		caBundle,
 		mpols,
-		c.celExpressionCache)
+		c.celExpressionCache))
 
 	nmpols, err := c.getNamespacedMutatingPolicies()
 	if err != nil {
-		return nil, err
+		return builtPolicies{}, err
 	}
 
-	validate = append(validate, buildWebhookRules(cfg,
+	validate = append(validate, built.collect(buildWebhookRules(cfg,
 		c.server,
 		config.NamespacedMutatingPolicyWebhookName,
 		"/nmpol",
 		c.servicePort,
 		caBundle,
 		nmpols,
-		c.celExpressionCache)...)
+		c.celExpressionCache))...)
 	// Only the (namespaced) MutatingPolicy webhooks are reinvoked; the image
 	// verification webhooks below keep the API default.
 	mutatingPolicyWebhooks := len(validate)
 
 	ivpols, err := c.getImageValidatingPolicies()
 	if err != nil {
-		return nil, err
+		return builtPolicies{}, err
 	}
 
-	validate = append(validate, buildWebhookRules(cfg,
+	validate = append(validate, built.collect(buildWebhookRules(cfg,
 		c.server,
 		config.ImageValidatingPolicyMutateWebhookName,
 		"/ivpol/mutate",
 		c.servicePort,
 		caBundle,
 		ivpolsNeedingMutation(ivpols),
-		c.celExpressionCache)...)
+		c.celExpressionCache))...)
 
 	nivpols, err := c.getNamespacedImageValidatingPolicies()
 	if err != nil {
-		return nil, err
+		return builtPolicies{}, err
 	}
 
-	validate = append(validate, buildWebhookRules(cfg,
+	validate = append(validate, built.collect(buildWebhookRules(cfg,
 		c.server,
 		config.NamespacedImageValidatingPolicyMutateWebhookName,
 		"/nivpol/mutate",
 		c.servicePort,
 		caBundle,
 		ivpolsNeedingMutation(nivpols),
-		c.celExpressionCache)...)
+		c.celExpressionCache))...)
 
 	mutate := make([]admissionregistrationv1.MutatingWebhook, 0, len(validate))
 	for i, w := range validate {
@@ -975,7 +1016,8 @@ func (c *controller) buildForJSONPoliciesMutation(cfg config.Configuration, caBu
 		})
 	}
 	result.Webhooks = append(result.Webhooks, mutate...)
-	return append(mpols, nmpols...), nil
+	built.policies = append(mpols, nmpols...)
+	return built, nil
 }
 
 // buildDefaultResourceValidatingWebhookConfiguration is the static configuration used
@@ -1001,7 +1043,7 @@ func (c *controller) buildResourceValidatingWebhookConfiguration(ctx context.Con
 
 // buildResourceValidatingWebhookConfigurationWithPolicies also returns the policies the
 // configuration covers, so the caller can record them once the configuration is stored.
-func (c *controller) buildResourceValidatingWebhookConfigurationWithPolicies(ctx context.Context, cfg config.Configuration, caBundle []byte) (*admissionregistrationv1.ValidatingWebhookConfiguration, []engineapi.GenericPolicy, error) {
+func (c *controller) buildResourceValidatingWebhookConfigurationWithPolicies(ctx context.Context, cfg config.Configuration, caBundle []byte) (*admissionregistrationv1.ValidatingWebhookConfiguration, builtPolicies, error) {
 	webhookConfig := &admissionregistrationv1.ValidatingWebhookConfiguration{
 		ObjectMeta: objectMeta(config.ValidatingWebhookConfigurationName, cfg.GetWebhookAnnotations(), cfg.GetWebhookLabels(), c.buildOwner()...),
 		Webhooks:   []admissionregistrationv1.ValidatingWebhook{},
@@ -1027,23 +1069,24 @@ func (c *controller) buildResourceValidatingWebhookConfigurationWithPolicies(ctx
 	return webhookConfig, policies, multierr.Combine(errs...)
 }
 
-func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, caBundle []byte, result *admissionregistrationv1.ValidatingWebhookConfiguration) ([]engineapi.GenericPolicy, error) {
+func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, caBundle []byte, result *admissionregistrationv1.ValidatingWebhookConfiguration) (builtPolicies, error) {
+	var built builtPolicies
 	if !c.watchdogCheck() {
-		return nil, nil
+		return built, nil
 	}
 
 	pols, err := c.getValidatingPolicies()
 	if err != nil {
-		return nil, err
+		return builtPolicies{}, err
 	}
-	vpolWebhooks := buildWebhookRules(cfg,
+	vpolWebhooks := built.collect(buildWebhookRules(cfg,
 		c.server,
 		config.ValidatingPolicyWebhookName,
 		"/vpol",
 		c.servicePort,
 		caBundle,
 		pols,
-		c.celExpressionCache)
+		c.celExpressionCache))
 
 	for i := range vpolWebhooks {
 		vpolWebhooks[i].Rules = sortedRules(deDuplicatedRules(vpolWebhooks[i].Rules))
@@ -1052,16 +1095,16 @@ func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, ca
 
 	nvpols, err := c.getNamespacedValidatingPolicies()
 	if err != nil {
-		return nil, err
+		return builtPolicies{}, err
 	}
-	nvpolWebhooks := buildWebhookRules(cfg,
+	nvpolWebhooks := built.collect(buildWebhookRules(cfg,
 		c.server,
 		config.NamespacedValidatingPolicyWebhookName,
 		"/nvpol",
 		c.servicePort,
 		caBundle,
 		nvpols,
-		c.celExpressionCache)
+		c.celExpressionCache))
 
 	for i := range nvpolWebhooks {
 		nvpolWebhooks[i].Rules = sortedRules(deDuplicatedRules(nvpolWebhooks[i].Rules))
@@ -1070,16 +1113,16 @@ func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, ca
 
 	gpols, err := c.getGeneratingPolicies()
 	if err != nil {
-		return nil, err
+		return builtPolicies{}, err
 	}
-	gpolWebhooks := buildWebhookRules(cfg,
+	gpolWebhooks := built.collect(buildWebhookRules(cfg,
 		c.server,
 		config.GeneratingPolicyWebhookName,
 		"/gpol",
 		c.servicePort,
 		caBundle,
 		gpols,
-		c.celExpressionCache)
+		c.celExpressionCache))
 
 	for i := range gpolWebhooks {
 		gpolWebhooks[i].Rules = sortedRules(deDuplicatedRules(gpolWebhooks[i].Rules))
@@ -1088,16 +1131,16 @@ func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, ca
 
 	ngpols, err := c.getNamespacedGeneratingPolicies()
 	if err != nil {
-		return nil, err
+		return builtPolicies{}, err
 	}
-	ngpolWebhooks := buildWebhookRules(cfg,
+	ngpolWebhooks := built.collect(buildWebhookRules(cfg,
 		c.server,
 		config.NamespacedGeneratingPolicyWebhookName,
 		"/ngpol",
 		c.servicePort,
 		caBundle,
 		ngpols,
-		c.celExpressionCache)
+		c.celExpressionCache))
 
 	for i := range ngpolWebhooks {
 		ngpolWebhooks[i].Rules = sortedRules(deDuplicatedRules(ngpolWebhooks[i].Rules))
@@ -1106,16 +1149,16 @@ func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, ca
 
 	ivpols, err := c.getImageValidatingPolicies()
 	if err != nil {
-		return nil, err
+		return builtPolicies{}, err
 	}
-	ivpolWebhooks := buildWebhookRules(cfg,
+	ivpolWebhooks := built.collect(buildWebhookRules(cfg,
 		c.server,
 		config.ImageValidatingPolicyValidateWebhookName,
 		"/ivpol/validate",
 		c.servicePort,
 		caBundle,
 		ivpols,
-		c.celExpressionCache)
+		c.celExpressionCache))
 
 	for i := range ivpolWebhooks {
 		ivpolWebhooks[i].Rules = sortedRules(deDuplicatedRules(ivpolWebhooks[i].Rules))
@@ -1124,16 +1167,16 @@ func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, ca
 
 	nivpols, err := c.getNamespacedImageValidatingPolicies()
 	if err != nil {
-		return nil, err
+		return builtPolicies{}, err
 	}
-	nivpolWebhooks := buildWebhookRules(cfg,
+	nivpolWebhooks := built.collect(buildWebhookRules(cfg,
 		c.server,
 		config.NamespacedImageValidatingPolicyValidateWebhookName,
 		"/nivpol/validate",
 		c.servicePort,
 		caBundle,
 		nivpols,
-		c.celExpressionCache)
+		c.celExpressionCache))
 
 	for i := range nivpolWebhooks {
 		nivpolWebhooks[i].Rules = sortedRules(deDuplicatedRules(nivpolWebhooks[i].Rules))
@@ -1144,7 +1187,8 @@ func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, ca
 	policies = append(policies, ngpols...)
 	policies = append(policies, ivpols...)
 	policies = append(policies, nivpols...)
-	return policies, nil
+	built.policies = policies
+	return built, nil
 }
 
 func (c *controller) getValidatingPolicies() ([]engineapi.GenericPolicy, error) {

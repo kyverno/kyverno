@@ -4,7 +4,6 @@ import (
 	"context"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
-	mpolautogen "github.com/kyverno/kyverno/pkg/cel/policies/mpol/autogen"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	controllerutils "github.com/kyverno/kyverno/pkg/utils/controller"
 	datautils "github.com/kyverno/kyverno/pkg/utils/data"
@@ -26,12 +25,13 @@ func (c controller) updateMpolStatus(ctx context.Context, mpol *policiesv1beta1.
 		if conditionStatus.Ready == nil || conditionStatus.IsReady() != ready {
 			conditionStatus.Ready = &ready
 		}
-		rules, err := mpolautogen.Autogen(mpol)
-		if err != nil {
-			return err
-		}
-		autogenStatus := policiesv1beta1.MutatingPolicyAutogenStatus{
-			Configs: rules,
+		// On failure keep the last computed configs and still write the conditions, so a policy
+		// the webhook registers without its pod controller rules reports WebhookConfigured=False.
+		autogenStatus := mpol.Status.Autogen
+		if rules, err := mpolAutogenFn(mpol); err != nil {
+			logger.Error(err, "failed to compute autogen configs, keeping the previous ones", "namespace", mpol.GetNamespace(), "name", mpol.GetName())
+		} else {
+			autogenStatus = policiesv1beta1.MutatingPolicyAutogenStatus{Configs: rules}
 		}
 		status := mpol.GetStatus()
 		mpol.Status = policiesv1beta1.MutatingPolicyStatus{
@@ -67,12 +67,13 @@ func (c controller) updateNMpolStatus(ctx context.Context, nmpol *policiesv1beta
 		if conditionStatus.Ready == nil || conditionStatus.IsReady() != ready {
 			conditionStatus.Ready = &ready
 		}
-		rules, err := mpolautogen.Autogen(nmpol)
-		if err != nil {
-			return err
-		}
-		autogenStatus := policiesv1beta1.MutatingPolicyAutogenStatus{
-			Configs: rules,
+		// On failure keep the last computed configs and still write the conditions, so a policy
+		// the webhook registers without its pod controller rules reports WebhookConfigured=False.
+		autogenStatus := nmpol.Status.Autogen
+		if rules, err := mpolAutogenFn(nmpol); err != nil {
+			logger.Error(err, "failed to compute autogen configs, keeping the previous ones", "namespace", nmpol.GetNamespace(), "name", nmpol.GetName())
+		} else {
+			autogenStatus = policiesv1beta1.MutatingPolicyAutogenStatus{Configs: rules}
 		}
 		status := nmpol.GetStatus()
 		nmpol.Status = policiesv1beta1.MutatingPolicyStatus{

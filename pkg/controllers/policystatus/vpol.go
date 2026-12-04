@@ -4,7 +4,6 @@ import (
 	"context"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
-	vpolautogen "github.com/kyverno/kyverno/pkg/cel/policies/vpol/autogen"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	controllerutils "github.com/kyverno/kyverno/pkg/utils/controller"
 	datautils "github.com/kyverno/kyverno/pkg/utils/data"
@@ -27,12 +26,13 @@ func (c controller) updateVpolStatus(ctx context.Context, vpol *policiesv1beta1.
 			conditionStatus.Ready = &ready
 		}
 		// autogen
-		rules, err := vpolautogen.Autogen(vpol)
-		if err != nil {
-			return err
-		}
-		autogenStatus := policiesv1beta1.ValidatingPolicyAutogenStatus{
-			Configs: rules,
+		// On failure keep the last computed configs and still write the conditions, so a policy
+		// the webhook registers without its pod controller rules reports WebhookConfigured=False.
+		autogenStatus := vpol.Status.Autogen
+		if rules, err := vpolAutogenFn(vpol); err != nil {
+			logger.Error(err, "failed to compute autogen configs, keeping the previous ones", "namespace", vpol.GetNamespace(), "name", vpol.GetName())
+		} else {
+			autogenStatus = policiesv1beta1.ValidatingPolicyAutogenStatus{Configs: rules}
 		}
 		// assign
 		status := vpol.GetStatus()
@@ -70,12 +70,13 @@ func (c controller) updateNVpolStatus(ctx context.Context, nvpol *policiesv1beta
 			conditionStatus.Ready = &ready
 		}
 		// autogen
-		rules, err := vpolautogen.Autogen(vpol)
-		if err != nil {
-			return err
-		}
-		autogenStatus := policiesv1beta1.ValidatingPolicyAutogenStatus{
-			Configs: rules,
+		// On failure keep the last computed configs and still write the conditions, so a policy
+		// the webhook registers without its pod controller rules reports WebhookConfigured=False.
+		autogenStatus := vpol.Status.Autogen
+		if rules, err := vpolAutogenFn(vpol); err != nil {
+			logger.Error(err, "failed to compute autogen configs, keeping the previous ones", "namespace", vpol.GetNamespace(), "name", vpol.GetName())
+		} else {
+			autogenStatus = policiesv1beta1.ValidatingPolicyAutogenStatus{Configs: rules}
 		}
 		// assign
 		status := vpol.GetStatus()

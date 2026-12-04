@@ -322,7 +322,7 @@ func TestBuildWebhookRules_ValidatingPolicy(t *testing.T) {
 				vpols = append(vpols, engineapi.NewValidatingPolicy(vpol))
 				expressionCache.AddPolicyExpressions(vpol.GetMatchConditions())
 			}
-			webhooks := buildWebhookRules(
+			webhooks, _ := buildWebhookRules(
 				config.NewDefaultConfiguration(false),
 				"",
 				config.ValidatingPolicyWebhookName,
@@ -450,7 +450,7 @@ func TestBuildWebhookRules_NamespacedValidatingPolicy(t *testing.T) {
 				nvpols = append(nvpols, engineapi.NewNamespacedValidatingPolicy(nvpol))
 				expressionCache.AddPolicyExpressions(nvpol.GetMatchConditions())
 			}
-			webhooks := buildWebhookRules(
+			webhooks, _ := buildWebhookRules(
 				config.NewDefaultConfiguration(false),
 				"",
 				config.NamespacedValidatingPolicyWebhookName,
@@ -515,11 +515,12 @@ func TestBuildWebhookRules_FineGrained_DeterministicOrdering(t *testing.T) {
 		for _, p := range generic {
 			cache.AddPolicyExpressions(extractGenericPolicy(p).GetMatchConditions())
 		}
-		return buildWebhookRules(
+		webhooks, _ := buildWebhookRules(
 			config.NewDefaultConfiguration(false),
 			"", webhookName, queryPath,
 			0, nil, generic, cache,
 		)
+		return webhooks
 	}
 	vpolA := engineapi.NewValidatingPolicy(&policiesv1beta1.ValidatingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "policy-aardvark"},
@@ -771,7 +772,7 @@ func TestBuildWebhookRules_ImageValidatingPolicy(t *testing.T) {
 				ivpols = append(ivpols, engineapi.NewImageValidatingPolicy(ivpol))
 				expressionCache.AddPolicyExpressions(ivpol.GetMatchConditions())
 			}
-			webhooks := buildWebhookRules(
+			webhooks, _ := buildWebhookRules(
 				config.NewDefaultConfiguration(false),
 				"",
 				config.ImageValidatingPolicyValidateWebhookName,
@@ -855,7 +856,7 @@ func TestBuildWebhookRules_ImageValidatingPolicy_EphemeralContainers(t *testing.
 		expressionCache := NewExpressionCache()
 		ivpols := []engineapi.GenericPolicy{engineapi.NewImageValidatingPolicy(ivpol)}
 		expressionCache.AddPolicyExpressions(ivpol.GetMatchConditions())
-		webhooks := buildWebhookRules(
+		webhooks, _ := buildWebhookRules(
 			config.NewDefaultConfiguration(false),
 			"",
 			config.ImageValidatingPolicyValidateWebhookName,
@@ -1034,7 +1035,7 @@ func TestBuildWebhookRules_GeneratingPolicyWebhookNamesDoNotCollide(t *testing.T
 	}
 
 	expressionCache := NewExpressionCache()
-	gpolWebhooks := buildWebhookRules(
+	gpolWebhooks, _ := buildWebhookRules(
 		config.NewDefaultConfiguration(false),
 		"",
 		config.GeneratingPolicyWebhookName,
@@ -1044,7 +1045,7 @@ func TestBuildWebhookRules_GeneratingPolicyWebhookNamesDoNotCollide(t *testing.T
 		[]engineapi.GenericPolicy{engineapi.NewGeneratingPolicy(gpol)},
 		expressionCache,
 	)
-	ngpolWebhooks := buildWebhookRules(
+	ngpolWebhooks, _ := buildWebhookRules(
 		config.NewDefaultConfiguration(false),
 		"",
 		config.NamespacedGeneratingPolicyWebhookName,
@@ -1130,7 +1131,7 @@ func TestBuildWebhookRules_GeneratingPolicyMatchConditionsOnlyFilterCreate(t *te
 			gpol := makeGpol("gpol-optin", tt.syncEnabled, tt.expression)
 			expressionCache := NewExpressionCache()
 			expressionCache.AddPolicyExpressions(gpol.GetMatchConditions())
-			webhooks := buildWebhookRules(
+			webhooks, _ := buildWebhookRules(
 				config.NewDefaultConfiguration(false),
 				"",
 				config.GeneratingPolicyWebhookName,
@@ -1193,7 +1194,7 @@ func TestBuildWebhookRules_GeneratingPolicy_Autogen_TrailingComment(t *testing.T
 			}
 			expressionCache := NewExpressionCache()
 			expressionCache.AddPolicyExpressions(gpol.GetMatchConditions())
-			webhooks := buildWebhookRules(
+			webhooks, _ := buildWebhookRules(
 				config.NewDefaultConfiguration(false),
 				"",
 				config.GeneratingPolicyWebhookName,
@@ -1274,9 +1275,9 @@ func TestBuildWebhookRules_MutatingPolicyWebhookNamesDoNotCollide(t *testing.T) 
 	expressionCache := NewExpressionCache()
 	cfg := config.NewDefaultConfiguration(false)
 
-	mpolWebhooks := buildWebhookRules(cfg, "", config.MutatingPolicyWebhookName, "/mpol", 0, nil,
+	mpolWebhooks, _ := buildWebhookRules(cfg, "", config.MutatingPolicyWebhookName, "/mpol", 0, nil,
 		[]engineapi.GenericPolicy{engineapi.NewMutatingPolicy(mpol)}, expressionCache)
-	nmpolWebhooks := buildWebhookRules(cfg, "", config.NamespacedMutatingPolicyWebhookName, "/nmpol", 0, nil,
+	nmpolWebhooks, _ := buildWebhookRules(cfg, "", config.NamespacedMutatingPolicyWebhookName, "/nmpol", 0, nil,
 		[]engineapi.GenericPolicy{engineapi.NewNamespacedMutatingPolicy(nmpol)}, expressionCache)
 
 	assert.Len(t, mpolWebhooks, 1)
@@ -1474,7 +1475,7 @@ func TestBuildWebhookRules_NamespacedPoliciesInDifferentNamespaces(t *testing.T)
 		Spec:       spec,
 	})
 
-	webhooks := buildWebhookRules(
+	webhooks, _ := buildWebhookRules(
 		config.NewDefaultConfiguration(false),
 		"", config.NamespacedValidatingPolicyWebhookName, "/nvpol", 0, nil,
 		[]engineapi.GenericPolicy{teamA, teamB},
@@ -1530,7 +1531,7 @@ func TestBuildWebhookRules_PoliciesWithDifferentSelectorsGetSeparateWebhooks(t *
 		engineapi.NewValidatingPolicy(newPolicy("policy-production", "production")),
 	}
 
-	webhooks := buildWebhookRules(
+	webhooks, _ := buildWebhookRules(
 		config.NewDefaultConfiguration(false),
 		"",
 		config.ValidatingPolicyWebhookName,
@@ -1589,7 +1590,7 @@ func TestBuildWebhookRules_PoliciesSharingSelectorsShareAWebhook(t *testing.T) {
 		engineapi.NewValidatingPolicy(newPolicy("team-a", team)),
 	}
 
-	webhooks := buildWebhookRules(
+	webhooks, _ := buildWebhookRules(
 		config.NewDefaultConfiguration(false),
 		"",
 		config.ValidatingPolicyWebhookName,
@@ -1640,7 +1641,7 @@ func TestBuildWebhookRules_NamespacedPoliciesInSameNamespaceShareAWebhook(t *tes
 		engineapi.NewNamespacedValidatingPolicy(newPolicy("policy-c", "team-b")),
 	}
 
-	webhooks := buildWebhookRules(
+	webhooks, _ := buildWebhookRules(
 		config.NewDefaultConfiguration(false),
 		"",
 		config.NamespacedValidatingPolicyWebhookName,
@@ -1806,7 +1807,7 @@ func TestBuildWebhookRules_FineGrained_SharedCollisionTracking(t *testing.T) {
 
 	expressionCache := NewExpressionCache()
 	expressionCache.AddPolicyExpressions(vpol.GetMatchConditions())
-	webhooks := buildWebhookRules(
+	webhooks, _ := buildWebhookRules(
 		config.NewDefaultConfiguration(false),
 		"",
 		config.ValidatingPolicyWebhookName,
