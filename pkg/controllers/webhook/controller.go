@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/api/kyverno"
 	"github.com/kyverno/kyverno/ext/wildcard"
 	celpolicies "github.com/kyverno/kyverno/pkg/cel/policies"
@@ -318,35 +319,57 @@ func NewController(
 	return &c
 }
 
-func (c *controller) handlePolicyCreate(obj interface{}) {
+// kyvernoMatchConditions returns the match conditions of a policy that Kyverno owns. Policies owned by
+// another controller, such as Kyverno Authz, never reach Kyverno's webhooks, so their expressions must not
+// be marked as preexisting in the expression cache.
+func kyvernoMatchConditions(obj interface{}) []admissionregistrationv1.MatchCondition {
+	switch policy := obj.(type) {
+	case *policiesv1beta1.ValidatingPolicy:
+		if !celpolicies.IsKyvernoOwned(policy.Spec) {
+			return nil
+		}
+	case *policiesv1beta1.NamespacedValidatingPolicy:
+		if !celpolicies.IsKyvernoOwned(policy.Spec) {
+			return nil
+		}
+	case *policiesv1beta1.ImageValidatingPolicy:
+		if !celpolicies.IsKyvernoOwned(policy.Spec) {
+			return nil
+		}
+	case *policiesv1beta1.NamespacedImageValidatingPolicy:
+		if !celpolicies.IsKyvernoOwned(policy.Spec) {
+			return nil
+		}
+	case *policiesv1beta1.MutatingPolicy:
+		if !celpolicies.IsKyvernoOwned(policy.Spec) {
+			return nil
+		}
+	case *policiesv1beta1.NamespacedMutatingPolicy:
+		if !celpolicies.IsKyvernoOwned(policy.Spec) {
+			return nil
+		}
+	}
 	if policy, ok := obj.(interface {
 		GetMatchConditions() []admissionregistrationv1.MatchCondition
 	}); ok {
-		c.celExpressionCache.AddPolicyExpressions(policy.GetMatchConditions())
+		return policy.GetMatchConditions()
 	}
+	return nil
+}
+
+func (c *controller) handlePolicyCreate(obj interface{}) {
+	c.celExpressionCache.AddPolicyExpressions(kyvernoMatchConditions(obj))
 	c.enqueueResourceWebhooks(0)
 }
 
 func (c *controller) handlePolicyUpdate(oldObj, newObj interface{}) {
-	if oldPolicy, ok := oldObj.(interface {
-		GetMatchConditions() []admissionregistrationv1.MatchCondition
-	}); ok {
-		c.celExpressionCache.RemovePolicyExpressions(oldPolicy.GetMatchConditions())
-	}
-	if newPolicy, ok := newObj.(interface {
-		GetMatchConditions() []admissionregistrationv1.MatchCondition
-	}); ok {
-		c.celExpressionCache.AddPolicyExpressions(newPolicy.GetMatchConditions())
-	}
+	c.celExpressionCache.RemovePolicyExpressions(kyvernoMatchConditions(oldObj))
+	c.celExpressionCache.AddPolicyExpressions(kyvernoMatchConditions(newObj))
 	c.enqueueResourceWebhooks(0)
 }
 
 func (c *controller) handlePolicyDelete(obj interface{}) {
-	if policy, ok := obj.(interface {
-		GetMatchConditions() []admissionregistrationv1.MatchCondition
-	}); ok {
-		c.celExpressionCache.RemovePolicyExpressions(policy.GetMatchConditions())
-	}
+	c.celExpressionCache.RemovePolicyExpressions(kyvernoMatchConditions(obj))
 	c.enqueueResourceWebhooks(0)
 }
 
