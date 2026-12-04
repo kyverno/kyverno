@@ -411,7 +411,12 @@ func Test_Validate_RejectsDuplicateNames(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := Validate(policy(tt.attestors, tt.attestations), nil)
+			pol := policy(tt.attestors, tt.attestations)
+			// the check is admission-only: a policy already stored with a repeated name must keep compiling
+			_, compileErrs := NewCompiler(nil).Compile(pol, nil)
+			assert.Empty(t, compileErrs)
+
+			_, err := Validate(pol, nil)
 			if len(tt.wantErrs) == 0 {
 				assert.NoError(t, err)
 				return
