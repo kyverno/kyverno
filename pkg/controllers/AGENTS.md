@@ -31,6 +31,10 @@ the queue pattern applies to any of these three.
 Leader-elected = created inside a `leaderelection.New(...)` callback in its owning `cmd/*/main.go`; not
 leader-elected = created before/outside that block, so it runs on every replica.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:7696ebc7cd1a1a30d2a895c895ad9132a8c4eb375dc89a3b934eeef27286d954 -->
+
 | Subdirectory | Reconciles | Leader-elected? |
 |---|---|---|
 | `certmanager` | Kyverno's own webhook TLS certificate Secrets | Yes |
@@ -39,7 +43,7 @@ leader-elected = created before/outside that block, so it runs on every replica.
 | `globalcontext` | `GlobalContextEntry`/`ClusterGlobalContextEntry` → in-memory cache store for CEL/JMESPath external lookups | **No** — created/run before/outside the leader-election block in all four binaries that use it (`kyverno`, background, cleanup, reports controllers; in `cmd/kyverno/main.go` it's explicitly under the "start non leader controllers" comment) |
 | `metrics/legacypolicy` | Reports the `kyverno_legacy_policies_total` gauge at scrape time, from counts refreshed every 30s via metadata-only `list` calls for the legacy kinds the admission and cleanup controllers each cover | **No** — created/run before/outside the leader-election block, same as `globalcontext` above |
 | `metrics/updaterequest` | Updates `UpdateRequest` count/status metrics from an informer lister, read at scrape time | No (scrape-time callback, no queue) |
-| `policystatus` | Aggregates and writes `.status` for CEL policy kinds | Yes |
+| `policystatus` | Aggregates and writes `.status` for CEL policies. For cluster-scoped and namespaced validating, image validating, and mutating policies, it skips modes other than empty, `Kubernetes`, or `JSON`. | Yes |
 | `report/aggregate` | Aggregates intermediary Admission/BackgroundScan reports into final `PolicyReport`/`ClusterPolicyReport`, dropping results whose policy no longer exists and every legacy `source: kyverno` result; uses two separate queues (front/back) and, while legacy `ClusterPolicy`/`Policy` are still present, runs a one-time startup sweep over every existing report | Yes |
 | `report/background` | Periodic background policy scans producing `BackgroundScanReport`/`ClusterBackgroundScanReport` | Yes |
 | `report/resource` | Tracks which cluster resources participate in reports | Yes |
@@ -49,6 +53,8 @@ leader-elected = created before/outside that block, so it runs on every replica.
 | `generic/configmap` | Watches the Kyverno config ConfigMap, reloads `config.Configuration` in-memory | No (runs everywhere) |
 | `generic/logging` | Generic CRD-change logger — unused since #17710 PR 4 deleted its last caller | n/a (no caller) |
 | `generic/webhook` | Generic webhook-configuration reconciler, reused for cleanup/ttl webhook configs outside `cmd/kyverno` | Yes (from within leader callbacks) |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 `generic/webhook.NewController` takes a trailing `...Option`, and there are two options.
 `WithMatchConditions(...)` appends controller-specific match conditions after the ConfigMap's; the CEL
