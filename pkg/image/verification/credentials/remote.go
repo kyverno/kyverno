@@ -4,28 +4,36 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
-	"github.com/google/go-containerregistry/pkg/v1/remote"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/sdk/extensions/regcreds"
 	corev1listers "k8s.io/client-go/listers/core/v1"
 )
 
-// RemoteOptions preserves the SDK's transport, name and provider options while
-// making explicit Secret credentials honor each registry request's context.
-// The returned options are safe to retain in a compiled policy: they contain
-// neither request contexts nor resolved credentials.
-func RemoteOptions(lister corev1listers.SecretLister, creds policiesv1beta1.Credentials, namespace string, logger logr.Logger) ([]remote.Option, []name.Option) {
-	options, names := regcreds.RemoteOptsFromIvpolCredentials(lister, creds, namespace, logger)
-	if len(creds.Secrets) == 0 {
-		return options, names
+// Keychains returns the policy's credential sources, unmerged, in the order they
+// should be tried: its Secrets, then its providers. A policy that lists neither
+// gets authn.DefaultKeychain. Secrets are read on every resolution.
+func Keychains(lister corev1listers.SecretLister, creds policiesv1beta1.Credentials, namespace string, logger logr.Logger) []authn.Keychain {
+	var chains []authn.Keychain
+	for _, secret := range creds.Secrets {
+		chains = append(chains, NewSecretsKeychain(lister, namespace, logger, secret))
 	}
-	chains := make([]authn.Keychain, 0, 1+len(creds.Providers))
-	chains = append(chains, NewSecretsKeychain(lister, namespace, logger, creds.Secrets...))
-	providers := make([]string, len(creds.Providers))
-	for i, provider := range creds.Providers {
-		providers[i] = string(provider)
+	if len(creds.Providers) > 0 {
+		providers := make([]string, len(creds.Providers))
+		for i, provider := range creds.Providers {
+			providers[i] = string(provider)
+		}
+		chains = append(chains, regcreds.KeychainsForProviders(providers...)...)
 	}
-	chains = append(chains, regcreds.KeychainsForProviders(providers...)...)
-	options = append(options, remote.WithAuthFromKeychain(authn.NewMultiKeychain(chains...)))
-	return options, names
+	if len(chains) == 0 {
+		return []authn.Keychain{authn.DefaultKeychain}
+	}
+	return chains
+}
+
+// NameOptions returns the options for parsing image references under the policy's credentials.
+func NameOptions(creds policiesv1beta1.Credentials) []name.Option {
+	if creds.AllowInsecureRegistry {
+		return []name.Option{name.Insecure}
+	}
+	return nil
 }

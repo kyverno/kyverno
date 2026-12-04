@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"slices"
 
 	"github.com/go-logr/logr"
 	"github.com/google/cel-go/common/types"
 	"github.com/google/cel-go/common/types/ref"
+	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	gcrv1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
@@ -20,10 +22,11 @@ import (
 	imagecredentials "github.com/kyverno/kyverno/pkg/image/verification/credentials"
 	"github.com/kyverno/kyverno/pkg/image/verifiers/ivpol/cosign"
 	"github.com/kyverno/kyverno/pkg/image/verifiers/ivpol/notary"
+	"github.com/kyverno/kyverno/pkg/registryconfig"
 	kubeutils "github.com/kyverno/kyverno/pkg/utils/kube"
 	"github.com/kyverno/sdk/extensions/cel/utils"
 	"github.com/kyverno/sdk/extensions/imagedataloader"
-	"github.com/kyverno/sdk/extensions/registryclient"
+	"github.com/kyverno/sdk/extensions/regcreds"
 	corev1listers "k8s.io/client-go/listers/core/v1"
 )
 
@@ -39,10 +42,13 @@ type IvFuncs struct {
 	cosignVerifier  cosignImageVerifier
 	notaryVerifier  notaryImageVerifier
 	ivCache         imageverifycache.Client
-	authOpts        []remote.Option
-	nameOpts        []name.Option
-	verifications   *ImageVerificationResults
-	diagnostics     *verificationDiagnostics
+	// keychains coming from the policy (or flags) + the secrets in the pod (imagePullSecrets)
+	keychains     []authn.Keychain
+	nameOpts      []name.Option
+	transport     http.RoundTripper
+	verifications *ImageVerificationResults
+	diagnostics   *verificationDiagnostics
+	lister        corev1listers.SecretLister
 
 	// requestCtx is the admission request's context. CEL function bindings only
 	// receive their arguments, so the per-request copy made by
@@ -85,7 +91,7 @@ type Runtime struct {
 // state to the copy. This is needed because the same compiled policy can be used
 // by two admission requests, and those shouldn't replace stateful fields in IvFuncs
 // that belong to eachother
-func NewRuntimeForPolicy(ctx context.Context, f *IvFuncs, imgCtx imagedataloader.ImageContext, cache imageverifycache.Client, results *ImageVerificationResults) Runtime {
+func NewRuntimeForPolicy(ctx context.Context, f *IvFuncs, imgCtx imagedataloader.ImageContext, cache imageverifycache.Client, results *ImageVerificationResults, pullSecrets []string, namespace string) Runtime {
 	newFuncs := *f
 	newFuncs.requestCtx = cosign.WithCandidateStore(ctx)
 	newFuncs.imgCtx = imgCtx
@@ -94,6 +100,15 @@ func NewRuntimeForPolicy(ctx context.Context, f *IvFuncs, imgCtx imagedataloader
 	newFuncs.pendingIntotoRestores = map[string]map[string][]byte{}
 	newFuncs.pendingReferrerRestores = map[string][]gcrv1.Descriptor{}
 	newFuncs.diagnostics = &verificationDiagnostics{}
+	// Clone before use so we don't mutate the original ivfuncs by adding to it keychains
+	// from the resource we are evaluating now (it lives per compiled policy)
+	keychains := slices.Clone(f.keychains)
+	for _, secret := range pullSecrets {
+		if secret != "" {
+			keychains = append(keychains, regcreds.NewSecretsKeychain(f.lister, namespace, f.logger, secret))
+		}
+	}
+	newFuncs.keychains = keychains
 
 	return Runtime{functions: &newFuncs}
 }
@@ -134,10 +149,13 @@ func NewIvFuncs(
 	credentialNamespace := kubeutils.CredentialNamespace(lister, config.KyvernoNamespace())
 	spec := ivpol.GetSpec()
 
-	// by default, try to use the options built globally from flags
-	authOpts, nameOpts := registryclient.GlobalOptsOrDefault(context.Background())
+	// by default, use the credentials configured globally from flags. replace them
+	// if the policy has its own secrets
+	cfg := registryconfig.Global()
+	keychains, nameOpts := cfg.Keychains(), cfg.NameOptions()
 	if spec.Credentials != nil {
-		authOpts, nameOpts = imagecredentials.RemoteOptions(lister, *spec.Credentials, credentialNamespace, logger)
+		keychains = imagecredentials.Keychains(lister, *spec.Credentials, credentialNamespace, logger)
+		nameOpts = imagecredentials.NameOptions(*spec.Credentials)
 	}
 
 	return &IvFuncs{
@@ -148,7 +166,9 @@ func NewIvFuncs(
 		imgRules:        imgRules,
 		attestationList: attestationMap(ivpol),
 		nameOpts:        nameOpts,
-		authOpts:        authOpts,
+		keychains:       keychains,
+		lister:          lister,
+		transport:       cfg.Transport(),
 		cosignVerifier:  cosign.NewVerifier(lister, logger),
 		notaryVerifier:  notary.NewVerifier(logger),
 	}, nil
@@ -204,9 +224,14 @@ func (f *IvFuncs) verify_image_signature_string_stringarray(image ref.Val, attes
 			}
 		}
 
+		opts, nameOpts, err := registryconfig.RemoteOptions(ctx, image, f.nameOpts, f.transport, f.keychains...)
+		if err != nil {
+			return types.NewErr("failed to parse image reference: %v", err)
+		}
+
 		// Fetch image data once before the loop: the image reference and
 		// credentials are the same for every attestor.
-		img, err := f.imgCtx.Get(ctx, image, WithRequestContext(ctx, f.authOpts), f.nameOpts)
+		img, err := f.imgCtx.Get(ctx, image, WithRequestContext(ctx, opts), nameOpts)
 		if err != nil {
 			return types.NewErr("failed to get imagedata: %v", err)
 		}
@@ -329,7 +354,12 @@ func (f *IvFuncs) verify_image_attestations_string_string_stringarray(args ...re
 				}
 			}
 		}
-		img, err := f.imgCtx.Get(ctx, image, WithRequestContext(ctx, f.authOpts), f.nameOpts)
+		opts, nameOpts, err := registryconfig.RemoteOptions(ctx, image, f.nameOpts, f.transport, f.keychains...)
+		if err != nil {
+			return types.NewErr("failed to parse image reference: %v", err)
+		}
+
+		img, err := f.imgCtx.Get(ctx, image, WithRequestContext(ctx, opts), nameOpts)
 		if err != nil {
 			return types.NewErr("failed to get imagedata: %v", err)
 		}
@@ -471,7 +501,12 @@ func (f *IvFuncs) payload_string_string(image ref.Val, attestation ref.Val) ref.
 		if !ok {
 			return types.NewErr("attestation not found in policy: %s", attestation)
 		}
-		img, err := f.imgCtx.Get(ctx, image, WithRequestContext(ctx, f.authOpts), f.nameOpts)
+		opts, nameOpts, err := registryconfig.RemoteOptions(ctx, image, f.nameOpts, f.transport, f.keychains...)
+		if err != nil {
+			return types.NewErr("failed to parse image reference: %v", err)
+		}
+
+		img, err := f.imgCtx.Get(ctx, image, WithRequestContext(ctx, opts), nameOpts)
 		if err != nil {
 			return types.NewErr("failed to get imagedata: %v", err)
 		}
@@ -507,7 +542,12 @@ func (f *IvFuncs) get_image_data_string(image ref.Val) ref.Val {
 	if image, err := utils.ConvertToNative[string](image); err != nil {
 		return types.WrapErr(err)
 	} else {
-		img, err := f.imgCtx.Get(ctx, image, WithRequestContext(ctx, f.authOpts), f.nameOpts)
+		opts, nameOpts, err := registryconfig.RemoteOptions(ctx, image, f.nameOpts, f.transport, f.keychains...)
+		if err != nil {
+			return types.NewErr("failed to parse image reference: %v", err)
+		}
+
+		img, err := f.imgCtx.Get(ctx, image, WithRequestContext(ctx, opts), nameOpts)
 		if err != nil {
 			return types.NewErr("failed to get imagedata: %v", err)
 		}

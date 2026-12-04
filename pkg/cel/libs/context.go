@@ -8,18 +8,19 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/kyverno/kyverno/api/kyverno"
 	"github.com/kyverno/kyverno/pkg/background/common"
+	"github.com/kyverno/kyverno/pkg/cel/libs/imagedata"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	gctxstore "github.com/kyverno/kyverno/pkg/globalcontext/store"
 	"github.com/kyverno/kyverno/pkg/image/datacache"
 	"github.com/kyverno/kyverno/pkg/logging"
+	"github.com/kyverno/kyverno/pkg/registryconfig"
 	kubeutils "github.com/kyverno/kyverno/pkg/utils/kube"
 	"github.com/kyverno/sdk/extensions/cel/libs/generator"
 	"github.com/kyverno/sdk/extensions/cel/libs/globalcontext"
-	"github.com/kyverno/sdk/extensions/cel/libs/imagedata"
 	"github.com/kyverno/sdk/extensions/cel/libs/resource"
 	"github.com/kyverno/sdk/extensions/cel/utils"
 	"github.com/kyverno/sdk/extensions/imagedataloader"
-	"github.com/kyverno/sdk/extensions/registryclient"
+	"github.com/kyverno/sdk/extensions/regcreds"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -90,12 +91,9 @@ func NewContextProvider(
 	restMapper meta.RESTMapper,
 	cliEvaluation bool,
 ) (Context, error) {
-	// By default, the libraries context uses the global registry client credentials.
-	// callers who will need to pass in different authentication options (the ivpol)
-	// will simply pass different opts to the image data loader during image fetching
-	authOpts, nameOpts := registryclient.GlobalOptsOrDefault(context.Background())
-
-	idl, err := imagedataloader.New(secretLister, authOpts, nameOpts)
+	// The loader carries no credentials. They come from the multi-auth transport the
+	// imagedata library passes on every fetch.
+	idl, err := imagedataloader.New(secretLister, []remote.Option{remote.WithUserAgent(regcreds.KyvernoUserAgent)}, registryconfig.Global().NameOptions())
 	if err != nil {
 		return nil, err
 	}
@@ -156,15 +154,23 @@ func (cp *contextProvider) GetImageDataContext(ctx context.Context, image string
 	// so we aren't honoring it per policy. but if we did per policy, then a policy without anything wouldn't pass this opt
 	// but the if the flag is set, the registry client opts will come with the name insecure option
 	fetch := func(ctx context.Context) (map[string]any, error) {
-		data, err := cp.imagedata.FetchImageData(ctx, image, remoteOpts, nil)
+		opts := remoteOpts
+		if len(opts) == 0 {
+			// no options mean the global credentials
+			cfg := registryconfig.Global()
+			var err error
+			if opts, _, err = registryconfig.RemoteOptions(ctx, image, cfg.NameOptions(), cfg.Transport(), cfg.Keychains()...); err != nil {
+				return nil, err
+			}
+		}
+		data, err := cp.imagedata.FetchImageData(ctx, image, opts, nil)
 		if err != nil {
 			return nil, err
 		}
 		return utils.GetValue(data.Data())
 	}
-	// remoteOpts are opaque functions that cannot be part of a cache key, so
-	// lookups that pass them bypass the cache. ImageValidatingPolicy always passes
-	// them, even without credentials, so it is never cached.
+	// lookups specific custom credentials don't get cached. to avoid cache hits
+	// for callers who would've otherwise gotten unauthorized.
 	if imageDataCache != nil && len(remoteOpts) == 0 {
 		return imageDataCache.Get(ctx, image, fetch)
 	}

@@ -42,7 +42,11 @@ func (c *runtimeSecretClient) Secrets(string) corev1client.SecretInterface {
 }
 
 func (c *runtimeSecretNamespaceClient) Get(ctx context.Context, _ string, _ metav1.GetOptions) (*corev1.Secret, error) {
-	c.started <- ctx
+	// don't block when nobody is listening for the start signal
+	select {
+	case c.started <- ctx:
+	default:
+	}
 	<-ctx.Done()
 	return nil, ctx.Err()
 }
@@ -83,7 +87,7 @@ func TestRuntimeSecretGETUsesEvaluationContext(t *testing.T) {
 			require.NoError(t, err)
 			functions, err := NewIvFuncs(logr.Discard(), policy, lister, env.CELTypeAdapter(), nil)
 			require.NoError(t, err)
-			functions.authOpts = append(functions.authOpts, remote.WithTransport(runtimeForbiddenTransport{}))
+			functions.transport = runtimeForbiddenTransport{}
 			ast, issues := env.Compile(expression)
 			require.NoError(t, issues.Err())
 			program, err := env.Program(ast)
@@ -92,7 +96,7 @@ func TestRuntimeSecretGETUsesEvaluationContext(t *testing.T) {
 				images, err := imagedataloader.NewImageContext(nil, nil, nil)
 				require.NoError(t, err)
 				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-				bound := NewRuntimeForPolicy(ctx, functions, images, nil, NewImageVerificationResults())
+				bound := NewRuntimeForPolicy(ctx, functions, images, nil, NewImageVerificationResults(), nil, "")
 				finished := make(chan error, 1)
 				go func() {
 					_, _, err := program.ContextEval(ctx, map[string]any{RuntimeKey: bound})
@@ -111,9 +115,11 @@ func TestRuntimeSecretGETUsesEvaluationContext(t *testing.T) {
 				var concurrent sync.WaitGroup
 				for range 2 {
 					concurrent.Go(func() {
-						successCtx := context.Background()
-						runtime := NewRuntimeForPolicy(successCtx, functions, runtimeSuccessfulImages{}, nil, NewImageVerificationResults())
-						_, _, err := program.ContextEval(successCtx, map[string]any{RuntimeKey: runtime})
+						// bound the secret lookup so it fails fast and is skipped
+						secretCtx, cancelSecret := context.WithTimeout(context.Background(), 10*time.Millisecond)
+						defer cancelSecret()
+						runtime := NewRuntimeForPolicy(secretCtx, functions, runtimeSuccessfulImages{}, nil, NewImageVerificationResults(), nil, "")
+						_, _, err := program.ContextEval(context.Background(), map[string]any{RuntimeKey: runtime})
 						assert.NoError(t, err)
 					})
 				}
@@ -121,7 +127,8 @@ func TestRuntimeSecretGETUsesEvaluationContext(t *testing.T) {
 				cancel()
 				select {
 				case err := <-finished:
-					require.ErrorContains(t, err, "context canceled")
+					// the cancelled secret lookup is skipped, so the fetch goes on anonymously
+					require.ErrorContains(t, err, "unexpected registry request")
 				case <-time.After(time.Second):
 					t.Fatal("runtime Secret GET ignored evaluation cancellation")
 				}

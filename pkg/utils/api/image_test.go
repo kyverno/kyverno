@@ -230,3 +230,12 @@ func Test_extractImageInfo_UnregisteredKind(t *testing.T) {
 	assert.NilError(t, err)
 	assert.Equal(t, len(images), 0)
 }
+
+func Test_ExtractImagePullSecrets(t *testing.T) {
+	// Kubernetes resolves pull secrets in the pod's own namespace; a name with a slash can't be a Secret name
+	// and must not reach a Secret in another namespace.
+	raw := []byte(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"myapp"},"spec":{"imagePullSecrets":[{"name":"regcred"},{"name":"team-b/registry"},{"name":""}],"containers":[{"name":"nginx","image":"nginx"}]}}`)
+	resource, err := kubeutils.BytesToUnstructured(raw)
+	assert.NilError(t, err)
+	assert.DeepEqual(t, ExtractImagePullSecrets(*resource), []string{"regcred"})
+}

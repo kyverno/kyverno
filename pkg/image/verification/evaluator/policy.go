@@ -3,14 +3,15 @@ package evaluator
 import (
 	"context"
 	"fmt"
+	nethttp "net/http"
 	"slices"
 	"strings"
 
 	"github.com/google/cel-go/cel"
 	"github.com/google/cel-go/common/types"
 	"github.com/google/cel-go/common/types/ref"
+	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
-	"github.com/google/go-containerregistry/pkg/v1/remote"
 	policiesv1alpha1 "github.com/kyverno/api/api/policies.kyverno.io/v1alpha1"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	engine "github.com/kyverno/kyverno/pkg/cel/compiler"
@@ -21,6 +22,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/config"
 	imageverifycache "github.com/kyverno/kyverno/pkg/image/verification/cache"
 	"github.com/kyverno/kyverno/pkg/image/verification/variables"
+	"github.com/kyverno/kyverno/pkg/registryconfig"
 	apiutils "github.com/kyverno/kyverno/pkg/utils/api"
 	"github.com/kyverno/sdk/extensions/cel/libs/globalcontext"
 	"github.com/kyverno/sdk/extensions/cel/libs/http"
@@ -91,8 +93,9 @@ type compiledPolicy struct {
 	attestors            []*variables.CompiledAttestor
 	attestationList      map[string]string
 	auditAnnotations     map[string]cel.Program
-	authOpts             []remote.Option
+	keychains            []authn.Keychain
 	nameOpts             []name.Option
+	transport            nethttp.RoundTripper
 	exceptions           []engine.Exception
 	variables            map[string]cel.Program
 	validationConfig     policiesv1alpha1.ValidationConfiguration
@@ -119,7 +122,21 @@ func (c *compiledPolicy) EvaluateWithActivation(ctx context.Context, imgCtx imag
 	if err != nil {
 		return nil, err
 	}
-	boundRuntime := imageverify.NewRuntimeForPolicy(ctx, c.ivFuncs, imgCtx, cache, results)
+	var pullSecrets []string
+	var resourceNamespace string
+	if isK8s {
+		resource, _ := attr.GetObject().(*unstructured.Unstructured)
+		if resource == nil || len(resource.Object) == 0 {
+			resource, _ = attr.GetOldObject().(*unstructured.Unstructured)
+		}
+		// this is a kubernetes resource. take out its pull secrets so we can
+		// try them while resolving the image
+		if resource != nil {
+			pullSecrets = apiutils.ExtractImagePullSecrets(*resource)
+			resourceNamespace = resource.GetNamespace()
+		}
+	}
+	boundRuntime := imageverify.NewRuntimeForPolicy(ctx, c.ivFuncs, imgCtx, cache, results, pullSecrets, resourceNamespace)
 	data[imageverify.RuntimeKey] = boundRuntime
 	// override the compile-time http context so reused programs see this call's CLI HTTP mocks
 	if context != nil {
@@ -514,7 +531,8 @@ func (c *compiledPolicy) MutateDigestWithActivation(
 	if err != nil {
 		return nil, err
 	}
-	data[imageverify.RuntimeKey] = imageverify.NewRuntimeForPolicy(ctx, c.ivFuncs, imgCtx, cache, results)
+
+	data[imageverify.RuntimeKey] = imageverify.NewRuntimeForPolicy(ctx, c.ivFuncs, imgCtx, cache, results, apiutils.ExtractImagePullSecrets(resource), resource.GetNamespace())
 	// override the compile-time http context so reused programs see this call's CLI HTTP mocks
 	if libctx != nil {
 		data["http"] = http.Context{ContextInterface: libs.NewMockAwareHTTPContext(engine.NewLazyCELHTTPContext(c.namespace), libctx.GetHTTPMocks())}
@@ -568,7 +586,13 @@ func (c *compiledPolicy) MutateDigestWithActivation(
 			} else if !apply {
 				continue
 			}
-			data, err := imgCtx.Get(ctx, image, imageverify.WithRequestContext(ctx, c.authOpts), c.nameOpts)
+			opts, nameOpts, err := registryconfig.RemoteOptions(ctx, image, c.nameOpts, c.transport, c.keychains...)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("failed to parse image reference %s: %w", image, err))
+				continue
+			}
+
+			data, err := imgCtx.Get(ctx, image, imageverify.WithRequestContext(ctx, opts), nameOpts)
 			if err != nil {
 				// Record the failure and carry on: an image that cannot be resolved must not
 				// cost the images that can their digest. ClusterPolicy pins each image
