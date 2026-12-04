@@ -143,6 +143,9 @@ func convertPodToTemplate(spec *policiesv1beta1.MutatingPolicySpec, config strin
 	for i := range spec.Mutations {
 		mutation := &spec.Mutations[i]
 		if mutation.JSONPatch != nil {
+			if autogen.BindsObjectLocally([]byte(mutation.JSONPatch.Expression)) {
+				return fmt.Sprintf("mutation %d binds object or oldObject locally, so its selectors cannot be moved to the pod template", i), false
+			}
 			jsonPatchExpressions = append(jsonPatchExpressions, mutation.JSONPatch.Expression)
 			mutation.JSONPatch.Expression = string(autogen.ApplyMutatingJSONPatchCEL([]byte(mutation.JSONPatch.Expression), config))
 			continue

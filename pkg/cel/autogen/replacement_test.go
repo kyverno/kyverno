@@ -1022,6 +1022,30 @@ func TestApplyMutatingJSONPatchCEL(t *testing.T) {
 	assert.Equal(t, "  ", string(ApplyMutatingJSONPatchCEL([]byte("  "), AutogenDefaults)), "an empty expression is left alone")
 }
 
+// TestBindsObjectLocally finds object and oldObject declared as locals, and
+// ignores reads of the admission object, look-alike names and string text.
+func TestBindsObjectLocally(t *testing.T) {
+	tests := []struct {
+		name string
+		expr string
+		want bool
+	}{
+		{name: "comprehension iterator", expr: `[{'spec': {'image': 'nginx'}}].map(object, object.spec.image)`, want: true},
+		{name: "oldObject iterator", expr: `[1].exists(oldObject, oldObject > 0)`, want: true},
+		{name: "cel.bind variable", expr: `cel.bind(object, {'spec': {}}, object.spec)`, want: true},
+		{name: "nested comprehension", expr: `object.spec.containers.map(c, [c].filter(object, object.name != ''))`, want: true},
+		{name: "admission object read", expr: `object.spec.containers.map(c, c.name)`},
+		{name: "look-alike name", expr: `[1].map(objects, objects + 1)`},
+		{name: "string text", expr: `'[1].map(object, object)'`},
+		{name: "unparseable", expr: `object.spec.containers.map(`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, BindsObjectLocally([]byte(tt.expr)))
+		})
+	}
+}
+
 // TestVariableSelectors lists the variables an expression reads, skipping
 // comments and string literals and ignoring selectors of another object.
 func TestVariableSelectors(t *testing.T) {
