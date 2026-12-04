@@ -1,6 +1,7 @@
 package autogen
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/google/cel-go/common/ast"
@@ -16,7 +17,9 @@ var templateFields = []string{"spec", "metadata"}
 // way the pod template rewrite cannot follow. That is the case when object,
 // oldObject or request is used as a value, as in cel.bind(p, object, ...), or
 // when a spec or metadata read is written so that the text rewrite misses it, as
-// in (object).spec or request['object'].spec.
+// in (object).spec or request['object'].spec. It is also reported when a binding
+// or comprehension reuses one of those names, as the rewrite would move reads of
+// the local value too.
 func ReadsAliasedObject(expression string) bool {
 	env, err := variableParserEnv()
 	if err != nil {
@@ -44,7 +47,7 @@ func ReadsAliasedObject(expression string) bool {
 		if operand, ok := nullComparand(e); ok {
 			direct.Insert(operand.ID())
 		}
-		if (isObjectRoot(e) || isRequest(e)) && !direct.Has(e.ID()) {
+		if bindsRootName(e) || (isObjectRoot(e) || isRequest(e)) && !direct.Has(e.ID()) {
 			aliased = true
 		}
 	}))
@@ -101,6 +104,18 @@ func isObjectRoot(e ast.Expr) bool {
 	}
 	operand, field, ok := fieldAccess(e)
 	return ok && isRootName(field) && isRequest(operand)
+}
+
+// bindsRootName reports whether e declares a local named object, oldObject or
+// request.
+func bindsRootName(e ast.Expr) bool {
+	if e.Kind() != ast.ComprehensionKind {
+		return false
+	}
+	c := e.AsComprehension()
+	return slices.ContainsFunc([]string{c.IterVar(), c.IterVar2(), c.AccuVar()}, func(name string) bool {
+		return name == "object" || name == "oldObject" || name == "request"
+	})
 }
 
 // isRequest reports whether e is the request identifier.
