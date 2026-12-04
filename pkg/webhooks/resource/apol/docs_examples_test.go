@@ -113,6 +113,9 @@ func TestDocsExamplePolicy(t *testing.T) {
 	}{
 		{"create own", "create", cm(`{"owner":"alice"}`), "", authorizationv1.ConditionsAwareDecisionTypeAllow},
 		{"update own", "update", cm(`{"owner":"alice"}`), cm(`{"owner":"alice"}`), authorizationv1.ConditionsAwareDecisionTypeAllow},
+		{"patch own", "patch", cm(`{"owner":"alice"}`), cm(`{"owner":"alice"}`), authorizationv1.ConditionsAwareDecisionTypeAllow},
+		{"patch to take over", "patch", cm(`{"owner":"alice"}`), cm(`{"owner":"bob"}`), authorizationv1.ConditionsAwareDecisionTypeNoOpinion},
+		{"apply creates", "patch", cm(`{"owner":"alice"}`), "", authorizationv1.ConditionsAwareDecisionTypeAllow},
 		{"delete own", "delete", "", cm(`{"owner":"alice"}`), authorizationv1.ConditionsAwareDecisionTypeAllow},
 		{"take over", "update", cm(`{"owner":"alice"}`), cm(`{"owner":"bob"}`), authorizationv1.ConditionsAwareDecisionTypeNoOpinion},
 		{"create protected", "create", cm(`{"owner":"alice","protected":"yes"}`), "", authorizationv1.ConditionsAwareDecisionTypeDeny},
