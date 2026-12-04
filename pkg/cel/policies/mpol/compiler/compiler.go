@@ -3,6 +3,7 @@ package compiler
 import (
 	"fmt"
 	"reflect"
+	"strings"
 
 	cel "github.com/google/cel-go/cel"
 	celcommon "github.com/google/cel-go/common"
@@ -358,7 +359,8 @@ func referencesVariables(expr celast.Expr) bool {
 		if found || node == nil {
 			return
 		}
-		if node.Kind() == celast.IdentKind && node.AsIdent() == "variables" {
+		// the parser keeps the leading dot of a root-qualified name such as .variables
+		if node.Kind() == celast.IdentKind && strings.TrimPrefix(node.AsIdent(), ".") == "variables" {
 			found = true
 		}
 	}))
