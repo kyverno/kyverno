@@ -348,6 +348,9 @@ func TestCertRenewerKeyAlgorithmChangeUnpublishedCAWithExpiringCertificate(t *te
 	_, renewer := existingInstall(t, RSA, 365*day, 40*time.Hour)
 	changed := renewer(ECDSA, 15*day, CertRenewalInterval).WithCAPublishedCheck(
 		func(context.Context, *x509.Certificate) (bool, error) { return false, nil })
+	// kept to issue an expired certificate below, as the migration replaces the stored key
+	_, oldKey, _, err := changed.decodeCASecret(ctx)
+	require.NoError(t, err)
 
 	before, after := renew(t, changed)
 	assertMigrated(t, before, after, ECDSA)
@@ -357,8 +360,15 @@ func TestCertRenewerKeyAlgorithmChangeUnpublishedCAWithExpiringCertificate(t *te
 	require.NoError(t, changed.RenewTLS(ctx))
 	assert.Equal(t, before.leaf.Raw, readState(t, changed).leaf.Raw)
 
-	// less than an interval left, simulated by a longer interval: switch rather than let it expire
+	// less than an interval left, simulated by a longer interval: it is still valid, so keep it
 	changed.certRenewalInterval = 48 * time.Hour
+	require.NoError(t, changed.RenewTLS(ctx))
+	assert.Equal(t, before.leaf.Raw, readState(t, changed).leaf.Raw)
+
+	// expired: replace it even though the CA is still unpublished
+	key, expired, err := generateTLS("", before.bundle[0], oldKey, -time.Minute, "kyverno-svc", []string{"kyverno-svc.kyverno.svc"}, RSA)
+	require.NoError(t, err)
+	require.NoError(t, changed.writeTLSSecret(ctx, key, expired))
 	require.NoError(t, changed.RenewTLS(ctx))
 	assertMovedOver(t, readState(t, changed), ECDSA)
 }

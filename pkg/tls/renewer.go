@@ -224,9 +224,11 @@ func (c *certRenewer) RenewTLS(ctx context.Context) error {
 				if now.Before(newest.NotBefore.Add(certBackdate + c.certRenewalInterval)) {
 					return nil
 				}
-				// age alone does not prove it arrived. Wait for it while the current certificate still
-				// has an interval left; after that, switching is no worse than letting it expire
-				if c.caPublished != nil && validateCert(now.Add(c.certRenewalInterval), cert, caCerts...) {
+				// age alone does not prove it arrived, so keep the current certificate for as long as it
+				// is valid. Once it has expired it is replaced below, published or not
+				// shortcut: a CA published after the last reconcile before expiry is only picked up on the
+				// next one, schedule a reconcile at expiry if that gap matters
+				if c.caPublished != nil {
 					published, err := c.caPublished(ctx, newest)
 					if err != nil {
 						return fmt.Errorf("failed to check the CA is published (%w)", err)
