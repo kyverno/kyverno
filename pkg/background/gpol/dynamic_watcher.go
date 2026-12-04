@@ -765,15 +765,7 @@ func (wm *WatchManager) startWatcherWithCache(resource *unstructured.Unstructure
 	resourceVersion := resource.GetResourceVersion()
 	logger := wm.log.WithValues("resourceVersion", resourceVersion)
 	logger.V(2).Info("start watcher ...")
-	watchFunc := func(options metav1.ListOptions) (watch.Interface, error) {
-		logger.V(3).Info("creating watcher...")
-		watch, err := wm.client.GetDynamicInterface().Resource(gvr).Watch(context.Background(), options)
-		if err != nil {
-			logger.Error(err, "failed to watch")
-		}
-		return watch, err
-	}
-	watchInterface, err := watchTools.NewRetryWatcherWithContext(context.TODO(), resourceVersion, &cache.ListWatch{WatchFunc: watchFunc})
+	watchInterface, err := wm.newRetryWatcher(gvr, resourceVersion, logger)
 	if err != nil {
 		logger.Error(err, "failed to create watcher")
 		return nil, err
@@ -791,21 +783,74 @@ func (wm *WatchManager) startWatcherWithCache(resource *unstructured.Unstructure
 					thisWatcher.watcher = nil
 				}
 			}()
-			for event := range watchInterface.ResultChan() {
-				switch event.Type {
-				case watch.Added:
-					wm.handleAdd(event.Object.(*unstructured.Unstructured), gvr)
-				case watch.Modified:
-					wm.handleUpdate(event.Object.(*unstructured.Unstructured), gvr)
-				case watch.Deleted:
-					wm.handleDelete(event.Object.(*unstructured.Unstructured), gvr)
-				case watch.Error:
-					logger.Error(errors.New("watch error event received"), "watch error event received", "event", event.Object)
+			for {
+				expired := false
+				for event := range watchInterface.ResultChan() {
+					switch event.Type {
+					case watch.Added:
+						wm.handleAdd(event.Object.(*unstructured.Unstructured), gvr)
+					case watch.Modified:
+						wm.handleUpdate(event.Object.(*unstructured.Unstructured), gvr)
+					case watch.Deleted:
+						wm.handleDelete(event.Object.(*unstructured.Unstructured), gvr)
+					case watch.Error:
+						logger.Error(errors.New("watch error event received"), "watch error event received", "event", event.Object)
+						expired = expired || isExpired(apierrors.FromObject(event.Object))
+					}
+				}
+				if !expired {
+					return
+				}
+				// the retry watcher never retries a 410, so a fresh resourceVersion has to come from a new list
+				watchInterface, logger = wm.rewatch(gvr, thisWatcher, logger)
+				if watchInterface == nil {
+					return
 				}
 			}
 		}(gvr, w)
 		return w, nil
 	}
+}
+
+func (wm *WatchManager) newRetryWatcher(gvr schema.GroupVersionResource, resourceVersion string, logger logr.Logger) (watch.Interface, error) {
+	watchFunc := func(options metav1.ListOptions) (watch.Interface, error) {
+		logger.V(3).Info("creating watcher...")
+		watch, err := wm.client.GetDynamicInterface().Resource(gvr).Watch(context.Background(), options)
+		if err != nil {
+			logger.Error(err, "failed to watch")
+		}
+		return watch, err
+	}
+	return watchTools.NewRetryWatcherWithContext(context.TODO(), resourceVersion, &cache.ListWatch{WatchFunc: watchFunc})
+}
+
+// rewatch re-lists the resource and swaps a watch from the fresh resourceVersion into the watcher, unless it was stopped or replaced meanwhile.
+func (wm *WatchManager) rewatch(gvr schema.GroupVersionResource, thisWatcher *watcher, logger logr.Logger) (watch.Interface, logr.Logger) {
+	list, err := wm.client.GetDynamicInterface().Resource(gvr).List(context.TODO(), metav1.ListOptions{Limit: 1})
+	if err != nil {
+		logger.Error(err, "failed to re-list after the watch expired")
+		return nil, logger
+	}
+	logger = wm.log.WithValues("resourceVersion", list.GetResourceVersion())
+	logger.V(2).Info("re-listed after the watch expired, restarting watcher ...", "gvr", gvr)
+	next, err := wm.newRetryWatcher(gvr, list.GetResourceVersion(), logger)
+	if err != nil {
+		logger.Error(err, "failed to create watcher")
+		return nil, logger
+	}
+	wm.lock.Lock()
+	defer wm.lock.Unlock()
+	if wm.dynamicWatchers[gvr] != thisWatcher {
+		next.Stop()
+		return nil, logger
+	}
+	thisWatcher.watcher = next
+	return next, logger
+}
+
+// isExpired matches the errors on which client-go's reflector re-lists.
+func isExpired(err error) bool {
+	return apierrors.IsResourceExpired(err) || apierrors.IsGone(err)
 }
 
 func (wm *WatchManager) handleAdd(obj *unstructured.Unstructured, gvr schema.GroupVersionResource) {
