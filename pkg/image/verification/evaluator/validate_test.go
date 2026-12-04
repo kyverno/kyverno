@@ -346,3 +346,80 @@ func Test_Validate_NamespacedPolicyRejectsHTTPInAttestors(t *testing.T) {
 		assert.NoError(t, err)
 	})
 }
+
+func Test_Validate_RejectsDuplicateNames(t *testing.T) {
+	attestor := func(name, key string) policiesv1beta1.Attestor {
+		return policiesv1beta1.Attestor{Name: name, Cosign: &policiesv1beta1.Cosign{Key: &policiesv1beta1.Key{Data: key}}}
+	}
+	attestation := func(name, typ string) policiesv1beta1.Attestation {
+		return policiesv1beta1.Attestation{Name: name, InToto: &policiesv1beta1.InToto{Type: typ}}
+	}
+	policy := func(attestors []policiesv1beta1.Attestor, attestations []policiesv1beta1.Attestation) *policiesv1beta1.ImageValidatingPolicy {
+		return &policiesv1beta1.ImageValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "duplicate-names"},
+			Spec: policiesv1beta1.ImageValidatingPolicySpec{
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+							Rule: admissionregistrationv1.Rule{
+								APIGroups:   []string{""},
+								APIVersions: []string{"v1"},
+								Resources:   []string{"pods"},
+							},
+						},
+					}},
+				},
+				MatchImageReferences: []policiesv1beta1.MatchImageReference{{Glob: "ghcr.io/*"}},
+				Attestors:            attestors,
+				Attestations:         attestations,
+				Validations: []admissionregistrationv1.Validation{
+					{Expression: `images.containers.map(i, verifyImageSignatures(i, [attestors.trusted])).all(e, e > 0)`},
+				},
+			},
+		}
+	}
+
+	tests := []struct {
+		name         string
+		attestors    []policiesv1beta1.Attestor
+		attestations []policiesv1beta1.Attestation
+		wantErrs     []string
+	}{{
+		name:         "unique names are accepted",
+		attestors:    []policiesv1beta1.Attestor{attestor("trusted", "key-a"), attestor("other", "key-b")},
+		attestations: []policiesv1beta1.Attestation{attestation("sbom", "a"), attestation("provenance", "b")},
+	}, {
+		name:      "duplicate attestor name is rejected",
+		attestors: []policiesv1beta1.Attestor{attestor("trusted", "key-a"), attestor("trusted", "key-b")},
+		wantErrs:  []string{`spec.attestors[1].name: Duplicate value: "trusted"`},
+	}, {
+		name:         "duplicate attestation name is rejected",
+		attestors:    []policiesv1beta1.Attestor{attestor("trusted", "key-a")},
+		attestations: []policiesv1beta1.Attestation{attestation("sbom", "a"), attestation("sbom", "b")},
+		wantErrs:     []string{`spec.attestations[1].name: Duplicate value: "sbom"`},
+	}, {
+		name:         "every repeat is reported",
+		attestors:    []policiesv1beta1.Attestor{attestor("trusted", "key-a"), attestor("trusted", "key-b"), attestor("other", "key-c"), attestor("trusted", "key-d")},
+		attestations: []policiesv1beta1.Attestation{attestation("sbom", "a"), attestation("sbom", "b")},
+		wantErrs: []string{
+			`spec.attestors[1].name: Duplicate value: "trusted"`,
+			`spec.attestors[3].name: Duplicate value: "trusted"`,
+			`spec.attestations[1].name: Duplicate value: "sbom"`,
+		},
+	}}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Validate(policy(tt.attestors, tt.attestations), nil)
+			if len(tt.wantErrs) == 0 {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			for _, want := range tt.wantErrs {
+				assert.ErrorContains(t, err, want)
+			}
+		})
+	}
+}
