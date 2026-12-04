@@ -763,12 +763,14 @@ legacy_webhook_rules_from_json() {
         | ($w | if has("clientConfig") then .clientConfig |= del(.caBundle) else . end) as $w2
         # 1.20 adds the kyverno-evaluation-mode match condition to the policy
         # validating webhook so Kyverno skips policies that Kyverno Authz
-        # owns. It starts with !has(object.spec.evaluation), and no legacy
-        # kind has that field, so it always matches legacy objects: drop
-        # exactly that condition, and any other change still fails.
+        # owns. No legacy kind has spec.evaluation, so it always matches
+        # legacy objects. Drop only that exact condition (name and full
+        # expression, mirroring PolicyEvaluationModeMatchCondition in
+        # pkg/cel/policies/mode.go); any other change still fails.
         | ($w2 | if has("matchConditions") then
             .matchConditions |= map(select((.name == "kyverno-evaluation-mode"
-              and (.expression | startswith("!has(object.spec) || !has(object.spec.evaluation) ||"))) | not))
+              and .expression == ("!has(object.spec) || !has(object.spec.evaluation) || !has(object.spec.evaluation.mode) || object.spec.evaluation.mode in [QQ, QKubernetesQ, QJSONQ]"
+                | gsub("Q"; [39] | implode))) | not))
             | if (.matchConditions | length) == 0 then del(.matchConditions) else . end
           else . end) as $w2
         | $w2
