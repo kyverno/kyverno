@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 
 	policiesv1alpha1 "github.com/kyverno/api/api/policies.kyverno.io/v1alpha1"
 	apolcompiler "github.com/kyverno/kyverno/pkg/cel/policies/apol/compiler"
@@ -142,8 +143,9 @@ func SetStatus(policy *policiesv1alpha1.AuthorizingPolicy, compileErr error) {
 		status.SetReadyByCondition(policiesv1alpha1.PolicyConditionTypePolicyCached, metav1.ConditionTrue, "Policy compiled and cached.")
 		status.Message = ""
 	} else {
-		status.SetReadyByCondition(policiesv1alpha1.PolicyConditionTypePolicyCached, metav1.ConditionFalse, compileErr.Error())
-		status.Message = compileErr.Error()
+		message := statusMessage(compileErr)
+		status.SetReadyByCondition(policiesv1alpha1.PolicyConditionTypePolicyCached, metav1.ConditionFalse, message)
+		status.Message = message
 	}
 	ready := true
 	for _, condition := range status.Conditions {
@@ -153,4 +155,23 @@ func SetStatus(policy *policiesv1alpha1.AuthorizingPolicy, compileErr error) {
 		}
 	}
 	status.Ready = &ready
+}
+
+// maxConditionMessage is the schema limit on metav1.Condition.Message. A
+// longer message makes the API server reject every status update.
+const maxConditionMessage = 32768
+
+// statusMessage returns the compile error as a status message, truncated at a
+// rune boundary to fit in a condition.
+func statusMessage(err error) string {
+	const suffix = "... (truncated)"
+	msg := err.Error()
+	if len(msg) <= maxConditionMessage {
+		return msg
+	}
+	cut := maxConditionMessage - len(suffix)
+	for cut > 0 && !utf8.RuneStart(msg[cut]) {
+		cut--
+	}
+	return msg[:cut] + suffix
 }
