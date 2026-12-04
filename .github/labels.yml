@@ -519,6 +519,10 @@ e2e-failure:
   color: B60205
   description: Post-merge tests are failing on a branch; the E2E gate blocks PRs to it
 
+full-matrix:
+  color: D93F0B
+  description: Failed only on versions reduced runs skip, or the failed jobs are unknown; a full run clears it
+
 e2e-gate-bypass:
   color: FBCA04
   description: Lets this PR through the E2E gate, e.g. the PR that fixes the branch
@@ -570,6 +574,16 @@ stale:
 no-stale:
   color: C2E0C6
   description: Exempt from stale-author, automatic closure, and idle-review handling
+
+# Managed by issue-management.yaml; don't set by hand. Not `stale`: that one belongs to the PR automation.
+stale-issue:
+  color: D4C5F9
+  description: Waiting on the reporter with no reply; closes if there is still none
+
+# Managed by issue-management.yaml; a person confirms and closes. Never closes by itself.
+possibly-resolved:
+  color: 0E8A16
+  description: A merged PR mentions this issue; needs confirmation that it is resolved
 
 # ── PSA release issues (.github/workflows/psa-release-issues.yaml) ───────────
 # Set by scripts/psa-release-issues.py on the issue for a PSA release. The script uses it to find existing issues.
