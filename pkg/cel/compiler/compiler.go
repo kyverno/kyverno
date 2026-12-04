@@ -82,7 +82,7 @@ func compileMatchCondition(path *field.Path, env *cel.Env, matchCondition admiss
 		if err != nil {
 			return TracedProgram{}, append(allErrs, field.Invalid(path, matchCondition.Expression, err.Error()))
 		}
-		if !ast.OutputType().IsExactType(types.BoolType) {
+		if !matchesOutputType(ast, types.BoolType) {
 			msg := fmt.Sprintf("output is expected to be of type %s", types.BoolType.TypeName())
 			return TracedProgram{}, append(allErrs, field.Invalid(path, matchCondition.Expression, msg))
 		}
@@ -240,7 +240,7 @@ func compileMutation(path *field.Path, env *cel.Env, expression string, returnTy
 		if err != nil {
 			return TracedProgram{}, append(allErrs, field.Invalid(path, expression, err.Error()))
 		}
-		if !ast.OutputType().IsExactType(returnType) {
+		if !matchesOutputType(ast, returnType) {
 			msg := fmt.Sprintf("output is expected to be of type %s", returnType.TypeName())
 			return TracedProgram{}, append(allErrs, field.Invalid(path, expression, msg))
 		}
@@ -276,7 +276,7 @@ func CompileAuditAnnotation(path *field.Path, env *cel.Env, auditAnnotation admi
 		if err != nil {
 			return nil, append(allErrs, field.Invalid(path, auditAnnotation.ValueExpression, err.Error()))
 		}
-		if !ast.OutputType().IsExactType(types.StringType) && !ast.OutputType().IsExactType(types.NullType) {
+		if !matchesOutputType(ast, types.StringType, types.NullType) {
 			msg := fmt.Sprintf("output is expected to be either of type %s or %s", types.StringType.TypeName(), types.NullType.TypeName())
 			return nil, append(allErrs, field.Invalid(path, auditAnnotation.ValueExpression, msg))
 		}
@@ -312,7 +312,7 @@ func CompileValidation(path *field.Path, env *cel.Env, rule admissionregistratio
 		if err != nil {
 			return Validation{}, append(allErrs, field.Invalid(path, rule.Expression, err.Error()))
 		}
-		if !ast.OutputType().IsExactType(types.BoolType) {
+		if !matchesOutputType(ast, types.BoolType) {
 			msg := fmt.Sprintf("output is expected to be of type %s", types.BoolType.TypeName())
 			return Validation{}, append(allErrs, field.Invalid(path, rule.Expression, msg))
 		}
@@ -335,7 +335,7 @@ func CompileValidation(path *field.Path, env *cel.Env, rule admissionregistratio
 		if err != nil {
 			return Validation{}, append(allErrs, field.Invalid(path, rule.MessageExpression, err.Error()))
 		}
-		if !ast.OutputType().IsExactType(types.StringType) {
+		if !matchesOutputType(ast, types.StringType) {
 			msg := fmt.Sprintf("output is expected to be of type %s", types.StringType.TypeName())
 			return Validation{}, append(allErrs, field.Invalid(path, rule.MessageExpression, msg))
 		}
@@ -364,7 +364,7 @@ func CompileMatchImageReference(path *field.Path, env *cel.Env, match v1beta1.Ma
 		if err != nil {
 			return nil, append(allErrs, field.Invalid(path, match.Expression, err.Error()))
 		}
-		if !ast.OutputType().IsExactType(types.BoolType) {
+		if !matchesOutputType(ast, types.BoolType) {
 			msg := fmt.Sprintf("output is expected to be of type %s", types.BoolType.TypeName())
 			return nil, append(allErrs, field.Invalid(path, match.Expression, msg))
 		}
@@ -401,7 +401,7 @@ func CompileGeneration(path *field.Path, env *cel.Env, generation policiesv1beta
 		if err != nil {
 			return nil, append(allErrs, field.Invalid(path, generation.Expression, err.Error()))
 		}
-		if !ast.OutputType().IsExactType(types.BoolType) {
+		if !matchesOutputType(ast, types.BoolType) {
 			msg := fmt.Sprintf("output is expected to be of type %s", types.BoolType.TypeName())
 			return nil, append(allErrs, field.Invalid(path, generation.Expression, msg))
 		}
@@ -429,7 +429,7 @@ func CompileGenerationWithTrace(path *field.Path, env *cel.Env, generation polic
 	if err != nil {
 		return TracedProgram{}, append(allErrs, field.Invalid(path, generation.Expression, err.Error()))
 	}
-	if !ast.OutputType().IsExactType(types.BoolType) {
+	if !matchesOutputType(ast, types.BoolType) {
 		msg := fmt.Sprintf("output is expected to be of type %s", types.BoolType.TypeName())
 		return TracedProgram{}, append(allErrs, field.Invalid(path, generation.Expression, msg))
 	}
@@ -457,4 +457,14 @@ func CompileGenerations(path *field.Path, env *cel.Env, generations ...policiesv
 		}
 	}
 	return result, allErrs
+}
+
+func matchesOutputType(celAST *cel.Ast, expectedTypes ...*types.Type) bool {
+	out := celAST.OutputType()
+	for _, exp := range expectedTypes {
+		if out.IsExactType(exp) {
+			return true
+		}
+	}
+	return out.IsExactType(types.DynType) && hasOrValueCompatOutputType(celAST, expectedTypes...)
 }
