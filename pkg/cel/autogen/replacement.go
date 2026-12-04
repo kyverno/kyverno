@@ -734,6 +734,35 @@ var variableParserEnv = sync.OnceValues(func() (*cel.Env, error) {
 	return cel.NewEnv(cel.OptionalTypes(), ext.Bindings())
 })
 
+// BindsObjectLocally reports whether data declares a comprehension iterator,
+// accumulator or cel.bind variable named object or oldObject. The selector
+// rewrite is textual, so it cannot tell such a local from the admission object
+// and would move the local's selectors too. An expression the parser rejects
+// reports false: it does not compile for the pod either.
+func BindsObjectLocally(data []byte) bool {
+	env, err := variableParserEnv()
+	if err != nil {
+		return false
+	}
+	parsed, issues := env.Parse(string(data))
+	if issues != nil && issues.Err() != nil {
+		return false
+	}
+	binds := false
+	ast.PostOrderVisit(parsed.NativeRep().Expr(), ast.NewExprVisitor(func(expr ast.Expr) {
+		if expr.Kind() != ast.ComprehensionKind {
+			return
+		}
+		comp := expr.AsComprehension()
+		for _, name := range []string{comp.IterVar(), comp.IterVar2(), comp.AccuVar()} {
+			if name == "object" || name == "oldObject" {
+				binds = true
+			}
+		}
+	}))
+	return binds
+}
+
 // VariableSelectors returns the policy variable names that data reads through
 // the policy-level variables namespace, in order of appearance. Local bindings
 // (such as comprehension iterators or cel.bind variables named `variables`),
