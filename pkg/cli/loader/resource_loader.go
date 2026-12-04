@@ -23,6 +23,7 @@ type ClusterLoader struct {
 	logger          *logrus.Logger
 	mutex           sync.RWMutex
 	closed          bool
+	loaded          bool
 }
 
 func LoadResourcesConcurrent(policies []engineapi.GenericPolicy, dClient dclient.Interface, resourceOptions ResourceOptions, showPerformance bool) ([]*unstructured.Unstructured, error) {
@@ -69,12 +70,17 @@ func NewClusterLoader(client dclient.Interface, resourceOptions ResourceOptions)
 func (cl *ClusterLoader) LoadResources(ctx context.Context) (*ResourceResult, error) {
 	startTime := time.Now()
 
-	cl.mutex.RLock()
+	cl.mutex.Lock()
 	if cl.closed {
-		cl.mutex.RUnlock()
+		cl.mutex.Unlock()
 		return nil, fmt.Errorf("loader is closed")
 	}
-	cl.mutex.RUnlock()
+	if cl.loaded {
+		cl.mutex.Unlock()
+		return nil, fmt.Errorf("loader has already been used")
+	}
+	cl.loaded = true
+	cl.mutex.Unlock()
 
 	if err := cl.validateOptions(cl.resourceOptions); err != nil {
 		return nil, fmt.Errorf("invalid options: %w", err)
@@ -192,10 +198,19 @@ func (cl *ClusterLoader) executeTasks(ctx context.Context, tasks []LoadTask) ([]
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 
+	cancelOutstanding := func() {
+		cancelSubmit()
+		submitWg.Wait()
+		if cl.workerPool != nil {
+			cl.workerPool.Close(nil)
+		}
+	}
+
 CollectResults:
 	for i := 0; i < expectedResults; i++ {
 		select {
 		case <-ctx.Done():
+			cancelOutstanding()
 			return nil, ctx.Err()
 		case result, ok := <-cl.workerPool.GetResults():
 			if !ok {
@@ -213,6 +228,7 @@ CollectResults:
 			}
 			timer.Reset(timeout)
 		case <-timer.C:
+			cancelOutstanding()
 			if !cl.resourceOptions.ContinueOnError {
 				return nil, fmt.Errorf("timeout waiting for task results")
 			}

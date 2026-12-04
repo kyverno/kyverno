@@ -201,14 +201,15 @@ func (wp *WorkerPool) Cancel() {
 func (wp *WorkerPool) Close(cancel context.CancelFunc) {
 	wp.closeOnce.Do(func() {
 		wp.mu.Lock()
+		wpCancel := wp.cancel
+		wp.closed = true
+		wp.mu.Unlock()
 		if cancel != nil {
 			cancel()
 		}
-		if wp.cancel != nil {
-			wp.cancel()
+		if wpCancel != nil {
+			wpCancel()
 		}
-		wp.closed = true
-		wp.mu.Unlock()
 		wp.wg.Wait()
 		wp.submitWg.Wait()
 		close(wp.taskQueue)

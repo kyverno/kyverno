@@ -385,3 +385,35 @@ func TestClusterLoader_executeTasks(t *testing.T) {
 		assert.Len(t, results, 10)
 	})
 }
+
+func TestClusterLoader_LoadResourcesOneShot(t *testing.T) {
+	obj := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"metadata": map[string]interface{}{
+				"name":      "test-pod",
+				"namespace": "default",
+			},
+		},
+	}
+	client, err := dclient.NewFakeClient(runtime.NewScheme(), nil, obj)
+	require.NoError(t, err)
+
+	cl, err := NewClusterLoader(client, ResourceOptions{
+		ResourceTypes: []schema.GroupVersionKind{{Group: "", Version: "v1", Kind: "Pod"}},
+		Concurrency:   1,
+		BatchSize:     100,
+		Namespace:     "default",
+		Timeout:       5 * time.Second,
+	})
+	require.NoError(t, err)
+	defer cl.Close(nil)
+
+	_, err = cl.LoadResources(context.Background())
+	require.NoError(t, err)
+
+	_, err = cl.LoadResources(context.Background())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "already been used")
+}

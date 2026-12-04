@@ -533,3 +533,24 @@ func TestWorkerPool_SubmitTaskUnblocksOnCloseAndCancel(t *testing.T) {
 		}
 	})
 }
+
+func TestWorkerPool_CloseWithReEntrantCancelCallback(t *testing.T) {
+	logger := logrus.New()
+	wp := NewWorkerPool(WorkerPoolConfig{
+		Workers:   1,
+		QueueSize: 1,
+		Logger:    logger,
+	})
+
+	done := make(chan struct{})
+	go func() {
+		wp.Close(wp.Cancel)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("WorkerPool.Close(wp.Cancel) deadlocked")
+	}
+}
