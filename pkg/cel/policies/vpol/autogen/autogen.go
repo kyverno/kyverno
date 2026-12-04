@@ -44,12 +44,18 @@ func RewriteExceptions(exceptions []*policiesv1beta1.PolicyException, config str
 }
 
 func generateRuleForControllers(spec policiesv1beta1.ValidatingPolicySpec, configs sets.Set[string]) (map[string]policiesv1beta1.ValidatingPolicyAutogen, error) {
+	// The rewrite cannot follow an aliased object to the pod template, and the
+	// generated rule would silently pass. Extraction mode evaluates the policy as
+	// written against the workload's pod template instead.
+	aliased := slices.ContainsFunc(expressions(spec), autogen.ReadsAliasedObject)
 	mapping := map[string][]policiesv1beta1.Target{}
 	for config := range configs {
 		if config := autogen.ResolveConfig(config); config != nil {
-			targets := mapping[config.ReplacementsRef]
-			targets = append(targets, config.Target)
-			mapping[config.ReplacementsRef] = targets
+			ref := config.ReplacementsRef
+			if aliased {
+				ref = ExtractionReplacementsRef
+			}
+			mapping[ref] = append(mapping[ref], config.Target)
 		}
 	}
 	rules := map[string]policiesv1beta1.ValidatingPolicyAutogen{}
@@ -105,4 +111,22 @@ func generateRuleForControllers(spec policiesv1beta1.ValidatingPolicySpec, confi
 		}
 	}
 	return rules, nil
+}
+
+// expressions returns the CEL expressions of spec that autogen rewrites.
+func expressions(spec policiesv1beta1.ValidatingPolicySpec) []string {
+	out := make([]string, 0, len(spec.MatchConditions)+len(spec.Variables)+2*len(spec.Validations)+len(spec.AuditAnnotations))
+	for _, c := range spec.MatchConditions {
+		out = append(out, c.Expression)
+	}
+	for _, v := range spec.Variables {
+		out = append(out, v.Expression)
+	}
+	for _, v := range spec.Validations {
+		out = append(out, v.Expression, v.MessageExpression)
+	}
+	for _, a := range spec.AuditAnnotations {
+		out = append(out, a.ValueExpression)
+	}
+	return out
 }
