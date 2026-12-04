@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/utils/ptr"
 )
 
@@ -211,7 +212,7 @@ func TestProcessUR_FilteredTriggerSkipsEngine(t *testing.T) {
 		},
 	}
 
-	require.NoError(t, controller.ProcessUR(ur))
+	require.NoError(t, controller.ProcessUR(context.Background(), ur))
 	assert.Zero(t, engine.calls)
 }
 
@@ -317,11 +318,11 @@ func TestProcessUR_ConcurrentCacheRestoreAndGenerateExistingDoesNotDeleteDownstr
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		require.NoError(t, controller.ProcessUR(newUR(true)))
+		require.NoError(t, controller.ProcessUR(context.Background(), newUR(true)))
 	}()
 	go func() {
 		defer wg.Done()
-		require.NoError(t, controller.ProcessUR(newUR(false)))
+		require.NoError(t, controller.ProcessUR(context.Background(), newUR(false)))
 	}()
 	wg.Wait()
 
@@ -513,7 +514,7 @@ func TestProcessUR_SyncWatchersMustCompleteBeforeReturn(t *testing.T) {
 	// (mocked) RESTMapping call is released.
 	done := make(chan error, 1)
 	go func() {
-		done <- controller.ProcessUR(ur)
+		done <- controller.ProcessUR(context.Background(), ur)
 	}()
 
 	select {
@@ -598,7 +599,7 @@ func TestProcessUR_ErrorResultMarksURFailed(t *testing.T) {
 		},
 	}
 
-	require.NoError(t, controller.ProcessUR(ur))
+	require.NoError(t, controller.ProcessUR(context.Background(), ur))
 	assert.True(t, statusControl.failed, "UR should be marked as Failed")
 	assert.False(t, statusControl.success, "UR should not be marked as Completed")
 	assert.Contains(t, statusControl.message, "failed to evaluate policy")
@@ -648,7 +649,7 @@ func TestProcessUR_SkippedByExceptionEmitsEvent(t *testing.T) {
 		},
 	}
 
-	require.NoError(t, controller.ProcessUR(ur))
+	require.NoError(t, controller.ProcessUR(context.Background(), ur))
 	assert.False(t, statusControl.failed, "UR should not be marked as Failed")
 
 	var sawException bool
@@ -914,7 +915,7 @@ func TestProcessUR_SyncDoesNotRevertOwnWriteBeforeCacheRefresh(t *testing.T) {
 				f.wm.handleUpdate(written, configMapGVR)
 			}
 
-			require.NoError(t, f.controller.ProcessUR(f.ur))
+			require.NoError(t, f.controller.ProcessUR(context.Background(), f.ur))
 			require.False(t, f.statusControl.failed, "UR must not be marked Failed: %s", f.statusControl.message)
 
 			require.True(t, fired, "the generate call never wrote the downstream")
@@ -944,13 +945,57 @@ func TestProcessUR_SyncRevertsEditMadeBeforeCacheRefresh(t *testing.T) {
 				f.wm.handleUpdate(edited, configMapGVR)
 			}
 
-			require.NoError(t, f.controller.ProcessUR(f.ur))
+			require.NoError(t, f.controller.ProcessUR(context.Background(), f.ur))
 			require.False(t, f.statusControl.failed, "UR must not be marked Failed: %s", f.statusControl.message)
 
 			require.Len(t, f.client.updates, 2, "the generate write plus one revert of the edit")
 			assert.Equal(t, "50", quotaOf(t, f.client.updates[0]))
 			assert.Equal(t, "50", quotaOf(t, f.client.updates[1]))
 			assert.Equal(t, reportutils.CalculateResourceHash(*f.written()), f.cachedHash())
+		})
+	}
+}
+
+func TestProcessUR_WatcherSetupFailureMarksFailed(t *testing.T) {
+	previous := reportutils.ReportingCfg
+	reportutils.ReportingCfg = reportutils.NewReportingConfig(nil)
+	t.Cleanup(func() { reportutils.ReportingCfg = previous })
+	for _, stage := range []string{"mapping", "startup", "success"} {
+		t.Run(stage, func(t *testing.T) {
+			gvr := schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
+			trigger := makeUnstructured("10", "", "v1", "Secret", "trigger", "source", "trigger-uid", nil)
+			generated := makeUnstructured("20", "", "v1", "Secret", "target", "tenant", "target-uid", nil)
+			if stage == "startup" {
+				generated.SetResourceVersion("")
+			}
+			mapper := &mockRESTMapper{fn: func(schema.GroupKind, string) (*meta.RESTMapping, error) {
+				if stage == "mapping" {
+					return nil, assert.AnError
+				}
+				return &meta.RESTMapping{Resource: gvr}, nil
+			}}
+			mc := &MockClient{dynamicClient: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())}
+			client := &triggerClient{MockClient: mc, trigger: trigger}
+			wm := &WatchManager{log: logging.WithName("test"), client: client, restMapper: mapper, dynamicWatchers: map[schema.GroupVersionResource]*watcher{}, policyRefs: map[string][]schema.GroupVersionResource{}, refCount: map[schema.GroupVersionResource]int{}}
+			t.Cleanup(wm.StopWatchers)
+			policy := &policiesv1beta1.GeneratingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "policy"}, Spec: policiesv1beta1.GeneratingPolicySpec{EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)}}}}
+			status := &recordingStatusControl{}
+			c := &CELGenerateController{client: client, restMapper: mapper, context: libs.NewFakeContextProvider(), engine: &testEngine{generated: []*unstructured.Unstructured{generated}}, provider: &testProvider{policy: gpolengine.Policy{Policy: policy}}, watchManager: wm, statusControl: status, eventGen: testEventGen{}, log: logging.WithName("test")}
+			ur := &kyvernov2.UpdateRequest{ObjectMeta: metav1.ObjectMeta{Name: "watcher-setup"}, Spec: kyvernov2.UpdateRequestSpec{Type: kyvernov2.CELGenerate, Policy: "policy", Context: kyvernov2.UpdateRequestSpecContext{AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{AdmissionRequest: &admissionv1.AdmissionRequest{Operation: admissionv1.Update}, Operation: admissionv1.Update}}, RuleContext: []kyvernov2.RuleContext{{Trigger: kyverno.ResourceSpec{APIVersion: "v1", Kind: "Secret", Namespace: trigger.GetNamespace(), Name: trigger.GetName()}}}}}
+			require.NoError(t, c.ProcessUR(context.Background(), ur))
+			if stage == "success" {
+				require.True(t, status.success)
+				require.False(t, status.failed)
+			} else {
+				require.True(t, status.failed)
+				require.False(t, status.success)
+				require.Contains(t, status.message, "failed to sync downstream watchers")
+				if stage == "mapping" {
+					require.Contains(t, status.message, "failed to map gvk")
+				} else {
+					require.Contains(t, status.message, "initial RV")
+				}
+			}
 		})
 	}
 }

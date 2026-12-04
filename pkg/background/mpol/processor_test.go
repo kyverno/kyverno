@@ -6,6 +6,9 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/api/kyverno"
@@ -1762,4 +1765,32 @@ func (m *mockUpdateTrackingClient) UpdateResource(ctx context.Context, apiVersio
 		return m.updateResource(ctx, apiVersion, kind, namespace, obj, dryRun, subresources...)
 	}
 	return m.Interface.UpdateResource(ctx, apiVersion, kind, namespace, obj, dryRun, subresources...)
+}
+
+type canceledTargetClient struct {
+	dclient.Interface
+	observed context.Context
+}
+
+func (c *canceledTargetClient) ListResource(ctx context.Context, _, _, _ string, _ *metav1.LabelSelector) (*unstructured.UnstructuredList, error) {
+	c.observed = ctx
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestProcessWithContext_TargetListingCancellation(t *testing.T) {
+	policy := &policiesv1beta1.MutatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "policy"}, Spec: policiesv1beta1.MutatingPolicySpec{MatchConstraints: &admissionregistrationv1.MatchResources{ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{RuleWithOperations: admissionregistrationv1alpha1.RuleWithOperations{Rule: admissionregistrationv1alpha1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"configmaps"}}}}}}}}
+	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Version: "v1"}})
+	mapper.Add(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}, meta.RESTScopeNamespace)
+	targetClient := &canceledTargetClient{}
+	p := NewProcessor(targetClient, fake.NewSimpleClientset(policy), labellingEngine{}, mapper, nil, &fakeStatusControl{}, event.NewFake(), nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	err := p.ProcessWithContext(ctx, &kyvernov2.UpdateRequest{Spec: kyvernov2.UpdateRequestSpec{Type: kyvernov2.CELMutate, Policy: "policy"}})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NotNil(t, targetClient.observed)
+	deadline, _ := ctx.Deadline()
+	observed, ok := targetClient.observed.Deadline()
+	require.True(t, ok)
+	require.Equal(t, deadline, observed)
 }

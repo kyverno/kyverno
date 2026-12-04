@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"sync"
 	"testing"
 	"time"
@@ -60,16 +61,18 @@ func (m *mockRESTMapper) ResourceSingularizer(resource string) (string, error) {
 }
 
 type MockClient struct {
-	deleted  []string
-	created  []string
-	updated  []string
-	err      error
-	deleteFn func(ctx context.Context, apiVersion, kind, namespace, name string, dryRun bool, options metav1.DeleteOptions) error
-	createFn func(ctx context.Context, apiVersion, kind, namespace string, obj interface{}, dryRun bool) (*unstructured.Unstructured, error)
-	getFn    func(ctx context.Context, apiVersion, kind, namespace, name string) (*unstructured.Unstructured, error)
-	updateFn func(obj interface{})
-	applied  []string
-	applyFn  func(fieldManager string, obj interface{})
+	dynamicClient dynamic.Interface
+	deleted       []string
+	created       []string
+	updated       []string
+	err           error
+	updateErr     error
+	deleteFn      func(ctx context.Context, apiVersion, kind, namespace, name string, dryRun bool, options metav1.DeleteOptions) error
+	createFn      func(ctx context.Context, apiVersion, kind, namespace string, obj interface{}, dryRun bool) (*unstructured.Unstructured, error)
+	getFn         func(ctx context.Context, apiVersion, kind, namespace, name string) (*unstructured.Unstructured, error)
+	updateFn      func(obj interface{})
+	applied       []string
+	applyFn       func(fieldManager string, obj interface{})
 	// applyReturns, when set, is what ApplyResource returns.
 	applyReturns *unstructured.Unstructured
 	// listItems, when set, is returned by ListResource instead of the default single empty item.
@@ -83,6 +86,9 @@ func (m *MockClient) GetEventsInterface() eventsv1.EventsV1Interface {
 	return nil
 }
 func (m *MockClient) GetDynamicInterface() dynamic.Interface {
+	if m.dynamicClient != nil {
+		return m.dynamicClient
+	}
 	return dynamic.New(&rest.RESTClient{})
 }
 func (m *MockClient) Discovery() dclient.IDiscovery {
@@ -133,6 +139,9 @@ func (m *MockClient) CreateResource(ctx context.Context, apiVersion string, kind
 func (m *MockClient) UpdateResource(ctx context.Context, apiVersion string, kind string, namespace string, obj interface{}, dryRun bool, subresource ...string) (*unstructured.Unstructured, error) {
 	if m.updateFn != nil {
 		m.updateFn(obj)
+	}
+	if m.updateErr != nil {
+		return nil, m.updateErr
 	}
 	if m.err != nil {
 		return nil, m.err
@@ -2773,4 +2782,269 @@ func TestHandleUpdate_SourcePropagation_EveryDownstreamSelfHeals(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestTrackSyncFailure_IncrementAndEscalate verifies that consecutive propagation
+// failures increment the counter and that clearing resets it.
+func TestTrackSyncFailure_IncrementAndEscalate(t *testing.T) {
+	wm := &WatchManager{
+		log:              logging.WithName("test"),
+		syncFailureCount: map[types.UID]int{},
+	}
+
+	uid := types.UID("downstream-uid-1")
+
+	// First three failures — normal error logging path
+	for i := 1; i <= 3; i++ {
+		wm.trackSyncFailure(uid, "my-secret", "tenant-1", errors.New("conflict"))
+		assert.Equal(t, i, wm.syncFailureCount[uid],
+			"failure count should be %d after %d failures", i, i)
+	}
+
+	// Fourth failure — escalated (PERSISTENT) logging path
+	wm.trackSyncFailure(uid, "my-secret", "tenant-1", errors.New("conflict"))
+	assert.Equal(t, 4, wm.syncFailureCount[uid])
+
+	// Clear after a successful sync
+	wm.clearSyncFailure(uid)
+	_, exists := wm.syncFailureCount[uid]
+	assert.False(t, exists, "failure count should be cleared after successful sync")
+}
+
+// TestClearSyncFailure_NoopWhenNotTracked verifies clearSyncFailure is safe to
+// call for a UID that was never tracked.
+func TestClearSyncFailure_NoopWhenNotTracked(t *testing.T) {
+	wm := &WatchManager{
+		log:              logging.WithName("test"),
+		syncFailureCount: map[types.UID]int{},
+	}
+
+	// Should not panic
+	wm.clearSyncFailure("unknown-uid")
+}
+
+// TestClearSyncFailure_NilMap verifies clearSyncFailure is safe when the map is nil.
+func TestClearSyncFailure_NilMap(t *testing.T) {
+	wm := &WatchManager{
+		log: logging.WithName("test"),
+	}
+
+	// Should not panic when syncFailureCount is nil
+	wm.clearSyncFailure("any-uid")
+}
+
+// TestHandleUpdate_SourcePropagationTracksSyncFailure verifies that a failed
+// source-to-downstream propagation increments the sync failure counter.
+func TestHandleUpdate_SourcePropagationTracksSyncFailure(t *testing.T) {
+	gvr := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}
+	src := makeUnstructured("100", "", "v1", "Secret", "shared-tls", "platform", "src-uid", nil)
+	ds := makeUnstructured("50", "", "v1", "Secret", "shared-tls", "tenant-1", "ds-uid",
+		map[string]string{common.GenerateSourceUIDLabel: "src-uid"})
+	entry := Resource{
+		Name:      "shared-tls",
+		Namespace: "tenant-1",
+		Labels:    ds.GetLabels(),
+		Hash:      "original-hash",
+		Data:      ds,
+	}
+	mc := &MockClient{listItems: []unstructured.Unstructured{*ds}}
+	// The list must succeed; inject the error into the actual downstream
+	// write so this test reaches the propagation-failure tracking branch.
+	mc.updateFn = func(interface{}) { mc.updateErr = errors.New("409 conflict") }
+	wm := &WatchManager{
+		log:    logging.WithName("test"),
+		client: mc,
+		dynamicWatchers: map[schema.GroupVersionResource]*watcher{
+			gvr: {metadataCache: map[types.UID]Resource{"ds-uid": entry}},
+		},
+		syncFailureCount: map[types.UID]int{},
+	}
+
+	wm.handleUpdate(src, gvr)
+
+	// The propagation should have failed and tracked the failure
+	assert.Equal(t, 1, wm.syncFailureCount[types.UID("ds-uid")],
+		"sync failure should be tracked after propagation error")
+}
+
+// TestHandleUpdate_RetriesLatestSourceAfterTransientFailure verifies a failed
+// clone propagation is not discarded, and the retry reads the latest persisted
+// source rather than replaying an older informer event.
+func TestHandleUpdate_RetriesLatestSourceAfterTransientFailure(t *testing.T) {
+	gvr := schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
+	oldSource := makeUnstructured("100", "", "v1", "Secret", "shared", "platform", "src-uid", nil)
+	oldSource.SetAnnotations(map[string]string{"revision": "old"})
+	latestSource := oldSource.DeepCopy()
+	latestSource.SetResourceVersion("101")
+	latestSource.SetAnnotations(map[string]string{"revision": "latest"})
+	ds := makeUnstructured("50", "", "v1", "Secret", "shared", "tenant", "ds-uid",
+		map[string]string{common.GenerateSourceUIDLabel: "src-uid"})
+	entry := Resource{
+		Name:      ds.GetName(),
+		Namespace: ds.GetNamespace(),
+		Labels:    ds.GetLabels(),
+		Hash:      "previous",
+		Data:      ds,
+	}
+	allowRetry := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseRetry := func() { releaseOnce.Do(func() { close(allowRetry) }) }
+	t.Cleanup(releaseRetry)
+	mc := &MockClient{listItems: []unstructured.Unstructured{*ds}}
+	mc.getFn = func(ctx context.Context, _, _, _, _ string) (*unstructured.Unstructured, error) {
+		select {
+		case <-allowRetry:
+			return latestSource, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	var attempted []string
+	mc.updateFn = func(obj interface{}) {
+		attempted = append(attempted, obj.(*unstructured.Unstructured).GetAnnotations()["revision"])
+		if len(attempted) == 1 {
+			mc.updateErr = errors.New("transient write failure")
+		} else {
+			mc.updateErr = nil
+		}
+	}
+	wm := &WatchManager{
+		log:    logging.WithName("test"),
+		client: mc,
+		dynamicWatchers: map[schema.GroupVersionResource]*watcher{
+			gvr: {metadataCache: map[types.UID]Resource{"ds-uid": entry}},
+		},
+		sourceRetries:    map[sourceSyncRetryKey]*sourceSyncRetry{},
+		syncFailureCount: map[types.UID]int{},
+	}
+	t.Cleanup(wm.StopWatchers)
+
+	wm.handleUpdate(oldSource, gvr)
+	wm.lock.Lock()
+	initialAttempts := append([]string(nil), attempted...)
+	wm.lock.Unlock()
+	require.Equal(t, []string{"old"}, initialAttempts)
+	releaseRetry()
+	require.Eventually(t, func() bool {
+		wm.lock.Lock()
+		defer wm.lock.Unlock()
+		return len(attempted) == 2 && len(wm.sourceRetries) == 0 && len(wm.syncFailureCount) == 0
+	}, 5*time.Second, 20*time.Millisecond)
+	wm.lock.Lock()
+	finalAttempts := append([]string(nil), attempted...)
+	wm.lock.Unlock()
+	assert.Equal(t, []string{"old", "latest"}, finalAttempts)
+}
+
+func TestStopWatchers_CancelsSourceRetries(t *testing.T) {
+	gvr := schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
+	w := &watcher{metadataCache: map[types.UID]Resource{}}
+	wm := &WatchManager{
+		log:              logging.WithName("test"),
+		dynamicWatchers:  map[schema.GroupVersionResource]*watcher{gvr: w},
+		sourceRetries:    map[sourceSyncRetryKey]*sourceSyncRetry{},
+		syncFailureCount: map[types.UID]int{"orphan": 2},
+	}
+	src := makeUnstructured("1", "", "v1", "Secret", "source", "platform", "src-uid", nil)
+	wm.lock.Lock()
+	wm.scheduleSourceSyncRetry(src, gvr)
+	wm.lock.Unlock()
+	require.Len(t, wm.sourceRetries, 1)
+
+	wm.StopWatchers()
+	assert.Nil(t, wm.sourceRetries, "stopped manager must cancel all delayed retry work")
+	assert.Empty(t, wm.syncFailureCount, "stopped manager must release failure counters")
+}
+
+// Reproduce the gap between the retry's final unlocked validation and its
+// locked replay directly. A newer watch event must invalidate that replay,
+// whether the newer write succeeded or itself needs another retry.
+func TestHandleUpdate_RejectsSupersededRetry(t *testing.T) {
+	for _, failNewer := range []bool{false, true} {
+		t.Run(fmt.Sprintf("newer write fails=%t", failNewer), func(t *testing.T) {
+			gvr := schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
+			old := makeUnstructured("100", "", "v1", "Secret", "source", "platform", "source-uid", nil)
+			old.SetAnnotations(map[string]string{"revision": "old"})
+			newer := old.DeepCopy()
+			newer.SetResourceVersion("101")
+			newer.SetAnnotations(map[string]string{"revision": "new"})
+			ds := makeUnstructured("50", "", "v1", "Secret", "target", "tenant", "target-uid", map[string]string{common.GenerateSourceUIDLabel: string(old.GetUID())})
+			mc := &MockClient{listItems: []unstructured.Unstructured{*ds}}
+			if failNewer {
+				mc.updateErr = assert.AnError
+			}
+			var revisions []string
+			mc.updateFn = func(obj interface{}) {
+				revisions = append(revisions, obj.(*unstructured.Unstructured).GetAnnotations()["revision"])
+			}
+			w := &watcher{metadataCache: map[types.UID]Resource{ds.GetUID(): {Data: ds, Labels: ds.GetLabels()}}}
+			key := sourceSyncKey(old, gvr)
+			retry := &sourceSyncRetry{watcher: w}
+			wm := &WatchManager{log: logging.WithName("test"), client: mc, dynamicWatchers: map[schema.GroupVersionResource]*watcher{gvr: w}, sourceRetries: map[sourceSyncRetryKey]*sourceSyncRetry{key: retry}}
+			t.Cleanup(wm.StopWatchers)
+			wm.handleUpdate(newer, gvr)
+			wm.handleUpdateWithContext(context.Background(), old, gvr, retry)
+			wm.lock.Lock()
+			got := append([]string(nil), revisions...)
+			wm.lock.Unlock()
+			require.Equal(t, []string{"new"}, got, "superseded live reads must not propagate after a newer event")
+		})
+	}
+}
+
+type watchRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f watchRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestSyncWatchers_WatchLifetime(t *testing.T) {
+	connected := make(chan context.Context, 1)
+	dc, err := dynamic.NewForConfig(&rest.Config{Host: "http://watch.test", Transport: watchRoundTripper(func(r *http.Request) (*http.Response, error) {
+		connected <- r.Context()
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})})
+	require.NoError(t, err)
+	mc := &MockClient{dynamicClient: dc}
+	gvr := schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
+	wm := &WatchManager{log: logging.WithName("test"), client: mc, restMapper: &mockRESTMapper{fn: func(schema.GroupKind, string) (*meta.RESTMapping, error) {
+		return &meta.RESTMapping{Resource: gvr}, nil
+	}}, dynamicWatchers: map[schema.GroupVersionResource]*watcher{}, policyRefs: map[string][]schema.GroupVersionResource{}, refCount: map[schema.GroupVersionResource]int{}}
+	t.Cleanup(wm.StopWatchers)
+	resource := makeUnstructured("100", "", "v1", "Secret", "target", "tenant", "target-uid", nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	require.NoError(t, wm.SyncWatchersWithContext(ctx, "policy", nil, []*unstructured.Unstructured{resource}, false))
+	var watchCtx context.Context
+	select {
+	case watchCtx = <-connected:
+	case <-time.After(time.Second):
+		t.Fatal("watch connection was not attempted")
+	}
+	cancel()
+	require.NoError(t, watchCtx.Err(), "shared watch must outlive the request which registered it")
+	wm.StopWatchers()
+	select {
+	case <-watchCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("StopWatchers did not cancel the blocked watch request")
+	}
+	require.ErrorIs(t, wm.SyncWatchersWithContext(ctx, "policy", nil, []*unstructured.Unstructured{resource}, false), context.Canceled)
+	require.Empty(t, wm.dynamicWatchers)
+}
+
+func TestHandleUpdate_ExpiredReplayKeepsRetryScheduled(t *testing.T) {
+	gvr := schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
+	source := makeUnstructured("100", "", "v1", "Secret", "source", "platform", "source-uid", nil)
+	w := &watcher{metadataCache: map[types.UID]Resource{}}
+	retry := &sourceSyncRetry{watcher: w}
+	key := sourceSyncKey(source, gvr)
+	wm := &WatchManager{dynamicWatchers: map[schema.GroupVersionResource]*watcher{gvr: w}, sourceRetries: map[sourceSyncRetryKey]*sourceSyncRetry{key: retry}}
+	t.Cleanup(wm.StopWatchers)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	wm.handleUpdateWithContext(ctx, source, gvr, retry)
+	wm.lock.Lock()
+	defer wm.lock.Unlock()
+	require.Same(t, retry, wm.sourceRetries[key])
+	require.NotNil(t, retry.timer, "a replay that expires while waiting must not lose its pending work")
 }
