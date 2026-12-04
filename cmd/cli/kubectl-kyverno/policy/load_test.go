@@ -534,6 +534,115 @@ spec:
 	}
 }
 
+func TestLoad_SkipsPoliciesOwnedByOtherControllers(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		loaded  func(*LoaderResults) int
+	}{
+		{
+			name: "validating policy with an unknown mode",
+			content: `
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: future-mode
+spec:
+  evaluation:
+    mode: GRPC
+  validations:
+  - expression: "true"
+`,
+			loaded: func(r *LoaderResults) int {
+				return len(r.ValidatingPolicies) + len(r.EnvoyPolicies) + len(r.HTTPPolicies)
+			},
+		},
+		{
+			name: "image validating policy",
+			content: `
+apiVersion: policies.kyverno.io/v1beta1
+kind: ImageValidatingPolicy
+metadata:
+  name: envoy-images
+spec:
+  evaluation:
+    mode: Envoy
+  attestors:
+  - name: unused
+    cosign:
+      key:
+        data: unused
+  validations:
+  - expression: "true"
+`,
+			loaded: func(r *LoaderResults) int { return len(r.ImageValidatingPolicies) },
+		},
+		{
+			name: "namespaced image validating policy",
+			content: `
+apiVersion: policies.kyverno.io/v1beta1
+kind: NamespacedImageValidatingPolicy
+metadata:
+  name: http-images
+  namespace: default
+spec:
+  evaluation:
+    mode: HTTP
+  attestors:
+  - name: unused
+    cosign:
+      key:
+        data: unused
+  validations:
+  - expression: "true"
+`,
+			loaded: func(r *LoaderResults) int { return len(r.ImageValidatingPolicies) },
+		},
+		{
+			name: "mutating policy",
+			content: `
+apiVersion: policies.kyverno.io/v1beta1
+kind: MutatingPolicy
+metadata:
+  name: envoy-mutation
+spec:
+  evaluation:
+    mode: Envoy
+`,
+			loaded: func(r *LoaderResults) int { return len(r.MutatingPolicies) },
+		},
+		{
+			name: "namespaced mutating policy",
+			content: `
+apiVersion: policies.kyverno.io/v1beta1
+kind: NamespacedMutatingPolicy
+metadata:
+  name: http-mutation
+  namespace: default
+spec:
+  evaluation:
+    mode: HTTP
+`,
+			loaded: func(r *LoaderResults) int { return len(r.MutatingPolicies) },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "policy.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(tt.content), 0o600))
+
+			res, err := Load(nil, "", path)
+			require.NoError(t, err)
+			require.NotNil(t, res)
+			require.Empty(t, res.NonFatalErrors)
+			assert.Zero(t, tt.loaded(res))
+			require.Len(t, res.Warnings, 1)
+			assert.Contains(t, res.Warnings[0].Warning, "is not supported by Kyverno")
+		})
+	}
+}
+
 func TestLoad_NamespacedValidatingPolicyEvaluationModes(t *testing.T) {
 	tests := []struct {
 		mode        string

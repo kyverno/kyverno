@@ -133,6 +133,16 @@ func (l *LoaderResults) addWarning(path, warning string) {
 	})
 }
 
+// skipUnowned reports whether a policy belongs to another controller, such as Kyverno Authz, and
+// records a warning when it does, so Kyverno's engines never evaluate it.
+func (l *LoaderResults) skipUnowned(path, kind, name string, spec celpolicies.EvaluationModeAware) bool {
+	if celpolicies.IsKyvernoOwned(spec) {
+		return false
+	}
+	l.addWarning(path, fmt.Sprintf("skipping %s %s: evaluation mode %q is not supported by Kyverno", kind, name, spec.EvaluationMode()))
+	return true
+}
+
 type loader = func(string, []byte) (*LoaderResults, error)
 
 // Load loads policies from the given paths. Any legacy kyverno.io policy kind (ClusterPolicy, Policy,
@@ -334,6 +344,9 @@ func processDocumentItem(path string, gvk schema.GroupVersionKind, untyped *unst
 			case "HTTP":
 				results.HTTPPolicies = append(results.HTTPPolicies, typed)
 			default:
+				if results.skipUnowned(path, gvk.Kind, typed.GetName(), typed.Spec) {
+					return nil
+				}
 				results.ValidatingPolicies = append(results.ValidatingPolicies, typed)
 			}
 		case nvpV1beta1, nvpV1:
@@ -342,8 +355,7 @@ func processDocumentItem(path string, gvk schema.GroupVersionKind, untyped *unst
 				return err
 			}
 			// the authz processors only take cluster-scoped policies, so skip other controllers' modes
-			if !celpolicies.IsKyvernoOwned(typed.Spec) {
-				results.addWarning(path, fmt.Sprintf("skipping %s %s: evaluation mode %q is not supported by Kyverno", gvk.Kind, typed.GetName(), typed.Spec.EvaluationMode()))
+			if results.skipUnowned(path, gvk.Kind, typed.GetName(), typed.Spec) {
 				return nil
 			}
 			results.ValidatingPolicies = append(results.ValidatingPolicies, typed)
@@ -352,11 +364,17 @@ func processDocumentItem(path string, gvk schema.GroupVersionKind, untyped *unst
 			if err != nil {
 				return err
 			}
+			if results.skipUnowned(path, gvk.Kind, typed.GetName(), typed.Spec) {
+				return nil
+			}
 			results.ImageValidatingPolicies = append(results.ImageValidatingPolicies, typed)
 		case nivpV1beta1, nivpV1:
 			typed, err := convert.To[policiesv1beta1.NamespacedImageValidatingPolicy](*untyped)
 			if err != nil {
 				return err
+			}
+			if results.skipUnowned(path, gvk.Kind, typed.GetName(), typed.Spec) {
+				return nil
 			}
 			results.ImageValidatingPolicies = append(results.ImageValidatingPolicies, typed)
 		case mapV1:
@@ -412,11 +430,17 @@ func processDocumentItem(path string, gvk schema.GroupVersionKind, untyped *unst
 			if err != nil {
 				return err
 			}
+			if results.skipUnowned(path, gvk.Kind, typed.GetName(), typed.Spec) {
+				return nil
+			}
 			results.MutatingPolicies = append(results.MutatingPolicies, typed)
 		case nmpV1beta1, nmpV1:
 			typed, err := convert.To[policiesv1beta1.NamespacedMutatingPolicy](*untyped)
 			if err != nil {
 				return err
+			}
+			if results.skipUnowned(path, gvk.Kind, typed.GetName(), typed.Spec) {
+				return nil
 			}
 			results.MutatingPolicies = append(results.MutatingPolicies, typed)
 		default:
