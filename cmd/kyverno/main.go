@@ -21,6 +21,7 @@ import (
 	celengine "github.com/kyverno/kyverno/pkg/cel/engine"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
 	"github.com/kyverno/kyverno/pkg/cel/matching"
+	celpolicies "github.com/kyverno/kyverno/pkg/cel/policies"
 	apolcompiler "github.com/kyverno/kyverno/pkg/cel/policies/apol/compiler"
 	apolengine "github.com/kyverno/kyverno/pkg/cel/policies/apol/engine"
 	apolprovider "github.com/kyverno/kyverno/pkg/cel/policies/apol/provider"
@@ -226,6 +227,8 @@ func createrLeaderControllers(
 		genericwebhookcontroller.None,
 		configuration,
 		caSecretName,
+		// exceptions owned by another controller, such as Kyverno Authz, must not be validated, or blocked, by Kyverno
+		genericwebhookcontroller.WithMatchConditions(celpolicies.ExceptionEvaluationModeMatchCondition()),
 	)
 	gctxWebhookController := genericwebhookcontroller.NewController(
 		gctxWebhookControllerName,
@@ -711,6 +714,7 @@ func main() {
 				mgr,
 				celExceptionLister,
 				internal.PolicyExceptionEnabled(),
+				vpolengine.WithPolicyCachedCondition(),
 			)
 			if err != nil {
 				setup.Logger.Error(err, "failed to create vpol provider")
@@ -722,7 +726,7 @@ func main() {
 				os.Exit(1)
 			}
 			mpolcompiler := mpolcompiler.NewCompilerWithTrace(enableDecisionTraces)
-			mpolProvider, typeConverter, err := mpolengine.NewKubeProvider(signalCtx, mpolcompiler, contextProvider, mgr, setup.KubeClient.Discovery().OpenAPIV3(), celExceptionLister, internal.PolicyExceptionEnabled())
+			mpolProvider, typeConverter, err := mpolengine.NewKubeProvider(signalCtx, mpolcompiler, contextProvider, mgr, setup.KubeClient.Discovery().OpenAPIV3(), celExceptionLister, internal.PolicyExceptionEnabled(), mpolengine.WithPolicyCachedCondition())
 			if err != nil {
 				setup.Logger.Error(err, "failed to create mpol provider")
 				os.Exit(1)
