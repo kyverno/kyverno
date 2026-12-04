@@ -54,6 +54,7 @@ func TestHandle_AliasedObject_PodControllers(t *testing.T) {
 		},
 		"bound request": {expression: "cel.bind(r, request, !r.object.spec.?hostNetwork.orValue(false))"},
 		"parenthesized": {expression: "!(object)['spec'].?hostNetwork.orValue(false)"},
+		"shadowed object": {expression: "[{'spec': {}}].all(object, !has(object.spec.hostNetwork)) && !object.spec.?hostNetwork.orValue(false)"},
 	}
 	resources := []struct {
 		name     string

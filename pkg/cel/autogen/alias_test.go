@@ -22,6 +22,7 @@ func TestReadsAliasedObject(t *testing.T) {
 		"(object.spec.replicas) > 0 && (object).kind != ''",
 		"object.spec.containers.all(c, c.image != object.metadata.name)",
 		"cel.bind(s, object.spec, s.hostNetwork)",
+		"cel.bind(o, {'spec': {}}, has(o.spec))",
 		"object.metadata.?labels.optMap(l, size(l)).orValue(0) == 0",
 		"object.spec.?hostNetwork.optFlatMap(h, optional.of(h)).orValue(false)",
 		"oldObject == null || object.spec == oldObject.spec",
@@ -62,6 +63,11 @@ func TestReadsAliasedObject(t *testing.T) {
 		"request[?'object'].?spec.hasValue()",
 		"request // c\n.object.spec.hostNetwork",
 		"object.spec.replicas > 0 && (object).spec.hostNetwork",
+		"cel.bind(object, {'spec': {'hostNetwork': true}}, !object.spec.hostNetwork)",
+		"cel.bind(oldObject, {'metadata': {}}, has(oldObject.metadata))",
+		"cel.bind(request, {'object': {'spec': {}}}, has(request.object.spec))",
+		"[{'spec': {}}].all(object, has(object.spec))",
+		"optional.of({'spec': {}}).optMap(object, object.spec).hasValue()",
 	}
 	for _, expression := range followed {
 		assert.False(t, ReadsAliasedObject(expression), expression)
