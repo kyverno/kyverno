@@ -9,10 +9,14 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 )
 
-// ReadsAliasedObject reports whether expression uses object or oldObject (also
-// through request) as a value, for example in cel.bind(p, object, ...). Field
-// paths read through such an alias are invisible to the pod template rewrite.
-// Selecting a field and comparing with null are not aliases.
+// templateFields are the object fields the pod template rewrite moves.
+var templateFields = []string{"spec", "metadata"}
+
+// ReadsAliasedObject reports whether expression reaches object or oldObject in a
+// way the pod template rewrite cannot follow. That is the case when object,
+// oldObject or request is used as a value, as in cel.bind(p, object, ...), or
+// when a spec or metadata read is written so that the text rewrite misses it, as
+// in (object).spec or request['object'].spec.
 func ReadsAliasedObject(expression string) bool {
 	env, err := variableParserEnv()
 	if err != nil {
@@ -24,71 +28,101 @@ func ReadsAliasedObject(expression string) bool {
 		return false
 	}
 	native := parsed.NativeRep()
-	data := []byte(expression)
-	byteOffsets := buildRuneToByteOffsets(data)
 	direct := sets.New[int64]()
+	// source offsets of the reads, as macros such as optMap repeat their target
+	reads := sets.New[int32]()
 	aliased := false
 	// the visit is pre-order, so a parent marks its operand before the operand is seen
 	ast.PreOrderVisit(native.Expr(), ast.NewExprVisitor(func(e ast.Expr) {
-		switch e.Kind() {
-		case ast.SelectKind:
-			direct.Insert(e.AsSelect().Operand().ID())
-			// the text rewrite cannot follow the parentheses of `(object).spec`
-			if operand := e.AsSelect().Operand(); operand.Kind() == ast.IdentKind && isObjectRoot(operand) {
-				if offsets, ok := native.SourceInfo().GetOffsetRange(operand.ID()); ok {
-					aliased = aliased || closesParenthesis(data, byteOffsets[offsets.Start])
-				}
-			}
-		case ast.CallKind:
-			call := e.AsCall()
-			args := call.Args()
-			if len(args) != 2 {
-				break
-			}
-			switch call.FunctionName() {
-			case operators.Index, operators.OptIndex, operators.OptSelect:
-				if args[1].Kind() == ast.LiteralKind {
-					direct.Insert(args[0].ID())
-				}
-			case operators.Equals, operators.NotEquals:
-				for i := range args {
-					if args[i].Kind() == ast.LiteralKind && args[i].AsLiteral() == types.NullValue {
-						direct.Insert(args[1-i].ID())
-					}
-				}
+		if operand, field, ok := fieldAccess(e); ok {
+			direct.Insert(operand.ID())
+			if isObjectRoot(operand) && (field == "spec" || field == "metadata") {
+				offsets, _ := native.SourceInfo().GetOffsetRange(e.ID())
+				reads.Insert(offsets.Start)
 			}
 		}
-		if isObjectRoot(e) && !direct.Has(e.ID()) {
+		if operand, ok := nullComparand(e); ok {
+			direct.Insert(operand.ID())
+		}
+		if (isObjectRoot(e) || isRequest(e)) && !direct.Has(e.ID()) {
 			aliased = true
 		}
 	}))
-	return aliased
+	return aliased || rewritableReads([]byte(expression)) < reads.Len()
 }
 
-// closesParenthesis reports whether the identifier starting at i is followed by
-// a closing parenthesis.
-func closesParenthesis(data []byte, i int) bool {
-	if i < len(data) && data[i] == '.' {
-		i++
-	}
-	for i < len(data) && isIdentifierByte(data[i]) {
-		i++
-	}
-	i = skipCELTrivia(data, i)
-	return i < len(data) && data[i] == ')'
-}
-
-// isObjectRoot reports whether expr denotes object or oldObject, directly or as
-// a field of request.
-func isObjectRoot(expr ast.Expr) bool {
-	isRootName := func(name string) bool { return name == "object" || name == "oldObject" }
-	switch expr.Kind() {
-	case ast.IdentKind:
-		return isRootName(strings.TrimPrefix(expr.AsIdent(), "."))
+// fieldAccess splits a read of a constant field, written as a selection
+// (a.b, a.?b, has(a.b)) or as an index (a['b'], a[?'b']).
+func fieldAccess(e ast.Expr) (ast.Expr, string, bool) {
+	switch e.Kind() {
 	case ast.SelectKind:
-		sel := expr.AsSelect()
-		return !sel.IsTestOnly() && isRootName(sel.FieldName()) &&
-			sel.Operand().Kind() == ast.IdentKind && strings.TrimPrefix(sel.Operand().AsIdent(), ".") == "request"
+		return e.AsSelect().Operand(), e.AsSelect().FieldName(), true
+	case ast.CallKind:
+		call := e.AsCall()
+		switch call.FunctionName() {
+		case operators.Index, operators.OptIndex, operators.OptSelect:
+			if args := call.Args(); len(args) == 2 && args[1].Kind() == ast.LiteralKind {
+				field, ok := args[1].AsLiteral().Value().(string)
+				return args[0], field, ok
+			}
+		}
 	}
-	return false
+	return nil, "", false
+}
+
+// nullComparand returns x for the comparisons x == null and x != null, in either
+// order.
+func nullComparand(e ast.Expr) (ast.Expr, bool) {
+	if e.Kind() != ast.CallKind {
+		return nil, false
+	}
+	call := e.AsCall()
+	if fn := call.FunctionName(); fn != operators.Equals && fn != operators.NotEquals {
+		return nil, false
+	}
+	args := call.Args()
+	for i := range args {
+		if args[i].Kind() == ast.LiteralKind && args[i].AsLiteral() == types.NullValue {
+			return args[1-i], true
+		}
+	}
+	return nil, false
+}
+
+// isObjectRoot reports whether e denotes object or oldObject, directly or as a
+// field of request.
+func isObjectRoot(e ast.Expr) bool {
+	isRootName := func(name string) bool { return name == "object" || name == "oldObject" }
+	if e.Kind() == ast.IdentKind {
+		return isRootName(strings.TrimPrefix(e.AsIdent(), "."))
+	}
+	if e.Kind() == ast.SelectKind && e.AsSelect().IsTestOnly() {
+		return false
+	}
+	operand, field, ok := fieldAccess(e)
+	return ok && isRootName(field) && isRequest(operand)
+}
+
+// isRequest reports whether e is the request identifier.
+func isRequest(e ast.Expr) bool {
+	return e.Kind() == ast.IdentKind && strings.TrimPrefix(e.AsIdent(), ".") == "request"
+}
+
+// rewritableReads counts the spec and metadata reads of object and oldObject
+// that the text rewrite finds in data.
+func rewritableReads(data []byte) int {
+	roots := [][]byte{[]byte("object"), []byte("oldObject")}
+	count := 0
+	for _, field := range templateFields {
+		transformRoots(data, roots, func(data []byte, i int, root []byte) (int, []byte, bool) {
+			selector, ok := scanFieldSelector(data[i+len(root):], field)
+			if !ok {
+				return 0, nil, false
+			}
+			count++
+			end := i + len(root) + selector.length
+			return end - i, data[i:end], true
+		})
+	}
+	return count
 }
