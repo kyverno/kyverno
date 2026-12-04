@@ -693,6 +693,7 @@ func main() {
 				mgr,
 				celExceptionLister,
 				internal.PolicyExceptionEnabled(),
+				vpolengine.WithPolicyCachedCondition(),
 			)
 			if err != nil {
 				setup.Logger.Error(err, "failed to create vpol provider")
@@ -704,7 +705,7 @@ func main() {
 				os.Exit(1)
 			}
 			mpolcompiler := mpolcompiler.NewCompilerWithTrace(enableDecisionTraces)
-			mpolProvider, typeConverter, err := mpolengine.NewKubeProvider(signalCtx, mpolcompiler, contextProvider, mgr, setup.KubeClient.Discovery().OpenAPIV3(), celExceptionLister, internal.PolicyExceptionEnabled())
+			mpolProvider, typeConverter, err := mpolengine.NewKubeProvider(signalCtx, mpolcompiler, contextProvider, mgr, setup.KubeClient.Discovery().OpenAPIV3(), celExceptionLister, internal.PolicyExceptionEnabled(), mpolengine.WithPolicyCachedCondition())
 			if err != nil {
 				setup.Logger.Error(err, "failed to create mpol provider")
 				os.Exit(1)
