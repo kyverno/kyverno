@@ -91632,6 +91632,7 @@ spec:
             - --protectGenerationLabels=true
             - --allowInsecureRegistry=false
             - --registryCredentialHelpers=default,google,amazon,azure,github
+            - --registryResponseHeaderTimeout=0s
             - --enableReporting=validate,mutate,mutateExisting,imageVerify,generate
             
           resources:
@@ -91807,6 +91808,9 @@ spec:
             - --v=2
             - --omitEvents=PolicyApplied,PolicySkipped
             - --enablePolicyException=false
+            - --allowInsecureRegistry=false
+            - --registryCredentialHelpers=default,google,amazon,azure,github
+            - --registryResponseHeaderTimeout=0s
             - --enableReporting=validate,mutate,mutateExisting,imageVerify,generate
             
           env:
@@ -92109,6 +92113,7 @@ spec:
             - --enablePolicyException=false
             - --allowInsecureRegistry=false
             - --registryCredentialHelpers=default,google,amazon,azure,github
+            - --registryResponseHeaderTimeout=0s
             - --enableReporting=validate,mutate,mutateExisting,imageVerify,generate
           env:
           - name: KYVERNO_SERVICEACCOUNT_NAME
