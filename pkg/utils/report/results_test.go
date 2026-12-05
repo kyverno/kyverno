@@ -1,6 +1,7 @@
 package report
 
 import (
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	openreportsv1alpha1 "github.com/openreports/reports-api/apis/openreports.io/v1alpha1"
 	"github.com/stretchr/testify/assert"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
@@ -335,4 +337,90 @@ func TestToPolicyReportResultPreservesSubsecondTimestamp(t *testing.T) {
 	assert.False(t, recorded.After(after), "timestamp exceeds evaluation interval")
 	assert.GreaterOrEqual(t, result.Timestamp.Nanos, int32(0))
 	assert.Less(t, result.Timestamp.Nanos, int32(time.Second))
+}
+
+// A generate rule that produced no resources must still honour allowedResults
+// (https://github.com/kyverno/kyverno/issues/17321).
+func TestGenerationEngineResponseToReportResults_AllowedResults(t *testing.T) {
+	prev := ReportingCfg
+	t.Cleanup(func() { ReportingCfg = prev })
+
+	pol := engineapi.NewGeneratingPolicy(&policiesv1beta1.GeneratingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "generate-netpol"},
+	})
+	downstream := &unstructured.Unstructured{}
+	downstream.SetAPIVersion("v1")
+	downstream.SetKind("ConfigMap")
+	downstream.SetName("generated")
+	downstream.SetNamespace("default")
+	generatedInfo := getResourceInfo(downstream.GroupVersionKind(), "generated", "default")
+
+	// Every status, with and without generated resources. The rule name
+	// records whether the rule generated anything.
+	statuses := []engineapi.RuleStatus{
+		engineapi.RuleStatusPass,
+		engineapi.RuleStatusFail,
+		engineapi.RuleStatusWarn,
+		engineapi.RuleStatusError,
+		engineapi.RuleStatusSkip,
+	}
+	rules := make([]engineapi.RuleResponse, 0, 2*len(statuses))
+	for _, status := range statuses {
+		rules = append(rules,
+			*engineapi.NewRuleResponse(string(status)+"-no-resources", engineapi.Generation, "msg", status, nil),
+			*engineapi.NewRuleResponse(string(status)+"-with-resources", engineapi.Generation, "msg", status, nil).
+				WithGeneratedResources([]*unstructured.Unstructured{downstream}),
+		)
+	}
+	response := engineapi.NewEngineResponse(unstructured.Unstructured{}, pol, nil).
+		WithPolicyResponse(engineapi.PolicyResponse{Rules: rules})
+
+	tests := []struct {
+		name    string
+		allowed []engineapi.RuleStatus
+		want    []string
+	}{
+		{
+			name:    "fail only",
+			allowed: []engineapi.RuleStatus{engineapi.RuleStatusFail},
+			want:    []string{"fail-no-resources", "fail-with-resources"},
+		},
+		{
+			name:    "fail and warn",
+			allowed: []engineapi.RuleStatus{engineapi.RuleStatusFail, engineapi.RuleStatusWarn},
+			want:    []string{"fail-no-resources", "fail-with-resources", "warning-no-resources", "warning-with-resources"},
+		},
+		{
+			name:    "error and pass",
+			allowed: []engineapi.RuleStatus{engineapi.RuleStatusError, engineapi.RuleStatusPass},
+			want:    []string{"pass-no-resources", "pass-with-resources", "error-no-resources", "error-with-resources"},
+		},
+		{
+			name:    "nothing allowed",
+			allowed: nil,
+			want:    []string{},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			allowed := make(map[engineapi.RuleStatus]struct{}, len(tc.allowed))
+			for _, status := range tc.allowed {
+				allowed[status] = struct{}{}
+			}
+			ReportingCfg = &reportingConfig{allowedRuleStatus: allowed}
+
+			results := GenerationEngineResponseToReportResults(response)
+
+			got := make([]string, 0, len(results))
+			for _, r := range results {
+				got = append(got, r.Rule)
+				if strings.HasSuffix(r.Rule, "-with-resources") {
+					assert.Equal(t, generatedInfo, r.Properties["generated-resources"], "rule %s", r.Rule)
+				} else {
+					assert.NotContains(t, r.Properties, "generated-resources", "rule %s", r.Rule)
+				}
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
 }
