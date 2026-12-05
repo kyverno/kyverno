@@ -121,30 +121,9 @@ func SetupMetrics(ctx context.Context, logger logr.Logger, metricsConfiguration 
 		}
 	}
 	if otel == "prometheus" {
-		tlsConfig := &tls.Config{
-			MinVersion: tls.VersionTLS12,
-		}
+		var tlsConfig *tls.Config
 		if metricsTLSSecretName != "" {
-			tlsConfig.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-				certPem, keyPem, err := tlsProvider()
-				if err != nil {
-					return nil, err
-				}
-				pair, err := tls.X509KeyPair(certPem, keyPem)
-				if err != nil {
-					return nil, err
-				}
-				return &pair, nil
-			}
-			tlsConfig.CipherSuites = []uint16{
-				// AEADs w/ ECDHE
-				tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-				tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-				tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-				tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-				tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,
-				tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
-			}
+			tlsConfig = kyvernotls.NewServerConfig(tlsProvider)
 		}
 		go func() {
 			server := &http.Server{
