@@ -120,6 +120,7 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	aliased := autogen.Aliased(*policy.GetValidatingPolicySpec())
 	for config, generatedPolicy := range generated {
 		autogenPolicy := policy.DeepCopyObject().(policiesv1beta1.ValidatingPolicyLike)
 		*autogenPolicy.GetValidatingPolicySpec() = *generatedPolicy.Spec
@@ -138,6 +139,7 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			Policy:         autogenPolicy,
 			CompiledPolicy: compiled,
 			ExtractionMode: config == autogen.ExtractionReplacementsRef,
+			Aliased:        aliased,
 		})
 	}
 	r.lock.Lock()

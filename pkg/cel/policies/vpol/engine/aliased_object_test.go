@@ -45,9 +45,20 @@ func TestHandle_AliasedObject_PodControllers(t *testing.T) {
 	}
 
 	policies := map[string]struct {
-		variables  []admissionregistrationv1.Variable
-		expression string
+		matchConditions   []admissionregistrationv1.MatchCondition
+		variables         []admissionregistrationv1.Variable
+		expression        string
+		messageExpression string
 	}{
+		// only the message needs extraction, so match conditions must still see the workload's request
+		"alias in message only": {
+			matchConditions: []admissionregistrationv1.MatchCondition{{
+				Name:       "workload-request",
+				Expression: "request.kind.kind != 'Pod' && request.requestKind.kind == request.kind.kind && request.resource.resource != 'pods' && request.requestResource.resource == request.resource.resource && request.name == 'web'",
+			}},
+			expression:        "!object.spec.?hostNetwork.orValue(false)",
+			messageExpression: "cel.bind(p, object, 'hostNetwork is ' + string(p.spec.hostNetwork))",
+		},
 		"variable": {
 			variables:  []admissionregistrationv1.Variable{{Name: "pod", Expression: "object"}},
 			expression: "!variables.pod.spec.?hostNetwork.orValue(false)",
@@ -77,8 +88,9 @@ func TestHandle_AliasedObject_PodControllers(t *testing.T) {
 						Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods"}},
 					},
 				}}},
-				Variables:   p.variables,
-				Validations: []admissionregistrationv1.Validation{{Expression: p.expression}},
+				MatchConditions: p.matchConditions,
+				Variables:       p.variables,
+				Validations:     []admissionregistrationv1.Validation{{Expression: p.expression, MessageExpression: p.messageExpression}},
 			},
 		}
 		provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, nil, celengine.ExceptionScopeAll)
