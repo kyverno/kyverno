@@ -249,7 +249,7 @@ func (c controller) reconcile(ctx context.Context, logger logr.Logger, key strin
 			if err != nil {
 				return err
 			}
-			if !celpolicies.IsKyvernoOwned(vpol.Spec) {
+			if !celpolicies.IsKubernetesMode(vpol.Spec) {
 				return nil
 			}
 			return c.updateVpolStatus(ctx, vpol)
@@ -260,7 +260,7 @@ func (c controller) reconcile(ctx context.Context, logger logr.Logger, key strin
 			if err != nil {
 				return err
 			}
-			if !celpolicies.IsKyvernoOwned(nvpol.Spec) {
+			if !celpolicies.IsKubernetesMode(nvpol.Spec) {
 				return nil
 			}
 			return c.updateNVpolStatus(ctx, nvpol)
@@ -271,7 +271,7 @@ func (c controller) reconcile(ctx context.Context, logger logr.Logger, key strin
 			if err != nil {
 				return err
 			}
-			if !celpolicies.IsKyvernoOwned(ivpol.Spec) {
+			if !celpolicies.IsKubernetesMode(ivpol.Spec) {
 				return nil
 			}
 			return c.updateIvpolStatus(ctx, ivpol)
@@ -282,7 +282,7 @@ func (c controller) reconcile(ctx context.Context, logger logr.Logger, key strin
 			if err != nil {
 				return err
 			}
-			if !celpolicies.IsKyvernoOwned(nivpol.Spec) {
+			if !celpolicies.IsKubernetesMode(nivpol.Spec) {
 				return nil
 			}
 			return c.updateNivpolStatus(ctx, nivpol)
@@ -293,7 +293,7 @@ func (c controller) reconcile(ctx context.Context, logger logr.Logger, key strin
 			if err != nil {
 				return err
 			}
-			if !celpolicies.IsKyvernoOwned(mpol.Spec) {
+			if !celpolicies.IsKubernetesMode(mpol.Spec) {
 				return nil
 			}
 			return c.updateMpolStatus(ctx, mpol)
@@ -304,7 +304,7 @@ func (c controller) reconcile(ctx context.Context, logger logr.Logger, key strin
 			if err != nil {
 				return err
 			}
-			if !celpolicies.IsKyvernoOwned(nmpol.Spec) {
+			if !celpolicies.IsKubernetesMode(nmpol.Spec) {
 				return nil
 			}
 			return c.updateNMpolStatus(ctx, nmpol)

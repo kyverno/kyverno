@@ -120,10 +120,11 @@ func (p *processor) Process(ur *kyvernov2.UpdateRequest) error {
 	if mpol == nil {
 		return err
 	}
-	// the policy can move to another controller, such as Kyverno Authz, after the request was created;
+	// the policy can switch to JSON mode or move to another controller, such as Kyverno Authz, after
+	// the request was created;
 	// complete the request so it isn't retried against a policy the engine no longer compiles
-	if !celpolicies.IsKyvernoOwned(mpol.GetSpec()) {
-		logger.V(2).Info("skipping update request for a mutating policy owned by another controller", "ur", ur.GetName(), "policy", ur.Spec.GetPolicyKey())
+	if !celpolicies.IsKubernetesMode(mpol.GetSpec()) {
+		logger.V(2).Info("skipping update request for a mutating policy that doesn't evaluate Kubernetes resources", "ur", ur.GetName(), "policy", ur.Spec.GetPolicyKey())
 		return updateURStatus(p.statusControl, *ur, nil, nil)
 	}
 	// The request for a new policy can arrive before the engine has compiled that policy; return an

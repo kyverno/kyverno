@@ -319,33 +319,34 @@ func NewController(
 	return &c
 }
 
-// kyvernoMatchConditions returns the match conditions of a policy that Kyverno owns. Policies owned by
-// another controller, such as Kyverno Authz, never reach Kyverno's webhooks, so their expressions must not
-// be marked as preexisting in the expression cache.
+// kyvernoMatchConditions returns the match conditions of a policy that Kyverno evaluates in the cluster.
+// JSON-mode policies and policies owned by another controller, such as Kyverno Authz, never reach
+// Kyverno's resource webhooks, so their expressions must not be marked as preexisting in the expression
+// cache.
 func kyvernoMatchConditions(obj interface{}) []admissionregistrationv1.MatchCondition {
 	switch policy := obj.(type) {
 	case *policiesv1beta1.ValidatingPolicy:
-		if !celpolicies.IsKyvernoOwned(policy.Spec) {
+		if !celpolicies.IsKubernetesMode(policy.Spec) {
 			return nil
 		}
 	case *policiesv1beta1.NamespacedValidatingPolicy:
-		if !celpolicies.IsKyvernoOwned(policy.Spec) {
+		if !celpolicies.IsKubernetesMode(policy.Spec) {
 			return nil
 		}
 	case *policiesv1beta1.ImageValidatingPolicy:
-		if !celpolicies.IsKyvernoOwned(policy.Spec) {
+		if !celpolicies.IsKubernetesMode(policy.Spec) {
 			return nil
 		}
 	case *policiesv1beta1.NamespacedImageValidatingPolicy:
-		if !celpolicies.IsKyvernoOwned(policy.Spec) {
+		if !celpolicies.IsKubernetesMode(policy.Spec) {
 			return nil
 		}
 	case *policiesv1beta1.MutatingPolicy:
-		if !celpolicies.IsKyvernoOwned(policy.Spec) {
+		if !celpolicies.IsKubernetesMode(policy.Spec) {
 			return nil
 		}
 	case *policiesv1beta1.NamespacedMutatingPolicy:
-		if !celpolicies.IsKyvernoOwned(policy.Spec) {
+		if !celpolicies.IsKubernetesMode(policy.Spec) {
 			return nil
 		}
 	}
@@ -1181,7 +1182,7 @@ func (c *controller) getValidatingPolicies() ([]engineapi.GenericPolicy, error) 
 	}
 	vpols := make([]engineapi.GenericPolicy, 0)
 	for _, vpol := range validatingpolicies {
-		if vpol.Spec.AdmissionEnabled() && !vpol.GetStatus().Generated && celpolicies.IsKyvernoOwned(vpol.Spec) {
+		if vpol.Spec.AdmissionEnabled() && !vpol.GetStatus().Generated && celpolicies.IsKubernetesMode(vpol.Spec) {
 			vpols = append(vpols, engineapi.NewValidatingPolicy(vpol))
 		}
 	}
@@ -1195,7 +1196,7 @@ func (c *controller) getNamespacedValidatingPolicies() ([]engineapi.GenericPolic
 	}
 	nvpols := make([]engineapi.GenericPolicy, 0)
 	for _, nvpol := range namespacedvalidatingpolicies {
-		if nvpol.Spec.AdmissionEnabled() && !nvpol.GetStatus().Generated && celpolicies.IsKyvernoOwned(nvpol.Spec) {
+		if nvpol.Spec.AdmissionEnabled() && !nvpol.GetStatus().Generated && celpolicies.IsKubernetesMode(nvpol.Spec) {
 			nvpols = append(nvpols, engineapi.NewNamespacedValidatingPolicy(nvpol))
 		}
 	}
@@ -1237,7 +1238,7 @@ func (c *controller) getImageValidatingPolicies() ([]engineapi.GenericPolicy, er
 	}
 	ivpols := make([]engineapi.GenericPolicy, 0)
 	for _, ivpol := range policies {
-		if ivpol.Spec.AdmissionEnabled() && celpolicies.IsKyvernoOwned(ivpol.Spec) {
+		if ivpol.Spec.AdmissionEnabled() && celpolicies.IsKubernetesMode(ivpol.Spec) {
 			ivpols = append(ivpols, engineapi.NewImageValidatingPolicy(ivpol))
 		}
 	}
@@ -1251,7 +1252,7 @@ func (c *controller) getNamespacedImageValidatingPolicies() ([]engineapi.Generic
 	}
 	nivpols := make([]engineapi.GenericPolicy, 0)
 	for _, nivpol := range policies {
-		if nivpol.Spec.AdmissionEnabled() && celpolicies.IsKyvernoOwned(nivpol.Spec) {
+		if nivpol.Spec.AdmissionEnabled() && celpolicies.IsKubernetesMode(nivpol.Spec) {
 			nivpols = append(nivpols, engineapi.NewNamespacedImageValidatingPolicy(nivpol))
 		}
 	}
@@ -1290,7 +1291,7 @@ func (c *controller) getMutatingPolicies() ([]engineapi.GenericPolicy, error) {
 	}
 	mpols := make([]engineapi.GenericPolicy, 0)
 	for _, mpol := range policies {
-		if mpol.Spec.AdmissionEnabled() && !mpol.GetStatus().Generated && celpolicies.IsKyvernoOwned(mpol.Spec) {
+		if mpol.Spec.AdmissionEnabled() && !mpol.GetStatus().Generated && celpolicies.IsKubernetesMode(mpol.Spec) {
 			mpols = append(mpols, engineapi.NewMutatingPolicy(mpol))
 		}
 	}
@@ -1304,7 +1305,7 @@ func (c *controller) getNamespacedMutatingPolicies() ([]engineapi.GenericPolicy,
 	}
 	nmpols := make([]engineapi.GenericPolicy, 0)
 	for _, nmpol := range policies {
-		if nmpol.Spec.AdmissionEnabled() && !nmpol.GetStatus().Generated && celpolicies.IsKyvernoOwned(nmpol.Spec) {
+		if nmpol.Spec.AdmissionEnabled() && !nmpol.GetStatus().Generated && celpolicies.IsKubernetesMode(nmpol.Spec) {
 			nmpols = append(nmpols, engineapi.NewNamespacedMutatingPolicy(nmpol))
 		}
 	}

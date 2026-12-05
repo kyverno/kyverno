@@ -29,6 +29,14 @@ func TestKyvernoMatchConditions(t *testing.T) {
 			policy: &policiesv1beta1.ValidatingPolicy{Spec: policiesv1beta1.ValidatingPolicySpec{MatchConditions: conditions, EvaluationConfiguration: evaluation("Envoy")}},
 		},
 		{
+			name:   "JSON validating policy",
+			policy: &policiesv1beta1.ValidatingPolicy{Spec: policiesv1beta1.ValidatingPolicySpec{MatchConditions: conditions, EvaluationConfiguration: evaluation("JSON")}},
+		},
+		{
+			name:   "JSON mutating policy",
+			policy: &policiesv1beta1.MutatingPolicy{Spec: policiesv1beta1.MutatingPolicySpec{MatchConditions: conditions, EvaluationConfiguration: &policiesv1beta1.MutatingPolicyEvaluationConfiguration{Mode: "JSON"}}},
+		},
+		{
 			name:   "HTTP namespaced validating policy",
 			policy: &policiesv1beta1.NamespacedValidatingPolicy{Spec: policiesv1beta1.ValidatingPolicySpec{MatchConditions: conditions, EvaluationConfiguration: evaluation("HTTP")}},
 		},

@@ -448,8 +448,9 @@ func (pc *policyController) syncPolicy(key string) error {
 		}
 		// .background only controls background-scan reporting; it never gates
 		// mutate-existing execution (https://github.com/kyverno/kyverno/issues/16090).
-		// Policies owned by another controller, such as Kyverno Authz, never mutate existing resources.
-		if mpol.Spec.MutateExistingEnabled() && celpolicies.IsKyvernoOwned(mpol.Spec) {
+		// JSON-mode policies and policies owned by another controller, such as Kyverno Authz, never
+		// mutate existing resources.
+		if mpol.Spec.MutateExistingEnabled() && celpolicies.IsKubernetesMode(mpol.Spec) {
 			logger.V(4).Info("creating UR for mutating policy on policy event or background scan", "name", mpol.GetName())
 			if err := pc.createURForMutatingPolicy(mpol); err != nil {
 				logger.Error(err, "failed to create UR for mutating policy", "name", mpol.GetName())
@@ -468,7 +469,7 @@ func (pc *policyController) syncPolicy(key string) error {
 			}
 			return err
 		}
-		if nmpol.Spec.MutateExistingEnabled() && celpolicies.IsKyvernoOwned(nmpol.Spec) {
+		if nmpol.Spec.MutateExistingEnabled() && celpolicies.IsKubernetesMode(nmpol.Spec) {
 			policyKey := nmpol.GetNamespace() + "/" + nmpol.GetName()
 			logger.V(4).Info("creating UR for namespaced mutating policy on policy event or background scan", "name", policyKey)
 			if err := pc.createURForNamespacedMutatingPolicy(nmpol); err != nil {
@@ -517,7 +518,7 @@ func (pc *policyController) requeuePolicies() {
 	if mpols, err := pc.mpolLister.List(labels.Everything()); err == nil {
 		for _, mpol := range mpols {
 			// .background never gates mutate-existing execution; it only controls reporting.
-			if mpol.Spec.MutateExistingEnabled() && celpolicies.IsKyvernoOwned(mpol.Spec) &&
+			if mpol.Spec.MutateExistingEnabled() && celpolicies.IsKubernetesMode(mpol.Spec) &&
 				(mpol.Spec.TargetMatchConstraints == nil || mpol.Spec.TargetMatchConstraints.Expression == "") {
 				pc.enqueuePolicy(engineapi.NewMutatingPolicy(mpol))
 			}
@@ -527,7 +528,7 @@ func (pc *policyController) requeuePolicies() {
 	}
 	if nmpols, err := pc.nmpolLister.List(labels.Everything()); err == nil {
 		for _, nmpol := range nmpols {
-			if nmpol.Spec.MutateExistingEnabled() && celpolicies.IsKyvernoOwned(nmpol.Spec) &&
+			if nmpol.Spec.MutateExistingEnabled() && celpolicies.IsKubernetesMode(nmpol.Spec) &&
 				(nmpol.Spec.TargetMatchConstraints == nil || nmpol.Spec.TargetMatchConstraints.Expression == "") {
 				pc.enqueuePolicy(engineapi.NewNamespacedMutatingPolicy(nmpol))
 			}
