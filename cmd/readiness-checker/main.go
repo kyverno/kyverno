@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
 	"math"
 	"net/http"
 	"os"
+	"path/filepath"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -196,6 +198,7 @@ func runCheckHTTP() {
 		https       bool
 		port        int
 		timeout     time.Duration
+		caDir       string
 	)
 
 	fs := flag.NewFlagSet("check-http", flag.ExitOnError)
@@ -205,6 +208,7 @@ func runCheckHTTP() {
 	fs.BoolVar(&https, "https", false, "Use HTTPS in the request")
 	fs.IntVar(&port, "port", 8000, "Service port")
 	fs.DurationVar(&timeout, "timeout", 60*time.Second, "HTTP request timeout")
+	fs.StringVar(&caDir, "ca-dir", "", "Directory holding the mounted Kyverno CA secret (tls.crt or rootCA.crt). When set, the server certificate is verified against it")
 	err := fs.Parse(os.Args[2:])
 	if err != nil {
 		fmt.Printf("error parsing flags: %s", err.Error())
@@ -230,14 +234,6 @@ func runCheckHTTP() {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	client := &http.Client{
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{
-				InsecureSkipVerify: true, //nolint:gosec
-			},
-		},
-	}
-
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		fmt.Printf("error building request: %s", err.Error())
@@ -250,6 +246,22 @@ func runCheckHTTP() {
 			fmt.Printf("timeout waiting for endpoint %s to become ready\n", url)
 			os.Exit(1)
 		default:
+			// The CA is read on every attempt, so a CA that shows up in the
+			// mounted directory while the check is still retrying (a rotated CA,
+			// or a secret the kubelet only projects on a later volume sync) is
+			// used instead of failing on the first attempt.
+			tlsConfig, err := checkHTTPTLSConfig(caDir, serviceName, namespace)
+			if err != nil {
+				fmt.Printf("CA not ready: %s\n", err.Error())
+				time.Sleep(time.Second * 5)
+				continue
+			}
+			client := &http.Client{
+				Transport: &http.Transport{
+					TLSClientConfig:   tlsConfig,
+					DisableKeepAlives: true,
+				},
+			}
 			resp, err := client.Do(req)
 			if err != nil {
 				fmt.Printf("Failed to fetch: %s\n", err.Error())
@@ -330,4 +342,54 @@ func getKubernetesClient() (*kubernetes.Clientset, error) {
 	}
 
 	return clientset, nil
+}
+
+// caSecretKeys are the keys a Kyverno CA secret may hold the CA under. Like
+// pkg/tls, tls.crt is used unless it is missing or empty, then rootCA.crt (the
+// key the bring-your-own-certificate docs use).
+var caSecretKeys = []string{"tls.crt", "rootCA.crt"}
+
+// checkHTTPTLSConfig returns the TLS client config for check-http. It always
+// requires TLS 1.3. With caDir set, the server certificate is verified against
+// the CA in that directory, using <service>.<namespace>.svc as the server name:
+// the URL uses <service>.<namespace>, but the certificate the chart creates
+// with createSelfSignedCert only lists the .svc name. Without caDir the server
+// certificate is not verified, as before.
+func checkHTTPTLSConfig(caDir, serviceName, namespace string) (*tls.Config, error) {
+	if caDir == "" {
+		return &tls.Config{
+			MinVersion:         tls.VersionTLS13,
+			InsecureSkipVerify: true, //nolint:gosec
+		}, nil
+	}
+	pool, err := loadCAPool(caDir)
+	if err != nil {
+		return nil, err
+	}
+	return &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		RootCAs:    pool,
+		ServerName: fmt.Sprintf("%s.%s.svc", serviceName, namespace),
+	}, nil
+}
+
+func loadCAPool(caDir string) (*x509.CertPool, error) {
+	for _, key := range caSecretKeys {
+		data, err := os.ReadFile(filepath.Join(caDir, key))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("reading CA %s: %w", key, err)
+		}
+		if len(data) == 0 {
+			continue
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(data) {
+			return nil, fmt.Errorf("no PEM certificate found in %s", filepath.Join(caDir, key))
+		}
+		return pool, nil
+	}
+	return nil, fmt.Errorf("no CA found in %s (looked for %v)", caDir, caSecretKeys)
 }
