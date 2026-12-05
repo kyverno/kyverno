@@ -2,6 +2,7 @@ package gpol
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/background/common"
 	celengine "github.com/kyverno/kyverno/pkg/cel/engine"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
+	"github.com/kyverno/kyverno/pkg/cel/matching"
 	gpolcompiler "github.com/kyverno/kyverno/pkg/cel/policies/gpol/compiler"
 	gpolengine "github.com/kyverno/kyverno/pkg/cel/policies/gpol/engine"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
@@ -953,4 +955,192 @@ func TestProcessUR_SyncRevertsEditMadeBeforeCacheRefresh(t *testing.T) {
 			assert.Equal(t, reportutils.CalculateResourceHash(*f.written()), f.cachedHash())
 		})
 	}
+}
+
+const (
+	updateStopsMatchingPolicyName = "tiered-quota"
+	updateStopsMatchingNSName     = "gp-test"
+)
+
+func TestProcessUR_UpdateStopsMatchingObjectSelectorDeletesDownstream(t *testing.T) {
+	tests := []struct {
+		name                    string
+		synchronize             bool
+		wantDownstreamPreserved bool
+	}{
+		{
+			name:        "synchronized downstream is deleted",
+			synchronize: true,
+		},
+		{
+			name:                    "unsynchronized downstream is preserved",
+			synchronize:             false,
+			wantDownstreamPreserved: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			controller, fake, wm, statusControl, ur := newUpdateStopsMatchingFixture(t, tt.synchronize)
+
+			require.NoError(t, controller.ProcessUR(ur))
+			require.False(t, statusControl.failed, "UR must not fail: %s", statusControl.message)
+
+			_, err := fake.GetResource(context.Background(), "v1", "ConfigMap", updateStopsMatchingNSName, "standard-quota")
+			if tt.wantDownstreamPreserved {
+				assert.NoError(t, err, "downstream should be kept in the cluster when synchronization is disabled")
+				assert.NotEmpty(t, wm.GetDownstreams(updateStopsMatchingPolicyName), "downstream should remain in the watch manager cache when synchronization is disabled")
+				return
+			}
+			assert.Error(t, err, "downstream should be deleted from cluster when update no longer matches objectSelector")
+			assert.Empty(t, wm.GetDownstreams(updateStopsMatchingPolicyName), "downstream should be removed from watch manager cache")
+		})
+	}
+}
+
+func newUpdateStopsMatchingFixture(t *testing.T, synchronize bool) (*CELGenerateController, dclient.Interface, *WatchManager, *recordingStatusControl, *kyvernov2.UpdateRequest) {
+	t.Helper()
+
+	prevLibsCtx := libs.LibraryContext
+	prevReportingCfg := reportutils.ReportingCfg
+	reportutils.ReportingCfg = reportutils.NewReportingConfig(nil)
+	t.Cleanup(func() {
+		libs.LibraryContext = prevLibsCtx
+		reportutils.ReportingCfg = prevReportingCfg
+	})
+
+	policy := &policiesv1beta1.GeneratingPolicy{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "policies.kyverno.io/v1beta1", Kind: "GeneratingPolicy"},
+		ObjectMeta: metav1.ObjectMeta{Name: updateStopsMatchingPolicyName},
+		Spec: policiesv1beta1.GeneratingPolicySpec{
+			EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+				SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+			},
+			MatchConstraints: &admissionregistrationv1.MatchResources{
+				ObjectSelector: &metav1.LabelSelector{
+					MatchLabels: map[string]string{"team": "true"},
+					MatchExpressions: []metav1.LabelSelectorRequirement{{
+						Key:      "tier",
+						Operator: metav1.LabelSelectorOpNotIn,
+						Values:   []string{"platinum"},
+					}},
+				},
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+					RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+						Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+						Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
+					},
+				}},
+			},
+			Generation: []policiesv1beta1.Generation{{
+				Expression: `generator.Apply(object.metadata.name, [{"apiVersion": dyn("v1"), "kind": dyn("ConfigMap"), "metadata": {"name": "standard-quota"}, "data": {"tier": "standard"}}])`,
+			}},
+		},
+	}
+
+	compiled, errs := gpolcompiler.NewCompiler().Compile(policy, nil)
+	require.Empty(t, errs)
+
+	const triggerUID = types.UID("ns-uid-1")
+	nsName := updateStopsMatchingNSName
+	oldTrigger := makeUnstructured("", "", "v1", "Namespace", nsName, "", triggerUID, map[string]string{
+		"team": "true",
+		"tier": "bronze",
+	})
+	newTrigger := makeUnstructured("", "", "v1", "Namespace", nsName, "", triggerUID, map[string]string{
+		"team": "true",
+		"tier": "platinum",
+	})
+	oldRaw, err := json.Marshal(oldTrigger.Object)
+	require.NoError(t, err)
+	newRaw, err := json.Marshal(newTrigger.Object)
+	require.NoError(t, err)
+
+	downstream := makeUnstructured("", "", "v1", "ConfigMap", "standard-quota", nsName, mirrorDownstreamU, map[string]string{
+		kyverno.LabelAppManagedBy:       kyverno.ValueKyvernoApp,
+		common.GeneratePolicyLabel:      policy.Name,
+		common.GeneratePolicyScopeLabel: common.GeneratePolicyScopeCluster,
+		common.GenerateTriggerUIDLabel:  string(triggerUID),
+	})
+
+	fake, err := dclient.NewFakeClient(runtime.NewScheme(), nil, newTrigger, downstream)
+	require.NoError(t, err)
+	fake.SetDiscovery(dclient.NewFakeDiscoveryClient(nil))
+
+	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Version: "v1"}})
+	mapper.Add(schema.GroupVersionKind{Version: "v1", Kind: "Namespace"}, meta.RESTScopeRoot)
+	mapper.Add(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}, meta.RESTScopeNamespace)
+	libsCtx, err := libs.NewContextProvider(fake, nil, nil, mapper, false)
+	require.NoError(t, err)
+
+	wm := &WatchManager{
+		log:        logging.WithName("test-watch-manager"),
+		client:     fake,
+		restMapper: mapper,
+		dynamicWatchers: map[schema.GroupVersionResource]*watcher{
+			configMapGVR: {
+				watcher: watch.NewFake(),
+				metadataCache: map[types.UID]Resource{
+					downstream.GetUID(): {
+						Name:      downstream.GetName(),
+						Namespace: downstream.GetNamespace(),
+						Labels:    downstream.GetLabels(),
+						Hash:      reportutils.CalculateResourceHash(*downstream),
+						Data:      downstream,
+						PolicyKey: policy.Name,
+					},
+				},
+			},
+		},
+		policyRefs: map[string][]schema.GroupVersionResource{policy.Name: {configMapGVR}},
+		refCount:   map[schema.GroupVersionResource]int{configMapGVR: 1},
+	}
+	nsResolver := func(name string) *corev1.Namespace {
+		return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}
+	}
+	statusControl := &recordingStatusControl{}
+	controller := &CELGenerateController{
+		client:        fake,
+		restMapper:    mapper,
+		context:       libsCtx,
+		engine:        gpolengine.NewEngine(nsResolver, matching.NewMatcher()),
+		provider:      &testProvider{policy: gpolengine.Policy{Policy: policy, CompiledPolicy: compiled}},
+		watchManager:  wm,
+		statusControl: statusControl,
+		eventGen:      testEventGen{},
+		log:           logging.WithName("test-gpol-controller"),
+	}
+
+	ur := &kyvernov2.UpdateRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "ur-objectselector-update"},
+		Spec: kyvernov2.UpdateRequestSpec{
+			Type:   kyvernov2.CELGenerate,
+			Policy: policy.Name,
+			Context: kyvernov2.UpdateRequestSpecContext{
+				AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+					Operation: admissionv1.Update,
+					AdmissionRequest: &admissionv1.AdmissionRequest{
+						Kind:      metav1.GroupVersionKind{Version: "v1", Kind: "Namespace"},
+						Resource:  metav1.GroupVersionResource{Version: "v1", Resource: "namespaces"},
+						Name:      nsName,
+						Operation: admissionv1.Update,
+						Object:    runtime.RawExtension{Raw: newRaw},
+						OldObject: runtime.RawExtension{Raw: oldRaw},
+					},
+				},
+			},
+			RuleContext: []kyvernov2.RuleContext{{
+				Rule:        policy.Name,
+				Synchronize: synchronize,
+				Trigger: kyverno.ResourceSpec{
+					APIVersion: "v1",
+					Kind:       "Namespace",
+					Name:       nsName,
+					UID:        triggerUID,
+				},
+			}},
+		},
+	}
+
+	return controller, fake, wm, statusControl, ur
 }
