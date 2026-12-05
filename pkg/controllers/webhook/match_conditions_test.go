@@ -1,12 +1,17 @@
 package webhook
 
 import (
+	"fmt"
+	"slices"
+	"strings"
 	"testing"
 
+	"github.com/google/cel-go/cel"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/config"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
@@ -166,6 +171,124 @@ func TestBuildWebhookRules_NamespaceObjectMatchConditionsNotOffloaded(t *testing
 			assert.Len(t, webhooks, 1)
 			assert.Equal(t, config.ValidatingPolicyWebhookName+"-fail-finegrained-check-ns-label", webhooks[0].Name)
 			assert.Equal(t, tt.expectedMatchConditions, webhooks[0].MatchConditions)
+		})
+	}
+}
+
+func conditionsWithExpressions(n int, expression func(int) string) []admissionregistrationv1.MatchCondition {
+	conditions := make([]admissionregistrationv1.MatchCondition, n)
+	for i := range conditions {
+		conditions[i] = admissionregistrationv1.MatchCondition{Name: fmt.Sprintf("condition-%d", i), Expression: expression(i)}
+	}
+	return conditions
+}
+
+func podConditions() func(int) string {
+	return func(i int) string { return fmt.Sprintf("object.metadata.name != 'skip-%d'", i) }
+}
+
+func TestFoldMatchConditionsBoundary(t *testing.T) {
+	t.Parallel()
+	for _, n := range []int{0, 1, maxMatchConditionsPerWebhook - 1, maxMatchConditionsPerWebhook} {
+		conditions := conditionsWithExpressions(n, podConditions())
+		folded, err := foldMatchConditions(conditions)
+		require.NoError(t, err)
+		assert.Equal(t, conditions, folded)
+	}
+	conditions := conditionsWithExpressions(maxMatchConditionsPerWebhook+1, podConditions())
+	folded, err := foldMatchConditions(conditions)
+	require.NoError(t, err)
+	require.Len(t, folded, maxMatchConditionsPerWebhook)
+	assert.Equal(t, "condition-0", folded[0].Name) // one pair, then singletons
+	assert.Equal(t, "condition-2", folded[1].Name)
+
+	// A deeper overflow grows the chunk size beyond a pair.
+	conditions = conditionsWithExpressions(190, podConditions())
+	folded, err = foldMatchConditions(conditions)
+	require.NoError(t, err)
+	require.Len(t, folded, maxMatchConditionsPerWebhook)
+	assert.Equal(t, "condition-3", folded[1].Name)
+}
+
+func TestFoldMatchConditionsKeepsBootstrapExclusion(t *testing.T) {
+	t.Parallel()
+	atLimit := append(conditionsWithExpressions(63, podConditions()), bootstrapExclusionMatchConditions(true)...)
+	folded, err := foldMatchConditions(atLimit)
+	require.NoError(t, err)
+	assert.Equal(t, atLimit, folded)
+
+	original := conditionsWithExpressions(66, podConditions())
+	original = append(original, bootstrapExclusionMatchConditions(true)...)
+	folded, err = foldMatchConditions(original)
+	require.NoError(t, err)
+	require.Len(t, folded, maxMatchConditionsPerWebhook)
+	last := folded[len(folded)-1]
+	assert.Equal(t, bootstrapExclusionMatchConditionName, last.Name)
+	assert.Equal(t, bootstrapExclusionExpression, last.Expression)
+	// The reserved slot removes exactly three pairs from the 67 conditions.
+	assert.Equal(t, "condition-2", folded[1].Name)
+	assert.Equal(t, "condition-4", folded[2].Name)
+	assert.Equal(t, "condition-6", folded[3].Name)
+	var expressions []string
+	for _, condition := range folded {
+		expressions = append(expressions, condition.Expression)
+	}
+	assert.Equal(t, 66, strings.Count(strings.Join(expressions, "\n"), "'skip-"))
+}
+
+func TestFoldMatchConditionsRejectsInvalidFold(t *testing.T) {
+	t.Parallel()
+	long := "object.metadata.name != '" + strings.Repeat("a", 51000) + "'"
+	original := conditionsWithExpressions(65, podConditions())
+	original[0].Expression, original[1].Expression = long, long
+	input := slices.Clone(original)
+	folded, err := foldMatchConditions(original)
+	require.Error(t, err)
+	assert.Nil(t, folded)
+	assert.Equal(t, input, original, "a failed fold must not modify the input")
+	assert.Contains(t, err.Error(), "expression code point size exceeds limit")
+}
+
+func TestFoldMatchConditionsSemantics(t *testing.T) {
+	t.Parallel()
+	env, err := cel.NewEnv(cel.Variable("object", cel.DynType))
+	require.NoError(t, err)
+	pod := map[string]any{"apiVersion": "v1", "kind": "Pod", "metadata": map[string]any{"name": "keep-pod"}}
+	deployment := map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": map[string]any{"name": "other"}}
+	podGuard := "!((object.apiVersion == 'v1' && object.kind =='Pod')) || (object.metadata.name != 'keep-pod') // pod"
+	deploymentGuard := "!((object.apiVersion == 'apps/v1' && object.kind =='Deployment')) || (object.metadata.name != 'keep-deployment') // deployment"
+	for _, tt := range []struct {
+		name    string
+		first   string
+		second  string
+		object  map[string]any
+		want    bool
+		wantErr bool
+	}{
+		{name: "guards with trailing comments narrow", first: podGuard, second: deploymentGuard, object: pod},
+		{name: "guards with trailing comments match", first: podGuard, second: deploymentGuard, object: deployment, want: true},
+		{name: "false then error", first: "false", second: "object.missing == 'a'", object: pod},
+		{name: "error then false", first: "object.missing == 'a'", second: "false", object: pod},
+		{name: "error propagates", first: "object.missing == 'a'", second: "true", object: pod, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			original := conditionsWithExpressions(maxMatchConditionsPerWebhook+1, podConditions())
+			original[0].Expression, original[1].Expression = tt.first, tt.second
+			folded, err := foldMatchConditions(original)
+			require.NoError(t, err)
+			require.Len(t, folded, maxMatchConditionsPerWebhook)
+			ast, iss := env.Compile(folded[0].Expression)
+			require.NoError(t, iss.Err())
+			program, err := env.Program(ast)
+			require.NoError(t, err)
+			value, _, err := program.Eval(map[string]any{"object": tt.object})
+			if tt.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, value.Value())
 		})
 	}
 }

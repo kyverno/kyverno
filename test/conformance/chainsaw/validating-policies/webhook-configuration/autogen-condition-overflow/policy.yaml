@@ -1,0 +1,39 @@
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: webhook-autogen-condition-overflow
+spec:
+  validationActions: [Deny]
+  autogen:
+    podControllers: {controllers: [deployments, cronjobs]}
+  matchConstraints:
+    resourceRules:
+    - {apiGroups: [""], apiVersions: [v1], operations: [CREATE, UPDATE], resources: ["pods"]}
+  # 22 Pod conditions rewritten once per autogen target give 22 x 3 = 66 webhook
+  # match conditions, above the API server limit of 64 per webhook.
+  matchConditions:
+  - {name: overflow-01, expression: "has(object.metadata.labels) && 'overflow-01' in object.metadata.labels"}
+  - {name: overflow-02, expression: "has(object.metadata.labels) && 'overflow-02' in object.metadata.labels"}
+  - {name: overflow-03, expression: "has(object.metadata.labels) && 'overflow-03' in object.metadata.labels"}
+  - {name: overflow-04, expression: "has(object.metadata.labels) && 'overflow-04' in object.metadata.labels"}
+  - {name: overflow-05, expression: "has(object.metadata.labels) && 'overflow-05' in object.metadata.labels"}
+  - {name: overflow-06, expression: "has(object.metadata.labels) && 'overflow-06' in object.metadata.labels"}
+  - {name: overflow-07, expression: "has(object.metadata.labels) && 'overflow-07' in object.metadata.labels"}
+  - {name: overflow-08, expression: "has(object.metadata.labels) && 'overflow-08' in object.metadata.labels"}
+  - {name: overflow-09, expression: "has(object.metadata.labels) && 'overflow-09' in object.metadata.labels"}
+  - {name: overflow-10, expression: "has(object.metadata.labels) && 'overflow-10' in object.metadata.labels"}
+  - {name: overflow-11, expression: "has(object.metadata.labels) && 'overflow-11' in object.metadata.labels"}
+  - {name: overflow-12, expression: "has(object.metadata.labels) && 'overflow-12' in object.metadata.labels"}
+  - {name: overflow-13, expression: "has(object.metadata.labels) && 'overflow-13' in object.metadata.labels"}
+  - {name: overflow-14, expression: "has(object.metadata.labels) && 'overflow-14' in object.metadata.labels"}
+  - {name: overflow-15, expression: "has(object.metadata.labels) && 'overflow-15' in object.metadata.labels"}
+  - {name: overflow-16, expression: "has(object.metadata.labels) && 'overflow-16' in object.metadata.labels"}
+  - {name: overflow-17, expression: "has(object.metadata.labels) && 'overflow-17' in object.metadata.labels"}
+  - {name: overflow-18, expression: "has(object.metadata.labels) && 'overflow-18' in object.metadata.labels"}
+  - {name: overflow-19, expression: "has(object.metadata.labels) && 'overflow-19' in object.metadata.labels"}
+  - {name: overflow-20, expression: "has(object.metadata.labels) && 'overflow-20' in object.metadata.labels"}
+  - {name: overflow-21, expression: "has(object.metadata.labels) && 'overflow-21' in object.metadata.labels"}
+  - {name: overflow-22, expression: "has(object.metadata.labels) && 'overflow-22' in object.metadata.labels"}
+  validations:
+  - expression: "false"
+    message: "all 22 overflow conditions matched: webhook-autogen-condition-overflow denies this resource"

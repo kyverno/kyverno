@@ -912,6 +912,14 @@ func (c *controller) buildResourceMutatingWebhookConfigurationWithPolicies(_ con
 	})
 
 	excludeBootstrapResourcesFromMutatingWebhooks(result.Webhooks, c.excludeBootstrapResources)
+	for i := range result.Webhooks {
+		conditions, err := foldMatchConditions(result.Webhooks[i].MatchConditions)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("failed to fold match conditions for webhook %s: %w", result.Webhooks[i].Name, err))
+			continue
+		}
+		result.Webhooks[i].MatchConditions = conditions
+	}
 
 	return result, policies, multierr.Combine(errs...)
 }
@@ -1043,6 +1051,14 @@ func (c *controller) buildResourceValidatingWebhookConfigurationWithPolicies(ctx
 	// Metadata protection is independent of policy selectors and applies the same
 	// configured bootstrap exclusion. Its association selector skips ordinary resources.
 	excludeBootstrapResourcesFromValidatingWebhooks(webhookConfig.Webhooks, c.excludeBootstrapResources)
+	for i := range webhookConfig.Webhooks {
+		conditions, err := foldMatchConditions(webhookConfig.Webhooks[i].MatchConditions)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("failed to fold match conditions for webhook %s: %w", webhookConfig.Webhooks[i].Name, err))
+			continue
+		}
+		webhookConfig.Webhooks[i].MatchConditions = conditions
+	}
 	if toggle.FromContext(ctx).ProtectGenerationLabels() {
 		webhookConfig.Webhooks = append(webhookConfig.Webhooks, c.buildGenerationLabelProtectionWebhook(ctx, caBundle))
 	}
