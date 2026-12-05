@@ -412,6 +412,30 @@ func TestCertRenewerKeyAlgorithmChangeUnpublishedCAWithoutServingSecret(t *testi
 	assert.True(t, validateCert(time.Now(), readState(t, changed).leaf, after.bundle[0]))
 }
 
+func TestCertRenewerKeyAlgorithmChangeRemovesExpiredPreviousCA(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	clientset, renewer := existingInstall(t, RSA, 365*day, 365*day)
+	changed := renewer(ECDSA, 15*day, CertRenewalInterval)
+	_, oldKey, _, err := changed.decodeCASecret(ctx)
+	require.NoError(t, err)
+	renew(t, changed)
+
+	// the CA behind the retained key expires while its replacement is still valid
+	_, caKey, certs, err := changed.decodeCASecret(ctx)
+	require.NoError(t, err)
+	require.Len(t, certs, 2)
+	_, expired, err := generateCA(oldKey, -time.Hour, RSA)
+	require.NoError(t, err)
+	require.NoError(t, changed.writeCASecret(ctx, caKey, expired, certs[1]))
+
+	require.NoError(t, changed.RenewCA(ctx))
+	secret, err := clientset.CoreV1().Secrets("kyverno").Get(ctx, "ca", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.NotContains(t, secret.Data, previousCAKey)
+	assert.Equal(t, []*x509.Certificate{certs[1]}, pemToCertificates(secret.Data[corev1.TLSCertKey]))
+}
+
 func TestCertRenewerKeyAlgorithmChangeUnmanagedSecrets(t *testing.T) {
 	t.Parallel()
 	tests := map[string][]string{"both": {"ca", "tls"}, "CA only": {"ca"}, "serving certificate only": {"tls"}}

@@ -15,7 +15,7 @@ the bundle they already hold.
 - `RenewTLS` keeps serving a certificate signed under a previous CA key until the newest CA is one renewal interval
   old and, for webhooks, every webhook configuration calling the server has it (`WebhookCAPublished`).
 - `migrateCAKey` retains the replaced key in the CA secret (`previousCA.key`). While the newest CA is not ready,
-  `RenewTLS` issues under that key whenever the serving certificate is due, missing or no longer verifies.
+  `RenewTLS` issues under that key whenever the serving certificate is due, missing or no longer verifies. `RenewCA` removes the key once its CA expires.
 - The metrics renewer uses `WithoutKeyMigration`: every replica runs it on the same secrets, so replicas with
   different settings would undo each other. Its CA keeps the stored key until the secrets are deleted.
 - If the serving certificate or its CA is too close to expiry to wait, it is renewed under the existing CA key first
