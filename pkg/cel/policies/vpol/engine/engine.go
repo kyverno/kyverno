@@ -10,6 +10,7 @@ import (
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/admissionpolicy"
+	celautogen "github.com/kyverno/kyverno/pkg/cel/autogen"
 	"github.com/kyverno/kyverno/pkg/cel/autogen/extract"
 	celcompiler "github.com/kyverno/kyverno/pkg/cel/compiler"
 	"github.com/kyverno/kyverno/pkg/cel/engine"
@@ -329,6 +330,24 @@ func exceptionVerdict(rules []engineapi.RuleResponse) trace.VerdictTrace {
 	return verdict
 }
 
+// isBuiltInController reports whether resource is a pod controller autogen has rewrite rules for.
+func isBuiltInController(resource schema.GroupVersionResource) bool {
+	config := celautogen.ConfigsMap[resource.Resource]
+	return config != nil && config.Target.Group == resource.Group
+}
+
+// keepWorkloadIdentity restores on the synthesized request what the rewritten rules of a built-in
+// controller see: the workload's kind, resource and name. Match conditions written against them
+// must not stop matching because an expression elsewhere moved the policy to extraction mode.
+func keepWorkloadIdentity(synthesized, workload *admissionv1.AdmissionRequest) {
+	if synthesized == nil || workload == nil {
+		return
+	}
+	synthesized.Kind, synthesized.RequestKind = workload.Kind, workload.RequestKind
+	synthesized.Resource, synthesized.RequestResource = workload.Resource, workload.RequestResource
+	synthesized.Name = workload.Name
+}
+
 // evaluateExtracted implements ExtractionMode: instead of evaluating
 // CompiledPolicy against the real admitted object (a custom workload CRD,
 // whose shape CompiledPolicy's Pod-targeted rule knows nothing about), it
@@ -390,6 +409,9 @@ func (e *engineImpl) evaluateExtracted(ctx context.Context, policy Policy, attr 
 		}
 		synthAttr := extract.SynthesizePodAttributes(newTpl, oldTpl, attr)
 		synthRequest := extract.SynthesizePodAdmissionRequest(request, synthAttr)
+		if policy.Aliased && isBuiltInController(attr.GetResource()) {
+			keepWorkloadIdentity(synthRequest, request)
+		}
 		// The policy evaluates the synthesized Pod, but its exceptions keep
 		// matching the workload, as they do for the built-in pod controllers.
 		tplCtx := celcompiler.WithExceptionTarget(ctx, extract.ExceptionTarget(newTpl, oldTpl, newObj, oldObj, workloadRequest))

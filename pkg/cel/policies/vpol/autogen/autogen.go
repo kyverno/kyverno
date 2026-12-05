@@ -47,7 +47,7 @@ func generateRuleForControllers(spec policiesv1beta1.ValidatingPolicySpec, confi
 	// The rewrite cannot follow an aliased object to the pod template, and the
 	// generated rule would silently pass. Extraction mode evaluates the policy as
 	// written against the workload's pod template instead.
-	aliased := slices.ContainsFunc(expressions(spec), autogen.ReadsAliasedObject)
+	aliased := Aliased(spec)
 	mapping := map[string][]policiesv1beta1.Target{}
 	for config := range configs {
 		if config := autogen.ResolveConfig(config); config != nil {
@@ -111,6 +111,12 @@ func generateRuleForControllers(spec policiesv1beta1.ValidatingPolicySpec, confi
 		}
 	}
 	return rules, nil
+}
+
+// Aliased reports whether spec reads object in a way that makes autogen use extraction mode for
+// every controller, including the built-in ones it would otherwise rewrite.
+func Aliased(spec policiesv1beta1.ValidatingPolicySpec) bool {
+	return slices.ContainsFunc(expressions(spec), autogen.ReadsAliasedObject)
 }
 
 // expressions returns the CEL expressions of spec that autogen rewrites.
