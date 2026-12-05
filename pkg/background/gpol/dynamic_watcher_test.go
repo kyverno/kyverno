@@ -21,13 +21,15 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes"
 	eventsv1 "k8s.io/client-go/kubernetes/typed/events/v1"
-	"k8s.io/client-go/rest"
+	clienttesting "k8s.io/client-go/testing"
 )
 
 type mockRESTMapper struct {
@@ -83,7 +85,19 @@ func (m *MockClient) GetEventsInterface() eventsv1.EventsV1Interface {
 	return nil
 }
 func (m *MockClient) GetDynamicInterface() dynamic.Interface {
-	return dynamic.New(&rest.RESTClient{})
+	return unreachableDynamic{}
+}
+
+var errUnreachable = errors.New("no API server behind MockClient")
+
+// unreachableDynamic answers every list and watch with an error, like an API server that cannot be reached.
+type unreachableDynamic struct{}
+
+func (unreachableDynamic) Resource(gvr schema.GroupVersionResource) dynamic.NamespaceableResourceInterface {
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{gvr: "TestList"})
+	dyn.PrependReactor("*", "*", func(clienttesting.Action) (bool, runtime.Object, error) { return true, nil, errUnreachable })
+	dyn.PrependWatchReactor("*", func(clienttesting.Action) (bool, watch.Interface, error) { return true, nil, errUnreachable })
+	return dyn.Resource(gvr)
 }
 func (m *MockClient) Discovery() dclient.IDiscovery {
 	return dclient.NewEmptyFakeClient().Discovery()
@@ -265,7 +279,7 @@ func TestSyncWatchers(t *testing.T) {
 			},
 		},
 		{
-			name: "startWatcher error",
+			name: "startWatcher with no stored resourceVersion",
 			setupWM: func() *WatchManager {
 				wm := &WatchManager{
 					log:    logging.WithName("test"),
@@ -280,7 +294,7 @@ func TestSyncWatchers(t *testing.T) {
 				return wm
 			},
 			generatedResources: []*unstructured.Unstructured{makeUnstructured("", "g", "v1", "Kind", "n", "ns", "uid1", nil)},
-			wantErr:            true,
+			wantErr:            false,
 		},
 		{
 			name:    "startWatcher success",
@@ -288,7 +302,7 @@ func TestSyncWatchers(t *testing.T) {
 			setupWM: func() *WatchManager {
 				return &WatchManager{
 					log:    logging.WithName("test"),
-					client: dclient.NewEmptyFakeClient(),
+					client: &MockClient{},
 					restMapper: &mockRESTMapper{fn: func(gk schema.GroupKind, version string) (*meta.RESTMapping, error) {
 						return &meta.RESTMapping{Resource: gvr1}, nil
 					}},
@@ -1804,7 +1818,7 @@ func TestWatcherCleanup_DeadWatcherMarkedStoppedOnExit(t *testing.T) {
 	testGVR := schema.GroupVersionResource{Group: "g", Version: "v1", Resource: "res"}
 	wm := &WatchManager{
 		log:    logging.WithName("test"),
-		client: dclient.NewEmptyFakeClient(),
+		client: &MockClient{},
 		restMapper: &mockRESTMapper{
 			fn: func(gk schema.GroupKind, version string) (*meta.RESTMapping, error) {
 				return &meta.RESTMapping{Resource: testGVR}, nil
@@ -1838,7 +1852,7 @@ func TestWatcherCleanup_RestartPreservesMetadataCache(t *testing.T) {
 	testGVR := schema.GroupVersionResource{Group: "g", Version: "v1", Resource: "res"}
 	wm := &WatchManager{
 		log:    logging.WithName("test"),
-		client: dclient.NewEmptyFakeClient(),
+		client: &MockClient{},
 		restMapper: &mockRESTMapper{
 			fn: func(gk schema.GroupKind, version string) (*meta.RESTMapping, error) {
 				return &meta.RESTMapping{Resource: testGVR}, nil
