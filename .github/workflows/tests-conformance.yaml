@@ -233,6 +233,34 @@ jobs:
           kyverno-configs: standard
           token: ${{ secrets.GITHUB_TOKEN }}
           tests-path: generate-validating-admission-policy
+          # pss-baseline runs in its own job below, on its own cluster.
+          chainsaw-exclude-tests: validatingpolicy/pss-baseline
+
+  generate-validating-admission-policy-pss-baseline:
+    # Dedicated runner for the PSS Baseline VAP suite (#18509): these
+    # policies are excluded from Kyverno's webhook rules once generated, so
+    # the suite must run on its own cluster instead of alongside the other
+    # generate-validating-admission-policy suites.
+    needs: kubernetes-matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        k8s-version: ${{ fromJSON(needs.kubernetes-matrix.outputs.versions) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release-sha || github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/tests/conformance/run
+        with:
+          k8s-version: ${{ matrix.k8s-version }}
+          node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
+          kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
+          kyverno-configs: standard
+          token: ${{ secrets.GITHUB_TOKEN }}
+          tests-path: generate-validating-admission-policy/validatingpolicy/pss-baseline
 
   generating-policies:
     needs: kubernetes-matrix

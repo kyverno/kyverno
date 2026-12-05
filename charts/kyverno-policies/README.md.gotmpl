@@ -54,6 +54,21 @@ An additional policy "require-non-root-groups" is included in an `other` group a
 
 For the latest version of these PSS policies, always refer to the kyverno/policies repo at https://github.com/kyverno/policies/tree/main/pod-security.
 
+## Native ValidatingAdmissionPolicies for PSS policies
+
+`disallow-privileged-containers`, `disallow-host-path`, and `disallow-host-namespaces`
+generate native Kubernetes ValidatingAdmissionPolicies (VAPs); once generated,
+native admission replaces Kyverno's admission webhook for these policies.
+For these three policies pod-controller autogen is disabled because the
+admissionpolicy generator skips VAP creation while pod autogen is on.
+This is an explicit VAP-only choice for these policies: Kyverno no longer evaluates
+workload controller objects (for example Deployments, StatefulSets, and CronJobs)
+against them. Native admission still enforces them on the Pods those controllers
+create, because the API server admits the Pod objects themselves, but Kyverno-side
+evaluation and background scans of the controller objects no longer flag these
+violations. The remaining PSS policies keep pod-controller autogen and are
+evaluated by Kyverno only.
+
 ## Select a Pod Security Admission version
 
 Kubernetes Pod Security Admission (PSA) versions its checks, and a namespace can pin a version with the `pod-security.kubernetes.io/enforce-version` label. The `podSecurityVersion` value does the same for the Pod Security Standards policies in this chart.

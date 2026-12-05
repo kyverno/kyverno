@@ -1,0 +1,50 @@
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: disallow-privileged-containers
+status:
+  conditionStatus:
+    (conditions[?type == 'WebhookConfigured']):
+    - message: Admission is enforced by the generated ValidatingAdmissionPolicy.
+      reason: Succeeded
+      status: "True"
+    (conditions[?type == 'RBACPermissionsGranted']):
+    - message: Policy is ready for reporting.
+      reason: Succeeded
+      status: "True"
+    ready: true
+  generated: true
+---
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: disallow-host-path
+status:
+  conditionStatus:
+    (conditions[?type == 'WebhookConfigured']):
+    - message: Admission is enforced by the generated ValidatingAdmissionPolicy.
+      reason: Succeeded
+      status: "True"
+    (conditions[?type == 'RBACPermissionsGranted']):
+    - message: Policy is ready for reporting.
+      reason: Succeeded
+      status: "True"
+    ready: true
+  generated: true
+---
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: disallow-host-namespaces
+status:
+  conditionStatus:
+    (conditions[?type == 'WebhookConfigured']):
+    - message: Admission is enforced by the generated ValidatingAdmissionPolicy.
+      reason: Succeeded
+      status: "True"
+    (conditions[?type == 'RBACPermissionsGranted']):
+    - message: Policy is ready for reporting.
+      reason: Succeeded
+      status: "True"
+    ready: true
+  generated: true
