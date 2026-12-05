@@ -186,8 +186,12 @@ func TestCertRenewerKeyAlgorithmChangeServingCertificateInsideRenewBefore(t *tes
 	t.Parallel()
 	_, renewer := existingInstall(t, RSA, 365*day, 10*day)
 
+	// the serving certificate is due while the new CA is too young, so it is renewed under the old one
 	before, after := renew(t, renewer(ECDSA, 15*day, CertRenewalInterval))
-	assertMigrated(t, before, after, ECDSA)
+	assert.Equal(t, ECDSA, after.caAlgorithm)
+	require.Len(t, after.bundle, 2)
+	assert.NotEqual(t, before.leaf.Raw, after.leaf.Raw)
+	assert.True(t, validateCert(time.Now(), after.leaf, before.bundle[0]))
 
 	_, after = renew(t, renewer(ECDSA, 15*day, elapsed))
 	assertMovedOver(t, after, ECDSA)
@@ -330,6 +334,8 @@ func TestWebhookCAPublishedByURL(t *testing.T) {
 		{server: "example.com", url: "https://example.com:443/validate"},
 		{server: "example.com:443", url: "https://EXAMPLE.com/validate"},
 		{server: "[2001:db8::1]:9443", url: "https://[2001:DB8:0::1]:9443/validate"},
+		{server: "example.com", url: "https://example.com:0443/validate"},
+		{server: "example.com:09443", url: "https://example.com:9443/validate"},
 		// other servers don't have to trust our CA
 		{server: "example.com:9443", url: "https://example.com:94430/validate", published: true},
 		{server: "example.com:9443", url: "https://example.com:9443.other.example", published: true},
@@ -354,35 +360,56 @@ func TestWebhookCAPublishedByURL(t *testing.T) {
 	}
 }
 
-func TestCertRenewerKeyAlgorithmChangeUnpublishedCAWithExpiringCertificate(t *testing.T) {
+// While the new CA is unpublished, clients only trust the old one, so every certificate issued has to come from it.
+func TestCertRenewerKeyAlgorithmChangeUnpublishedCA(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	_, renewer := existingInstall(t, RSA, 365*day, 40*time.Hour)
+	published := false
 	changed := renewer(ECDSA, 15*day, CertRenewalInterval).WithCAPublishedCheck(
-		func(context.Context, *x509.Certificate) (bool, error) { return false, nil })
-	// kept to issue an expired certificate below, as the migration replaces the stored key
+		func(context.Context, *x509.Certificate) (bool, error) { return published, nil })
 	_, oldKey, _, err := changed.decodeCASecret(ctx)
 	require.NoError(t, err)
 
+	// the serving certificate is due, so it is renewed early under the old CA
 	before, after := renew(t, changed)
-	assertMigrated(t, before, after, ECDSA)
+	oldCA := before.bundle[0]
+	assert.Equal(t, ECDSA, after.caAlgorithm)
+	require.Len(t, after.bundle, 2)
+	assert.NotEqual(t, before.leaf.Raw, after.leaf.Raw)
+	assert.True(t, validateCert(time.Now(), after.leaf, oldCA))
+
+	// old enough but unpublished, and the certificate is no longer due: nothing to do
 	ageNewestCA(t, changed, 49*time.Hour)
+	before, after = renew(t, changed)
+	assert.Equal(t, before, after)
 
-	// the certificate has more than an interval left: keep waiting for the CA to be published
-	require.NoError(t, changed.RenewTLS(ctx))
-	assert.Equal(t, before.leaf.Raw, readState(t, changed).leaf.Raw)
-
-	// less than an interval left, simulated by a longer interval: it is still valid, so keep it
-	changed.certRenewalInterval = 48 * time.Hour
-	require.NoError(t, changed.RenewTLS(ctx))
-	assert.Equal(t, before.leaf.Raw, readState(t, changed).leaf.Raw)
-
-	// expired: replace it even though the CA is still unpublished
-	key, expired, err := generateTLS("", before.bundle[0], oldKey, -time.Minute, "kyverno-svc", []string{"kyverno-svc.kyverno.svc"}, RSA)
+	// a certificate that stopped verifying is replaced under the old CA
+	key, expired, err := generateTLS("", oldCA, oldKey, -time.Minute, "kyverno-svc", []string{"kyverno-svc.kyverno.svc"}, RSA)
 	require.NoError(t, err)
 	require.NoError(t, changed.writeTLSSecret(ctx, key, expired))
 	require.NoError(t, changed.RenewTLS(ctx))
+	assert.True(t, validateCert(time.Now(), readState(t, changed).leaf, oldCA))
+
+	published = true
+	require.NoError(t, changed.RenewTLS(ctx))
 	assertMovedOver(t, readState(t, changed), ECDSA)
+}
+
+func TestCertRenewerKeyAlgorithmChangeUnpublishedCAWithoutServingSecret(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	clientset, renewer := existingInstall(t, RSA, 365*day, 365*day)
+	unpublished := func(context.Context, *x509.Certificate) (bool, error) { return false, nil }
+	// changed and changed back before publication: the CA behind the serving certificate is still the first one
+	renew(t, renewer(ECDSA, 15*day, CertRenewalInterval).WithCAPublishedCheck(unpublished))
+	changed := renewer(RSA, 15*day, CertRenewalInterval).WithCAPublishedCheck(unpublished)
+	_, after := renew(t, changed)
+	require.Len(t, after.bundle, 3)
+
+	require.NoError(t, clientset.CoreV1().Secrets("kyverno").Delete(ctx, "tls", metav1.DeleteOptions{}))
+	require.NoError(t, changed.RenewTLS(ctx))
+	assert.True(t, validateCert(time.Now(), readState(t, changed).leaf, after.bundle[0]))
 }
 
 func TestCertRenewerKeyAlgorithmChangeUnmanagedSecrets(t *testing.T) {

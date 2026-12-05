@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/kyverno/kyverno/pkg/logging"
@@ -98,9 +99,12 @@ func httpsAuthority(raw string) (string, bool) {
 	if ip := net.ParseIP(host); ip != nil {
 		host = ip.String()
 	}
-	port := u.Port()
-	if port == "" {
-		port = "443"
+	port := uint64(443)
+	if explicit := u.Port(); explicit != "" {
+		// compared as a number, as 0443 connects to the same port as 443
+		if port, err = strconv.ParseUint(explicit, 10, 16); err != nil {
+			return "", false
+		}
 	}
-	return net.JoinHostPort(host, port), true
+	return net.JoinHostPort(host, strconv.FormatUint(port, 10)), true
 }

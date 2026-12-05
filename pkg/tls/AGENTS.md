@@ -13,10 +13,9 @@ the bundle they already hold.
 - A new key is added only by `migrateCAKey`, next to the old CA, only when Kyverno manages both secrets, and only
   while the serving certificate stays verifiable for at least three renewal intervals.
 - `RenewTLS` keeps serving a certificate signed under a previous CA key until the newest CA is one renewal interval
-  old, even if the certificate is inside `renewBefore`. It then re-signs it.
-- For webhooks, age is not enough: `RenewTLS` also waits until every webhook configuration calling the server has
-  the new CA (`WebhookCAPublished`). It keeps the current certificate for as long as it is valid, and replaces it
-  once expired, published or not. A CA published after the last reconcile before expiry is picked up on the next one.
+  old and, for webhooks, every webhook configuration calling the server has it (`WebhookCAPublished`).
+- `migrateCAKey` retains the replaced key in the CA secret (`previousCA.key`). While the newest CA is not ready,
+  `RenewTLS` issues under that key whenever the serving certificate is due, missing or no longer verifies.
 - The metrics renewer uses `WithoutKeyMigration`: every replica runs it on the same secrets, so replicas with
   different settings would undo each other. Its CA keeps the stored key until the secrets are deleted.
 - If the serving certificate or its CA is too close to expiry to wait, it is renewed under the existing CA key first
