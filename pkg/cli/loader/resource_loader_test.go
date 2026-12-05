@@ -2,6 +2,8 @@ package loader
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -9,9 +11,11 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
 )
 
 func TestNewClusterLoader(t *testing.T) {
@@ -272,7 +276,9 @@ func TestClusterLoader_executeTasks(t *testing.T) {
 
 		// Asynchronously deliver result 0 at 40ms (< timeout) and result 1 at 90ms.
 		// Total duration (~90ms) exceeds initial timeout (80ms), verifying timer reset after result 0.
+		cl.workerPool.wg.Add(1)
 		go func() {
+			defer cl.workerPool.wg.Done()
 			time.Sleep(40 * time.Millisecond)
 			resChan <- LoadTaskResult{TaskID: "task-0"}
 			time.Sleep(50 * time.Millisecond)
@@ -384,6 +390,121 @@ func TestClusterLoader_executeTasks(t *testing.T) {
 		require.NoError(t, err)
 		assert.Len(t, results, 10)
 	})
+
+	t.Run("real worker pool cancels in-flight task on caller context cancellation", func(t *testing.T) {
+		logger := logrus.New()
+		wp := NewWorkerPool(WorkerPoolConfig{Workers: 1, QueueSize: 2, Logger: logger})
+		cl := &ClusterLoader{
+			logger:          logger,
+			workerPool:      wp,
+			resourceOptions: ResourceOptions{Timeout: 5 * time.Second},
+		}
+
+		started := make(chan struct{})
+		cancelled := make(chan struct{})
+		client := &observingBlockingClient{started: started, cancelled: cancelled}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			<-started
+			cancel()
+		}()
+
+		type res struct {
+			items []LoadTaskResult
+			err   error
+		}
+		done := make(chan res, 1)
+		go func() {
+			items, err := cl.executeTasks(ctx, []LoadTask{{ID: "task-0", Client: client}})
+			done <- res{items: items, err: err}
+		}()
+
+		select {
+		case r := <-done:
+			require.ErrorIs(t, r.err, context.Canceled)
+			assert.Nil(t, r.items)
+		case <-time.After(2 * time.Second):
+			t.Fatal("executeTasks hung after caller cancellation")
+		}
+
+		select {
+		case <-cancelled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("in-flight List did not observe cancellation")
+		}
+	})
+
+	for _, continueOnError := range []bool{false, true} {
+		name := fmt.Sprintf("real worker pool cancels in-flight task on timeout (ContinueOnError=%v)", continueOnError)
+		t.Run(name, func(t *testing.T) {
+			logger := logrus.New()
+			wp := NewWorkerPool(WorkerPoolConfig{Workers: 1, QueueSize: 2, Logger: logger})
+			cl := &ClusterLoader{
+				logger:     logger,
+				workerPool: wp,
+				resourceOptions: ResourceOptions{
+					Timeout:         50 * time.Millisecond,
+					ContinueOnError: continueOnError,
+				},
+			}
+
+			started := make(chan struct{})
+			cancelled := make(chan struct{})
+			client := &observingBlockingClient{started: started, cancelled: cancelled}
+
+			type res struct {
+				items []LoadTaskResult
+				err   error
+			}
+			done := make(chan res, 1)
+			go func() {
+				items, err := cl.executeTasks(context.Background(), []LoadTask{{ID: "task-0", Client: client}})
+				done <- res{items: items, err: err}
+			}()
+
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for worker List to start")
+			}
+
+			select {
+			case r := <-done:
+				if continueOnError {
+					require.NoError(t, r.err)
+					assert.Empty(t, r.items)
+				} else {
+					require.Error(t, r.err)
+					assert.Contains(t, r.err.Error(), "timeout waiting for task results")
+					assert.Nil(t, r.items)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("executeTasks hung after timeout")
+			}
+
+			select {
+			case <-cancelled:
+			case <-time.After(2 * time.Second):
+				t.Fatal("in-flight List did not observe cancellation on timeout")
+			}
+		})
+	}
+}
+
+type observingBlockingClient struct {
+	dynamic.ResourceInterface
+	started     chan struct{}
+	cancelled   chan struct{}
+	startedOnce sync.Once
+	cancelOnce  sync.Once
+}
+
+func (c *observingBlockingClient) List(ctx context.Context, _ metav1.ListOptions) (*unstructured.UnstructuredList, error) {
+	c.startedOnce.Do(func() { close(c.started) })
+	<-ctx.Done()
+	c.cancelOnce.Do(func() { close(c.cancelled) })
+	return nil, ctx.Err()
 }
 
 func TestClusterLoader_LoadResourcesOneShot(t *testing.T) {
