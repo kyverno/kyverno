@@ -1,0 +1,17 @@
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: disallow-host-network-aliased
+status:
+  autogen:
+    configs:
+      extract:
+        targets:
+        - group: batch
+          kind: CronJob
+          resource: cronjobs
+          version: v1
+        - group: apps
+          kind: Deployment
+          resource: deployments
+          version: v1
