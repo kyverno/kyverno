@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"testing"
 
+	kyvernov2beta1 "github.com/kyverno/kyverno/api/kyverno/v2beta1"
 	"github.com/kyverno/kyverno/pkg/event"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func TestNewErrorEvent(t *testing.T) {
@@ -43,5 +45,14 @@ func TestNewErrorEvent(t *testing.T) {
 
 	if generated_event.Type != corev1.EventTypeWarning {
 		t.Errorf("Expected Type to be %s, but got %s", corev1.EventTypeWarning, generated_event.Type)
+	}
+}
+
+func TestObjectReference(t *testing.T) {
+	// empty TypeMeta, as on lister objects
+	gce := &kyvernov2beta1.GlobalContextEntry{ObjectMeta: metav1.ObjectMeta{Name: "gce", UID: "uid-1"}}
+	ref := ObjectReference(gce)
+	if ref.Kind != "GlobalContextEntry" || ref.APIVersion != "kyverno.io/v2beta1" || ref.Name != "gce" || ref.UID != "uid-1" {
+		t.Errorf("unexpected reference %v", ref)
 	}
 }

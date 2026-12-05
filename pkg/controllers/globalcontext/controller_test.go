@@ -4,15 +4,23 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/go-logr/logr"
 	kyvernov2beta1 "github.com/kyverno/kyverno/api/kyverno/v2beta1"
 	kyvernov2beta1listers "github.com/kyverno/kyverno/pkg/client/listers/kyverno/v2beta1"
+	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	kconfig "github.com/kyverno/kyverno/pkg/config"
+	"github.com/kyverno/kyverno/pkg/engine/jmespath"
+	"github.com/kyverno/kyverno/pkg/event"
+	gctxstore "github.com/kyverno/kyverno/pkg/globalcontext/store"
 	"github.com/kyverno/kyverno/pkg/metrics"
 	"github.com/stretchr/testify/assert"
 	"go.opentelemetry.io/otel/metric"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 // observedCall captures one ObserveProjectionLanguage/ObserveJMESPathFunctionUsage invocation.
@@ -174,4 +182,87 @@ func TestReportProjectionMetrics_NilManager(t *testing.T) {
 		err := c.reportProjectionMetrics(context.Background(), nil)
 		assert.NoError(t, err)
 	})
+}
+
+type stubEntry struct{ stopped bool }
+
+func (s *stubEntry) Get(string) (any, error) { return nil, nil }
+func (s *stubEntry) Stop()                   { s.stopped = true }
+
+// A cached entry updated to an uncompilable projection must be evicted, not keep serving stale data.
+func TestReconcile_InvalidProjectionEvictsCachedEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		projection kyvernov2beta1.GlobalContextEntryProjection
+	}{
+		{name: "uncompilable CEL expression", projection: kyvernov2beta1.GlobalContextEntryProjection{Name: "count", Expression: "object["}},
+		{name: "unparsable JMESPath", projection: kyvernov2beta1.GlobalContextEntryProjection{Name: "count", JMESPath: "foo["}},
+		{name: "neither field set", projection: kyvernov2beta1.GlobalContextEntryProjection{Name: "count"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gce := &kyvernov2beta1.GlobalContextEntry{
+				ObjectMeta: metav1.ObjectMeta{Name: "cached"},
+				Spec: kyvernov2beta1.GlobalContextEntrySpec{
+					APICall:     &kyvernov2beta1.ExternalAPICall{RefreshInterval: &metav1.Duration{Duration: time.Minute}},
+					Projections: []kyvernov2beta1.GlobalContextEntryProjection{tc.projection},
+				},
+			}
+			old := &stubEntry{}
+			st := gctxstore.New(0)
+			assert.NoError(t, st.Set("cached", old))
+
+			dc, err := dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{})
+			assert.NoError(t, err)
+			c := &controller{
+				gceLister: &fakeGCELister{entries: []*kyvernov2beta1.GlobalContextEntry{gce}},
+				store:     st,
+				dclient:   dc,
+				eventGen:  event.NewFake(),
+				jp:        jmespath.New(kconfig.NewDefaultConfiguration(false)),
+			}
+			err = c.reconcile(context.Background(), logr.Discard(), "cached", "", "cached")
+
+			assert.ErrorIs(t, err, gctxstore.ErrInvalidProjection)
+			_, ok := st.Get("cached")
+			assert.False(t, ok, "stale entry must be removed")
+			assert.True(t, old.stopped)
+		})
+	}
+}
+
+type recordingEvents struct{ infos []event.Info }
+
+func (r *recordingEvents) Add(infos ...event.Info) { r.infos = append(r.infos, infos...) }
+
+// An entry that still uses jmesPath gets a DeprecatedFieldPresent Warning Event; a CEL-only entry does not.
+func TestReportDeprecations(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		projection kyvernov2beta1.GlobalContextEntryProjection
+		wantEvent  bool
+	}{
+		{name: "jmesPath", projection: kyvernov2beta1.GlobalContextEntryProjection{Name: "count", JMESPath: "items | length(@)"}, wantEvent: true},
+		{name: "expression", projection: kyvernov2beta1.GlobalContextEntryProjection{Name: "count", Expression: "object.items.size()"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// empty TypeMeta, as lister objects have
+			gce := &kyvernov2beta1.GlobalContextEntry{
+				ObjectMeta: metav1.ObjectMeta{Name: "gce"},
+				Spec:       kyvernov2beta1.GlobalContextEntrySpec{Projections: []kyvernov2beta1.GlobalContextEntryProjection{tc.projection}},
+			}
+			events := &recordingEvents{}
+			c := &controller{eventGen: events}
+			c.reportDeprecations(logr.Discard(), gce)
+			if !tc.wantEvent {
+				assert.Empty(t, events.infos)
+				return
+			}
+			assert.Len(t, events.infos, 1)
+			assert.Equal(t, event.DeprecatedFieldPresent, events.infos[0].Reason)
+			assert.Equal(t, "Warning", events.infos[0].Type)
+			assert.Equal(t, "GlobalContextEntry", events.infos[0].Regarding.Kind)
+			assert.Contains(t, events.infos[0].Message, "spec.projections[0].jmesPath is deprecated")
+			assert.Contains(t, events.infos[0].Message, "planned for removal in 1.22")
+		})
+	}
 }
