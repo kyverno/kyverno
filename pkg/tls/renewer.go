@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"maps"
+	"slices"
 	"time"
 
 	"github.com/kyverno/kyverno/api/kyverno"
@@ -157,7 +158,13 @@ func (c *certRenewer) RenewCA(ctx context.Context) error {
 	if secret != nil && secret.Type != corev1.SecretTypeTLS {
 		return c.client.Delete(ctx, secret.Name, metav1.DeleteOptions{})
 	}
-	certs = removeExpiredCertificates(now, certs...)
+	due := removeExpiredCertificates(now, certs...)
+	// the CA behind a retained key stays until it really expires: the serving certificate may still
+	// depend on it
+	if oldCA, _ := previousCA(secret, certs, time.Now()); oldCA != nil && !slices.Contains(due, oldCA) {
+		due = append([]*x509.Certificate{oldCA}, due...)
+	}
+	certs = due
 	// a due renewal keeps the existing key, so the new CA also verifies the current serving
 	// certificate. A different requested algorithm is applied afterwards by migrateCAKey
 	algorithm := c.keyAlgorithm

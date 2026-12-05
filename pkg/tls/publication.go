@@ -29,18 +29,19 @@ type mutatingWebhookLister interface {
 
 // WebhookCAPublished returns a CAPublishedFunc that is true once every webhook calling this server has
 // the CA in its bundle. Both forms are checked, as configurations of each can exist while an install
-// moves between them: references to the service, and URLs naming the service or, when set, server.
+// moves between them: references to the service, and URLs naming the service, on any port as for references, or, when set,
+// server.
 // mutating may be nil.
 func WebhookCAPublished(validating validatingWebhookLister, mutating mutatingWebhookLister, server, namespace, service string) CAPublishedFunc {
 	return func(ctx context.Context, ca *x509.Certificate) (bool, error) {
 		serviceHost := service + "." + namespace + ".svc"
-		authorities := sets.New(net.JoinHostPort(serviceHost, "443"), net.JoinHostPort(serviceHost+".cluster.local", "443"))
+		serviceHosts := sets.New(serviceHost, serviceHost+".cluster.local")
+		var authority string
 		if server != "" {
-			authority, ok := httpsAuthority("https://" + server)
-			if !ok {
+			var ok bool
+			if authority, ok = httpsAuthority("https://" + server); !ok {
 				return false, fmt.Errorf("invalid server address %q", server)
 			}
-			authorities.Insert(authority)
 		}
 		stale := func(configuration string, clientConfig admissionregistrationv1.WebhookClientConfig) bool {
 			if ref := clientConfig.Service; ref != nil {
@@ -51,7 +52,11 @@ func WebhookCAPublished(validating validatingWebhookLister, mutating mutatingWeb
 				if clientConfig.URL == nil {
 					return false
 				}
-				if got, ok := httpsAuthority(*clientConfig.URL); !ok || !authorities.Has(got) {
+				got, ok := httpsAuthority(*clientConfig.URL)
+				if !ok {
+					return false
+				}
+				if host, _, err := net.SplitHostPort(got); err != nil || got != authority && !serviceHosts.Has(host) {
 					return false
 				}
 			}

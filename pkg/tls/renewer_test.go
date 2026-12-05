@@ -340,6 +340,7 @@ func TestWebhookCAPublishedByURL(t *testing.T) {
 		{server: "example.com:9443", url: "https://kyverno-svc.kyverno.svc/validate"},
 		{server: "", url: "https://kyverno-svc.kyverno.svc:443/validate"},
 		{server: "", url: "https://kyverno-svc.kyverno.svc.cluster.local/validate"},
+		{server: "", url: "https://kyverno-svc.kyverno.svc:9443/validate"},
 		// other servers don't have to trust our CA
 		{server: "", url: "https://example.com/validate", published: true},
 		{server: "", url: "https://other-svc.kyverno.svc/validate", published: true},
@@ -482,6 +483,23 @@ func TestCertRenewerKeyAlgorithmChangeRemovesOtherExpiredCAs(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, secret.Data, previousCAKey)
 	assert.Equal(t, certs, pemToCertificates(secret.Data[corev1.TLSCertKey]))
+}
+
+// A due CA renewal must not drop the CA the clients still depend on while the new one is unpublished.
+func TestCertRenewerKeyAlgorithmChangeUnpublishedCADuringCARenewal(t *testing.T) {
+	t.Parallel()
+	_, renewer := existingInstall(t, RSA, 365*day, 365*day)
+	unpublished := func(context.Context, *x509.Certificate) (bool, error) { return false, nil }
+	_, migrated := renew(t, renewer(ECDSA, 15*day, CertRenewalInterval).WithCAPublishedCheck(unpublished))
+	oldCA := migrated.bundle[0]
+
+	// every CA is now inside the renewal window, while the old one is still valid
+	due := renewer(ECDSA, 400*day, CertRenewalInterval).WithCAPublishedCheck(unpublished)
+	_, after := renew(t, due)
+	require.Len(t, after.bundle, 2)
+	assert.Equal(t, oldCA.Raw, after.bundle[0].Raw)
+	assert.NotEqual(t, migrated.bundle[1].Raw, after.bundle[1].Raw)
+	assert.True(t, validateCert(time.Now(), after.leaf, oldCA))
 }
 
 func TestCertRenewerKeyAlgorithmChangeUnmanagedSecrets(t *testing.T) {
