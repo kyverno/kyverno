@@ -236,6 +236,8 @@ func newServiceTransport(policy *egressPolicy) *http.Transport {
 	var transport *http.Transport
 	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
 		transport = base.Clone()
+		transport.DialTLSContext = nil
+		transport.DialTLS = nil
 	} else {
 		transport = &http.Transport{ForceAttemptHTTP2: true}
 	}

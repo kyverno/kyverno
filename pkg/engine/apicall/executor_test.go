@@ -789,6 +789,7 @@ func Test_ExecuteServiceCall_CABundle_NegotiatesTLS13_AndIsolatesTLSConfig(t *te
 	poisoned := baseTransport.Clone()
 	poisoned.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	http.DefaultTransport = poisoned
+	resetSharedServiceHTTP()
 	t.Cleanup(func() {
 		http.DefaultTransport = origTransport
 		resetSharedServiceHTTP()
@@ -946,4 +947,105 @@ func Test_NewServiceTransport_NilTLSConfig_AndNonHTTPTransportFallback(t *testin
 	assert.Assert(t, trFallback.ForceAttemptHTTP2)
 	assert.Assert(t, trFallback.TLSClientConfig != nil)
 	assert.Equal(t, trFallback.TLSClientConfig.MinVersion, uint16(tls.VersionTLS13))
+}
+
+func Test_ExecuteServiceCall_DefaultTransportCustomTLSDialers_ClearedAndRequiresTLS13(t *testing.T) {
+	withEmptyEgressBlocklist(t)
+
+	versCh := make(chan uint16, 2)
+	srv13 := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil {
+			versCh <- r.TLS.Version
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv13.Close()
+
+	var gotHit12 atomic.Bool
+	srv12 := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		gotHit12.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv12.TLS = &tls.Config{MaxVersion: tls.VersionTLS12}
+	srv12.StartTLS()
+	defer srv12.Close()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(srv13.Certificate())
+	pool.AddCert(srv12.Certificate())
+
+	var dialTLSContextCalls atomic.Int32
+	var dialTLSCalls atomic.Int32
+	downgradeCfg := &tls.Config{
+		RootCAs:    pool,
+		MinVersion: tls.VersionTLS12,
+		MaxVersion: tls.VersionTLS12,
+	}
+
+	origTransport := http.DefaultTransport
+	baseTransport, ok := origTransport.(*http.Transport)
+	assert.Assert(t, ok)
+	poisoned := baseTransport.Clone()
+	poisoned.TLSClientConfig = &tls.Config{RootCAs: pool}
+	poisoned.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dialTLSContextCalls.Add(1)
+		d := &tls.Dialer{Config: downgradeCfg}
+		return d.DialContext(ctx, network, addr)
+	}
+	poisoned.DialTLS = func(network, addr string) (net.Conn, error) {
+		dialTLSCalls.Add(1)
+		return tls.Dial(network, addr, downgradeCfg)
+	}
+	http.DefaultTransport = poisoned
+	resetSharedServiceHTTP()
+	t.Cleanup(func() {
+		http.DefaultTransport = origTransport
+		resetSharedServiceHTTP()
+	})
+
+	// Cloned service transport clears both custom TLS dialer hooks without mutating DefaultTransport
+	tr := newServiceTransport(nil)
+	assert.Assert(t, tr.DialTLSContext == nil)
+	assert.Assert(t, tr.DialTLS == nil)
+	assert.Assert(t, poisoned.DialTLSContext != nil)
+	assert.Assert(t, poisoned.DialTLS != nil)
+
+	// Both system-CA and explicit CABundle calls ignore custom TLS dialers and reject TLS 1.2
+	_, err := testExecutor().Execute(context.Background(), getServiceCall(srv12.URL))
+	assert.ErrorContains(t, err, "protocol version")
+	assert.Assert(t, !gotHit12.Load())
+	assert.Equal(t, dialTLSContextCalls.Load(), int32(0))
+	assert.Equal(t, dialTLSCalls.Load(), int32(0))
+
+	_, err = testExecutor().Execute(context.Background(), getServiceCallWithCA(srv12.URL, caBundlePEM(t, srv12)))
+	assert.ErrorContains(t, err, "protocol version")
+	assert.Assert(t, !gotHit12.Load())
+	assert.Equal(t, dialTLSContextCalls.Load(), int32(0))
+	assert.Equal(t, dialTLSCalls.Load(), int32(0))
+
+	// TLS 1.3 endpoints still succeed without invoking custom TLS dialers
+	got, err := testExecutor().Execute(context.Background(), getServiceCall(srv13.URL))
+	assert.NilError(t, err)
+	assert.Assert(t, got != nil)
+	assert.Equal(t, <-versCh, uint16(tls.VersionTLS13))
+	assert.Equal(t, dialTLSContextCalls.Load(), int32(0))
+	assert.Equal(t, dialTLSCalls.Load(), int32(0))
+
+	gotCA, err := testExecutor().Execute(context.Background(), getServiceCallWithCA(srv13.URL, caBundlePEM(t, srv13)))
+	assert.NilError(t, err)
+	assert.Assert(t, gotCA != nil)
+	assert.Equal(t, <-versCh, uint16(tls.VersionTLS13))
+
+	// Deprecated DialTLS-only hook on DefaultTransport is also cleared
+	poisonedLegacy := baseTransport.Clone()
+	poisonedLegacy.TLSClientConfig = &tls.Config{RootCAs: pool}
+	poisonedLegacy.DialTLS = poisoned.DialTLS
+	http.DefaultTransport = poisonedLegacy
+	resetSharedServiceHTTP()
+
+	_, err = testExecutor().Execute(context.Background(), getServiceCall(srv12.URL))
+	assert.ErrorContains(t, err, "protocol version")
+	assert.Assert(t, !gotHit12.Load())
+	assert.Equal(t, dialTLSCalls.Load(), int32(0))
 }
