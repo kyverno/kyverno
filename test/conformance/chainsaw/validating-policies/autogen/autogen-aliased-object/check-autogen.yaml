@@ -7,11 +7,11 @@ status:
     configs:
       extract:
         targets:
-        - group: batch
-          kind: CronJob
-          resource: cronjobs
-          version: v1
         - group: apps
           kind: Deployment
           resource: deployments
+          version: v1
+        - group: batch
+          kind: CronJob
+          resource: cronjobs
           version: v1
