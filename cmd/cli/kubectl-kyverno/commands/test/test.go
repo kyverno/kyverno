@@ -74,6 +74,7 @@ type TestResponse struct {
 	Target             map[string][]engineapi.EngineResponse
 	SkippedPolicies    map[string]string
 	DeletingPolicies   map[string]struct{}
+	PayloadKeys        map[string]struct{}
 }
 
 func deletingPolicyKey(namespace, name string) string {
@@ -441,6 +442,7 @@ func runTest(ctx context.Context, out io.Writer, testCase test.TestCase, registr
 		Target:             map[string][]engineapi.EngineResponse{},
 		SkippedPolicies:    skippedPolicyNames,
 		DeletingPolicies:   map[string]struct{}{},
+		PayloadKeys:        map[string]struct{}{},
 	}
 	for _, policy := range results.DeletingPolicies {
 		testResponse.DeletingPolicies[deletingPolicyKey(policy.GetNamespace(), policy.GetName())] = struct{}{}
@@ -839,6 +841,7 @@ func runTest(ctx context.Context, out io.Writer, testCase test.TestCase, registr
 		}
 
 		testResponse.Trigger[jp.name] = append(testResponse.Trigger[jp.name], ers...)
+		testResponse.PayloadKeys[jp.name] = struct{}{}
 		engineResponses = append(engineResponses, ers...)
 	}
 
@@ -852,6 +855,7 @@ func runTest(ctx context.Context, out io.Writer, testCase test.TestCase, registr
 				return nil, fmt.Errorf("failed to apply policies on HTTP payload (%w)", err)
 			}
 			testResponse.Trigger[file] = append(testResponse.Trigger[file], ers...)
+			testResponse.PayloadKeys[file] = struct{}{}
 			engineResponses = append(engineResponses, ers...)
 		}
 	}
@@ -864,6 +868,7 @@ func runTest(ctx context.Context, out io.Writer, testCase test.TestCase, registr
 				return nil, fmt.Errorf("failed to apply policies on Envoy payload (%w)", err)
 			}
 			testResponse.Trigger[file] = append(testResponse.Trigger[file], ers...)
+			testResponse.PayloadKeys[file] = struct{}{}
 			engineResponses = append(engineResponses, ers...)
 		}
 	}

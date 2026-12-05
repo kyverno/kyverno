@@ -63,6 +63,9 @@ func Rule(name string) string {
 }
 
 func Resource(kind, namespace, name string) string {
+	if kind == "" && namespace == "" {
+		return color.BoldFgCyan.Sprint(name)
+	}
 	if strings.Contains(name, "/") {
 		parts := strings.Split(name, "/")
 		if len(parts) >= 2 {
@@ -71,7 +74,13 @@ func Resource(kind, namespace, name string) string {
 		}
 	}
 	if namespace == "" {
+		if kind == "" {
+			return color.BoldFgCyan.Sprint(name)
+		}
 		return color.BoldFgCyan.Sprint(kind) + "/" + color.BoldFgCyan.Sprint(name)
+	}
+	if kind == "" {
+		return color.BoldFgCyan.Sprint(namespace) + "/" + color.BoldFgCyan.Sprint(name)
 	}
 	return color.BoldFgCyan.Sprint(namespace) + "/" + color.BoldFgCyan.Sprint(kind) + "/" + color.BoldFgCyan.Sprint(name)
 }
