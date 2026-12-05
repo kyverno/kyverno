@@ -4,11 +4,10 @@ package kyvernopolicies_test
 //
 // These tests run `helm template` against this chart and assert the
 // ValidatingPolicies it renders. They are skipped when the helm binary is
-// not on PATH: the unit-test CI job (make test-unit) does not install helm,
-// helm is only installed for the chart-testing (ct lint) job, which renders
-// the chart but asserts nothing about the rendered values. To run them in
-// CI the unit-tests workflow would need helm installed; until then they run
-// wherever helm is available (for example a developer machine).
+// not on PATH, for local runs without helm. The unit-test CI job installs
+// helm (see .github/workflows/check-unit-tests.yaml), so they run in PR CI;
+// the chart-testing (ct lint) job renders the chart but asserts nothing
+// about the rendered values.
 
 import (
 	"os/exec"

@@ -57,9 +57,10 @@ For the latest version of these PSS policies, always refer to the kyverno/polici
 ## Native ValidatingAdmissionPolicies for PSS policies
 
 `disallow-privileged-containers`, `disallow-host-path`, and `disallow-host-namespaces`
-generate native Kubernetes ValidatingAdmissionPolicies (VAPs) in addition to being
-evaluated by Kyverno. For these three policies pod-controller autogen is disabled,
-because the admissionpolicy generator skips VAP creation while pod autogen is on.
+generate native Kubernetes ValidatingAdmissionPolicies (VAPs); once generated,
+native admission replaces Kyverno's admission webhook for these policies.
+For these three policies pod-controller autogen is disabled because the
+admissionpolicy generator skips VAP creation while pod autogen is on.
 This is an explicit VAP-only choice for these policies: Kyverno no longer evaluates
 workload controller objects (for example Deployments, StatefulSets, and CronJobs)
 against them. Native admission still enforces them on the Pods those controllers

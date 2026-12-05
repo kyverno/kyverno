@@ -335,6 +335,14 @@ func pssBaselineVpol(name, expression, message string) *policiesv1beta1.Validati
 	}
 }
 
+// isolatedViolatingPod is a Pod that violates exactly one clause of a
+// generated validation, so the test fails if that clause is dropped from the
+// generated CEL, even when the combined violating Pod still fails.
+type isolatedViolatingPod struct {
+	name string
+	pod  string
+}
+
 // TestHandleVAPGeneration_PSSBaselinePolicies verifies that the three PSS
 // Baseline policies in the first #18509 slice generate their native
 // ValidatingAdmissionPolicy and binding, using the exact CEL from the chart
@@ -344,19 +352,33 @@ func TestHandleVAPGeneration_PSSBaselinePolicies(t *testing.T) {
 		name       string
 		expression string
 		message    string
+		isolated   []isolatedViolatingPod
 	}{
 		{
-			name:       "disallow-privileged-containers",
+			name: "disallow-privileged-containers",
+			isolated: []isolatedViolatingPod{
+				{"privileged regular container only", privilegedContainerPodJSON},
+				{"privileged init container only", privilegedInitContainerPodJSON},
+				{"privileged ephemeral container only", privilegedEphemeralContainerPodJSON},
+			},
 			expression: `(!has(object.spec.containers) || object.spec.containers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || c.securityContext.privileged == false)) && (!has(object.spec.initContainers) || object.spec.initContainers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || c.securityContext.privileged == false)) && (!has(object.spec.ephemeralContainers) || object.spec.ephemeralContainers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || c.securityContext.privileged == false))`,
 			message:    "Privileged mode is disallowed. The fields spec.containers[*].securityContext.privileged and spec.initContainers[*].securityContext.privileged must be unset or set to `false`.",
 		},
 		{
+			// disallow-host-path has a single clause (no hostPath volume),
+			// so the combined violating Pod already isolates it; there is
+			// no sub-clause an isolated case could add.
 			name:       "disallow-host-path",
 			expression: `!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath))`,
 			message:    "HostPath volumes are forbidden. The field spec.volumes[*].hostPath must be unset.",
 		},
 		{
-			name:       "disallow-host-namespaces",
+			name: "disallow-host-namespaces",
+			isolated: []isolatedViolatingPod{
+				{"hostNetwork only", hostNetworkPodJSON},
+				{"hostPID only", hostPIDPodJSON},
+				{"hostIPC only", hostIPCPodJSON},
+			},
 			expression: `(!has(object.spec.hostPID) || object.spec.hostPID == false) && (!has(object.spec.hostIPC) || object.spec.hostIPC == false) && (!has(object.spec.hostNetwork) || object.spec.hostNetwork == false)`,
 			message:    "Sharing the host namespaces is disallowed. The fields spec.hostNetwork, spec.hostIPC, and spec.hostPID must be unset or set to `false`.",
 		},
@@ -378,6 +400,12 @@ func TestHandleVAPGeneration_PSSBaselinePolicies(t *testing.T) {
 			// compliant Pod must pass. Asserting only that the VAP exists
 			// would still pass if a generated validation became `true`.
 			require.Equal(t, []engineapi.RuleStatus{engineapi.RuleStatusFail}, evalGeneratedVAP(t, vap, binding, violatingPodJSON), "generated validation must deny a violating Pod")
+			// Each isolated Pod violates exactly one clause of the
+			// generated CEL, so dropping that clause fails the test even
+			// though the combined violating Pod above still fails.
+			for _, ip := range tt.isolated {
+				require.Equal(t, []engineapi.RuleStatus{engineapi.RuleStatusFail}, evalGeneratedVAP(t, vap, binding, ip.pod), "generated validation must deny %s", ip.name)
+			}
 			require.Equal(t, []engineapi.RuleStatus{engineapi.RuleStatusPass}, evalGeneratedVAP(t, vap, binding, compliantPodJSON), "generated validation must pass a compliant Pod")
 			updated, err := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, tt.name, metav1.GetOptions{})
 			require.NoError(t, err)
@@ -402,6 +430,102 @@ const violatingPodJSON = `{
       "securityContext": {"privileged": true}
     }],
     "volumes": [{"name": "v", "hostPath": {"path": "/"}}]
+  }
+}`
+
+// privilegedContainerPodJSON violates only the regular-containers clause
+// of disallow-privileged-containers: one privileged container, no
+// init or ephemeral containers, no hostPath volume, no host namespaces.
+const privilegedContainerPodJSON = `{
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {"name": "privileged-container-pod", "namespace": "default"},
+  "spec": {
+    "containers": [{
+      "name": "nginx",
+      "image": "nginx:latest",
+      "securityContext": {"privileged": true}
+    }]
+  }
+}`
+
+// privilegedInitContainerPodJSON violates only the initContainers clause
+// of disallow-privileged-containers.
+const privilegedInitContainerPodJSON = `{
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {"name": "privileged-init-container-pod", "namespace": "default"},
+  "spec": {
+    "initContainers": [{
+      "name": "init",
+      "image": "busybox:latest",
+      "securityContext": {"privileged": true}
+    }],
+    "containers": [{
+      "name": "nginx",
+      "image": "nginx:latest"
+    }]
+  }
+}`
+
+// privilegedEphemeralContainerPodJSON violates only the ephemeralContainers
+// clause of disallow-privileged-containers.
+const privilegedEphemeralContainerPodJSON = `{
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {"name": "privileged-ephemeral-container-pod", "namespace": "default"},
+  "spec": {
+    "ephemeralContainers": [{
+      "name": "debugger",
+      "image": "busybox:latest",
+      "securityContext": {"privileged": true}
+    }],
+    "containers": [{
+      "name": "nginx",
+      "image": "nginx:latest"
+    }]
+  }
+}`
+
+// hostNetworkPodJSON sets only hostNetwork of disallow-host-namespaces.
+const hostNetworkPodJSON = `{
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {"name": "host-network-pod", "namespace": "default"},
+  "spec": {
+    "hostNetwork": true,
+    "containers": [{
+      "name": "nginx",
+      "image": "nginx:latest"
+    }]
+  }
+}`
+
+// hostPIDPodJSON sets only hostPID of disallow-host-namespaces.
+const hostPIDPodJSON = `{
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {"name": "host-pid-pod", "namespace": "default"},
+  "spec": {
+    "hostPID": true,
+    "containers": [{
+      "name": "nginx",
+      "image": "nginx:latest"
+    }]
+  }
+}`
+
+// hostIPCPodJSON sets only hostIPC of disallow-host-namespaces.
+const hostIPCPodJSON = `{
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {"name": "host-ipc-pod", "namespace": "default"},
+  "spec": {
+    "hostIPC": true,
+    "containers": [{
+      "name": "nginx",
+      "image": "nginx:latest"
+    }]
   }
 }`
 

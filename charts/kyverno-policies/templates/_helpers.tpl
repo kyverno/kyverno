@@ -144,7 +144,10 @@ helm.sh/chart: {{ template "kyverno-policies.chart" . }}
      enforces them on the Pods those controllers create, because the API
      server admits the Pod objects themselves, but Kyverno-side evaluation
      and background scans of the controller objects no longer flag these
-     violations. Workload targets cannot be preserved alongside a VAP:
+     violations. Once the VAP is generated, native admission replaces
+     Kyverno's admission webhook for the policy (the webhook controller
+     filters generated policies out); it does not run in addition to it.
+     Workload targets cannot be preserved alongside a VAP:
      a ValidatingAdmissionPolicy built from the policy only carries the
      Pod-targeted CEL, and generating native policies per workload kind
      would need a new generator feature. */}}
