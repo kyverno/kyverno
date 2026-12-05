@@ -136,7 +136,18 @@ helm.sh/chart: {{ template "kyverno-policies.chart" . }}
 {{/* Enable native ValidatingAdmissionPolicy generation for a ValidatingPolicy
      and disable pod-controller autogen, which otherwise makes the
      admissionpolicy generator skip VAP creation (see
-     pkg/controllers/admissionpolicygenerator/generate-vap.go). */}}
+     pkg/controllers/admissionpolicygenerator/generate-vap.go).
+     This is an explicit VAP-only choice for the policies that use this
+     helper: with pod-controller autogen disabled, Kyverno no longer
+     evaluates workload controller objects (for example Deployments,
+     StatefulSets, and CronJobs) against them. Native admission still
+     enforces them on the Pods those controllers create, because the API
+     server admits the Pod objects themselves, but Kyverno-side evaluation
+     and background scans of the controller objects no longer flag these
+     violations. Workload targets cannot be preserved alongside a VAP:
+     a ValidatingAdmissionPolicy built from the policy only carries the
+     Pod-targeted CEL, and generating native policies per workload kind
+     would need a new generator feature. */}}
 {{- define "kyverno-policies.vpolAutogen" -}}
 autogen:
   podControllers:

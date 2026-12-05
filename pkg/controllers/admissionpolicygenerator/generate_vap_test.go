@@ -6,6 +6,7 @@ import (
 
 	"github.com/go-logr/logr"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	"github.com/kyverno/kyverno/pkg/admissionpolicy"
 	"github.com/kyverno/kyverno/pkg/auth/checker"
 	versionedfake "github.com/kyverno/kyverno/pkg/client/clientset/versioned/fake"
 	policiesv1beta1listers "github.com/kyverno/kyverno/pkg/client/listers/policies.kyverno.io/v1beta1"
@@ -13,6 +14,8 @@ import (
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	"github.com/kyverno/kyverno/pkg/event"
 	"github.com/kyverno/kyverno/pkg/toggle"
+	kubeutils "github.com/kyverno/kyverno/pkg/utils/kube"
+	utils "github.com/kyverno/kyverno/pkg/utils/restmapper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
@@ -366,13 +369,76 @@ func TestHandleVAPGeneration_PSSBaselinePolicies(t *testing.T) {
 
 			require.NoError(t, c.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(vpol)))
 
-			_, vapErr := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, "vpol-"+tt.name, metav1.GetOptions{})
-			assert.NoError(t, vapErr, "a ValidatingAdmissionPolicy is expected")
-			_, bindingErr := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, "vpol-"+tt.name+"-binding", metav1.GetOptions{})
-			assert.NoError(t, bindingErr, "a ValidatingAdmissionPolicyBinding is expected")
+			vap, vapErr := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, "vpol-"+tt.name, metav1.GetOptions{})
+			require.NoError(t, vapErr, "a ValidatingAdmissionPolicy is expected")
+			binding, bindingErr := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, "vpol-"+tt.name+"-binding", metav1.GetOptions{})
+			require.NoError(t, bindingErr, "a ValidatingAdmissionPolicyBinding is expected")
+			// The generated VAP itself must enforce the policy: evaluating
+			// its CEL against a violating Pod must fail and against a
+			// compliant Pod must pass. Asserting only that the VAP exists
+			// would still pass if a generated validation became `true`.
+			require.Equal(t, []engineapi.RuleStatus{engineapi.RuleStatusFail}, evalGeneratedVAP(t, vap, binding, violatingPodJSON), "generated validation must deny a violating Pod")
+			require.Equal(t, []engineapi.RuleStatus{engineapi.RuleStatusPass}, evalGeneratedVAP(t, vap, binding, compliantPodJSON), "generated validation must pass a compliant Pod")
 			updated, err := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, tt.name, metav1.GetOptions{})
 			require.NoError(t, err)
 			assert.True(t, updated.Status.Generated)
 		})
 	}
+}
+
+// violatingPodJSON violates all three PSS Baseline policies in the #18509
+// slice: a privileged container, a hostPath volume, and host namespaces.
+const violatingPodJSON = `{
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {"name": "violating-pod", "namespace": "default"},
+  "spec": {
+    "hostNetwork": true,
+    "hostPID": true,
+    "hostIPC": true,
+    "containers": [{
+      "name": "nginx",
+      "image": "nginx:latest",
+      "securityContext": {"privileged": true}
+    }],
+    "volumes": [{"name": "v", "hostPath": {"path": "/"}}]
+  }
+}`
+
+// compliantPodJSON violates none of the three PSS Baseline policies.
+const compliantPodJSON = `{
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {"name": "compliant-pod", "namespace": "default"},
+  "spec": {
+    "containers": [{
+      "name": "nginx",
+      "image": "nginx:latest"
+    }],
+    "volumes": [{"name": "v", "emptyDir": {}}]
+  }
+}`
+
+// evalGeneratedVAP evaluates the generated ValidatingAdmissionPolicy against
+// one Pod and returns the status of each generated rule, using the exported
+// admissionpolicy.Validate path, the same evaluation the API server
+// admission flow performs. The binding is passed so the evaluation sees the
+// generated validationActions, exactly as the API server would.
+func evalGeneratedVAP(t *testing.T, vap *admissionregistrationv1.ValidatingAdmissionPolicy, binding *admissionregistrationv1.ValidatingAdmissionPolicyBinding, podJSON string) []engineapi.RuleStatus {
+	t.Helper()
+	resource, err := kubeutils.BytesToUnstructured([]byte(podJSON))
+	require.NoError(t, err)
+	gvk := resource.GroupVersionKind()
+	restMapper, err := utils.GetRESTMapper(nil)
+	require.NoError(t, err)
+	mapping, err := restMapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+	require.NoError(t, err)
+	policyData := engineapi.NewValidatingAdmissionPolicyData(vap, *binding)
+	response, err := admissionpolicy.Validate(policyData, *resource, gvk, mapping.Resource, nil, nil, nil, true)
+	require.NoError(t, err)
+	statuses := make([]engineapi.RuleStatus, 0, len(response.PolicyResponse.Rules))
+	for _, rule := range response.PolicyResponse.Rules {
+		statuses = append(statuses, rule.Status())
+	}
+	return statuses
 }
