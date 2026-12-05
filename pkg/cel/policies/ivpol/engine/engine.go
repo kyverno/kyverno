@@ -637,15 +637,14 @@ func (e *engineImpl) evaluatePolicies(
 		return celcompiler.BuildRawRequestMap(request)
 	})
 	activationBuilder := newActivationBuilder(attr, request, namespace, requestMapFn, celcompiler.BuildRawRequestMap)
-	// Shared by every policy evaluated below, so required sees cross-policy evidence.
-	verifications := imageverify.NewImageVerificationResults()
 
 	type evaluation struct {
-		response  eval.ImageVerifyPolicyResponse
-		compiled  eval.CompiledPolicy
-		result    *eval.EvaluationResult
-		err       error
-		startTime time.Time
+		response      eval.ImageVerifyPolicyResponse
+		compiled      eval.CompiledPolicy
+		result        *eval.EvaluationResult
+		verifications *imageverify.ImageVerificationResults
+		err           error
+		startTime     time.Time
 	}
 
 	results := make([]evaluation, len(policies))
@@ -683,8 +682,9 @@ func (e *engineImpl) evaluatePolicies(
 				Actions:    ivpol.Actions,
 				Exceptions: ivpol.Exceptions,
 			},
-			compiled:  ivpol.CompiledPolicy,
-			startTime: time.Now(),
+			compiled:      ivpol.CompiledPolicy,
+			verifications: imageverify.NewImageVerificationResults(),
+			startTime:     time.Now(),
 		}
 
 		wg.Add(1)
@@ -713,11 +713,11 @@ func (e *engineImpl) evaluatePolicies(
 			ictx := imageContexts[i]
 
 			if ivpol.ExtractionMode {
-				evaluation.result, evaluation.err = e.evaluateExtractedIv(ctx, evaluation.compiled, ictx, e.ivCache, verifications, attr, request, namespace, libctx)
+				evaluation.result, evaluation.err = e.evaluateExtractedIv(ctx, evaluation.compiled, ictx, e.ivCache, evaluation.verifications, attr, request, namespace, libctx)
 			} else if aware, ok := evaluation.compiled.(eval.ActivationAwareCompiledPolicy); ok {
-				evaluation.result, evaluation.err = aware.EvaluateWithActivation(ctx, ictx, e.ivCache, verifications, attr, request, namespace, true, activationBuilder, requestMapFn, libctx)
+				evaluation.result, evaluation.err = aware.EvaluateWithActivation(ctx, ictx, e.ivCache, evaluation.verifications, attr, request, namespace, true, activationBuilder, requestMapFn, libctx)
 			} else {
-				evaluation.result, evaluation.err = evaluation.compiled.Evaluate(ctx, ictx, e.ivCache, verifications, attr, request, namespace, true, requestMapFn, libctx)
+				evaluation.result, evaluation.err = evaluation.compiled.Evaluate(ctx, ictx, e.ivCache, evaluation.verifications, attr, request, namespace, true, requestMapFn, libctx)
 			}
 		}(i)
 	}
@@ -726,7 +726,12 @@ func (e *engineImpl) evaluatePolicies(
 	// Process results sequentially so response ordering and map writes remain
 	// deterministic, and required enforcement happens only after every policy
 	// has contributed its verification evidence.
+	type passingVerification struct {
+		key          string
+		contribution imageverify.VerificationContribution
+	}
 	var pendingRequired []pendingRequiredCheck
+	var passing []passingVerification
 	for i, ivpol := range policies {
 		evaluation := results[i]
 		response := evaluation.response
@@ -795,11 +800,24 @@ func (e *engineImpl) evaluatePolicies(
 				response.Result = *engineapi.RuleError(ruleName, engineapi.ImageVerify, "error", result.Error, nil)
 			} else if result.Result {
 				response.Result = *engineapi.RulePass(ruleName, engineapi.ImageVerify, "success", result.AuditAnnotations)
+				ns := ivpol.Policy.GetNamespace()
+				enforcing := imageverify.IsEnforcingPolicy(ivpol.Actions, ivpol.Policy)
+				passing = append(passing, passingVerification{
+					key: key,
+					contribution: imageverify.VerificationContribution{
+						Namespace: ns,
+						Enforcing: enforcing,
+						Results:   evaluation.verifications,
+					},
+				})
 				pendingRequired = append(pendingRequired, pendingRequiredCheck{
 					key:              key,
 					name:             ruleName,
+					namespace:        ns,
+					enforcing:        enforcing,
 					compiled:         evaluation.compiled,
 					images:           result.MatchedImages,
+					verifications:    evaluation.verifications,
 					auditAnnotations: result.AuditAnnotations,
 					startTime:        startTime,
 				})
@@ -811,7 +829,15 @@ func (e *engineImpl) evaluatePolicies(
 		response.Result = response.Result.WithStats(engineapi.NewExecutionStats(startTime, time.Now()))
 		storeResponse(responses, key, response)
 	}
-	enforceRequired(pendingRequired, responses, verifications)
+	// Only policies whose final stored status is Pass (so an overlapping failing
+	// autogen variant cannot mask a failure) may contribute verification evidence.
+	contributions := make([]imageverify.VerificationContribution, 0, len(passing))
+	for _, p := range passing {
+		if resp, ok := responses[p.key]; ok && resp.Result.Status() == engineapi.RuleStatusPass {
+			contributions = append(contributions, p.contribution)
+		}
+	}
+	enforceRequired(pendingRequired, responses, contributions)
 	return responses, nil
 }
 
@@ -820,22 +846,26 @@ func (e *engineImpl) evaluatePolicies(
 type pendingRequiredCheck struct {
 	key              string
 	name             string
+	namespace        string
+	enforcing        bool
 	compiled         eval.CompiledPolicy
 	images           []string
+	verifications    *imageverify.ImageVerificationResults
 	auditAnnotations map[string]string
 	startTime        time.Time
 }
 
 // enforceRequired turns a policy that passed its validations into a failure when
-// one of the images it matched was never verified, by any policy in the request.
-func enforceRequired(checks []pendingRequiredCheck, responses map[string]eval.ImageVerifyPolicyResponse, verifications *imageverify.ImageVerificationResults) {
+// one of the images it matched was never verified by a passing policy in scope.
+func enforceRequired(checks []pendingRequiredCheck, responses map[string]eval.ImageVerifyPolicyResponse, contributions []imageverify.VerificationContribution) {
 	for _, check := range checks {
-		err := check.compiled.EnforceRequired(check.images, verifications)
-		if err == nil {
-			continue
-		}
 		response, ok := responses[check.key]
 		if !ok || isFailure(response) || response.Result.Status() == engineapi.RuleStatusSkip {
+			continue
+		}
+		visible := imageverify.VisibleVerifications(check.verifications, contributions, check.namespace, check.enforcing)
+		err := check.compiled.EnforceRequired(check.images, visible)
+		if err == nil {
 			continue
 		}
 		result := *engineapi.RuleFail(check.name, engineapi.ImageVerify, err.Error(), check.auditAnnotations)
