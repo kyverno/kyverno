@@ -221,15 +221,21 @@ func TestGetResourceAccordingToResourcePath_InvalidOrUnreachableURL(t *testing.T
 	}
 
 	t.Run("continue-on-error logs and skips failing url while preserving valid resources", func(t *testing.T) {
+		validDirB := filepath.Join(tmpDir, "valid-dir-b")
+		require.NoError(t, os.Mkdir(validDirB, 0o755))
+		cmB := "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-valid-b\n  namespace: default\n"
+		require.NoError(t, os.WriteFile(filepath.Join(validDirB, "cm-b.yaml"), []byte(cmB), 0o644))
+
 		var out bytes.Buffer
 		resources, err := GetResourceAccordingToResourcePath(
-			&out, nil, []string{validDir, notFoundServer.URL + "/missing.yaml"},
+			&out, nil, []string{validDir, notFoundServer.URL + "/missing.yaml", validDirB},
 			false, nil, nil, "", false, false, "",
 			loader.ResourceOptions{ContinueOnError: true}, false,
 		)
 		require.NoError(t, err)
-		require.Len(t, resources, 1)
+		require.Len(t, resources, 2)
 		assert.Equal(t, "cm-valid", resources[0].GetName())
+		assert.Equal(t, "cm-valid-b", resources[1].GetName())
 		assert.Contains(t, out.String(), "failed to load resources")
 	})
 }
