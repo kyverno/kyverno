@@ -1,0 +1,16 @@
+podSecurityStandard: restricted
+includeOtherPolicies:
+  - require-non-root-groups
+includeRestrictedPolicies:
+  - require-run-as-non-root-user
+podSecurityUserNamespaces: true
+validatingAdmissionPolicy: true
+validatingAdmissionPolicyByPolicy:
+  require-non-root-groups: false
+vpolExclude:
+  excludeNamespaces:
+    - kube-system
+  excludeSubjects:
+    - kind: ServiceAccount
+      namespace: kube-system
+      name: default
