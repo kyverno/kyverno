@@ -91,6 +91,7 @@ The project uses `make` extensively. Tools are auto-installed into `.tools/` on 
 | `make fmt` | Run `go fmt ./...` |
 | `make vet` | Run `go vet ./...` |
 | `make imports` | Fix imports with `goimports` |
+| `make precommit` | Fast checks (`gofmt -l`, `goimports -l`, `go vet`, `go mod tidy -diff`) on directly changed Go packages (`PRECOMMIT_LINT=1` adds `golangci-lint`) |
 | `make fmt-check` | Verify formatting (fails if diff is non-empty) |
 | `make imports-check` | Verify imports (fails if diff is non-empty) |
 | `make unused-package-check` | Run `go mod tidy` check |
@@ -102,7 +103,7 @@ Formatters enabled: `gci`, `gofmt`, `gofumpt`, `goimports`.
 **Pre-commit checklist (required for code changes):**
 
 - Run `make imports fmt` before committing.
-- Run `make imports-check fmt-check` and ensure both pass.
+- Run `make precommit` to verify formatting, imports, `go vet`, and `go mod tidy -diff` on changed Go packages in seconds (see [DEVELOPMENT.md](./DEVELOPMENT.md#pre-commit-checks) for an optional Git `pre-commit` hook).
 
 **Pre-PR checks (required before opening/updating a PR):**
 
@@ -249,7 +250,7 @@ Use this checklist before every push to avoid repeated CI failures:
    - Run `make verify-codegen` and ensure it exits cleanly with no git diff.
 
 3. **Run required pre-push checks**
-   - `make imports fmt`
+   - Run `make precommit` (or `make precommit PRECOMMIT_LINT=1` to also run `golangci-lint` on changed packages) before pushing.
    - `make imports-check fmt-check`
    - Relevant test targets for changed areas (unit/CLI/chainsaw as applicable).
 
