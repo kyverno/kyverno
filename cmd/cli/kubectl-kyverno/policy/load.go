@@ -184,6 +184,10 @@ var loaderDelegate = sync.OnceValues(func() (resourceloader.Loader, error) {
 	}
 	factory, err := resourceloader.New(openapiclient.NewComposite(
 		openapiclient.NewHardcodedBuiltins("1.32"),
+		// 1.32 has no MutatingAdmissionPolicy v1beta1 schema, and 1.35 has no
+		// ValidatingAdmissionPolicy v1beta1 schema. The composite takes each schema
+		// from the first client that has it, so 1.35 only adds what 1.32 lacks.
+		openapiclient.NewHardcodedBuiltins("1.35"),
 		openapiclient.NewLocalCRDFiles(crds),
 	))
 	return factory, err
@@ -235,9 +239,15 @@ func kubectlValidateLoader() loader {
 					}
 					continue
 				}
-				// skip non-Kubernetes YAMLs and invalid types
-				results.addError(path, err)
-				continue
+				// No bundled schema covers MutatingAdmissionPolicy v1 yet. Decode it without
+				// schema validation; the typed conversion below still rejects unknown fields.
+				if untypedNoSchema, ok := decodeWithoutSchema(gvk, document, err); ok {
+					untyped = untypedNoSchema
+				} else {
+					// skip non-Kubernetes YAMLs and invalid types
+					results.addError(path, err)
+					continue
+				}
 			}
 
 			// Process regular documents (non-List). A legacy-policy-block error always aborts
@@ -257,6 +267,27 @@ func kubectlValidateLoader() loader {
 		}
 		return results, pendingErr
 	}
+}
+
+// decodeWithoutSchema decodes a document whose kind the loader supports but for which no
+// bundled OpenAPI schema exists.
+func decodeWithoutSchema(gvk schema.GroupVersionKind, document []byte, loadErr error) (unstructured.Unstructured, bool) {
+	if gvk != mapV1 && gvk != mapBindingV1 {
+		return unstructured.Unstructured{}, false
+	}
+	// Only a missing schema qualifies; a schema that exists and rejects the document must not be bypassed.
+	if !strings.Contains(loadErr.Error(), "failed to retrieve validator") {
+		return unstructured.Unstructured{}, false
+	}
+	jsonData, err := yaml.YAMLToJSON(document)
+	if err != nil {
+		return unstructured.Unstructured{}, false
+	}
+	var untyped unstructured.Unstructured
+	if err := untyped.UnmarshalJSON(jsonData); err != nil || untyped.GroupVersionKind() != gvk {
+		return unstructured.Unstructured{}, false
+	}
+	return untyped, true
 }
 
 // handleListItems processes a v1.List object by extracting and processing its items

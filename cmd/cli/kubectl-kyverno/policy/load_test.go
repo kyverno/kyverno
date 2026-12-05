@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -693,4 +694,77 @@ spec:` + evaluation + `
 			}
 		})
 	}
+}
+
+func TestLoad_MutatingAdmissionPolicyVersions(t *testing.T) {
+	t.Parallel()
+	const manifest = `
+apiVersion: admissionregistration.k8s.io/%[1]s
+kind: MutatingAdmissionPolicy
+metadata:
+  name: add-label-%[1]s
+spec:
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE"]
+      resources: ["configmaps"]
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  mutations:
+  - patchType: ApplyConfiguration
+    applyConfiguration:
+      expression: >
+        Object{metadata: Object.metadata{labels: {"team": "a"}}}
+---
+apiVersion: admissionregistration.k8s.io/%[1]s
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: add-label-binding-%[1]s
+spec:
+  policyName: add-label-%[1]s
+`
+	for _, version := range []string{"v1alpha1", "v1beta1", "v1"} {
+		t.Run(version, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "map.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(fmt.Sprintf(manifest, version)), 0o600))
+
+			res, err := Load(nil, "", path)
+			require.NoError(t, err)
+			require.Len(t, res.MAPs, 1)
+			require.Len(t, res.MAPBindings, 1)
+			assert.Equal(t, "add-label-"+version, res.MAPs[0].GetName())
+			assert.Equal(t, "add-label-binding-"+version, res.MAPBindings[0].GetName())
+		})
+	}
+}
+
+func TestLoad_MutatingAdmissionPolicyV1UnknownField(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "map.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(`
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: add-label
+spec:
+  bogusField: true
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE"]
+      resources: ["configmaps"]
+  mutations:
+  - patchType: ApplyConfiguration
+    applyConfiguration:
+      expression: Object{}
+`), 0o600))
+
+	res, err := Load(nil, "", path)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "bogusField")
+	assert.Empty(t, res)
 }
