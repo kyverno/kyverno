@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/kyverno/kyverno/api/kyverno"
@@ -14,12 +15,14 @@ import (
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	reportutils "github.com/kyverno/kyverno/pkg/utils/report"
 	restmapperutils "github.com/kyverno/kyverno/pkg/utils/restmapper"
+	"golang.org/x/time/rate"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/tools/cache"
 	watchTools "k8s.io/client-go/tools/watch"
@@ -39,6 +42,10 @@ type Resource struct {
 }
 
 type WatchManager struct {
+	// Shared watches and source retries belong to the leader, not an individual UR.
+	ctx    context.Context //nolint:containedctx // Owns asynchronous watches/timers for one leadership term; UR contexts remain explicit.
+	cancel context.CancelFunc
+
 	// clients
 	client dclient.Interface
 
@@ -57,6 +64,14 @@ type WatchManager struct {
 	// pendingGenerates tracks, per policy/trigger, generate writes that are being
 	// applied but are not yet reflected in the metadata cache. See BeginGenerate.
 	pendingGenerates map[string]*pendingGenerate
+	// syncFailureCount tracks consecutive propagation failures per downstream UID,
+	// used to log escalating warnings so operators can diagnose persistent drift.
+	syncFailureCount map[types.UID]int
+	// sourceRetries coalesces transient source-to-downstream failures and
+	// re-reads the source before replaying. Nil disables scheduling in
+	// minimal test fixtures that do not own a manager lifecycle.
+	sourceRetries map[sourceSyncRetryKey]*sourceSyncRetry
+	retryLimiter  *rate.Limiter
 
 	log  logr.Logger
 	lock sync.Mutex
@@ -67,13 +82,39 @@ type watcher struct {
 	metadataCache map[types.UID]Resource
 }
 
+// sourceSyncRetryKey identifies a source in a particular watched GVR. Using
+// the source UID prevents replay onto a deleted-and-recreated object.
+type sourceSyncRetryKey struct {
+	gvr        schema.GroupVersionResource
+	apiVersion string
+	kind       string
+	namespace  string
+	name       string
+	uid        types.UID
+}
+
+type sourceSyncRetry struct {
+	watcher  *watcher
+	failures int
+	timer    *time.Timer
+}
+
 func NewWatchManager(log logr.Logger, client dclient.Interface) *WatchManager {
+	return NewWatchManagerWithContext(context.Background(), log, client)
+}
+
+// NewWatchManagerWithContext stops shared watches and retries when the owner ends.
+// Callers without a parent lifecycle must call StopWatchers themselves.
+func NewWatchManagerWithContext(parentCtx context.Context, log logr.Logger, client dclient.Interface) *WatchManager {
 	restMapper, err := restmapperutils.GetRESTMapper(client)
 	if err != nil || restMapper == nil {
 		log.Error(err, "failed to get RESTMapper, falling back to default mapper")
 		restMapper = meta.NewDefaultRESTMapper(nil)
 	}
-	return &WatchManager{
+	ctx, cancel := context.WithCancel(parentCtx)
+	wm := &WatchManager{
+		ctx:                  ctx,
+		cancel:               cancel,
 		log:                  log,
 		client:               client,
 		restMapper:           restMapper,
@@ -82,7 +123,19 @@ func NewWatchManager(log logr.Logger, client dclient.Interface) *WatchManager {
 		refCount:             map[schema.GroupVersionResource]int{},
 		pendingGenerates:     map[string]*pendingGenerate{},
 		unmappedAcknowledged: map[string]map[types.UID]Resource{},
+		syncFailureCount:     map[types.UID]int{},
+		sourceRetries:        map[sourceSyncRetryKey]*sourceSyncRetry{},
+		retryLimiter:         rate.NewLimiter(rate.Limit(5), 10),
 	}
+	context.AfterFunc(ctx, wm.StopWatchers)
+	return wm
+}
+
+func (wm *WatchManager) lifetimeContext() context.Context {
+	if wm.ctx != nil {
+		return wm.ctx
+	}
+	return context.Background() // minimal test fixtures without a lifecycle
 }
 
 // pendingGenerate is an open generate window for one policy/trigger pair.
@@ -110,6 +163,10 @@ func generateKey(policyName string, triggerUID types.UID) string {
 // function closes the window and reverts any edit skipped inside it. It is
 // ref-counted and safe to call more than once.
 func (wm *WatchManager) BeginGenerate(policyName string, triggerUID types.UID) func() {
+	return wm.BeginGenerateWithContext(wm.lifetimeContext(), policyName, triggerUID)
+}
+
+func (wm *WatchManager) BeginGenerateWithContext(ctx context.Context, policyName string, triggerUID types.UID) func() {
 	key := generateKey(policyName, triggerUID)
 	wm.lock.Lock()
 	if wm.pendingGenerates == nil {
@@ -140,7 +197,7 @@ func (wm *WatchManager) BeginGenerate(policyName string, triggerUID types.UID) f
 					continue
 				}
 				if cached, ok := watcher.metadataCache[uid]; ok && cached.Hash != "" && cached.Hash != reportutils.CalculateResourceHash(*s.obj) {
-					wm.revertDownstream(watcher, uid, s.obj)
+					wm.revertDownstreamWithContext(ctx, watcher, uid, s.obj)
 				}
 			}
 		})
@@ -154,19 +211,33 @@ func (wm *WatchManager) BeginGenerate(policyName string, triggerUID types.UID) f
 // A nil trigger matches all resources of the policy. useServerSideApply is the policy's
 // setting, recorded on each downstream for the writes sync makes to it later.
 func (wm *WatchManager) SyncWatchers(policyName string, trigger *kyverno.ResourceSpec, generatedResources []*unstructured.Unstructured, useServerSideApply bool) error {
-	return wm.registerWatchers(policyName, trigger, generatedResources, useServerSideApply, true)
+	return wm.SyncWatchersWithContext(wm.lifetimeContext(), policyName, trigger, generatedResources, useServerSideApply)
+}
+
+func (wm *WatchManager) SyncWatchersWithContext(ctx context.Context, policyName string, trigger *kyverno.ResourceSpec, generatedResources []*unstructured.Unstructured, useServerSideApply bool) error {
+	return wm.registerWatchers(ctx, policyName, trigger, generatedResources, useServerSideApply, true)
 }
 
 // AddWatchers tracks acknowledged partial writes without pruning resources
 // which may still be desired by later, unevaluated generation expressions.
 func (wm *WatchManager) AddWatchers(policyName string, trigger *kyverno.ResourceSpec, generatedResources []*unstructured.Unstructured, useServerSideApply bool) error {
-	return wm.registerWatchers(policyName, trigger, generatedResources, useServerSideApply, false)
+	return wm.AddWatchersWithContext(wm.lifetimeContext(), policyName, trigger, generatedResources, useServerSideApply)
 }
 
-func (wm *WatchManager) registerWatchers(policyName string, trigger *kyverno.ResourceSpec, generatedResources []*unstructured.Unstructured, useServerSideApply bool, reconcile bool) error {
+func (wm *WatchManager) AddWatchersWithContext(ctx context.Context, policyName string, trigger *kyverno.ResourceSpec, generatedResources []*unstructured.Unstructured, useServerSideApply bool) error {
+	return wm.registerWatchers(ctx, policyName, trigger, generatedResources, useServerSideApply, false)
+}
+
+func (wm *WatchManager) registerWatchers(ctx context.Context, policyName string, trigger *kyverno.ResourceSpec, generatedResources []*unstructured.Unstructured, useServerSideApply bool, reconcile bool) error {
 	wm.lock.Lock()
 	defer wm.lock.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := wm.lifetimeContext().Err(); err != nil {
+		return err
+	}
 	logger := wm.log
 	// Keep the original references separate from newly registered ones: only
 	// a full successful reconciliation may prune GVRs that are no longer desired.
@@ -226,6 +297,9 @@ func (wm *WatchManager) registerWatchers(policyName string, trigger *kyverno.Res
 			return fmt.Errorf("failed to map gvk to gvr %s (%v)", gvk, err)
 		}
 
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		gvr := mapping.Resource
 		logger.V(2).Info("processing generated resource", "gvr", gvr, "name", resource.GetName())
 		newGVRs[gvr] = true
@@ -307,7 +381,7 @@ func (wm *WatchManager) registerWatchers(policyName string, trigger *kyverno.Res
 				}
 
 				for _, uid := range uidsToDelete {
-					wm.deleteCachedDownstream(logger, oldWatcher, uid, oldWatcher.metadataCache[uid])
+					wm.deleteCachedDownstreamWithContext(ctx, logger, oldWatcher, uid, oldWatcher.metadataCache[uid])
 				}
 
 				// other triggers of this policy may still own resources of this GVR:
@@ -334,6 +408,7 @@ func (wm *WatchManager) registerWatchers(policyName string, trigger *kyverno.Res
 						oldWatcher.watcher.Stop()
 					}
 					delete(wm.dynamicWatchers, oldGVR)
+					wm.clearSourceRetriesForWatcher(oldGVR, oldWatcher)
 				}
 				delete(wm.refCount, oldGVR)
 			}
@@ -387,6 +462,10 @@ func (wm *WatchManager) GetDownstreams(policyName string) []*unstructured.Unstru
 // DeleteDownstreams deletes all downstream resources generated by a policy when the trigger resource is deleted.
 // It will not stop the watchers, but will delete the generated resources and remove them from the metadata cache.
 func (wm *WatchManager) DeleteDownstreams(policyName string, trigger *kyverno.ResourceSpec) {
+	wm.DeleteDownstreamsWithContext(wm.lifetimeContext(), policyName, trigger)
+}
+
+func (wm *WatchManager) DeleteDownstreamsWithContext(ctx context.Context, policyName string, trigger *kyverno.ResourceSpec) {
 	wm.lock.Lock()
 	defer wm.lock.Unlock()
 
@@ -394,7 +473,7 @@ func (wm *WatchManager) DeleteDownstreams(policyName string, trigger *kyverno.Re
 	logger.V(2).Info("deleting downstream resources for policy")
 
 	wm.walkDownstreams(policyName, trigger, func(watcher *watcher, uid types.UID, res Resource) {
-		wm.deleteCachedDownstream(logger, watcher, uid, res)
+		wm.deleteCachedDownstreamWithContext(ctx, logger, watcher, uid, res)
 	})
 
 	// REST discovery may fail after a successful downstream write. Such
@@ -410,7 +489,7 @@ func (wm *WatchManager) DeleteDownstreams(policyName string, trigger *kyverno.Re
 			}
 			// Mirror mapped trigger deletion: use the recorded UID to guard
 			// against deleting a same-name replacement in the API server.
-			if err := wm.deleteResourceWithUID(res, uid); err != nil && !apierrors.IsNotFound(err) {
+			if err := wm.deleteResourceWithContext(ctx, res, uid); err != nil && !apierrors.IsNotFound(err) {
 				logger.Error(err, "failed to delete unmapped downstream", "name", res.Name, "namespace", res.Namespace)
 				continue // keep this acknowledgement for a later retry
 			}
@@ -542,6 +621,10 @@ func (wm *WatchManager) walkDownstreams(policyName string, trigger *kyverno.Reso
 // with synchronization enabled, so that resources removed from the desired
 // set are cleaned up without deleting and recreating the ones still desired.
 func (wm *WatchManager) CleanupStaleDownstreams(policyName string, trigger *kyverno.ResourceSpec, desired []*unstructured.Unstructured) {
+	wm.CleanupStaleDownstreamsWithContext(wm.lifetimeContext(), policyName, trigger, desired)
+}
+
+func (wm *WatchManager) CleanupStaleDownstreamsWithContext(ctx context.Context, policyName string, trigger *kyverno.ResourceSpec, desired []*unstructured.Unstructured) {
 	wm.lock.Lock()
 	defer wm.lock.Unlock()
 
@@ -569,7 +652,7 @@ func (wm *WatchManager) CleanupStaleDownstreams(policyName string, trigger *kyve
 			}
 		}
 		for _, uid := range uidsToDelete {
-			wm.deleteCachedDownstream(logger, watcher, uid, watcher.metadataCache[uid])
+			wm.deleteCachedDownstreamWithContext(ctx, logger, watcher, uid, watcher.metadataCache[uid])
 		}
 	}
 }
@@ -616,19 +699,27 @@ func downstreamKey(gvk schema.GroupVersionKind, namespace, name string) string {
 // deleteResourceWithUID prevents a stale cache from deleting a replacement
 // with the same name. Kubernetes enforces the UID precondition atomically.
 func (wm *WatchManager) deleteResourceWithUID(res Resource, uid types.UID) error {
+	return wm.deleteResourceWithContext(wm.lifetimeContext(), res, uid)
+}
+
+func (wm *WatchManager) deleteResourceWithContext(ctx context.Context, res Resource, uid types.UID) error {
 	options := metav1.DeleteOptions{}
 	if uid != "" {
 		options.Preconditions = &metav1.Preconditions{UID: &uid}
 	}
-	return wm.client.DeleteResource(context.TODO(), res.Data.GetAPIVersion(), res.Data.GetKind(), res.Namespace, res.Name, false, options)
+	return wm.client.DeleteResource(ctx, res.Data.GetAPIVersion(), res.Data.GetKind(), res.Namespace, res.Name, false, options)
 }
 
 // deleteCachedDownstream deletes one generated object and drops its cache entry
 // when the delete succeeds or the object is already gone. Any other error keeps
 // the entry so a later pass can retry.
 func (wm *WatchManager) deleteCachedDownstream(logger logr.Logger, watcher *watcher, uid types.UID, res Resource) {
+	wm.deleteCachedDownstreamWithContext(wm.lifetimeContext(), logger, watcher, uid, res)
+}
+
+func (wm *WatchManager) deleteCachedDownstreamWithContext(ctx context.Context, logger logr.Logger, watcher *watcher, uid types.UID, res Resource) {
 	logger.V(4).Info("deleting downstream resource", "kind", res.Data.GetKind(), "name", res.Name, "namespace", res.Namespace)
-	err := wm.deleteResourceWithUID(res, uid)
+	err := wm.deleteResourceWithContext(ctx, res, uid)
 	if err != nil && !apierrors.IsNotFound(err) {
 		logger.Error(err, "failed to delete downstream resource", "name", res.Name, "namespace", res.Namespace)
 		return
@@ -639,6 +730,7 @@ func (wm *WatchManager) deleteCachedDownstream(logger logr.Logger, watcher *watc
 		logger.V(4).Info("downstream resource deleted", "name", res.Name, "namespace", res.Namespace)
 	}
 	delete(watcher.metadataCache, uid)
+	delete(wm.syncFailureCount, uid)
 }
 
 // namespaceMissing reports whether namespace has been deleted. A cluster scoped
@@ -647,7 +739,7 @@ func (wm *WatchManager) namespaceMissing(namespace string) bool {
 	if namespace == "" {
 		return false
 	}
-	_, err := wm.client.GetResource(context.TODO(), "v1", "Namespace", "", namespace)
+	_, err := wm.client.GetResource(wm.lifetimeContext(), "v1", "Namespace", "", namespace)
 	return apierrors.IsNotFound(err)
 }
 
@@ -706,8 +798,9 @@ func (wm *WatchManager) RemoveWatchersForPolicy(policyName string, deleteDownstr
 							}
 						}
 					}
-					// remove the resource from the metadata cache
+					// remove the resource and any obsolete retry diagnostics
 					delete(watcher.metadataCache, uid)
+					delete(wm.syncFailureCount, uid)
 				}
 			}
 
@@ -722,6 +815,7 @@ func (wm *WatchManager) RemoveWatchersForPolicy(policyName string, deleteDownstr
 						watcher.watcher.Stop()
 					}
 					delete(wm.dynamicWatchers, gvr)
+					wm.clearSourceRetriesForWatcher(gvr, watcher)
 				}
 				delete(wm.refCount, gvr)
 			}
@@ -735,6 +829,10 @@ func (wm *WatchManager) RemoveWatchersForPolicy(policyName string, deleteDownstr
 
 // StopWatchers stops all dynamic watchers and clears the internal state.
 func (wm *WatchManager) StopWatchers() {
+	// Cancel before taking the lock: event processing may hold it during an API call.
+	if wm.cancel != nil {
+		wm.cancel()
+	}
 	wm.lock.Lock()
 	defer wm.lock.Unlock()
 	for _, watcher := range wm.dynamicWatchers {
@@ -746,6 +844,13 @@ func (wm *WatchManager) StopWatchers() {
 	wm.policyRefs = map[string][]schema.GroupVersionResource{}
 	wm.refCount = map[schema.GroupVersionResource]int{}
 	wm.unmappedAcknowledged = map[string]map[types.UID]Resource{}
+	wm.syncFailureCount = map[types.UID]int{}
+	for _, retry := range wm.sourceRetries {
+		if retry.timer != nil {
+			retry.timer.Stop()
+		}
+	}
+	wm.sourceRetries = nil
 }
 
 func (wm *WatchManager) startWatcherWithCache(resource *unstructured.Unstructured, gvr schema.GroupVersionResource, metadataCache map[types.UID]Resource) (*watcher, error) {
@@ -765,15 +870,17 @@ func (wm *WatchManager) startWatcherWithCache(resource *unstructured.Unstructure
 	resourceVersion := resource.GetResourceVersion()
 	logger := wm.log.WithValues("resourceVersion", resourceVersion)
 	logger.V(2).Info("start watcher ...")
-	watchFunc := func(options metav1.ListOptions) (watch.Interface, error) {
+	watchFunc := func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
 		logger.V(3).Info("creating watcher...")
-		watch, err := wm.client.GetDynamicInterface().Resource(gvr).Watch(context.Background(), options)
+		watch, err := wm.client.GetDynamicInterface().Resource(gvr).Watch(ctx, options)
 		if err != nil {
 			logger.Error(err, "failed to watch")
 		}
 		return watch, err
 	}
-	watchInterface, err := watchTools.NewRetryWatcherWithContext(context.TODO(), resourceVersion, &cache.ListWatch{WatchFunc: watchFunc})
+	// RetryWatcher establishes the connection asynchronously and owns its cancellation.
+	// Shared watches outlive URs but end with the leader; Stop also cancels pending HTTP requests.
+	watchInterface, err := watchTools.NewRetryWatcherWithContext(wm.lifetimeContext(), resourceVersion, &cache.ListWatch{WatchFuncWithContext: watchFunc})
 	if err != nil {
 		logger.Error(err, "failed to create watcher")
 		return nil, err
@@ -813,11 +920,31 @@ func (wm *WatchManager) handleAdd(obj *unstructured.Unstructured, gvr schema.Gro
 }
 
 func (wm *WatchManager) handleUpdate(obj *unstructured.Unstructured, gvr schema.GroupVersionResource) {
+	ctx, cancel := context.WithTimeout(wm.lifetimeContext(), 30*time.Second)
+	defer cancel()
+	wm.handleUpdateWithContext(ctx, obj, gvr, nil)
+}
+
+// expectedRetry identifies a delayed replay. Validate it under the same lock as
+// propagation so a newer event or watcher replacement cannot be overwritten.
+func (wm *WatchManager) handleUpdateWithContext(ctx context.Context, obj *unstructured.Unstructured, gvr schema.GroupVersionResource, expectedRetry *sourceSyncRetry) {
 	wm.lock.Lock()
 	defer wm.lock.Unlock()
 
+	if ctx.Err() != nil {
+		// A retry may spend its budget waiting for the synchronization lock.
+		// Preserve the work rather than leaving an entry with no timer.
+		if expectedRetry != nil && wm.sourceRetries[sourceSyncKey(obj, gvr)] == expectedRetry && wm.dynamicWatchers[gvr] == expectedRetry.watcher {
+			wm.scheduleSourceSyncRetryKey(sourceSyncKey(obj, gvr))
+		}
+		return
+	}
+
 	wm.log.V(4).Info("Resource updated", "name", obj.GetName(), "namespace", obj.GetNamespace())
 	watcher, exists := wm.dynamicWatchers[gvr]
+	if expectedRetry != nil && (watcher != expectedRetry.watcher || wm.sourceRetries[sourceSyncKey(obj, gvr)] != expectedRetry) {
+		return
+	}
 	if exists {
 		uid := obj.GetUID()
 		// the metadata cache is used to track the generated resources.
@@ -826,6 +953,10 @@ func (wm *WatchManager) handleUpdate(obj *unstructured.Unstructured, gvr schema.
 		// - it is the source resource with sync disabled, and we do nothing.
 		// - it is the downstream resource with sync disabled, and we do nothing.
 		if _, ok := watcher.metadataCache[uid]; !ok {
+			if expectedRetry == nil {
+				// A fresh watch event supersedes any in-flight replay, even if this write fails.
+				wm.clearSourceSyncRetry(sourceSyncKey(obj, gvr))
+			}
 			source := obj.DeepCopy()
 			// clean up parameters that shouldn't be copied
 			source.SetUID("")
@@ -838,10 +969,14 @@ func (wm *WatchManager) handleUpdate(obj *unstructured.Unstructured, gvr schema.
 				common.GenerateSourceUIDLabel: string(uid),
 			}
 			selector := &metav1.LabelSelector{MatchLabels: sourceLabel}
-			downstreams, err := wm.client.ListResource(context.TODO(), obj.GetAPIVersion(), obj.GetKind(), "", selector)
+			downstreams, err := wm.client.ListResource(ctx, obj.GetAPIVersion(), obj.GetKind(), "", selector)
 			if err != nil {
 				wm.log.Error(err, "failed to list downstream resources")
+				wm.scheduleSourceSyncRetry(obj, gvr)
+				// A list failure does not return items; do not dereference nil.
+				return
 			}
+			anyFailed := false
 			for _, downstream := range downstreams.Items {
 				// if the downstream doesn't exist in the metadata cache, it means sync is disabled.
 				cached, exists := watcher.metadataCache[downstream.GetUID()]
@@ -861,10 +996,12 @@ func (wm *WatchManager) handleUpdate(obj *unstructured.Unstructured, gvr schema.
 				// has no resourceVersion, which used to leave every CRD downstream unsynced.
 				newResource.SetResourceVersion(downstream.GetResourceVersion())
 				newResource.SetOwnerReferences(downstreamOwnerReferences(obj, &downstream))
-				written, err := wm.propagateToDownstream(cached.ServerSideApply, &downstream, newResource)
+				written, err := wm.propagateToDownstreamWithContext(ctx, cached.ServerSideApply, &downstream, newResource)
 				if err != nil {
-					wm.log.Error(err, "failed to update downstream resource", "name", downstream.GetName(), "namespace", downstream.GetNamespace())
+					anyFailed = true
+					wm.trackSyncFailure(downstream.GetUID(), downstream.GetName(), downstream.GetNamespace(), err)
 				} else {
+					wm.clearSyncFailure(downstream.GetUID())
 					wm.log.V(4).Info("downstream resource updated", "name", downstream.GetName(), "namespace", downstream.GetNamespace())
 					hash := reportutils.CalculateResourceHash(*newResource)
 					if cached.ServerSideApply && written != nil {
@@ -884,6 +1021,11 @@ func (wm *WatchManager) handleUpdate(obj *unstructured.Unstructured, gvr schema.
 					}
 					wm.log.V(4).Info("resource metadata updated", "name", downstream.GetName(), "namespace", downstream.GetNamespace(), "hash", hash)
 				}
+			}
+			if anyFailed {
+				wm.scheduleSourceSyncRetry(obj, gvr)
+			} else {
+				wm.clearSourceSyncRetry(sourceSyncKey(obj, gvr))
 			}
 		} else {
 			// if the resource is already in the cache, then it is the downstream resource that has been updated and it is sync enabled.
@@ -905,16 +1047,178 @@ func (wm *WatchManager) handleUpdate(obj *unstructured.Unstructured, gvr schema.
 					wm.log.V(4).Info("downstream resource changed while its own generate write is in flight, skipping revert", "name", obj.GetName(), "namespace", obj.GetNamespace())
 					return
 				}
-				wm.revertDownstream(watcher, uid, obj)
+				wm.revertDownstreamWithContext(ctx, watcher, uid, obj)
 			}
 		}
 	}
 }
 
+// trackSyncFailure increments the consecutive failure count for a downstream UID
+// and logs at increasing severity so operators notice persistent drift. The caller
+// must hold wm.lock.
+func (wm *WatchManager) trackSyncFailure(uid types.UID, name, namespace string, err error) {
+	if wm.syncFailureCount == nil {
+		wm.syncFailureCount = map[types.UID]int{}
+	}
+	wm.syncFailureCount[uid]++
+	count := wm.syncFailureCount[uid]
+	if count <= 3 {
+		wm.log.Error(err, "failed to propagate source change to downstream resource",
+			"uid", uid, "name", name, "namespace", namespace, "consecutiveFailures", count)
+	} else {
+		// Escalate: persistent failure likely indicates a systemic issue
+		// (RBAC, quota, webhook blocking updates, etc.)
+		wm.log.Error(err, "PERSISTENT sync failure: downstream resource is drifted from source",
+			"uid", uid, "name", name, "namespace", namespace, "consecutiveFailures", count,
+			"hint", "check RBAC permissions, resource quotas, and validating webhooks that may block Kyverno's updates")
+	}
+}
+
+// clearSyncFailure resets the failure counter after a successful propagation. The
+// caller must hold wm.lock.
+func (wm *WatchManager) clearSyncFailure(uid types.UID) {
+	if wm.syncFailureCount == nil {
+		return
+	}
+	if prev, ok := wm.syncFailureCount[uid]; ok && prev > 0 {
+		wm.log.V(2).Info("downstream sync recovered after previous failures",
+			"uid", uid, "previousFailures", prev)
+	}
+	delete(wm.syncFailureCount, uid)
+}
+
+// sourceSyncKey records enough identity to re-fetch the latest persisted
+// source rather than replaying a potentially stale informer event.
+func sourceSyncKey(source *unstructured.Unstructured, gvr schema.GroupVersionResource) sourceSyncRetryKey {
+	return sourceSyncRetryKey{
+		gvr:        gvr,
+		apiVersion: source.GetAPIVersion(),
+		kind:       source.GetKind(),
+		namespace:  source.GetNamespace(),
+		name:       source.GetName(),
+		uid:        source.GetUID(),
+	}
+}
+
+// The following retry helpers must be called with wm.lock held, except for
+// retrySourceSync which acquires the lock itself.
+func (wm *WatchManager) clearSourceSyncRetry(key sourceSyncRetryKey) {
+	if retry := wm.sourceRetries[key]; retry != nil {
+		if retry.timer != nil {
+			retry.timer.Stop()
+		}
+		delete(wm.sourceRetries, key)
+	}
+}
+
+func (wm *WatchManager) clearSourceRetriesForWatcher(gvr schema.GroupVersionResource, stopped *watcher) {
+	for key, retry := range wm.sourceRetries {
+		if key.gvr == gvr && retry.watcher == stopped {
+			wm.clearSourceSyncRetry(key)
+		}
+	}
+}
+
+func (wm *WatchManager) scheduleSourceSyncRetry(source *unstructured.Unstructured, gvr schema.GroupVersionResource) {
+	wm.scheduleSourceSyncRetryKey(sourceSyncKey(source, gvr))
+}
+
+func (wm *WatchManager) scheduleSourceSyncRetryKey(key sourceSyncRetryKey) {
+	// Minimal test fixtures without a manager lifecycle do not schedule
+	// asynchronous writes. Production managers initialize this map.
+	if wm.lifetimeContext().Err() != nil || wm.sourceRetries == nil || key.uid == "" || key.name == "" {
+		return
+	}
+	active := wm.dynamicWatchers[key.gvr]
+	if active == nil {
+		return
+	}
+	retry := wm.sourceRetries[key]
+	if retry != nil && retry.timer != nil {
+		return // coalesce multiple downstream failures for the same source
+	}
+	if retry == nil || retry.watcher != active {
+		retry = &sourceSyncRetry{watcher: active}
+		wm.sourceRetries[key] = retry
+	}
+	retry.failures++
+	// 500ms, 1s, 2s, ..., 30s capped, with jitter.
+	shift := retry.failures - 1
+	if shift > 6 {
+		shift = 6
+	}
+	delay := (500 * time.Millisecond) * time.Duration(1<<uint(shift))
+	if delay > 30*time.Second {
+		delay = 30 * time.Second
+	}
+	delay = wait.Jitter(delay, 0.2)
+	if delay > 30*time.Second {
+		delay = 30 * time.Second
+	}
+	// Pace distinct failing sources as well as repeated attempts for one UID.
+	if wm.retryLimiter != nil {
+		if reservation := wm.retryLimiter.Reserve(); reservation.OK() && reservation.Delay() > delay {
+			delay = reservation.Delay()
+		}
+	}
+	retry.timer = time.AfterFunc(delay, func() { wm.retrySourceSync(key, retry) })
+}
+
+// retrySourceSync never holds the manager lock while fetching the live source;
+// its UID and watcher are re-checked before replay to avoid stale writes after
+// deletion, recreation, or policy/watcher teardown.
+func (wm *WatchManager) retrySourceSync(key sourceSyncRetryKey, expected *sourceSyncRetry) {
+	wm.lock.Lock()
+	if wm.lifetimeContext().Err() != nil || wm.sourceRetries[key] != expected || wm.dynamicWatchers[key.gvr] != expected.watcher {
+		if wm.sourceRetries[key] == expected {
+			wm.clearSourceSyncRetry(key)
+		}
+		wm.lock.Unlock()
+		return
+	}
+	expected.timer = nil
+	wm.lock.Unlock()
+
+	ctx, cancel := context.WithTimeout(wm.lifetimeContext(), 30*time.Second)
+	defer cancel()
+	live, err := wm.client.GetResource(ctx, key.apiVersion, key.kind, key.namespace, key.name)
+
+	wm.lock.Lock()
+	if wm.sourceRetries[key] != expected || wm.dynamicWatchers[key.gvr] != expected.watcher {
+		wm.lock.Unlock()
+		return
+	}
+	if apierrors.IsNotFound(err) || (err == nil && live != nil && live.GetUID() != key.uid) {
+		wm.clearSourceSyncRetry(key)
+		wm.lock.Unlock()
+		return
+	}
+	if err != nil || live == nil {
+		if err == nil {
+			err = errors.New("live source lookup returned no resource")
+		}
+		wm.log.Error(err, "failed to refetch source for downstream sync retry",
+			"kind", key.kind, "name", key.name, "namespace", key.namespace)
+		wm.scheduleSourceSyncRetryKey(key)
+		wm.lock.Unlock()
+		return
+	}
+	wm.lock.Unlock()
+
+	// handleUpdate will reschedule this source if any write still fails, or
+	// clear its retry state after all downstreams are synchronized.
+	wm.handleUpdateWithContext(ctx, live, key.gvr, expected)
+}
+
 // revertDownstream restores the cached desired state of a downstream. The caller
 // must hold wm.lock.
-func (wm *WatchManager) revertDownstream(watcher *watcher, uid types.UID, obj *unstructured.Unstructured) {
-	wm.log.V(4).Info("downstream resource updated by user, reverting changes", "name", obj.GetName(), "namespace", obj.GetNamespace())
+
+func (wm *WatchManager) revertDownstreamWithContext(ctx context.Context, watcher *watcher, uid types.UID, obj *unstructured.Unstructured) {
+	cachedLabels := watcher.metadataCache[uid].Labels
+	policyName := cachedLabels[common.GeneratePolicyLabel]
+	wm.log.V(3).Info("downstream resource modified externally, reverting to policy-defined state",
+		"name", obj.GetName(), "namespace", obj.GetNamespace(),
+		"policy", policyName, "triggerUID", cachedLabels[common.GenerateTriggerUIDLabel])
 	cached := watcher.metadataCache[uid]
 	var err error
 	if cached.ServerSideApply {
@@ -923,7 +1227,7 @@ func (wm *WatchManager) revertDownstream(watcher *watcher, uid types.UID, obj *u
 		// is not written, so sync does not fight a controller that keeps its own metadata
 		// on the downstream, like the annotation Crossplane keeps on a Usage.
 		var applied *unstructured.Unstructured
-		if applied, err = wm.applyDownstream(appliedConfiguration(cached.Data, obj)); err == nil && applied != nil {
+		if applied, err = wm.applyDownstreamWithContext(ctx, appliedConfiguration(cached.Data, obj)); err == nil && applied != nil {
 			// Track the object as the apply left it, with what other managers own still on it,
 			// so their next update is not taken for drift again. The desired content stays as
 			// the policy generated it.
@@ -947,7 +1251,7 @@ func (wm *WatchManager) revertDownstream(watcher *watcher, uid types.UID, obj *u
 		// set them, such as the finalizer Crossplane adds to a Usage, so keep the live ones.
 		downstream.SetFinalizers(obj.GetFinalizers())
 		downstream.SetOwnerReferences(obj.GetOwnerReferences())
-		_, err = wm.client.UpdateResource(context.TODO(), downstream.GetAPIVersion(), downstream.GetKind(), downstream.GetNamespace(), downstream, false)
+		_, err = wm.client.UpdateResource(ctx, downstream.GetAPIVersion(), downstream.GetKind(), downstream.GetNamespace(), downstream, false)
 	}
 	if err != nil {
 		wm.log.Error(err, "failed to revert downstream resource", "name", obj.GetName(), "namespace", obj.GetNamespace())
@@ -982,9 +1286,10 @@ func downstreamOwnerReferences(source, downstream *unstructured.Unstructured) []
 // only the ones Kyverno applied, along with the owner references and finalizers Kyverno applied
 // before, since leaving those out of the apply would remove them. Otherwise the downstream is
 // replaced with an update.
-func (wm *WatchManager) propagateToDownstream(serverSideApply bool, downstream, newResource *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+
+func (wm *WatchManager) propagateToDownstreamWithContext(ctx context.Context, serverSideApply bool, downstream, newResource *unstructured.Unstructured) (*unstructured.Unstructured, error) {
 	if !serverSideApply {
-		return wm.client.UpdateResource(context.TODO(), newResource.GetAPIVersion(), newResource.GetKind(), newResource.GetNamespace(), newResource, false)
+		return wm.client.UpdateResource(ctx, newResource.GetAPIVersion(), newResource.GetKind(), newResource.GetNamespace(), newResource, false)
 	}
 	cfg := applyConfiguration(newResource)
 	if applied, ok := appliedByGenerate(downstream); ok {
@@ -994,12 +1299,16 @@ func (wm *WatchManager) propagateToDownstream(serverSideApply bool, downstream, 
 	} else {
 		cfg.SetLabels(generateLabels(cfg.GetLabels()))
 	}
-	return wm.applyDownstream(cfg)
+	return wm.applyDownstreamWithContext(ctx, cfg)
 }
 
 // applyDownstream server-side applies cfg as the field manager generate uses.
 func (wm *WatchManager) applyDownstream(cfg *unstructured.Unstructured) (*unstructured.Unstructured, error) {
-	return wm.client.ApplyResource(context.TODO(), cfg.GetAPIVersion(), cfg.GetKind(), cfg.GetNamespace(), cfg.GetName(), cfg, false, "generate")
+	return wm.applyDownstreamWithContext(wm.lifetimeContext(), cfg)
+}
+
+func (wm *WatchManager) applyDownstreamWithContext(ctx context.Context, cfg *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	return wm.client.ApplyResource(ctx, cfg.GetAPIVersion(), cfg.GetKind(), cfg.GetNamespace(), cfg.GetName(), cfg, false, "generate")
 }
 
 // applyConfiguration returns the content of a generated object to apply: its name, namespace,
@@ -1168,6 +1477,9 @@ func onlyKeys(m map[string]string, keep map[string]bool) map[string]string {
 func (wm *WatchManager) handleDelete(obj *unstructured.Unstructured, gvr schema.GroupVersionResource) {
 	wm.lock.Lock()
 	defer wm.lock.Unlock()
+	if wm.lifetimeContext().Err() != nil {
+		return
+	}
 
 	wm.log.V(4).Info("Resource deleted", "name", obj.GetName(), "namespace", obj.GetNamespace())
 	watcher, exists := wm.dynamicWatchers[gvr]
@@ -1177,13 +1489,14 @@ func (wm *WatchManager) handleDelete(obj *unstructured.Unstructured, gvr schema.
 		managedBy := labels[kyverno.LabelAppManagedBy] == kyverno.ValueKyvernoApp
 		// the source resource is deleted, we need to clean up the downstream resources.
 		if !managedBy {
+			wm.clearSourceSyncRetry(sourceSyncKey(obj, gvr))
 			wm.log.V(4).Info("source resource deleted, removing downstreams", "name", obj.GetName(), "namespace", obj.GetNamespace())
 			// fetch downstreams that have the source UID label.
 			sourceLabel := map[string]string{
 				common.GenerateSourceUIDLabel: string(uid),
 			}
 			selector := &metav1.LabelSelector{MatchLabels: sourceLabel}
-			downstreams, err := wm.client.ListResource(context.TODO(), obj.GetAPIVersion(), obj.GetKind(), "", selector)
+			downstreams, err := wm.client.ListResource(wm.lifetimeContext(), obj.GetAPIVersion(), obj.GetKind(), "", selector)
 			if err != nil {
 				wm.log.Error(err, "failed to list downstream resources")
 			} else {
@@ -1202,6 +1515,7 @@ func (wm *WatchManager) handleDelete(obj *unstructured.Unstructured, gvr schema.
 				// we need to revert it back unless it has been invalidated by the policy update.
 				if resource.Hash == "" {
 					delete(watcher.metadataCache, uid)
+					delete(wm.syncFailureCount, uid)
 					return
 				}
 				var created *unstructured.Unstructured
@@ -1218,13 +1532,14 @@ func (wm *WatchManager) handleDelete(obj *unstructured.Unstructured, gvr schema.
 					downstream.SetCreationTimestamp(metav1.Time{})
 					downstream.SetManagedFields(nil)
 					downstream.SetResourceVersion("")
-					created, err = wm.client.CreateResource(context.TODO(), downstream.GetAPIVersion(), downstream.GetKind(), downstream.GetNamespace(), downstream, false)
+					created, err = wm.client.CreateResource(wm.lifetimeContext(), downstream.GetAPIVersion(), downstream.GetKind(), downstream.GetNamespace(), downstream, false)
 				}
 				if err != nil {
 					wm.log.Error(err, "failed to revert downstream resource", "name", obj.GetName(), "namespace", obj.GetNamespace())
 					// The namespace is gone, so another recreate cannot succeed.
 					if wm.namespaceMissing(resource.Namespace) {
 						delete(watcher.metadataCache, uid)
+						delete(wm.syncFailureCount, uid)
 					}
 				} else {
 					wm.log.V(4).Info("downstream resource reverted", "name", obj.GetName(), "namespace", obj.GetNamespace())
@@ -1235,6 +1550,7 @@ func (wm *WatchManager) handleDelete(obj *unstructured.Unstructured, gvr schema.
 					if created != nil && created.GetUID() != "" && created.GetUID() != uid {
 						watcher.metadataCache[created.GetUID()] = watcher.metadataCache[uid]
 						delete(watcher.metadataCache, uid)
+						delete(wm.syncFailureCount, uid)
 					}
 				}
 			}

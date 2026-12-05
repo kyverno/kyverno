@@ -54,9 +54,29 @@ legacy-only helpers in `pkg/background/common` (`ManageLabels`, `MutateLabelsSet
 paths go through the CEL engines built on `pkg/cel`, use `libs.Context` for CEL global
 context, and **gpol additionally owns a process-wide, in-memory `WatchManager`** (mutex-protected maps of dynamic
 watchers, policy refs, ref counts) for downstream drift-detection — this state is not persisted; on restart,
-watches rebuild from the policy's already-generated resources. gpol's watcher-sync/stale-downstream-cleanup runs
-in a fire-and-forget goroutine **after** the UR is already marked complete, so a sync failure there is only
-logged, never reflected in UR status.
+watches rebuild from the policy's already-generated resources. gpol reconciles the watcher cache inline before
+marking a UR complete. Watcher mapping or startup errors are included in failed UR status. Trigger mapping
+errors in requests without an admission payload return before the status update; the worker retries them while
+the UR remains Pending. `CleanupStaleDownstreamsWithContext` is gated on successful watcher synchronization.
+The separate `cleanupAcknowledgedAfterRetry` path can still delete obsolete downstreams after a watcher sync
+failure, but only after verifying their recorded UID and policy/trigger ownership, with a UID delete precondition.
+
+## Reconciliation context and synchronization retries
+
+Workers pass their shutdown context into each reconciliation, which applies a two-minute default deadline to
+context-aware generate, mutate, report, and UR status operations. Zero or negative timeout values use that
+default. Cancellation is cooperative: RESTMapper discovery and mutex waits retain their existing behavior.
+Shared RetryWatchers outlive individual URs. The production manager inherits the leader-election context;
+leadership cancellation stops watches and retry timers and cancels in-flight synchronization API calls.
+`StopWatchers` cancels that manager context before taking its lock, so a blocked context-aware call cannot hold
+shutdown behind the propagation lock. A stopped manager rejects new watcher registrations.
+
+Source propagation failures are coalesced per source UID/GVR and retried with backoff and aggregate pacing.
+Retries fetch the live source outside the manager lock, then recheck both retry-entry and watcher identity under
+the propagation lock. A newer source event invalidates the previous retry entry, even when its own write fails.
+Watcher teardown cancels pending timers, and the replay guards reject work for replaced watchers. Timeout
+errors are rate-limited by the worker queue. Later attempts get fresh contexts, reconcile the live UR state,
+and clear the queue's retry count on success.
 
 ## Trigger resolution prefers live state, but the admission payload isn't fully off-limits
 
