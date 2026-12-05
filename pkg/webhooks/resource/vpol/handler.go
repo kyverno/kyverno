@@ -83,12 +83,13 @@ func (h *handler) validate(ctx context.Context, logger logr.Logger, admissionReq
 		return admissionutils.Response(admissionRequest.UID, err)
 	}
 	logDecisionTraces(logger, response)
+	admissionResponse := h.admissionResponse(ctx, request, response)
 	var group wait.Group
 	defer group.Wait()
 	group.Start(func() {
-		h.audit(ctx, logger, admissionRequest, request, response)
+		h.audit(ctx, logger, admissionRequest, request, response, !admissionResponse.Allowed)
 	})
-	return h.admissionResponse(ctx, request, response)
+	return admissionResponse
 }
 
 // logDecisionTraces writes the decision trace of every policy that has one to the log. A policy
@@ -109,7 +110,7 @@ func logDecisionTraces(logger logr.Logger, response vpolengine.EngineResponse) {
 	go webhookutils.LogDecisionTraces(logger, traces...)
 }
 
-func (h *handler) audit(ctx context.Context, logger logr.Logger, admissionRequest handlers.AdmissionRequest, request vpolengine.EngineRequest, response vpolengine.EngineResponse) {
+func (h *handler) audit(ctx context.Context, logger logr.Logger, admissionRequest handlers.AdmissionRequest, request vpolengine.EngineRequest, response vpolengine.EngineResponse, blocked bool) {
 	// A dry run must not record events or reports. The webhook is registered
 	// with sideEffects: NoneOnDryRun, and a server-side dry run changes
 	// nothing. Return before building the engine responses so that work is
@@ -117,14 +118,6 @@ func (h *handler) audit(ctx context.Context, logger logr.Logger, admissionReques
 	// returns what the real request would get.
 	if admissionutils.IsDryRun(admissionRequest.AdmissionRequest) {
 		return
-	}
-
-	blocked := false
-	for _, p := range response.Policies {
-		if p.Actions.Has(admissionregistrationv1.Deny) {
-			blocked = true
-			break
-		}
 	}
 
 	allEngineResponses := make([]engineapi.EngineResponse, 0, len(response.Policies))

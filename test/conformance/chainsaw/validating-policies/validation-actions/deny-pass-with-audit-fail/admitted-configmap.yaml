@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: blocked-state-admitted
+  labels:
+    blocked-state-test: "true"
+    team: payments
+    env: dev
+data:
+  key: value
