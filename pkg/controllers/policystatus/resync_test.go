@@ -78,9 +78,7 @@ func TestStatusAutogen_CRDRegisteredAfterPolicy(t *testing.T) {
 		}
 		return out
 	}
-	assert.Empty(t, targets())
-
-	// the add is queued once; a second delivery of an untouched policy can only come from a resync
+	// the add is queued once; before any status write, a second delivery can only come from a resync
 	deliveries := 0
 	require.Eventually(t, func() bool {
 		for c.queue.Len() > 0 {
@@ -92,6 +90,8 @@ func TestStatusAutogen_CRDRegisteredAfterPolicy(t *testing.T) {
 		}
 		return deliveries >= 2
 	}, 10*time.Second, 50*time.Millisecond)
+
+	assert.Empty(t, targets())
 
 	kube.Resources = append(kube.Resources, &metav1.APIResourceList{GroupVersion: "jobset.x-k8s.io/v1alpha2", APIResources: []metav1.APIResource{{Name: "jobsets", SingularName: "jobset", Kind: "JobSet", Namespaced: true}}})
 	meta.MaybeResetRESTMapper(mapper)
