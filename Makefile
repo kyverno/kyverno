@@ -1171,6 +1171,9 @@ kind-install-kyverno: helm-setup-dependency-charts ## Install kyverno helm chart
 		--set webhooksCleanup.image.registry=$(LOCAL_REGISTRY) \
 		--set webhooksCleanup.image.repository=$(LOCAL_READINESS_REPO) \
 		--set webhooksCleanup.image.tag=$(GIT_SHA) \
+		--set test.image.registry=$(LOCAL_REGISTRY) \
+		--set test.image.repository=$(LOCAL_READINESS_REPO) \
+		--set test.image.tag=$(GIT_SHA) \
 		--set crds.migration.image.registry=$(LOCAL_REGISTRY) \
 		--set crds.migration.image.repository=$(LOCAL_CLI_REPO) \
 		--set crds.migration.image.tag=$(GIT_SHA) \
