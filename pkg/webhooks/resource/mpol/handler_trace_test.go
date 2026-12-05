@@ -64,13 +64,9 @@ func (c *capturedLog) decisions() []map[string]any {
 
 const labelPolicy = "label-deployments"
 
-// labelHandler returns a handler with one policy that applies the given applyConfiguration
-// expression to deployments. trace is what --enableDecisionTraces sets: whether the policy is
-// compiled for tracing.
-func labelHandler(t *testing.T, trace bool, expression string) *handler {
-	t.Helper()
-	policy := &policiesv1beta1.MutatingPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: labelPolicy},
+func newDeploymentPolicy(name string, mutation admissionregistrationv1alpha1.Mutation) *policiesv1beta1.MutatingPolicy {
+	return &policiesv1beta1.MutatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
 		Spec: policiesv1beta1.MutatingPolicySpec{
 			MatchConstraints: &admissionregistrationv1.MatchResources{
 				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
@@ -84,13 +80,14 @@ func labelHandler(t *testing.T, trace bool, expression string) *handler {
 					},
 				}},
 			},
-			Mutations: []admissionregistrationv1alpha1.Mutation{{
-				PatchType:          admissionregistrationv1alpha1.PatchTypeApplyConfiguration,
-				ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: expression},
-			}},
+			Mutations: []admissionregistrationv1alpha1.Mutation{mutation},
 		},
 	}
-	provider, err := mpolengine.NewProvider(mpolcompiler.NewCompilerWithTrace(trace), []policiesv1beta1.MutatingPolicyLike{policy}, nil, libs.NewFakeContextProvider(), celengine.ExceptionScopeAll)
+}
+
+func newTraceTestHandler(t *testing.T, trace bool, policies []policiesv1beta1.MutatingPolicyLike, exceptions []*policiesv1beta1.PolicyException) *handler {
+	t.Helper()
+	provider, err := mpolengine.NewProvider(mpolcompiler.NewCompilerWithTrace(trace), policies, exceptions, libs.NewFakeContextProvider(), celengine.ExceptionScopeAll)
 	require.NoError(t, err)
 	engine := mpolengine.NewEngine(
 		provider,
@@ -100,6 +97,18 @@ func labelHandler(t *testing.T, trace bool, expression string) *handler {
 		&libs.FakeContextProvider{},
 	)
 	return New(nil, engine, fakekyvernoclient.NewSimpleClientset(), &mockReportsConfig{}, &mockURGenerator{}, "", event.NewFake())
+}
+
+// labelHandler returns a handler with one policy that applies the given applyConfiguration
+// expression to deployments. trace is what --enableDecisionTraces sets: whether the policy is
+// compiled for tracing.
+func labelHandler(t *testing.T, trace bool, expression string) *handler {
+	t.Helper()
+	policy := newDeploymentPolicy(labelPolicy, admissionregistrationv1alpha1.Mutation{
+		PatchType:          admissionregistrationv1alpha1.PatchTypeApplyConfiguration,
+		ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: expression},
+	})
+	return newTraceTestHandler(t, trace, []policiesv1beta1.MutatingPolicyLike{policy}, nil)
 }
 
 func deploymentRequest() handlers.AdmissionRequest {
@@ -192,9 +201,143 @@ func TestMutate_DecisionTracesAreLogged(t *testing.T) {
 }
 
 // TestMutate_NoDecisionTracesByDefault: without --enableDecisionTraces policies are compiled as
-// before, carry no trace, and nothing is logged at any verbosity.
+// before and carry no trace, so no decision trace is logged at any verbosity.
 func TestMutate_NoDecisionTracesByDefault(t *testing.T) {
 	var log capturedLog
 	labelHandler(t, false, `Object{metadata: Object.metadata{labels: {"team": "platform"}}}`).mutate(context.Background(), log.logger(10), deploymentRequest(), []string{labelPolicy}, mpolengine.MatchNames(labelPolicy))
 	assert.Never(t, func() bool { return len(log.decisions()) > 0 }, 100*time.Millisecond, 10*time.Millisecond)
+}
+
+func appliedLines(log *capturedLog) []map[string]any {
+	log.mu.Lock()
+	defer log.mu.Unlock()
+	var lines []map[string]any
+	for _, line := range log.lines {
+		if line["msg"] == "mutation rules from policy applied successfully" {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+func TestMutate_LogsAppliedMutationAtDefaultVerbosity(t *testing.T) {
+	var log capturedLog
+	logger := log.logger(2).WithValues(
+		"gvk", "apps/v1, Kind=Deployment",
+		"namespace", "default",
+		"name", "web",
+		"operation", string(admissionv1.Create),
+		"uid", "test-uid",
+	)
+	labelHandler(t, false, `Object{metadata: Object.metadata{labels: {"team": "platform"}}}`).mutate(
+		context.Background(),
+		logger,
+		deploymentRequest(),
+		[]string{labelPolicy},
+		mpolengine.MatchNames(labelPolicy),
+	)
+
+	lines := appliedLines(&log)
+	require.Len(t, lines, 1)
+	line := lines[0]
+	assert.Equal(t, labelPolicy, line["policy"])
+	assert.Equal(t, []any{"mutations[0] (applyConfiguration)"}, line["rules"])
+	assert.Equal(t, "apps/v1, Kind=Deployment", line["gvk"])
+	assert.Equal(t, "default", line["namespace"])
+	assert.Equal(t, "web", line["name"])
+	assert.Equal(t, "CREATE", line["operation"])
+	assert.Equal(t, "test-uid", line["uid"])
+}
+
+func TestMutate_DoesNotLogAppliedMutationBelowDefaultVerbosity(t *testing.T) {
+	var log capturedLog
+	labelHandler(t, false, `Object{metadata: Object.metadata{labels: {"team": "platform"}}}`).mutate(
+		context.Background(),
+		log.logger(1),
+		deploymentRequest(),
+		[]string{labelPolicy},
+		mpolengine.MatchNames(labelPolicy),
+	)
+	assert.Empty(t, appliedLines(&log))
+}
+
+func TestMutate_DoesNotLogWhenMutationDoesNotApply(t *testing.T) {
+	tests := []struct {
+		name       string
+		expression string
+		policyName string
+	}{
+		{
+			name:       "unmatched policy",
+			expression: `Object{metadata: Object.metadata{labels: {"team": "platform"}}}`,
+			policyName: "other-policy",
+		},
+		{
+			name:       "failed evaluation",
+			expression: `Object{metadata: Object.metadata{labels: {"owner": object.metadata.labels.owner}}}`,
+			policyName: labelPolicy,
+		},
+		{
+			name:       "no-op mutation",
+			expression: `Object{}`,
+			policyName: labelPolicy,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var log capturedLog
+			labelHandler(t, false, tt.expression).mutate(
+				context.Background(),
+				log.logger(2),
+				deploymentRequest(),
+				[]string{tt.policyName},
+				mpolengine.MatchNames(tt.policyName),
+			)
+			assert.Empty(t, appliedLines(&log))
+		})
+	}
+}
+
+func TestMutate_LogsOnlyPoliciesThatChangedResource(t *testing.T) {
+	policies := []policiesv1beta1.MutatingPolicyLike{
+		newDeploymentPolicy("add-label", admissionregistrationv1alpha1.Mutation{
+			PatchType:          admissionregistrationv1alpha1.PatchTypeApplyConfiguration,
+			ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `Object{metadata: Object.metadata{labels: {"team": "platform"}}}`},
+		}),
+		newDeploymentPolicy("noop-jsonpatch", admissionregistrationv1alpha1.Mutation{
+			PatchType: admissionregistrationv1alpha1.PatchTypeJSONPatch,
+			JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: `[JSONPatch{op: "test", path: "/metadata/labels/missing", value: "x"}]`},
+		}),
+		newDeploymentPolicy("noop-applyconfig", admissionregistrationv1alpha1.Mutation{
+			PatchType:          admissionregistrationv1alpha1.PatchTypeApplyConfiguration,
+			ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `Object{}`},
+		}),
+		newDeploymentPolicy("exempt-pass", admissionregistrationv1alpha1.Mutation{
+			PatchType:          admissionregistrationv1alpha1.PatchTypeApplyConfiguration,
+			ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `Object{metadata: Object.metadata{labels: {"exempt": "true"}}}`},
+		}),
+	}
+	exceptions := []*policiesv1beta1.PolicyException{{
+		ObjectMeta: metav1.ObjectMeta{Name: "exempt-pass-ex"},
+		Spec: policiesv1beta1.PolicyExceptionSpec{
+			PolicyRefs:   []policiesv1beta1.PolicyRef{{Name: "exempt-pass", Kind: "MutatingPolicy"}},
+			ReportResult: string("pass"),
+		},
+	}}
+
+	names := []string{"add-label", "noop-jsonpatch", "noop-applyconfig", "exempt-pass"}
+	var log capturedLog
+	resp := newTraceTestHandler(t, false, policies, exceptions).mutate(
+		context.Background(),
+		log.logger(2),
+		deploymentRequest(),
+		names,
+		mpolengine.MatchNames(names...),
+	)
+	require.True(t, resp.Allowed)
+	require.NotEmpty(t, resp.Patch)
+
+	lines := appliedLines(&log)
+	require.Len(t, lines, 1)
+	assert.Equal(t, "add-label", lines[0]["policy"])
 }
