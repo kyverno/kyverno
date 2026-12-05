@@ -1,0 +1,78 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: pss-baseline
+spec:
+  concurrent: false
+  steps:
+  - name: create policies
+    try:
+    - create:
+        file: policy.yaml
+    - assert:
+        file: policy-assert.yaml
+  - name: check validatingadmissionpolicy
+    try:
+    - assert:
+        file: validatingadmissionpolicy.yaml
+  - name: check validatingadmissionpolicybinding
+    try:
+    - assert:
+        file: validatingadmissionpolicybinding.yaml
+  - name: check validatingwebhookconfiguration
+    try:
+    - assert:
+        file: validatingwebhookconfiguration.yaml
+  - name: wait for privileged pod denial
+    use:
+      template: ../../../_step-templates/wait-admission-denied.yaml
+      with:
+        bindings:
+        - name: file
+          value: bad-pod-privileged.yaml
+        - name: message
+          value: ValidatingAdmissionPolicy 'vpol-disallow-privileged-containers'
+  - name: privileged pod denied by native VAP
+    try:
+    - create:
+        file: bad-pod-privileged.yaml
+        expect:
+        - check:
+            (contains($error, 'ValidatingAdmissionPolicy \'vpol-disallow-privileged-containers\'')): true
+  - name: wait for hostPath pod denial
+    use:
+      template: ../../../_step-templates/wait-admission-denied.yaml
+      with:
+        bindings:
+        - name: file
+          value: bad-pod-hostpath.yaml
+        - name: message
+          value: ValidatingAdmissionPolicy 'vpol-disallow-host-path'
+  - name: hostPath pod denied by native VAP
+    try:
+    - create:
+        file: bad-pod-hostpath.yaml
+        expect:
+        - check:
+            (contains($error, 'ValidatingAdmissionPolicy \'vpol-disallow-host-path\'')): true
+  - name: wait for host namespaces pod denial
+    use:
+      template: ../../../_step-templates/wait-admission-denied.yaml
+      with:
+        bindings:
+        - name: file
+          value: bad-pod-hostnamespaces.yaml
+        - name: message
+          value: ValidatingAdmissionPolicy 'vpol-disallow-host-namespaces'
+  - name: host namespaces pod denied by native VAP
+    try:
+    - create:
+        file: bad-pod-hostnamespaces.yaml
+        expect:
+        - check:
+            (contains($error, 'ValidatingAdmissionPolicy \'vpol-disallow-host-namespaces\'')): true
+  - name: compliant pod admitted
+    try:
+    - create:
+        file: good-pod.yaml

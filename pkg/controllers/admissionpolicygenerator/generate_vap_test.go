@@ -288,3 +288,91 @@ func TestReconcile_ValidatingPolicy_VAPListersUnavailable(t *testing.T) {
 		})
 	}
 }
+
+// pssBaselineVpol builds a pods-only ValidatingPolicy mirroring one of the
+// PSS Baseline policies rendered by charts/kyverno-policies, with native
+// ValidatingAdmissionPolicy generation enabled and pod-controller autogen
+// disabled, as emitted by the kyverno-policies.vpolAutogen chart helper.
+func pssBaselineVpol(name, expression, message string) *policiesv1beta1.ValidatingPolicy {
+	return &policiesv1beta1.ValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name,
+		},
+		Spec: policiesv1beta1.ValidatingPolicySpec{
+			AutogenConfiguration: &policiesv1beta1.ValidatingPolicyAutogenConfiguration{
+				PodControllers: &policiesv1beta1.PodControllersGenerationConfiguration{
+					Enabled: ptr.To(false),
+				},
+				ValidatingAdmissionPolicy: &policiesv1beta1.VapGenerationConfiguration{
+					Enabled: ptr.To(true),
+				},
+			},
+			ValidationAction: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Audit},
+			MatchConstraints: &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{
+					{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+							Rule: admissionregistrationv1.Rule{
+								APIGroups:   []string{""},
+								APIVersions: []string{"v1"},
+								Resources:   []string{"pods"},
+							},
+						},
+					},
+				},
+			},
+			Validations: []admissionregistrationv1.Validation{
+				{
+					Expression: expression,
+					Message:    message,
+				},
+			},
+		},
+	}
+}
+
+// TestHandleVAPGeneration_PSSBaselinePolicies verifies that the three PSS
+// Baseline policies in the first #18509 slice generate their native
+// ValidatingAdmissionPolicy and binding, using the exact CEL from the chart
+// templates.
+func TestHandleVAPGeneration_PSSBaselinePolicies(t *testing.T) {
+	tests := []struct {
+		name       string
+		expression string
+		message    string
+	}{
+		{
+			name:       "disallow-privileged-containers",
+			expression: `(!has(object.spec.containers) || object.spec.containers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || c.securityContext.privileged == false)) && (!has(object.spec.initContainers) || object.spec.initContainers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || c.securityContext.privileged == false)) && (!has(object.spec.ephemeralContainers) || object.spec.ephemeralContainers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || c.securityContext.privileged == false))`,
+			message:    "Privileged mode is disallowed. The fields spec.containers[*].securityContext.privileged and spec.initContainers[*].securityContext.privileged must be unset or set to `false`.",
+		},
+		{
+			name:       "disallow-host-path",
+			expression: `!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath))`,
+			message:    "HostPath volumes are forbidden. The field spec.volumes[*].hostPath must be unset.",
+		},
+		{
+			name:       "disallow-host-namespaces",
+			expression: `(!has(object.spec.hostPID) || object.spec.hostPID == false) && (!has(object.spec.hostIPC) || object.spec.hostIPC == false) && (!has(object.spec.hostNetwork) || object.spec.hostNetwork == false)`,
+			message:    "Sharing the host namespaces is disallowed. The fields spec.hostNetwork, spec.hostIPC, and spec.hostPID must be unset or set to `false`.",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			vpol := pssBaselineVpol(tt.name, tt.expression, tt.message)
+			c, kubeClient, kyvernoClient := newVAPTestController(t, vpol)
+
+			require.NoError(t, c.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(vpol)))
+
+			_, vapErr := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, "vpol-"+tt.name, metav1.GetOptions{})
+			assert.NoError(t, vapErr, "a ValidatingAdmissionPolicy is expected")
+			_, bindingErr := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, "vpol-"+tt.name+"-binding", metav1.GetOptions{})
+			assert.NoError(t, bindingErr, "a ValidatingAdmissionPolicyBinding is expected")
+			updated, err := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, tt.name, metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.True(t, updated.Status.Generated)
+		})
+	}
+}

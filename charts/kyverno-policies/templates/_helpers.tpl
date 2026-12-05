@@ -133,6 +133,18 @@ helm.sh/chart: {{ template "kyverno-policies.chart" . }}
 {{- include "kyverno-policies.validationActions" $action -}}
 {{- end -}}
 
+{{/* Enable native ValidatingAdmissionPolicy generation for a ValidatingPolicy
+     and disable pod-controller autogen, which otherwise makes the
+     admissionpolicy generator skip VAP creation (see
+     pkg/controllers/admissionpolicygenerator/generate-vap.go). */}}
+{{- define "kyverno-policies.vpolAutogen" -}}
+autogen:
+  podControllers:
+    enabled: false
+  validatingAdmissionPolicy:
+    enabled: true
+{{- end -}}
+
 {{/* Resolve vpolExclude for a specific policy.
      Per-policy entry (vpolExcludeByPolicy.<name>) replaces the global default (vpolExclude) entirely.
      Receives dict with "name" (policy name) and "values" (.Values).
