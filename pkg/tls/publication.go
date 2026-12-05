@@ -13,6 +13,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/logging"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 )
 
 // CAPublishedFunc reports whether the clients that verify the serving certificate have received ca.
@@ -26,28 +27,31 @@ type mutatingWebhookLister interface {
 	List(context.Context, metav1.ListOptions) (*admissionregistrationv1.MutatingWebhookConfigurationList, error)
 }
 
-// WebhookCAPublished returns a CAPublishedFunc that is true once every webhook calling this server, by
-// service or, when server is set, by URL, has the CA in its bundle. mutating may be nil.
+// WebhookCAPublished returns a CAPublishedFunc that is true once every webhook calling this server has
+// the CA in its bundle. Both forms are checked, as configurations of each can exist while an install
+// moves between them: references to the service, and URLs naming the service or, when set, server.
+// mutating may be nil.
 func WebhookCAPublished(validating validatingWebhookLister, mutating mutatingWebhookLister, server, namespace, service string) CAPublishedFunc {
 	return func(ctx context.Context, ca *x509.Certificate) (bool, error) {
-		var authority string
+		serviceHost := service + "." + namespace + ".svc"
+		authorities := sets.New(net.JoinHostPort(serviceHost, "443"), net.JoinHostPort(serviceHost+".cluster.local", "443"))
 		if server != "" {
-			var ok bool
-			if authority, ok = httpsAuthority("https://" + server); !ok {
+			authority, ok := httpsAuthority("https://" + server)
+			if !ok {
 				return false, fmt.Errorf("invalid server address %q", server)
 			}
+			authorities.Insert(authority)
 		}
 		stale := func(configuration string, clientConfig admissionregistrationv1.WebhookClientConfig) bool {
-			if server == "" {
-				ref := clientConfig.Service
-				if ref == nil || ref.Namespace != namespace || ref.Name != service {
+			if ref := clientConfig.Service; ref != nil {
+				if ref.Namespace != namespace || ref.Name != service {
 					return false
 				}
 			} else {
 				if clientConfig.URL == nil {
 					return false
 				}
-				if got, ok := httpsAuthority(*clientConfig.URL); !ok || got != authority {
+				if got, ok := httpsAuthority(*clientConfig.URL); !ok || !authorities.Has(got) {
 					return false
 				}
 			}

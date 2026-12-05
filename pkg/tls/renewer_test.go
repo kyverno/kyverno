@@ -336,7 +336,13 @@ func TestWebhookCAPublishedByURL(t *testing.T) {
 		{server: "[2001:db8::1]:9443", url: "https://[2001:DB8:0::1]:9443/validate"},
 		{server: "example.com", url: "https://example.com:0443/validate"},
 		{server: "example.com:09443", url: "https://example.com:9443/validate"},
+		// a URL can still name the service while an install moves from one form to the other
+		{server: "example.com:9443", url: "https://kyverno-svc.kyverno.svc/validate"},
+		{server: "", url: "https://kyverno-svc.kyverno.svc:443/validate"},
+		{server: "", url: "https://kyverno-svc.kyverno.svc.cluster.local/validate"},
 		// other servers don't have to trust our CA
+		{server: "", url: "https://example.com/validate", published: true},
+		{server: "", url: "https://other-svc.kyverno.svc/validate", published: true},
 		{server: "example.com:9443", url: "https://example.com:94430/validate", published: true},
 		{server: "example.com:9443", url: "https://example.com:9443.other.example", published: true},
 		{server: "example.com:9443", url: "https://example.com/validate", published: true},
@@ -357,6 +363,26 @@ func TestWebhookCAPublishedByURL(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.published, got)
 		})
+	}
+}
+
+// With a server address set, a configuration still referencing the service calls this server too.
+func TestWebhookCAPublishedByServiceWithServer(t *testing.T) {
+	t.Parallel()
+	_, ca, err := generateCA(nil, day, ECDSA)
+	require.NoError(t, err)
+	for service, published := range map[string]bool{"kyverno-svc": false, "other-svc": true} {
+		clientset := fake.NewClientset(&admissionregistrationv1.ValidatingWebhookConfiguration{
+			ObjectMeta: metav1.ObjectMeta{Name: "kyverno"},
+			Webhooks: []admissionregistrationv1.ValidatingWebhook{{
+				Name:         "validate.kyverno.svc",
+				ClientConfig: admissionregistrationv1.WebhookClientConfig{Service: &admissionregistrationv1.ServiceReference{Namespace: "kyverno", Name: service}},
+			}},
+		})
+		check := WebhookCAPublished(clientset.AdmissionregistrationV1().ValidatingWebhookConfigurations(), nil, "example.com:9443", "kyverno", "kyverno-svc")
+		got, err := check(context.Background(), ca)
+		require.NoError(t, err)
+		assert.Equal(t, published, got, service)
 	}
 }
 
@@ -434,6 +460,28 @@ func TestCertRenewerKeyAlgorithmChangeRemovesExpiredPreviousCA(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotContains(t, secret.Data, previousCAKey)
 	assert.Equal(t, []*x509.Certificate{certs[1]}, pemToCertificates(secret.Data[corev1.TLSCertKey]))
+}
+
+func TestCertRenewerKeyAlgorithmChangeRemovesOtherExpiredCAs(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	clientset, renewer := existingInstall(t, RSA, 365*day, 365*day)
+	changed := renewer(ECDSA, 15*day, CertRenewalInterval)
+	renew(t, changed)
+
+	// a third CA in the bundle expires while the one behind the retained key is still valid
+	_, caKey, certs, err := changed.decodeCASecret(ctx)
+	require.NoError(t, err)
+	require.Len(t, certs, 2)
+	_, expired, err := generateCA(nil, -time.Hour, RSA)
+	require.NoError(t, err)
+	require.NoError(t, changed.writeCASecret(ctx, caKey, expired, certs[0], certs[1]))
+
+	require.NoError(t, changed.RenewCA(ctx))
+	secret, err := clientset.CoreV1().Secrets("kyverno").Get(ctx, "ca", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Contains(t, secret.Data, previousCAKey)
+	assert.Equal(t, certs, pemToCertificates(secret.Data[corev1.TLSCertKey]))
 }
 
 func TestCertRenewerKeyAlgorithmChangeUnmanagedSecrets(t *testing.T) {

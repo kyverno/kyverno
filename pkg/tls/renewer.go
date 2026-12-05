@@ -133,12 +133,18 @@ func (c *certRenewer) RenewCA(ctx context.Context) error {
 	}
 	now := time.Now().Add(c.renewBefore)
 	if !allCertificatesExpired(now, certs...) {
-		// once the CA behind the retained key expires, neither is of any use
+		// a migration leaves CAs behind that expire before the newest one does: drop them, and the
+		// retained key once its CA is gone
 		if secret != nil && key != nil && len(secret.Data[previousCAKey]) > 0 && isSecretManagedByKyverno(secret) {
-			if oldCA, _ := previousCA(secret, certs, time.Now()); oldCA == nil {
-				extra := map[string][]byte{previousCAKey: nil}
-				if err := c.writeSecret(ctx, c.caSecret, key, extra, removeExpiredCertificates(time.Now(), certs...)...); err != nil {
-					return fmt.Errorf("failed to remove the previous CA (%w)", err)
+			valid := removeExpiredCertificates(time.Now(), certs...)
+			oldCA, _ := previousCA(secret, valid, time.Now())
+			if oldCA == nil || len(valid) < len(certs) {
+				var extra map[string][]byte
+				if oldCA == nil {
+					extra = map[string][]byte{previousCAKey: nil}
+				}
+				if err := c.writeSecret(ctx, c.caSecret, key, extra, valid...); err != nil {
+					return fmt.Errorf("failed to remove expired CAs (%w)", err)
 				}
 				return nil
 			}
