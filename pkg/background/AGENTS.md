@@ -66,7 +66,10 @@ failure, but only after verifying their recorded UID and policy/trigger ownershi
 Workers pass their shutdown context into each reconciliation, which applies a two-minute default deadline to
 context-aware generate, mutate, report, and UR status operations. Zero or negative timeout values use that
 default. Cancellation is cooperative: RESTMapper discovery and mutex waits retain their existing behavior.
-Shared RetryWatchers outlive individual URs; their own cancellation reaches the watch HTTP request when stopped.
+Shared RetryWatchers outlive individual URs. The production manager inherits the leader-election context;
+leadership cancellation stops watches and retry timers and cancels in-flight synchronization API calls.
+`StopWatchers` cancels that manager context before taking its lock, so a blocked context-aware call cannot hold
+shutdown behind the propagation lock. A stopped manager rejects new watcher registrations.
 
 Source propagation failures are coalesced per source UID/GVR and retried with backoff and aggregate pacing.
 Retries fetch the live source outside the manager lock, then recheck both retry-entry and watcher identity under

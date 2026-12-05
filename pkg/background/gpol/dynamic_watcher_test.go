@@ -190,6 +190,7 @@ func TestNewWatchManager(t *testing.T) {
 	client := dclient.NewEmptyFakeClient()
 	log := logging.WithName("test-logging")
 	wm := NewWatchManager(log, client)
+	t.Cleanup(wm.StopWatchers)
 	assert.NotNil(t, &wm)
 }
 
@@ -3042,6 +3043,116 @@ func TestSyncWatchers_WatchLifetime(t *testing.T) {
 	}
 	require.ErrorIs(t, wm.SyncWatchersWithContext(ctx, "policy", nil, []*unstructured.Unstructured{resource}, false), context.Canceled)
 	require.Empty(t, wm.dynamicWatchers)
+}
+
+type lifecycleSourceClient struct {
+	*MockClient
+	listEntered chan context.Context
+}
+
+func (c *lifecycleSourceClient) ListResource(ctx context.Context, apiVersion, kind, namespace string, selector *metav1.LabelSelector) (*unstructured.UnstructuredList, error) {
+	if c.listEntered == nil {
+		return c.MockClient.ListResource(ctx, apiVersion, kind, namespace, selector)
+	}
+	c.listEntered <- ctx
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestWatchManager_LifecycleCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		blockLookup  bool
+		explicitStop bool
+	}{
+		{name: "leader ends during refetch", blockLookup: true},
+		{name: "leader ends during propagation"},
+		{name: "explicit stop during propagation", explicitStop: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			connected := make(chan context.Context, 1)
+			dc, err := dynamic.NewForConfig(&rest.Config{Host: "http://watch.test", Transport: watchRoundTripper(func(r *http.Request) (*http.Response, error) {
+				connected <- r.Context()
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			})})
+			require.NoError(t, err)
+			entered := make(chan context.Context, 1)
+			source := makeUnstructured("100", "", "v1", "Secret", "source", "platform", "source-uid", nil)
+			client := &lifecycleSourceClient{MockClient: &MockClient{dynamicClient: dc, getFn: func(ctx context.Context, _, _, _, _ string) (*unstructured.Unstructured, error) {
+				if tc.blockLookup {
+					entered <- ctx
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return source.DeepCopy(), nil
+			}}}
+			if !tc.blockLookup {
+				client.listEntered = entered
+			}
+			leaderCtx, cancelLeader := context.WithCancel(context.Background())
+			t.Cleanup(cancelLeader)
+			wm := NewWatchManagerWithContext(leaderCtx, logging.WithName("test"), client)
+			t.Cleanup(wm.StopWatchers)
+			gvr := schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
+			wm.restMapper = &mockRESTMapper{fn: func(schema.GroupKind, string) (*meta.RESTMapping, error) {
+				return &meta.RESTMapping{Resource: gvr}, nil
+			}}
+			target := makeUnstructured("100", "", "v1", "Secret", "target", "tenant", "target-uid", nil)
+			require.NoError(t, wm.SyncWatchersWithContext(context.Background(), "policy", nil, []*unstructured.Unstructured{target}, false))
+			var watchCtx context.Context
+			select {
+			case watchCtx = <-connected:
+			case <-time.After(5 * time.Second):
+				t.Fatal("watch connection was not attempted")
+			}
+			wm.lock.Lock()
+			w := wm.dynamicWatchers[gvr]
+			key := sourceSyncKey(source, gvr)
+			inflight := &sourceSyncRetry{watcher: w}
+			wm.sourceRetries[key] = inflight
+			pendingKey := key
+			pendingKey.uid, pendingKey.name = "other-uid", "other-source"
+			pending := &sourceSyncRetry{watcher: w}
+			pending.timer = time.AfterFunc(time.Hour, func() { wm.retrySourceSync(pendingKey, pending) })
+			wm.sourceRetries[pendingKey] = pending
+			wm.lock.Unlock()
+			retryDone := make(chan struct{})
+			go func() {
+				defer close(retryDone)
+				wm.retrySourceSync(key, inflight)
+			}()
+			var retryCtx context.Context
+			select {
+			case retryCtx = <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("retry did not enter the blocked API call")
+			}
+			stopDone := make(chan struct{})
+			go func() {
+				defer close(stopDone)
+				if tc.explicitStop {
+					wm.StopWatchers()
+				} else {
+					cancelLeader()
+				}
+			}()
+			for _, done := range []<-chan struct{}{watchCtx.Done(), retryCtx.Done(), retryDone, stopDone} {
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Fatal("shutdown did not cancel the watch and in-flight retry")
+				}
+			}
+			require.Eventually(t, func() bool {
+				wm.lock.Lock()
+				defer wm.lock.Unlock()
+				return wm.sourceRetries == nil && len(wm.dynamicWatchers) == 0
+			}, 5*time.Second, 10*time.Millisecond)
+			require.False(t, pending.timer.Stop(), "shutdown must stop delayed retry timers")
+			require.ErrorIs(t, wm.SyncWatchersWithContext(context.Background(), "policy", nil, []*unstructured.Unstructured{target}, false), context.Canceled, "a stopped manager must reject new registrations")
+		})
+	}
 }
 
 func TestHandleUpdate_ExpiredReplayKeepsRetryScheduled(t *testing.T) {

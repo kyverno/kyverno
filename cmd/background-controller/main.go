@@ -56,6 +56,7 @@ func sanityChecks(apiserverClient apiserver.Interface) error {
 }
 
 func createrLeaderControllers(
+	ctx context.Context,
 	genWorkers int,
 	kubeInformer kubeinformers.SharedInformerFactory,
 	kyvernoInformer kyvernoinformer.SharedInformerFactory,
@@ -74,7 +75,7 @@ func createrLeaderControllers(
 	mapper meta.RESTMapper,
 	reportsConfig reportutils.ReportingConfiguration,
 ) ([]internal.Controller, error) {
-	watchManager := gpol.NewWatchManager(logging.WithName("WatchManager"), dynamicClient)
+	watchManager := gpol.NewWatchManagerWithContext(ctx, logging.WithName("WatchManager"), dynamicClient)
 	policyCtrl, err := policy.NewPolicyController(
 		kyvernoClient,
 		dynamicClient,
@@ -366,6 +367,7 @@ func main() {
 
 				// create leader controllers
 				leaderControllers, err := createrLeaderControllers(
+					ctx,
 					genWorkers,
 					kubeInformer,
 					kyvernoInformer,
