@@ -7,7 +7,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/authn/github"
 	"github.com/google/go-containerregistry/pkg/v1/google"
-	"github.com/kyverno/sdk/extensions/regcreds"
+	"github.com/kyverno/kyverno/pkg/sdk/extensions/regcreds"
 )
 
 func NewKeychain() authn.Keychain {

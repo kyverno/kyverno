@@ -8,8 +8,8 @@ import (
 	"github.com/google/cel-go/common/types"
 	"github.com/google/cel-go/common/types/ref"
 	"github.com/google/cel-go/ext"
-	"github.com/kyverno/sdk/extensions/cel/libs/versions"
-	"github.com/kyverno/sdk/extensions/cel/utils"
+	"github.com/kyverno/kyverno/pkg/sdk/extensions/cel/libs/versions"
+	"github.com/kyverno/kyverno/pkg/sdk/extensions/cel/utils"
 	"k8s.io/apimachinery/pkg/util/version"
 	apiservercel "k8s.io/apiserver/pkg/cel"
 )

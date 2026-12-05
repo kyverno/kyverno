@@ -11,7 +11,7 @@ package gzip
 import (
 	"github.com/google/cel-go/cel"
 	"github.com/google/cel-go/common/types"
-	"github.com/kyverno/sdk/extensions/cel/libs/versions"
+	"github.com/kyverno/kyverno/pkg/sdk/extensions/cel/libs/versions"
 	"k8s.io/apimachinery/pkg/util/version"
 )
 
@@ -28,7 +28,7 @@ func Latest() *version.Version {
 }
 
 // Lib constructs the local, bounded gzip library. Same function names and overload IDs as
-// github.com/kyverno/sdk/extensions/cel/libs/gzip: decompress_bytes_string,
+// github.com/kyverno/kyverno/pkg/sdk/extensions/cel/libs/gzip: decompress_bytes_string,
 // compress_any_bytes. maxOutputBytes bounds gzip.decompress's output; 0 falls back to the
 // default (10 MB, matching the per-program cost limit's own maxStepBytes at defaults).
 // Carried on the lib instance and closed over by impl, not a package-level variable: envs

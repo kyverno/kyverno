@@ -39,7 +39,7 @@ See [the JSON mutation proposal](../../docs/designs/json-mutation.md) for the co
 
 Four of the five kinds have their own `compiler` package building a dedicated CEL `cel.Env` (`ivpol` is the outlier
 — see above); each is wired to Kyverno's CEL extension
-libraries (`github.com/kyverno/sdk/extensions/cel/libs/*` — globalcontext, gzip, hash, http, image, imagedata, json,
+libraries (`pkg/sdk/extensions/cel/libs/*` — globalcontext, gzip, hash, http, image, imagedata, json,
 math, random, resource, time, transform, user, x509, yaml — plus this repo's own `pkg/cel/libs`). The engine
 abstraction is one generic interface, `Engine[T any] { Handle(ctx, EngineRequest, predicate func(T) bool) }`,
 instantiated per kind. `pkg/cel/libs/context.go` is the glue between CEL and live cluster state — it wires

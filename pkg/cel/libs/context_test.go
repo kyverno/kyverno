@@ -10,7 +10,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/background/common"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/kyverno/kyverno/pkg/globalcontext/store"
-	"github.com/kyverno/sdk/extensions/cel/libs/globalcontext"
+	"github.com/kyverno/kyverno/pkg/sdk/extensions/cel/libs/globalcontext"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
