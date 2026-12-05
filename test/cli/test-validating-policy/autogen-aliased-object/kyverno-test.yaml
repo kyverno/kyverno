@@ -8,16 +8,16 @@ resources:
 - resources.yaml
 results:
 - isValidatingPolicy: true
-  kind: Deployment
-  policy: disallow-host-network-aliased
-  resources:
-  - bad-deployment
-  result: fail
-- isValidatingPolicy: true
   kind: CronJob
   policy: disallow-host-network-aliased
   resources:
   - bad-cronjob
+  result: fail
+- isValidatingPolicy: true
+  kind: Deployment
+  policy: disallow-host-network-aliased
+  resources:
+  - bad-deployment
   result: fail
 - isValidatingPolicy: true
   kind: Deployment
