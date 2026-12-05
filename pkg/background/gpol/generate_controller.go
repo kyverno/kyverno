@@ -19,15 +19,18 @@ import (
 	"github.com/kyverno/kyverno/pkg/config"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	event "github.com/kyverno/kyverno/pkg/event"
+	admissionutils "github.com/kyverno/kyverno/pkg/utils/admission"
 	reportutils "github.com/kyverno/kyverno/pkg/utils/report"
 	restmapperutils "github.com/kyverno/kyverno/pkg/utils/restmapper"
 	"go.uber.org/multierr"
 	admissionv1 "k8s.io/api/admission/v1"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/cache"
 )
@@ -171,6 +174,14 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 		// Covers engine.Handle's write and the SyncWatchers call below that
 		// catches the watcher cache up; keyed like the labels the engine stamps.
 		endGenerate := c.watchManager.BeginGenerate(ur.Spec.GetPolicyKey(), trigger.GetUID())
+		if policy.Policy != nil && !matchesCurrentObjectSelector(policy.Policy.GetSpec().MatchConstraints, trigger, admissionRequest) {
+			if ur.Spec.RuleContext[i].Synchronize {
+				logger.V(2).Info("trigger no longer matches the policy, deleting downstream resources", "gpol", ur.Spec.GetPolicyKey(), "trigger", ur.Spec.RuleContext[i].Trigger.String())
+				c.watchManager.DeleteDownstreams(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger)
+			}
+			endGenerate()
+			continue
+		}
 		gpolResponse, err := c.engine.Handle(ctx, request, policy, ur.Spec.RuleContext[i].CacheRestore)
 		if err != nil {
 			endGenerate()
@@ -603,6 +614,37 @@ func (c *CELGenerateController) needsReports(trigger unstructured.Unstructured) 
 		createReport = false
 	}
 	return createReport
+}
+
+// matchesCurrentObjectSelector checks whether an updated trigger still matches
+// MatchConstraints.ObjectSelector using only the new object. The shared
+// webhook object matcher checks object || oldObject, which would otherwise keep
+// a synchronized policy matching after the trigger's labels are removed.
+func matchesCurrentObjectSelector(
+	constraints *admissionregistrationv1.MatchResources,
+	trigger *unstructured.Unstructured,
+	admissionRequest *admissionv1.AdmissionRequest,
+) bool {
+	if admissionRequest == nil || admissionRequest.Operation != admissionv1.Update {
+		return true
+	}
+	if constraints == nil || constraints.ObjectSelector == nil {
+		return true
+	}
+	selector, err := metav1.LabelSelectorAsSelector(constraints.ObjectSelector)
+	if err != nil {
+		return true
+	}
+	obj := trigger
+	if admissionRequest.Object.Raw != nil {
+		if newObj, _, extractErr := admissionutils.ExtractResources(nil, *admissionRequest); extractErr == nil && newObj.Object != nil {
+			obj = &newObj
+		}
+	}
+	if obj == nil {
+		return true
+	}
+	return selector.Matches(labels.Set(obj.GetLabels()))
 }
 
 func updateURStatus(statusControl common.StatusControlInterface, ur kyvernov2.UpdateRequest, err error, genResources []kyverno.ResourceSpec) error {
