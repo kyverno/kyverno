@@ -128,13 +128,30 @@ func TestExceptionTarget(t *testing.T) {
 	oldObj := &unstructured.Unstructured{Object: map[string]any{"kind": "JobSet", "metadata": map[string]any{"name": "old"}}}
 
 	t.Run("update", func(t *testing.T) {
-		request := map[string]any{"operation": "UPDATE"}
+		request := map[string]any{"operation": "UPDATE", "object": newObj.Object, "oldObject": oldObj.Object}
 		target := ExceptionTarget(newTpl, oldTpl, newObj, oldObj, func() (map[string]any, error) { return request, nil })
 		assert.Equal(t, WorkloadView(newTpl, newObj), target.Object)
 		assert.Equal(t, WorkloadView(oldTpl, oldObj), target.OldObject)
 		got, err := target.Request()
 		assert.NoError(t, err)
-		assert.Equal(t, request, got)
+		// request.object and request.oldObject read the same views as object and oldObject
+		assert.Equal(t, map[string]any{
+			"operation": "UPDATE",
+			"object":    WorkloadView(newTpl, newObj),
+			"oldObject": WorkloadView(oldTpl, oldObj),
+		}, got)
+		// the shared request is left untouched
+		assert.Equal(t, newObj.Object, request["object"])
+		assert.Equal(t, oldObj.Object, request["oldObject"])
+	})
+
+	t.Run("delete request", func(t *testing.T) {
+		request := map[string]any{"operation": "DELETE", "oldObject": oldObj.Object}
+		target := ExceptionTarget(nil, oldTpl, &unstructured.Unstructured{Object: map[string]any{}}, oldObj, func() (map[string]any, error) { return request, nil })
+		got, err := target.Request()
+		assert.NoError(t, err)
+		assert.NotContains(t, got, "object")
+		assert.Equal(t, WorkloadView(oldTpl, oldObj), got["oldObject"])
 	})
 
 	t.Run("delete", func(t *testing.T) {

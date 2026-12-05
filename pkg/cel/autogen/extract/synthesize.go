@@ -113,15 +113,45 @@ func WorkloadView(tpl *Extracted, workload *unstructured.Unstructured) map[strin
 
 // ExceptionTarget builds what PolicyExceptions are matched against while a policy evaluates the
 // Pod synthesized from newTpl/oldTpl (the same pair given to SynthesizePodAttributes): the
-// WorkloadView of each side, and the workload's own admission request. newObj and oldObj are the
-// admitted workload's object and oldObject; request builds the request variable from the
-// workload's admission request, and may be nil.
+// WorkloadView of each side, and the workload's own admission request with its object and
+// oldObject replaced by those same views. newObj and oldObj are the admitted workload's object
+// and oldObject; request builds the request variable from the workload's admission request, and
+// may be nil.
+//
+// request.object and request.oldObject get the views too because autogen rewrites an exception's
+// request.object.spec the same way as its object.spec for the built-in pod controllers: there
+// both read the pod template's spec, while metadata stays the controller's.
 func ExceptionTarget(newTpl, oldTpl *Extracted, newObj, oldObj *unstructured.Unstructured, request func() (map[string]any, error)) celcompiler.ExceptionTarget {
-	return celcompiler.ExceptionTarget{
-		Object:    WorkloadView(newTpl, newObj),
-		OldObject: WorkloadView(oldTpl, oldObj),
-		Request:   request,
+	object := WorkloadView(newTpl, newObj)
+	oldObject := WorkloadView(oldTpl, oldObj)
+	target := celcompiler.ExceptionTarget{
+		Object:    object,
+		OldObject: oldObject,
 	}
+	if request != nil {
+		target.Request = func() (map[string]any, error) {
+			base, err := request()
+			if err != nil || base == nil {
+				return base, err
+			}
+			// request may be shared by several templates: never modify what it returns
+			out := maps.Clone(base)
+			setOrDelete(out, "object", object)
+			setOrDelete(out, "oldObject", oldObject)
+			return out, nil
+		}
+	}
+	return target
+}
+
+// setOrDelete sets m[key] to value, or removes key when value is nil, the way BuildRawRequestMap
+// leaves out an absent object.
+func setOrDelete(m map[string]any, key string, value map[string]any) {
+	if value == nil {
+		delete(m, key)
+		return
+	}
+	m[key] = value
 }
 
 func buildPod(tpl Extracted, parent admission.Attributes) *unstructured.Unstructured {
