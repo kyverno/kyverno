@@ -233,6 +233,8 @@ jobs:
           kyverno-configs: standard
           token: ${{ secrets.GITHUB_TOKEN }}
           tests-path: generate-validating-admission-policy
+          # pss-baseline runs in its own job below, on its own cluster.
+          chainsaw-exclude-tests: validatingpolicy/pss-baseline
 
   generate-validating-admission-policy-pss-baseline:
     # Dedicated runner for the PSS Baseline VAP suite (#18509): these

@@ -8,6 +8,7 @@ import (
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/admissionpolicy"
 	"github.com/kyverno/kyverno/pkg/auth/checker"
+	celmatching "github.com/kyverno/kyverno/pkg/cel/matching"
 	versionedfake "github.com/kyverno/kyverno/pkg/client/clientset/versioned/fake"
 	policiesv1beta1listers "github.com/kyverno/kyverno/pkg/client/listers/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
@@ -19,9 +20,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apiserver/pkg/admission"
+	"k8s.io/apiserver/pkg/authentication/user"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	admissionregistrationv1listers "k8s.io/client-go/listers/admissionregistration/v1"
 	"k8s.io/client-go/tools/cache"
@@ -292,11 +297,11 @@ func TestReconcile_ValidatingPolicy_VAPListersUnavailable(t *testing.T) {
 	}
 }
 
-// pssBaselineVpol builds a pods-only ValidatingPolicy mirroring one of the
+// pssBaselineVpol builds a ValidatingPolicy mirroring one of the
 // PSS Baseline policies rendered by charts/kyverno-policies, with native
 // ValidatingAdmissionPolicy generation enabled and pod-controller autogen
 // disabled, as emitted by the kyverno-policies.vpolAutogen chart helper.
-func pssBaselineVpol(name, expression, message string) *policiesv1beta1.ValidatingPolicy {
+func pssBaselineVpol(name, expression, message string, resources []string) *policiesv1beta1.ValidatingPolicy {
 	return &policiesv1beta1.ValidatingPolicy{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: name,
@@ -319,7 +324,7 @@ func pssBaselineVpol(name, expression, message string) *policiesv1beta1.Validati
 							Rule: admissionregistrationv1.Rule{
 								APIGroups:   []string{""},
 								APIVersions: []string{"v1"},
-								Resources:   []string{"pods"},
+								Resources:   resources,
 							},
 						},
 					},
@@ -352,10 +357,12 @@ func TestHandleVAPGeneration_PSSBaselinePolicies(t *testing.T) {
 		name       string
 		expression string
 		message    string
+		resources  []string
 		isolated   []isolatedViolatingPod
 	}{
 		{
-			name: "disallow-privileged-containers",
+			name:      "disallow-privileged-containers",
+			resources: []string{"pods", "pods/ephemeralcontainers"},
 			isolated: []isolatedViolatingPod{
 				{"privileged regular container only", privilegedContainerPodJSON},
 				{"privileged init container only", privilegedInitContainerPodJSON},
@@ -369,11 +376,13 @@ func TestHandleVAPGeneration_PSSBaselinePolicies(t *testing.T) {
 			// so the combined violating Pod already isolates it; there is
 			// no sub-clause an isolated case could add.
 			name:       "disallow-host-path",
+			resources:  []string{"pods"},
 			expression: `!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath))`,
 			message:    "HostPath volumes are forbidden. The field spec.volumes[*].hostPath must be unset.",
 		},
 		{
-			name: "disallow-host-namespaces",
+			name:      "disallow-host-namespaces",
+			resources: []string{"pods"},
 			isolated: []isolatedViolatingPod{
 				{"hostNetwork only", hostNetworkPodJSON},
 				{"hostPID only", hostPIDPodJSON},
@@ -386,7 +395,7 @@ func TestHandleVAPGeneration_PSSBaselinePolicies(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
-			vpol := pssBaselineVpol(tt.name, tt.expression, tt.message)
+			vpol := pssBaselineVpol(tt.name, tt.expression, tt.message, tt.resources)
 			c, kubeClient, kyvernoClient := newVAPTestController(t, vpol)
 
 			require.NoError(t, c.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(vpol)))
@@ -406,6 +415,12 @@ func TestHandleVAPGeneration_PSSBaselinePolicies(t *testing.T) {
 			for _, ip := range tt.isolated {
 				require.Equal(t, []engineapi.RuleStatus{engineapi.RuleStatusFail}, evalGeneratedVAP(t, vap, binding, ip.pod), "generated validation must deny %s", ip.name)
 			}
+			// The generated VAP must match the pods/ephemeralcontainers
+			// subresource for disallow-privileged-containers, whose CEL reads
+			// spec.ephemeralContainers, and must stay pods-only for the other
+			// two policies, whose CELs never read ephemeral containers.
+			require.Len(t, vap.Spec.MatchConstraints.ResourceRules, 1, "generated VAP must have exactly one resource rule")
+			assert.ElementsMatch(t, tt.resources, vap.Spec.MatchConstraints.ResourceRules[0].Resources, "generated VAP matchConstraints must mirror the source policy")
 			require.Equal(t, []engineapi.RuleStatus{engineapi.RuleStatusPass}, evalGeneratedVAP(t, vap, binding, compliantPodJSON), "generated validation must pass a compliant Pod")
 			updated, err := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, tt.name, metav1.GetOptions{})
 			require.NoError(t, err)
@@ -565,4 +580,48 @@ func evalGeneratedVAP(t *testing.T, vap *admissionregistrationv1.ValidatingAdmis
 		statuses = append(statuses, rule.Status())
 	}
 	return statuses
+}
+
+// TestHandleVAPGeneration_PSSBaselinePolicies_MatchEphemeralContainersSubresource
+// proves the generated VAP for disallow-privileged-containers matches
+// pods/ephemeralcontainers subresource requests, while the pods-only VAPs
+// for the other two policies do not. It uses celmatching.NewMatcher, the
+// same upstream matching logic the API server applies to
+// ValidatingAdmissionPolicy matchConstraints. admissionpolicy.Validate
+// itself takes no subresource (it always evaluates with subresource ""),
+// so the live subresource assertion lives in the chainsaw test; this test
+// proves the generated matchConstraints are what make that possible.
+func TestHandleVAPGeneration_PSSBaselinePolicies_MatchEphemeralContainersSubresource(t *testing.T) {
+	tests := []struct {
+		name      string
+		resources []string
+		matches   bool
+	}{
+		{"disallow-privileged-containers", []string{"pods", "pods/ephemeralcontainers"}, true},
+		{"disallow-host-path", []string{"pods"}, false},
+		{"disallow-host-namespaces", []string{"pods"}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			vpol := pssBaselineVpol(tt.name, "true", "test policy", tt.resources)
+			c, kubeClient, _ := newVAPTestController(t, vpol)
+			require.NoError(t, c.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(vpol)))
+			vap, vapErr := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, "vpol-"+tt.name, metav1.GetOptions{})
+			require.NoError(t, vapErr, "a ValidatingAdmissionPolicy is expected")
+			resource, err := kubeutils.BytesToUnstructured([]byte(privilegedEphemeralContainerPodJSON))
+			require.NoError(t, err)
+			gvk := resource.GroupVersionKind()
+			gvr := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"}
+			namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}}
+			subresourceAttr := admission.NewAttributesRecord(resource.DeepCopyObject(), nil, gvk, "default", "privileged-ephemeral-container-pod", gvr, "ephemeralcontainers", admission.Update, nil, false, &user.DefaultInfo{Name: "test"})
+			isMatch, err := celmatching.NewMatcher().Match(&celmatching.MatchCriteria{Constraints: vap.Spec.MatchConstraints}, subresourceAttr, namespace)
+			require.NoError(t, err)
+			assert.Equal(t, tt.matches, isMatch, "generated VAP matchConstraints must match a pods/ephemeralcontainers request exactly when the policy covers the subresource")
+			plainAttr := admission.NewAttributesRecord(resource.DeepCopyObject(), nil, gvk, "default", "privileged-ephemeral-container-pod", gvr, "", admission.Update, nil, false, &user.DefaultInfo{Name: "test"})
+			plainMatch, err := celmatching.NewMatcher().Match(&celmatching.MatchCriteria{Constraints: vap.Spec.MatchConstraints}, plainAttr, namespace)
+			require.NoError(t, err)
+			assert.True(t, plainMatch, "generated VAP must still match plain pods requests")
+		})
+	}
 }

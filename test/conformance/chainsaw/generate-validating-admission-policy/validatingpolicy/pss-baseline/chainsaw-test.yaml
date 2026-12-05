@@ -76,3 +76,17 @@ spec:
     try:
     - create:
         file: good-pod.yaml
+  - name: privileged ephemeral container denied via subresource
+    try:
+    - script:
+        timeout: 2m
+        content: |
+          # The good Pod already exists and this VAP already denies its
+          # CREATE, so no retry loop is needed here: the same VAP object
+          # enforces the pods/ephemeralcontainers subresource. kubectl
+          # exits non-zero when admission denies the patch, so the ||
+          # keeps the script alive exactly in the denied case; the grep
+          # then asserts the denial came from this VAP. If the patch
+          # were allowed, kubectl would exit 0 and the grep would fail.
+          kubectl patch pod good-pod --subresource=ephemeralcontainers --type=merge --patch-file ephemeral-patch.json --dry-run=server --request-timeout=5s > /tmp/ephemeral-patch.out 2>&1 || test -s /tmp/ephemeral-patch.out
+          grep -qF vpol-disallow-privileged-containers /tmp/ephemeral-patch.out

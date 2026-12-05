@@ -102,6 +102,11 @@ func TestRenderPSSBaselineVAPPolicies(t *testing.T) {
 		assert.Equal(t, false, podControllersEnabled, "%s: autogen.podControllers.enabled", name)
 		assert.Equal(t, true, vapEnabled, "%s: autogen.validatingAdmissionPolicy.enabled", name)
 		assert.Equal(t, []string{"Audit"}, validationActions(t, spec), "%s: validationActions with default validationFailureAction=Audit", name)
+		if name == "disallow-privileged-containers" {
+			assert.Equal(t, []string{"pods", "pods/ephemeralcontainers"}, matchResources(t, spec), "%s: matchConstraints must cover the pods/ephemeralcontainers subresource", name)
+		} else {
+			assert.Equal(t, []string{"pods"}, matchResources(t, spec), "%s: matchConstraints must stay pods-only", name)
+		}
 	}
 	// The remaining Baseline policies must be untouched: no VAP generation.
 	for name := range policies {
@@ -133,4 +138,24 @@ func TestRenderPSSBaselineVAPPoliciesPerPolicyEnforce(t *testing.T) {
 	assert.Equal(t, []string{"Deny"}, validationActions(t, specOf(t, policies, "disallow-host-path")), "disallow-host-path: validationActions with per-policy Enforce override")
 	assert.Equal(t, []string{"Audit"}, validationActions(t, specOf(t, policies, "disallow-privileged-containers")), "disallow-privileged-containers: validationActions stays Audit")
 	assert.Equal(t, []string{"Audit"}, validationActions(t, specOf(t, policies, "disallow-host-namespaces")), "disallow-host-namespaces: validationActions stays Audit")
+}
+
+func matchResources(t *testing.T, spec map[string]any) []string {
+	t.Helper()
+	matchConstraints, ok := spec["matchConstraints"].(map[string]any)
+	require.True(t, ok, "expected spec.matchConstraints to be set")
+	rules, ok := matchConstraints["resourceRules"].([]any)
+	require.True(t, ok, "expected spec.matchConstraints.resourceRules to be a list")
+	require.Len(t, rules, 1, "expected exactly one resource rule")
+	rule, ok := rules[0].(map[string]any)
+	require.True(t, ok, "expected resource rule to be an object")
+	raw, ok := rule["resources"].([]any)
+	require.True(t, ok, "expected resource rule resources to be a list")
+	resources := make([]string, 0, len(raw))
+	for _, r := range raw {
+		s, ok := r.(string)
+		require.True(t, ok, "expected resource entries to be strings")
+		resources = append(resources, s)
+	}
+	return resources
 }
