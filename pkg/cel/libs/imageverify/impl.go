@@ -3,6 +3,7 @@ package imageverify
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 
 	"github.com/go-logr/logr"
@@ -38,6 +39,7 @@ type IvFuncs struct {
 	cosignVerifier  cosignImageVerifier
 	notaryVerifier  notaryImageVerifier
 	ivCache         imageverifycache.Client
+	flights         *flightGroup
 	authOpts        []remote.Option
 	nameOpts        []name.Option
 	verifications   *ImageVerificationResults
@@ -148,6 +150,7 @@ func NewIvFuncs(
 		attestationList: attestationMap(ivpol),
 		nameOpts:        nameOpts,
 		authOpts:        authOpts,
+		flights:         defaultVerifyFlights,
 		cosignVerifier:  cosign.NewVerifier(lister, logger),
 		notaryVerifier:  notary.NewVerifier(logger),
 	}, nil
@@ -189,51 +192,62 @@ func (f *IvFuncs) verify_image_signature_string_stringarray(image ref.Val, attes
 			}
 		}
 
-		// Fetch image data once before the loop: the image reference and
-		// credentials are the same for every attestor.
-		img, err := f.imgCtx.Get(ctx, image, WithRequestContext(ctx, f.authOpts), f.nameOpts)
+		key := signatureFlightKey(image, attestors, f.creds, f.policy, f.imgCtx)
+		res, _, err := doSingleflight(ctx, f.flightGroup(), key, func(flightCtx context.Context) (signatureFlightResult, error) {
+			// Fetch image data once before the loop: the image reference and
+			// credentials are the same for every attestor.
+			img, err := f.imgCtx.Get(flightCtx, image, WithRequestContext(flightCtx, f.authOpts), f.nameOpts)
+			if err != nil {
+				return signatureFlightResult{}, err
+			}
+
+			var out signatureFlightResult
+			for _, attestor := range attestors {
+				if attestor.IsCosign() {
+					f.logger.V(4).Info("verifying image signature", "image", image, "attestor", attestor.Name, "type", "cosign")
+					if err := f.cosignVerifier.VerifyImageSignature(flightCtx, img, &attestor); err != nil {
+						out.diags = append(out.diags, flightDiag{attestor: attestor.Name, err: err})
+						f.logger.V(6).Info("image signature verification failed", "image", image, "attestor", attestor.Name, "type", "cosign", "error", err)
+					} else {
+						f.logger.V(4).Info("image signature verified", "image", image, "attestor", attestor.Name, "type", "cosign")
+						out.count += 1
+					}
+				} else if attestor.IsNotary() {
+					var certs, tsaCerts string
+					if attestor.Notary.Certs != nil {
+						certs = attestor.Notary.Certs.Value
+					}
+					if attestor.Notary.TSACerts != nil {
+						tsaCerts = attestor.Notary.TSACerts.Value
+					}
+					f.logger.V(4).Info("verifying image signature", "image", image, "attestor", attestor.Name, "type", "notary")
+					if err := f.notaryVerifier.VerifyImageSignature(flightCtx, img, certs, tsaCerts); err != nil {
+						out.diags = append(out.diags, flightDiag{attestor: attestor.Name, err: err})
+						f.logger.V(6).Info("image signature verification failed", "image", image, "attestor", attestor.Name, "type", "notary", "error", err)
+					} else {
+						f.logger.V(4).Info("image signature verified", "image", image, "attestor", attestor.Name, "type", "notary")
+						out.count += 1
+					}
+				}
+			}
+			f.logger.V(6).Info("verifyImageSignatures returning", "image", image, "verifiedCount", out.count)
+			if f.ivCache != nil && len(attestors) > 0 && out.count == len(attestors) {
+				if _, err := f.ivCache.Set(image, attestors, nil, nil); err != nil {
+					f.logger.Error(err, "error occurred during image verify cache set", "image", image)
+				}
+			}
+			return out, nil
+		})
 		if err != nil {
 			return types.NewErr("failed to get imagedata: %v", err)
 		}
-
-		for _, attestor := range attestors {
-			if attestor.IsCosign() {
-				f.logger.V(4).Info("verifying image signature", "image", image, "attestor", attestor.Name, "type", "cosign")
-				if err := f.cosignVerifier.VerifyImageSignature(ctx, img, &attestor); err != nil {
-					f.diagnostics.record(image, attestor.Name, "", err)
-					f.logger.V(6).Info("image signature verification failed", "image", image, "attestor", attestor.Name, "type", "cosign", "error", err)
-				} else {
-					f.logger.V(4).Info("image signature verified", "image", image, "attestor", attestor.Name, "type", "cosign")
-					count += 1
-				}
-			} else if attestor.IsNotary() {
-				var certs, tsaCerts string
-				if attestor.Notary.Certs != nil {
-					certs = attestor.Notary.Certs.Value
-				}
-				if attestor.Notary.TSACerts != nil {
-					tsaCerts = attestor.Notary.TSACerts.Value
-				}
-				f.logger.V(4).Info("verifying image signature", "image", image, "attestor", attestor.Name, "type", "notary")
-				if err := f.notaryVerifier.VerifyImageSignature(ctx, img, certs, tsaCerts); err != nil {
-					f.diagnostics.record(image, attestor.Name, "", err)
-					f.logger.V(6).Info("image signature verification failed", "image", image, "attestor", attestor.Name, "type", "notary", "error", err)
-				} else {
-					f.logger.V(4).Info("image signature verified", "image", image, "attestor", attestor.Name, "type", "notary")
-					count += 1
-				}
-			}
-		}
-		f.logger.V(6).Info("verifyImageSignatures returning", "image", image, "verifiedCount", count)
-		if f.ivCache != nil && len(attestors) > 0 && count == len(attestors) {
-			if _, err := f.ivCache.Set(image, attestors, nil, nil); err != nil {
-				f.logger.Error(err, "error occurred during image verify cache set", "image", image)
-			}
+		for _, d := range res.diags {
+			f.diagnostics.record(image, d.attestor, "", d.err)
 		}
 		if len(attestors) > 0 {
-			f.verifications.Record(image, count == len(attestors))
+			f.verifications.Record(image, res.count == len(attestors))
 		}
-		return f.NativeToValue(count)
+		return f.NativeToValue(res.count)
 	}
 }
 
@@ -291,64 +305,92 @@ func (f *IvFuncs) verify_image_attestations_string_string_stringarray(args ...re
 				}
 			}
 		}
-		img, err := f.imgCtx.Get(ctx, image, WithRequestContext(ctx, f.authOpts), f.nameOpts)
+		for _, attestor := range attestors {
+			if attestor.IsNotary() && attest.Referrer == nil {
+				return types.NewErr("notary verifier only supports oci 1.1 referrers as attestations")
+			}
+		}
+		key := attestationFlightKey(image, attestors, attest, f.creds, f.policy, f.imgCtx)
+		res, shared, err := doSingleflight(ctx, f.flightGroup(), key, func(flightCtx context.Context) (attestationFlightResult, error) {
+			img, err := f.imgCtx.Get(flightCtx, image, WithRequestContext(flightCtx, f.authOpts), f.nameOpts)
+			if err != nil {
+				return attestationFlightResult{}, err
+			}
+
+			var out attestationFlightResult
+			var verifiedReferrers []gcrv1.Descriptor
+			for _, attestor := range attestors {
+				if attestor.IsCosign() {
+					f.logger.V(4).Info("verifying attestation signature", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "cosign")
+					if err := f.cosignVerifier.VerifyAttestationSignature(flightCtx, img, &attest, &attestor); err != nil {
+						out.diags = append(out.diags, flightDiag{attestor: attestor.Name, err: err})
+						f.logger.V(6).Info("attestation signature verification failed", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "cosign", "error", err)
+					} else {
+						f.logger.V(4).Info("attestation signature verified", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "cosign")
+						out.count += 1
+					}
+				} else if attestor.IsNotary() {
+					var certs, tsaCerts string
+					if attestor.Notary.Certs != nil {
+						certs = attestor.Notary.Certs.Value
+					}
+					if attestor.Notary.TSACerts != nil {
+						tsaCerts = attestor.Notary.TSACerts.Value
+					}
+					f.logger.V(4).Info("verifying attestation signature", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "notary")
+					if verified, err := f.notaryVerifier.VerifyAttestationSignature(flightCtx, img, attest.Referrer.Type, certs, tsaCerts); err != nil {
+						out.diags = append(out.diags, flightDiag{attestor: attestor.Name, err: err})
+						f.logger.V(6).Info("attestation signature verification failed", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "notary", "error", err)
+					} else {
+						f.logger.V(4).Info("attestation signature verified", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "notary")
+						verifiedReferrers = append(verifiedReferrers, verified...)
+						out.count += 1
+					}
+				}
+			}
+			f.logger.V(6).Info("verifyAttestationSignatures returning", "image", image, "attestation", attestation, "verifiedCount", out.count)
+			if len(attestors) > 0 && out.count > 0 {
+				if attest.IsReferrer() {
+					out.referrers = dedupReferrers(verifiedReferrers)
+				} else if attest.IsInToto() {
+					out.intotoPayloads = intotoPayloadsFromImage(img, attest)
+				}
+			}
+			if f.ivCache != nil && len(attestors) > 0 && out.count == len(attestors) {
+				// extract verified payloads (attestations) from the verified image
+				// so we can put it in the ivCache
+				payloads := out.intotoPayloads
+				if attest.IsReferrer() {
+					payloads = verifiedReferrersPayload(attest, out.referrers)
+				}
+				if len(payloads) == 0 {
+					// we couldn't capture payloads. don't set anything in the cache. the next admission request
+					// will verify from scratch
+					f.logger.Error(nil, "skipping cache write: failed to capture attestation payload after successful verification", "image", image, "attestation", attestation)
+				} else if _, err := f.ivCache.Set(image, attestors, &attest, payloads); err != nil {
+					f.logger.Error(err, "error occurred during image verify cache set", "image", image)
+				}
+			}
+			return out, nil
+		})
 		if err != nil {
 			return types.NewErr("failed to get imagedata: %v", err)
 		}
-
-		var verifiedReferrers []gcrv1.Descriptor
-		for _, attestor := range attestors {
-			if attestor.IsCosign() {
-				f.logger.V(4).Info("verifying attestation signature", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "cosign")
-				if err := f.cosignVerifier.VerifyAttestationSignature(ctx, img, &attest, &attestor); err != nil {
-					f.diagnostics.record(image, attestor.Name, attestation, err)
-					f.logger.V(6).Info("attestation signature verification failed", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "cosign", "error", err)
-				} else {
-					f.logger.V(4).Info("attestation signature verified", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "cosign")
-					count += 1
-				}
-			} else if attestor.IsNotary() {
-				if attest.Referrer == nil {
-					return types.NewErr("notary verifier only supports oci 1.1 referrers as attestations")
-				}
-				var certs, tsaCerts string
-				if attestor.Notary.Certs != nil {
-					certs = attestor.Notary.Certs.Value
-				}
-				if attestor.Notary.TSACerts != nil {
-					tsaCerts = attestor.Notary.TSACerts.Value
-				}
-				f.logger.V(4).Info("verifying attestation signature", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "notary")
-				if verified, err := f.notaryVerifier.VerifyAttestationSignature(ctx, img, attest.Referrer.Type, certs, tsaCerts); err != nil {
-					f.diagnostics.record(image, attestor.Name, attestation, err)
-					f.logger.V(6).Info("attestation signature verification failed", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "notary", "error", err)
-				} else {
-					f.logger.V(4).Info("attestation signature verified", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "notary")
-					verifiedReferrers = append(verifiedReferrers, verified...)
-					count += 1
-				}
-			}
+		for _, d := range res.diags {
+			f.diagnostics.record(image, d.attestor, attestation, d.err)
 		}
-		f.logger.V(6).Info("verifyAttestationSignatures returning", "image", image, "attestation", attestation, "verifiedCount", count)
-		if f.ivCache != nil && len(attestors) > 0 && count == len(attestors) {
-			// extract verified payloads (attestations) from the verified image
-			// so we can put it in the ivCache
-			payloads := intotoPayloadsFromImage(img, attest)
-			if attest.IsReferrer() {
-				payloads = verifiedReferrersPayload(attest, verifiedReferrers)
-			}
-			if len(payloads) == 0 {
-				// we couldn't capture payloads. don't set anything in the cache. the next admission request
-				// will verify from scratch
-				f.logger.Error(nil, "skipping cache write: failed to capture attestation payload after successful verification", "image", image, "attestation", attestation)
-			} else if _, err := f.ivCache.Set(image, attestors, &attest, payloads); err != nil {
-				f.logger.Error(err, "error occurred during image verify cache set", "image", image)
+		if shared {
+			pKey := pendingKey(image, attestation)
+			if len(res.referrers) > 0 {
+				f.pendingReferrerRestores[pKey] = dedupReferrers(append(f.pendingReferrerRestores[pKey], res.referrers...))
+			} else if len(res.intotoPayloads) > 0 {
+				f.pendingIntotoRestores[pKey] = res.intotoPayloads
 			}
 		}
 		if len(attestors) > 0 {
-			f.verifications.Record(image, count == len(attestors))
+			f.verifications.Record(image, res.count == len(attestors))
 		}
-		return f.NativeToValue(count)
+		return f.NativeToValue(res.count)
 	}
 }
 
@@ -381,12 +423,7 @@ func intotoPayloadsFromImage(img *imagedataloader.ImageData, attest v1beta1.Atte
 // the fields the restore needs, so registry-supplied annotations or embedded
 // data can't inflate the entry.
 func verifiedReferrersPayload(attest v1beta1.Attestation, verified []gcrv1.Descriptor) map[string][]byte {
-	var descs []gcrv1.Descriptor
-	for _, d := range verified {
-		if !slices.ContainsFunc(descs, func(e gcrv1.Descriptor) bool { return e.Digest == d.Digest }) {
-			descs = append(descs, gcrv1.Descriptor{MediaType: d.MediaType, Digest: d.Digest, Size: d.Size, ArtifactType: d.ArtifactType})
-		}
-	}
+	descs := dedupReferrers(verified)
 	if len(descs) == 0 {
 		return nil
 	}
@@ -460,15 +497,22 @@ func (f *IvFuncs) get_image_data_string(image ref.Val) ref.Val {
 	if image, err := utils.ConvertToNative[string](image); err != nil {
 		return types.WrapErr(err)
 	} else {
-		img, err := f.imgCtx.Get(ctx, image, WithRequestContext(ctx, f.authOpts), f.nameOpts)
+		key := imageDataFlightKey(image, f.creds, f.policy, f.imgCtx)
+		data, _, err := doSingleflight(ctx, f.flightGroup(), key, func(flightCtx context.Context) (any, error) {
+			img, err := f.imgCtx.Get(flightCtx, image, WithRequestContext(flightCtx, f.authOpts), f.nameOpts)
+			if err != nil {
+				return nil, fmt.Errorf("failed to get imagedata: %w", err)
+			}
+			// Convert through JSON: since cel-go v0.31 (#17067) NativeToValue only converts
+			// registered native types, and imagedataloader.ImageData is not one.
+			val, err := utils.GetValue(img.Data())
+			if err != nil {
+				return nil, fmt.Errorf("failed to convert imagedata: %w", err)
+			}
+			return val, nil
+		})
 		if err != nil {
-			return types.NewErr("failed to get imagedata: %v", err)
-		}
-		// Convert through JSON: since cel-go v0.31 (#17067) NativeToValue only converts
-		// registered native types, and imagedataloader.ImageData is not one.
-		data, err := utils.GetValue(img.Data())
-		if err != nil {
-			return types.NewErr("failed to convert imagedata: %v", err)
+			return types.WrapErr(err)
 		}
 		return f.NativeToValue(data)
 	}
