@@ -12,7 +12,7 @@ Kyverno applies the following limits. All of them are fixed in this release; the
 | --- | --- | --- |
 | Per-expression cost | 1,000,000 units | One CEL expression |
 | Per-request cost | 10,000,000 units | All expressions evaluated for one admission request |
-| Per-request cost, background | 3,000,000 units | All expressions evaluated for one background scan or background mutation |
+| Per-request cost, background | 3,000,000 units | All expressions evaluated for one background scan, or for one target of a background mutation |
 | Argument size | 10 MB | The measured arguments of a single function call |
 
 Cost units come from cel-go's own cost model. As a rough guide, a unit is about a tenth of a byte touched, so the per-expression limit permits roughly 10 MB of string and collection data per expression.
