@@ -136,22 +136,22 @@ func ExceptionTarget(newTpl, oldTpl *Extracted, newObj, oldObj *unstructured.Uns
 			}
 			// request may be shared by several templates: never modify what it returns
 			out := maps.Clone(base)
-			setOrDelete(out, "object", object)
-			setOrDelete(out, "oldObject", oldObject)
+			out["object"] = nilIfAbsent(object)
+			out["oldObject"] = nilIfAbsent(oldObject)
 			return out, nil
 		}
 	}
 	return target
 }
 
-// setOrDelete sets m[key] to value, or removes key when value is nil, the way BuildRawRequestMap
-// leaves out an absent object.
-func setOrDelete(m map[string]any, key string, value map[string]any) {
-	if value == nil {
-		delete(m, key)
-		return
+// nilIfAbsent returns object, or an untyped nil when there is none: BuildRawRequestMap keeps an
+// absent side as a present null key, so has(request.object) holds on a DELETE, and a typed nil
+// map would not reach CEL as null.
+func nilIfAbsent(object map[string]any) any {
+	if object == nil {
+		return nil
 	}
-	m[key] = value
+	return object
 }
 
 func buildPod(tpl Extracted, parent admission.Attributes) *unstructured.Unstructured {

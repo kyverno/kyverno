@@ -666,9 +666,9 @@ func TestHandle_ExtractionMode_ExceptionsReadThePodSpecThroughRequest(t *testing
 		templateMetadata: map[string]any{"name": "legacy-app"},
 		want:             engineapi.RuleStatusFail,
 	}, {
-		name:         "delete: oldObject and request.oldObject read the pod spec",
+		name:         "delete: request.object is null, oldObject and request.oldObject read the pod spec",
 		operation:    admissionv1.Delete,
-		exception:    "request.operation == 'DELETE' && oldObject" + hasWorker + " && request.oldObject" + hasWorker + " && request.oldObject" + isLegacy,
+		exception:    "request.operation == 'DELETE' && has(request.object) && request.object == null && oldObject" + hasWorker + " && request.oldObject" + hasWorker + " && request.oldObject" + isLegacy,
 		workloadName: "legacy-app",
 		want:         engineapi.RuleStatusSkip,
 	}, {

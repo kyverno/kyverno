@@ -1,6 +1,7 @@
 package extract
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -150,8 +151,25 @@ func TestExceptionTarget(t *testing.T) {
 		target := ExceptionTarget(nil, oldTpl, &unstructured.Unstructured{Object: map[string]any{}}, oldObj, func() (map[string]any, error) { return request, nil })
 		got, err := target.Request()
 		assert.NoError(t, err)
-		assert.NotContains(t, got, "object")
+		// a present null key, as BuildRawRequestMap leaves it, so has(request.object) still holds
+		assert.Contains(t, got, "object")
+		assert.Nil(t, got["object"])
 		assert.Equal(t, WorkloadView(oldTpl, oldObj), got["oldObject"])
+	})
+
+	t.Run("request error", func(t *testing.T) {
+		wantErr := errors.New("boom")
+		target := ExceptionTarget(newTpl, oldTpl, newObj, oldObj, func() (map[string]any, error) { return nil, wantErr })
+		got, err := target.Request()
+		assert.ErrorIs(t, err, wantErr)
+		assert.Nil(t, got)
+	})
+
+	t.Run("nil request", func(t *testing.T) {
+		target := ExceptionTarget(newTpl, oldTpl, newObj, oldObj, func() (map[string]any, error) { return nil, nil })
+		got, err := target.Request()
+		assert.NoError(t, err)
+		assert.Nil(t, got)
 	})
 
 	t.Run("delete", func(t *testing.T) {
