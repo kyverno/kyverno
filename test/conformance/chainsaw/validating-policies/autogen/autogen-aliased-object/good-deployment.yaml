@@ -1,6 +1,7 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
+  namespace: autogen-aliased-object
   name: good-deployment
 spec:
   selector:

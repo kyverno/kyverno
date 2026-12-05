@@ -4,4 +4,4 @@ A policy that uses `object` as a value cannot be moved to the pod template by th
 
 ## Expected Behavior
 
-The compliant Deployment is admitted. The Deployment and the CronJob using `hostNetwork` are rejected.
+The policy only selects the namespace of this test, as other suites share the cluster. The compliant Deployment is admitted. The Deployment and the CronJob using `hostNetwork` are rejected.

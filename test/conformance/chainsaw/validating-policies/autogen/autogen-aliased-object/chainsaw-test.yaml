@@ -6,6 +6,10 @@ metadata:
 spec:
   concurrent: false
   steps:
+  - name: create namespace
+    try:
+    - apply:
+        file: namespace.yaml
   - name: create policy
     use:
       template: ../../../_step-templates/create-policy.yaml
