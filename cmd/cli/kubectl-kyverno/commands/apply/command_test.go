@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -2917,4 +2918,176 @@ spec:
 		assert.Contains(t, output, "fail: 1")
 		assert.Contains(t, output, "warn: 0")
 	})
+}
+
+func TestApplyMultipleResourceDirectories(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	dirA := filepath.Join(tmpDir, "team-a")
+	dirB := filepath.Join(tmpDir, "team-b")
+	require.NoError(t, os.Mkdir(dirA, 0o755))
+	require.NoError(t, os.Mkdir(dirB, 0o755))
+
+	goodDep := `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: good-deployment
+  namespace: default
+  labels:
+    env: prod
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: test
+  template:
+    metadata:
+      labels:
+        app: test
+    spec:
+      containers:
+      - name: test
+        image: nginx
+`
+	badDep := `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bad-deployment
+  namespace: default
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: test
+  template:
+    metadata:
+      labels:
+        app: test
+    spec:
+      containers:
+      - name: test
+        image: nginx
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dirA, "good.yaml"), []byte(goodDep), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dirB, "bad.yaml"), []byte(badDep), 0o644))
+
+	config := ApplyCommandConfig{
+		PolicyPaths: []string{
+			"../../../../../test/cli/test-validating-policy/check-deployment-labels/policy.yaml",
+		},
+		ResourcePaths: []string{dirA, dirB},
+	}
+
+	rc, resources, _, responses, err := config.applyCommandHelper(context.Background(), io.Discard)
+	require.NoError(t, err)
+	require.Len(t, resources, 2)
+	require.Len(t, responses, 2)
+	assert.Equal(t, 1, rc.Pass)
+	assert.Equal(t, 1, rc.Fail)
+	assert.Equal(t, 0, rc.Error)
+
+	// Command-level regression testing table-driven cases for multiple resource directories
+	dirC := filepath.Join(tmpDir, "team-c")
+	require.NoError(t, os.Mkdir(dirC, 0o755))
+	goodDep2 := `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: good-deployment-2
+  namespace: default
+  labels:
+    env: prod
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: test2
+  template:
+    metadata:
+      labels:
+        app: test2
+    spec:
+      containers:
+      - name: test
+        image: nginx
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dirC, "good2.yaml"), []byte(goodDep2), 0o644))
+
+	policyPath := "../../../../../test/cli/test-validating-policy/check-deployment-labels/policy.yaml"
+
+	tests := []struct {
+		name           string
+		resourceDirs   []string
+		expectedExit   int
+		assertOutput   func(t *testing.T, out string)
+	}{
+		{
+			name:         "two passing directories",
+			resourceDirs: []string{dirA, dirC},
+			expectedExit: 0,
+			assertOutput: func(t *testing.T, out string) {
+				assert.Contains(t, out, "pass: 2")
+				assert.Contains(t, out, "fail: 0")
+			},
+		},
+		{
+			name:         "violation in second directory",
+			resourceDirs: []string{dirA, dirB},
+			expectedExit: 1,
+			assertOutput: func(t *testing.T, out string) {
+				assert.Contains(t, out, "bad-deployment")
+				assert.Contains(t, out, "fail: 1")
+			},
+		},
+	}
+
+	exe, err := os.Executable()
+	require.NoError(t, err)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cmdArgs := []string{
+				"-test.run=^TestApplyMultipleResourceDirectoriesProcessHelper$",
+				"--",
+				policyPath,
+				"--resource", tt.resourceDirs[0],
+				"--resource", tt.resourceDirs[1],
+			}
+			proc := exec.Command(exe, cmdArgs...)
+			proc.Env = append(os.Environ(), "GO_WANT_APPLY_HELPER=1")
+			outBytes, err := proc.CombinedOutput()
+
+			exitCode := 0
+			if err != nil {
+				var exitErr *exec.ExitError
+				require.ErrorAs(t, err, &exitErr)
+				exitCode = exitErr.ExitCode()
+			}
+			assert.Equal(t, tt.expectedExit, exitCode, "output:\n%s", string(outBytes))
+			tt.assertOutput(t, string(outBytes))
+		})
+	}
+}
+
+func TestApplyMultipleResourceDirectoriesProcessHelper(t *testing.T) {
+	if os.Getenv("GO_WANT_APPLY_HELPER") != "1" {
+		return
+	}
+	var args []string
+	for i, arg := range os.Args {
+		if arg == "--" {
+			args = os.Args[i+1:]
+			break
+		}
+	}
+	cmd := Command()
+	cmd.SetArgs(args)
+	if err := cmd.Execute(); err != nil {
+		switch e := err.(type) {
+		case WarnExitCodeError:
+			os.Exit(e.ExitCode)
+		default:
+			os.Exit(1)
+		}
+	}
+	os.Exit(0)
 }
