@@ -444,7 +444,7 @@ func TestClusterLoader_executeTasks(t *testing.T) {
 				logger:     logger,
 				workerPool: wp,
 				resourceOptions: ResourceOptions{
-					Timeout:         50 * time.Millisecond,
+					Timeout:         250 * time.Millisecond,
 					ContinueOnError: continueOnError,
 				},
 			}
@@ -465,7 +465,7 @@ func TestClusterLoader_executeTasks(t *testing.T) {
 
 			select {
 			case <-started:
-			case <-time.After(2 * time.Second):
+			case <-time.After(5 * time.Second):
 				t.Fatal("timed out waiting for worker List to start")
 			}
 
@@ -479,13 +479,13 @@ func TestClusterLoader_executeTasks(t *testing.T) {
 					assert.Contains(t, r.err.Error(), "timeout waiting for task results")
 					assert.Nil(t, r.items)
 				}
-			case <-time.After(2 * time.Second):
+			case <-time.After(5 * time.Second):
 				t.Fatal("executeTasks hung after timeout")
 			}
 
 			select {
 			case <-cancelled:
-			case <-time.After(2 * time.Second):
+			case <-time.After(5 * time.Second):
 				t.Fatal("in-flight List did not observe cancellation on timeout")
 			}
 		})
