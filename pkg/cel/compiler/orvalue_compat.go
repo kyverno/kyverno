@@ -5,11 +5,11 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/google/cel-go/cel"
-	"github.com/google/cel-go/common/ast"
-	"github.com/google/cel-go/common/types"
-	"github.com/google/cel-go/common/types/ref"
-	"github.com/google/cel-go/interpreter"
+	"cel.dev/cel-go/cel"
+	"cel.dev/cel-go/common/ast"
+	"cel.dev/cel-go/common/types"
+	"cel.dev/cel-go/common/types/ref"
+	"cel.dev/cel-go/interpreter"
 )
 
 const orValueCompatFuncName = "__orValueCompat__"
@@ -511,5 +511,5 @@ func (e *lazyOrValue) Exec(frame *interpreter.ExecutionFrame) ref.Val {
 }
 
 func (e *lazyOrValue) Eval(ctx interpreter.Activation) ref.Val {
-	return e.Exec(interpreter.AsFrame(ctx))
+	return interpreter.EvalActivation(ctx, e.Exec)
 }

@@ -3,8 +3,8 @@ package compiler
 import (
 	"strings"
 
-	cel "github.com/google/cel-go/cel"
-	celast "github.com/google/cel-go/common/ast"
+	cel "cel.dev/cel-go/cel"
+	celast "cel.dev/cel-go/common/ast"
 	"github.com/kyverno/kyverno/pkg/cel/compiler"
 	"github.com/kyverno/kyverno/pkg/cel/trace"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
