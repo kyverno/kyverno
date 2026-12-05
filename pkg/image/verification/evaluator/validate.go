@@ -48,6 +48,8 @@ func Validate(ivpol policiesv1beta1.ImageValidatingPolicyLike, lister corev1list
 	if spec.MatchConstraints == nil || len(spec.MatchConstraints.ResourceRules) == 0 {
 		errs = append(errs, field.Required(field.NewPath("spec").Child("matchConstraints"), "a matchConstraints with at least one resource rule is required"))
 	}
+	errs = append(errs, validateUniqueNames(field.NewPath("spec").Child("attestors"), spec.Attestors, func(a policiesv1beta1.Attestor) string { return a.Name })...)
+	errs = append(errs, validateUniqueNames(field.NewPath("spec").Child("attestations"), spec.Attestations, func(a policiesv1beta1.Attestation) string { return a.Name })...)
 
 	if ivpol.GetNamespace() != "" {
 		exprs := ivpolExpressions(ivpol)
@@ -140,4 +142,22 @@ func attestorExpressions(att policiesv1beta1.Attestor) []string {
 		}
 	}
 	return exprs
+}
+
+// validateUniqueNames rejects repeated names in a list that CEL exposes as a map keyed by
+// name (attestors.<name>, attestations.<name>): with a repeated name the last entry would
+// silently shadow the earlier ones. It runs at admission only, so a stored policy that
+// already has a repeated name keeps compiling.
+func validateUniqueNames[T any](path *field.Path, items []T, name func(T) string) field.ErrorList {
+	var errs field.ErrorList
+	seen := sets.New[string]()
+	for i, item := range items {
+		n := name(item)
+		if seen.Has(n) {
+			errs = append(errs, field.Duplicate(path.Index(i).Child("name"), n))
+			continue
+		}
+		seen.Insert(n)
+	}
+	return errs
 }
