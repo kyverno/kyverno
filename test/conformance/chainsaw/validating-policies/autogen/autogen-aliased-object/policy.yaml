@@ -10,6 +10,10 @@ spec:
       - deployments
       - cronjobs
   matchConstraints:
+    # other suites share the cluster
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: autogen-aliased-object
     resourceRules:
     - apiGroups:   [""]
       apiVersions: [v1]

@@ -1,6 +1,7 @@
 apiVersion: batch/v1
 kind: CronJob
 metadata:
+  namespace: autogen-aliased-object
   name: bad-cronjob
 spec:
   schedule: "*/5 * * * *"
