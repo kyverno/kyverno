@@ -1769,11 +1769,11 @@ func (m *mockUpdateTrackingClient) UpdateResource(ctx context.Context, apiVersio
 
 type canceledTargetClient struct {
 	dclient.Interface
-	observed context.Context
+	entered chan context.Context
 }
 
 func (c *canceledTargetClient) ListResource(ctx context.Context, _, _, _ string, _ *metav1.LabelSelector) (*unstructured.UnstructuredList, error) {
-	c.observed = ctx
+	c.entered <- ctx
 	<-ctx.Done()
 	return nil, ctx.Err()
 }
@@ -1782,15 +1782,29 @@ func TestProcessWithContext_TargetListingCancellation(t *testing.T) {
 	policy := &policiesv1beta1.MutatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "policy"}, Spec: policiesv1beta1.MutatingPolicySpec{MatchConstraints: &admissionregistrationv1.MatchResources{ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{RuleWithOperations: admissionregistrationv1alpha1.RuleWithOperations{Rule: admissionregistrationv1alpha1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"configmaps"}}}}}}}}
 	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Version: "v1"}})
 	mapper.Add(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}, meta.RESTScopeNamespace)
-	targetClient := &canceledTargetClient{}
+	targetClient := &canceledTargetClient{entered: make(chan context.Context, 1)}
 	p := NewProcessor(targetClient, fake.NewSimpleClientset(policy), labellingEngine{}, mapper, nil, &fakeStatusControl{}, event.NewFake(), nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	err := p.ProcessWithContext(ctx, &kyvernov2.UpdateRequest{Spec: kyvernov2.UpdateRequestSpec{Type: kyvernov2.CELMutate, Policy: "policy"}})
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.NotNil(t, targetClient.observed)
+	done := make(chan error, 1)
+	go func() {
+		done <- p.ProcessWithContext(ctx, &kyvernov2.UpdateRequest{Spec: kyvernov2.UpdateRequestSpec{Type: kyvernov2.CELMutate, Policy: "policy"}})
+	}()
+	var observed context.Context
+	select {
+	case observed = <-targetClient.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("target listing was not reached")
+	}
 	deadline, _ := ctx.Deadline()
-	observed, ok := targetClient.observed.Deadline()
+	got, ok := observed.Deadline()
 	require.True(t, ok)
-	require.Equal(t, deadline, observed)
+	require.Equal(t, deadline, got)
+	cancel()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("target listing did not observe cancellation")
+	}
 }

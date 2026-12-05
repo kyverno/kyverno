@@ -28,6 +28,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/rest"
+	clocktesting "k8s.io/utils/clock/testing"
 )
 
 type deadlineTriggerClient struct {
@@ -173,4 +174,63 @@ func TestSyncUpdateRequest_StatusCallsHonorDeadline(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWorker_TimeoutThenRetrySucceeds(t *testing.T) {
+	previous := reportutils.ReportingCfg
+	reportutils.ReportingCfg = reportutils.NewReportingConfig(nil)
+	t.Cleanup(func() { reportutils.ReportingCfg = previous })
+	ur := &kyvernov2.UpdateRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "timeout-recovery", Namespace: config.KyvernoNamespace()},
+		Spec: kyvernov2.UpdateRequestSpec{Type: kyvernov2.CELGenerate,
+			Context:     kyvernov2.UpdateRequestSpecContext{AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{Operation: admissionv1.Update, AdmissionRequest: &admissionv1.AdmissionRequest{Operation: admissionv1.Update}}},
+			RuleContext: []kyvernov2.RuleContext{{Trigger: kyverno.ResourceSpec{APIVersion: "v1", Kind: "ConfigMap", Namespace: "default", Name: "trigger"}}},
+		},
+		Status: kyvernov2.UpdateRequestStatus{State: kyvernov2.Pending},
+	}
+	client := fake.NewSimpleClientset(ur)
+	informer := versionedinformers.NewSharedInformerFactory(client, 0).Kyverno().V2().UpdateRequests()
+	require.NoError(t, informer.Informer().GetStore().Add(ur))
+	clk := &observedQueueClock{FakeClock: clocktesting.NewFakeClock(time.Now()), deadlines: make(chan time.Time, 100)}
+	trigger := &deadlineTriggerClient{Interface: dclient.NewEmptyFakeClient(), block: true}
+	c := newController(client, trigger, informer, libs.NewFakeContextProvider(), &deadlineEngine{}, deadlineProvider{}, &gpol.WatchManager{}, nil, nil, nil, nil, nil, clk).(*controller)
+	t.Cleanup(c.queue.ShutDown)
+	c.reconcileTimeout = time.Second
+	key := ur.Namespace + "/" + ur.Name
+	c.queue.Add(key)
+	processOne := func() {
+		t.Helper()
+		done := make(chan bool, 1)
+		go func() { done <- c.processNextWorkItemWithContext(context.Background()) }()
+		select {
+		case processed := <-done:
+			require.True(t, processed)
+		case <-time.After(10 * time.Second):
+			t.Fatal("worker did not finish the queued reconciliation")
+		}
+	}
+	processOne()
+	firstCtx := trigger.observed
+	require.NotNil(t, firstCtx)
+	require.ErrorIs(t, firstCtx.Err(), context.DeadlineExceeded)
+	require.Equal(t, 1, c.queue.NumRequeues(key), "timeout must be rate-limited for retry")
+	require.Zero(t, c.queue.Len(), "failed request must wait for its retry deadline")
+	pending, err := client.KyvernoV2().UpdateRequests(ur.Namespace).Get(context.Background(), ur.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, kyvernov2.Pending, pending.Status.State, "timeout must retain retryable work")
+	awaitQueueDeadline(t, clk, clk.Now().Add(500*time.Millisecond))
+	trigger.block = false
+	clk.Step(500 * time.Millisecond)
+	require.Eventually(t, func() bool { return c.queue.Len() == 1 }, 5*time.Second, time.Millisecond)
+	processOne()
+	secondCtx := trigger.observed
+	require.NotSame(t, firstCtx, secondCtx)
+	firstDeadline, _ := firstCtx.Deadline()
+	secondDeadline, ok := secondCtx.Deadline()
+	require.True(t, ok)
+	require.True(t, secondDeadline.After(firstDeadline), "retry must receive a fresh reconciliation deadline")
+	_, err = client.KyvernoV2().UpdateRequests(ur.Namespace).Get(context.Background(), ur.Name, metav1.GetOptions{})
+	require.True(t, apierrors.IsNotFound(err), "successful retry must delete the completed request")
+	require.Zero(t, c.queue.NumRequeues(key), "successful retry must forget its failure count")
+	require.Zero(t, c.queue.Len())
 }

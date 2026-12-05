@@ -1035,12 +1035,12 @@ func (wm *WatchManager) trackSyncFailure(uid types.UID, name, namespace string, 
 	count := wm.syncFailureCount[uid]
 	if count <= 3 {
 		wm.log.Error(err, "failed to propagate source change to downstream resource",
-			"name", name, "namespace", namespace, "consecutiveFailures", count)
+			"uid", uid, "name", name, "namespace", namespace, "consecutiveFailures", count)
 	} else {
 		// Escalate: persistent failure likely indicates a systemic issue
 		// (RBAC, quota, webhook blocking updates, etc.)
 		wm.log.Error(err, "PERSISTENT sync failure: downstream resource is drifted from source",
-			"name", name, "namespace", namespace, "consecutiveFailures", count,
+			"uid", uid, "name", name, "namespace", namespace, "consecutiveFailures", count,
 			"hint", "check RBAC permissions, resource quotas, and validating webhooks that may block Kyverno's updates")
 	}
 }

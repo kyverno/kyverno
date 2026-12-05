@@ -557,6 +557,25 @@ func (c *observedQueueClock) NewTimer(d time.Duration) clock.Timer {
 	return timer
 }
 
+// awaitQueueDeadline correlates timer observations with one retry. Heartbeat
+// wakes may register the same prior deadline more than once.
+func awaitQueueDeadline(t *testing.T, clk *observedQueueClock, want time.Time) {
+	t.Helper()
+	watchdog := time.NewTimer(5 * time.Second)
+	defer watchdog.Stop()
+	for {
+		select {
+		case got := <-clk.deadlines:
+			if got.Equal(want) {
+				return
+			}
+			require.True(t, got.Before(want), "retry timer exceeds the configured deadline: got %s, want %s", got, want)
+		case <-watchdog.C:
+			t.Fatalf("retry timer for %s was not registered", want)
+		}
+	}
+}
+
 func TestQueueUsesPerItemExponentialRateLimiter(t *testing.T) {
 	clk := &observedQueueClock{FakeClock: clocktesting.NewFakeClock(time.Now()), deadlines: make(chan time.Time, 100)}
 	client := fake.NewSimpleClientset()
@@ -567,12 +586,7 @@ func TestQueueUsesPerItemExponentialRateLimiter(t *testing.T) {
 		t.Helper()
 		started := clk.Now()
 		c.handleErr(errors.New("temporary API failure"), key)
-		select {
-		case deadline := <-clk.deadlines:
-			require.Equal(t, started.Add(delay), deadline, "configured delay for %s", key)
-		case <-time.After(time.Second):
-			t.Fatal("retry timer was not registered")
-		}
+		awaitQueueDeadline(t, clk, started.Add(delay))
 		require.Zero(t, c.queue.Len(), "failed key must not be immediately runnable")
 		clk.Step(delay)
 		require.Eventually(t, func() bool { return c.queue.Len() == 1 }, time.Second, time.Millisecond)

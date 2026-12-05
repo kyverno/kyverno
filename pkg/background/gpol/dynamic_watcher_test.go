@@ -2,6 +2,7 @@ package gpol
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/kyverno/kyverno/api/kyverno"
 
 	"github.com/kyverno/kyverno/pkg/background/common"
@@ -2941,19 +2943,29 @@ func TestStopWatchers_CancelsSourceRetries(t *testing.T) {
 	w := &watcher{metadataCache: map[types.UID]Resource{}}
 	wm := &WatchManager{
 		log:              logging.WithName("test"),
+		client:           missingSourceClient(),
 		dynamicWatchers:  map[schema.GroupVersionResource]*watcher{gvr: w},
 		sourceRetries:    map[sourceSyncRetryKey]*sourceSyncRetry{},
 		syncFailureCount: map[types.UID]int{"orphan": 2},
 	}
+	t.Cleanup(wm.StopWatchers)
 	src := makeUnstructured("1", "", "v1", "Secret", "source", "platform", "src-uid", nil)
-	wm.lock.Lock()
-	wm.scheduleSourceSyncRetry(src, gvr)
-	wm.lock.Unlock()
-	require.Len(t, wm.sourceRetries, 1)
-
+	key := sourceSyncKey(src, gvr)
+	retry := &sourceSyncRetry{watcher: w}
+	// The shutdown contract is timer cancellation, independent of retry delay.
+	// A long timer makes the assertion independent of test-runner scheduling.
+	retry.timer = time.AfterFunc(time.Hour, func() { wm.retrySourceSync(key, retry) })
+	wm.sourceRetries[key] = retry
 	wm.StopWatchers()
+	assert.False(t, retry.timer.Stop(), "StopWatchers must stop the pending timer")
 	assert.Nil(t, wm.sourceRetries, "stopped manager must cancel all delayed retry work")
 	assert.Empty(t, wm.syncFailureCount, "stopped manager must release failure counters")
+}
+
+func missingSourceClient() *MockClient {
+	return &MockClient{getFn: func(_ context.Context, _, kind, _, name string) (*unstructured.Unstructured, error) {
+		return nil, apierrors.NewNotFound(schema.GroupResource{Resource: kind}, name)
+	}}
 }
 
 // Reproduce the gap between the retry's final unlocked validation and its
@@ -3038,7 +3050,7 @@ func TestHandleUpdate_ExpiredReplayKeepsRetryScheduled(t *testing.T) {
 	w := &watcher{metadataCache: map[types.UID]Resource{}}
 	retry := &sourceSyncRetry{watcher: w}
 	key := sourceSyncKey(source, gvr)
-	wm := &WatchManager{dynamicWatchers: map[schema.GroupVersionResource]*watcher{gvr: w}, sourceRetries: map[sourceSyncRetryKey]*sourceSyncRetry{key: retry}}
+	wm := &WatchManager{client: missingSourceClient(), dynamicWatchers: map[schema.GroupVersionResource]*watcher{gvr: w}, sourceRetries: map[sourceSyncRetryKey]*sourceSyncRetry{key: retry}}
 	t.Cleanup(wm.StopWatchers)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -3047,4 +3059,21 @@ func TestHandleUpdate_ExpiredReplayKeepsRetryScheduled(t *testing.T) {
 	defer wm.lock.Unlock()
 	require.Same(t, retry, wm.sourceRetries[key])
 	require.NotNil(t, retry.timer, "a replay that expires while waiting must not lose its pending work")
+}
+
+func TestTrackSyncFailure_LogsDownstreamIdentity(t *testing.T) {
+	var records []string
+	wm := &WatchManager{log: funcr.NewJSON(func(record string) { records = append(records, record) }, funcr.Options{})}
+	for i := 0; i < 4; i++ {
+		wm.trackSyncFailure("downstream-uid", "secret", "tenant", errors.New("sync-retry-deny-updates"))
+	}
+	require.Len(t, records, 4)
+	for _, record := range records {
+		var fields map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(record), &fields))
+		require.Equal(t, "downstream-uid", fields["uid"])
+		require.Equal(t, "secret", fields["name"])
+		require.Equal(t, "tenant", fields["namespace"])
+		require.Contains(t, record, "sync-retry-deny-updates")
+	}
 }
