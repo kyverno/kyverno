@@ -1,0 +1,11 @@
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Value
+metadata:
+  name: values
+namespaceSelector:
+- name: payments
+  labels:
+    team: payments
+- name: platform
+  labels:
+    team: platform
