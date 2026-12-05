@@ -207,6 +207,11 @@ func (c *compiledPolicy) EvaluateWithActivation(ctx context.Context, imgCtx imag
 	}
 	// check if the resource matches an exception
 	if len(c.exceptions) > 0 {
+		// extraction mode matches exceptions against the workload, not the synthesized Pod
+		exceptionData, err := engine.ExceptionActivation(ctx, data)
+		if err != nil {
+			return failed(err)
+		}
 		matchedExceptions := make([]*policiesv1beta1.PolicyException, 0)
 		fullExemptionFound := false
 		for _, polex := range c.exceptions {
@@ -214,7 +219,7 @@ func (c *compiledPolicy) EvaluateWithActivation(ctx context.Context, imgCtx imag
 			if polex.IsExpired() {
 				continue
 			}
-			match, err := c.match(ctx, data, polex.MatchConditions, nil)
+			match, err := c.match(ctx, exceptionData, polex.MatchConditions, nil)
 			if err != nil {
 				if fullExemptionFound {
 					// exception already granted; a broken later exception must not negate it
