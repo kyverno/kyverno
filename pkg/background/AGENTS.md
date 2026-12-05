@@ -55,8 +55,11 @@ paths go through the CEL engines built on `pkg/cel`, use `libs.Context` for CEL 
 context, and **gpol additionally owns a process-wide, in-memory `WatchManager`** (mutex-protected maps of dynamic
 watchers, policy refs, ref counts) for downstream drift-detection — this state is not persisted; on restart,
 watches rebuild from the policy's already-generated resources. gpol reconciles the watcher cache inline before
-marking a UR complete. Mapping or watcher-startup errors are included in failed UR status, and stale-downstream
-cleanup is gated on successful watcher synchronization.
+marking a UR complete. Watcher mapping or startup errors are included in failed UR status. Trigger mapping
+errors in requests without an admission payload return before the status update; the worker retries them while
+the UR remains Pending. `CleanupStaleDownstreamsWithContext` is gated on successful watcher synchronization.
+The separate `cleanupAcknowledgedAfterRetry` path can still delete obsolete downstreams after a watcher sync
+failure, but only after verifying their recorded UID and policy/trigger ownership, with a UID delete precondition.
 
 ## Reconciliation context and synchronization retries
 
