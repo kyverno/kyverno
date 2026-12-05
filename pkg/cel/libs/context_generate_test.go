@@ -565,3 +565,49 @@ func TestGenerateResources_ServerSideApply_UnmanagedExistingResourceNotAdopted(t
 	assert.False(t, mock.applyCalled, "ApplyResource must not be called for unmanaged pre-existing resources")
 	assert.Empty(t, cp.GetGeneratedResources(), "unmanaged pre-existing resources must not be adopted")
 }
+
+// Regression test for kyverno/kyverno#19067: CLI evaluation mode must preserve
+// metadata.annotations while still clearing server-populated metadata fields.
+func TestGenerateResources_CLIEvaluationPreservesAnnotations(t *testing.T) {
+	cp := &contextProvider{
+		cliEvaluation: true,
+		restMapper:    generateTestRESTMapper(),
+	}
+
+	cm := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata": map[string]any{
+			"name":              "annotated-cm",
+			"namespace":         "tenant-ns",
+			"uid":               "source-uid",
+			"selfLink":          "/api/v1/namespaces/tenant-ns/configmaps/annotated-cm",
+			"resourceVersion":   "42",
+			"creationTimestamp": "2026-01-01T00:00:00Z",
+			"managedFields": []any{
+				map[string]any{"manager": "kubectl"},
+			},
+			"annotations": map[string]any{
+				"example.com/owner":         "platform",
+				"app.kubernetes.io/part-of": "kyverno",
+			},
+		},
+	}
+
+	err := cp.GenerateResourcesContext(context.Background(), "tenant-ns", []map[string]any{cm})
+	require.NoError(t, err)
+	require.Len(t, cp.GetGeneratedResources(), 1)
+
+	gen := cp.GetGeneratedResources()[0]
+	assert.Equal(t, map[string]string{
+		"example.com/owner":         "platform",
+		"app.kubernetes.io/part-of": "kyverno",
+	}, gen.GetAnnotations())
+	assert.Empty(t, gen.GetUID())
+	assert.Empty(t, gen.GetSelfLink())
+	assert.Empty(t, gen.GetResourceVersion())
+	assert.Nil(t, gen.GetManagedFields())
+	ts := gen.GetCreationTimestamp()
+	assert.True(t, ts.IsZero())
+	assert.Equal(t, "tenant-ns", gen.GetNamespace())
+}
