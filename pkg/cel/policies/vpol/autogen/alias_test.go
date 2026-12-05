@@ -3,6 +3,7 @@ package autogen
 import (
 	"testing"
 
+	policieskyvernoio "github.com/kyverno/api/api/policies.kyverno.io"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -41,4 +42,27 @@ func TestAutogenAliasedObjectUsesExtractionForEveryExpressionField(t *testing.T)
 			assert.Equal(t, spec.AuditAnnotations, rule.Spec.AuditAnnotations)
 		})
 	}
+}
+
+// A JSON payload is evaluated by the generated rule as is, so a JSON mode policy keeps the rewrite
+// for the reads it can follow.
+func TestAutogenAliasedObjectKeepsRewriteInJSONMode(t *testing.T) {
+	t.Parallel()
+	spec := policiesv1beta1.ValidatingPolicySpec{
+		EvaluationConfiguration: &policiesv1beta1.EvaluationConfiguration{Mode: policieskyvernoio.EvaluationModeJSON},
+		MatchConstraints: &admissionregistrationv1.MatchResources{ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+			RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+				Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+				Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods"}},
+			},
+		}}},
+		Validations: []admissionregistrationv1.Validation{{
+			Expression:        "!object.spec.hostNetwork",
+			MessageExpression: "cel.bind(p, object, string(p.spec.hostNetwork))",
+		}},
+	}
+	rules, err := generateRuleForControllers(spec, sets.New("deployments"))
+	require.NoError(t, err)
+	require.Contains(t, rules, "defaults")
+	assert.Equal(t, "!object.spec.template.spec.hostNetwork", rules["defaults"].Spec.Validations[0].Expression)
 }

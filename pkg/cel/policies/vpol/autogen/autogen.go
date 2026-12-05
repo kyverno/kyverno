@@ -5,6 +5,7 @@ import (
 	"maps"
 	"slices"
 
+	policieskyvernoio "github.com/kyverno/api/api/policies.kyverno.io"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/cel/autogen"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -114,8 +115,12 @@ func generateRuleForControllers(spec policiesv1beta1.ValidatingPolicySpec, confi
 }
 
 // Aliased reports whether spec reads object in a way that makes autogen use extraction mode for
-// every controller, including the built-in ones it would otherwise rewrite.
+// every controller, including the built-in ones it would otherwise rewrite. A JSON payload has no
+// admission request to extract from, so JSON mode policies keep the rewrite.
 func Aliased(spec policiesv1beta1.ValidatingPolicySpec) bool {
+	if spec.EvaluationMode() == policieskyvernoio.EvaluationModeJSON {
+		return false
+	}
 	return slices.ContainsFunc(expressions(spec), autogen.ReadsAliasedObject)
 }
 

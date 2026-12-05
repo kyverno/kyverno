@@ -337,15 +337,32 @@ func isBuiltInController(resource schema.GroupVersionResource) bool {
 }
 
 // keepWorkloadIdentity restores on the synthesized request what the rewritten rules of a built-in
-// controller see: the workload's kind, resource and name. Match conditions written against them
-// must not stop matching because an expression elsewhere moved the policy to extraction mode.
-func keepWorkloadIdentity(synthesized, workload *admissionv1.AdmissionRequest) {
+// controller see: the workload's kind, resource and name, on the request and on object and
+// oldObject. Match conditions written against them must not stop matching because an expression
+// elsewhere moved the policy to extraction mode.
+func keepWorkloadIdentity(attr, synthAttr admission.Attributes, synthesized, workload *admissionv1.AdmissionRequest) {
+	// the objects are shared with synthesized.Object and synthesized.OldObject
+	keepObjectIdentity(synthAttr.GetObject(), attr.GetObject())
+	keepObjectIdentity(synthAttr.GetOldObject(), attr.GetOldObject())
 	if synthesized == nil || workload == nil {
 		return
 	}
 	synthesized.Kind, synthesized.RequestKind = workload.Kind, workload.RequestKind
 	synthesized.Resource, synthesized.RequestResource = workload.Resource, workload.RequestResource
 	synthesized.Name = workload.Name
+}
+
+// keepObjectIdentity gives a synthesized Pod the apiVersion, kind and name of its workload. The
+// rest of its metadata stays the template's, as under the rewrite.
+func keepObjectIdentity(synthesized, workload runtime.Object) {
+	pod, ok := synthesized.(*unstructured.Unstructured)
+	source, sourceOk := workload.(*unstructured.Unstructured)
+	if !ok || !sourceOk || pod == nil || source == nil || len(source.Object) == 0 {
+		return
+	}
+	pod.SetAPIVersion(source.GetAPIVersion())
+	pod.SetKind(source.GetKind())
+	pod.SetName(source.GetName())
 }
 
 // evaluateExtracted implements ExtractionMode: instead of evaluating
@@ -406,7 +423,7 @@ func (e *engineImpl) evaluateExtracted(ctx context.Context, policy Policy, attr 
 		}
 		synthRequest := extract.SynthesizePodAdmissionRequest(request, synthAttr)
 		if policy.Aliased && isBuiltInController(attr.GetResource()) {
-			keepWorkloadIdentity(synthRequest, request)
+			keepWorkloadIdentity(attr, synthAttr, synthRequest, request)
 		}
 		// nil requestMap: the synthesized request embeds a different
 		// object/oldObject than the outer hoisted map, so it must be

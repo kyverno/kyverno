@@ -29,6 +29,12 @@ func TestHandle_AliasedObject_PodControllers(t *testing.T) {
 			"containers":  []any{map[string]any{"name": "web", "image": "nginx:1.27"}},
 		}
 	}
+	podTemplate := func(hostNetwork bool) map[string]any {
+		return map[string]any{
+			"metadata": map[string]any{"name": "from-template", "labels": map[string]any{"tier": "frontend"}},
+			"spec":     podSpec(hostNetwork),
+		}
+	}
 	workload := func(apiVersion, kind string, spec map[string]any) *unstructured.Unstructured {
 		return &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": apiVersion,
@@ -38,10 +44,10 @@ func TestHandle_AliasedObject_PodControllers(t *testing.T) {
 		}}
 	}
 	deployment := func(hostNetwork bool) *unstructured.Unstructured {
-		return workload("apps/v1", "Deployment", map[string]any{"template": map[string]any{"spec": podSpec(hostNetwork)}})
+		return workload("apps/v1", "Deployment", map[string]any{"template": podTemplate(hostNetwork)})
 	}
 	cronJob := func(hostNetwork bool) *unstructured.Unstructured {
-		return workload("batch/v1", "CronJob", map[string]any{"jobTemplate": map[string]any{"spec": map[string]any{"template": map[string]any{"spec": podSpec(hostNetwork)}}}})
+		return workload("batch/v1", "CronJob", map[string]any{"jobTemplate": map[string]any{"spec": map[string]any{"template": podTemplate(hostNetwork)}}})
 	}
 
 	policies := map[string]struct {
@@ -55,6 +61,9 @@ func TestHandle_AliasedObject_PodControllers(t *testing.T) {
 			matchConditions: []admissionregistrationv1.MatchCondition{{
 				Name:       "workload-request",
 				Expression: "request.kind.kind != 'Pod' && request.requestKind.kind == request.kind.kind && request.resource.resource != 'pods' && request.requestResource.resource == request.resource.resource && request.name == 'web'",
+			}, {
+				Name:       "workload-object",
+				Expression: "object.kind == request.kind.kind && request.object.kind == request.kind.kind && request.object.apiVersion != 'v1' && request.object.metadata.name == 'web' && object.metadata.labels.tier == 'frontend'",
 			}},
 			expression:        "!object.spec.?hostNetwork.orValue(false)",
 			messageExpression: "cel.bind(p, object, 'hostNetwork is ' + string(p.spec.hostNetwork))",
@@ -113,5 +122,64 @@ func TestHandle_AliasedObject_PodControllers(t *testing.T) {
 				assert.Equal(t, r.want, rules[0].Status(), rules[0].Message())
 			})
 		}
+	}
+}
+
+// An exception naming the workload must not be decided by the name its pod template carries.
+func TestHandle_AliasedObject_ExceptionByWorkloadName(t *testing.T) {
+	t.Parallel()
+	policy := &policiesv1beta1.ValidatingPolicy{
+		TypeMeta:   metav1.TypeMeta{Kind: "ValidatingPolicy"},
+		ObjectMeta: metav1.ObjectMeta{Name: "deny-all"},
+		Spec: policiesv1beta1.ValidatingPolicySpec{
+			MatchConstraints: &admissionregistrationv1.MatchResources{ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+				RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+					Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+					Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods"}},
+				},
+			}}},
+			Validations: []admissionregistrationv1.Validation{{Expression: "cel.bind(p, object, false)"}},
+		},
+	}
+	exception := &policiesv1beta1.PolicyException{
+		ObjectMeta: metav1.ObjectMeta{Name: "exempt"},
+		Spec: policiesv1beta1.PolicyExceptionSpec{
+			PolicyRefs:      []policiesv1beta1.PolicyRef{{Name: "deny-all", Kind: "ValidatingPolicy"}},
+			MatchConditions: []admissionregistrationv1.MatchCondition{{Name: "name", Expression: "object.metadata.name == 'exempt-workload'"}},
+		},
+	}
+	provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, []*policiesv1beta1.PolicyException{exception}, celengine.ExceptionScopeAll)
+	require.NoError(t, err)
+	eng := NewEngine(provider, func(string) *corev1.Namespace { return nil }, matching.NewMatcher())
+
+	for name, tt := range map[string]struct {
+		workload, template string
+		want               engineapi.RuleStatus
+	}{
+		"workload is exempt":     {workload: "exempt-workload", template: "ordinary", want: engineapi.RuleStatusSkip},
+		"only template is named": {workload: "ordinary", template: "exempt-workload", want: engineapi.RuleStatusFail},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			object := &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "apps/v1",
+				"kind":       "Deployment",
+				"metadata":   map[string]any{"name": tt.workload, "namespace": "default"},
+				"spec": map[string]any{"template": map[string]any{
+					"metadata": map[string]any{"name": tt.template},
+					"spec":     map[string]any{"containers": []any{map[string]any{"name": "web", "image": "nginx:1.27"}}},
+				}},
+			}}
+			req := celengine.Request(nil, object.GroupVersionKind(), schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"},
+				"", tt.workload, "default", admissionv1.Create, authenticationv1.UserInfo{}, object, nil, false, nil)
+			resp, err := eng.Handle(context.Background(), req, nil)
+			require.NoError(t, err)
+			var rules []engineapi.RuleResponse
+			for _, fired := range resp.Policies {
+				rules = append(rules, fired.Rules...)
+			}
+			require.Len(t, rules, 1)
+			assert.Equal(t, tt.want, rules[0].Status(), rules[0].Message())
+		})
 	}
 }
