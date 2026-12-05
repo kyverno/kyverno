@@ -2,6 +2,7 @@ package mpol
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -19,6 +20,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/event"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	admissionv1 "k8s.io/api/admission/v1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	admissionregistrationv1alpha1 "k8s.io/api/admissionregistration/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
@@ -28,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/managedfields"
+	"k8s.io/apimachinery/pkg/util/sets"
 )
 
 type deducedTypeConverter struct{}
@@ -57,7 +60,10 @@ func TestProcess_EachTargetGetsItsOwnBudget(t *testing.T) {
 		targets map[string]int
 		// conditions is how many times the policy evaluates the payload match per target.
 		conditions int
-		unchanged  []string
+		// changedAfterList are targets another writer updates after they are listed, so the
+		// processor evaluates them a second time against the live object.
+		changedAfterList []string
+		unchanged        []string
 	}{{
 		// About 200,000 units per target, 4,000,000 over the twenty: more than one
 		// background budget in total, but each target is well within it.
@@ -78,10 +84,26 @@ func TestProcess_EachTargetGetsItsOwnBudget(t *testing.T) {
 		targets:    map[string]int{"cm-a-large": large, "cm-b-small": small},
 		conditions: 5,
 		unchanged:  []string{"cm-a-large"},
+	}, {
+		// cm-a-large is evaluated twice. Each evaluation costs two times 800,000 units and
+		// fits in a budget on its own, but the two share the target's budget and together
+		// exceed it, so the second one is refused. cm-b-small still gets a budget of its own.
+		name:             "both evaluations of a changed target share its budget",
+		targets:          map[string]int{"cm-a-large": large, "cm-b-small": small},
+		conditions:       2,
+		changedAfterList: []string{"cm-a-large"},
+		unchanged:        []string{"cm-a-large"},
+	}, {
+		// Two evaluations of 800,000 units each fit in one budget.
+		name:             "both evaluations of a changed target fit its budget",
+		targets:          map[string]int{"cm-a-large": large, "cm-b-small": small},
+		conditions:       1,
+		changedAfterList: []string{"cm-a-large"},
 	}}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			client, restMapper := newBudgetClient(t, tt.targets)
+			client = &changeOnFetchClient{Interface: client, pending: sets.New(tt.changedAfterList...)}
 			mpol := newLabelPolicy(tt.conditions)
 			provider, err := mpolengine.NewProvider(mpolcompiler.NewCompiler(), []policiesv1beta1.MutatingPolicyLike{mpol}, nil, libs.NewFakeContextProvider(), celengine.ExceptionScopeAll)
 			require.NoError(t, err)
@@ -107,6 +129,113 @@ func TestProcess_EachTargetGetsItsOwnBudget(t *testing.T) {
 			assert.ElementsMatch(t, tt.unchanged, unchanged, "targets that were not mutated")
 		})
 	}
+}
+
+// The target selection expression is resolved under a budget of its own, separate from the
+// budgets of the targets it returns: resolution is bounded, and what it spends does not reduce
+// what a target can spend.
+func TestProcess_TargetExpressionGetsItsOwnBudget(t *testing.T) {
+	const (
+		small = 2_000_000
+		large = 8_000_000
+	)
+	tests := []struct {
+		name string
+		// trigger and target are the payload sizes of the two ConfigMaps. Resolution evaluates
+		// the match conditions on the trigger, and each target is evaluated against the same
+		// conditions as target match conditions.
+		trigger, target int
+		conditions      int
+		wantMutated     bool
+	}{{
+		// Resolution and the target each cost three times 800,000 units: 4,800,000 together,
+		// but each within a budget of its own.
+		name:        "resolution spend does not reduce the target budget",
+		trigger:     large,
+		target:      large,
+		conditions:  3,
+		wantMutated: true,
+	}, {
+		// Resolution costs four times 800,000 units, over its budget, so no target is
+		// resolved, although the target itself would be affordable.
+		name:       "resolution over its budget resolves no target",
+		trigger:    large,
+		target:     small,
+		conditions: 4,
+	}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, restMapper := newBudgetClient(t, map[string]int{"trigger": tt.trigger, "target": tt.target})
+			target, err := client.GetResource(context.Background(), "v1", "ConfigMap", "budget", "target")
+			require.NoError(t, err)
+			libCtx := libs.NewFakeContextProvider()
+			require.NoError(t, libCtx.AddResource(schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}, target))
+
+			mpol := newLabelPolicy(tt.conditions)
+			mpol.Spec.TargetMatchConditions = mpol.Spec.MatchConditions
+			mpol.Spec.TargetMatchConstraints = &policiesv1beta1.TargetMatchConstraints{
+				Expression: "resource.Get('v1', 'configmaps', 'budget', 'target')",
+			}
+			provider, err := mpolengine.NewProvider(mpolcompiler.NewCompiler(), []policiesv1beta1.MutatingPolicyLike{mpol}, nil, libCtx, celengine.ExceptionScopeAll)
+			require.NoError(t, err)
+			eng := mpolengine.NewEngine(provider, func(string) *corev1.Namespace { return nil }, matching.NewMatcher(), deducedTypeConverter{}, libCtx)
+
+			raw, err := json.Marshal(map[string]any{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"metadata":   map[string]any{"name": "trigger", "namespace": "budget"},
+			})
+			require.NoError(t, err)
+			p := NewProcessor(client, fake.NewSimpleClientset(mpol), eng, restMapper, libCtx, &fakeStatusControl{}, event.NewFake(), config.NewDefaultConfiguration(false))
+			ur := &kyvernov2.UpdateRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "ur-label-configmaps", Namespace: "kyverno"},
+				Spec: kyvernov2.UpdateRequestSpec{
+					Type:   kyvernov2.CELMutate,
+					Policy: "label-configmaps",
+					Context: kyvernov2.UpdateRequestSpecContext{
+						AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+							AdmissionRequest: &admissionv1.AdmissionRequest{
+								Operation: admissionv1.Create,
+								Object:    runtime.RawExtension{Raw: raw},
+							},
+							Operation: admissionv1.Create,
+						},
+					},
+				},
+			}
+			require.NoError(t, p.Process(ur))
+
+			got, err := client.GetResource(context.Background(), "v1", "ConfigMap", "budget", "target")
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantMutated, got.GetLabels()["checked"] == "true", "target mutated")
+		})
+	}
+}
+
+// changeOnFetchClient models another writer: the first time the processor fetches one of the
+// pending targets after listing it, the target is updated first, with a new resourceVersion.
+type changeOnFetchClient struct {
+	dclient.Interface
+	pending sets.Set[string]
+}
+
+func (c *changeOnFetchClient) GetResource(ctx context.Context, apiVersion, kind, namespace, name string, subresources ...string) (*unstructured.Unstructured, error) {
+	if kind == "ConfigMap" && c.pending.Has(name) {
+		c.pending.Delete(name)
+		live, err := c.Interface.GetResource(ctx, apiVersion, kind, namespace, name, subresources...)
+		if err != nil {
+			return nil, err
+		}
+		if err := unstructured.SetNestedField(live.Object, "x", "data", "other"); err != nil {
+			return nil, err
+		}
+		// the API server gives every write a new resourceVersion; the fake client does not
+		live.SetResourceVersion("2")
+		if _, err := c.Interface.UpdateResource(ctx, apiVersion, kind, namespace, live.Object, false); err != nil {
+			return nil, err
+		}
+	}
+	return c.Interface.GetResource(ctx, apiVersion, kind, namespace, name, subresources...)
 }
 
 func newBudgetClient(t *testing.T, targets map[string]int) (dclient.Interface, meta.RESTMapper) {
