@@ -208,6 +208,25 @@ func NewController(
 	if err != nil {
 		logger.Error(err, "failed to register event handlers for NamespacedGeneratingPolicy")
 	}
+	// status.autogen depends on API discovery: a custom pod controller whose CRD is registered after
+	// the policy has to be listed without anyone editing the policy
+	for _, source := range []struct {
+		policyType string
+		informer   cache.SharedInformer
+	}{
+		{webhook.ValidatingPolicyType, vpolInformer.Informer()},
+		{webhook.NamespacedValidatingPolicyType, nvpolInformer.Informer()},
+		{webhook.ImageValidatingPolicyType, ivpolInformer.Informer()},
+		{webhook.NamespacedImageValidatingPolicyType, nivpolInformer.Informer()},
+		{webhook.MutatingPolicyType, mpolInformer.Informer()},
+		{webhook.NamespacedMutatingPolicyType, nmpolInformer.Informer()},
+	} {
+		if err := controllerutils.AddResyncHandler(source.informer, func(policy metav1.Object) {
+			c.queue.Add(webhook.BuildRecorderKey(source.policyType, policy.GetName(), policy.GetNamespace()))
+		}); err != nil {
+			logger.Error(err, "failed to register resync handler", "policyKind", source.policyType)
+		}
+	}
 	return c
 }
 
