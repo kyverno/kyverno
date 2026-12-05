@@ -62,6 +62,7 @@ func NewProvider(
 		if err != nil {
 			return nil, err
 		}
+		aliased := autogen.Aliased(*policy.GetValidatingPolicySpec())
 		for config, generatedPolicy := range generated {
 			autogenPolicy := policy.DeepCopyObject().(policiesv1beta1.ValidatingPolicyLike)
 			*autogenPolicy.GetValidatingPolicySpec() = *generatedPolicy.Spec
@@ -78,6 +79,7 @@ func NewProvider(
 				Policy:         autogenPolicy,
 				CompiledPolicy: compiled,
 				ExtractionMode: config == autogen.ExtractionReplacementsRef,
+				Aliased:        aliased,
 			})
 		}
 	}
