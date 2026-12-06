@@ -294,31 +294,37 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 				}
 
 				if res.Result.Status() == engineapi.RuleStatusPass && isSync {
-					if err := c.watchManager.SyncSourceWatchersWithToken(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger, trackedSources, sourceToken); err != nil {
-						logger.Error(err, "failed to sync source watchers for gpol", "gpol", ur.Spec.GetPolicyKey())
-						failures = append(failures, fmt.Errorf("gpol %s failed to sync source watchers: %w", ur.Spec.GetPolicyKey(), err))
-					}
-				}
-				if res.Result.Status() == engineapi.RuleStatusPass &&
-					isSync &&
-					(!ur.Spec.RuleContext[i].CacheRestore || len(resourcesToSync) > 0) {
-					// Synchronous so the watcher cache holds this write's hash before
-					// ProcessUR returns.
 					watchersSynced := true
-					if len(resourcesToSync) > 0 {
-						if err := c.watchManager.SyncWatchers(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger, resourcesToSync, policy.Policy.GetSpec().UseServerSideApply); err != nil {
-							logger.Error(err, "failed to sync watchers for generated resources", "gpol", ur.Spec.GetPolicyKey())
-							watchersSynced = false
-							failures = append(failures, fmt.Errorf("gpol %s failed to sync downstream watchers: %w", ur.Spec.GetPolicyKey(), err))
-						} else {
-							logger.V(4).Info("synced watchers for generated resources", "gpol", ur.Spec.GetPolicyKey())
+					if !ur.Spec.RuleContext[i].CacheRestore || len(resourcesToSync) > 0 {
+						// Synchronous so the watcher cache holds this write's hash before
+						// ProcessUR returns.
+						if len(resourcesToSync) > 0 {
+							if err := c.watchManager.SyncWatchers(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger, resourcesToSync, policy.Policy.GetSpec().UseServerSideApply); err != nil {
+								logger.Error(err, "failed to sync watchers for generated resources", "gpol", ur.Spec.GetPolicyKey())
+								watchersSynced = false
+								failures = append(failures, fmt.Errorf("gpol %s failed to sync downstream watchers: %w", ur.Spec.GetPolicyKey(), err))
+							} else {
+								logger.V(4).Info("synced watchers for generated resources", "gpol", ur.Spec.GetPolicyKey())
+							}
+						}
+						if ur.Spec.RuleContext[i].Synchronize && watchersSynced {
+							// Trigger updates reconcile the watcher cache. CREATE retries
+							// must use the UID-verified cleanup below instead; a stale cache
+							// entry could otherwise delete a same-name replacement.
+							c.watchManager.CleanupStaleDownstreams(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger, resourcesToSync)
 						}
 					}
-					if ur.Spec.RuleContext[i].Synchronize && watchersSynced {
-						// Trigger updates reconcile the watcher cache. CREATE retries
-						// must use the UID-verified cleanup below instead; a stale cache
-						// entry could otherwise delete a same-name replacement.
-						c.watchManager.CleanupStaleDownstreams(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger, resourcesToSync)
+					completeDownstreams := watchersSynced && (!ur.Spec.RuleContext[i].CacheRestore || len(resourcesToSync) > 0)
+					if err := c.watchManager.SyncSourceWatchersWithState(
+						ur.Spec.GetPolicyKey(),
+						&ur.Spec.RuleContext[i].Trigger,
+						trackedSources,
+						sourceToken,
+						completeDownstreams,
+						len(resourcesToSync),
+					); err != nil {
+						logger.Error(err, "failed to sync source watchers for gpol", "gpol", ur.Spec.GetPolicyKey())
+						failures = append(failures, fmt.Errorf("gpol %s failed to sync source watchers: %w", ur.Spec.GetPolicyKey(), err))
 					}
 				}
 				// A fully successful restore can generate zero objects. In that
@@ -763,8 +769,8 @@ func ruleMatchesGVR(rule admissionregistrationv1.Rule, gvr schema.GroupVersionRe
 		return false
 	}
 	for _, res := range rule.Resources {
-		base, _, _ := strings.Cut(res, "/")
-		if res == "*" || base == "*" || res == gvr.Resource || base == gvr.Resource {
+		base, sub, _ := strings.Cut(res, "/")
+		if (res == "*" || base == "*" || base == gvr.Resource) && (sub == "" || sub == "*") {
 			return true
 		}
 	}

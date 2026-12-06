@@ -177,8 +177,12 @@ func (cp *FakeContextProvider) GetResource(apiVersion, resource, namespace, name
 		return nil, kerrors.NewNotFound(gvr.GroupResource(), name)
 	}
 	found := resourced.GetLabels()[kyverno.LabelAppManagedBy] != kyverno.ValueKyvernoApp
-	var rv string
+	var (
+		uid types.UID
+		rv  string
+	)
 	if found {
+		uid = resourced.GetUID()
 		rv = resourced.GetResourceVersion()
 	}
 	cp.recordWatchedSource(WatchedSource{
@@ -186,6 +190,7 @@ func (cp *FakeContextProvider) GetResource(apiVersion, resource, namespace, name
 		Namespace:       namespace,
 		Name:            name,
 		Found:           found,
+		UID:             uid,
 		ResourceVersion: rv,
 	})
 	return resourced, nil

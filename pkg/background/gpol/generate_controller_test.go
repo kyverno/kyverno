@@ -1480,4 +1480,139 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 		wm.lock.Unlock()
 		assert.Zero(t, remainingForOldTrigger, "UID-replaced trigger must release its old source watches")
 	})
+
+	t.Run("source event operation forwards CREATE and UPDATE without fallback and gates operation-specific matchCondition", func(t *testing.T) {
+		ns1 := makeUnstructured("1", "", "v1", "Namespace", "op-target-ns", "", "uid-op-ns", nil)
+		// MatchConstraints allows BOTH CREATE and UPDATE (no ExcludeResourceRules), so without
+		// source event operation forwarding backgroundOperationForTrigger would always choose CREATE!
+		policy := &policiesv1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "op-forwarding-policy"},
+			Spec: policiesv1beta1.GeneratingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+					SynchronizationConfiguration:  &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+					GenerateExistingConfiguration: &policiesv1beta1.GenerateExistingConfiguration{Enabled: ptr.To(true)},
+				},
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+							Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
+						},
+					}},
+				},
+				Variables: []admissionregistrationv1.Variable{
+					{Name: "nsName", Expression: "object.metadata.name"},
+					{Name: "source", Expression: `resource.Get("v1", "secrets", "op-src-ns", "src-sec")`},
+					{
+						Name: "derived",
+						Expression: `[{
+							"apiVersion": dyn("v1"),
+							"kind": dyn("Secret"),
+							"metadata": dyn({
+								"name": "derived-sec",
+								"annotations": {
+									"observed-op": string(request.operation)
+								}
+							}),
+							"data": variables.source.data
+						}]`,
+					},
+				},
+				Generation: []policiesv1beta1.Generation{
+					{Expression: `generator.Apply(variables.nsName, variables.derived)`},
+				},
+			},
+		}
+
+		ctrl, _, client, _ := newHarness(t, policy, ns1)
+		initialUR := &kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-op-init"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELGenerate,
+				Policy: policy.Name,
+				RuleContext: []kyvernov2.RuleContext{
+					{Rule: policy.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*ns1)},
+				},
+			},
+		}
+		require.NoError(t, ctrl.ProcessUR(initialUR))
+
+		// 1. Source Added forwards CREATE.
+		src1 := makeUnstructured("2", "", "v1", "Secret", "src-sec", "op-src-ns", "uid-op-src", nil)
+		require.NoError(t, unstructured.SetNestedField(src1.Object, "d29ybGQ=", "data", "k"))
+		_, err := client.GetDynamicInterface().Resource(secretGVR).Namespace("op-src-ns").Create(context.Background(), src1, metav1.CreateOptions{})
+		require.NoError(t, err)
+
+		require.Eventually(t, func() bool {
+			got, getErr := client.GetResource(context.Background(), "v1", "Secret", "op-target-ns", "derived-sec")
+			return getErr == nil && got != nil && got.GetAnnotations()["observed-op"] == string(admissionv1.Create)
+		}, 3*time.Second, 20*time.Millisecond, "source Added must forward CREATE operation to CEL request")
+
+		// 2. Source Modified forwards UPDATE even when CREATE is also allowed by MatchConstraints!
+		src2 := src1.DeepCopy()
+		src2.SetResourceVersion("3")
+		require.NoError(t, unstructured.SetNestedField(src2.Object, "djI=", "data", "k"))
+		_, err = client.GetDynamicInterface().Resource(secretGVR).Namespace("op-src-ns").Update(context.Background(), src2, metav1.UpdateOptions{})
+		require.NoError(t, err)
+
+		require.Eventually(t, func() bool {
+			got, getErr := client.GetResource(context.Background(), "v1", "Secret", "op-target-ns", "derived-sec")
+			return getErr == nil && got != nil && got.GetAnnotations()["observed-op"] == string(admissionv1.Update)
+		}, 3*time.Second, 20*time.Millisecond, "source Modified must forward UPDATE operation instead of falling back to CREATE")
+	})
+}
+
+func TestBackgroundOperationForTrigger_SubresourceRules(t *testing.T) {
+	t.Parallel()
+	podsGVR := schema.GroupVersionResource{Version: "v1", Resource: "pods"}
+	cmGVR := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
+
+	t.Run("subresource-only rule does not match primary resource", func(t *testing.T) {
+		t.Parallel()
+		match := &admissionregistrationv1.MatchResources{
+			ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+				RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+					Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Update},
+					Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods/status"}},
+				},
+			}},
+		}
+		assert.False(t, matchAllowsOperation(match, podsGVR, "my-pod", admissionv1.Update))
+		assert.Equal(t, admissionv1.Create, backgroundOperationForTrigger(match, podsGVR, "my-pod", ""))
+	})
+
+	t.Run("subresource exclusion does not reject CREATE on base resource", func(t *testing.T) {
+		t.Parallel()
+		match := &admissionregistrationv1.MatchResources{
+			ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+				RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+					Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+					Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"configmaps"}},
+				},
+			}},
+			ExcludeResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+				RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+					Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+					Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"configmaps/status"}},
+				},
+			}},
+		}
+		assert.True(t, matchAllowsOperation(match, cmGVR, "app-cm", admissionv1.Create))
+		assert.Equal(t, admissionv1.Create, backgroundOperationForTrigger(match, cmGVR, "app-cm", ""))
+	})
+
+	t.Run("wildcard subresource rules still match primary resource", func(t *testing.T) {
+		t.Parallel()
+		for _, pattern := range []string{"*", "*/*", "configmaps/*"} {
+			match := &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+					RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+						Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Update},
+						Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{pattern}},
+					},
+				}},
+			}
+			assert.Equal(t, admissionv1.Update, backgroundOperationForTrigger(match, cmGVR, "app-cm", ""), "pattern %q must match primary configmaps", pattern)
+		}
+	})
 }

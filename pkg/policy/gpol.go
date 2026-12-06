@@ -185,6 +185,11 @@ func (pc *policyController) submitRequeueTriggerBatches(ctx context.Context, pol
 	return unsubmitted, multierr.Combine(errs...)
 }
 
+type pendingTriggerRequeue struct {
+	trigger kyverno.ResourceSpec
+	op      admissionv1.Operation
+}
+
 func (pc *policyController) enqueuePendingTriggerRequeue(policyKey string, op admissionv1.Operation, triggers []kyverno.ResourceSpec) {
 	if len(triggers) == 0 {
 		return
@@ -199,25 +204,25 @@ func (pc *policyController) enqueuePendingTriggerRequeue(policyKey string, op ad
 
 func (pc *policyController) mergePendingTriggersLocked(policyKey string, op admissionv1.Operation, triggers []kyverno.ResourceSpec) {
 	if pc.pendingTriggerRequeues == nil {
-		pc.pendingTriggerRequeues = map[string][]kyverno.ResourceSpec{}
-	}
-	if pc.pendingRequeueOps == nil {
-		pc.pendingRequeueOps = map[string]admissionv1.Operation{}
-	}
-	if op != "" {
-		pc.pendingRequeueOps[policyKey] = op
+		pc.pendingTriggerRequeues = map[string][]pendingTriggerRequeue{}
 	}
 	existing := pc.pendingTriggerRequeues[policyKey]
 	for _, tr := range triggers {
 		found := false
 		for _, cur := range existing {
-			if tr.UID != "" && cur.UID == tr.UID {
+			if cur.op != op {
+				continue
+			}
+			if (tr.UID != "" && cur.trigger.UID == tr.UID) || (tr.UID == "" && cur.trigger == tr) {
 				found = true
 				break
 			}
 		}
 		if !found {
-			existing = append(existing, tr)
+			existing = append(existing, pendingTriggerRequeue{
+				trigger: tr,
+				op:      op,
+			})
 		}
 	}
 	pc.pendingTriggerRequeues[policyKey] = existing
@@ -226,28 +231,48 @@ func (pc *policyController) mergePendingTriggersLocked(policyKey string, op admi
 func (pc *policyController) clearPendingTriggerRequeue(policyKey string) {
 	pc.pendingRequeueMu.Lock()
 	delete(pc.pendingTriggerRequeues, policyKey)
-	delete(pc.pendingRequeueOps, policyKey)
 	pc.pendingRequeueMu.Unlock()
 }
 
 func (pc *policyController) flushPendingTriggerRequeue(ctx context.Context, policyKey string) error {
 	pc.pendingRequeueMu.Lock()
-	triggers := pc.pendingTriggerRequeues[policyKey]
-	op := pc.pendingRequeueOps[policyKey]
+	pending := pc.pendingTriggerRequeues[policyKey]
 	delete(pc.pendingTriggerRequeues, policyKey)
-	delete(pc.pendingRequeueOps, policyKey)
 	pc.pendingRequeueMu.Unlock()
 
-	if len(triggers) == 0 || !pc.isSynchronizedPolicyActive(policyKey) {
+	if len(pending) == 0 || !pc.isSynchronizedPolicyActive(policyKey) {
 		return nil
 	}
-	unsubmitted, err := pc.submitRequeueTriggerBatches(ctx, policyKey, op, triggers)
-	if len(unsubmitted) > 0 {
-		pc.pendingRequeueMu.Lock()
-		pc.mergePendingTriggersLocked(policyKey, op, unsubmitted)
-		pc.pendingRequeueMu.Unlock()
+
+	type opBatch struct {
+		op       admissionv1.Operation
+		triggers []kyverno.ResourceSpec
 	}
-	return err
+	var batches []opBatch
+	batchIdx := make(map[admissionv1.Operation]int)
+	for _, item := range pending {
+		idx, exists := batchIdx[item.op]
+		if !exists {
+			idx = len(batches)
+			batchIdx[item.op] = idx
+			batches = append(batches, opBatch{op: item.op})
+		}
+		batches[idx].triggers = append(batches[idx].triggers, item.trigger)
+	}
+
+	var errs []error
+	for _, b := range batches {
+		unsubmitted, err := pc.submitRequeueTriggerBatches(ctx, policyKey, b.op, b.triggers)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		if len(unsubmitted) > 0 {
+			pc.pendingRequeueMu.Lock()
+			pc.mergePendingTriggersLocked(policyKey, b.op, unsubmitted)
+			pc.pendingRequeueMu.Unlock()
+		}
+	}
+	return multierr.Combine(errs...)
 }
 
 func (pc *policyController) isSynchronizedPolicyActive(policyKey string) bool {

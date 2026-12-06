@@ -335,6 +335,7 @@ func Test_WatchedSources_RecordedAndIsolatedAcrossClones(t *testing.T) {
 		Namespace:       "source-ns",
 		Name:            "existing-sec",
 		Found:           true,
+		UID:             "uid-existing",
 		ResourceVersion: "42",
 	}, got[1])
 	assert.NotEmpty(t, got[2].ResourceVersion)
@@ -379,6 +380,7 @@ func Test_WatchedSources_RecordedAndIsolatedAcrossClones(t *testing.T) {
 	assert.Equal(t, "missing-sec", fakeSources[0].Name)
 	assert.False(t, fakeSources[0].Found)
 	assert.True(t, fakeSources[1].Found)
+	assert.Equal(t, types.UID("uid-existing"), fakeSources[1].UID)
 	assert.Equal(t, "42", fakeSources[1].ResourceVersion)
 	assert.Equal(t, secretGVR, fakeSources[2].GVR)
 	assert.Equal(t, map[string]string{"sync": "true"}, fakeSources[2].Selector)

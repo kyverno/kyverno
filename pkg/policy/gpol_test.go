@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -12,15 +13,18 @@ import (
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/api/kyverno"
 	kyvernov2 "github.com/kyverno/kyverno/api/kyverno/v2"
+	"github.com/kyverno/kyverno/pkg/background/gpol"
 	kyvernoclient "github.com/kyverno/kyverno/pkg/client/clientset/versioned"
 	kyvernofake "github.com/kyverno/kyverno/pkg/client/clientset/versioned/fake"
 	policiesv1beta1listers "github.com/kyverno/kyverno/pkg/client/listers/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	admissionv1 "k8s.io/api/admission/v1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -903,16 +907,38 @@ func TestGetGpolTriggers_WildcardAPIGroups(t *testing.T) {
 }
 
 type scriptedURGenerator struct {
+	mu       sync.Mutex
 	calls    int
 	captured []*kyvernov2.UpdateRequest
 	fn       func(call int, ur *kyvernov2.UpdateRequest) (*kyvernov2.UpdateRequest, error)
 }
 
 func (g *scriptedURGenerator) Generate(_ context.Context, _ kyvernoclient.Interface, resource *kyvernov2.UpdateRequest, _ logr.Logger) (*kyvernov2.UpdateRequest, error) {
+	g.mu.Lock()
 	g.calls++
+	call := g.calls
 	cp := resource.DeepCopy()
 	g.captured = append(g.captured, cp)
-	return g.fn(g.calls, cp)
+	g.mu.Unlock()
+	return g.fn(call, cp)
+}
+
+type failingKeyGpolLister struct {
+	policiesv1beta1listers.GeneratingPolicyLister
+	failName string
+	calls    *atomic.Int32
+}
+
+func (l *failingKeyGpolLister) Get(name string) (*policiesv1beta1.GeneratingPolicy, error) {
+	if name == l.failName {
+		l.calls.Add(1)
+		return nil, errors.New("simulated lister failure")
+	}
+	return l.GeneratingPolicyLister.Get(name)
+}
+
+func (l *failingKeyGpolLister) List(selector labels.Selector) ([]*policiesv1beta1.GeneratingPolicy, error) {
+	return l.GeneratingPolicyLister.List(selector)
 }
 
 func TestRequeueGeneratingPolicyTriggers_SubmitsSynchronizedUR(t *testing.T) {
@@ -1125,8 +1151,12 @@ func TestRequeueGeneratingPolicyTriggers_SubmitsSynchronizedUR(t *testing.T) {
 					urGenerator: gen,
 					log:         logr.Discard(),
 				}
-				pc.pendingTriggerRequeues = map[string][]kyverno.ResourceSpec{
-					lc.policyKey: makeTriggers(2),
+				rawTriggers := makeTriggers(2)
+				pc.pendingTriggerRequeues = map[string][]pendingTriggerRequeue{
+					lc.policyKey: {
+						{trigger: rawTriggers[0], op: admissionv1.Create},
+						{trigger: rawTriggers[1], op: admissionv1.Create},
+					},
 				}
 				require.NoError(t, pc.flushPendingTriggerRequeue(context.Background(), lc.policyKey))
 				assert.Len(t, gen.captured, lc.wantSubmits)
@@ -1135,23 +1165,76 @@ func TestRequeueGeneratingPolicyTriggers_SubmitsSynchronizedUR(t *testing.T) {
 		}
 	})
 
+	t.Run("pending retries preserve distinct CREATE UPDATE and empty operations in separate batches", func(t *testing.T) {
+		t.Parallel()
+		block := true
+		var captured []*kyvernov2.UpdateRequest
+		gen := &scriptedURGenerator{
+			fn: func(_ int, ur *kyvernov2.UpdateRequest) (*kyvernov2.UpdateRequest, error) {
+				if block {
+					return nil, nil
+				}
+				captured = append(captured, ur)
+				return ur, nil
+			},
+		}
+		q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[any]())
+		t.Cleanup(q.ShutDown)
+		pc := &policyController{
+			urGenerator: gen,
+			queue:       q,
+			log:         logr.Discard(),
+		}
+
+		trCreate := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "ns-create", UID: "uid-create"}
+		trUpdate := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "ns-update", UID: "uid-update"}
+		trEmpty := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "ns-empty", UID: "uid-empty"}
+
+		_, err := pc.requeueGeneratingPolicyTriggers(gpol.WithSourceEventOperation(context.Background(), admissionv1.Create), "mixed-op-pol", []kyverno.ResourceSpec{trCreate})
+		require.Error(t, err)
+		_, err = pc.requeueGeneratingPolicyTriggers(gpol.WithSourceEventOperation(context.Background(), admissionv1.Update), "mixed-op-pol", []kyverno.ResourceSpec{trUpdate})
+		require.Error(t, err)
+		_, err = pc.requeueGeneratingPolicyTriggers(context.Background(), "mixed-op-pol", []kyverno.ResourceSpec{trEmpty})
+		require.Error(t, err)
+
+		block = false
+		require.NoError(t, pc.flushPendingTriggerRequeue(context.Background(), "mixed-op-pol"))
+		require.Len(t, captured, 3, "CREATE, UPDATE, and empty operation must submit as 3 separate URs")
+		assert.Equal(t, admissionv1.Create, captured[0].Spec.Context.AdmissionRequestInfo.Operation)
+		require.Len(t, captured[0].Spec.RuleContext, 1)
+		assert.Equal(t, types.UID("uid-create"), captured[0].Spec.RuleContext[0].Trigger.UID)
+
+		assert.Equal(t, admissionv1.Update, captured[1].Spec.Context.AdmissionRequestInfo.Operation)
+		require.Len(t, captured[1].Spec.RuleContext, 1)
+		assert.Equal(t, types.UID("uid-update"), captured[1].Spec.RuleContext[0].Trigger.UID)
+
+		assert.Empty(t, captured[2].Spec.Context.AdmissionRequestInfo.Operation)
+		require.Len(t, captured[2].Spec.RuleContext, 1)
+		assert.Equal(t, types.UID("uid-empty"), captured[2].Spec.RuleContext[0].Trigger.UID)
+	})
+
 	t.Run("worker retries pending requeue past maxRetries until capacity returns while normal policy obeys maxRetries", func(t *testing.T) {
 		t.Parallel()
 		var (
-			blockRequeue atomic.Bool
-			requeueDone  atomic.Int32
-			requeueTries atomic.Int32
+			blockRequeue    atomic.Bool
+			requeueTries    atomic.Int32
+			failingPolCalls atomic.Int32
+			submittedMu     sync.Mutex
+			submittedUIDs   []types.UID
 		)
 		blockRequeue.Store(true)
 
 		gen := &scriptedURGenerator{
 			fn: func(_ int, ur *kyvernov2.UpdateRequest) (*kyvernov2.UpdateRequest, error) {
-				n := requeueTries.Add(1)
+				requeueTries.Add(1)
 				if blockRequeue.Load() {
 					return nil, nil // threshold blocked
 				}
-				requeueDone.Add(int32(len(ur.Spec.RuleContext)))
-				_ = n
+				submittedMu.Lock()
+				for _, rc := range ur.Spec.RuleContext {
+					submittedUIDs = append(submittedUIDs, rc.Trigger.UID)
+				}
+				submittedMu.Unlock()
 				return ur, nil
 			},
 		}
@@ -1159,7 +1242,6 @@ func TestRequeueGeneratingPolicyTriggers_SubmitsSynchronizedUR(t *testing.T) {
 		q := workqueue.NewTypedRateLimitingQueue(fastLimiter)
 		t.Cleanup(q.ShutDown)
 
-		// Control: gpolIndexer with a broken lister/policy key that errors in syncPolicy obeys maxRetries and stops!
 		gpolIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 		require.NoError(t, gpolIdx.Add(&policiesv1beta1.GeneratingPolicy{
 			ObjectMeta: metav1.ObjectMeta{Name: "clone-secret-pol"},
@@ -1170,17 +1252,22 @@ func TestRequeueGeneratingPolicyTriggers_SubmitsSynchronizedUR(t *testing.T) {
 			},
 		}))
 		pc := &policyController{
-			gpolLister:  policiesv1beta1listers.NewGeneratingPolicyLister(gpolIdx),
+			gpolLister: &failingKeyGpolLister{
+				GeneratingPolicyLister: policiesv1beta1listers.NewGeneratingPolicyLister(gpolIdx),
+				failName:               "failing-pol",
+				calls:                  &failingPolCalls,
+			},
 			urGenerator: gen,
 			queue:       q,
 			log:         logr.Discard(),
 		}
 
-		// Control normal policy key: "ngpol/bad/extra/slash" returns SplitMetaNamespaceKey error and must drop after maxRetries.
-		q.Add("ngpol/a/b/c")
+		// Control ordinary policy key: "gpol/failing-pol" fails in syncPolicy and must stop at maxRetries + 1 attempts.
+		q.Add("gpol/failing-pol")
 
-		// Source requeue key: blocked past maxRetries (e.g. 20 attempts), then unblocked without a new source event!
-		_, err := pc.requeueGeneratingPolicyTriggers(context.Background(), "clone-secret-pol", makeTriggers(3))
+		// Source requeue key: blocked past maxRetries, then unblocked without a new source event!
+		expectedTriggers := makeTriggers(3)
+		_, err := pc.requeueGeneratingPolicyTriggers(context.Background(), "clone-secret-pol", expectedTriggers)
 		require.Error(t, err)
 
 		workerCtx, cancel := context.WithCancel(context.Background())
@@ -1188,24 +1275,27 @@ func TestRequeueGeneratingPolicyTriggers_SubmitsSynchronizedUR(t *testing.T) {
 		go pc.worker(workerCtx)
 
 		require.Eventually(t, func() bool {
-			return requeueTries.Load() >= int32(maxRetries+4)
-		}, 3*time.Second, 2*time.Millisecond, "requeue item must keep retrying past maxRetries while blocked")
+			return requeueTries.Load() >= int32(maxRetries+4) && failingPolCalls.Load() >= int32(maxRetries+1)
+		}, 3*time.Second, 2*time.Millisecond, "requeue item must keep retrying past maxRetries while ordinary key reaches maxRetries")
 
-		pc.pendingRequeueMu.Lock()
-		stillPending := len(pc.pendingTriggerRequeues["clone-secret-pol"])
-		pc.pendingRequeueMu.Unlock()
-		assert.Equal(t, 3, stillPending, "failed triggers must remain pending beyond maxRetries")
-
-		// Restore capacity: worker must automatically flush all 3 triggers with no new source event!
+		// Restore capacity: worker must automatically submit the exact same 3 trigger UIDs with no new source event!
 		blockRequeue.Store(false)
 		require.Eventually(t, func() bool {
-			return requeueDone.Load() == 3
+			submittedMu.Lock()
+			defer submittedMu.Unlock()
+			return len(submittedUIDs) == 3
 		}, 3*time.Second, 2*time.Millisecond, "worker must submit pending triggers once capacity returns")
+
+		submittedMu.Lock()
+		gotUIDs := append([]types.UID(nil), submittedUIDs...)
+		submittedMu.Unlock()
+		assert.ElementsMatch(t, []types.UID{"uid-1", "uid-2", "uid-3"}, gotUIDs)
 
 		pc.pendingRequeueMu.Lock()
 		finalPending := len(pc.pendingTriggerRequeues["clone-secret-pol"])
 		pc.pendingRequeueMu.Unlock()
 		assert.Zero(t, finalPending)
-		assert.Zero(t, q.NumRequeues("ngpol/a/b/c"), "normal policy key must be forgotten after maxRetries")
+		assert.Equal(t, int32(maxRetries+1), failingPolCalls.Load(), "ordinary policy key must execute 1 initial + maxRetries retries and stop")
+		assert.Zero(t, q.NumRequeues("gpol/failing-pol"), "ordinary policy key must be forgotten after maxRetries")
 	})
 }

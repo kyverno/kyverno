@@ -67,6 +67,7 @@ type WatchedSource struct {
 	Name            string
 	Selector        map[string]string
 	Found           bool
+	UID             types.UID
 	ResourceVersion string
 	ItemRVs         map[types.UID]string
 }
@@ -79,6 +80,7 @@ func (s WatchedSource) Clone() WatchedSource {
 		Name:            s.Name,
 		Selector:        maps.Clone(s.Selector),
 		Found:           s.Found,
+		UID:             s.UID,
 		ResourceVersion: s.ResourceVersion,
 		ItemRVs:         maps.Clone(s.ItemRVs),
 	}
@@ -309,8 +311,12 @@ func (cp *contextProvider) GetResourceContext(ctx context.Context, apiVersion, r
 	res, err := resourceInteface.Get(ctx, name, metav1.GetOptions{}, subresources...)
 	if len(subresources) == 0 && cp.trackSources {
 		found := err == nil && res != nil && res.GetLabels()[kyverno.LabelAppManagedBy] != kyverno.ValueKyvernoApp
-		var rv string
+		var (
+			uid types.UID
+			rv  string
+		)
 		if found {
+			uid = res.GetUID()
 			rv = res.GetResourceVersion()
 		}
 		cp.recordWatchedSource(WatchedSource{
@@ -318,6 +324,7 @@ func (cp *contextProvider) GetResourceContext(ctx context.Context, apiVersion, r
 			Namespace:       namespace,
 			Name:            name,
 			Found:           found,
+			UID:             uid,
 			ResourceVersion: rv,
 		})
 	}
