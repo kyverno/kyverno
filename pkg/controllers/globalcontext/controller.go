@@ -250,6 +250,9 @@ func (c *controller) requeueStoreFull(logger logr.Logger, key any) {
 func validateRunnable(gce *kyvernov2beta1.GlobalContextEntry) error {
 	switch {
 	case gce.Spec.KubernetesResource != nil:
+		if errs := gce.Spec.KubernetesResource.Validate(field.NewPath("spec", "kubernetesResource")); len(errs) > 0 {
+			return fmt.Errorf("%w: %w", store.ErrInvalidEntry, errs.ToAggregate())
+		}
 		return nil
 	case gce.Spec.APICall == nil:
 		return fmt.Errorf("%w: entry needs kubernetesResource or apiCall", store.ErrInvalidEntry)

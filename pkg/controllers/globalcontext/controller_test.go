@@ -243,6 +243,12 @@ func TestReconcile_InvalidSpecEvictsCachedEntry(t *testing.T) {
 			APICall: &kyvernov2beta1.ExternalAPICall{},
 		}},
 		{name: "no source", spec: kyvernov2beta1.GlobalContextEntrySpec{}},
+		{name: "resource without version", spec: kyvernov2beta1.GlobalContextEntrySpec{
+			KubernetesResource: &kyvernov2beta1.KubernetesResource{Group: "apps", Resource: "deployments"},
+		}},
+		{name: "resource without resource", spec: kyvernov2beta1.GlobalContextEntrySpec{
+			KubernetesResource: &kyvernov2beta1.KubernetesResource{Group: "apps", Version: "v1"},
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			gce := &kyvernov2beta1.GlobalContextEntry{ObjectMeta: metav1.ObjectMeta{Name: "cached"}, Spec: tc.spec}
