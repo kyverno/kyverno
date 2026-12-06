@@ -3705,6 +3705,119 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		_, otherPolSameTrCached := wm.dynamicWatchers[cmGVR].metadataCache[otherPolSameTrClone.GetUID()]
 		assert.True(t, otherPolSameTrCached, "different-policy same-trigger control clone must remain cached")
 		wm.client = mc
+
+		// 4. handleDelete must NOT recreate a clone whose source-delete cleanup is pending!
+		mc.created = nil
+		mc.applied = nil
+		pendClone, pendRes := makeCrossCloneRes("pol-dual-list", "pend-del-cm", "uid-pend-del-cm", tr.UID, "uid-pend-src")
+		wm.dynamicWatchers[cmGVR].metadataCache[pendClone.GetUID()] = pendRes
+		wm.pendingCloneDeletes = map[pendingCloneDeleteKey]struct{}{
+			{
+				gvr:           cmGVR,
+				policyKey:     "pol-dual-list",
+				triggerUID:    tr.UID,
+				sourceUID:     "uid-pend-src",
+				downstreamUID: pendClone.GetUID(),
+			}: {},
+		}
+		wm.handleDelete(pendClone, cmGVR)
+		assert.Empty(t, mc.created, "handleDelete must not recreate clone while pending source-delete cleanup owns its deletion")
+		assert.Empty(t, mc.applied)
+		_, pendStillCached := wm.dynamicWatchers[cmGVR].metadataCache[pendClone.GetUID()]
+		assert.False(t, pendStillCached)
+		assert.Empty(t, wm.pendingCloneDeletes)
+
+		// 5. Retry conditional DELETE (UID + ResourceVersion):
+		//    5a) In-place clone refresh between selection and DELETE returns 409 Conflict -> re-read sees new source-uid and discards stale cleanup!
+		refreshClone, refreshRes := makeCrossCloneRes("pol-dual-list", "refresh-cm", "uid-refresh-cm", tr.UID, "uid-src-old")
+		wm.dynamicWatchers[cmGVR].metadataCache[refreshClone.GetUID()] = refreshRes
+		var (
+			failInitialRefreshDel atomic.Bool
+			refreshRetryAttempts  atomic.Int32
+			sawRVPrecond          atomic.Value
+		)
+		failInitialRefreshDel.Store(true)
+		mc.getFn = func(_ context.Context, _, _, _, name string) (*unstructured.Unstructured, error) {
+			if name == "refresh-cm" {
+				refreshed := refreshClone.DeepCopy()
+				refreshed.SetResourceVersion("31")
+				lbls := refreshed.GetLabels()
+				lbls[common.GenerateSourceUIDLabel] = "uid-src-new"
+				refreshed.SetLabels(lbls)
+				return refreshed, nil
+			}
+			return nil, apierrors.NewNotFound(cmGVR.GroupResource(), name)
+		}
+		mc.deleteFn = func(_ context.Context, _, _, _, _ string, _ bool, options metav1.DeleteOptions) error {
+			if failInitialRefreshDel.Load() {
+				return errors.New("initial transient delete error")
+			}
+			refreshRetryAttempts.Add(1)
+			if options.Preconditions != nil && options.Preconditions.ResourceVersion != nil {
+				sawRVPrecond.Store(*options.Preconditions.ResourceVersion)
+			}
+			// Simulate in-place clone refresh updating RV to 31 before retry DELETE lands!
+			return apierrors.NewConflict(cmGVR.GroupResource(), "refresh-cm", errors.New("rv conflict"))
+		}
+		wm.lock.Lock()
+		assert.False(t, wm.deleteClonesForPolicyTriggerSourceLocked("pol-dual-list", tr.UID, "uid-src-old"))
+		wm.lock.Unlock()
+		failInitialRefreshDel.Store(false)
+		require.Eventually(t, func() bool {
+			wm.lock.Lock()
+			pendingCount := len(wm.pendingCloneDeletes)
+			wm.lock.Unlock()
+			return pendingCount == 0
+		}, time.Second, 5*time.Millisecond, "stale cleanup must be discarded when conflict re-read observes new source UID")
+		assert.Equal(t, "30", sawRVPrecond.Load(), "retry DELETE must include checked ResourceVersion precondition")
+		assert.Equal(t, int32(1), refreshRetryAttempts.Load(), "discarded stale cleanup must not issue another DELETE against refreshed clone")
+
+		//    5b) Conflict where live object still carries the SAME deleted source UID updates cached RV and retries until deleted!
+		bumpClone, bumpRes := makeCrossCloneRes("pol-dual-list", "bump-cm", "uid-bump-cm", tr.UID, "uid-src-bump")
+		bumpClone.SetResourceVersion("40")
+		bumpRes.Data = bumpClone
+		wm.dynamicWatchers[cmGVR].metadataCache[bumpClone.GetUID()] = bumpRes
+		var (
+			failInitialBumpDel atomic.Bool
+			deletedWithNewRV   atomic.Bool
+		)
+		failInitialBumpDel.Store(true)
+		mc.getFn = func(_ context.Context, _, _, _, name string) (*unstructured.Unstructured, error) {
+			if name == "bump-cm" {
+				bumped := bumpClone.DeepCopy()
+				bumped.SetResourceVersion("41")
+				return bumped, nil
+			}
+			return nil, apierrors.NewNotFound(cmGVR.GroupResource(), name)
+		}
+		mc.deleteFn = func(_ context.Context, _, _, _, _ string, _ bool, options metav1.DeleteOptions) error {
+			if failInitialBumpDel.Load() {
+				return errors.New("initial transient delete error")
+			}
+			if options.Preconditions != nil && options.Preconditions.ResourceVersion != nil {
+				if *options.Preconditions.ResourceVersion == "40" {
+					return apierrors.NewConflict(cmGVR.GroupResource(), "bump-cm", errors.New("rv bumped to 41"))
+				}
+				if *options.Preconditions.ResourceVersion == "41" {
+					deletedWithNewRV.Store(true)
+					return nil
+				}
+			}
+			return errors.New("missing expected RV precondition")
+		}
+		wm.lock.Lock()
+		assert.False(t, wm.deleteClonesForPolicyTriggerSourceLocked("pol-dual-list", tr.UID, "uid-src-bump"))
+		wm.lock.Unlock()
+		failInitialBumpDel.Store(false)
+		require.Eventually(t, func() bool {
+			wm.lock.Lock()
+			_, stillCachedBump := wm.dynamicWatchers[cmGVR].metadataCache[bumpClone.GetUID()]
+			pendingCount := len(wm.pendingCloneDeletes)
+			wm.lock.Unlock()
+			return !stillCachedBump && pendingCount == 0 && deletedWithNewRV.Load()
+		}, time.Second, 5*time.Millisecond, "conflict with unchanged source UID must refresh RV and retry deletion")
+		mc.deleteFn = nil
+		mc.getFn = nil
 	})
 
 	t.Run("RemoveTriggerSources invalidates in-flight tokens and failed second pass stops pass-one watchers", func(t *testing.T) {
@@ -3738,6 +3851,19 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		wm.lock.Unlock()
 		assert.False(t, resurrected, "pre-removal token must not resurrect removed trigger sources")
 		assert.Zero(t, liveWatchers, "no source watcher should be started for invalidated pre-removal token")
+
+		// 1b. Newer empty-source evaluation (sources == nil) must tombstone older concurrent tokens so late registration cannot resurrect stale watches!
+		olderTok := wm.NextSourceEvalToken("pol-empty-tomb", tr.UID)
+		newerEmptyTok := wm.NextSourceEvalToken("pol-empty-tomb", tr.UID)
+		require.NoError(t, wm.SyncSourceWatchersWithToken("pol-empty-tomb", &tr, nil, newerEmptyTok))
+		require.NoError(t, wm.SyncSourceWatchersWithToken("pol-empty-tomb", &tr, []libs.WatchedSource{srcPass1}, olderTok))
+		require.NoError(t, wm.AddSourceWatchersWithToken("pol-empty-tomb", &tr, []libs.WatchedSource{srcPass1}, olderTok))
+		wm.lock.Lock()
+		_, resurrectedAfterEmpty := wm.watchedSources["pol-empty-tomb"]
+		liveAfterEmpty := len(wm.sourceWatchers)
+		wm.lock.Unlock()
+		assert.False(t, resurrectedAfterEmpty, "older token must not overwrite newer empty-source result")
+		assert.Zero(t, liveAfterEmpty)
 
 		// 2. Multi-pass registration failure: pre-seed curEntry with ns-pass2-fail behind a temporarily live
 		// watcher that closes right before merge check so pass 1 installs ns-pass1 and pass 2 fails on ns-pass2-fail!

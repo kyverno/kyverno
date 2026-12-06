@@ -476,6 +476,7 @@ func (wm *WatchManager) registerSourceWatchers(
 		return nil
 	}
 	if !merge && len(sources) == 0 {
+		wm.recordTriggerRemovedSeqLocked(policyName, trigger.UID, evalToken)
 		wm.deleteTriggerSourcesEntryLocked(policyName, trigger.UID)
 		wm.lock.Unlock()
 		return nil
@@ -767,6 +768,21 @@ func (wm *WatchManager) deleteTriggerSourcesEntryLocked(policyName string, trigg
 	wm.reconcileSourceRefsLocked(policyName)
 }
 
+func (wm *WatchManager) recordTriggerRemovedSeqLocked(policyName string, triggerUID types.UID, seq uint64) {
+	if triggerUID == "" || seq == 0 {
+		return
+	}
+	if wm.triggerRemovedSeq == nil {
+		wm.triggerRemovedSeq = map[string]map[types.UID]uint64{}
+	}
+	if wm.triggerRemovedSeq[policyName] == nil {
+		wm.triggerRemovedSeq[policyName] = map[types.UID]uint64{}
+	}
+	if seq > wm.triggerRemovedSeq[policyName][triggerUID] {
+		wm.triggerRemovedSeq[policyName][triggerUID] = seq
+	}
+}
+
 func (wm *WatchManager) removeTriggerSourcesLocked(policyName string, trigger *kyverno.ResourceSpec) {
 	if policyName == "" {
 		return
@@ -783,14 +799,7 @@ func (wm *WatchManager) removeTriggerSourcesLocked(policyName string, trigger *k
 		return
 	}
 	if trigger.UID != "" {
-		removedSeq := wm.nextSourceEvalTokenLocked(policyName, trigger.UID)
-		if wm.triggerRemovedSeq == nil {
-			wm.triggerRemovedSeq = map[string]map[types.UID]uint64{}
-		}
-		if wm.triggerRemovedSeq[policyName] == nil {
-			wm.triggerRemovedSeq[policyName] = map[types.UID]uint64{}
-		}
-		wm.triggerRemovedSeq[policyName][trigger.UID] = removedSeq
+		wm.recordTriggerRemovedSeqLocked(policyName, trigger.UID, wm.nextSourceEvalTokenLocked(policyName, trigger.UID))
 	}
 	wm.deleteTriggerSourcesEntryLocked(policyName, trigger.UID)
 }
@@ -997,6 +1006,7 @@ func (wm *WatchManager) registerWatchers(policyName string, trigger *kyverno.Res
 
 		// if an entry for this GVR exists, update cache and ensure the watcher is running
 		if existing := wm.dynamicWatchers[gvr]; existing != nil {
+			wm.pruneStalePendingCloneDeletesOnSyncLocked(gvr, resource.GetUID(), types.UID(resource.GetLabels()[common.GenerateSourceUIDLabel]))
 			existing.metadataCache[resource.GetUID()] = Resource{
 				Name:            resource.GetName(),
 				Namespace:       resource.GetNamespace(),
@@ -1023,6 +1033,7 @@ func (wm *WatchManager) registerWatchers(policyName string, trigger *kyverno.Res
 
 		// Cache an acknowledged write *before* starting the watch. A watch
 		// setup error must not make it invisible to same-process cleanup.
+		wm.pruneStalePendingCloneDeletesOnSyncLocked(gvr, resource.GetUID(), types.UID(resource.GetLabels()[common.GenerateSourceUIDLabel]))
 		metadataCache := map[types.UID]Resource{
 			resource.GetUID(): {
 				Name:            resource.GetName(),
@@ -1385,9 +1396,20 @@ func (wm *WatchManager) deleteResourceWithUID(res Resource, uid types.UID) error
 }
 
 func (wm *WatchManager) deleteResourceWithUIDContext(ctx context.Context, res Resource, uid types.UID) error {
+	return wm.deleteResourceWithUIDAndRVContext(ctx, res, uid, "")
+}
+
+func (wm *WatchManager) deleteResourceWithUIDAndRVContext(ctx context.Context, res Resource, uid types.UID, rv string) error {
 	options := metav1.DeleteOptions{}
-	if uid != "" {
-		options.Preconditions = &metav1.Preconditions{UID: &uid}
+	if uid != "" || rv != "" {
+		precond := &metav1.Preconditions{}
+		if uid != "" {
+			precond.UID = &uid
+		}
+		if rv != "" {
+			precond.ResourceVersion = &rv
+		}
+		options.Preconditions = precond
 	}
 	return wm.client.DeleteResource(ctx, res.Data.GetAPIVersion(), res.Data.GetKind(), res.Namespace, res.Name, false, options)
 }
@@ -2104,6 +2126,34 @@ func (wm *WatchManager) clearPendingCloneDeletesForDownstreamLocked(gvr schema.G
 	}
 }
 
+func (wm *WatchManager) clearPendingCloneDeletesForDownstreamSourceLocked(gvr schema.GroupVersionResource, downstreamUID, sourceUID types.UID) {
+	for k := range wm.pendingCloneDeletes {
+		if k.gvr == gvr && k.downstreamUID == downstreamUID && (sourceUID == "" || k.sourceUID == sourceUID) {
+			delete(wm.pendingCloneDeletes, k)
+		}
+	}
+}
+
+func (wm *WatchManager) pruneStalePendingCloneDeletesOnSyncLocked(gvr schema.GroupVersionResource, downstreamUID, newSourceUID types.UID) {
+	if downstreamUID == "" {
+		return
+	}
+	for k := range wm.pendingCloneDeletes {
+		if k.gvr == gvr && k.downstreamUID == downstreamUID && k.sourceUID != newSourceUID {
+			delete(wm.pendingCloneDeletes, k)
+		}
+	}
+}
+
+func (wm *WatchManager) hasPendingCloneDeleteForSourceLocked(gvr schema.GroupVersionResource, downstreamUID, sourceUID types.UID) bool {
+	for k := range wm.pendingCloneDeletes {
+		if k.gvr == gvr && k.downstreamUID == downstreamUID && (sourceUID == "" || k.sourceUID == sourceUID) {
+			return true
+		}
+	}
+	return false
+}
+
 func (wm *WatchManager) enqueuePendingCloneDeleteLocked(key pendingCloneDeleteKey) {
 	if wm.shuttingDown {
 		return
@@ -2122,10 +2172,6 @@ func (wm *WatchManager) enqueuePendingCloneDeleteLocked(key pendingCloneDeleteKe
 
 	go func() {
 		defer wm.finishInflight(done)
-		type pendingWork struct {
-			key pendingCloneDeleteKey
-			res Resource
-		}
 		for {
 			timer := time.NewTimer(backoff)
 			select {
@@ -2141,11 +2187,30 @@ func (wm *WatchManager) enqueuePendingCloneDeleteLocked(key pendingCloneDeleteKe
 				wm.lock.Unlock()
 				return
 			}
-			work := make([]pendingWork, 0, len(wm.pendingCloneDeletes))
+			keys := make([]pendingCloneDeleteKey, 0, len(wm.pendingCloneDeletes))
 			for k := range wm.pendingCloneDeletes {
+				keys = append(keys, k)
+			}
+			wm.lock.Unlock()
+
+			for _, k := range keys {
+				wm.lock.Lock()
+				if wm.shuttingDown {
+					wm.lock.Unlock()
+					break
+				}
+				if _, stillPending := wm.pendingCloneDeletes[k]; !stillPending {
+					wm.lock.Unlock()
+					continue
+				}
+				if k.policyKey != "" && k.triggerUID != "" && wm.pendingGenerates[generateKey(k.policyKey, k.triggerUID)] != nil {
+					wm.lock.Unlock()
+					continue
+				}
 				dw := wm.dynamicWatchers[k.gvr]
 				if dw == nil {
 					delete(wm.pendingCloneDeletes, k)
+					wm.lock.Unlock()
 					continue
 				}
 				res, exists := dw.metadataCache[k.downstreamUID]
@@ -2154,30 +2219,57 @@ func (wm *WatchManager) enqueuePendingCloneDeleteLocked(key pendingCloneDeleteKe
 					(k.policyKey != "" && !matchesResourcePolicy(res, k.policyKey)) ||
 					(k.triggerUID != "" && types.UID(res.Labels[common.GenerateTriggerUIDLabel]) != k.triggerUID) {
 					delete(wm.pendingCloneDeletes, k)
+					wm.lock.Unlock()
 					continue
 				}
-				work = append(work, pendingWork{key: k, res: res})
-			}
-			if len(work) == 0 {
-				wm.cloneDeleteRetrying = false
+				checkedRV := res.Data.GetResourceVersion()
+				resCopy := res
+				resCopy.Data = res.Data.DeepCopy()
 				wm.lock.Unlock()
-				return
-			}
-			wm.lock.Unlock()
 
-			for _, item := range work {
 				delCtx, cancel := context.WithTimeout(retryCtx, wm.getSourceListTimeout())
-				err := wm.deleteResourceWithUIDContext(delCtx, item.res, item.key.downstreamUID)
+				err := wm.deleteResourceWithUIDAndRVContext(delCtx, resCopy, k.downstreamUID, checkedRV)
 				cancel()
 				if err == nil || apierrors.IsNotFound(err) {
 					wm.lock.Lock()
-					if dw := wm.dynamicWatchers[item.key.gvr]; dw != nil {
-						delete(dw.metadataCache, item.key.downstreamUID)
+					if dw := wm.dynamicWatchers[k.gvr]; dw != nil {
+						if cur, ok := dw.metadataCache[k.downstreamUID]; ok && types.UID(cur.Labels[common.GenerateSourceUIDLabel]) == k.sourceUID {
+							delete(dw.metadataCache, k.downstreamUID)
+						}
 					}
-					wm.clearPendingCloneDeletesForDownstreamLocked(item.key.gvr, item.key.downstreamUID)
+					wm.clearPendingCloneDeletesForDownstreamSourceLocked(k.gvr, k.downstreamUID, k.sourceUID)
 					wm.lock.Unlock()
-				} else if retryCtx.Err() == nil {
-					wm.log.Error(err, "retrying source-deleted clone cleanup failed", "name", item.res.Name, "namespace", item.res.Namespace)
+					continue
+				}
+				if apierrors.IsConflict(err) {
+					getCtx, getCancel := context.WithTimeout(retryCtx, wm.getSourceListTimeout())
+					liveObj, getErr := wm.client.GetResource(getCtx, resCopy.Data.GetAPIVersion(), resCopy.Data.GetKind(), resCopy.Namespace, resCopy.Name)
+					getCancel()
+					wm.lock.Lock()
+					if apierrors.IsNotFound(getErr) {
+						if dw := wm.dynamicWatchers[k.gvr]; dw != nil {
+							if cur, ok := dw.metadataCache[k.downstreamUID]; ok && types.UID(cur.Labels[common.GenerateSourceUIDLabel]) == k.sourceUID {
+								delete(dw.metadataCache, k.downstreamUID)
+							}
+						}
+						wm.clearPendingCloneDeletesForDownstreamSourceLocked(k.gvr, k.downstreamUID, k.sourceUID)
+					} else if getErr == nil && liveObj != nil {
+						if liveObj.GetUID() != k.downstreamUID || types.UID(liveObj.GetLabels()[common.GenerateSourceUIDLabel]) != k.sourceUID {
+							// Downstream was refreshed in-place or replaced with a new source UID; discard stale cleanup.
+							delete(wm.pendingCloneDeletes, k)
+						} else if dw := wm.dynamicWatchers[k.gvr]; dw != nil {
+							if cur, ok := dw.metadataCache[k.downstreamUID]; ok && types.UID(cur.Labels[common.GenerateSourceUIDLabel]) == k.sourceUID {
+								cur.Data = liveObj.DeepCopy()
+								cur.Labels = liveObj.GetLabels()
+								dw.metadataCache[k.downstreamUID] = cur
+							}
+						}
+					}
+					wm.lock.Unlock()
+					continue
+				}
+				if retryCtx.Err() == nil {
+					wm.log.Error(err, "retrying source-deleted clone cleanup failed", "name", resCopy.Name, "namespace", resCopy.Namespace)
 				}
 			}
 
@@ -2990,6 +3082,16 @@ func (wm *WatchManager) handleDelete(obj *unstructured.Unstructured, gvr schema.
 				}
 			}
 		} else {
+			objSourceUID := types.UID(labels[common.GenerateSourceUIDLabel])
+			if wm.hasPendingCloneDeleteForSourceLocked(gvr, uid, objSourceUID) {
+				// The source is gone and this delete comes from pending source cleanup; do not recreate.
+				if cur, exists := watcher.metadataCache[uid]; exists &&
+					(objSourceUID == "" || types.UID(cur.Labels[common.GenerateSourceUIDLabel]) == objSourceUID) {
+					delete(watcher.metadataCache, uid)
+				}
+				wm.clearPendingCloneDeletesForDownstreamSourceLocked(gvr, uid, objSourceUID)
+				return
+			}
 			if resource, ok := watcher.metadataCache[uid]; ok {
 				// if the resource is already in the cache, then it is the downstream resource that has been deleted by the user or the controller.
 				wm.log.V(4).Info("downstream resource deleted", "name", obj.GetName(), "namespace", obj.GetNamespace())

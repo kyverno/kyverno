@@ -1712,6 +1712,33 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 				{Expression: `generator.Apply(variables.nsName, (variables.sources).filter(s, s.data.allow == "dHJ1ZQ=="))`},
 			},
 		}), "parenthesized CEL filter on source variable must disable direct clone fast path")
+		assert.False(t, isPureClonePolicySpec(&policiesv1beta1.GeneratingPolicySpec{
+			Variables: []admissionregistrationv1.Variable{
+				{Name: "nsName", Expression: "object.metadata.name"},
+				{Name: "source", Expression: `resource.Get("v1", "secrets", "mc-src-ns", request.operation == "CREATE" ? "s1" : "s2")`},
+			},
+			Generation: []policiesv1beta1.Generation{
+				{Expression: `generator.Apply(variables.nsName, [variables.source])`},
+			},
+		}), "operation-dependent resource.Get argument must disable direct clone fast path")
+		assert.False(t, isPureClonePolicySpec(&policiesv1beta1.GeneratingPolicySpec{
+			Variables: []admissionregistrationv1.Variable{
+				{Name: "nsName", Expression: `request.operation == "CREATE" ? "ns-a" : "ns-b"`},
+				{Name: "source", Expression: `resource.Get("v1", "secrets", "mc-src-ns", "s1")`},
+			},
+			Generation: []policiesv1beta1.Generation{
+				{Expression: `generator.Apply(variables.nsName, [variables.source])`},
+			},
+		}), "operation-dependent target namespace variable must disable direct clone fast path")
+		assert.True(t, isPureClonePolicySpec(&policiesv1beta1.GeneratingPolicySpec{
+			Variables: []admissionregistrationv1.Variable{
+				{Name: "nsName", Expression: "object.metadata.name"},
+				{Name: "source", Expression: `resource.Get("v1", "secrets", "mc-src-ns", "s1")`},
+			},
+			Generation: []policiesv1beta1.Generation{
+				{Expression: `generator.Apply(variables.nsName, [variables.source])`},
+			},
+		}), "plain static clone policy must remain eligible for direct clone fast path")
 
 		ctrl, _, client, _ := newHarness(t, policy, ns1, src)
 		var (
