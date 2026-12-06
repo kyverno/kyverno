@@ -847,6 +847,9 @@ func (wm *WatchManager) sourceChangedSinceObservation(parentCtx context.Context,
 		obj, err := resClient.Get(ctx, src.Name, metav1.GetOptions{})
 		if err != nil {
 			if apierrors.IsNotFound(err) {
+				if src.Found && src.UID != "" {
+					wm.deleteClonesBySourceUID(src.GVR, src.UID)
+				}
 				return src.Found, nil
 			}
 			return false, err
@@ -1985,6 +1988,34 @@ func (wm *WatchManager) handleSourceUpdate(sw *sourceWatcher, key sourceWatchKey
 	wm.dispatchRequeueWithOp(requeueFn, admissionv1.Update, toRequeue)
 }
 
+func (wm *WatchManager) deleteClonesBySourceUID(gvr schema.GroupVersionResource, sourceUID types.UID) {
+	if sourceUID == "" {
+		return
+	}
+	wm.lock.Lock()
+	defer wm.lock.Unlock()
+	wm.deleteClonesForSourceUIDLocked(gvr, sourceUID)
+}
+
+func (wm *WatchManager) deleteClonesForSourceUIDLocked(gvr schema.GroupVersionResource, sourceUID types.UID) {
+	if sourceUID == "" {
+		return
+	}
+	dw := wm.dynamicWatchers[gvr]
+	if dw == nil {
+		return
+	}
+	var uids []types.UID
+	for cachedUID, res := range dw.metadataCache {
+		if res.Data != nil && types.UID(res.Labels[common.GenerateSourceUIDLabel]) == sourceUID {
+			uids = append(uids, cachedUID)
+		}
+	}
+	for _, cachedUID := range uids {
+		wm.deleteCachedDownstream(wm.log, dw, cachedUID, dw.metadataCache[cachedUID])
+	}
+}
+
 func (wm *WatchManager) handleSourceDelete(sw *sourceWatcher, key sourceWatchKey, obj *unstructured.Unstructured) {
 	if obj == nil || obj.GetLabels()[kyverno.LabelAppManagedBy] == kyverno.ValueKyvernoApp {
 		return
@@ -2023,6 +2054,7 @@ func (wm *WatchManager) handleSourceDelete(sw *sourceWatcher, key sourceWatchKey
 				}
 			}
 		}
+		wm.deleteClonesForSourceUIDLocked(key.GVR, uid)
 	}
 	wm.lock.Unlock()
 

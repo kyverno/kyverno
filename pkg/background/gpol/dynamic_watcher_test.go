@@ -3083,11 +3083,15 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 			watchedSources: map[string]map[types.UID]triggerWatchedSources{
 				"pol-list": {
 					tr.UID: {
-						trigger: tr,
+						trigger:             tr,
+						complete:            true,
+						expectedDownstreams: 1,
 						sources: []libs.WatchedSource{{
 							GVR:       secretGVR,
 							Namespace: "source-ns",
 							Selector:  map[string]string{"sync": "true"},
+							Found:     true,
+							ItemRVs:   map[types.UID]string{"uid-src-list": "1"},
 						}},
 					},
 				},
@@ -3228,7 +3232,7 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 			Data:      cloneObj,
 		}
 
-		makeSetup := func(dwWatcher watch.Interface, expectedDownstreams int, cloneLive bool) (*WatchManager, *sourceWatcher, *atomic.Int32) {
+		makeSetup := func(dwWatcher watch.Interface, expectedDownstreams int, liveUID types.UID) (*WatchManager, *sourceWatcher, *atomic.Int32) {
 			var requeues atomic.Int32
 			sw := &sourceWatcher{
 				lastObjects: map[types.UID]sourceObjState{
@@ -3237,8 +3241,10 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 			}
 			mc := &MockClient{
 				getFn: func(_ context.Context, _, _, namespace, name string) (*unstructured.Unstructured, error) {
-					if cloneLive && namespace == "target-ns" && name == "sec-1" {
-						return cloneObj.DeepCopy(), nil
+					if liveUID != "" && namespace == "target-ns" && name == "sec-1" {
+						cp := cloneObj.DeepCopy()
+						cp.SetUID(liveUID)
+						return cp, nil
 					}
 					return nil, apierrors.NewNotFound(secretGVR.GroupResource(), name)
 				},
@@ -3283,24 +3289,29 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		updatedSrc := makeUnstructured("11", "", "v1", "Secret", "sec-1", "source-ns", "uid-sec-1", nil)
 
 		// Case 1: Cached clone whose downstream watcher is nil MUST requeue the trigger.
-		wmNil, swNil, reqNil := makeSetup(nil, 1, true)
+		wmNil, swNil, reqNil := makeSetup(nil, 1, "uid-clone-1")
 		wmNil.handleSourceUpdate(swNil, key, updatedSrc)
 		assert.Equal(t, int32(1), reqNil.Load(), "stopped downstream watcher (nil) must requeue trigger on source RV update")
 
-		// Case 2: Live downstream watcher with complete live desired clone set expects NO requeue.
-		wmLive, swLive, reqLive := makeSetup(watch.MockWatcher{StopFunc: func() {}}, 1, true)
+		// Case 2: Live downstream watcher with complete live desired clone set (matching UID) expects NO requeue.
+		wmLive, swLive, reqLive := makeSetup(watch.MockWatcher{StopFunc: func() {}}, 1, "uid-clone-1")
 		wmLive.handleSourceUpdate(swLive, key, updatedSrc)
 		assert.Zero(t, reqLive.Load(), "live downstream watcher with complete live clone set must skip duplicate requeue")
 
 		// Case 3: Live downstream watcher with missing sibling target (expected 2, cached 1) MUST requeue.
-		wmPartial, swPartial, reqPartial := makeSetup(watch.MockWatcher{StopFunc: func() {}}, 2, true)
+		wmPartial, swPartial, reqPartial := makeSetup(watch.MockWatcher{StopFunc: func() {}}, 2, "uid-clone-1")
 		wmPartial.handleSourceUpdate(swPartial, key, updatedSrc)
 		assert.Equal(t, int32(1), reqPartial.Load(), "incomplete cached downstream set must requeue trigger so missing target is recreated")
 
 		// Case 4: Live downstream watcher where cached clone was deleted ahead of its watch MUST requeue.
-		wmDeletedLive, swDeletedLive, reqDeletedLive := makeSetup(watch.MockWatcher{StopFunc: func() {}}, 1, false)
+		wmDeletedLive, swDeletedLive, reqDeletedLive := makeSetup(watch.MockWatcher{StopFunc: func() {}}, 1, "")
 		wmDeletedLive.handleSourceUpdate(swDeletedLive, key, updatedSrc)
 		assert.Equal(t, int32(1), reqDeletedLive.Load(), "stale cache entry whose live clone is already gone must requeue trigger")
+
+		// Case 5: Same-name replacement in target namespace with a DIFFERENT UID MUST requeue!
+		wmReplacedUID, swReplacedUID, reqReplacedUID := makeSetup(watch.MockWatcher{StopFunc: func() {}}, 1, "uid-clone-replaced")
+		wmReplacedUID.handleSourceUpdate(swReplacedUID, key, updatedSrc)
+		assert.Equal(t, int32(1), reqReplacedUID.Load(), "same-name target with mismatched UID must requeue trigger")
 	})
 
 	t.Run("multi-list selectors authorize direct clone update via selecting dependency provenance", func(t *testing.T) {
@@ -3431,6 +3442,15 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		wm.handleUpdateFromWatcher(dw, prodUpdated, secretGVR)
 		assert.Equal(t, int32(3), fallbackRequeues.Load(), "failed downstream ListResource must requeue trigger")
 		mc.err = nil
+
+		// Downstream LIST succeeds but propagateToDownstream (UpdateResource) fails -> must requeue affected trigger and leave cache hash unchanged!
+		priorHash := dw.metadataCache[prodClone.GetUID()].Hash
+		failUpdateClient := &failingUpdateClient{MockClient: mc}
+		wm.client = failUpdateClient
+		wm.handleUpdateFromWatcher(dw, prodUpdated, secretGVR)
+		assert.Equal(t, int32(4), fallbackRequeues.Load(), "failed downstream propagation must requeue affected trigger")
+		assert.Equal(t, priorHash, dw.metadataCache[prodClone.GetUID()].Hash, "failed propagation must leave cached hash unchanged")
+		wm.client = mc
 	})
 
 	t.Run("RemoveTriggerSources invalidates in-flight tokens and failed second pass stops pass-one watchers", func(t *testing.T) {
@@ -3576,4 +3596,12 @@ func (c *listCountingClient) ListResource(ctx context.Context, apiVersion, kind,
 		c.onList()
 	}
 	return c.MockClient.ListResource(ctx, apiVersion, kind, namespace, lselector)
+}
+
+type failingUpdateClient struct {
+	*MockClient
+}
+
+func (c *failingUpdateClient) UpdateResource(_ context.Context, _, _, _ string, _ interface{}, _ bool, _ ...string) (*unstructured.Unstructured, error) {
+	return nil, errors.New("simulated downstream update error")
 }
