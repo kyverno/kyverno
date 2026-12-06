@@ -219,19 +219,25 @@ test('workflow enforces least-privilege permissions and checks out the resolved 
   assert.match(acknowledge, /pull-requests: write/);
   assert.match(acknowledge, /needs\.prepare\.outputs\.authorized == 'true'/);
 
-  // images and cli stay read-only and check out the resolved PR head SHA without persisting credentials
+  // images and cli stay read-only, depend on prepare, gate on authorization + sha, and check out the resolved PR head SHA without persisting credentials
   for (const name of ['images', 'cli']) {
     const job = jobBlock(name);
     assert.doesNotMatch(job, /: write/);
+    assert.match(job, /needs:\n\s+- prepare\b/);
+    assert.match(job, /needs\.prepare\.outputs\.authorized == 'true'/);
+    assert.match(job, /needs\.prepare\.outputs\.sha != ''/);
     assert.match(job, /contents: read/);
     assert.match(job, /ref: \$\{\{ needs\.prepare\.outputs\.sha \}\}/);
     assert.match(job, /persist-credentials: false/);
     assert.doesNotMatch(job, /github\.ref_name/);
   }
 
-  // conformance-tests stays read-only and passes the resolved PR head SHA via input ref
+  // conformance-tests stays read-only, depends on prepare, gates on authorization + sha, and passes the resolved PR head SHA via input ref
   const conformance = jobBlock('conformance-tests');
   assert.doesNotMatch(conformance, /: write/);
+  assert.match(conformance, /needs:\n\s+- prepare\b/);
+  assert.match(conformance, /needs\.prepare\.outputs\.authorized == 'true'/);
+  assert.match(conformance, /needs\.prepare\.outputs\.sha != ''/);
   assert.match(conformance, /contents: read/);
   assert.match(conformance, /packages: read/);
   assert.match(conformance, /uses: \.\/\.github\/workflows\/tests-conformance\.yaml/);
