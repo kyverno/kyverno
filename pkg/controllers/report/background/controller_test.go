@@ -15,6 +15,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	reportresource "github.com/kyverno/kyverno/pkg/controllers/report/resource"
 	reportutils "github.com/kyverno/kyverno/pkg/utils/report"
+	openreportsv1alpha1 "github.com/openreports/reports-api/apis/openreports.io/v1alpha1"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -23,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 )
@@ -34,12 +36,15 @@ func TestReconcileReportChecksResourceUID(t *testing.T) {
 	gvr := schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}
 	gvk := schema.GroupVersionKind{Version: "v1", Kind: "Namespace"}
 	for _, tc := range []struct {
-		name      string
-		queuedUID types.UID
-		wantScan  bool
+		name              string
+		queuedUID         types.UID
+		replaceDuringScan bool
+		wantScan          bool
+		wantUpdate        bool
 	}{
-		{name: "same UID", queuedUID: liveUID, wantScan: true},
-		{name: "resource replaced", queuedUID: "deleted-uid"},
+		{name: "same UID", queuedUID: liveUID, wantScan: true, wantUpdate: true},
+		{name: "resource replaced before scan", queuedUID: "deleted-uid"},
+		{name: "resource replaced during scan", queuedUID: liveUID, replaceDuringScan: true, wantScan: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -49,15 +54,32 @@ func TestReconcileReportChecksResourceUID(t *testing.T) {
 			resource.SetName("test-namespace")
 			resource.SetUID(liveUID)
 			dynamicClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), resource)
-			kyvernoClient := versionedfake.NewSimpleClientset()
+			report := reportutils.NewBackgroundScanReport("", string(tc.queuedUID), gvk, resource.GetName(), tc.queuedUID).(*reportsv1.ClusterEphemeralReport)
+			report.SetName(string(tc.queuedUID))
+			report.SetResourceVersion("1")
+			reportutils.SetResults(report, openreportsv1alpha1.ReportResult{Policy: "test-policy", Result: "pass"})
+			kyvernoClient := versionedfake.NewSimpleClientset(report)
+			if tc.replaceDuringScan {
+				kyvernoClient.PrependReactor("get", "clusterephemeralreports", func(clienttesting.Action) (bool, runtime.Object, error) {
+					replacement := resource.DeepCopy()
+					replacement.SetUID("replacement-uid")
+					require.NoError(t, dynamicClient.Tracker().Update(gvr, replacement, ""))
+					return false, nil, nil
+				})
+			}
 			c := &controller{
 				client:        dclient.NewFakeClientWithDisco(dynamicClient, nil, dclient.NewFakeDiscoveryClient(nil)),
 				kyvernoClient: kyvernoClient,
+				policyReports: true,
 			}
 
-			err := c.reconcileReport(t.Context(), "", string(tc.queuedUID), true, tc.queuedUID, gvk, gvr, reportresource.Resource{Name: resource.GetName()}, nil, nil, nil)
+			err := c.reconcileReport(t.Context(), "", string(tc.queuedUID), false, tc.queuedUID, gvk, gvr, reportresource.Resource{Name: resource.GetName()}, nil, nil, nil)
 			require.NoError(t, err)
-			if tc.wantScan {
+			if tc.wantUpdate {
+				require.Len(t, kyvernoClient.Actions(), 2)
+				require.True(t, kyvernoClient.Actions()[0].Matches("get", "clusterephemeralreports"))
+				require.True(t, kyvernoClient.Actions()[1].Matches("update", "clusterephemeralreports"))
+			} else if tc.wantScan {
 				require.Len(t, kyvernoClient.Actions(), 1)
 				require.True(t, kyvernoClient.Actions()[0].Matches("get", "clusterephemeralreports"))
 			} else {
