@@ -16,6 +16,7 @@ import (
 	celengine "github.com/kyverno/kyverno/pkg/cel/engine"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
 	gpolengine "github.com/kyverno/kyverno/pkg/cel/policies/gpol/engine"
+	gpoltemplate "github.com/kyverno/kyverno/pkg/cel/policies/gpol/template"
 	"github.com/kyverno/kyverno/pkg/cel/requestbudget"
 	"github.com/kyverno/kyverno/pkg/client/clientset/versioned"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
@@ -185,11 +186,11 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 			isSync = policySpec.SynchronizationEnabled()
 			matchConstraints = policySpec.MatchConstraints
 		}
-		hasOldObjectMatch := matchConditionsReferenceOldObject(policySpec)
+		hasOldObjectDep := policyReferencesOldObject(policySpec)
 		if admissionRequest == nil {
 			preferredOp := ur.Spec.Context.AdmissionRequestInfo.Operation
 			op, opAllowed := selectBackgroundOperation(matchConstraints, triggerGVR, trigger.GetName(), preferredOp)
-			if !opAllowed || (hasOldObjectMatch && (op == admissionv1.Update || (preferredOp == "" && ur.Spec.RuleContext[i].Synchronize))) {
+			if !opAllowed || (hasOldObjectDep && (op == admissionv1.Update || (preferredOp == "" && ur.Spec.RuleContext[i].Synchronize))) {
 				if !isSync {
 					c.watchManager.RemoveTriggerSources(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger)
 				}
@@ -271,7 +272,7 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 			engineResponse = engineResponse.WithPolicy(engineapi.NewGeneratingPolicyFromLike(res.Policy))
 			if res.Result.Status() == engineapi.RuleStatusSkip {
 				if isSync {
-					c.watchManager.RemoveTriggerSources(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger)
+					c.watchManager.MarkTriggerSkipped(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger)
 				}
 				c.eventGen.Add(event.NewPolicyExceptionEvents(engineResponse, *res.Result, event.GeneratePolicyController)...)
 			} else if res.Result.Status() == engineapi.RuleStatusError || res.Result.Status() == engineapi.RuleStatusFail {
@@ -342,7 +343,7 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 						}
 					}
 					completeDownstreams := watchersSynced && (!ur.Spec.RuleContext[i].CacheRestore || len(resourcesToSync) > 0)
-					allowDirectClone := completeDownstreams && len(policy.Exceptions) == 0 && canAllowDirectCloneFastPath(policySpec, trigger.GetUID(), trackedSources, resourcesToSync)
+					allowDirectClone := completeDownstreams && len(policy.Exceptions) == 0 && canAllowDirectCloneFastPath(policySpec, c.restMapper, trigger.GetUID(), trackedSources, resourcesToSync)
 					if err := c.watchManager.SyncSourceWatchersWithState(
 						ur.Spec.GetPolicyKey(),
 						&ur.Spec.RuleContext[i].Trigger,
@@ -717,12 +718,25 @@ func updateURStatus(statusControl common.StatusControlInterface, ur kyvernov2.Up
 
 func canAllowDirectCloneFastPath(
 	spec *policiesv1beta1.GeneratingPolicySpec,
+	restMapper meta.RESTMapper,
 	triggerUID types.UID,
 	trackedSources []libs.WatchedSource,
 	generatedResources []*unstructured.Unstructured,
 ) bool {
-	if !isPureClonePolicySpec(spec) || len(generatedResources) == 0 {
+	if !isPureClonePolicySpec(spec) || restMapper == nil || len(generatedResources) == 0 {
 		return false
+	}
+	observedCounts := make(map[types.UID]int)
+	observedSourceGVR := make(map[types.UID]schema.GroupVersionResource)
+	for _, src := range trackedSources {
+		if src.UID != "" {
+			observedCounts[src.UID]++
+			observedSourceGVR[src.UID] = src.GVR
+		}
+		for uid := range src.ItemRVs {
+			observedCounts[uid]++
+			observedSourceGVR[uid] = src.GVR
+		}
 	}
 	clonedSourceUIDs := make(map[types.UID]struct{}, len(generatedResources))
 	for _, res := range generatedResources {
@@ -733,16 +747,16 @@ func canAllowDirectCloneFastPath(
 		if srcUID == "" || srcUID == triggerUID {
 			return false
 		}
+		srcGVR, observed := observedSourceGVR[srcUID]
+		if !observed {
+			return false
+		}
+		gvk := res.GroupVersionKind()
+		mapping, err := restMapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+		if err != nil || mapping.Resource != srcGVR {
+			return false
+		}
 		clonedSourceUIDs[srcUID] = struct{}{}
-	}
-	observedCounts := make(map[types.UID]int)
-	for _, src := range trackedSources {
-		if src.UID != "" {
-			observedCounts[src.UID]++
-		}
-		for uid := range src.ItemRVs {
-			observedCounts[uid]++
-		}
 	}
 	for uid, count := range observedCounts {
 		if count > 1 {
@@ -1096,12 +1110,34 @@ func celTokensVarUsage(toks []celToken, varName string) (count int, fieldAccess 
 	return count, fieldAccess
 }
 
-func matchConditionsReferenceOldObject(spec *policiesv1beta1.GeneratingPolicySpec) bool {
+func policyReferencesOldObject(spec *policiesv1beta1.GeneratingPolicySpec) bool {
 	if spec == nil {
 		return false
 	}
 	for _, mc := range spec.MatchConditions {
 		if celExprReferencesOldObject(mc.Expression) {
+			return true
+		}
+	}
+	for _, v := range spec.Variables {
+		if celExprReferencesOldObject(v.Expression) {
+			return true
+		}
+	}
+	for _, gen := range spec.Generation {
+		if gen.Expression != "" && celExprReferencesOldObject(gen.Expression) {
+			return true
+		}
+		if gen.Template != nil && gen.Template.Interpolate == policiesv1beta1.InterpolationModeCEL {
+			for _, tplExpr := range gpoltemplate.ExtractExpressions(gen.Template.Value) {
+				if celExprReferencesOldObject(tplExpr) {
+					return true
+				}
+			}
+		}
+	}
+	for _, aa := range spec.AuditAnnotations {
+		if celExprReferencesOldObject(aa.ValueExpression) {
 			return true
 		}
 	}
