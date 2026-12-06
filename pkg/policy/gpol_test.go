@@ -2,6 +2,7 @@ package policy
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -917,4 +918,31 @@ func TestGetGpolTriggers_WildcardAPIGroups(t *testing.T) {
 		}, versionsBySubresource)
 	})
 
+	t.Run("namespace list error does not block other triggers", func(t *testing.T) {
+		dynamicClient := client.GetDynamicInterface().(*dynamicfake.FakeDynamicClient)
+		dynamicClient.ClearActions()
+		dynamicClient.PrependReactor("list", "namespaces", func(clienttesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("namespace list failed")
+		})
+		match := &admissionregistrationv1.MatchResources{
+			ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+				RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+					Rule: admissionregistrationv1.Rule{
+						APIGroups:   []string{""},
+						APIVersions: []string{"v1"},
+						Resources:   []string{"namespaces", "configmaps"},
+					},
+				},
+			}},
+		}
+
+		triggers := pc.getGpolTriggers(match, "default")
+		actions := dynamicClient.Actions()
+		require.Len(t, actions, 2)
+		assert.True(t, actions[0].Matches("list", "namespaces"))
+		assert.True(t, actions[1].Matches("list", "configmaps"))
+		require.Len(t, triggers, 1)
+		assert.Equal(t, "core-config", triggers[0].GetName())
+		assert.Equal(t, "default", triggers[0].GetNamespace())
+	})
 }
