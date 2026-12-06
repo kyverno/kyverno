@@ -47,6 +47,8 @@ const (
 	Workers        = 1
 	ControllerName = "resource-report-controller"
 	maxRetries     = 5
+	// resyncKey is the queue key of a periodic re-evaluation
+	resyncKey = "resync"
 )
 
 type Resource struct {
@@ -136,36 +138,42 @@ func NewController(
 	}
 	if vpolInformer != nil {
 		c.vpolLister = vpolInformer.Lister()
+		c.refreshOnResync(vpolInformer.Informer())
 		if _, _, err := controllerutils.AddDefaultEventHandlers(logger, vpolInformer.Informer(), c.queue); err != nil {
 			logger.Error(err, "failed to register event handlers")
 		}
 	}
 	if nvpolInformer != nil {
 		c.nvpolLister = nvpolInformer.Lister()
+		c.refreshOnResync(nvpolInformer.Informer())
 		if _, _, err := controllerutils.AddDefaultEventHandlers(logger, nvpolInformer.Informer(), c.queue); err != nil {
 			logger.Error(err, "failed to register event handlers")
 		}
 	}
 	if mpolInformer != nil {
 		c.mpolLister = mpolInformer.Lister()
+		c.refreshOnResync(mpolInformer.Informer())
 		if _, _, err := controllerutils.AddDefaultEventHandlers(logger, mpolInformer.Informer(), c.queue); err != nil {
 			logger.Error(err, "failed to register event handlers")
 		}
 	}
 	if nmpolInformer != nil {
 		c.nmpolLister = nmpolInformer.Lister()
+		c.refreshOnResync(nmpolInformer.Informer())
 		if _, _, err := controllerutils.AddDefaultEventHandlers(logger, nmpolInformer.Informer(), c.queue); err != nil {
 			logger.Error(err, "failed to register event handlers")
 		}
 	}
 	if ivpolInformer != nil {
 		c.ivpolLister = ivpolInformer.Lister()
+		c.refreshOnResync(ivpolInformer.Informer())
 		if _, _, err := controllerutils.AddDefaultEventHandlers(logger, ivpolInformer.Informer(), c.queue); err != nil {
 			logger.Error(err, "failed to register event handlers")
 		}
 	}
 	if nivpolInformer != nil {
 		c.nivpolLister = nivpolInformer.Lister()
+		c.refreshOnResync(nivpolInformer.Informer())
 		if _, _, err := controllerutils.AddDefaultEventHandlers(logger, nivpolInformer.Informer(), c.queue); err != nil {
 			logger.Error(err, "failed to register event handlers")
 		}
@@ -196,6 +204,17 @@ func NewController(
 	}
 	c.watchDeathChan = make(chan schema.GroupVersionResource, 100)
 	return &c
+}
+
+// refreshOnResync re-evaluates the watched kinds on a policy informer's resync. A policy target whose
+// CRD is registered after the policy changes no object, so nothing else would start watching it.
+func (c *controller) refreshOnResync(informer cache.SharedInformer) {
+	if err := controllerutils.AddResyncHandler(informer, func(metav1.Object) {
+		// one key for every policy, as each reconcile covers all of them
+		c.queue.Add(resyncKey)
+	}); err != nil {
+		logger.Error(err, "failed to register resync handler")
+	}
 }
 
 func (c *controller) Warmup(ctx context.Context) error {

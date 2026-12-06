@@ -248,6 +248,39 @@ func TestProcess_FilteredTargetSkipsEngine(t *testing.T) {
 	assert.False(t, sc.failedCalled)
 }
 
+func TestProcess_PolicyOwnedByAnotherControllerCompletes(t *testing.T) {
+	kyvernoClient := fake.NewSimpleClientset(
+		&policiesv1beta1.MutatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "authz-pol"},
+			Spec: policiesv1beta1.MutatingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.MutatingPolicyEvaluationConfiguration{Mode: "Envoy"},
+			},
+		},
+	)
+	eng := &fakeEngine{}
+	sc := &fakeStatusControl{}
+	p := NewProcessor(
+		dclient.NewEmptyFakeClient(),
+		kyvernoClient,
+		eng,
+		meta.NewDefaultRESTMapper([]schema.GroupVersion{{Group: "", Version: "v1"}}),
+		&libs.FakeContextProvider{},
+		sc,
+		event.NewFake(),
+		nil,
+	)
+
+	ur := &kyvernov2.UpdateRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "ur-authz", Namespace: "default"},
+		Spec:       kyvernov2.UpdateRequestSpec{Policy: "authz-pol"},
+	}
+
+	assert.NoError(t, p.Process(ur))
+	eng.AssertNotCalled(t, "Evaluate")
+	assert.True(t, sc.successCalled)
+	assert.False(t, sc.failedCalled)
+}
+
 func TestProcess_NilAdmissionRequest_DoesNotPanic(t *testing.T) {
 	scheme := runtime.NewScheme()
 	scheme.AddKnownTypeWithName(schema.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"}, &unstructured.Unstructured{})

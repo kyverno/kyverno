@@ -7,6 +7,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
@@ -50,6 +51,51 @@ func TestUpdateFunc(t *testing.T) {
 	obj := &metav1.ObjectMeta{ResourceVersion: "2"}
 	updateFunc(&metav1.ObjectMeta{ResourceVersion: "1"}, obj)
 	assert.Equal(t, []interface{}{obj}, enqueuer.enqueued)
+}
+
+// handlerCapture is an informer that only records the registered handler.
+type handlerCapture struct {
+	cache.SharedInformer
+	handler cache.ResourceEventHandler
+	err     error
+}
+
+func (h *handlerCapture) AddEventHandler(handler cache.ResourceEventHandler) (cache.ResourceEventHandlerRegistration, error) {
+	h.handler = handler
+	return nil, h.err
+}
+
+func TestAddResyncHandler(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		newVersion string
+		wantCalled bool
+	}{
+		{name: "resync", newVersion: "1", wantCalled: true},
+		{name: "update", newVersion: "2"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			informer := &handlerCapture{}
+			var got []metav1.Object
+			require.NoError(t, AddResyncHandler(informer, func(obj metav1.Object) { got = append(got, obj) }))
+			obj := &metav1.ObjectMeta{ResourceVersion: tt.newVersion}
+			informer.handler.OnUpdate(&metav1.ObjectMeta{ResourceVersion: "1"}, obj)
+			if tt.wantCalled {
+				assert.Equal(t, []metav1.Object{obj}, got)
+			} else {
+				assert.Empty(t, got)
+			}
+		})
+	}
+}
+
+func TestAddResyncHandlerRegistrationError(t *testing.T) {
+	t.Parallel()
+	err := errors.New("informer stopped")
+	assert.ErrorIs(t, AddResyncHandler(&handlerCapture{err: err}, func(metav1.Object) {}), err)
 }
 
 func TestDeleteFunc(t *testing.T) {
