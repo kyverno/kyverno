@@ -137,12 +137,13 @@ func (h *handler) mutate(ctx context.Context, logger logr.Logger, admissionReque
 		logger.Error(err, "mutation failures")
 		return admissionutils.Response(admissionRequest.UID, err)
 	}
-	if len(resp.Patch) > 0 {
-		// Resource identity (gvk, namespace, name, operation, uid, user, roles)
-		// is already on logger from the admission handler chain, matching the
-		// mutate-rule log at the default v=2 level.
-		logAppliedMutations(logger, response)
-	}
+	// Log based on the per-policy results, not len(resp.Patch): policies that change the
+	// resource and are then reverted by a later policy still applied their mutations, but
+	// leave the aggregate patch empty.
+	// Resource identity (gvk, namespace, name, operation, uid, user, roles) is already on
+	// logger from the admission handler chain, matching the mutate-rule log at the default
+	// v=2 level.
+	logAppliedMutations(logger, response)
 	return resp
 }
 
@@ -151,7 +152,7 @@ func (h *handler) mutate(ctx context.Context, logger logr.Logger, admissionReque
 // ClusterPolicy mutate log so the two can be filtered the same way.
 func logAppliedMutations(logger logr.Logger, response mpolengine.EngineResponse) {
 	for _, policy := range response.Policies {
-		if policy.Policy == nil || !policy.Patched || !policyApplied(policy.Rules) {
+		if policy.Policy == nil || !policy.Patched || len(policy.ChangedMutations) == 0 || !policyApplied(policy.Rules) {
 			continue
 		}
 		logger.V(2).Info(
@@ -176,9 +177,12 @@ func mutationRuleNames(policy mpolengine.MutatingPolicyResponse) []string {
 	if spec == nil {
 		return nil
 	}
-	names := make([]string, 0, len(spec.Mutations))
-	for i, mutation := range spec.Mutations {
-		switch mutation.PatchType {
+	names := make([]string, 0, len(policy.ChangedMutations))
+	for _, i := range policy.ChangedMutations {
+		if i < 0 || i >= len(spec.Mutations) {
+			continue
+		}
+		switch spec.Mutations[i].PatchType {
 		case admissionregistrationv1alpha1.PatchTypeJSONPatch:
 			names = append(names, fmt.Sprintf("mutations[%d] (jsonPatch)", i))
 		case admissionregistrationv1alpha1.PatchTypeApplyConfiguration:

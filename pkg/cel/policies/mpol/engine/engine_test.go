@@ -1287,3 +1287,91 @@ func TestMatchedMutateExistingPolicies(t *testing.T) {
 		assert.Nil(t, resp)
 	})
 }
+
+// TestPatchedTracksChangesPerPolicy checks that each policy in a response reports whether it
+// changed the resource, not whether it produced a patch: a policy whose patch is a no-op, or
+// whose JSONPatch test operation fails, reports Patched=false even though it ran.
+func TestPatchedTracksChangesPerPolicy(t *testing.T) {
+	mutateExisting := true
+	newPolicy := func(name string, mutations ...admissionregistrationv1alpha1.Mutation) *policiesv1beta1.MutatingPolicy {
+		return &policiesv1beta1.MutatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: policiesv1beta1.MutatingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.MutatingPolicyEvaluationConfiguration{
+					MutateExistingConfiguration: &policiesv1beta1.MutateExistingConfiguration{Enabled: &mutateExisting},
+				},
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+							Rule: admissionregistrationv1.Rule{
+								APIGroups:   []string{"apps"},
+								APIVersions: []string{"v1"},
+								Resources:   []string{"deployments"},
+							},
+						},
+					}},
+				},
+				Mutations: mutations,
+			},
+		}
+	}
+	applyConfig := func(expression string) admissionregistrationv1alpha1.Mutation {
+		return admissionregistrationv1alpha1.Mutation{
+			PatchType:          admissionregistrationv1alpha1.PatchTypeApplyConfiguration,
+			ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: expression},
+		}
+	}
+
+	applyPolicies := []policiesv1beta1.MutatingPolicyLike{
+		newPolicy("change-1", applyConfig(`Object{metadata: Object.metadata{labels: {"step": "one"}}}`)),
+		newPolicy("unchanged", applyConfig(`Object{}`)),
+		newPolicy("no-patch", admissionregistrationv1alpha1.Mutation{
+			PatchType: admissionregistrationv1alpha1.PatchTypeJSONPatch,
+			JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: `[JSONPatch{op: "test", path: "/metadata/labels/missing", value: "x"}]`},
+		}),
+		newPolicy("change-2", applyConfig(`Object{metadata: Object.metadata{annotations: {"step": "two"}}}`)),
+	}
+	provider, err := NewProvider(compiler.NewCompiler(), applyPolicies, nil, libs.NewFakeContextProvider(), engine.ExceptionScopeAll)
+	assert.NoError(t, err)
+	eng := NewEngine(
+		provider,
+		func(ns string) *corev1.Namespace { return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}} },
+		matcher,
+		&fakeTypeConverter{},
+		&libs.FakeContextProvider{},
+	)
+	resp, err := eng.Evaluate(ctx, &mockAttributes{}, admissionv1.AdmissionRequest{}, predicate)
+	assert.NoError(t, err)
+	assert.Len(t, resp.Policies, 4)
+	assert.Equal(t, []bool{true, false, false, true}, patchedFlags(resp.Policies))
+	assert.Equal(t, []int{0}, resp.Policies[0].ChangedMutations)
+	assert.Empty(t, resp.Policies[1].ChangedMutations)
+	assert.Empty(t, resp.Policies[2].ChangedMutations)
+	assert.Equal(t, []int{0}, resp.Policies[3].ChangedMutations)
+
+	jsonPolicies := []policiesv1beta1.MutatingPolicyLike{
+		jsonMutationPolicy("change-1", `[JSONPatch{op:"add",path:"/step",value:"one"}]`),
+		jsonMutationPolicy("unchanged", `[JSONPatch{op:"replace",path:"/step",value:"one"}]`),
+		jsonMutationPolicy("no-patch", `[JSONPatch{op:"test",path:"/missing",value:"x"}]`),
+		jsonMutationPolicy("change-2", `[JSONPatch{op:"add",path:"/other",value:true}]`),
+	}
+	provider, err = NewProvider(compiler.NewCompiler(), jsonPolicies, nil, nil, engine.ExceptionScopeAll)
+	assert.NoError(t, err)
+	resp, err = NewEngine(provider, nil, nil, nil, nil).Handle(ctx, engine.RequestFromJSON(nil, jsonObject(t, `{}`)), nil)
+	assert.NoError(t, err)
+	assert.Len(t, resp.Policies, 4)
+	assert.Equal(t, []bool{true, false, false, true}, patchedFlags(resp.Policies))
+	assert.Equal(t, []int{0}, resp.Policies[0].ChangedMutations)
+	assert.Empty(t, resp.Policies[1].ChangedMutations)
+	assert.Empty(t, resp.Policies[2].ChangedMutations)
+	assert.Equal(t, []int{0}, resp.Policies[3].ChangedMutations)
+}
+
+func patchedFlags(policies []MutatingPolicyResponse) []bool {
+	flags := make([]bool, len(policies))
+	for i, policy := range policies {
+		flags[i] = policy.Patched
+	}
+	return flags
+}
