@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
@@ -12,6 +14,7 @@ import (
 	kyvernov2 "github.com/kyverno/kyverno/api/kyverno/v2"
 	kyvernoclient "github.com/kyverno/kyverno/pkg/client/clientset/versioned"
 	kyvernofake "github.com/kyverno/kyverno/pkg/client/clientset/versioned/fake"
+	policiesv1beta1listers "github.com/kyverno/kyverno/pkg/client/listers/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -24,7 +27,9 @@ import (
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/restmapper"
 	ktesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
+	"k8s.io/utils/ptr"
 )
 
 // newFakeRESTMapper builds APIGroupResources by hand instead of hitting a
@@ -1029,34 +1034,178 @@ func TestRequeueGeneratingPolicyTriggers_SubmitsSynchronizedUR(t *testing.T) {
 		})
 	}
 
-	t.Run("syncPolicy flushes pending requeue once capacity returns", func(t *testing.T) {
+	t.Run("populated gpolLister and ngpolLister allow active policies and discard deleted or sync-disabled policies", func(t *testing.T) {
 		t.Parallel()
-		attempts := 0
+		listerCases := []struct {
+			name        string
+			policyKey   string
+			gpolObjs    []*policiesv1beta1.GeneratingPolicy
+			ngpolObjs   []*policiesv1beta1.NamespacedGeneratingPolicy
+			wantSubmits int
+		}{
+			{
+				name:      "active cluster policy submits",
+				policyKey: "active-gpol",
+				gpolObjs: []*policiesv1beta1.GeneratingPolicy{{
+					ObjectMeta: metav1.ObjectMeta{Name: "active-gpol"},
+					Spec: policiesv1beta1.GeneratingPolicySpec{
+						EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+							SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+						},
+					},
+				}},
+				wantSubmits: 1,
+			},
+			{
+				name:        "deleted cluster policy discards pending work",
+				policyKey:   "deleted-gpol",
+				wantSubmits: 0,
+			},
+			{
+				name:      "sync-disabled cluster policy discards pending work",
+				policyKey: "nosync-gpol",
+				gpolObjs: []*policiesv1beta1.GeneratingPolicy{{
+					ObjectMeta: metav1.ObjectMeta{Name: "nosync-gpol"},
+					Spec: policiesv1beta1.GeneratingPolicySpec{
+						EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+							SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(false)},
+						},
+					},
+				}},
+				wantSubmits: 0,
+			},
+			{
+				name:      "active namespaced policy submits",
+				policyKey: "team-a/active-ngpol",
+				ngpolObjs: []*policiesv1beta1.NamespacedGeneratingPolicy{{
+					ObjectMeta: metav1.ObjectMeta{Name: "active-ngpol", Namespace: "team-a"},
+					Spec: policiesv1beta1.GeneratingPolicySpec{
+						EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+							SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+						},
+					},
+				}},
+				wantSubmits: 1,
+			},
+			{
+				name:        "deleted namespaced policy discards pending work",
+				policyKey:   "team-a/deleted-ngpol",
+				wantSubmits: 0,
+			},
+			{
+				name:      "sync-disabled namespaced policy discards pending work",
+				policyKey: "team-a/nosync-ngpol",
+				ngpolObjs: []*policiesv1beta1.NamespacedGeneratingPolicy{{
+					ObjectMeta: metav1.ObjectMeta{Name: "nosync-ngpol", Namespace: "team-a"},
+					Spec: policiesv1beta1.GeneratingPolicySpec{
+						EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+							SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(false)},
+						},
+					},
+				}},
+				wantSubmits: 0,
+			},
+		}
+
+		for _, lc := range listerCases {
+			t.Run(lc.name, func(t *testing.T) {
+				t.Parallel()
+				gpolIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+				for _, obj := range lc.gpolObjs {
+					require.NoError(t, gpolIdx.Add(obj))
+				}
+				ngpolIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+				for _, obj := range lc.ngpolObjs {
+					require.NoError(t, ngpolIdx.Add(obj))
+				}
+				gen := &captureURGenerator{}
+				pc := &policyController{
+					gpolLister:  policiesv1beta1listers.NewGeneratingPolicyLister(gpolIdx),
+					ngpolLister: policiesv1beta1listers.NewNamespacedGeneratingPolicyLister(ngpolIdx),
+					urGenerator: gen,
+					log:         logr.Discard(),
+				}
+				pc.pendingTriggerRequeues = map[string][]kyverno.ResourceSpec{
+					lc.policyKey: makeTriggers(2),
+				}
+				require.NoError(t, pc.flushPendingTriggerRequeue(context.Background(), lc.policyKey))
+				assert.Len(t, gen.captured, lc.wantSubmits)
+				assert.Empty(t, pc.pendingTriggerRequeues[lc.policyKey])
+			})
+		}
+	})
+
+	t.Run("worker retries pending requeue past maxRetries until capacity returns while normal policy obeys maxRetries", func(t *testing.T) {
+		t.Parallel()
+		var (
+			blockRequeue atomic.Bool
+			requeueDone  atomic.Int32
+			requeueTries atomic.Int32
+		)
+		blockRequeue.Store(true)
+
 		gen := &scriptedURGenerator{
 			fn: func(_ int, ur *kyvernov2.UpdateRequest) (*kyvernov2.UpdateRequest, error) {
-				attempts++
-				if attempts == 1 {
-					return nil, nil // threshold hit on initial event
+				n := requeueTries.Add(1)
+				if blockRequeue.Load() {
+					return nil, nil // threshold blocked
 				}
+				requeueDone.Add(int32(len(ur.Spec.RuleContext)))
+				_ = n
 				return ur, nil
 			},
 		}
-		q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[any]())
+		fastLimiter := workqueue.NewTypedItemExponentialFailureRateLimiter[any](100*time.Microsecond, 500*time.Microsecond)
+		q := workqueue.NewTypedRateLimitingQueue(fastLimiter)
 		t.Cleanup(q.ShutDown)
+
+		// Control: gpolIndexer with a broken lister/policy key that errors in syncPolicy obeys maxRetries and stops!
+		gpolIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+		require.NoError(t, gpolIdx.Add(&policiesv1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "clone-secret-pol"},
+			Spec: policiesv1beta1.GeneratingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+					SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+				},
+			},
+		}))
 		pc := &policyController{
+			gpolLister:  policiesv1beta1listers.NewGeneratingPolicyLister(gpolIdx),
 			urGenerator: gen,
 			queue:       q,
 			log:         logr.Discard(),
 		}
-		triggers := makeTriggers(3)
-		unsubmitted, err := pc.requeueGeneratingPolicyTriggers(context.Background(), "clone-secret-pol", triggers)
-		require.Error(t, err)
-		assert.Empty(t, unsubmitted)
-		assert.Len(t, pc.pendingTriggerRequeues["clone-secret-pol"], 3)
 
-		// Flush via syncPolicy("requeue/clone-secret-pol") succeeds and clears pending triggers.
-		require.NoError(t, pc.syncPolicy("requeue/clone-secret-pol"))
-		assert.Empty(t, pc.pendingTriggerRequeues["clone-secret-pol"])
-		assert.Equal(t, 2, attempts)
+		// Control normal policy key: "ngpol/bad/extra/slash" returns SplitMetaNamespaceKey error and must drop after maxRetries.
+		q.Add("ngpol/a/b/c")
+
+		// Source requeue key: blocked past maxRetries (e.g. 20 attempts), then unblocked without a new source event!
+		_, err := pc.requeueGeneratingPolicyTriggers(context.Background(), "clone-secret-pol", makeTriggers(3))
+		require.Error(t, err)
+
+		workerCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go pc.worker(workerCtx)
+
+		require.Eventually(t, func() bool {
+			return requeueTries.Load() >= int32(maxRetries+4)
+		}, 3*time.Second, 2*time.Millisecond, "requeue item must keep retrying past maxRetries while blocked")
+
+		pc.pendingRequeueMu.Lock()
+		stillPending := len(pc.pendingTriggerRequeues["clone-secret-pol"])
+		pc.pendingRequeueMu.Unlock()
+		assert.Equal(t, 3, stillPending, "failed triggers must remain pending beyond maxRetries")
+
+		// Restore capacity: worker must automatically flush all 3 triggers with no new source event!
+		blockRequeue.Store(false)
+		require.Eventually(t, func() bool {
+			return requeueDone.Load() == 3
+		}, 3*time.Second, 2*time.Millisecond, "worker must submit pending triggers once capacity returns")
+
+		pc.pendingRequeueMu.Lock()
+		finalPending := len(pc.pendingTriggerRequeues["clone-secret-pol"])
+		pc.pendingRequeueMu.Unlock()
+		assert.Zero(t, finalPending)
+		assert.Zero(t, q.NumRequeues("ngpol/a/b/c"), "normal policy key must be forgotten after maxRetries")
 	})
 }

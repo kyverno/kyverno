@@ -8,9 +8,11 @@ import (
 	"github.com/kyverno/kyverno/api/kyverno"
 	kyvernov2 "github.com/kyverno/kyverno/api/kyverno/v2"
 	"github.com/kyverno/kyverno/pkg/background/common"
+	"github.com/kyverno/kyverno/pkg/background/gpol"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	matchutils "github.com/kyverno/kyverno/pkg/utils/match"
 	"go.uber.org/multierr"
+	admissionv1 "k8s.io/api/admission/v1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -143,20 +145,24 @@ func (pc *policyController) requeueGeneratingPolicyTriggers(ctx context.Context,
 	if !pc.isSynchronizedPolicyActive(policyKey) {
 		return nil, nil
 	}
-	unsubmitted, err := pc.submitRequeueTriggerBatches(ctx, policyKey, triggers)
+	op := gpol.SourceEventOperationFromContext(ctx)
+	unsubmitted, err := pc.submitRequeueTriggerBatches(ctx, policyKey, op, triggers)
 	if len(unsubmitted) > 0 && pc.queue != nil {
-		pc.enqueuePendingTriggerRequeue(policyKey, unsubmitted)
+		pc.enqueuePendingTriggerRequeue(policyKey, op, unsubmitted)
 		return nil, err
 	}
 	return unsubmitted, err
 }
 
-func (pc *policyController) submitRequeueTriggerBatches(ctx context.Context, policyKey string, triggers []kyverno.ResourceSpec) ([]kyverno.ResourceSpec, error) {
+func (pc *policyController) submitRequeueTriggerBatches(ctx context.Context, policyKey string, op admissionv1.Operation, triggers []kyverno.ResourceSpec) ([]kyverno.ResourceSpec, error) {
 	ur := newUrMeta()
 	ur.Labels = common.GenerateLabelsSet(policyKey)
 	ur.Spec = kyvernov2.UpdateRequestSpec{
 		Type:   kyvernov2.CELGenerate,
 		Policy: policyKey,
+	}
+	if op != "" {
+		ur.Spec.Context.AdmissionRequestInfo.Operation = op
 	}
 	for _, trigger := range triggers {
 		addRuleContext(ur, policyKey, trigger, false, true, false)
@@ -179,21 +185,27 @@ func (pc *policyController) submitRequeueTriggerBatches(ctx context.Context, pol
 	return unsubmitted, multierr.Combine(errs...)
 }
 
-func (pc *policyController) enqueuePendingTriggerRequeue(policyKey string, triggers []kyverno.ResourceSpec) {
+func (pc *policyController) enqueuePendingTriggerRequeue(policyKey string, op admissionv1.Operation, triggers []kyverno.ResourceSpec) {
 	if len(triggers) == 0 {
 		return
 	}
 	pc.pendingRequeueMu.Lock()
-	pc.mergePendingTriggersLocked(policyKey, triggers)
+	pc.mergePendingTriggersLocked(policyKey, op, triggers)
 	pc.pendingRequeueMu.Unlock()
 	if pc.queue != nil {
 		pc.queue.AddRateLimited("requeue/" + policyKey)
 	}
 }
 
-func (pc *policyController) mergePendingTriggersLocked(policyKey string, triggers []kyverno.ResourceSpec) {
+func (pc *policyController) mergePendingTriggersLocked(policyKey string, op admissionv1.Operation, triggers []kyverno.ResourceSpec) {
 	if pc.pendingTriggerRequeues == nil {
 		pc.pendingTriggerRequeues = map[string][]kyverno.ResourceSpec{}
+	}
+	if pc.pendingRequeueOps == nil {
+		pc.pendingRequeueOps = map[string]admissionv1.Operation{}
+	}
+	if op != "" {
+		pc.pendingRequeueOps[policyKey] = op
 	}
 	existing := pc.pendingTriggerRequeues[policyKey]
 	for _, tr := range triggers {
@@ -214,22 +226,25 @@ func (pc *policyController) mergePendingTriggersLocked(policyKey string, trigger
 func (pc *policyController) clearPendingTriggerRequeue(policyKey string) {
 	pc.pendingRequeueMu.Lock()
 	delete(pc.pendingTriggerRequeues, policyKey)
+	delete(pc.pendingRequeueOps, policyKey)
 	pc.pendingRequeueMu.Unlock()
 }
 
 func (pc *policyController) flushPendingTriggerRequeue(ctx context.Context, policyKey string) error {
 	pc.pendingRequeueMu.Lock()
 	triggers := pc.pendingTriggerRequeues[policyKey]
+	op := pc.pendingRequeueOps[policyKey]
 	delete(pc.pendingTriggerRequeues, policyKey)
+	delete(pc.pendingRequeueOps, policyKey)
 	pc.pendingRequeueMu.Unlock()
 
 	if len(triggers) == 0 || !pc.isSynchronizedPolicyActive(policyKey) {
 		return nil
 	}
-	unsubmitted, err := pc.submitRequeueTriggerBatches(ctx, policyKey, triggers)
+	unsubmitted, err := pc.submitRequeueTriggerBatches(ctx, policyKey, op, triggers)
 	if len(unsubmitted) > 0 {
 		pc.pendingRequeueMu.Lock()
-		pc.mergePendingTriggersLocked(policyKey, unsubmitted)
+		pc.mergePendingTriggersLocked(policyKey, op, unsubmitted)
 		pc.pendingRequeueMu.Unlock()
 	}
 	return err

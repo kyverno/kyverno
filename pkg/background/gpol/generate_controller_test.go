@@ -1049,7 +1049,7 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 			eventGen:      testEventGen{},
 			log:           logging.WithName("test-gpol-controller"),
 		}
-		wm.SetRequeueTriggerFunc(func(_ context.Context, policyKey string, triggers []kyverno.ResourceSpec) ([]kyverno.ResourceSpec, error) {
+		wm.SetRequeueTriggerFunc(func(reqCtx context.Context, policyKey string, triggers []kyverno.ResourceSpec) ([]kyverno.ResourceSpec, error) {
 			rc := make([]kyvernov2.RuleContext, 0, len(triggers))
 			for _, tr := range triggers {
 				rc = append(rc, kyvernov2.RuleContext{
@@ -1058,14 +1058,18 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 					Synchronize: true,
 				})
 			}
-			err := ctrl.ProcessUR(&kyvernov2.UpdateRequest{
+			ur := &kyvernov2.UpdateRequest{
 				ObjectMeta: metav1.ObjectMeta{Name: "ur-requeued"},
 				Spec: kyvernov2.UpdateRequestSpec{
 					Type:        kyvernov2.CELGenerate,
 					Policy:      policyKey,
 					RuleContext: rc,
 				},
-			})
+			}
+			if op := SourceEventOperationFromContext(reqCtx); op != "" {
+				ur.Spec.Context.AdmissionRequestInfo.Operation = op
+			}
+			err := ctrl.ProcessUR(ur)
 			return nil, err
 		})
 		return ctrl, wm, client, statusControl
@@ -1389,10 +1393,17 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 							Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
 						},
 					}},
+					// Exclude CREATE on namespaces so background evaluation must select UPDATE (#14)!
+					ExcludeResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+							Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
+						},
+					}},
 				},
 				MatchConditions: []admissionregistrationv1.MatchCondition{{
-					Name:       "gate-exists",
-					Expression: `size(resource.List("v1", "secrets", "gate-ns", {"ready": "true"}).items) > 0`,
+					Name:       "gate-data-ready",
+					Expression: `resource.Get("v1", "secrets", "gate-ns", "gate").data.ready == "dHJ1ZQ=="`,
 				}},
 				Variables: []admissionregistrationv1.Variable{
 					{Name: "nsName", Expression: "object.metadata.name"},
@@ -1407,7 +1418,9 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 
 		secA := makeUnstructured("2", "", "v1", "Secret", "secret-a", "src-a", "uid-sec-a", nil)
 		secB := makeUnstructured("3", "", "v1", "Secret", "secret-b", "src-b", "uid-sec-b", nil)
-		ctrl, wm, client, _ := newHarness(t, policy, ns1, secA, secB)
+		gateFalse := makeUnstructured("4", "", "v1", "Secret", "gate", "gate-ns", "uid-gate", nil)
+		require.NoError(t, unstructured.SetNestedField(gateFalse.Object, "ZmFsc2U=", "data", "ready"))
+		ctrl, wm, client, _ := newHarness(t, policy, ns1, secA, secB, gateFalse)
 
 		initialUR := &kyvernov2.UpdateRequest{
 			ObjectMeta: metav1.ObjectMeta{Name: "ur-gated"},
@@ -1420,31 +1433,51 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 			},
 		}
 
-		// Step 1: matchCondition evaluates to false (res.Result == nil) -> gate-ns watch MUST still be registered!
+		// Step 1: gate exists with data.ready != "true" -> matchCondition evaluates to false (res.Result == nil),
+		// gate-ns watch MUST stay registered!
 		require.NoError(t, ctrl.ProcessUR(initialUR))
 		wm.lock.Lock()
-		assert.Equal(t, 1, wm.sourceRefCount[sourceWatchKey{GVR: secretGVR, Namespace: "gate-ns"}], "matchCondition source read must stay watched when res.Result == nil")
+		gateRefs := wm.sourceRefCount[sourceWatchKey{GVR: secretGVR, Namespace: "gate-ns"}]
 		wm.lock.Unlock()
+		assert.Equal(t, 1, gateRefs, "matchCondition source read must stay watched when res.Result == nil")
 
-		// Step 2: Create the gate secret -> requeues trigger -> clones BOTH secret-a and secret-b into target-ns!
-		gateSec := makeUnstructured("4", "", "v1", "Secret", "gate", "gate-ns", "uid-gate", map[string]string{"ready": "true"})
-		_, err := client.GetDynamicInterface().Resource(secretGVR).Namespace("gate-ns").Create(context.Background(), gateSec, metav1.CreateOptions{})
+		// Step 2: Update ONLY gate's data (same name, same labels, new RV) -> handleSourceUpdate requeues
+		// trigger (and ExcludeResourceRules excludes CREATE so UPDATE is selected!) -> clones secret-a and secret-b!
+		gateTrue := gateFalse.DeepCopy()
+		gateTrue.SetResourceVersion("5")
+		require.NoError(t, unstructured.SetNestedField(gateTrue.Object, "dHJ1ZQ==", "data", "ready"))
+		_, err := client.GetDynamicInterface().Resource(secretGVR).Namespace("gate-ns").Update(context.Background(), gateTrue, metav1.UpdateOptions{})
 		require.NoError(t, err)
 
 		for _, name := range []string{"secret-a", "secret-b"} {
 			require.Eventually(t, func() bool {
 				got, getErr := client.GetResource(context.Background(), "v1", "Secret", "target-ns", name)
 				return getErr == nil && got != nil
-			}, 3*time.Second, 20*time.Millisecond, "expected %s cloned once matchCondition gate opened", name)
+			}, 3*time.Second, 20*time.Millisecond, "expected %s cloned once gate Secret data changed to ready", name)
 		}
 
 		// Step 3: Delete secret-a and run a failing retry -> evaluation fails at secA before reaching secB,
-		// yet AddSourceWatchers must retain src-b's watch registration!
+		// yet AddSourceWatchersWithToken must retain src-b's watch registration!
 		require.NoError(t, client.GetDynamicInterface().Resource(secretGVR).Namespace("src-a").Delete(context.Background(), "secret-a", metav1.DeleteOptions{}))
 		require.NoError(t, ctrl.ProcessUR(initialUR))
 
 		wm.lock.Lock()
-		assert.Equal(t, 1, wm.sourceRefCount[sourceWatchKey{GVR: secretGVR, Namespace: "src-b"}], "partial evaluation failure must preserve previously registered src-b watch")
+		srcBRefs := wm.sourceRefCount[sourceWatchKey{GVR: secretGVR, Namespace: "src-b"}]
 		wm.lock.Unlock()
+		assert.Equal(t, 1, srcBRefs, "partial evaluation failure must preserve previously registered src-b watch")
+
+		// Step 4: Replace trigger Namespace with a new UID -> ProcessUR with old trigger UID detects
+		// ErrTriggerNotFound and releases all stale source watches for the old trigger UID (#12)!
+		cmGVR := schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}
+		require.NoError(t, client.GetDynamicInterface().Resource(cmGVR).Delete(context.Background(), "target-ns", metav1.DeleteOptions{}))
+		nsReplaced := makeUnstructured("20", "", "v1", "Namespace", "target-ns", "", "uid-target-ns-v2", nil)
+		_, err = client.GetDynamicInterface().Resource(cmGVR).Create(context.Background(), nsReplaced, metav1.CreateOptions{})
+		require.NoError(t, err)
+		require.NoError(t, ctrl.ProcessUR(initialUR))
+
+		wm.lock.Lock()
+		remainingForOldTrigger := len(wm.watchedSources[policy.Name])
+		wm.lock.Unlock()
+		assert.Zero(t, remainingForOldTrigger, "UID-replaced trigger must release its old source watches")
 	})
 }
