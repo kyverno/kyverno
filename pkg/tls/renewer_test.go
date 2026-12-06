@@ -6,9 +6,11 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
@@ -505,25 +507,30 @@ func TestCertRenewerKeyAlgorithmChangeUnpublishedCADuringCARenewal(t *testing.T)
 	assert.True(t, validateCert(time.Now(), after.leaf, oldCA))
 }
 
-// A retained CA that expires before the new one is published leaves nothing to renew under: the new CA signs.
+// A retained CA that expires before the new one is published leaves nothing to renew under: the new CA signs,
+// and says so. The controller runs RenewCA first, which already drops the CA and its key.
 func TestCertRenewerKeyAlgorithmChangePreviousCAExpiresUnpublished(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	clientset, renewer := existingInstall(t, RSA, 365*day, 365*day)
+	_, renewer := existingInstall(t, RSA, 365*day, 365*day)
 	unpublished := func(context.Context, *x509.Certificate) (bool, error) { return false, nil }
 	changed := renewer(ECDSA, 15*day, CertRenewalInterval).WithCAPublishedCheck(unpublished)
+	var logs strings.Builder
+	changed.logger = funcr.New(func(_, args string) { logs.WriteString(args) }, funcr.Options{})
 	_, oldKey, _, err := changed.decodeCASecret(ctx)
 	require.NoError(t, err)
 	_, migrated := renew(t, changed)
+	require.Empty(t, logs.String())
 
 	_, caKey, certs, err := changed.decodeCASecret(ctx)
 	require.NoError(t, err)
 	_, expired, err := generateCA(oldKey, -time.Hour, RSA)
 	require.NoError(t, err)
 	require.NoError(t, changed.writeCASecret(ctx, caKey, expired, certs[1]))
-	require.NoError(t, clientset.CoreV1().Secrets("kyverno").Delete(ctx, "tls", metav1.DeleteOptions{}))
 
+	require.NoError(t, changed.RenewCA(ctx))
 	require.NoError(t, changed.RenewTLS(ctx))
+	assert.Contains(t, logs.String(), "expired before the new CA was published")
 	assert.True(t, validateCert(time.Now(), readState(t, changed).leaf, migrated.bundle[1]))
 }
 
