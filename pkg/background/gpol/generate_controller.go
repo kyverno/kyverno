@@ -752,6 +752,7 @@ func isPureClonePolicySpec(spec *policiesv1beta1.GeneratingPolicySpec) bool {
 		}
 	}
 	sourceVars := make(map[string]struct{})
+	stableStringVars := make(map[string]struct{})
 	for _, v := range spec.Variables {
 		toks := scanCELTokens(v.Expression)
 		for srcVar := range sourceVars {
@@ -764,6 +765,10 @@ func isPureClonePolicySpec(spec *policiesv1beta1.GeneratingPolicySpec) bool {
 				return false
 			}
 			sourceVars[v.Name] = struct{}{}
+			continue
+		}
+		if isStableTargetTokenExpr(toks) {
+			stableStringVars[v.Name] = struct{}{}
 		}
 	}
 	if len(sourceVars) == 0 {
@@ -774,7 +779,7 @@ func isPureClonePolicySpec(spec *policiesv1beta1.GeneratingPolicySpec) bool {
 		if gen.Template != nil || gen.Expression == "" {
 			return false
 		}
-		appliedVars, ok := parsePlainGeneratorApplySourceVars(scanCELTokens(gen.Expression), sourceVars)
+		appliedVars, ok := parsePlainGeneratorApplySourceVars(scanCELTokens(gen.Expression), sourceVars, stableStringVars)
 		if !ok {
 			return false
 		}
@@ -793,7 +798,7 @@ func isPureClonePolicySpec(spec *policiesv1beta1.GeneratingPolicySpec) bool {
 	return true
 }
 
-func parsePlainGeneratorApplySourceVars(toks []celToken, sourceVars map[string]struct{}) ([]string, bool) {
+func parsePlainGeneratorApplySourceVars(toks []celToken, sourceVars, stableStringVars map[string]struct{}) ([]string, bool) {
 	if len(toks) < 6 ||
 		!toks[0].isIdent || toks[0].val != "generator" ||
 		toks[1].val != "." ||
@@ -810,11 +815,8 @@ func parsePlainGeneratorApplySourceVars(toks []celToken, sourceVars map[string]s
 		srcArg = args[0]
 	} else {
 		nsArg := args[0]
-		if len(nsArg) == 0 || celTokensHaveAnyIdent(nsArg, "resource", "transform") || celTokensHasTernary(nsArg) {
-			return nil, false
-		}
-		for srcVar := range sourceVars {
-			if count, _ := celTokensVarUsage(nsArg, srcVar); count > 0 {
+		if !isStableTargetTokenExpr(nsArg) {
+			if _, ok := matchPlainSourceVarTokens(nsArg, stableStringVars); !ok {
 				return nil, false
 			}
 		}
@@ -986,18 +988,82 @@ func isSimpleResourceFetchTokens(toks []celToken) bool {
 			if closeIdx >= 0 {
 				break
 			}
-		} else if i > 3 && toks[i].val == "resource" && (i+2 >= len(toks) || toks[i+1].val != "." || toks[i+2].val != "ToGVR") {
-			return false
 		}
 	}
 	if closeIdx < 0 {
 		return false
+	}
+	args, ok := splitTopLevelCELArgs(toks[4:closeIdx])
+	if !ok || len(args) == 0 {
+		return false
+	}
+	for _, arg := range args {
+		if !isStableFetchArgTokens(arg) {
+			return false
+		}
 	}
 	rem := toks[closeIdx+1:]
 	if len(rem) == 0 {
 		return true
 	}
 	return len(rem) == 2 && rem[0].val == "." && rem[1].isIdent && rem[1].val == "items"
+}
+
+func isCELStringLiteralToken(tok celToken) bool {
+	if tok.isIdent || len(tok.val) < 2 {
+		return false
+	}
+	q := tok.val[0]
+	return (q == '"' || q == '\'' || q == '`') && tok.val[len(tok.val)-1] == q
+}
+
+func isStableTargetTokenExpr(toks []celToken) bool {
+	if len(toks) == 1 && isCELStringLiteralToken(toks[0]) {
+		return true
+	}
+	if len(toks) == 5 &&
+		toks[0].isIdent && (toks[0].val == "object" || toks[0].val == "namespaceObject") &&
+		toks[1].val == "." && toks[2].isIdent && toks[2].val == "metadata" &&
+		toks[3].val == "." && toks[4].isIdent && (toks[4].val == "name" || (toks[0].val == "object" && toks[4].val == "namespace")) {
+		return true
+	}
+	return false
+}
+
+func isStableFetchArgTokens(toks []celToken) bool {
+	if isStableTargetTokenExpr(toks) {
+		return true
+	}
+	// Allow resource.ToGVR(<stringLit>, ...)
+	if len(toks) >= 5 &&
+		toks[0].isIdent && toks[0].val == "resource" &&
+		toks[1].val == "." && toks[2].isIdent && toks[2].val == "ToGVR" &&
+		toks[3].val == "(" && toks[len(toks)-1].val == ")" {
+		inner, ok := splitTopLevelCELArgs(toks[4 : len(toks)-1])
+		if !ok || len(inner) == 0 {
+			return false
+		}
+		for _, item := range inner {
+			if len(item) != 1 || !isCELStringLiteralToken(item[0]) {
+				return false
+			}
+		}
+		return true
+	}
+	// Allow static map literal of string-literal pairs: {} or {"k": "v", ...}
+	if len(toks) >= 2 && toks[0].val == "{" && toks[len(toks)-1].val == "}" {
+		entries, ok := splitTopLevelCELArgs(toks[1 : len(toks)-1])
+		if !ok {
+			return false
+		}
+		for _, entry := range entries {
+			if len(entry) != 3 || !isCELStringLiteralToken(entry[0]) || entry[1].val != ":" || !isCELStringLiteralToken(entry[2]) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func celTokensVarUsage(toks []celToken, varName string) (count int, fieldAccess bool) {
@@ -1015,18 +1081,6 @@ func celTokensVarUsage(toks []celToken, varName string) (count int, fieldAccess 
 		}
 	}
 	return count, fieldAccess
-}
-
-func celTokensHasTernary(toks []celToken) bool {
-	for i, tok := range toks {
-		if !tok.isIdent && tok.val == "?" {
-			if i > 0 && (toks[i-1].val == "." || toks[i-1].val == "[") {
-				continue
-			}
-			return true
-		}
-	}
-	return false
 }
 
 func matchConditionsReferenceOldObject(spec *policiesv1beta1.GeneratingPolicySpec) bool {
