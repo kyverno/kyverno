@@ -340,10 +340,13 @@ func TestWebhookCAPublishedByURL(t *testing.T) {
 		{server: "example.com:9443", url: "https://kyverno-svc.kyverno.svc/validate"},
 		{server: "", url: "https://kyverno-svc.kyverno.svc:443/validate"},
 		{server: "", url: "https://kyverno-svc.kyverno.svc.cluster.local/validate"},
+		{server: "", url: "https://kyverno-svc/validate"},
+		{server: "", url: "https://kyverno-svc.kyverno:9443/validate"},
 		{server: "", url: "https://kyverno-svc.kyverno.svc:9443/validate"},
 		// other servers don't have to trust our CA
 		{server: "", url: "https://example.com/validate", published: true},
 		{server: "", url: "https://other-svc.kyverno.svc/validate", published: true},
+		{server: "", url: "https://kyverno-svc.other/validate", published: true},
 		{server: "example.com:9443", url: "https://example.com:94430/validate", published: true},
 		{server: "example.com:9443", url: "https://example.com:9443.other.example", published: true},
 		{server: "example.com:9443", url: "https://example.com/validate", published: true},

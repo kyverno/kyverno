@@ -35,7 +35,8 @@ type mutatingWebhookLister interface {
 func WebhookCAPublished(validating validatingWebhookLister, mutating mutatingWebhookLister, server, namespace, service string) CAPublishedFunc {
 	return func(ctx context.Context, ca *x509.Certificate) (bool, error) {
 		serviceHost := service + "." + namespace + ".svc"
-		serviceHosts := sets.New(serviceHost, serviceHost+".cluster.local")
+		// the serving certificate also covers the shorter names
+		serviceHosts := sets.New(service, service+"."+namespace, serviceHost, serviceHost+".cluster.local")
 		var authority string
 		if server != "" {
 			var ok bool
