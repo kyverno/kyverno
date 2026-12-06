@@ -59,16 +59,20 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 	observedVAPbinding, vapBindingErr := c.getValidatingAdmissionPolicyBinding(vapBindingName)
 
 	if shouldDelete {
-		// delete the ValidatingAdmissionPolicy if exist
-		if vapErr == nil {
-			if err := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies().Delete(ctx, vapName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		if pol.GetUID() != "" {
+			if err := c.deleteGeneratedVAP(ctx, policy.GetName(), pol.GetUID()); err != nil {
 				return err
 			}
-		}
-		// delete the ValidatingAdmissionPolicyBinding if exist
-		if vapBindingErr == nil {
-			if err := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, vapBindingName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-				return err
+		} else {
+			if vapErr == nil {
+				if err := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies().Delete(ctx, vapName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+					return err
+				}
+			}
+			if vapBindingErr == nil {
+				if err := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, vapBindingName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+					return err
+				}
 			}
 		}
 		return c.updatePolicyStatus(ctx, policy, false, reason)

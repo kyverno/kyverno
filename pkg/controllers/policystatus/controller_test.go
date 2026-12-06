@@ -30,6 +30,7 @@ import (
 	admissionregistrationv1listers "k8s.io/client-go/listers/admissionregistration/v1"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/workqueue"
 )
 
 // emptyMatchResources is a convenience for constructing policy specs with no resource rules.
@@ -735,9 +736,10 @@ func TestReconcile_ValidatingPolicy_VAPReadinessAndTypeChecking(t *testing.T) {
 			name: "generated=true and VAP observed, but binding is missing",
 			vap: &admissionregistrationv1.ValidatingAdmissionPolicy{
 				ObjectMeta: metav1.ObjectMeta{
-					Name:        "vpol-require-labels",
-					Generation:  1,
-					Annotations: map[string]string{admissionpolicy.AnnotationPolicyGeneration: "1"},
+					Name:            "vpol-require-labels",
+					Generation:      1,
+					Annotations:     map[string]string{admissionpolicy.AnnotationPolicyGeneration: "1"},
+					OwnerReferences: validBinding.OwnerReferences,
 				},
 				Status: admissionregistrationv1.ValidatingAdmissionPolicyStatus{ObservedGeneration: 1},
 			},
@@ -750,9 +752,10 @@ func TestReconcile_ValidatingPolicy_VAPReadinessAndTypeChecking(t *testing.T) {
 			name: "generated=true and VAP+binding exist, but API server has not observed VAP yet",
 			vap: &admissionregistrationv1.ValidatingAdmissionPolicy{
 				ObjectMeta: metav1.ObjectMeta{
-					Name:        "vpol-require-labels",
-					Generation:  1,
-					Annotations: map[string]string{admissionpolicy.AnnotationPolicyGeneration: "1"},
+					Name:            "vpol-require-labels",
+					Generation:      1,
+					Annotations:     map[string]string{admissionpolicy.AnnotationPolicyGeneration: "1"},
+					OwnerReferences: validBinding.OwnerReferences,
 				},
 				Status: admissionregistrationv1.ValidatingAdmissionPolicyStatus{ObservedGeneration: 0},
 			},
@@ -765,9 +768,10 @@ func TestReconcile_ValidatingPolicy_VAPReadinessAndTypeChecking(t *testing.T) {
 			name: "generated=true and VAP updated, observedGeneration lags behind generation",
 			vap: &admissionregistrationv1.ValidatingAdmissionPolicy{
 				ObjectMeta: metav1.ObjectMeta{
-					Name:        "vpol-require-labels",
-					Generation:  2,
-					Annotations: map[string]string{admissionpolicy.AnnotationPolicyGeneration: "1"},
+					Name:            "vpol-require-labels",
+					Generation:      2,
+					Annotations:     map[string]string{admissionpolicy.AnnotationPolicyGeneration: "1"},
+					OwnerReferences: validBinding.OwnerReferences,
 				},
 				Status: admissionregistrationv1.ValidatingAdmissionPolicyStatus{ObservedGeneration: 1},
 			},
@@ -780,9 +784,10 @@ func TestReconcile_ValidatingPolicy_VAPReadinessAndTypeChecking(t *testing.T) {
 			name: "generated=true and VAP+binding observed with no typeChecking warnings",
 			vap: &admissionregistrationv1.ValidatingAdmissionPolicy{
 				ObjectMeta: metav1.ObjectMeta{
-					Name:        "vpol-require-labels",
-					Generation:  2,
-					Annotations: map[string]string{admissionpolicy.AnnotationPolicyGeneration: "1"},
+					Name:            "vpol-require-labels",
+					Generation:      2,
+					Annotations:     map[string]string{admissionpolicy.AnnotationPolicyGeneration: "1"},
+					OwnerReferences: validBinding.OwnerReferences,
 				},
 				Status: admissionregistrationv1.ValidatingAdmissionPolicyStatus{ObservedGeneration: 2},
 			},
@@ -796,9 +801,10 @@ func TestReconcile_ValidatingPolicy_VAPReadinessAndTypeChecking(t *testing.T) {
 			name: "generated=true and VAP+binding observed with typeChecking warnings",
 			vap: &admissionregistrationv1.ValidatingAdmissionPolicy{
 				ObjectMeta: metav1.ObjectMeta{
-					Name:        "vpol-require-labels",
-					Generation:  2,
-					Annotations: map[string]string{admissionpolicy.AnnotationPolicyGeneration: "1"},
+					Name:            "vpol-require-labels",
+					Generation:      2,
+					Annotations:     map[string]string{admissionpolicy.AnnotationPolicyGeneration: "1"},
+					OwnerReferences: validBinding.OwnerReferences,
 				},
 				Status: admissionregistrationv1.ValidatingAdmissionPolicyStatus{
 					ObservedGeneration: 2,
@@ -1349,4 +1355,142 @@ func TestReconcile_ValidatingPolicy_GenerationEligibilityAndHandoffs(t *testing.
 		require.NoError(t, err)
 		assert.True(t, updated.Status.ConditionStatus.IsReady(), "MutatingPolicy with MAP generated must remain ready")
 	})
+}
+
+func TestWatchdog_DeliversPendingAndChannelNotifications(t *testing.T) {
+	t.Parallel()
+
+	t.Run("cancellation without notifications exits cleanly without enqueueing", func(t *testing.T) {
+		t.Parallel()
+		notifyChan := make(chan string, 1)
+		rec := webhook.NewStateRecorder(notifyChan)
+		q := workqueue.NewTypedRateLimitingQueueWithConfig(
+			workqueue.DefaultTypedControllerRateLimiter[any](),
+			workqueue.TypedRateLimitingQueueConfig[any]{Name: "watchdog-cancel-test"},
+		)
+		defer q.ShutDown()
+
+		ctrl := &controller{polStateRecorder: rec, queue: q}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			ctrl.watchdog(ctx, logr.Discard())
+			close(done)
+		}()
+
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("watchdog did not exit after context cancellation")
+		}
+		assert.Equal(t, 0, q.Len())
+	})
+
+	t.Run("drains startup pending keys, post-notification overflow keys, and skips empty sentinel", func(t *testing.T) {
+		t.Parallel()
+		// 2-slot buffer lets Record(key1) and Record(key2) fill notifyChan so Unrecord(key2) overflows into pending.
+		notifyChan := make(chan string, 2)
+		rec := webhook.NewStateRecorder(notifyChan)
+
+		key1 := webhook.BuildRecorderKey(webhook.ValidatingPolicyType, "p1", "")
+		key2 := webhook.BuildRecorderKey(webhook.ValidatingPolicyType, "p2", "")
+		key3 := webhook.BuildRecorderKey(webhook.ValidatingPolicyType, "p3", "")
+
+		// Fill both buffer slots so Unrecord(key2) overflows into pending before watchdog starts.
+		rec.Record(key1)
+		rec.Record(key2)
+		rec.Unrecord(key2) // overflows into pending
+
+		// Drain both Record notifications from notifyChan so key2 is ONLY in pending when watchdog starts.
+		<-notifyChan
+		<-notifyChan
+
+		q := workqueue.NewTypedRateLimitingQueueWithConfig(
+			workqueue.DefaultTypedControllerRateLimiter[any](),
+			workqueue.TypedRateLimitingQueueConfig[any]{Name: "watchdog-drain-test"},
+		)
+		defer q.ShutDown()
+
+		ctrl := &controller{polStateRecorder: rec, queue: q}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			ctrl.watchdog(ctx, logr.Discard())
+			close(done)
+		}()
+
+		// key2 was only in pending at startup -> startup DrainPending loop must enqueue it.
+		require.Eventually(t, func() bool {
+			return q.Len() >= 1
+		}, 2*time.Second, 10*time.Millisecond)
+		gotStartup, _ := q.Get()
+		q.Done(gotStartup)
+		q.Forget(gotStartup)
+		assert.Equal(t, key2, gotStartup)
+
+		// Now simulate an empty sentinel "" on notifyChan plus an overflowed key3:
+		// First block notifyChan momentarily with "" and overflow key3, then let watchdog read both.
+		// Using a controlled fake StateRecorder verifies empty sentinel "" is never queued and
+		// post-notification DrainPending() is queued.
+		cancel()
+		<-done
+
+		fakeCh := make(chan string, 2)
+		fakeRec := &fakePendingRecorder{
+			ch:          fakeCh,
+			postPending: []string{key3},
+		}
+		q2 := workqueue.NewTypedRateLimitingQueueWithConfig(
+			workqueue.DefaultTypedControllerRateLimiter[any](),
+			workqueue.TypedRateLimitingQueueConfig[any]{Name: "watchdog-sentinel-test"},
+		)
+		defer q2.ShutDown()
+
+		ctrl2 := &controller{polStateRecorder: fakeRec, queue: q2}
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		done2 := make(chan struct{})
+		go func() {
+			ctrl2.watchdog(ctx2, logr.Discard())
+			close(done2)
+		}()
+
+		// Send empty wake-up sentinel ""; watchdog must NOT enqueue "" and MUST drain key3.
+		fakeCh <- ""
+		require.Eventually(t, func() bool {
+			return q2.Len() >= 1
+		}, 2*time.Second, 10*time.Millisecond)
+
+		cancel2()
+		<-done2
+
+		var queued []any
+		for q2.Len() > 0 {
+			item, _ := q2.Get()
+			queued = append(queued, item)
+			q2.Done(item)
+		}
+		assert.Equal(t, []any{key3}, queued, "empty sentinel must be skipped while post-notification pending key is queued")
+	})
+}
+
+type fakePendingRecorder struct {
+	webhook.StateRecorder
+	ch          chan string
+	calls       atomic.Int32
+	postPending []string
+}
+
+func (f *fakePendingRecorder) NotifyChannel() <-chan string {
+	return f.ch
+}
+
+func (f *fakePendingRecorder) DrainPending() []string {
+	// Return nil on the startup call (call 1) and postPending on call 2 (after channel wakeup).
+	if f.calls.Add(1) == 2 {
+		out := f.postPending
+		f.postPending = nil
+		return out
+	}
+	return nil
 }

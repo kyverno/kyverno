@@ -443,4 +443,32 @@ func TestHandleVAPGeneration_WritesOnlyGeneratedStatusAndAnnotation(t *testing.T
 	assert.True(t, updated.Status.Generated)
 	assert.Empty(t, updated.Status.ConditionStatus.Message, "stale skip message should be cleared on false->true transition")
 	assert.Empty(t, updated.Status.ConditionStatus.Conditions, "generator must not write WebhookConfigured directly")
+
+	// When generation is later disabled on a policy with a UID, same-named foreign VAP/binding
+	// objects (not owned by this policy UID) must be left untouched.
+	foreignVAP := &admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: admissionpolicy.GeneratedValidatingAdmissionPolicyName(vpol.Name),
+			UID:  "foreign-vap-uid",
+		},
+	}
+	foreignBinding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: admissionpolicy.GeneratedValidatingAdmissionPolicyBindingName(vpol.Name),
+			UID:  "foreign-binding-uid",
+		},
+	}
+	disabledVPol := updated.DeepCopy()
+	disabledVPol.UID = "vpol-uid-owned"
+	disabledVPol.Spec.AutogenConfiguration.ValidatingAdmissionPolicy.Enabled = ptr.To(false)
+	cForeign, kubeForeign, kyvernoForeign := newVAPTestController(t, disabledVPol, foreignVAP, foreignBinding)
+	require.NoError(t, cForeign.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(disabledVPol)))
+
+	_, vapGetErr := kubeForeign.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, foreignVAP.Name, metav1.GetOptions{})
+	assert.NoError(t, vapGetErr, "foreign unowned ValidatingAdmissionPolicy must not be deleted")
+	_, bindGetErr := kubeForeign.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, foreignBinding.Name, metav1.GetOptions{})
+	assert.NoError(t, bindGetErr, "foreign unowned ValidatingAdmissionPolicyBinding must not be deleted")
+	clearedPol, err := kyvernoForeign.PoliciesV1beta1().ValidatingPolicies().Get(ctx, disabledVPol.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.False(t, clearedPol.Status.Generated)
 }

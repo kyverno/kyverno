@@ -272,3 +272,88 @@ func TestGetCELExceptions_NamespacedPolicy(t *testing.T) {
 	assert.Len(t, got, 1)
 	assert.Equal(t, "cel-polex-a", got[0].GetName())
 }
+
+func TestUpdateCELException(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		oldRefs  []policiesv1beta1.PolicyRef
+		newRefs  []policiesv1beta1.PolicyRef
+		wantKeys []string
+	}{
+		{
+			name:     "unchanged spec enqueues nothing",
+			oldRefs:  []policiesv1beta1.PolicyRef{{Name: "vpol-1", Kind: "ValidatingPolicy"}},
+			newRefs:  []policiesv1beta1.PolicyRef{{Name: "vpol-1", Kind: "ValidatingPolicy"}},
+			wantKeys: nil,
+		},
+		{
+			name:     "ValidatingPolicy reference removed enqueues old policy",
+			oldRefs:  []policiesv1beta1.PolicyRef{{Name: "vpol-1", Kind: "ValidatingPolicy"}},
+			newRefs:  nil,
+			wantKeys: []string{"ValidatingPolicy/vpol-1"},
+		},
+		{
+			name:     "ValidatingPolicy reference replaced enqueues both old and new policies",
+			oldRefs:  []policiesv1beta1.PolicyRef{{Name: "vpol-1", Kind: "ValidatingPolicy"}},
+			newRefs:  []policiesv1beta1.PolicyRef{{Name: "vpol-2", Kind: "ValidatingPolicy"}},
+			wantKeys: []string{"ValidatingPolicy/vpol-1", "ValidatingPolicy/vpol-2"},
+		},
+		{
+			name:     "MutatingPolicy reference removed enqueues old policy",
+			oldRefs:  []policiesv1beta1.PolicyRef{{Name: "mpol-1", Kind: "MutatingPolicy"}},
+			newRefs:  nil,
+			wantKeys: []string{"MutatingPolicy/mpol-1"},
+		},
+		{
+			name:     "MutatingPolicy reference replaced enqueues both old and new policies",
+			oldRefs:  []policiesv1beta1.PolicyRef{{Name: "mpol-1", Kind: "MutatingPolicy"}},
+			newRefs:  []policiesv1beta1.PolicyRef{{Name: "mpol-2", Kind: "MutatingPolicy"}},
+			wantKeys: []string{"MutatingPolicy/mpol-1", "MutatingPolicy/mpol-2"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			vpolIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			mpolIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			_ = vpolIndexer.Add(&policiesv1beta1.ValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "vpol-1"}})
+			_ = vpolIndexer.Add(&policiesv1beta1.ValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "vpol-2"}})
+			_ = mpolIndexer.Add(&policiesv1beta1.MutatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "mpol-1"}})
+			_ = mpolIndexer.Add(&policiesv1beta1.MutatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "mpol-2"}})
+
+			q := workqueue.NewTypedRateLimitingQueueWithConfig(
+				workqueue.DefaultTypedControllerRateLimiter[any](),
+				workqueue.TypedRateLimitingQueueConfig[any]{Name: "polex-update-test"},
+			)
+			defer q.ShutDown()
+
+			c := &controller{
+				vpolLister: policiesv1beta1listers.NewValidatingPolicyLister(vpolIndexer),
+				mpolLister: policiesv1beta1listers.NewMutatingPolicyLister(mpolIndexer),
+				queue:      q,
+			}
+
+			oldPolex := &policiesv1beta1.PolicyException{
+				ObjectMeta: metav1.ObjectMeta{Name: "ex", Namespace: "default"},
+				Spec:       policiesv1beta1.PolicyExceptionSpec{PolicyRefs: tt.oldRefs},
+			}
+			newPolex := &policiesv1beta1.PolicyException{
+				ObjectMeta: metav1.ObjectMeta{Name: "ex", Namespace: "default"},
+				Spec:       policiesv1beta1.PolicyExceptionSpec{PolicyRefs: tt.newRefs},
+			}
+
+			c.updateCELException(oldPolex, newPolex)
+
+			var got []string
+			for q.Len() > 0 {
+				item, _ := q.Get()
+				got = append(got, item.(string))
+				q.Done(item)
+			}
+			assert.ElementsMatch(t, tt.wantKeys, got)
+		})
+	}
+}
