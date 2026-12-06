@@ -1346,14 +1346,78 @@ func TestReconcile_ValidatingPolicy_GenerationEligibilityAndHandoffs(t *testing.
 
 		c, kyvernoClient := newObservedControllers(t, mpol)
 		key := webhook.BuildRecorderKey(webhook.MutatingPolicyType, mpol.Name, "")
-		// Even if previously recorded and removed via ResetScope, Ready(key) is (false, false) and MutatingPolicy stays ready.
+		// Even if previously recorded as WebhookConfigured=True and removed via ResetScope/Unrecord,
+		// Ready(key) is (false, false) and MutatingPolicy with Generated=true stays ready.
 		c.polStateRecorder.Record(key)
+		require.NoError(t, c.reconcile(ctx, logr.Discard(), key, "", ""))
 		c.polStateRecorder.Unrecord(key)
 
 		require.NoError(t, c.reconcile(ctx, logr.Discard(), key, "", ""))
 		updated, err := kyvernoClient.PoliciesV1beta1().MutatingPolicies().Get(ctx, mpol.Name, metav1.GetOptions{})
 		require.NoError(t, err)
 		assert.True(t, updated.Status.ConditionStatus.IsReady(), "MutatingPolicy with MAP generated must remain ready")
+	})
+
+	t.Run("webhook-configured policies removed via Unrecord/ResetScope transition WebhookConfigured to False", func(t *testing.T) {
+		t.Parallel()
+		vpol := &policiesv1beta1.ValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "require-labels"},
+			Spec: policiesv1beta1.ValidatingPolicySpec{
+				MatchConstraints: emptyMatchResources,
+				EvaluationConfiguration: &policiesv1beta1.EvaluationConfiguration{
+					Background: &policiesv1beta1.BackgroundConfiguration{Enabled: boolPtr(false)},
+				},
+			},
+		}
+		mpol := &policiesv1beta1.MutatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "mutate-labels"},
+			Spec: policiesv1beta1.MutatingPolicySpec{
+				MatchConstraints: emptyMatchResources,
+			},
+			Status: policiesv1beta1.MutatingPolicyStatus{
+				Generated: false,
+			},
+		}
+
+		vpolCtrl, vpolClient := newObservedControllers(t, vpol)
+		mpolCtrl, mpolClient := newObservedControllers(t, mpol)
+		vpolKey := webhook.BuildRecorderKey(webhook.ValidatingPolicyType, vpol.Name, "")
+		mpolKey := webhook.BuildRecorderKey(webhook.MutatingPolicyType, mpol.Name, "")
+
+		// Step 1: Both policies are recorded in Kyverno's webhooks -> WebhookConfigured=True ("Webhook configured."), ready=true.
+		vpolCtrl.polStateRecorder.Record(vpolKey)
+		mpolCtrl.polStateRecorder.Record(mpolKey)
+		require.NoError(t, vpolCtrl.reconcile(ctx, logr.Discard(), vpolKey, "", ""))
+		require.NoError(t, mpolCtrl.reconcile(ctx, logr.Discard(), mpolKey, "", ""))
+
+		updatedVPol, err := vpolClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		require.True(t, updatedVPol.Status.ConditionStatus.IsReady())
+		updatedMPol, err := mpolClient.PoliciesV1beta1().MutatingPolicies().Get(ctx, mpol.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		require.True(t, updatedMPol.Status.ConditionStatus.IsReady())
+
+		// Step 2: Webhook controller removes both keys via Unrecord/ResetScope -> Ready(key) returns (false, false).
+		vpolCtrl.polStateRecorder.Unrecord(vpolKey)
+		mpolCtrl.polStateRecorder.Unrecord(mpolKey)
+		require.NoError(t, vpolCtrl.reconcile(ctx, logr.Discard(), vpolKey, "", ""))
+		require.NoError(t, mpolCtrl.reconcile(ctx, logr.Discard(), mpolKey, "", ""))
+
+		updatedVPol, err = vpolClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.False(t, updatedVPol.Status.ConditionStatus.IsReady(), "ValidatingPolicy removed from webhook must become not-ready")
+		vpolCond := findCondition(updatedVPol.Status.ConditionStatus.Conditions, policiesv1beta1.PolicyConditionTypeWebhookConfigured)
+		require.NotNil(t, vpolCond)
+		assert.Equal(t, metav1.ConditionFalse, vpolCond.Status)
+		assert.Equal(t, "Policy is not configured in the webhook.", vpolCond.Message)
+
+		updatedMPol, err = mpolClient.PoliciesV1beta1().MutatingPolicies().Get(ctx, mpol.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.False(t, updatedMPol.Status.ConditionStatus.IsReady(), "non-generated MutatingPolicy removed from webhook must become not-ready")
+		mpolCond := findCondition(updatedMPol.Status.ConditionStatus.Conditions, policiesv1beta1.PolicyConditionTypeWebhookConfigured)
+		require.NotNil(t, mpolCond)
+		assert.Equal(t, metav1.ConditionFalse, mpolCond.Status)
+		assert.Equal(t, "Policy is not configured in the webhook.", mpolCond.Message)
 	})
 }
 
@@ -1385,6 +1449,38 @@ func TestWatchdog_DeliversPendingAndChannelNotifications(t *testing.T) {
 			t.Fatal("watchdog did not exit after context cancellation")
 		}
 		assert.Equal(t, 0, q.Len())
+	})
+
+	t.Run("enqueues ordinary non-empty channel notification when pending is empty", func(t *testing.T) {
+		t.Parallel()
+		notifyChan := make(chan string, 1)
+		rec := webhook.NewStateRecorder(notifyChan)
+		q := workqueue.NewTypedRateLimitingQueueWithConfig(
+			workqueue.DefaultTypedControllerRateLimiter[any](),
+			workqueue.TypedRateLimitingQueueConfig[any]{Name: "watchdog-normal-notify-test"},
+		)
+		defer q.ShutDown()
+
+		ctrl := &controller{polStateRecorder: rec, queue: q}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			ctrl.watchdog(ctx, logr.Discard())
+			close(done)
+		}()
+
+		key := webhook.BuildRecorderKey(webhook.ValidatingPolicyType, "ordinary-policy", "")
+		rec.Record(key)
+
+		require.Eventually(t, func() bool {
+			return q.Len() == 1
+		}, 2*time.Second, 10*time.Millisecond)
+		got, _ := q.Get()
+		q.Done(got)
+		assert.Equal(t, key, got)
+
+		cancel()
+		<-done
 	})
 
 	t.Run("drains startup pending keys, post-notification overflow keys, and skips empty sentinel", func(t *testing.T) {
