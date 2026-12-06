@@ -1168,11 +1168,15 @@ func TestRequeueGeneratingPolicyTriggers_SubmitsSynchronizedUR(t *testing.T) {
 	t.Run("pending retries preserve distinct CREATE UPDATE and empty operations in separate batches", func(t *testing.T) {
 		t.Parallel()
 		block := true
+		failCreate := false
 		var captured []*kyvernov2.UpdateRequest
 		gen := &scriptedURGenerator{
 			fn: func(_ int, ur *kyvernov2.UpdateRequest) (*kyvernov2.UpdateRequest, error) {
 				if block {
 					return nil, nil
+				}
+				if failCreate && ur.Spec.Context.AdmissionRequestInfo.Operation == admissionv1.Create {
+					return nil, errors.New("simulated CREATE batch failure")
 				}
 				captured = append(captured, ur)
 				return ur, nil
@@ -1186,31 +1190,47 @@ func TestRequeueGeneratingPolicyTriggers_SubmitsSynchronizedUR(t *testing.T) {
 			log:         logr.Discard(),
 		}
 
-		trCreate := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "ns-create", UID: "uid-create"}
-		trUpdate := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "ns-update", UID: "uid-update"}
-		trEmpty := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "ns-empty", UID: "uid-empty"}
+		// Queue the SAME trigger UID under CREATE (twice, testing deduplication), UPDATE, and empty operation!
+		sameTrigger := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "ns-same", UID: "uid-same"}
 
-		_, err := pc.requeueGeneratingPolicyTriggers(gpol.WithSourceEventOperation(context.Background(), admissionv1.Create), "mixed-op-pol", []kyverno.ResourceSpec{trCreate})
+		_, err := pc.requeueGeneratingPolicyTriggers(gpol.WithSourceEventOperation(context.Background(), admissionv1.Create), "mixed-op-pol", []kyverno.ResourceSpec{sameTrigger})
 		require.Error(t, err)
-		_, err = pc.requeueGeneratingPolicyTriggers(gpol.WithSourceEventOperation(context.Background(), admissionv1.Update), "mixed-op-pol", []kyverno.ResourceSpec{trUpdate})
+		// Duplicate (uid-same, CREATE) must deduplicate rather than append a second entry.
+		_, err = pc.requeueGeneratingPolicyTriggers(gpol.WithSourceEventOperation(context.Background(), admissionv1.Create), "mixed-op-pol", []kyverno.ResourceSpec{sameTrigger})
 		require.Error(t, err)
-		_, err = pc.requeueGeneratingPolicyTriggers(context.Background(), "mixed-op-pol", []kyverno.ResourceSpec{trEmpty})
+		_, err = pc.requeueGeneratingPolicyTriggers(gpol.WithSourceEventOperation(context.Background(), admissionv1.Update), "mixed-op-pol", []kyverno.ResourceSpec{sameTrigger})
+		require.Error(t, err)
+		_, err = pc.requeueGeneratingPolicyTriggers(context.Background(), "mixed-op-pol", []kyverno.ResourceSpec{sameTrigger})
 		require.Error(t, err)
 
+		// Partial flush failure: CREATE fails while UPDATE and empty operation succeed!
 		block = false
+		failCreate = true
+		err = pc.flushPendingTriggerRequeue(context.Background(), "mixed-op-pol")
+		require.Error(t, err)
+		require.Len(t, captured, 2, "UPDATE and empty-operation batches must succeed even when CREATE fails")
+		assert.Equal(t, admissionv1.Update, captured[0].Spec.Context.AdmissionRequestInfo.Operation)
+		require.Len(t, captured[0].Spec.RuleContext, 1)
+		assert.Equal(t, types.UID("uid-same"), captured[0].Spec.RuleContext[0].Trigger.UID)
+
+		assert.Empty(t, captured[1].Spec.Context.AdmissionRequestInfo.Operation)
+		require.Len(t, captured[1].Spec.RuleContext, 1)
+		assert.Equal(t, types.UID("uid-same"), captured[1].Spec.RuleContext[0].Trigger.UID)
+
+		// Only the failed (uid-same, CREATE) item must remain pending!
+		require.Len(t, pc.pendingTriggerRequeues["mixed-op-pol"], 1)
+		assert.Equal(t, admissionv1.Create, pc.pendingTriggerRequeues["mixed-op-pol"][0].op)
+		assert.Equal(t, types.UID("uid-same"), pc.pendingTriggerRequeues["mixed-op-pol"][0].trigger.UID)
+
+		// Restore CREATE capacity: only CREATE is submitted with its original operation!
+		captured = nil
+		failCreate = false
 		require.NoError(t, pc.flushPendingTriggerRequeue(context.Background(), "mixed-op-pol"))
-		require.Len(t, captured, 3, "CREATE, UPDATE, and empty operation must submit as 3 separate URs")
+		require.Len(t, captured, 1)
 		assert.Equal(t, admissionv1.Create, captured[0].Spec.Context.AdmissionRequestInfo.Operation)
 		require.Len(t, captured[0].Spec.RuleContext, 1)
-		assert.Equal(t, types.UID("uid-create"), captured[0].Spec.RuleContext[0].Trigger.UID)
-
-		assert.Equal(t, admissionv1.Update, captured[1].Spec.Context.AdmissionRequestInfo.Operation)
-		require.Len(t, captured[1].Spec.RuleContext, 1)
-		assert.Equal(t, types.UID("uid-update"), captured[1].Spec.RuleContext[0].Trigger.UID)
-
-		assert.Empty(t, captured[2].Spec.Context.AdmissionRequestInfo.Operation)
-		require.Len(t, captured[2].Spec.RuleContext, 1)
-		assert.Equal(t, types.UID("uid-empty"), captured[2].Spec.RuleContext[0].Trigger.UID)
+		assert.Equal(t, types.UID("uid-same"), captured[0].Spec.RuleContext[0].Trigger.UID)
+		assert.Empty(t, pc.pendingTriggerRequeues["mixed-op-pol"])
 	})
 
 	t.Run("worker retries pending requeue past maxRetries until capacity returns while normal policy obeys maxRetries", func(t *testing.T) {

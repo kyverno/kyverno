@@ -28,11 +28,13 @@ spec:
         bindings:
         - name: name
           value: sync-recreate-source-policy
-  - name: sleep
+  - name: wait for target evaluation to finish while source is absent
     try:
-    - sleep:
-        duration: 5s
-  - name: create the source after the policy
+    - assert:
+        file: missing-source-report-assert.yaml
+    - error:
+        file: downstream-absent.yaml
+  - name: create the source after the policy evaluated missing source
     try:
     - apply:
         file: source.yaml
@@ -55,7 +57,7 @@ spec:
   - name: check that the downstream is deleted
     try:
     - error:
-        file: downstream-assert.yaml
+        file: downstream-absent.yaml
   - name: recreate the source with a new UID and updated data
     try:
     - apply:
