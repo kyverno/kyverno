@@ -502,6 +502,28 @@ func TestCertRenewerKeyAlgorithmChangeUnpublishedCADuringCARenewal(t *testing.T)
 	assert.True(t, validateCert(time.Now(), after.leaf, oldCA))
 }
 
+// A retained CA that expires before the new one is published leaves nothing to renew under: the new CA signs.
+func TestCertRenewerKeyAlgorithmChangePreviousCAExpiresUnpublished(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	clientset, renewer := existingInstall(t, RSA, 365*day, 365*day)
+	unpublished := func(context.Context, *x509.Certificate) (bool, error) { return false, nil }
+	changed := renewer(ECDSA, 15*day, CertRenewalInterval).WithCAPublishedCheck(unpublished)
+	_, oldKey, _, err := changed.decodeCASecret(ctx)
+	require.NoError(t, err)
+	_, migrated := renew(t, changed)
+
+	_, caKey, certs, err := changed.decodeCASecret(ctx)
+	require.NoError(t, err)
+	_, expired, err := generateCA(oldKey, -time.Hour, RSA)
+	require.NoError(t, err)
+	require.NoError(t, changed.writeCASecret(ctx, caKey, expired, certs[1]))
+	require.NoError(t, clientset.CoreV1().Secrets("kyverno").Delete(ctx, "tls", metav1.DeleteOptions{}))
+
+	require.NoError(t, changed.RenewTLS(ctx))
+	assert.True(t, validateCert(time.Now(), readState(t, changed).leaf, migrated.bundle[1]))
+}
+
 func TestCertRenewerKeyAlgorithmChangeUnmanagedSecrets(t *testing.T) {
 	t.Parallel()
 	tests := map[string][]string{"both": {"ca", "tls"}, "CA only": {"ca"}, "serving certificate only": {"tls"}}

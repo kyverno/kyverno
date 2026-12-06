@@ -286,6 +286,13 @@ func (c *certRenewer) RenewTLS(ctx context.Context) error {
 			signer, signerKey = oldCA, oldKey
 		}
 	}
+	if oldCA == nil && len(caSecret.Data[previousCAKey]) > 0 && !validateCert(now, cert, signer) {
+		// the previous CA expired before the new one reached the clients: they cannot verify anything
+		// signed under either, so this is a recovery rather than a cutover
+		if ready, _ := c.newCAReady(ctx, signer, now); !ready {
+			logging.WithName("tls").Info("the previous CA expired before the new CA was published, signing with the new CA; webhook clients that only trust the previous CA will fail verification until they have it")
+		}
+	}
 	tlsKey, tlsCert, err := generateTLS(c.server, signer, signerKey, c.tlsValidityDuration, c.commonName, c.dnsNames, c.keyAlgorithm)
 	if err != nil {
 		return fmt.Errorf("failed to generate TLS (%w)", err)
