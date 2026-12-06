@@ -31,7 +31,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/cache"
 )
@@ -179,10 +178,6 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 		if admissionRequest == nil {
 			preferredOp := ur.Spec.Context.AdmissionRequestInfo.Operation
 			op := backgroundOperationForTrigger(matchConstraints, triggerGVR, trigger.GetName(), preferredOp)
-			var oldObj runtime.Object
-			if op == admissionv1.Update && trigger != nil {
-				oldObj = trigger
-			}
 			request = celengine.Request(
 				workerCtx,
 				trigger.GroupVersionKind(),
@@ -193,7 +188,7 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 				op,
 				authenticationv1.UserInfo{},
 				trigger,
-				oldObj,
+				nil,
 				false,
 				nil,
 			)

@@ -3452,27 +3452,31 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		assert.Equal(t, priorHash, dw.metadataCache[prodClone.GetUID()].Hash, "failed propagation must leave cached hash unchanged")
 		wm.client = mc
 
-		// Cross-GVR cached clone cleanup on reconnect when a previously observed source UID disappears!
+		// Cross-GVR cached clone cleanup across reconnect, handleSourceDelete, and named-source catch-up (including DeleteResource failure path)!
 		cmGVR := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
-		crossClone := makeUnstructured("30", "", "v1", "ConfigMap", "derived-cm", "target-ns", "uid-cross-cm", map[string]string{
-			kyverno.LabelAppManagedBy:       kyverno.ValueKyvernoApp,
-			common.GenerateTriggerUIDLabel:  string(tr.UID),
-			common.GenerateSourceUIDLabel:   "uid-vanished-sec",
-			common.GeneratePolicyLabel:      "pol-dual-list",
-			common.GeneratePolicyScopeLabel: common.GeneratePolicyScopeCluster,
-		})
+		makeCrossCloneRes := func(sourceUID types.UID) (*unstructured.Unstructured, Resource) {
+			clone := makeUnstructured("30", "", "v1", "ConfigMap", "derived-cm", "target-ns", "uid-cross-cm", map[string]string{
+				kyverno.LabelAppManagedBy:       kyverno.ValueKyvernoApp,
+				common.GenerateTriggerUIDLabel:  string(tr.UID),
+				common.GenerateSourceUIDLabel:   string(sourceUID),
+				common.GeneratePolicyLabel:      "pol-dual-list",
+				common.GeneratePolicyScopeLabel: common.GeneratePolicyScopeCluster,
+			})
+			return clone, Resource{
+				Name:      clone.GetName(),
+				Namespace: clone.GetNamespace(),
+				PolicyKey: "pol-dual-list",
+				Hash:      "hash-cm",
+				Labels:    clone.GetLabels(),
+				Data:      clone,
+			}
+		}
+
+		// 1. Reconnect cleanup: failure path retains cached clone when DeleteResource errors, then success control removes it!
+		crossClone, crossRes := makeCrossCloneRes("uid-vanished-sec")
 		wm.dynamicWatchers[cmGVR] = &watcher{
-			watcher: watch.MockWatcher{StopFunc: func() {}},
-			metadataCache: map[types.UID]Resource{
-				crossClone.GetUID(): {
-					Name:      crossClone.GetName(),
-					Namespace: crossClone.GetNamespace(),
-					PolicyKey: "pol-dual-list",
-					Hash:      "hash-cm",
-					Labels:    crossClone.GetLabels(),
-					Data:      crossClone,
-				},
-			},
+			watcher:       watch.MockWatcher{StopFunc: func() {}},
+			metadataCache: map[types.UID]Resource{crossClone.GetUID(): crossRes},
 		}
 		reconKey := sourceWatchKey{GVR: secretGVR, Namespace: "source-ns"}
 		reconSW := &sourceWatcher{
@@ -3481,10 +3485,73 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 			},
 		}
 		wm.sourceWatchers = map[sourceWatchKey]*sourceWatcher{reconKey: reconSW}
+		mc.deleteFn = func(_ context.Context, _, _, _, _ string, _ bool, _ metav1.DeleteOptions) error {
+			return errors.New("simulated delete failure")
+		}
+		wm.reconcileSourceStateAfterReconnect(reconSW, reconKey, map[types.UID]sourceObjState{})
+		_, retainedOnDeleteErr := wm.dynamicWatchers[cmGVR].metadataCache[crossClone.GetUID()]
+		assert.True(t, retainedOnDeleteErr, "failed DeleteResource must retain cached clone for retry")
+
+		mc.deleteFn = nil
+		mc.deleted = nil
+		reconSW.lastObjects = map[types.UID]sourceObjState{
+			"uid-vanished-sec": {name: "vanished", namespace: "source-ns", resourceVersion: "9"},
+		}
 		wm.reconcileSourceStateAfterReconnect(reconSW, reconKey, map[types.UID]sourceObjState{})
 		assert.Contains(t, mc.deleted, "ConfigMap/target-ns/derived-cm", "reconnect source disappearance must delete cross-GVR cached clone")
 		_, stillCached := wm.dynamicWatchers[cmGVR].metadataCache[crossClone.GetUID()]
 		assert.False(t, stillCached)
+
+		// 2. handleSourceDelete cleanup: independently deletes cross-GVR cached clone on delete event!
+		delClone, delRes := makeCrossCloneRes("uid-deleted-sec")
+		wm.dynamicWatchers[cmGVR].metadataCache[delClone.GetUID()] = delRes
+		mc.deleted = nil
+		deletedSrcObj := makeUnstructured("10", "", "v1", "Secret", "deleted-sec", "source-ns", "uid-deleted-sec", nil)
+		wm.handleSourceDelete(reconSW, reconKey, deletedSrcObj)
+		assert.Contains(t, mc.deleted, "ConfigMap/target-ns/derived-cm", "handleSourceDelete must delete cross-GVR cached clone")
+		_, stillCachedAfterDel := wm.dynamicWatchers[cmGVR].metadataCache[delClone.GetUID()]
+		assert.False(t, stillCachedAfterDel)
+
+		// 3. sourceChangedSinceObservation catch-up cleanup: transient GET error retains clone; NotFound deletes cross-GVR clone and reports changed!
+		catchScheme := runtime.NewScheme()
+		catchDyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(catchScheme, map[schema.GroupVersionResource]string{
+			secretGVR: "SecretList",
+		})
+		var failCatchGet atomic.Bool
+		failCatchGet.Store(true)
+		catchDyn.PrependReactor("get", "secrets", func(_ ktesting.Action) (bool, runtime.Object, error) {
+			if failCatchGet.Load() {
+				return true, nil, errors.New("transient apiserver get error")
+			}
+			return false, nil, nil
+		})
+		mc.deleted = nil
+		wm.client = &dynBackedMockClient{MockClient: mc, dyn: catchDyn}
+		catchClone, catchRes := makeCrossCloneRes("uid-catchup-sec")
+		wm.dynamicWatchers[cmGVR].metadataCache[catchClone.GetUID()] = catchRes
+		observedSrc := libs.WatchedSource{
+			GVR:       secretGVR,
+			Namespace: "source-ns",
+			Name:      "catchup-sec",
+			Found:     true,
+			UID:       "uid-catchup-sec",
+		}
+
+		changed, catchErr := wm.sourceChangedSinceObservation(context.Background(), observedSrc)
+		require.Error(t, catchErr)
+		assert.False(t, changed)
+		assert.Empty(t, mc.deleted, "transient catch-up GET error must not delete cached clone")
+		_, retainedOnGetErr := wm.dynamicWatchers[cmGVR].metadataCache[catchClone.GetUID()]
+		assert.True(t, retainedOnGetErr)
+
+		failCatchGet.Store(false)
+		changed, catchErr = wm.sourceChangedSinceObservation(context.Background(), observedSrc)
+		require.NoError(t, catchErr)
+		assert.True(t, changed, "NotFound on previously Found source must report changed")
+		assert.Contains(t, mc.deleted, "ConfigMap/target-ns/derived-cm", "NotFound catch-up must delete cross-GVR cached clone")
+		_, retainedAfterNotFound := wm.dynamicWatchers[cmGVR].metadataCache[catchClone.GetUID()]
+		assert.False(t, retainedAfterNotFound)
+		wm.client = mc
 	})
 
 	t.Run("RemoveTriggerSources invalidates in-flight tokens and failed second pass stops pass-one watchers", func(t *testing.T) {
@@ -3638,4 +3705,13 @@ type failingUpdateClient struct {
 
 func (c *failingUpdateClient) UpdateResource(_ context.Context, _, _, _ string, _ interface{}, _ bool, _ ...string) (*unstructured.Unstructured, error) {
 	return nil, errors.New("simulated downstream update error")
+}
+
+type dynBackedMockClient struct {
+	*MockClient
+	dyn dynamic.Interface
+}
+
+func (c *dynBackedMockClient) GetDynamicInterface() dynamic.Interface {
+	return c.dyn
 }
