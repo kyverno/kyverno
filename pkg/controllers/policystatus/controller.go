@@ -455,6 +455,7 @@ func (c controller) reconcileConditions(ctx context.Context, policy engineapi.Ge
 	var autogenMatchConstraints []*admissionregistrationv1.MatchResources
 	status := &policiesv1beta1.ConditionStatus{}
 	backgroundOnly := false
+	mapGenerated := false
 	// backgroundEnabled gates the reports-controller RBAC permission check below.
 	// GeneratingPolicies have no background toggle (they are inherently background),
 	// so they keep the default of true and are always checked.
@@ -467,18 +468,16 @@ func (c controller) reconcileConditions(ctx context.Context, policy engineapi.Ge
 		// admission-disabled policies are not registered in the webhook by design,
 		// so the webhook-configured condition must not gate their readiness.
 		backgroundOnly = !policy.AsMutatingPolicy().GetSpec().AdmissionEnabled()
-		// MutatingPolicy uses v1beta1.ConditionStatus, convert to return type
-		v1beta1Status := policy.AsMutatingPolicy().GetStatus().ConditionStatus
-		status = &v1beta1Status
+		mapGenerated = policy.AsMutatingPolicy().GetStatus().Generated
+		status = policy.AsMutatingPolicy().GetStatus().ConditionStatus.DeepCopy()
 		autogenMatchConstraints = c.resolveMpolAutogenMatchConstraints(policy.AsMutatingPolicy())
 	case webhook.NamespacedMutatingPolicyType:
 		key = webhook.BuildRecorderKey(webhook.NamespacedMutatingPolicyType, policy.GetName(), policy.GetNamespace())
 		matchConstraints = policy.AsNamespacedMutatingPolicy().GetMatchConstraints()
 		backgroundEnabled = policy.AsNamespacedMutatingPolicy().GetSpec().BackgroundEnabled()
 		backgroundOnly = !policy.AsNamespacedMutatingPolicy().GetSpec().AdmissionEnabled()
-		// NamespacedMutatingPolicy uses v1beta1.ConditionStatus, convert to return type
-		v1beta1Status := policy.AsNamespacedMutatingPolicy().GetStatus().ConditionStatus
-		status = &v1beta1Status
+		mapGenerated = policy.AsNamespacedMutatingPolicy().GetStatus().Generated
+		status = policy.AsNamespacedMutatingPolicy().GetStatus().ConditionStatus.DeepCopy()
 		autogenMatchConstraints = c.resolveMpolAutogenMatchConstraints(policy.AsNamespacedMutatingPolicy())
 	case webhook.GeneratingPolicyType:
 		key = webhook.BuildRecorderKey(webhook.GeneratingPolicyType, policy.GetName(), "")
@@ -505,7 +504,7 @@ func (c controller) reconcileConditions(ctx context.Context, policy engineapi.Ge
 	if !backgroundOnly {
 		if ready, ok := c.polStateRecorder.Ready(key); ready {
 			status.SetReadyByCondition(policiesv1beta1.PolicyConditionTypeWebhookConfigured, metav1.ConditionTrue, "Webhook configured.")
-		} else if ok {
+		} else if ok || (!mapGenerated && hasWebhookConfiguredCondition(status)) {
 			status.SetReadyByCondition(policiesv1beta1.PolicyConditionTypeWebhookConfigured, metav1.ConditionFalse, "Policy is not configured in the webhook.")
 		}
 	}
@@ -719,7 +718,7 @@ func (c controller) reconcileBeta1Conditions(ctx context.Context, policy enginea
 			meta.RemoveStatusCondition(&status.Conditions, string(policiesv1beta1.PolicyConditionTypeWebhookConfigured))
 		} else if ready, ok := c.polStateRecorder.Ready(key); ready {
 			status.SetReadyByCondition(policiesv1beta1.PolicyConditionTypeWebhookConfigured, metav1.ConditionTrue, "Webhook configured.")
-		} else if ok || hasNonWebhookConfiguredCondition(status) {
+		} else if ok || hasWebhookConfiguredCondition(status) {
 			status.SetReadyByCondition(policiesv1beta1.PolicyConditionTypeWebhookConfigured, metav1.ConditionFalse, "Policy is not configured in the webhook.")
 		}
 	}
@@ -729,12 +728,11 @@ func (c controller) reconcileBeta1Conditions(ctx context.Context, policy enginea
 	return status, nil
 }
 
-func hasNonWebhookConfiguredCondition(status *policiesv1beta1.ConditionStatus) bool {
+func hasWebhookConfiguredCondition(status *policiesv1beta1.ConditionStatus) bool {
 	if status == nil {
 		return false
 	}
-	cond := meta.FindStatusCondition(status.Conditions, string(policiesv1beta1.PolicyConditionTypeWebhookConfigured))
-	return cond != nil && cond.Message != "Webhook configured."
+	return meta.FindStatusCondition(status.Conditions, string(policiesv1beta1.PolicyConditionTypeWebhookConfigured)) != nil
 }
 
 func getClusterObject[T any](
