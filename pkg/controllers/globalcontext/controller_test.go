@@ -230,6 +230,31 @@ func TestReconcile_InvalidProjectionEvictsCachedEntry(t *testing.T) {
 	}
 }
 
+// An entry that fails to build still gets the DeprecatedFieldPresent Event.
+func TestReconcile_ReportsDeprecationWhenBuildFails(t *testing.T) {
+	gce := &kyvernov2beta1.GlobalContextEntry{
+		ObjectMeta: metav1.ObjectMeta{Name: "bad"},
+		Spec: kyvernov2beta1.GlobalContextEntrySpec{
+			APICall:     &kyvernov2beta1.ExternalAPICall{RefreshInterval: &metav1.Duration{Duration: time.Minute}},
+			Projections: []kyvernov2beta1.GlobalContextEntryProjection{{Name: "count", JMESPath: "foo["}},
+		},
+	}
+	dc, err := dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{})
+	assert.NoError(t, err)
+	events := &recordingEvents{}
+	c := &controller{
+		gceLister: &fakeGCELister{entries: []*kyvernov2beta1.GlobalContextEntry{gce}},
+		store:     gctxstore.New(0),
+		dclient:   dc,
+		eventGen:  events,
+		jp:        jmespath.New(kconfig.NewDefaultConfiguration(false)),
+	}
+	err = c.reconcile(context.Background(), logr.Discard(), "bad", "", "bad")
+	assert.ErrorIs(t, err, gctxstore.ErrInvalidProjection)
+	assert.Len(t, events.infos, 1)
+	assert.Equal(t, event.DeprecatedFieldPresent, events.infos[0].Reason)
+}
+
 type recordingEvents struct{ infos []event.Info }
 
 func (r *recordingEvents) Add(infos ...event.Info) { r.infos = append(r.infos, infos...) }

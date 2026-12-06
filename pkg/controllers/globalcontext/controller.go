@@ -144,6 +144,7 @@ func (c *controller) reconcile(ctx context.Context, logger logr.Logger, key, _, 
 		}
 		return err
 	}
+	c.reportDeprecations(logger, gce)
 	if err := c.store.CheckCapacity(name); err != nil {
 		if errors.Is(err, store.ErrStoreFull) {
 			c.requeueStoreFull(logger, key)
@@ -169,13 +170,12 @@ func (c *controller) reconcile(ctx context.Context, logger logr.Logger, key, _, 
 		}
 		return err
 	}
-	c.reportDeprecations(logger, gce)
 	return nil
 }
 
 // reportDeprecations emits a Warning Event and an L2 log for an entry that still uses jmesPath.
-// It runs on every successful reconcile (start-up and spec change), so entries nobody rewrites
-// still surface it; the event recorder aggregates repeats.
+// It runs on every reconcile before the entry is built, so entries nobody rewrites and entries
+// that fail to build still surface it; the event recorder aggregates repeats.
 func (c *controller) reportDeprecations(logger logr.Logger, gce *kyvernov2beta1.GlobalContextEntry) {
 	var fields []string
 	path := field.NewPath("spec", "projections")
