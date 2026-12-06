@@ -139,7 +139,11 @@ func EvaluateValidatingAdmissionPolicyStatus(
 		return false, fmt.Sprintf("Generated ValidatingAdmissionPolicy %q belongs to an older policy instance.", vapName), ""
 	}
 	if policyGeneration > 0 {
-		if vapGen, ok := parseGenerationAnnotation(vap.Annotations); ok && vapGen < policyGeneration {
+		vapGen, ok := parseGenerationAnnotation(vap.Annotations)
+		if !ok {
+			return false, fmt.Sprintf("Generated ValidatingAdmissionPolicy %q does not yet record policy generation %d.", vapName, policyGeneration), ""
+		}
+		if vapGen != policyGeneration {
 			return false, fmt.Sprintf("Generated ValidatingAdmissionPolicy %q is outdated for policy generation %d (built from generation %d).", vapName, policyGeneration, vapGen), ""
 		}
 	}
@@ -153,7 +157,11 @@ func EvaluateValidatingAdmissionPolicyStatus(
 		return false, fmt.Sprintf("Generated ValidatingAdmissionPolicyBinding %q targets policy %q instead of %q.", bindingName, binding.Spec.PolicyName, vapName), ""
 	}
 	if policyGeneration > 0 {
-		if bindGen, ok := parseGenerationAnnotation(binding.Annotations); ok && bindGen < policyGeneration {
+		bindGen, ok := parseGenerationAnnotation(binding.Annotations)
+		if !ok {
+			return false, fmt.Sprintf("Generated ValidatingAdmissionPolicyBinding %q does not yet record policy generation %d.", bindingName, policyGeneration), ""
+		}
+		if bindGen != policyGeneration {
 			return false, fmt.Sprintf("Generated ValidatingAdmissionPolicyBinding %q is outdated for policy generation %d (built from generation %d).", bindingName, policyGeneration, bindGen), ""
 		}
 	}

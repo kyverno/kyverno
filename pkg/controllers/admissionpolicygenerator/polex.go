@@ -20,6 +20,7 @@ func (c *controller) updateCELException(old, obj *policiesv1beta1.PolicyExceptio
 		return
 	}
 	logger.V(2).Info("policy exception updated", "uid", obj.GetUID(), "kind", obj.GetKind(), "name", obj.GetName())
+	c.enqueueCELException(old)
 	c.enqueueCELException(obj)
 }
 

@@ -115,6 +115,32 @@ func TestEvaluateValidatingAdmissionPolicyStatus(t *testing.T) {
 			wantEmptyMsg: true,
 		},
 		{
+			name:      "missing policy-generation annotation on VAP when policyGeneration > 0",
+			policyGen: 1,
+			vap: func() *admissionregistrationv1.ValidatingAdmissionPolicy {
+				v := validVAP()
+				v.Annotations = nil
+				return v
+			},
+			binding:      validBinding,
+			wantReady:    false,
+			wantCondSub:  "does not yet record policy generation 1",
+			wantEmptyMsg: true,
+		},
+		{
+			name:      "future policy-generation annotation on VAP",
+			policyGen: 1,
+			vap: func() *admissionregistrationv1.ValidatingAdmissionPolicy {
+				v := validVAP()
+				v.Annotations[AnnotationPolicyGeneration] = "3"
+				return v
+			},
+			binding:      validBinding,
+			wantReady:    false,
+			wantCondSub:  "built from generation 3",
+			wantEmptyMsg: true,
+		},
+		{
 			name:         "missing VAPBinding",
 			policyGen:    1,
 			vap:          validVAP,
@@ -173,6 +199,19 @@ func TestEvaluateValidatingAdmissionPolicyStatus(t *testing.T) {
 			binding:      validBinding,
 			wantReady:    false,
 			wantCondSub:  "outdated for policy generation 2",
+			wantEmptyMsg: true,
+		},
+		{
+			name:      "missing policy-generation annotation on VAPBinding when policyGeneration > 0",
+			policyGen: 1,
+			vap:       validVAP,
+			binding: func() *admissionregistrationv1.ValidatingAdmissionPolicyBinding {
+				b := validBinding()
+				b.Annotations = nil
+				return b
+			},
+			wantReady:    false,
+			wantCondSub:  "does not yet record policy generation 1",
 			wantEmptyMsg: true,
 		},
 		{

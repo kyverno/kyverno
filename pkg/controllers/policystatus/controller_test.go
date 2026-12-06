@@ -734,8 +734,12 @@ func TestReconcile_ValidatingPolicy_VAPReadinessAndTypeChecking(t *testing.T) {
 		{
 			name: "generated=true and VAP observed, but binding is missing",
 			vap: &admissionregistrationv1.ValidatingAdmissionPolicy{
-				ObjectMeta: metav1.ObjectMeta{Name: "vpol-require-labels", Generation: 1},
-				Status:     admissionregistrationv1.ValidatingAdmissionPolicyStatus{ObservedGeneration: 1},
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "vpol-require-labels",
+					Generation:  1,
+					Annotations: map[string]string{admissionpolicy.AnnotationPolicyGeneration: "1"},
+				},
+				Status: admissionregistrationv1.ValidatingAdmissionPolicyStatus{ObservedGeneration: 1},
 			},
 			binding:        nil,
 			wantReady:      false,
@@ -745,8 +749,12 @@ func TestReconcile_ValidatingPolicy_VAPReadinessAndTypeChecking(t *testing.T) {
 		{
 			name: "generated=true and VAP+binding exist, but API server has not observed VAP yet",
 			vap: &admissionregistrationv1.ValidatingAdmissionPolicy{
-				ObjectMeta: metav1.ObjectMeta{Name: "vpol-require-labels", Generation: 1},
-				Status:     admissionregistrationv1.ValidatingAdmissionPolicyStatus{ObservedGeneration: 0},
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "vpol-require-labels",
+					Generation:  1,
+					Annotations: map[string]string{admissionpolicy.AnnotationPolicyGeneration: "1"},
+				},
+				Status: admissionregistrationv1.ValidatingAdmissionPolicyStatus{ObservedGeneration: 0},
 			},
 			binding:        validBinding,
 			wantReady:      false,
@@ -756,8 +764,12 @@ func TestReconcile_ValidatingPolicy_VAPReadinessAndTypeChecking(t *testing.T) {
 		{
 			name: "generated=true and VAP updated, observedGeneration lags behind generation",
 			vap: &admissionregistrationv1.ValidatingAdmissionPolicy{
-				ObjectMeta: metav1.ObjectMeta{Name: "vpol-require-labels", Generation: 2},
-				Status:     admissionregistrationv1.ValidatingAdmissionPolicyStatus{ObservedGeneration: 1},
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "vpol-require-labels",
+					Generation:  2,
+					Annotations: map[string]string{admissionpolicy.AnnotationPolicyGeneration: "1"},
+				},
+				Status: admissionregistrationv1.ValidatingAdmissionPolicyStatus{ObservedGeneration: 1},
 			},
 			binding:        validBinding,
 			wantReady:      false,
@@ -767,8 +779,12 @@ func TestReconcile_ValidatingPolicy_VAPReadinessAndTypeChecking(t *testing.T) {
 		{
 			name: "generated=true and VAP+binding observed with no typeChecking warnings",
 			vap: &admissionregistrationv1.ValidatingAdmissionPolicy{
-				ObjectMeta: metav1.ObjectMeta{Name: "vpol-require-labels", Generation: 2},
-				Status:     admissionregistrationv1.ValidatingAdmissionPolicyStatus{ObservedGeneration: 2},
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "vpol-require-labels",
+					Generation:  2,
+					Annotations: map[string]string{admissionpolicy.AnnotationPolicyGeneration: "1"},
+				},
+				Status: admissionregistrationv1.ValidatingAdmissionPolicyStatus{ObservedGeneration: 2},
 			},
 			binding:        validBinding,
 			wantReady:      true,
@@ -779,7 +795,11 @@ func TestReconcile_ValidatingPolicy_VAPReadinessAndTypeChecking(t *testing.T) {
 		{
 			name: "generated=true and VAP+binding observed with typeChecking warnings",
 			vap: &admissionregistrationv1.ValidatingAdmissionPolicy{
-				ObjectMeta: metav1.ObjectMeta{Name: "vpol-require-labels", Generation: 2},
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "vpol-require-labels",
+					Generation:  2,
+					Annotations: map[string]string{admissionpolicy.AnnotationPolicyGeneration: "1"},
+				},
 				Status: admissionregistrationv1.ValidatingAdmissionPolicyStatus{
 					ObservedGeneration: 2,
 					TypeChecking: &admissionregistrationv1.TypeChecking{
@@ -1049,8 +1069,8 @@ func TestNewController_VAPAndPolexInformerEventsEnqueuePolicy(t *testing.T) {
 	require.NoError(t, kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, "vpol-owned-vpol-binding", metav1.DeleteOptions{}))
 	drainExpectedKey()
 
-	// Creating and deleting a CEL PolicyException referencing owned-vpol also enqueues owned-vpol.
-	_, err = kyvernoClient.PoliciesV1beta1().PolicyExceptions("default").Create(ctx, &policiesv1beta1.PolicyException{
+	// Creating, updating (changing target policyRef), and deleting a CEL PolicyException enqueues both old and new referenced ValidatingPolicies.
+	createdPolex, err := kyvernoClient.PoliciesV1beta1().PolicyExceptions("default").Create(ctx, &policiesv1beta1.PolicyException{
 		ObjectMeta: metav1.ObjectMeta{Name: "ex-1", Namespace: "default", ResourceVersion: "1"},
 		Spec: policiesv1beta1.PolicyExceptionSpec{
 			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "owned-vpol", Kind: "ValidatingPolicy"}},
@@ -1059,8 +1079,34 @@ func TestNewController_VAPAndPolexInformerEventsEnqueuePolicy(t *testing.T) {
 	require.NoError(t, err)
 	drainExpectedKey()
 
+	updatedPolex := createdPolex.DeepCopy()
+	updatedPolex.ResourceVersion = "2"
+	updatedPolex.Spec.PolicyRefs = []policiesv1beta1.PolicyRef{{Name: "other-vpol", Kind: "ValidatingPolicy"}}
+	_, err = kyvernoClient.PoliciesV1beta1().PolicyExceptions("default").Update(ctx, updatedPolex, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		return ctrl.queue.Len() >= 2
+	}, 5*time.Second, 10*time.Millisecond)
+	seen := map[any]bool{}
+	for range 2 {
+		gotKey, shutdown := ctrl.queue.Get()
+		require.False(t, shutdown)
+		ctrl.queue.Done(gotKey)
+		ctrl.queue.Forget(gotKey)
+		seen[gotKey] = true
+	}
+	assert.True(t, seen[expectedKey], "old referenced policy must be enqueued when removed from PolicyException")
+	assert.True(t, seen[webhook.BuildRecorderKey(webhook.ValidatingPolicyType, "other-vpol", "")], "new referenced policy must be enqueued")
+
 	require.NoError(t, kyvernoClient.PoliciesV1beta1().PolicyExceptions("default").Delete(ctx, "ex-1", metav1.DeleteOptions{}))
-	drainExpectedKey()
+	require.Eventually(t, func() bool {
+		return ctrl.queue.Len() > 0
+	}, 5*time.Second, 10*time.Millisecond)
+	gotDelKey, shutdown := ctrl.queue.Get()
+	require.False(t, shutdown)
+	ctrl.queue.Done(gotDelKey)
+	ctrl.queue.Forget(gotDelKey)
+	assert.Equal(t, webhook.BuildRecorderKey(webhook.ValidatingPolicyType, "other-vpol", ""), gotDelKey)
 }
 
 func TestReconcile_ValidatingPolicy_GenerationEligibilityAndHandoffs(t *testing.T) {

@@ -236,6 +236,7 @@ func NewController(
 			c.enqueueCELException,
 			func(oldObj, newObj interface{}) {
 				if resourceVersionChanged(oldObj, newObj) {
+					c.enqueueCELException(oldObj)
 					c.enqueueCELException(newObj)
 				}
 			},
@@ -314,8 +315,24 @@ func (c controller) Run(ctx context.Context, workers int) {
 }
 
 func (c *controller) watchdog(ctx context.Context, logger logr.Logger) {
-	for key := range c.polStateRecorder.NotifyChannel() {
-		c.queue.Add(key)
+	for _, pendingKey := range c.polStateRecorder.DrainPending() {
+		c.queue.Add(pendingKey)
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case key, ok := <-c.polStateRecorder.NotifyChannel():
+			if !ok {
+				return
+			}
+			if key != "" {
+				c.queue.Add(key)
+			}
+			for _, pendingKey := range c.polStateRecorder.DrainPending() {
+				c.queue.Add(pendingKey)
+			}
+		}
 	}
 }
 
