@@ -73,7 +73,7 @@ func createrLeaderControllers(
 	mpolEngine mpolengine.Engine,
 	mapper meta.RESTMapper,
 	reportsConfig reportutils.ReportingConfiguration,
-) ([]internal.Controller, error) {
+) ([]internal.Controller, *gpol.WatchManager, error) {
 	watchManager := gpol.NewWatchManager(logging.WithName("WatchManager"), dynamicClient)
 	policyCtrl, err := policy.NewPolicyController(
 		kyvernoClient,
@@ -93,7 +93,7 @@ func createrLeaderControllers(
 		gpolProvider,
 	)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	backgroundController := background.NewController(
 		kyvernoClient,
@@ -112,7 +112,7 @@ func createrLeaderControllers(
 	return []internal.Controller{
 		internal.NewController("policy-controller", policyCtrl, 2),
 		internal.NewController("background-controller", backgroundController, genWorkers),
-	}, err
+	}, watchManager, err
 }
 
 func main() {
@@ -365,7 +365,7 @@ func main() {
 				), metrics.BackgroundScan)
 
 				// create leader controllers
-				leaderControllers, err := createrLeaderControllers(
+				leaderControllers, watchManager, err := createrLeaderControllers(
 					genWorkers,
 					kubeInformer,
 					kyvernoInformer,
@@ -388,6 +388,11 @@ func main() {
 					logger.Error(err, "failed to create leader controllers")
 					os.Exit(1)
 				}
+				stopWatchers := context.AfterFunc(ctx, watchManager.Shutdown)
+				defer func() {
+					stopWatchers()
+					watchManager.Shutdown()
+				}()
 				// start informers and wait for cache sync
 				// Use ctx (leader election context) so informers/controllers stop when leadership is lost
 				if !internal.StartInformersAndWaitForCacheSync(ctx, logger, kyvernoInformer, kubeInformer) {

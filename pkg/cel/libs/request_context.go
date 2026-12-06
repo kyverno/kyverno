@@ -137,6 +137,12 @@ func (rc *requestContext) Clone() Context {
 	return WithRequestContext(rc.ctx, rc.Context.Clone())
 }
 
+func (rc *requestContext) EnableSourceTracking() {
+	if st, ok := rc.Context.(SourceTracker); ok {
+		st.EnableSourceTracking()
+	}
+}
+
 func (rc *requestContext) GetWatchedSources() []WatchedSource {
 	if st, ok := rc.Context.(SourceTracker); ok {
 		return st.GetWatchedSources()

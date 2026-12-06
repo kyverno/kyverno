@@ -2,12 +2,16 @@ package policy
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/go-logr/logr"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/api/kyverno"
 	kyvernov2 "github.com/kyverno/kyverno/api/kyverno/v2"
+	kyvernoclient "github.com/kyverno/kyverno/pkg/client/clientset/versioned"
+	kyvernofake "github.com/kyverno/kyverno/pkg/client/clientset/versioned/fake"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -16,8 +20,11 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/restmapper"
+	ktesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/util/workqueue"
 )
 
 // newFakeRESTMapper builds APIGroupResources by hand instead of hitting a
@@ -890,31 +897,166 @@ func TestGetGpolTriggers_WildcardAPIGroups(t *testing.T) {
 
 }
 
+type scriptedURGenerator struct {
+	calls    int
+	captured []*kyvernov2.UpdateRequest
+	fn       func(call int, ur *kyvernov2.UpdateRequest) (*kyvernov2.UpdateRequest, error)
+}
+
+func (g *scriptedURGenerator) Generate(_ context.Context, _ kyvernoclient.Interface, resource *kyvernov2.UpdateRequest, _ logr.Logger) (*kyvernov2.UpdateRequest, error) {
+	g.calls++
+	cp := resource.DeepCopy()
+	g.captured = append(g.captured, cp)
+	return g.fn(g.calls, cp)
+}
+
 func TestRequeueGeneratingPolicyTriggers_SubmitsSynchronizedUR(t *testing.T) {
 	t.Parallel()
 
-	gen := &captureURGenerator{}
-	pc := &policyController{
-		urGenerator: gen,
-		log:         logr.Discard(),
+	makeTriggers := func(n int) []kyverno.ResourceSpec {
+		out := make([]kyverno.ResourceSpec, n)
+		for i := range out {
+			out[i] = kyverno.ResourceSpec{
+				APIVersion: "v1",
+				Kind:       "Namespace",
+				Name:       fmt.Sprintf("target-ns-%d", i+1),
+				UID:        types.UID(fmt.Sprintf("uid-%d", i+1)),
+			}
+		}
+		return out
 	}
 
-	triggers := []kyverno.ResourceSpec{
-		{APIVersion: "v1", Kind: "Namespace", Name: "target-ns-1", UID: "uid-1"},
-		{APIVersion: "v1", Kind: "Namespace", Name: "target-ns-2", UID: "uid-2"},
+	tests := []struct {
+		name               string
+		triggers           []kyverno.ResourceSpec
+		withQueue          bool
+		failStatusUpdate   bool
+		genFn              func(call int, ur *kyvernov2.UpdateRequest) (*kyvernov2.UpdateRequest, error)
+		wantErr            bool
+		wantCalls          int
+		wantUnsubmittedLen int
+		wantQueuedPending  int
+	}{
+		{
+			name:      "single batch succeeds with Synchronize true",
+			triggers:  makeTriggers(2),
+			genFn:     func(_ int, ur *kyvernov2.UpdateRequest) (*kyvernov2.UpdateRequest, error) { return ur, nil },
+			wantCalls: 1,
+		},
+		{
+			name:     "101 triggers first batch fails and second batch still submits",
+			triggers: makeTriggers(generateBatchSize + 1),
+			genFn: func(call int, ur *kyvernov2.UpdateRequest) (*kyvernov2.UpdateRequest, error) {
+				if call == 1 {
+					return nil, errors.New("apiserver create failed")
+				}
+				return ur, nil
+			},
+			wantErr:            true,
+			wantCalls:          2,
+			wantUnsubmittedLen: generateBatchSize,
+		},
+		{
+			name:      "threshold skip queues unsubmitted batch onto controller rate-limited queue",
+			triggers:  makeTriggers(generateBatchSize + 1),
+			withQueue: true,
+			genFn: func(call int, ur *kyvernov2.UpdateRequest) (*kyvernov2.UpdateRequest, error) {
+				if call == 1 {
+					return nil, nil // updateRequestThreshold reached
+				}
+				return ur, nil
+			},
+			wantErr:            true,
+			wantCalls:          2,
+			wantUnsubmittedLen: 0, // owned by pc.queue
+			wantQueuedPending:  generateBatchSize,
+		},
+		{
+			name:             "post-create UpdateStatus failure is not retried because empty-state recovery handles it",
+			triggers:         makeTriggers(2),
+			withQueue:        true,
+			failStatusUpdate: true,
+			genFn: func(_ int, ur *kyvernov2.UpdateRequest) (*kyvernov2.UpdateRequest, error) {
+				ur.Name = "ur-created-1"
+				return ur, nil
+			},
+			wantErr:            false,
+			wantCalls:          1,
+			wantUnsubmittedLen: 0,
+			wantQueuedPending:  0,
+		},
 	}
-	require.NoError(t, pc.requeueGeneratingPolicyTriggers(context.Background(), "clone-secret-pol", triggers))
-	require.Len(t, gen.captured, 1)
 
-	ur := gen.captured[0]
-	assert.Equal(t, kyvernov2.CELGenerate, ur.Spec.Type)
-	assert.Equal(t, "clone-secret-pol", ur.Spec.Policy)
-	require.Len(t, ur.Spec.RuleContext, 2)
-	for i, rc := range ur.Spec.RuleContext {
-		assert.True(t, rc.Synchronize)
-		assert.False(t, rc.CacheRestore)
-		assert.False(t, rc.DeleteDownstream)
-		assert.Equal(t, triggers[i].Name, rc.Trigger.Name)
-		assert.Equal(t, triggers[i].UID, rc.Trigger.UID)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			gen := &scriptedURGenerator{fn: tc.genFn}
+			pc := &policyController{
+				urGenerator: gen,
+				log:         logr.Discard(),
+			}
+			if tc.withQueue {
+				pc.queue = workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[any]())
+				t.Cleanup(pc.queue.ShutDown)
+			}
+			if tc.failStatusUpdate {
+				fakeKyverno := kyvernofake.NewSimpleClientset()
+				fakeKyverno.PrependReactor("update", "updaterequests", func(ktesting.Action) (bool, runtime.Object, error) {
+					return true, nil, errors.New("status conflict")
+				})
+				pc.kyvernoClient = fakeKyverno
+			}
+
+			unsubmitted, err := pc.requeueGeneratingPolicyTriggers(context.Background(), "clone-secret-pol", tc.triggers)
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tc.wantCalls, gen.calls)
+			assert.Len(t, unsubmitted, tc.wantUnsubmittedLen)
+			assert.Len(t, pc.pendingTriggerRequeues["clone-secret-pol"], tc.wantQueuedPending)
+
+			for _, ur := range gen.captured {
+				assert.Equal(t, kyvernov2.CELGenerate, ur.Spec.Type)
+				assert.Equal(t, "clone-secret-pol", ur.Spec.Policy)
+				for _, rc := range ur.Spec.RuleContext {
+					assert.True(t, rc.Synchronize)
+					assert.False(t, rc.CacheRestore)
+					assert.False(t, rc.DeleteDownstream)
+				}
+			}
+		})
 	}
+
+	t.Run("syncPolicy flushes pending requeue once capacity returns", func(t *testing.T) {
+		t.Parallel()
+		attempts := 0
+		gen := &scriptedURGenerator{
+			fn: func(_ int, ur *kyvernov2.UpdateRequest) (*kyvernov2.UpdateRequest, error) {
+				attempts++
+				if attempts == 1 {
+					return nil, nil // threshold hit on initial event
+				}
+				return ur, nil
+			},
+		}
+		q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[any]())
+		t.Cleanup(q.ShutDown)
+		pc := &policyController{
+			urGenerator: gen,
+			queue:       q,
+			log:         logr.Discard(),
+		}
+		triggers := makeTriggers(3)
+		unsubmitted, err := pc.requeueGeneratingPolicyTriggers(context.Background(), "clone-secret-pol", triggers)
+		require.Error(t, err)
+		assert.Empty(t, unsubmitted)
+		assert.Len(t, pc.pendingTriggerRequeues["clone-secret-pol"], 3)
+
+		// Flush via syncPolicy("requeue/clone-secret-pol") succeeds and clears pending triggers.
+		require.NoError(t, pc.syncPolicy("requeue/clone-secret-pol"))
+		assert.Empty(t, pc.pendingTriggerRequeues["clone-secret-pol"])
+		assert.Equal(t, 2, attempts)
+	})
 }
