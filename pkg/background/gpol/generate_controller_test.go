@@ -29,6 +29,7 @@ import (
 	admissionv1 "k8s.io/api/admission/v1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -987,7 +988,22 @@ func TestProcessUR_SyncRevertsEditMadeBeforeCacheRefresh(t *testing.T) {
 
 type uidAssigningClient struct {
 	dclient.Interface
-	seq atomic.Int64
+	seq     atomic.Int64
+	writeMu sync.Mutex
+	onWrite func(namespace string, obj *unstructured.Unstructured)
+}
+
+func (c *uidAssigningClient) recordWrite(namespace string, obj interface{}) {
+	u, ok := obj.(*unstructured.Unstructured)
+	if !ok || u == nil {
+		return
+	}
+	c.writeMu.Lock()
+	fn := c.onWrite
+	c.writeMu.Unlock()
+	if fn != nil {
+		fn(namespace, u.DeepCopy())
+	}
 }
 
 func (c *uidAssigningClient) CreateResource(ctx context.Context, apiVersion, kind, namespace string, obj interface{}, dryRun bool) (*unstructured.Unstructured, error) {
@@ -1002,7 +1018,18 @@ func (c *uidAssigningClient) CreateResource(ctx context.Context, apiVersion, kin
 		}
 		obj = cp
 	}
+	c.recordWrite(namespace, obj)
 	return c.Interface.CreateResource(ctx, apiVersion, kind, namespace, obj, dryRun)
+}
+
+func (c *uidAssigningClient) UpdateResource(ctx context.Context, apiVersion, kind, namespace string, obj interface{}, dryRun bool, subresources ...string) (*unstructured.Unstructured, error) {
+	c.recordWrite(namespace, obj)
+	return c.Interface.UpdateResource(ctx, apiVersion, kind, namespace, obj, dryRun, subresources...)
+}
+
+func (c *uidAssigningClient) ApplyResource(ctx context.Context, apiVersion, kind, namespace, name string, obj interface{}, dryRun bool, fieldManager string, subresources ...string) (*unstructured.Unstructured, error) {
+	c.recordWrite(namespace, obj)
+	return c.Interface.ApplyResource(ctx, apiVersion, kind, namespace, name, obj, dryRun, fieldManager, subresources...)
 }
 
 // TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated is an end-to-end regression test
@@ -1676,8 +1703,32 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 			},
 		}
 		assert.False(t, isPureClonePolicySpec(&policy.Spec), "matchCondition reading resource must disable direct clone fast path")
+		assert.False(t, isPureClonePolicySpec(&policiesv1beta1.GeneratingPolicySpec{
+			Variables: []admissionregistrationv1.Variable{
+				{Name: "nsName", Expression: "object.metadata.name"},
+				{Name: "sources", Expression: `resource.List("v1", "secrets", "mc-src-ns", {"sync": "true"}).items`},
+			},
+			Generation: []policiesv1beta1.Generation{
+				{Expression: `generator.Apply(variables.nsName, (variables.sources).filter(s, s.data.allow == "dHJ1ZQ=="))`},
+			},
+		}), "parenthesized CEL filter on source variable must disable direct clone fast path")
 
 		ctrl, _, client, _ := newHarness(t, policy, ns1, src)
+		var (
+			writesMu     sync.Mutex
+			targetWrites []string
+		)
+		client.writeMu.Lock()
+		client.onWrite = func(namespace string, obj *unstructured.Unstructured) {
+			if namespace == "mc-target-ns" && obj.GetName() == "gated-sec" {
+				val, _, _ := unstructured.NestedString(obj.Object, "data", "allow")
+				writesMu.Lock()
+				targetWrites = append(targetWrites, val)
+				writesMu.Unlock()
+			}
+		}
+		client.writeMu.Unlock()
+
 		ur := &kyvernov2.UpdateRequest{
 			ObjectMeta: metav1.ObjectMeta{Name: "ur-mc-gated"},
 			Spec: kyvernov2.UpdateRequestSpec{
@@ -1703,8 +1754,83 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 
 		require.Eventually(t, func() bool {
 			_, getErr := client.GetResource(context.Background(), "v1", "Secret", "mc-target-ns", "gated-sec")
-			return getErr != nil
+			return apierrors.IsNotFound(getErr)
 		}, 3*time.Second, 20*time.Millisecond, "clone must be deleted when source change makes matchConditions false")
+
+		writesMu.Lock()
+		assert.NotContains(t, targetWrites, "ZmFsc2U=", "denied source revision must never be copied to target Secret before deletion")
+		writesMu.Unlock()
+
+		// Also verify parenthesized CEL filter on a List source end-to-end!
+		nsFilter := makeUnstructured("1", "", "v1", "Namespace", "filter-target-ns", "", "uid-filter-ns", nil)
+		srcFilter := makeUnstructured("2", "", "v1", "Secret", "filter-sec", "filter-src-ns", "uid-filter-src", map[string]string{"sync": "true"})
+		require.NoError(t, unstructured.SetNestedField(srcFilter.Object, "dHJ1ZQ==", "data", "allow"))
+		filterPolicy := &policiesv1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "parenthesized-filter-clone-policy"},
+			Spec: policiesv1beta1.GeneratingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+					SynchronizationConfiguration:  &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+					GenerateExistingConfiguration: &policiesv1beta1.GenerateExistingConfiguration{Enabled: ptr.To(true)},
+				},
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+							Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
+						},
+					}},
+				},
+				Variables: []admissionregistrationv1.Variable{
+					{Name: "nsName", Expression: "object.metadata.name"},
+					{Name: "sources", Expression: `resource.List("v1", "secrets", "filter-src-ns", {"sync": "true"}).items`},
+				},
+				Generation: []policiesv1beta1.Generation{
+					{Expression: `generator.Apply(variables.nsName, dyn(variables.sources).filter(s, s.data.allow == "dHJ1ZQ=="))`},
+				},
+			},
+		}
+		ctrlF, _, clientF, _ := newHarness(t, filterPolicy, nsFilter, srcFilter)
+		var (
+			filterWritesMu sync.Mutex
+			filterWrites   []string
+		)
+		clientF.writeMu.Lock()
+		clientF.onWrite = func(namespace string, obj *unstructured.Unstructured) {
+			if namespace == "filter-target-ns" && obj.GetName() == "filter-sec" {
+				val, _, _ := unstructured.NestedString(obj.Object, "data", "allow")
+				filterWritesMu.Lock()
+				filterWrites = append(filterWrites, val)
+				filterWritesMu.Unlock()
+			}
+		}
+		clientF.writeMu.Unlock()
+
+		require.NoError(t, ctrlF.ProcessUR(&kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-filter"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELGenerate,
+				Policy: filterPolicy.Name,
+				RuleContext: []kyvernov2.RuleContext{
+					{Rule: filterPolicy.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*nsFilter)},
+				},
+			},
+		}))
+		_, err = clientF.GetResource(context.Background(), "v1", "Secret", "filter-target-ns", "filter-sec")
+		require.NoError(t, err)
+
+		srcFilterDenied := srcFilter.DeepCopy()
+		srcFilterDenied.SetResourceVersion("6")
+		require.NoError(t, unstructured.SetNestedField(srcFilterDenied.Object, "ZmFsc2U=", "data", "allow"))
+		_, err = clientF.GetDynamicInterface().Resource(secretGVR).Namespace("filter-src-ns").Update(context.Background(), srcFilterDenied, metav1.UpdateOptions{})
+		require.NoError(t, err)
+
+		require.Eventually(t, func() bool {
+			_, getErr := clientF.GetResource(context.Background(), "v1", "Secret", "filter-target-ns", "filter-sec")
+			return apierrors.IsNotFound(getErr)
+		}, 3*time.Second, 20*time.Millisecond, "filtered-out clone must be deleted rather than overwritten via fast path")
+		filterWritesMu.Lock()
+		assert.NotContains(t, filterWrites, "ZmFsc2U=", "filtered-out source revision must never be copied to target Secret")
+		filterWritesMu.Unlock()
 	})
 
 	t.Run("UPDATE-only policy with oldObject matchCondition preserves clone across synthetic requeue", func(t *testing.T) {
@@ -1800,6 +1926,56 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 		preserved, err := client.GetResource(context.Background(), "v1", "Secret", "oldobj-target-ns", "oldobj-sec")
 		require.NoError(t, err, "synthetic UPDATE without oldObject must preserve existing clone")
 		require.NotNil(t, preserved)
+
+		// Also verify CREATE+UPDATE policy with guarded oldObject matchCondition (`request.operation == 'UPDATE' || (request.operation == 'DELETE' && oldObject != null)`):
+		// a synthetic UPDATE requeue must NOT rewrite UPDATE into CREATE and delete the clone!
+		guardedPolicy := &policiesv1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "guarded-oldobj-create-update-policy"},
+			Spec: policiesv1beta1.GeneratingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+					SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+				},
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+							Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
+						},
+					}},
+				},
+				MatchConditions: []admissionregistrationv1.MatchCondition{{
+					Name:       "update-or-delete-with-old",
+					Expression: `request.operation == 'UPDATE' || (request.operation == 'DELETE' && oldObject != null)`,
+				}},
+				Variables: []admissionregistrationv1.Variable{
+					{Name: "nsName", Expression: "object.metadata.name"},
+					{Name: "source", Expression: `resource.Get("v1", "secrets", "oldobj-src-ns", "oldobj-sec")`},
+				},
+				Generation: []policiesv1beta1.Generation{
+					{Expression: `generator.Apply(variables.nsName, [variables.source])`},
+				},
+			},
+		}
+		ctrlG, _, clientG, statusCtrlG := newHarness(t, guardedPolicy, nsNew, src)
+		admittedGuardedUR := admittedUR.DeepCopy()
+		admittedGuardedUR.Spec.Policy = guardedPolicy.Name
+		admittedGuardedUR.Spec.RuleContext[0].Rule = guardedPolicy.Name
+		require.NoError(t, ctrlG.ProcessUR(admittedGuardedUR))
+
+		guardedClone, err := clientG.GetResource(context.Background(), "v1", "Secret", "oldobj-target-ns", "oldobj-sec")
+		require.NoError(t, err)
+		require.NotNil(t, guardedClone)
+
+		syntheticGuardedUR := syntheticUR.DeepCopy()
+		syntheticGuardedUR.Spec.Policy = guardedPolicy.Name
+		syntheticGuardedUR.Spec.RuleContext[0].Rule = guardedPolicy.Name
+		syntheticGuardedUR.Status.GeneratedResources = []kyverno.ResourceSpec{common.ResourceSpecFromUnstructured(*guardedClone)}
+		require.NoError(t, ctrlG.ProcessUR(syntheticGuardedUR))
+		assert.False(t, statusCtrlG.isFailed())
+
+		preservedGuarded, err := clientG.GetResource(context.Background(), "v1", "Secret", "oldobj-target-ns", "oldobj-sec")
+		require.NoError(t, err, "synthetic UPDATE on CREATE+UPDATE policy must not turn into CREATE non-match and delete clone")
+		require.NotNil(t, preservedGuarded)
 	})
 }
 
@@ -1927,7 +2103,7 @@ func TestBackgroundOperationForTrigger_SubresourceRules(t *testing.T) {
 			}},
 		}
 		assert.False(t, matchAllowsOperation(match, podsGVR, "my-pod", admissionv1.Update))
-		op, ok := selectBackgroundOperation(match, podsGVR, "my-pod", "", false)
+		op, ok := selectBackgroundOperation(match, podsGVR, "my-pod", "")
 		assert.False(t, ok)
 		assert.Empty(t, op)
 		assert.Empty(t, backgroundOperationForTrigger(match, podsGVR, "my-pod", ""))
@@ -1943,7 +2119,7 @@ func TestBackgroundOperationForTrigger_SubresourceRules(t *testing.T) {
 				},
 			}},
 		}
-		op, ok := selectBackgroundOperation(match, cmGVR, "app-cm", admissionv1.Create, false)
+		op, ok := selectBackgroundOperation(match, cmGVR, "app-cm", admissionv1.Create)
 		assert.False(t, ok)
 		assert.Empty(t, op)
 

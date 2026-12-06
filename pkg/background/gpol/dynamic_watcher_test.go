@@ -3516,7 +3516,8 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 			}
 		}
 
-		// 1. Reconnect cleanup: failure path retains cached clone when DeleteResource errors, unrelated policy clones are untouched, and matched clones are deleted!
+		// 1. Reconnect cleanup: failure path retains cached clone when DeleteResource errors, retries with backoff + UID precondition without restoring snapshot or sending another source event, and leaves unrelated policy clones untouched!
+		wm.sourceRetryInterval = 10 * time.Millisecond
 		crossClone, crossRes := makeCrossCloneRes("pol-dual-list", "derived-cm", "uid-cross-cm", tr.UID, "uid-vanished-sec")
 		unrelatedClone, unrelatedRes := makeCrossCloneRes("unrelated-pol", "unrelated-cm", "uid-unrelated-cm", "uid-other-tr", "uid-unrelated-sec")
 		wm.watchedSources["pol-dual-list"][tr.UID] = triggerWatchedSources{
@@ -3542,32 +3543,102 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 			},
 		}
 		wm.sourceWatchers = map[sourceWatchKey]*sourceWatcher{reconKey: reconSW}
-		mc.deleteFn = func(_ context.Context, _, _, _, _ string, _ bool, _ metav1.DeleteOptions) error {
-			return errors.New("simulated delete failure")
+		var (
+			failReconnectDel atomic.Bool
+			retryDelMu       sync.Mutex
+			retriedDeleted   []string
+			retriedUID       types.UID
+		)
+		failReconnectDel.Store(true)
+		mc.deleteFn = func(_ context.Context, _, kind, namespace, name string, _ bool, options metav1.DeleteOptions) error {
+			if failReconnectDel.Load() {
+				return errors.New("simulated delete failure")
+			}
+			retryDelMu.Lock()
+			retriedDeleted = append(retriedDeleted, fmt.Sprintf("%s/%s/%s", kind, namespace, name))
+			if options.Preconditions != nil && options.Preconditions.UID != nil {
+				retriedUID = *options.Preconditions.UID
+			}
+			retryDelMu.Unlock()
+			return nil
 		}
 		wm.reconcileSourceStateAfterReconnect(reconSW, reconKey, map[types.UID]sourceObjState{})
+		wm.lock.Lock()
 		_, retainedOnDeleteErr := wm.dynamicWatchers[cmGVR].metadataCache[crossClone.GetUID()]
+		wm.lock.Unlock()
 		assert.True(t, retainedOnDeleteErr, "failed DeleteResource must retain cached clone for retry")
 
-		mc.deleteFn = nil
-		mc.deleted = nil
-		reconSW.lastObjects = map[types.UID]sourceObjState{
-			"uid-vanished-sec":  {name: "vanished", namespace: "source-ns", resourceVersion: "9"},
-			"uid-unrelated-sec": {name: "unrelated-sec", namespace: "source-ns", resourceVersion: "9"},
-		}
-		wm.reconcileSourceStateAfterReconnect(reconSW, reconKey, map[types.UID]sourceObjState{})
-		assert.Contains(t, mc.deleted, "ConfigMap/target-ns/derived-cm", "reconnect source disappearance must delete cross-GVR cached clone for matching watchedSource")
-		assert.NotContains(t, mc.deleted, "ConfigMap/target-ns/unrelated-cm", "unwatched Secret disappearing from namespace LIST must not delete another policy's clone")
-		_, stillCached := wm.dynamicWatchers[cmGVR].metadataCache[crossClone.GetUID()]
-		assert.False(t, stillCached)
+		// Recover WITHOUT restoring reconSW.lastObjects and WITHOUT sending another source event!
+		failReconnectDel.Store(false)
+		require.Eventually(t, func() bool {
+			wm.lock.Lock()
+			_, stillInCache := wm.dynamicWatchers[cmGVR].metadataCache[crossClone.GetUID()]
+			pendingCount := len(wm.pendingCloneDeletes)
+			wm.lock.Unlock()
+			return !stillInCache && pendingCount == 0
+		}, time.Second, 5*time.Millisecond, "pending clone delete must retry and clear after transient API failure")
+		retryDelMu.Lock()
+		assert.Contains(t, retriedDeleted, "ConfigMap/target-ns/derived-cm")
+		assert.Equal(t, crossClone.GetUID(), retriedUID, "retry delete must preserve UID precondition")
+		assert.NotContains(t, retriedDeleted, "ConfigMap/target-ns/unrelated-cm", "unwatched Secret disappearing from namespace LIST must not delete another policy's clone")
+		retryDelMu.Unlock()
+		wm.lock.Lock()
 		_, unrelatedStillCached := wm.dynamicWatchers[cmGVR].metadataCache[unrelatedClone.GetUID()]
+		wm.lock.Unlock()
 		assert.True(t, unrelatedStillCached)
+		mc.deleteFn = nil
 
-		// 2. handleSourceDelete cleanup: independently deletes cross-GVR cached clone only for matched watchedSources!
+		// 2. handleSourceDelete cleanup: requeues trigger if fast-path delete fails transiently, and deletes only matched watchedSources!
+		delSecClone := makeUnstructured("31", "", "v1", "Secret", "del-sec-clone", "target-ns", "uid-del-sec-clone", map[string]string{
+			kyverno.LabelAppManagedBy:       kyverno.ValueKyvernoApp,
+			common.GenerateTriggerUIDLabel:  string(tr.UID),
+			common.GenerateSourceUIDLabel:   "uid-fast-del-sec",
+			common.GeneratePolicyLabel:      "pol-dual-list",
+			common.GeneratePolicyScopeLabel: common.GeneratePolicyScopeCluster,
+		})
+		dw.metadataCache[delSecClone.GetUID()] = Resource{
+			Name:      delSecClone.GetName(),
+			Namespace: delSecClone.GetNamespace(),
+			PolicyKey: "pol-dual-list",
+			Hash:      "hash-del-sec",
+			Labels:    delSecClone.GetLabels(),
+			Data:      delSecClone,
+		}
+		delete(dw.metadataCache, prodClone.GetUID())
+		wm.watchedSources["pol-dual-list"][tr.UID] = triggerWatchedSources{
+			trigger:             tr,
+			commitSeq:           8,
+			complete:            true,
+			allowDirectClone:    true,
+			expectedDownstreams: 1,
+			sources: []libs.WatchedSource{
+				{GVR: secretGVR, Namespace: "source-ns", Name: "fast-del-sec", Found: true, UID: "uid-fast-del-sec"},
+			},
+		}
+		requeuesBeforeFastFail := fallbackRequeues.Load()
+		var failFastDel atomic.Bool
+		failFastDel.Store(true)
+		mc.deleteFn = func(_ context.Context, _, _, _, _ string, _ bool, _ metav1.DeleteOptions) error {
+			if failFastDel.Load() {
+				return errors.New("simulated fast-path delete failure")
+			}
+			return nil
+		}
+		wm.handleSourceDelete(reconSW, reconKey, makeUnstructured("10", "", "v1", "Secret", "fast-del-sec", "source-ns", "uid-fast-del-sec", nil))
+		assert.Equal(t, requeuesBeforeFastFail+1, fallbackRequeues.Load(), "failed fast-path clone deletion must not suppress trigger requeue")
+		failFastDel.Store(false)
+		require.Eventually(t, func() bool {
+			wm.lock.Lock()
+			_, stillCachedFast := dw.metadataCache[delSecClone.GetUID()]
+			wm.lock.Unlock()
+			return !stillCachedFast
+		}, time.Second, 5*time.Millisecond)
+		mc.deleteFn = nil
+
 		delClone, delRes := makeCrossCloneRes("pol-dual-list", "derived-cm", "uid-cross-cm", tr.UID, "uid-deleted-sec")
 		wm.watchedSources["pol-dual-list"][tr.UID] = triggerWatchedSources{
 			trigger:   tr,
-			commitSeq: 8,
+			commitSeq: 9,
 			complete:  true,
 			sources: []libs.WatchedSource{
 				{GVR: secretGVR, Namespace: "source-ns", Name: "deleted-sec", Found: true, UID: "uid-deleted-sec"},
@@ -3584,7 +3655,7 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		_, stillCachedAfterDel := wm.dynamicWatchers[cmGVR].metadataCache[delClone.GetUID()]
 		assert.False(t, stillCachedAfterDel)
 
-		// 3. sourceChangedSinceObservationForTrigger catch-up cleanup: transient GET error retains clone; NotFound deletes only matching policy/trigger clone!
+		// 3. sourceChangedSinceObservationForTrigger catch-up cleanup: transient GET error retains clone; NotFound deletes only matching (policyKey, triggerUID) clone and tests each filter independently!
 		catchScheme := runtime.NewScheme()
 		catchDyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(catchScheme, map[schema.GroupVersionResource]string{
 			secretGVR: "SecretList",
@@ -3600,9 +3671,11 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		mc.deleted = nil
 		wm.client = &dynBackedMockClient{MockClient: mc, dyn: catchDyn}
 		catchClone, catchRes := makeCrossCloneRes("pol-dual-list", "derived-cm", "uid-cross-cm", tr.UID, "uid-catchup-sec")
-		otherPolClone, otherPolRes := makeCrossCloneRes("other-pol", "other-cm", "uid-other-cm", "uid-other-tr", "uid-catchup-sec")
+		samePolOtherTrClone, samePolOtherTrRes := makeCrossCloneRes("pol-dual-list", "same-pol-other-tr-cm", "uid-same-pol-other-tr", "uid-other-tr", "uid-catchup-sec")
+		otherPolSameTrClone, otherPolSameTrRes := makeCrossCloneRes("other-pol", "other-pol-same-tr-cm", "uid-other-pol-same-tr", tr.UID, "uid-catchup-sec")
 		wm.dynamicWatchers[cmGVR].metadataCache[catchClone.GetUID()] = catchRes
-		wm.dynamicWatchers[cmGVR].metadataCache[otherPolClone.GetUID()] = otherPolRes
+		wm.dynamicWatchers[cmGVR].metadataCache[samePolOtherTrClone.GetUID()] = samePolOtherTrRes
+		wm.dynamicWatchers[cmGVR].metadataCache[otherPolSameTrClone.GetUID()] = otherPolSameTrRes
 		observedSrc := libs.WatchedSource{
 			GVR:       secretGVR,
 			Namespace: "source-ns",
@@ -3623,9 +3696,14 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		require.NoError(t, catchErr)
 		assert.True(t, changed, "NotFound on previously Found source must report changed")
 		assert.Contains(t, mc.deleted, "ConfigMap/target-ns/derived-cm", "NotFound catch-up must delete cross-GVR cached clone for matching trigger")
-		assert.NotContains(t, mc.deleted, "ConfigMap/target-ns/other-cm", "scoped catch-up cleanup must not delete another policy's clone")
+		assert.NotContains(t, mc.deleted, "ConfigMap/target-ns/same-pol-other-tr-cm", "triggerUID filter must protect another trigger's clone under the same policy")
+		assert.NotContains(t, mc.deleted, "ConfigMap/target-ns/other-pol-same-tr-cm", "policyKey filter must protect another policy's clone on the same trigger")
 		_, retainedAfterNotFound := wm.dynamicWatchers[cmGVR].metadataCache[catchClone.GetUID()]
 		assert.False(t, retainedAfterNotFound)
+		_, samePolOtherTrCached := wm.dynamicWatchers[cmGVR].metadataCache[samePolOtherTrClone.GetUID()]
+		assert.True(t, samePolOtherTrCached, "same-policy different-trigger control clone must remain cached")
+		_, otherPolSameTrCached := wm.dynamicWatchers[cmGVR].metadataCache[otherPolSameTrClone.GetUID()]
+		assert.True(t, otherPolSameTrCached, "different-policy same-trigger control clone must remain cached")
 		wm.client = mc
 	})
 

@@ -175,7 +175,7 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 		hasOldObjectMatch := matchConditionsReferenceOldObject(policySpec)
 		if admissionRequest == nil {
 			preferredOp := ur.Spec.Context.AdmissionRequestInfo.Operation
-			op, opAllowed := selectBackgroundOperation(matchConstraints, triggerGVR, trigger.GetName(), preferredOp, hasOldObjectMatch)
+			op, opAllowed := selectBackgroundOperation(matchConstraints, triggerGVR, trigger.GetName(), preferredOp)
 			if !opAllowed || (op == admissionv1.Update && hasOldObjectMatch) {
 				if !isSync {
 					c.watchManager.RemoveTriggerSources(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger)
@@ -774,17 +774,13 @@ func isPureClonePolicySpec(spec *policiesv1beta1.GeneratingPolicySpec) bool {
 		if gen.Template != nil || gen.Expression == "" {
 			return false
 		}
-		toks := scanCELTokens(gen.Expression)
-		if celTokensHaveAnyIdent(toks, "resource", "transform") || celTokensHasTernary(toks) {
+		appliedVars, ok := parsePlainGeneratorApplySourceVars(scanCELTokens(gen.Expression), sourceVars)
+		if !ok {
 			return false
 		}
-		for srcVar := range sourceVars {
-			count, fieldAccess := celTokensVarUsage(toks, srcVar)
-			if fieldAccess {
-				return false
-			}
-			usedInGen[srcVar] += count
-			if usedInGen[srcVar] > 1 {
+		for _, vName := range appliedVars {
+			usedInGen[vName]++
+			if usedInGen[vName] > 1 {
 				return false
 			}
 		}
@@ -795,6 +791,104 @@ func isPureClonePolicySpec(spec *policiesv1beta1.GeneratingPolicySpec) bool {
 		}
 	}
 	return true
+}
+
+func parsePlainGeneratorApplySourceVars(toks []celToken, sourceVars map[string]struct{}) ([]string, bool) {
+	if len(toks) < 6 ||
+		!toks[0].isIdent || toks[0].val != "generator" ||
+		toks[1].val != "." ||
+		!toks[2].isIdent || (toks[2].val != "Apply" && toks[2].val != "apply") ||
+		toks[3].val != "(" || toks[len(toks)-1].val != ")" {
+		return nil, false
+	}
+	args, ok := splitTopLevelCELArgs(toks[4 : len(toks)-1])
+	if !ok || (len(args) != 1 && len(args) != 2) {
+		return nil, false
+	}
+	var srcArg []celToken
+	if len(args) == 1 {
+		srcArg = args[0]
+	} else {
+		nsArg := args[0]
+		if len(nsArg) == 0 || celTokensHaveAnyIdent(nsArg, "resource", "transform") || celTokensHasTernary(nsArg) {
+			return nil, false
+		}
+		for srcVar := range sourceVars {
+			if count, _ := celTokensVarUsage(nsArg, srcVar); count > 0 {
+				return nil, false
+			}
+		}
+		srcArg = args[1]
+	}
+	if name, ok := matchPlainSourceVarTokens(srcArg, sourceVars); ok {
+		return []string{name}, true
+	}
+	if len(srcArg) < 5 || srcArg[0].val != "[" || srcArg[len(srcArg)-1].val != "]" {
+		return nil, false
+	}
+	items, ok := splitTopLevelCELArgs(srcArg[1 : len(srcArg)-1])
+	if !ok || len(items) == 0 {
+		return nil, false
+	}
+	names := make([]string, 0, len(items))
+	for _, item := range items {
+		name, ok := matchPlainSourceVarTokens(item, sourceVars)
+		if !ok {
+			return nil, false
+		}
+		names = append(names, name)
+	}
+	return names, true
+}
+
+func matchPlainSourceVarTokens(toks []celToken, sourceVars map[string]struct{}) (string, bool) {
+	if len(toks) != 3 || !toks[0].isIdent || toks[0].val != "variables" || toks[1].val != "." || !toks[2].isIdent {
+		return "", false
+	}
+	if _, exists := sourceVars[toks[2].val]; !exists {
+		return "", false
+	}
+	return toks[2].val, true
+}
+
+func splitTopLevelCELArgs(toks []celToken) ([][]celToken, bool) {
+	var (
+		args  [][]celToken
+		depth int
+		start int
+	)
+	for i, tok := range toks {
+		if !tok.isIdent {
+			switch tok.val {
+			case "(", "[", "{":
+				depth++
+			case ")", "]", "}":
+				depth--
+				if depth < 0 {
+					return nil, false
+				}
+			case ",":
+				if depth == 0 {
+					if i == start {
+						return nil, false
+					}
+					args = append(args, toks[start:i])
+					start = i + 1
+				}
+			}
+		}
+	}
+	if depth != 0 {
+		return nil, false
+	}
+	if len(toks) == 0 {
+		return nil, true
+	}
+	if start >= len(toks) {
+		return nil, false
+	}
+	args = append(args, toks[start:])
+	return args, true
 }
 
 type celToken struct {
@@ -965,7 +1059,7 @@ func backgroundOperationForTrigger(
 	resourceName string,
 	preferred admissionv1.Operation,
 ) admissionv1.Operation {
-	op, _ := selectBackgroundOperation(match, gvr, resourceName, preferred, false)
+	op, _ := selectBackgroundOperation(match, gvr, resourceName, preferred)
 	return op
 }
 
@@ -974,23 +1068,18 @@ func selectBackgroundOperation(
 	gvr schema.GroupVersionResource,
 	resourceName string,
 	preferred admissionv1.Operation,
-	avoidUpdateWithoutOldObj bool,
 ) (admissionv1.Operation, bool) {
-	usablePreferred := preferred
-	if avoidUpdateWithoutOldObj && usablePreferred == admissionv1.Update {
-		usablePreferred = ""
-	}
 	if match == nil {
-		if usablePreferred != "" {
-			return usablePreferred, true
+		if preferred != "" {
+			return preferred, true
 		}
 		return admissionv1.Create, true
 	}
 	candidates := []admissionv1.Operation{admissionv1.Create, admissionv1.Update, admissionv1.Connect}
-	if usablePreferred != "" && slices.Contains(candidates, usablePreferred) {
-		ordered := []admissionv1.Operation{usablePreferred}
+	if preferred != "" && slices.Contains(candidates, preferred) {
+		ordered := []admissionv1.Operation{preferred}
 		for _, c := range candidates {
-			if c != usablePreferred {
+			if c != preferred {
 				ordered = append(ordered, c)
 			}
 		}

@@ -241,6 +241,7 @@ func (cp *FakeContextProvider) recordWatchedSource(src WatchedSource) {
 		existing := &cp.watchedSources[i]
 		if existing.SameTarget(src) {
 			existing.Found = src.Found
+			existing.UID = src.UID
 			existing.ResourceVersion = src.ResourceVersion
 			existing.ItemRVs = maps.Clone(src.ItemRVs)
 			return
