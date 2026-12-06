@@ -397,12 +397,14 @@ func TestReconcile_NamespacedPolicyOnlyAcceptsOwnNamespaceExceptions(t *testing.
 		ObjectMeta: metav1.ObjectMeta{Name: "own", Namespace: "tenant-a"},
 		Spec: policiesv1beta1.PolicyExceptionSpec{
 			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "require-team", Kind: policieskyvernoio.NamespacedValidatingPolicyKind}},
+			Namespaces: []string{"tenant-a"},
 		},
 	}
 	foreignException := policiesv1beta1.PolicyException{
 		ObjectMeta: metav1.ObjectMeta{Name: "foreign", Namespace: "tenant-b"},
 		Spec: policiesv1beta1.PolicyExceptionSpec{
 			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "require-team", Kind: policieskyvernoio.NamespacedValidatingPolicyKind}},
+			Namespaces: []string{"tenant-a"},
 		},
 	}
 	fc := &fakeVpolClient{nsPolicy: policy, exceptions: []policiesv1beta1.PolicyException{ownException, foreignException}}
@@ -422,4 +424,34 @@ func TestReconcile_NamespacedPolicyOnlyAcceptsOwnNamespaceExceptions(t *testing.
 	require.Len(t, rule.Exceptions(), 1, "tenant-a's policy must only see its own namespace's exception")
 	assert.Equal(t, "tenant-a", rule.Exceptions()[0].GetNamespace())
 	assert.Equal(t, "own", rule.Exceptions()[0].GetName())
+}
+
+// TestReconcile_SkipsPoliciesOwnedByOtherControllers verifies that the reconciler drops a policy from
+// its cache when its evaluation mode belongs to another controller, such as Kyverno Authz.
+func TestReconcile_SkipsPoliciesOwnedByOtherControllers(t *testing.T) {
+	for _, mode := range []policiesv1beta1.EvaluationMode{"Envoy", "HTTP"} {
+		t.Run(string(mode), func(t *testing.T) {
+			ctx := context.Background()
+			policy := disallowLatestTagPolicy()
+			fc := &fakeClient{policy: policy}
+			rec := newReconciler(compiler.NewCompiler(), fc, nil, false)
+			req := reconcile.Request{NamespacedName: types.NamespacedName{Name: policy.Name}}
+
+			_, err := rec.Reconcile(ctx, req)
+			require.NoError(t, err)
+			fetched, err := rec.Fetch(ctx)
+			require.NoError(t, err)
+			require.NotEmpty(t, fetched, "a Kubernetes-mode policy must be cached")
+
+			// envoy.allowed() doesn't compile as a Kubernetes policy, so the reconciler would fail if it compiled it
+			fc.policy = policy.DeepCopy()
+			fc.policy.Spec.EvaluationConfiguration = &policiesv1beta1.EvaluationConfiguration{Mode: mode}
+			fc.policy.Spec.Validations = []admissionregistrationv1.Validation{{Expression: "envoy.allowed()"}}
+			_, err = rec.Reconcile(ctx, req)
+			require.NoError(t, err)
+			fetched, err = rec.Fetch(ctx)
+			require.NoError(t, err)
+			assert.Empty(t, fetched, "the policy must be removed from the cache")
+		})
+	}
 }
