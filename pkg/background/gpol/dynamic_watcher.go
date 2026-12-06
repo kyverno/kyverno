@@ -848,7 +848,7 @@ func (wm *WatchManager) sourceChangedSinceObservation(parentCtx context.Context,
 		if err != nil {
 			if apierrors.IsNotFound(err) {
 				if src.Found && src.UID != "" {
-					wm.deleteClonesBySourceUID(src.GVR, src.UID)
+					wm.deleteClonesBySourceUID(src.UID)
 				}
 				return src.Found, nil
 			}
@@ -1727,6 +1727,11 @@ func (wm *WatchManager) reconcileSourceStateAfterReconnect(sw *sourceWatcher, ke
 				}
 			}
 		}
+		for uid := range prevMap {
+			if _, stillExists := freshObjects[uid]; !stillExists {
+				wm.deleteClonesForSourceUIDLocked(uid)
+			}
+		}
 	}
 	wm.lock.Unlock()
 	wm.dispatchRequeueWithOp(requeueFn, "", toRequeue)
@@ -1988,31 +1993,32 @@ func (wm *WatchManager) handleSourceUpdate(sw *sourceWatcher, key sourceWatchKey
 	wm.dispatchRequeueWithOp(requeueFn, admissionv1.Update, toRequeue)
 }
 
-func (wm *WatchManager) deleteClonesBySourceUID(gvr schema.GroupVersionResource, sourceUID types.UID) {
+func (wm *WatchManager) deleteClonesBySourceUID(sourceUID types.UID) {
 	if sourceUID == "" {
 		return
 	}
 	wm.lock.Lock()
 	defer wm.lock.Unlock()
-	wm.deleteClonesForSourceUIDLocked(gvr, sourceUID)
+	wm.deleteClonesForSourceUIDLocked(sourceUID)
 }
 
-func (wm *WatchManager) deleteClonesForSourceUIDLocked(gvr schema.GroupVersionResource, sourceUID types.UID) {
+func (wm *WatchManager) deleteClonesForSourceUIDLocked(sourceUID types.UID) {
 	if sourceUID == "" {
 		return
 	}
-	dw := wm.dynamicWatchers[gvr]
-	if dw == nil {
-		return
-	}
-	var uids []types.UID
-	for cachedUID, res := range dw.metadataCache {
-		if res.Data != nil && types.UID(res.Labels[common.GenerateSourceUIDLabel]) == sourceUID {
-			uids = append(uids, cachedUID)
+	for _, dw := range wm.dynamicWatchers {
+		if dw == nil {
+			continue
 		}
-	}
-	for _, cachedUID := range uids {
-		wm.deleteCachedDownstream(wm.log, dw, cachedUID, dw.metadataCache[cachedUID])
+		var uids []types.UID
+		for cachedUID, res := range dw.metadataCache {
+			if res.Data != nil && types.UID(res.Labels[common.GenerateSourceUIDLabel]) == sourceUID {
+				uids = append(uids, cachedUID)
+			}
+		}
+		for _, cachedUID := range uids {
+			wm.deleteCachedDownstream(wm.log, dw, cachedUID, dw.metadataCache[cachedUID])
+		}
 	}
 }
 
@@ -2054,7 +2060,7 @@ func (wm *WatchManager) handleSourceDelete(sw *sourceWatcher, key sourceWatchKey
 				}
 			}
 		}
-		wm.deleteClonesForSourceUIDLocked(key.GVR, uid)
+		wm.deleteClonesForSourceUIDLocked(uid)
 	}
 	wm.lock.Unlock()
 
