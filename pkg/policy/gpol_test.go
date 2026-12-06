@@ -619,6 +619,14 @@ func TestGetGpolTriggers_WildcardAPIGroups(t *testing.T) {
 			"apiVersion": "v1", "kind": "Namespace",
 			"metadata": map[string]any{"name": "existing-ns", "uid": "namespace-uid"},
 		}},
+		&unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1", "kind": "Namespace",
+			"metadata": map[string]any{
+				"name":   "labeled-ns",
+				"uid":    "labeled-namespace-uid",
+				"labels": map[string]any{"team": "a"},
+			},
+		}},
 	)
 	require.NoError(t, err)
 
@@ -740,7 +748,7 @@ func TestGetGpolTriggers_WildcardAPIGroups(t *testing.T) {
 		{
 			name:   "cluster scope includes cluster-scoped resources",
 			groups: []string{"*"}, versions: []string{"v1"}, resource: "namespaces", scope: &clusterScope,
-			wantNames: []string{"existing-ns"},
+			wantNames: []string{"existing-ns", "labeled-ns"},
 		},
 		{
 			name:   "namespaced scope excludes cluster-scoped resources",
@@ -756,9 +764,15 @@ func TestGetGpolTriggers_WildcardAPIGroups(t *testing.T) {
 			groups: []string{""}, versions: []string{"v1"}, resource: "namespaces", policyNamespace: "other-ns",
 		},
 		{
-			name:   "namespaced policy applies the object selector to its Namespace",
+			name:   "namespaced policy skips its Namespace when the object selector does not match",
 			groups: []string{""}, versions: []string{"v1"}, resource: "namespaces", policyNamespace: "existing-ns",
 			objectSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"team": "a"}},
+		},
+		{
+			name:   "namespaced policy keeps its Namespace when the object selector matches",
+			groups: []string{""}, versions: []string{"v1"}, resource: "namespaces", policyNamespace: "labeled-ns",
+			objectSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"team": "a"}},
+			wantNames:      []string{"labeled-ns"},
 		},
 		{
 			name:   "namespaced policy skips Nodes before listing",
