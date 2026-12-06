@@ -3349,6 +3349,54 @@ func TestHandleUpdate_ExpiredDownstreamIsNotRetriedAsSource(t *testing.T) {
 	require.Empty(t, wm.sourceRetries, "a downstream UID must not become a source retry")
 }
 
+type driftWriteContextClient struct {
+	*MockClient
+	writeErrors chan error
+}
+
+func (c *driftWriteContextClient) UpdateResource(ctx context.Context, apiVersion, kind, namespace string, obj interface{}, dryRun bool, subresources ...string) (*unstructured.Unstructured, error) {
+	c.writeErrors <- ctx.Err()
+	return c.MockClient.UpdateResource(ctx, apiVersion, kind, namespace, obj, dryRun, subresources...)
+}
+
+func TestHandleUpdate_DriftAfterContendedLockGetsFreshBudget(t *testing.T) {
+	gvr := schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
+	target := makeUnstructured("100", "", "v1", "Secret", "target", "tenant", "target-uid", nil)
+	target.Object["data"] = map[string]interface{}{"key": "b2xk"}
+	modified := target.DeepCopy()
+	modified.Object["data"] = map[string]interface{}{"key": "bmV3"}
+	client := &driftWriteContextClient{MockClient: &MockClient{}, writeErrors: make(chan error, 1)}
+	wm := &WatchManager{log: logging.WithName("test"), client: client, dynamicWatchers: map[schema.GroupVersionResource]*watcher{
+		gvr: {metadataCache: map[types.UID]Resource{target.GetUID(): {Data: target, Hash: reportutils.CalculateResourceHash(*target)}}},
+	}}
+	t.Cleanup(wm.StopWatchers)
+	wm.lock.Lock()
+	started, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		close(started)
+		defer close(done)
+		wm.handleUpdate(modified, gvr)
+	}()
+	<-started
+	// Exercise the production entry point and its real 30-second budget. A
+	// pre-lock deadline would expire here and silently discard this drift event.
+	timer := time.NewTimer(31 * time.Second)
+	defer timer.Stop()
+	<-timer.C
+	wm.lock.Unlock()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("watch event did not finish after the propagation lock was released")
+	}
+	select {
+	case err := <-client.writeErrors:
+		require.NoError(t, err, "drift reversion must receive an active API context after lock contention")
+	default:
+		t.Fatal("drift event was discarded after waiting for the propagation lock")
+	}
+}
+
 func TestTrackSyncFailure_LogsDownstreamIdentity(t *testing.T) {
 	var records []string
 	wm := &WatchManager{log: funcr.NewJSON(func(record string) { records = append(records, record) }, funcr.Options{})}
