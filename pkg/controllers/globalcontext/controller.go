@@ -3,6 +3,7 @@ package globalcontext
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -145,6 +146,11 @@ func (c *controller) reconcile(ctx context.Context, logger logr.Logger, key, _, 
 		return err
 	}
 	c.reportDeprecations(logger, gce)
+	if err := validateRunnable(gce); err != nil {
+		// the webhook only warns for v2beta1 and v2, so the controller must refuse what it cannot run safely
+		c.store.Delete(name)
+		return err
+	}
 	if err := c.store.CheckCapacity(name); err != nil {
 		if errors.Is(err, store.ErrStoreFull) {
 			c.requeueStoreFull(logger, key)
@@ -239,6 +245,18 @@ func (c *controller) reportProjectionMetrics(ctx context.Context, observer metri
 func (c *controller) requeueStoreFull(logger logr.Logger, key any) {
 	logger.V(3).Info("global context store is full, requeueing after delay", "key", key)
 	c.queue.AddAfter(key, storeFullRequeueDelay)
+}
+
+func validateRunnable(gce *kyvernov2beta1.GlobalContextEntry) error {
+	switch {
+	case gce.Spec.KubernetesResource != nil:
+		return nil
+	case gce.Spec.APICall == nil:
+		return fmt.Errorf("%w: entry needs kubernetesResource or apiCall", store.ErrInvalidEntry)
+	case gce.Spec.APICall.RefreshInterval == nil || gce.Spec.APICall.RefreshInterval.Duration <= 0:
+		return fmt.Errorf("%w: apiCall.refreshInterval must be greater than 0", store.ErrInvalidEntry)
+	}
+	return nil
 }
 
 func (c *controller) getEntry(name string) (*kyvernov2beta1.GlobalContextEntry, error) {

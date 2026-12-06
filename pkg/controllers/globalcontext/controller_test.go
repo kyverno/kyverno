@@ -230,6 +230,39 @@ func TestReconcile_InvalidProjectionEvictsCachedEntry(t *testing.T) {
 	}
 }
 
+// The webhook only warns for v2beta1 and v2, so the controller must refuse specs it cannot run and evict the stale entry.
+func TestReconcile_InvalidSpecEvictsCachedEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		spec kyvernov2beta1.GlobalContextEntrySpec
+	}{
+		{name: "zero refresh interval", spec: kyvernov2beta1.GlobalContextEntrySpec{
+			APICall: &kyvernov2beta1.ExternalAPICall{RefreshInterval: &metav1.Duration{}},
+		}},
+		{name: "nil refresh interval", spec: kyvernov2beta1.GlobalContextEntrySpec{
+			APICall: &kyvernov2beta1.ExternalAPICall{},
+		}},
+		{name: "no source", spec: kyvernov2beta1.GlobalContextEntrySpec{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gce := &kyvernov2beta1.GlobalContextEntry{ObjectMeta: metav1.ObjectMeta{Name: "cached"}, Spec: tc.spec}
+			old := &stubEntry{}
+			st := gctxstore.New(0)
+			assert.NoError(t, st.Set("cached", old))
+			c := &controller{
+				gceLister: &fakeGCELister{entries: []*kyvernov2beta1.GlobalContextEntry{gce}},
+				store:     st,
+				eventGen:  event.NewFake(),
+			}
+			err := c.reconcile(context.Background(), logr.Discard(), "cached", "", "cached")
+			assert.ErrorIs(t, err, gctxstore.ErrInvalidEntry)
+			_, ok := st.Get("cached")
+			assert.False(t, ok, "stale entry must be removed")
+			assert.True(t, old.stopped)
+		})
+	}
+}
+
 // An entry that fails to build still gets the DeprecatedFieldPresent Event.
 func TestReconcile_ReportsDeprecationWhenBuildFails(t *testing.T) {
 	gce := &kyvernov2beta1.GlobalContextEntry{
