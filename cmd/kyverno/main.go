@@ -492,7 +492,13 @@ func main() {
 			caSecretName,
 			tlsSecretName,
 			keyAlgorithm,
-		)
+		).WithCAPublishedCheck(tls.WebhookCAPublished(
+			setup.KubeClient.AdmissionregistrationV1().ValidatingWebhookConfigurations(),
+			setup.KubeClient.AdmissionregistrationV1().MutatingWebhookConfigurations(),
+			serverIP,
+			config.KyvernoNamespace(),
+			config.KyvernoServiceName(),
+		))
 		notifyChan := make(chan string)
 		stateRecorder := webhookcontroller.NewStateRecorder(notifyChan)
 		eventGenerator := event.NewEventGenerator(
