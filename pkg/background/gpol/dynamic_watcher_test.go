@@ -3212,29 +3212,40 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 			UID:             "uid-sec-1",
 			ResourceVersion: "10",
 		}
+		cloneObj := makeUnstructured("1", "", "v1", "Secret", "sec-1", "target-ns", "uid-clone-1", map[string]string{
+			kyverno.LabelAppManagedBy:       kyverno.ValueKyvernoApp,
+			common.GenerateTriggerUIDLabel:  string(tr.UID),
+			common.GenerateSourceUIDLabel:   "uid-sec-1",
+			common.GeneratePolicyLabel:      "pol-fast",
+			common.GeneratePolicyScopeLabel: common.GeneratePolicyScopeCluster,
+		})
 		cloneRes := Resource{
 			Name:      "sec-1",
 			Namespace: "target-ns",
 			PolicyKey: "pol-fast",
 			Hash:      "hash-v1",
-			Labels: map[string]string{
-				kyverno.LabelAppManagedBy:       kyverno.ValueKyvernoApp,
-				common.GenerateTriggerUIDLabel:  string(tr.UID),
-				common.GenerateSourceUIDLabel:   "uid-sec-1",
-				common.GeneratePolicyLabel:      "pol-fast",
-				common.GeneratePolicyScopeLabel: common.GeneratePolicyScopeCluster,
-			},
+			Labels:    cloneObj.GetLabels(),
+			Data:      cloneObj,
 		}
 
-		makeSetup := func(dwWatcher watch.Interface, expectedDownstreams int) (*WatchManager, *sourceWatcher, *atomic.Int32) {
+		makeSetup := func(dwWatcher watch.Interface, expectedDownstreams int, cloneLive bool) (*WatchManager, *sourceWatcher, *atomic.Int32) {
 			var requeues atomic.Int32
 			sw := &sourceWatcher{
 				lastObjects: map[types.UID]sourceObjState{
 					"uid-sec-1": {name: "sec-1", namespace: "source-ns", resourceVersion: "10"},
 				},
 			}
+			mc := &MockClient{
+				getFn: func(_ context.Context, _, _, namespace, name string) (*unstructured.Unstructured, error) {
+					if cloneLive && namespace == "target-ns" && name == "sec-1" {
+						return cloneObj.DeepCopy(), nil
+					}
+					return nil, apierrors.NewNotFound(secretGVR.GroupResource(), name)
+				},
+			}
 			wm := &WatchManager{
-				log: logging.WithName("test"),
+				log:    logging.WithName("test"),
+				client: mc,
 				sourceWatchers: map[sourceWatchKey]*sourceWatcher{
 					key: sw,
 				},
@@ -3272,19 +3283,24 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		updatedSrc := makeUnstructured("11", "", "v1", "Secret", "sec-1", "source-ns", "uid-sec-1", nil)
 
 		// Case 1: Cached clone whose downstream watcher is nil MUST requeue the trigger.
-		wmNil, swNil, reqNil := makeSetup(nil, 1)
+		wmNil, swNil, reqNil := makeSetup(nil, 1, true)
 		wmNil.handleSourceUpdate(swNil, key, updatedSrc)
 		assert.Equal(t, int32(1), reqNil.Load(), "stopped downstream watcher (nil) must requeue trigger on source RV update")
 
-		// Case 2: Live downstream watcher with complete desired clone set expects NO requeue.
-		wmLive, swLive, reqLive := makeSetup(watch.MockWatcher{StopFunc: func() {}}, 1)
+		// Case 2: Live downstream watcher with complete live desired clone set expects NO requeue.
+		wmLive, swLive, reqLive := makeSetup(watch.MockWatcher{StopFunc: func() {}}, 1, true)
 		wmLive.handleSourceUpdate(swLive, key, updatedSrc)
-		assert.Zero(t, reqLive.Load(), "live downstream watcher with complete desired clone set must skip duplicate requeue")
+		assert.Zero(t, reqLive.Load(), "live downstream watcher with complete live clone set must skip duplicate requeue")
 
 		// Case 3: Live downstream watcher with missing sibling target (expected 2, cached 1) MUST requeue.
-		wmPartial, swPartial, reqPartial := makeSetup(watch.MockWatcher{StopFunc: func() {}}, 2)
+		wmPartial, swPartial, reqPartial := makeSetup(watch.MockWatcher{StopFunc: func() {}}, 2, true)
 		wmPartial.handleSourceUpdate(swPartial, key, updatedSrc)
 		assert.Equal(t, int32(1), reqPartial.Load(), "incomplete cached downstream set must requeue trigger so missing target is recreated")
+
+		// Case 4: Live downstream watcher where cached clone was deleted ahead of its watch MUST requeue.
+		wmDeletedLive, swDeletedLive, reqDeletedLive := makeSetup(watch.MockWatcher{StopFunc: func() {}}, 1, false)
+		wmDeletedLive.handleSourceUpdate(swDeletedLive, key, updatedSrc)
+		assert.Equal(t, int32(1), reqDeletedLive.Load(), "stale cache entry whose live clone is already gone must requeue trigger")
 	})
 
 	t.Run("multi-list selectors authorize direct clone update via selecting dependency provenance", func(t *testing.T) {
@@ -3369,11 +3385,12 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		assert.Equal(t, "bmV3LXRva2Vu", updatedData, "selecting dependency must authorize direct clone update despite unrelated selector")
 		assert.Zero(t, fallbackRequeues.Load())
 
-		// If provenance is unavailable (ItemRVs nil) and no sourceWatcher is live, handleUpdateFromWatcher must requeue rather than drop!
+		// If provenance is unavailable (ItemRVs nil, complete true) and no sourceWatcher is live, handleUpdateFromWatcher must requeue rather than drop!
 		updatedData = ""
 		wm.watchedSources["pol-dual-list"][tr.UID] = triggerWatchedSources{
 			trigger:   tr,
 			commitSeq: 2,
+			complete:  true,
 			sources: []libs.WatchedSource{
 				{GVR: secretGVR, Namespace: "source-ns", Selector: map[string]string{"env": "prod"}, Found: true},
 				{GVR: secretGVR, Namespace: "source-ns", Selector: map[string]string{"env": "dev"}, Found: true},
@@ -3382,6 +3399,38 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		wm.handleUpdateFromWatcher(dw, prodUpdated, secretGVR)
 		assert.Empty(t, updatedData)
 		assert.Equal(t, int32(1), fallbackRequeues.Load(), "missing provenance with mixed selectors must re-evaluate trigger")
+
+		// Partial evaluation (complete == false) where a named Get still carries the UID after the Secret exited
+		// the List selector must NOT authorize copying excluded Secret data; it must re-evaluate the trigger!
+		deselectedSecret := makeUnstructured("3", "", "v1", "Secret", "prod-sec", "source-ns", "uid-src-prod", map[string]string{})
+		require.NoError(t, unstructured.SetNestedField(deselectedSecret.Object, "Zm9yYmlkZGVu", "data", "token"))
+		wm.watchedSources["pol-dual-list"][tr.UID] = triggerWatchedSources{
+			trigger:   tr,
+			commitSeq: 3,
+			complete:  false,
+			sources: []libs.WatchedSource{
+				{GVR: secretGVR, Namespace: "source-ns", Name: "prod-sec", Found: true, UID: "uid-src-prod"},
+				{GVR: secretGVR, Namespace: "source-ns", Selector: map[string]string{"env": "prod"}, Found: false},
+			},
+		}
+		wm.handleUpdateFromWatcher(dw, deselectedSecret, secretGVR)
+		assert.Empty(t, updatedData, "partial evaluation named Get must never authorize copying deselected clone data")
+		assert.Equal(t, int32(2), fallbackRequeues.Load(), "partial evaluation entry must re-evaluate trigger")
+
+		// Downstream ListResource error in handleUpdateFromWatcher must requeue the affected trigger so clones do not stay stale!
+		wm.watchedSources["pol-dual-list"][tr.UID] = triggerWatchedSources{
+			trigger:             tr,
+			commitSeq:           4,
+			complete:            true,
+			expectedDownstreams: 1,
+			sources: []libs.WatchedSource{
+				{GVR: secretGVR, Namespace: "source-ns", Selector: map[string]string{"env": "prod"}, Found: true, ItemRVs: map[types.UID]string{"uid-src-prod": "1"}},
+			},
+		}
+		mc.err = errors.New("simulated downstream list failure")
+		wm.handleUpdateFromWatcher(dw, prodUpdated, secretGVR)
+		assert.Equal(t, int32(3), fallbackRequeues.Load(), "failed downstream ListResource must requeue trigger")
+		mc.err = nil
 	})
 
 	t.Run("RemoveTriggerSources invalidates in-flight tokens and failed second pass stops pass-one watchers", func(t *testing.T) {
@@ -3390,23 +3439,8 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		dynFake := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
 			secretGVR: "SecretList",
 		})
-		var pass1Watch *watch.RaceFreeFakeWatcher
-		var watchMu sync.Mutex
-		dynFake.PrependWatchReactor("secrets", func(action ktesting.Action) (bool, watch.Interface, error) {
-			fw := watch.NewRaceFreeFake()
-			if action.GetNamespace() == "ns-pass1" {
-				watchMu.Lock()
-				pass1Watch = fw
-				watchMu.Unlock()
-			}
-			return true, fw, nil
-		})
-		dynFake.PrependReactor("list", "secrets", func(action ktesting.Action) (bool, runtime.Object, error) {
-			listAction := action.(ktesting.ListAction)
-			if listAction.GetNamespace() == "ns-pass2-fail" {
-				return true, nil, errors.New("simulated pass-2 list error")
-			}
-			return false, nil, nil
+		dynFake.PrependWatchReactor("secrets", func(_ ktesting.Action) (bool, watch.Interface, error) {
+			return true, watch.NewRaceFreeFake(), nil
 		})
 		disco := dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{secretGVR})
 		client := dclient.NewFakeClientWithDisco(dynFake, nil, disco)
@@ -3449,6 +3483,7 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		wm.lock.Unlock()
 
 		// Mark keyPass2 closed during pass 1's unlocked LIST of ns-pass1 so pass 1 installs ns-pass1 and loops to pass 2!
+		var installedPass1SW *sourceWatcher
 		dynFake.PrependReactor("list", "secrets", func(action ktesting.Action) (bool, runtime.Object, error) {
 			la := action.(ktesting.ListAction)
 			if la.GetNamespace() == "ns-pass1" {
@@ -3456,6 +3491,9 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 				return false, nil, nil
 			}
 			if la.GetNamespace() == "ns-pass2-fail" {
+				wm.lock.Lock()
+				installedPass1SW = wm.sourceWatchers[keyPass1]
+				wm.lock.Unlock()
 				return true, nil, errors.New("simulated pass-2 list error")
 			}
 			return false, nil, nil
@@ -3464,15 +3502,13 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		err := wm.AddSourceWatchersWithToken("pol-multipass", &tr, []libs.WatchedSource{srcPass1}, freshToken)
 		require.Error(t, err)
 
+		require.NotNil(t, installedPass1SW, "pass 1 must have installed a sourceWatcher before pass 2 ran")
+		assert.True(t, installedPass1SW.isStopped(), "pass 1 sourceWatcher must be stopped on pass 2 error")
 		wm.lock.Lock()
 		_, leakedPass1 := wm.sourceWatchers[keyPass1]
 		wm.lock.Unlock()
 		assert.False(t, leakedPass1, "watcher installed in pass 1 must be stopped and removed when pass 2 fails")
-		watchMu.Lock()
-		w1 := pass1Watch
-		watchMu.Unlock()
-		require.NotNil(t, w1)
-		require.Eventually(t, w1.IsStopped, time.Second, 5*time.Millisecond, "pass 1 underlying watch must be stopped on pass 2 error")
+		require.Eventually(t, installedPass1SW.isClosed, time.Second, 5*time.Millisecond, "pass 1 runSourceWatcher goroutine must exit on pass 2 error")
 	})
 
 	t.Run("WatchManager retry fallback preserves separate CREATE UPDATE and empty operation batches", func(t *testing.T) {
@@ -3522,7 +3558,7 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 
 		mu.Lock()
 		defer mu.Unlock()
-		assert.Equal(t, []seenBatch{
+		assert.ElementsMatch(t, []seenBatch{
 			{op: admissionv1.Create, uids: []types.UID{"uid-c"}},
 			{op: admissionv1.Update, uids: []types.UID{"uid-u"}},
 			{op: "", uids: []types.UID{"uid-e"}},

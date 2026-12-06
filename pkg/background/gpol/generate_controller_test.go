@@ -1560,6 +1560,72 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 			return getErr == nil && got != nil && got.GetAnnotations()["observed-op"] == string(admissionv1.Update)
 		}, 3*time.Second, 20*time.Millisecond, "source Modified must forward UPDATE operation instead of falling back to CREATE")
 	})
+
+	t.Run("non-matching trigger update with zero tracked sources releases obsolete source watch", func(t *testing.T) {
+		ns1 := makeUnstructured("1", "", "v1", "Namespace", "labeled-target-ns", "", "uid-labeled-ns", map[string]string{"sync-target": "true"})
+		src := makeUnstructured("2", "", "v1", "Secret", "shared-sec", "obs-src-ns", "uid-obs-src", nil)
+		require.NoError(t, unstructured.SetNestedField(src.Object, "YWFh", "data", "k"))
+		policy := &policiesv1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "selector-release-policy"},
+			Spec: policiesv1beta1.GeneratingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+					SynchronizationConfiguration:  &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+					GenerateExistingConfiguration: &policiesv1beta1.GenerateExistingConfiguration{Enabled: ptr.To(true)},
+				},
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					ObjectSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"sync-target": "true"}},
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+							Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
+						},
+					}},
+				},
+				Variables: []admissionregistrationv1.Variable{
+					{Name: "nsName", Expression: "object.metadata.name"},
+					{Name: "source", Expression: `resource.Get("v1", "secrets", "obs-src-ns", "shared-sec")`},
+				},
+				Generation: []policiesv1beta1.Generation{
+					{Expression: `generator.Apply(variables.nsName, [variables.source])`},
+				},
+			},
+		}
+
+		ctrl, wm, client, _ := newHarness(t, policy, ns1, src)
+		ur := &kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-sel-rel"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELGenerate,
+				Policy: policy.Name,
+				RuleContext: []kyvernov2.RuleContext{
+					{Rule: policy.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*ns1)},
+				},
+			},
+		}
+		require.NoError(t, ctrl.ProcessUR(ur))
+
+		wm.lock.Lock()
+		initialRefs := wm.sourceRefCount[sourceWatchKey{GVR: secretGVR, Namespace: "obs-src-ns"}]
+		wm.lock.Unlock()
+		assert.Equal(t, 1, initialRefs)
+
+		// Remove sync-target=true from trigger Namespace -> matchConstraints fails before any resource.Get runs!
+		nsUnlabeled := ns1.DeepCopy()
+		nsUnlabeled.SetResourceVersion("5")
+		nsUnlabeled.SetLabels(map[string]string{})
+		nsGVR := schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}
+		_, err := client.GetDynamicInterface().Resource(nsGVR).Update(context.Background(), nsUnlabeled, metav1.UpdateOptions{})
+		require.NoError(t, err)
+
+		require.NoError(t, ctrl.ProcessUR(ur))
+
+		wm.lock.Lock()
+		afterRefs := wm.sourceRefCount[sourceWatchKey{GVR: secretGVR, Namespace: "obs-src-ns"}]
+		_, stillTracked := wm.watchedSources[policy.Name]
+		wm.lock.Unlock()
+		assert.Zero(t, afterRefs, "source watcher must be released when trigger stops matching matchConstraints")
+		assert.False(t, stillTracked, "watchedSources entry must be cleared when trigger stops matching with zero trackedSources")
+	})
 }
 
 func TestBackgroundOperationForTrigger_SubresourceRules(t *testing.T) {

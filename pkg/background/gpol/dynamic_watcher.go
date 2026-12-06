@@ -1810,15 +1810,23 @@ func (wm *WatchManager) handleSourceAdd(sw *sourceWatcher, key sourceWatchKey, o
 	wm.dispatchRequeueWithOp(requeueFn, admissionv1.Create, toRequeue)
 }
 
-func (wm *WatchManager) handledByDownstreamFastPathLocked(
+type cachedDownstreamCheck struct {
+	apiVersion string
+	kind       string
+	namespace  string
+	name       string
+	uid        types.UID
+}
+
+func (wm *WatchManager) collectFastPathCandidatesLocked(
 	policyKey string,
 	entry triggerWatchedSources,
 	gvr schema.GroupVersionResource,
 	sourceUID types.UID,
 	updatedObj *unstructured.Unstructured,
-) bool {
+) ([]cachedDownstreamCheck, bool) {
 	if sourceUID == "" || !entry.complete || entry.expectedDownstreams <= 0 {
-		return false
+		return nil, false
 	}
 	var observed []libs.WatchedSource
 	for _, src := range entry.sources {
@@ -1827,43 +1835,81 @@ func (wm *WatchManager) handledByDownstreamFastPathLocked(
 		}
 	}
 	if len(observed) == 0 {
-		return false
+		return nil, false
 	}
 	if updatedObj != nil {
 		for _, src := range observed {
 			if !matchesWatchedSource(src, gvr, updatedObj) {
-				return false
+				return nil, false
 			}
 		}
 	}
 	dw, exists := wm.dynamicWatchers[gvr]
 	if !exists || dw == nil || dw.watcher == nil {
-		return false
+		return nil, false
 	}
-	liveClonesForTrigger := 0
+	checks := make([]cachedDownstreamCheck, 0, entry.expectedDownstreams)
 	hasMatchingSourceClone := false
 	for _, refGVR := range wm.policyRefs[policyKey] {
 		w := wm.dynamicWatchers[refGVR]
 		if w == nil || w.watcher == nil {
-			return false
+			return nil, false
 		}
-		for _, res := range w.metadataCache {
+		for cachedUID, res := range w.metadataCache {
 			if !matchesResourcePolicy(res, policyKey) {
 				continue
 			}
 			if types.UID(res.Labels[common.GenerateTriggerUIDLabel]) != entry.trigger.UID {
 				continue
 			}
-			if res.Hash == "" || res.Labels[common.GenerateSourceUIDLabel] == "" {
-				return false
+			if res.Hash == "" || res.Labels[common.GenerateSourceUIDLabel] == "" || res.Data == nil {
+				return nil, false
 			}
-			liveClonesForTrigger++
+			checks = append(checks, cachedDownstreamCheck{
+				apiVersion: res.Data.GetAPIVersion(),
+				kind:       res.Data.GetKind(),
+				namespace:  res.Namespace,
+				name:       res.Name,
+				uid:        cachedUID,
+			})
 			if refGVR == gvr && types.UID(res.Labels[common.GenerateSourceUIDLabel]) == sourceUID {
 				hasMatchingSourceClone = true
 			}
 		}
 	}
-	return hasMatchingSourceClone && liveClonesForTrigger == entry.expectedDownstreams
+	if !hasMatchingSourceClone || len(checks) != entry.expectedDownstreams {
+		return nil, false
+	}
+	return checks, true
+}
+
+func (wm *WatchManager) allDownstreamsLive(parentCtx context.Context, checks []cachedDownstreamCheck) bool {
+	if wm.client == nil || len(checks) == 0 {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, wm.getSourceListTimeout())
+	defer cancel()
+	for _, d := range checks {
+		if d.apiVersion == "" || d.kind == "" || d.name == "" || d.uid == "" {
+			return false
+		}
+		live, err := wm.client.GetResource(ctx, d.apiVersion, d.kind, d.namespace, d.name)
+		if err != nil || live == nil || live.GetUID() != d.uid {
+			return false
+		}
+	}
+	return true
+}
+
+func (wm *WatchManager) handledByDownstreamFastPathLocked(
+	policyKey string,
+	entry triggerWatchedSources,
+	gvr schema.GroupVersionResource,
+	sourceUID types.UID,
+	updatedObj *unstructured.Unstructured,
+) bool {
+	_, ok := wm.collectFastPathCandidatesLocked(policyKey, entry, gvr, sourceUID, updatedObj)
+	return ok
 }
 
 func (wm *WatchManager) handleSourceUpdate(sw *sourceWatcher, key sourceWatchKey, obj *unstructured.Unstructured) {
@@ -1878,15 +1924,25 @@ func (wm *WatchManager) handleSourceUpdate(sw *sourceWatcher, key sourceWatchKey
 	}
 	sw.mu.Unlock()
 
+	type pendingFastPathVerify struct {
+		policyKey string
+		trigger   kyverno.ResourceSpec
+		checks    []cachedDownstreamCheck
+	}
 	var (
 		requeueFn RequeueTriggerFunc
 		toRequeue map[string][]kyverno.ResourceSpec
+		toVerify  []pendingFastPathVerify
+		verifyCtx context.Context
 	)
 	wm.lock.Lock()
 	if wm.sourceWatchers[key] == sw {
 		requeueFn = wm.requeueTriggers
+		verifyCtx = wm.ensureWatchContextLocked()
 		for policyKey, byTrigger := range wm.watchedSources {
 			for _, entry := range byTrigger {
+				needsRequeue := false
+				var fastPathChecks []cachedDownstreamCheck
 				for _, src := range entry.sources {
 					if watchKeyForSource(src) != key {
 						continue
@@ -1894,19 +1950,37 @@ func (wm *WatchManager) handleSourceUpdate(sw *sourceWatcher, key sourceWatchKey
 					matchedBefore := hadPrev && matchesSourceMeta(src, key.GVR, prevObj.namespace, prevObj.name, prevObj.labels)
 					matchesNow := matchesWatchedSource(src, key.GVR, obj)
 					if matchedBefore != matchesNow {
-						appendUniqueTrigger(&toRequeue, policyKey, entry.trigger)
+						needsRequeue = true
 						break
 					}
-					if matchesNow && prevObj.resourceVersion != obj.GetResourceVersion() &&
-						!wm.handledByDownstreamFastPathLocked(policyKey, entry, key.GVR, uid, obj) {
-						appendUniqueTrigger(&toRequeue, policyKey, entry.trigger)
-						break
+					if matchesNow && prevObj.resourceVersion != obj.GetResourceVersion() {
+						checks, ok := wm.collectFastPathCandidatesLocked(policyKey, entry, key.GVR, uid, obj)
+						if !ok {
+							needsRequeue = true
+							break
+						}
+						fastPathChecks = checks
 					}
+				}
+				if needsRequeue {
+					appendUniqueTrigger(&toRequeue, policyKey, entry.trigger)
+				} else if len(fastPathChecks) > 0 {
+					toVerify = append(toVerify, pendingFastPathVerify{
+						policyKey: policyKey,
+						trigger:   entry.trigger,
+						checks:    fastPathChecks,
+					})
 				}
 			}
 		}
 	}
 	wm.lock.Unlock()
+
+	for _, v := range toVerify {
+		if !wm.allDownstreamsLive(verifyCtx, v.checks) {
+			appendUniqueTrigger(&toRequeue, v.policyKey, v.trigger)
+		}
+	}
 
 	wm.dispatchRequeueWithOp(requeueFn, admissionv1.Update, toRequeue)
 }
@@ -2165,11 +2239,22 @@ func (wm *WatchManager) scheduleRequeueRetry(requeueFn RequeueTriggerFunc, polic
 	}()
 }
 
+func (wm *WatchManager) hasLiveSourceWatchLocked(gvr schema.GroupVersionResource, namespace string) bool {
+	nsKey := sourceWatchKey{GVR: gvr, Namespace: namespace}
+	clusterKey := sourceWatchKey{GVR: gvr, Namespace: ""}
+	return (wm.sourceWatchers[nsKey] != nil && !wm.sourceWatchers[nsKey].isClosed() && !wm.sourceWatchers[nsKey].isStopped()) ||
+		(wm.sourceWatchers[clusterKey] != nil && !wm.sourceWatchers[clusterKey].isClosed() && !wm.sourceWatchers[clusterKey].isStopped())
+}
+
 func (wm *WatchManager) authorizeDirectCloneUpdateLocked(
 	entry triggerWatchedSources,
 	gvr schema.GroupVersionResource,
 	obj *unstructured.Unstructured,
 ) (allow bool, needsRequeue bool) {
+	if !entry.complete {
+		// Do not authorize a direct copy from a partial/failed evaluation's observations.
+		return false, !wm.hasLiveSourceWatchLocked(gvr, obj.GetNamespace())
+	}
 	uid := obj.GetUID()
 	var observed []libs.WatchedSource
 	for _, src := range entry.sources {
@@ -2207,11 +2292,7 @@ func (wm *WatchManager) authorizeDirectCloneUpdateLocked(
 		return false, false
 	}
 	if unmatchedSelector {
-		nsKey := sourceWatchKey{GVR: gvr, Namespace: obj.GetNamespace()}
-		clusterKey := sourceWatchKey{GVR: gvr, Namespace: ""}
-		hasLiveSourceWatch := (wm.sourceWatchers[nsKey] != nil && !wm.sourceWatchers[nsKey].isClosed() && !wm.sourceWatchers[nsKey].isStopped()) ||
-			(wm.sourceWatchers[clusterKey] != nil && !wm.sourceWatchers[clusterKey].isClosed() && !wm.sourceWatchers[clusterKey].isStopped())
-		return false, !hasLiveSourceWatch
+		return false, !wm.hasLiveSourceWatchLocked(gvr, obj.GetNamespace())
 	}
 	return true, false
 }
@@ -2251,6 +2332,23 @@ func (wm *WatchManager) handleUpdateFromWatcher(expectedWatcher *watcher, obj *u
 			source.SetCreationTimestamp(metav1.Time{})
 			source.SetManagedFields(nil)
 			source.SetResourceVersion("")
+			requeueCachedTarget := func(cached Resource) {
+				dPolicyKey := cached.PolicyKey
+				if dPolicyKey == "" {
+					dPolicyKey = cached.Labels[common.GeneratePolicyLabel]
+				}
+				dTriggerUID := types.UID(cached.Labels[common.GenerateTriggerUIDLabel])
+				var tr kyverno.ResourceSpec
+				if entry, tracked := wm.watchedSources[dPolicyKey][dTriggerUID]; tracked {
+					tr = entry.trigger
+				} else {
+					tr = common.TriggerFromLabels(cached.Labels)
+				}
+				if dPolicyKey != "" && tr.UID != "" {
+					requeueFn = wm.requeueTriggers
+					appendUniqueTrigger(&fallbackRequeue, dPolicyKey, tr)
+				}
+			}
 			// fetch downstreams that have the source UID label.
 			sourceLabel := map[string]string{
 				common.GenerateSourceUIDLabel: string(uid),
@@ -2259,9 +2357,19 @@ func (wm *WatchManager) handleUpdateFromWatcher(expectedWatcher *watcher, obj *u
 			downstreams, err := wm.client.ListResource(context.TODO(), obj.GetAPIVersion(), obj.GetKind(), "", selector)
 			if err != nil {
 				wm.log.Error(err, "failed to list downstream resources")
+				for _, cached := range watcher.metadataCache {
+					if types.UID(cached.Labels[common.GenerateSourceUIDLabel]) == uid {
+						requeueCachedTarget(cached)
+					}
+				}
 				return
 			}
 			if downstreams == nil {
+				for _, cached := range watcher.metadataCache {
+					if types.UID(cached.Labels[common.GenerateSourceUIDLabel]) == uid {
+						requeueCachedTarget(cached)
+					}
+				}
 				return
 			}
 			for _, downstream := range downstreams.Items {
@@ -2303,6 +2411,7 @@ func (wm *WatchManager) handleUpdateFromWatcher(expectedWatcher *watcher, obj *u
 				written, err := wm.propagateToDownstream(cached.ServerSideApply, &downstream, newResource)
 				if err != nil {
 					wm.log.Error(err, "failed to update downstream resource", "name", downstream.GetName(), "namespace", downstream.GetNamespace())
+					requeueCachedTarget(cached)
 				} else {
 					wm.log.V(4).Info("downstream resource updated", "name", downstream.GetName(), "namespace", downstream.GetNamespace())
 					hash := reportutils.CalculateResourceHash(*newResource)
