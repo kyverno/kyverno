@@ -7,12 +7,12 @@ dependencies:
   version: v0.0.0
 - name: kyverno-api
   repository: https://kyverno.github.io/api
-  version: 0.0.1-alpha.2
+  version: 0.0.1-alpha.6
 - name: openreports
   repository: https://openreports.github.io/reports-api
   version: 0.1.0
 - name: reports-server
   repository: https://kyverno.github.io/reports-server/
   version: 0.1.7
-digest: sha256:135e5401a34bb5eac83d07a0beee9965464c15075c9a4608c34b325b97f80b2a
-generated: "2026-08-13T11:44:03.692843-07:00"
+digest: sha256:22e70e4160c64203f5008956ce47cea066b138290054c13bae545d7a3aa856ab
+generated: "2026-11-29T19:48:14.553688-08:00"

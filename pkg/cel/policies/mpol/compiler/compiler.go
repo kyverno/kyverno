@@ -3,6 +3,7 @@ package compiler
 import (
 	"fmt"
 	"reflect"
+	"strings"
 
 	cel "github.com/google/cel-go/cel"
 	celcommon "github.com/google/cel-go/common"
@@ -10,11 +11,12 @@ import (
 	"github.com/google/cel-go/common/types"
 	"github.com/google/cel-go/ext"
 	"github.com/google/cel-go/parser"
+	policieskyvernoio "github.com/kyverno/api/api/policies.kyverno.io"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	compiler "github.com/kyverno/kyverno/pkg/cel/compiler"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
+	"github.com/kyverno/kyverno/pkg/cel/libs/gzip"
 	"github.com/kyverno/sdk/extensions/cel/libs/globalcontext"
-	"github.com/kyverno/sdk/extensions/cel/libs/gzip"
 	"github.com/kyverno/sdk/extensions/cel/libs/hash"
 	"github.com/kyverno/sdk/extensions/cel/libs/http"
 	"github.com/kyverno/sdk/extensions/cel/libs/image"
@@ -48,12 +50,37 @@ type Compiler interface {
 }
 
 func NewCompiler() Compiler {
-	return &compilerImpl{}
+	return NewCompilerWithTrace(false)
 }
 
-type compilerImpl struct{}
+// NewCompilerWithTrace is NewCompiler with decision tracing optionally turned on, for
+// `kyverno apply --explain`. With trace true, match conditions, target match conditions,
+// variables and mutations also get an explain-only tracking program and keep their AST (see
+// compiler.TracedProgram), so a later evaluation can produce a trace. The webhook admission path
+// must keep using NewCompiler; only offline callers (the CLI) should turn tracing on. Mirrors
+// vpol's NewCompilerWithTrace (pkg/cel/policies/vpol/compiler/compiler.go).
+func NewCompilerWithTrace(trace bool) Compiler {
+	return &compilerImpl{trace: trace}
+}
+
+type compilerImpl struct{ trace bool }
 
 func (c *compilerImpl) Compile(policy policiesv1beta1.MutatingPolicyLike, exceptions []*policiesv1beta1.PolicyException) (*Policy, field.ErrorList) {
+	path := field.NewPath("spec")
+	if policy == nil || (reflect.ValueOf(policy).Kind() == reflect.Pointer && reflect.ValueOf(policy).IsNil()) {
+		return nil, field.ErrorList{field.Required(path, "policy is required")}
+	}
+	spec := policy.GetSpec()
+	if spec == nil {
+		return nil, field.ErrorList{field.Required(path, "spec is required")}
+	}
+	if spec.EvaluationMode() == policieskyvernoio.EvaluationModeJSON {
+		return c.compileForJSON(policy, exceptions)
+	}
+	return c.compileForKubernetes(policy, exceptions)
+}
+
+func (c *compilerImpl) compileForKubernetes(policy policiesv1beta1.MutatingPolicyLike, exceptions []*policiesv1beta1.PolicyException) (*Policy, field.ErrorList) {
 	var allErrs field.ErrorList
 	libCtx := libs.GetLibsCtx()
 
@@ -69,19 +96,21 @@ func (c *compilerImpl) Compile(policy policiesv1beta1.MutatingPolicyLike, except
 		return nil, allErrs
 	}
 
-	variables, errs := compiler.CompileVariables(path.Child("variables"), extendedCompiler, variablesProvider, spec.Variables...)
+	variables, tracedVariables, errs := compiler.CompileVariablesWithTrace(path.Child("variables"), extendedCompiler, variablesProvider, c.trace, spec.Variables...)
 	if errs != nil {
 		return nil, append(allErrs, errs...)
 	}
 
 	matchConditions := make([]cel.Program, 0, len(spec.MatchConditions))
+	var tracedMatchConditions []compiler.TracedProgram
 	{
 		path := path.Child("matchConditions")
-		programs, errs := compiler.CompileMatchConditions(path, extendedCompiler, spec.MatchConditions...)
+		programs, traced, errs := compiler.CompileMatchConditionsWithTrace(path, extendedCompiler, c.trace, spec.MatchConditions...)
 		if errs != nil {
 			return nil, append(allErrs, errs...)
 		}
 		matchConditions = append(matchConditions, programs...)
+		tracedMatchConditions = traced
 	}
 
 	var targetExpression cel.Program
@@ -93,20 +122,22 @@ func (c *compilerImpl) Compile(policy policiesv1beta1.MutatingPolicyLike, except
 		if !ast.OutputType().IsExactType(types.NewMapType(types.StringType, types.AnyType)) {
 			return nil, append(allErrs, field.Invalid(path.Child("targetMatchConstraints").Child("expression"), expression, "output type must be a map"))
 		}
-		targetExpression, err = extendedCompiler.Program(ast)
+		targetExpression, err = compiler.NewProgram(extendedCompiler, ast)
 		if err != nil {
 			return nil, append(allErrs, field.InternalError(path.Child("targetMatchConstraints").Child("expression"), err))
 		}
 	}
 
 	targetMatchConditions := make([]cel.Program, 0, len(spec.TargetMatchConditions))
+	var tracedTargetMatchConditions []compiler.TracedProgram
 	{
 		path := path.Child("targetMatchConditions")
-		programs, errs := compiler.CompileMatchConditions(path, extendedCompiler, spec.TargetMatchConditions...)
+		programs, traced, errs := compiler.CompileMatchConditionsWithTrace(path, extendedCompiler, c.trace, spec.TargetMatchConditions...)
 		if errs != nil {
 			return nil, append(allErrs, errs...)
 		}
 		targetMatchConditions = append(targetMatchConditions, programs...)
+		tracedTargetMatchConditions = traced
 	}
 
 	// exceptions' match conditions
@@ -133,36 +164,51 @@ func (c *compilerImpl) Compile(policy policiesv1beta1.MutatingPolicyLike, except
 	}
 
 	var patchers []Patcher
+	var tracedMutations []compiler.TracedProgram
 	for i, m := range policy.GetSpec().Mutations {
 		switch m.PatchType {
 		case admissionregistrationv1alpha1.PatchTypeJSONPatch:
 			if m.JSONPatch != nil {
-				prog, errs := compiler.CompileMutation(path.Child("mutations").Index(i).Child("jsonPatch"), extendedCompiler, m.JSONPatch.Expression, cel.ListType(jsonPatchType))
+				traced, errs := compiler.CompileMutationWithTrace(path.Child("mutations").Index(i).Child("jsonPatch"), extendedCompiler, m.JSONPatch.Expression, cel.ListType(jsonPatchType), c.trace)
 				if errs != nil {
 					return nil, append(allErrs, errs...)
 				}
-				patchers = append(patchers, newJSONPatcher(prog))
+				patchers = append(patchers, newJSONPatcher(traced.Program))
+				if c.trace {
+					traced.Name = fmt.Sprintf("mutations[%d] (jsonPatch)", i)
+					tracedMutations = append(tracedMutations, traced)
+				}
 			}
 		case admissionregistrationv1alpha1.PatchTypeApplyConfiguration:
 			if m.ApplyConfiguration != nil {
-				prog, errs := compiler.CompileMutation(path.Child("mutations").Index(i).Child("applyConfiguration"), extendedCompiler, m.ApplyConfiguration.Expression, applyConfigObjectType)
+				traced, errs := compiler.CompileMutationWithTrace(path.Child("mutations").Index(i).Child("applyConfiguration"), extendedCompiler, m.ApplyConfiguration.Expression, applyConfigObjectType, c.trace)
 				if errs != nil {
 					return nil, append(allErrs, errs...)
 				}
-				patchers = append(patchers, newApplyConfigPatcher(prog, useServerSideApply))
+				patchers = append(patchers, newApplyConfigPatcher(traced.Program, useServerSideApply))
+				if c.trace {
+					traced.Name = fmt.Sprintf("mutations[%d] (applyConfiguration)", i)
+					tracedMutations = append(tracedMutations, traced)
+				}
 			}
 		}
 	}
 
 	return &Policy{
-		matchConditions:       matchConditions,
-		targetMatchConditions: targetMatchConditions,
-		targetExpression:      targetExpression,
-		variables:             variables,
-		auditAnnotations:      auditAnnotations,
-		exceptions:            compiledExceptions,
-		matchConstraints:      policy.GetSpec().MatchConstraints,
-		patchers:              patchers,
+		independentVariables:        objectIndependentVariables(extendedCompiler, spec.Variables),
+		matchConditions:             matchConditions,
+		targetMatchConditions:       targetMatchConditions,
+		targetExpression:            targetExpression,
+		variables:                   variables,
+		auditAnnotations:            auditAnnotations,
+		exceptions:                  compiledExceptions,
+		matchConstraints:            policy.GetSpec().MatchConstraints,
+		patchers:                    patchers,
+		trace:                       c.trace,
+		tracedMatchConditions:       tracedMatchConditions,
+		tracedTargetMatchConditions: tracedTargetMatchConditions,
+		tracedVariables:             tracedVariables,
+		tracedMutations:             tracedMutations,
 	}, allErrs
 }
 
@@ -201,7 +247,7 @@ func (c *compilerImpl) newExtendedEnv(libCtx libs.Context, namespace string) (*c
 		cel.Variable(compiler.ExceptionsKey, types.NewObjectType("libs.Exception")),
 		environment.UnversionedLib(library.JSONPatch), // the kubernetes jsonpatch library to enable escapeKey
 		globalcontext.Lib(
-			globalcontext.Context{ContextInterface: libCtx},
+			globalcontext.Context{ContextInterface: compiler.ConfineGlobalContext(libCtx, namespace)},
 			globalcontext.Latest(),
 		),
 		resource.Lib(
@@ -244,7 +290,7 @@ func (c *compilerImpl) newExtendedEnv(libCtx libs.Context, namespace string) (*c
 			transform.Latest(),
 		),
 		gzip.Lib(
-			gzip.Latest(),
+			gzip.Latest(), 0,
 		),
 		user.Lib(
 			user.Latest(),
@@ -257,7 +303,9 @@ func (c *compilerImpl) newExtendedEnv(libCtx libs.Context, namespace string) (*c
 
 	// the custom types have to be registered after the decl options have been registered, because these are what allow
 	// go struct type resolution
-	extendedBase, err := base.Extend(
+	// compiler.BaseEnvSet, not base.Extend: registers CostLib last, in this one Extend
+	// call (see pkg/cel/compiler/env.go).
+	extendedBase, err := compiler.BaseEnvSet(mpolCompilerVersion,
 		environment.VersionedOptions{
 			IntroducedVersion: mpolCompilerVersion,
 			EnvOptions:        baseOpts,
@@ -311,7 +359,8 @@ func referencesVariables(expr celast.Expr) bool {
 		if found || node == nil {
 			return
 		}
-		if node.Kind() == celast.IdentKind && node.AsIdent() == "variables" {
+		// the parser keeps the leading dot of a root-qualified name such as .variables
+		if node.Kind() == celast.IdentKind && strings.TrimPrefix(node.AsIdent(), ".") == "variables" {
 			found = true
 		}
 	}))

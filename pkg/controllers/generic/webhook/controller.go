@@ -3,6 +3,7 @@ package webhook
 import (
 	"context"
 	"fmt"
+	"maps"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -12,7 +13,6 @@ import (
 	"github.com/kyverno/kyverno/pkg/logging"
 	"github.com/kyverno/kyverno/pkg/tls"
 	controllerutils "github.com/kyverno/kyverno/pkg/utils/controller"
-	"golang.org/x/exp/maps"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -26,6 +26,8 @@ import (
 
 const (
 	maxRetries = 10
+	// maxMatchConditions is the API server's limit on match conditions per webhook.
+	maxMatchConditions = 64
 )
 
 var (
@@ -61,6 +63,36 @@ type controller struct {
 	configuration  config.Configuration
 	labelSelector  *metav1.LabelSelector
 	caSecretName   string
+	// skipConfigMatchConditions is named for the non-default state (zero value false) so the
+	// existing struct literal below cannot silently invert today's behaviour for the CEL
+	// exception, global-context, and TTL webhooks this controller also builds. Only the two
+	// legacy denial configurations pass WithoutConfigMatchConditions() to set it.
+	skipConfigMatchConditions bool
+	// matchConditions are added to the webhook configuration in addition to the ConfigMap's.
+	matchConditions []admissionregistrationv1.MatchCondition
+}
+
+// Option configures a controller at construction time. WithoutConfigMatchConditions exists for
+// the legacy denial webhook configurations; it must not be applied to a resource-facing webhook,
+// which would silently lose user match conditions.
+type Option func(*controller)
+
+// WithMatchConditions adds match conditions to the webhook configuration, in addition to the
+// ConfigMap's configured matchConditions.
+func WithMatchConditions(matchConditions ...admissionregistrationv1.MatchCondition) Option {
+	return func(c *controller) {
+		c.matchConditions = append(c.matchConditions, matchConditions...)
+	}
+}
+
+// WithoutConfigMatchConditions stops build() from stamping the ConfigMap's configured
+// matchConditions onto the webhook configuration. The legacy PolicyException and CleanupPolicy
+// configurations use this so a documented "skip this principal" ConfigMap value cannot exempt a
+// principal from the 1.20 legacy-write denial.
+func WithoutConfigMatchConditions() Option {
+	return func(c *controller) {
+		c.skipConfigMatchConditions = true
+	}
 }
 
 func NewController(
@@ -78,6 +110,7 @@ func NewController(
 	sideEffects *admissionregistrationv1.SideEffectClass,
 	configuration config.Configuration,
 	caSecretName string,
+	opts ...Option,
 ) controllers.Controller {
 	queue := workqueue.NewTypedRateLimitingQueueWithConfig(
 		workqueue.DefaultTypedControllerRateLimiter[any](),
@@ -100,6 +133,9 @@ func NewController(
 		configuration:  configuration,
 		labelSelector:  labelSelector,
 		caSecretName:   caSecretName,
+	}
+	for _, opt := range opts {
+		opt(&c)
 	}
 	if _, _, err := controllerutils.AddDefaultEventHandlers(c.logger, vwcInformer.Informer(), queue); err != nil {
 		c.logger.Error(err, "failed to register event handlers")
@@ -182,7 +218,35 @@ func objectMeta(name string, annotations map[string]string, labels map[string]st
 	}
 }
 
+// appendMatchConditions appends the conditions from WithMatchConditions to the configured ones. The
+// API server rejects a webhook with duplicate condition names or more than maxMatchConditions
+// conditions, so a condition that would cause either is skipped. Skipping one only sends more
+// requests to Kyverno, and the handlers apply the same checks.
+func (c *controller) appendMatchConditions(conditions []admissionregistrationv1.MatchCondition) []admissionregistrationv1.MatchCondition {
+	names := make(map[string]bool, len(conditions))
+	for _, condition := range conditions {
+		names[condition.Name] = true
+	}
+	for _, condition := range c.matchConditions {
+		switch {
+		case names[condition.Name]:
+			c.logger.V(2).Info("skipping match condition, a configured match condition has the same name", "name", condition.Name)
+		case len(conditions) >= maxMatchConditions:
+			c.logger.V(2).Info("skipping match condition, the webhook already has the maximum number of match conditions", "name", condition.Name, "max", maxMatchConditions)
+		default:
+			names[condition.Name] = true
+			conditions = append(conditions, condition)
+		}
+	}
+	return conditions
+}
+
 func (c *controller) build(cfg config.Configuration, caBundle []byte) (*admissionregistrationv1.ValidatingWebhookConfiguration, error) {
+	var matchConditions []admissionregistrationv1.MatchCondition
+	if !c.skipConfigMatchConditions {
+		matchConditions = append(matchConditions, cfg.GetMatchConditions()...)
+	}
+	matchConditions = c.appendMatchConditions(matchConditions)
 	return &admissionregistrationv1.ValidatingWebhookConfiguration{
 			ObjectMeta: objectMeta(c.webhookName, cfg.GetWebhookAnnotations(), cfg.GetWebhookLabels()),
 			Webhooks: []admissionregistrationv1.ValidatingWebhook{{
@@ -193,7 +257,7 @@ func (c *controller) build(cfg config.Configuration, caBundle []byte) (*admissio
 				SideEffects:             c.sideEffects,
 				AdmissionReviewVersions: []string{"v1"},
 				ObjectSelector:          c.labelSelector,
-				MatchConditions:         cfg.GetMatchConditions(),
+				MatchConditions:         matchConditions,
 			}},
 		},
 		nil

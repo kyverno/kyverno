@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -15,11 +17,12 @@ import (
 	"github.com/go-git/go-billy/v5/memfs"
 	git "github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing/transport/http"
+	policieskyvernoio "github.com/kyverno/api/api/policies.kyverno.io"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	authzhttp "github.com/kyverno/kyverno-authz/pkg/cel/libs/authz/http"
-	kyvernov1 "github.com/kyverno/kyverno/api/kyverno/v1"
 	kyvernov2 "github.com/kyverno/kyverno/api/kyverno/v2"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/command"
+	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/commands/oci/pull"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/commands/test"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/data"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/deprecations"
@@ -29,31 +32,32 @@ import (
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/payload"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/policy"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/processor"
+	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/resource"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/source"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/store"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/userinfo"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/utils/common"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/variables"
-	"github.com/kyverno/kyverno/pkg/autogen"
 	celengine "github.com/kyverno/kyverno/pkg/cel/engine"
+	"github.com/kyverno/kyverno/pkg/cel/libs"
 	"github.com/kyverno/kyverno/pkg/cel/matching"
 	dpolcompiler "github.com/kyverno/kyverno/pkg/cel/policies/dpol/compiler"
 	dpolengine "github.com/kyverno/kyverno/pkg/cel/policies/dpol/engine"
 	ivpolengine "github.com/kyverno/kyverno/pkg/cel/policies/ivpol/engine"
+	mpolcompiler "github.com/kyverno/kyverno/pkg/cel/policies/mpol/compiler"
+	mpolengine "github.com/kyverno/kyverno/pkg/cel/policies/mpol/engine"
+	vpolcompiler "github.com/kyverno/kyverno/pkg/cel/policies/vpol/compiler"
+	vpolengine "github.com/kyverno/kyverno/pkg/cel/policies/vpol/engine"
+	"github.com/kyverno/kyverno/pkg/cel/trace"
 	"github.com/kyverno/kyverno/pkg/cli/loader"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/kyverno/kyverno/pkg/config"
+	pkgdeprecations "github.com/kyverno/kyverno/pkg/deprecations"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
-	enginecontext "github.com/kyverno/kyverno/pkg/engine/context"
-	"github.com/kyverno/kyverno/pkg/engine/factories"
 	"github.com/kyverno/kyverno/pkg/engine/jmespath"
-	imageverifycache "github.com/kyverno/kyverno/pkg/image/verification/cache"
 	eval "github.com/kyverno/kyverno/pkg/image/verification/evaluator"
-	"github.com/kyverno/kyverno/pkg/utils/conditions"
 	gitutils "github.com/kyverno/kyverno/pkg/utils/git"
-	matchutils "github.com/kyverno/kyverno/pkg/utils/match"
 	utils "github.com/kyverno/kyverno/pkg/utils/restmapper"
-	policyvalidation "github.com/kyverno/kyverno/pkg/validation/policy"
 	"github.com/spf13/cobra"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	admissionregistrationv1beta1 "k8s.io/api/admissionregistration/v1beta1"
@@ -63,6 +67,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
@@ -85,6 +90,8 @@ type ApplyCommandConfig struct {
 	Context                   string
 	Namespace                 string
 	MutateLogPath             string
+	OutputDir                 string
+	OutputFile                string
 	Variables                 []string
 	ValuesFile                string
 	UserInfoPath              string
@@ -95,6 +102,7 @@ type ApplyCommandConfig struct {
 	Stdin                     bool
 	RegistryAccess            bool
 	AuditWarn                 bool
+	Explain                   bool
 	ResourcePaths             []string
 	PolicyPaths               []string
 	TargetResourcePaths       []string
@@ -122,6 +130,8 @@ type ApplyCommandConfig struct {
 	ShowPerformance           bool
 	CrdPaths                  []string
 	deprecationWarnings       []string
+	// decisions are the decision traces kept for printDecisions with --explain --output-format json
+	decisions []*trace.Decision
 	// Cloner is an optional function for cloning git repositories.
 	// If nil, defaults to gitutils.Clone. Tests can inject a fake
 	// to avoid real network calls while still exercising the git-URL
@@ -151,9 +161,19 @@ func Command() *cobra.Command {
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) (err error) {
 			out := cmd.OutOrStdout()
+			if applyCommandConfig.PolicyReport || applyCommandConfig.GenerateExceptions || applyCommandConfig.Stdin {
+				removeColor = true
+			}
 			color.Init(removeColor)
 			applyCommandConfig.PolicyPaths = args
-			rc, _, skipInvalidPolicies, responses, err := applyCommandConfig.applyCommandHelper(out)
+			table, err = applyCommandConfig.resolveOutputFlags(cmd, table, detailedResults)
+			if err != nil {
+				return err
+			}
+			if applyCommandConfig.explainJSON() {
+				return applyCommandConfig.explainAsJSON(cmd)
+			}
+			rc, _, skipInvalidPolicies, responses, err := applyCommandConfig.applyCommandHelper(cmd.Context(), out)
 			if err != nil {
 				return err
 			}
@@ -178,33 +198,29 @@ func Command() *cobra.Command {
 						}
 						if rule.RuleType() == engineapi.Mutation {
 							if rule.Status() == engineapi.RuleStatusSkip {
-								fmt.Fprintln(out, "\nskipped mutate policy", response.Policy().GetName(), "->", "resource", resPath)
+								fmt.Fprintln(out, "\n"+color.BoldYellow("skipped mutate policy"), color.Policy("", response.Policy().GetName()), "->", "resource", resPath)
 							} else if rule.Status() == engineapi.RuleStatusError {
-								fmt.Fprintln(out, "\nerror while applying mutate policy", response.Policy().GetName(), "->", "resource", resPath, "\nerror: ", rule.Message())
+								fmt.Fprintln(out, "\n"+color.BoldRed("error while applying mutate policy"), color.Policy("", response.Policy().GetName()), "->", "resource", resPath, "\n"+color.BoldRed("error:")+" ", rule.Message())
 							}
 						}
 						if rule.RuleType() == engineapi.Generation {
 							if rule.Status() == engineapi.RuleStatusError {
-								fmt.Fprintln(out, "\nerror while applying generate policy", response.Policy().GetName(), "->", "resource", resPath, "\nerror:", rule.Message())
+								fmt.Fprintln(out, "\n"+color.BoldRed("error while applying generate policy"), color.Policy("", response.Policy().GetName()), "->", "resource", resPath, "\n"+color.BoldRed("error:"), rule.Message())
 							}
 						}
 					}
 					if len(failedRules) > 0 {
-						auditWarn := false
-						if applyCommandConfig.AuditWarn && response.GetValidationFailureAction().Audit() {
-							auditWarn = true
+						label := color.BoldRed("failed:")
+						if applyCommandConfig.AuditWarn && processor.IsAuditOnlyValidatingPolicy(response.Policy()) {
+							label = color.BoldYellow("warning:")
 						}
-						if auditWarn {
-							fmt.Fprintln(out, "policy", response.Policy().GetName(), "->", "resource", resPath, "failed as audit warning:")
-						} else {
-							fmt.Fprintln(out, "policy", response.Policy().GetName(), "->", "resource", resPath, "failed:")
-						}
+						fmt.Fprintln(out, "policy", color.Policy("", response.Policy().GetName()), "->", "resource", resPath, label)
 						for i, rule := range failedRules {
 							msg := rule.Message()
 							if msg == "" {
 								msg = "validation failed"
 							}
-							fmt.Fprintln(out, i+1, "-", rule.Name(), msg)
+							fmt.Fprintln(out, i+1, "-", color.Rule(rule.Name()), msg)
 						}
 					}
 				}
@@ -223,13 +239,17 @@ func Command() *cobra.Command {
 	cmd.Flags().StringSliceVarP(&applyCommandConfig.TargetResourcePaths, "target-resources", "", []string{}, "Path to a directory containing target resources files for policies that have mutate existing")
 	cmd.Flags().BoolVarP(&applyCommandConfig.Cluster, "cluster", "c", false, "Checks if policies should be applied to cluster in the current context")
 	cmd.Flags().StringVarP(&applyCommandConfig.MutateLogPath, "output", "o", "", "Prints the mutated/generated resources in provided file/directory")
+	cmd.Flags().StringVar(&applyCommandConfig.OutputDir, "output-dir", "", "Directory for mutated/generated resources")
+	cmd.Flags().StringVar(&applyCommandConfig.OutputFile, "output-file", "", "File for mutated/generated resources")
+	_ = cmd.Flags().MarkDeprecated("output", "use --output-dir or --output-file instead; -o/--output will select the output format in a future release")
+	cmd.MarkFlagsMutuallyExclusive("output", "output-dir", "output-file")
 	// currently `set` flag supports variable for single policy applied on single resource
 	cmd.Flags().StringVarP(&applyCommandConfig.UserInfoPath, "userinfo", "u", "", "Admission Info including Roles, Cluster Roles and Subjects")
 	cmd.Flags().StringSliceVarP(&applyCommandConfig.Variables, "set", "s", nil, "Variables that are required")
 	cmd.Flags().StringVarP(&applyCommandConfig.ValuesFile, "values-file", "f", "", "File containing values for policy variables")
 	cmd.Flags().StringVarP(&applyCommandConfig.ContextPath, "context-file", "", "", "File containing context data for CEL policies")
 	cmd.Flags().BoolVarP(&applyCommandConfig.PolicyReport, "policy-report", "p", false, "Generates policy report when passed (default policyviolation)")
-	cmd.Flags().StringVarP(&applyCommandConfig.OutputFormat, "output-format", "", "yaml", "Specifies the policy report format (json or yaml). Default: yaml.")
+	cmd.Flags().StringVarP(&applyCommandConfig.OutputFormat, "output-format", "", "yaml", "Output format: json or yaml for policy reports/exceptions, json for --explain, or table for evaluation results")
 	cmd.Flags().StringVarP(&applyCommandConfig.Namespace, "namespace", "n", "", "Optional Policy parameter passed with cluster flag")
 	cmd.Flags().BoolVarP(&applyCommandConfig.Stdin, "stdin", "i", false, "Optional mutate policy parameter to pipe directly through to kubectl")
 	cmd.Flags().BoolVar(&applyCommandConfig.RegistryAccess, "registry", false, "If set to true, access the image registry using local docker credentials to populate external data")
@@ -238,7 +258,8 @@ func Command() *cobra.Command {
 	cmd.Flags().StringVarP(&applyCommandConfig.GitBranch, "git-branch", "b", "", "test git repository branch")
 	cmd.Flags().StringVar(&applyCommandConfig.GitUsername, "username", "", "Username for connecting to git repository")
 	cmd.Flags().StringVar(&applyCommandConfig.GitPassword, "password", "", "Password for connecting to git repository")
-	cmd.Flags().BoolVar(&applyCommandConfig.AuditWarn, "audit-warn", false, "If set to true, will flag audit policies as warnings instead of failures")
+	cmd.Flags().BoolVar(&applyCommandConfig.Explain, "explain", false, "Print how each ValidatingPolicy, MutatingPolicy, GeneratingPolicy, ImageValidatingPolicy and DeletingPolicy reached its result: whether it applied, its match conditions, variables, the images it checked, and its validations, the mutations it ran, the generate entries it ran or its delete conditions. The trace prints the values the expressions read, including resource fields and variables; values that may come from a Secret are shown as (redacted), but treat the output as sensitive. With --output-format json, the traces and the summary are written as one JSON document (a trace.kyverno.io/v1alpha1 DecisionList), and everything else apply prints goes to standard error; if apply stops on an error, the document holds the decisions made before it and the error")
+	cmd.Flags().BoolVar(&applyCommandConfig.AuditWarn, "audit-warn", false, "Treat audit-only ValidatingPolicy and ImageValidatingPolicy violations as warnings (counted as warn; by default exit 0)")
 	cmd.Flags().IntVar(&applyCommandConfig.warnExitCode, "warn-exit-code", 0, "Set the exit code for warnings; if failures or errors are found, will exit 1")
 	cmd.Flags().BoolVar(&applyCommandConfig.warnNoPassed, "warn-no-pass", false, "Specify if warning exit code should be raised if no objects satisfied a policy; can be used together with --warn-exit-code flag")
 	cmd.Flags().BoolVar(&applyCommandConfig.warningsAsErrors, "warnings-as-errors", false, "Treat deprecation warnings as errors")
@@ -266,18 +287,13 @@ func Command() *cobra.Command {
 	return cmd
 }
 
-func (c *ApplyCommandConfig) applyCommandHelper(out io.Writer) (*processor.ResultCounts, []*unstructured.Unstructured, SkippedInvalidPolicies, []engineapi.EngineResponse, error) {
+// applyCommandHelper coordinates loading, validating, and applying policies and resources,
+// returning aggregated result counts, parsed resources, skipped policies, and engine responses.
+func (c *ApplyCommandConfig) applyCommandHelper(ctx context.Context, out io.Writer) (*processor.ResultCounts, []*unstructured.Unstructured, SkippedInvalidPolicies, []engineapi.EngineResponse, error) {
 	var skippedInvalidPolicies SkippedInvalidPolicies
 	c.deprecationWarnings = nil
 	err := c.checkArguments()
 	if err != nil {
-		return nil, nil, skippedInvalidPolicies, nil, err
-	}
-	mutateLogPathIsDir, err := c.getMutateLogPathIsDir()
-	if err != nil {
-		return nil, nil, skippedInvalidPolicies, nil, err
-	}
-	if err := c.cleanPreviousContent(mutateLogPathIsDir); err != nil {
 		return nil, nil, skippedInvalidPolicies, nil, err
 	}
 	crdProcessor := data.NewCRDProcessor(nil)
@@ -301,17 +317,14 @@ func (c *ApplyCommandConfig) applyCommandHelper(out io.Writer) (*processor.Resul
 	}
 	var store store.Store
 
-	kpols, polexs, celpolexs, vaps, vapBindings, maps, mapBindings, vps, ivps, gps, dps, cps, mps, envoyPols, httpPols, err := c.loadPolicies(out)
+	celpolexs, vaps, vapBindings, maps, mapBindings, vps, ivps, gps, dps, mps, envoyPols, httpPols, err := c.loadPolicies(ctx, out)
 	if err != nil {
 		return nil, nil, skippedInvalidPolicies, nil, err
 	}
 	if err := c.failOnDeprecationWarnings(); err != nil {
 		return nil, nil, skippedInvalidPolicies, nil, err
 	}
-	genericPolicies := make([]engineapi.GenericPolicy, 0, len(kpols)+len(vaps)+len(vps)+len(ivps)+len(gps)+len(dps)+len(cps))
-	for _, pol := range kpols {
-		genericPolicies = append(genericPolicies, engineapi.NewKyvernoPolicy(pol))
-	}
+	genericPolicies := make([]engineapi.GenericPolicy, 0, len(vaps)+len(vps)+len(ivps)+len(gps)+len(dps))
 	for _, pol := range vaps {
 		genericPolicies = append(genericPolicies, engineapi.NewValidatingAdmissionPolicy(&pol))
 	}
@@ -329,9 +342,6 @@ func (c *ApplyCommandConfig) applyCommandHelper(out io.Writer) (*processor.Resul
 	}
 	for i := range dps {
 		genericPolicies = append(genericPolicies, engineapi.NewDeletingPolicyFromLike(dps[i]))
-	}
-	for i := range cps {
-		genericPolicies = append(genericPolicies, engineapi.NewCleanupPolicyFromInterface(cps[i]))
 	}
 	for i := range mps {
 		genericPolicies = append(genericPolicies, engineapi.NewMutatingPolicyFromLike(mps[i]))
@@ -367,6 +377,7 @@ func (c *ApplyCommandConfig) applyCommandHelper(out io.Writer) (*processor.Resul
 	if err != nil {
 		return nil, nil, skippedInvalidPolicies, nil, err
 	}
+	c.recordGlobalContextEntryDeprecationWarnings(out, gctxEntries)
 
 	if !c.Cluster && (len(resources)+len(targetResources)+len(parameterResources)) > 0 {
 		dClient, err = createFakeClientFromResources(resources, targetResources, parameterResources)
@@ -384,11 +395,13 @@ func (c *ApplyCommandConfig) applyCommandHelper(out io.Writer) (*processor.Resul
 		}
 	}
 
-	var exceptions []*kyvernov2.PolicyException
 	var celExceptions []*policiesv1beta1.PolicyException
+	// `kyverno apply` always hard-blocks legacy kyverno.io policy kinds -- no escape hatch, see #17485.
 	if c.exceptionsWithinResources || c.inlineExceptions {
-		results := exception.SelectFrom(resources)
-		exceptions = results.Exceptions
+		results, err := exception.SelectFrom(resources)
+		if err != nil {
+			return nil, nil, skippedInvalidPolicies, nil, fmt.Errorf("Error: failed to load exceptions (%s)", err)
+		}
 		celExceptions = results.CELExceptions
 	} else {
 		results, err := exception.Load(c.Exception...)
@@ -401,7 +414,6 @@ func (c *ApplyCommandConfig) applyCommandHelper(out io.Writer) (*processor.Resul
 				fmt.Fprintln(out, msg)
 				c.deprecationWarnings = append(c.deprecationWarnings, msg)
 			}
-			exceptions = results.Exceptions
 			celExceptions = results.CELExceptions
 		}
 	}
@@ -410,27 +422,21 @@ func (c *ApplyCommandConfig) applyCommandHelper(out io.Writer) (*processor.Resul
 	}
 
 	if c.exceptionsWithinPolicies {
-		exceptions = append(exceptions, polexs...)
 		celExceptions = append(celExceptions, celpolexs...)
 	}
 
 	if !c.Stdin && !c.PolicyReport && !c.GenerateExceptions {
 		var policyRulesCount int
-		for _, policy := range kpols {
-			policyRulesCount += len(autogen.Default.ComputeRules(policy, ""))
-		}
 		policyRulesCount += len(vaps)
 		policyRulesCount += len(vps)
 		policyRulesCount += len(ivps)
 		policyRulesCount += len(maps)
 		policyRulesCount += len(gps)
 		policyRulesCount += len(dps)
-		policyRulesCount += len(cps)
 		policyRulesCount += len(mps)
 		policyRulesCount += len(envoyPols)
 		policyRulesCount += len(httpPols)
-		exceptionsCount := len(exceptions)
-		exceptionsCount += len(celExceptions)
+		exceptionsCount := len(celExceptions)
 		resourceCount := len(resources) + len(jsonPayloads)
 		if exceptionsCount > 0 {
 			fmt.Fprintf(out, "\nApplying %d policy rule(s) to %d resource(s) with %d exception(s)...\n", policyRulesCount, resourceCount, exceptionsCount)
@@ -455,11 +461,20 @@ func (c *ApplyCommandConfig) applyCommandHelper(out io.Writer) (*processor.Resul
 		httpRequests = append(httpRequests, request)
 	}
 
+	// Create output files only after loading inputs to avoid truncating existing files on load errors.
+	mutateLogPathIsDir, err := c.getMutateLogPathIsDir()
+	if err != nil {
+		return nil, nil, skippedInvalidPolicies, nil, err
+	}
+	if err := c.cleanPreviousContent(mutateLogPathIsDir); err != nil {
+		return nil, nil, skippedInvalidPolicies, nil, err
+	}
+
+	nsResolver := processor.GetNamespaceResolver(variables, dClient, c.Cluster)
 	rc, resources1, responses1, err := c.applyPolicies(
 		out,
 		&store,
 		variables,
-		kpols,
 		vaps,
 		vapBindings,
 		vps,
@@ -470,37 +485,32 @@ func (c *ApplyCommandConfig) applyCommandHelper(out io.Writer) (*processor.Resul
 		resources,
 		parameterResources,
 		jsonPayloads,
-		exceptions,
 		celExceptions,
 		&skippedInvalidPolicies,
 		dClient,
 		userInfo,
 		mutateLogPathIsDir,
+		nsResolver,
 	)
 	if err != nil {
 		return rc, resources1, skippedInvalidPolicies, responses1, err
 	}
-	responses4, err := c.applyImageValidatingPolicies(ivps, jsonPayloads, resources1, celExceptions, variables.Namespace, userInfo, rc, dClient, variables.GlobalOperation())
+	responses4, err := c.applyImageValidatingPolicies(out, ivps, jsonPayloads, resources1, celExceptions, nsResolver, userInfo, rc, dClient, variables.GlobalOperation())
 	if err != nil {
 		return rc, resources1, skippedInvalidPolicies, responses4, err
 	}
 
-	responses5, err := c.applyDeletingPolicies(dps, resources1, celExceptions, variables.Namespace, rc, dClient, "resource")
+	responses5, err := c.applyDeletingPolicies(out, dps, resources1, celExceptions, nsResolver, rc, dClient, "resource")
 	if err != nil {
 		return rc, resources1, skippedInvalidPolicies, responses4, err
 	}
 
-	responses6, err := c.applyDeletingPolicies(dps, jsonPayloads, celExceptions, variables.Namespace, rc, dClient, "json")
+	responses6, err := c.applyDeletingPolicies(out, dps, jsonPayloads, celExceptions, nsResolver, rc, dClient, "json")
 	if err != nil {
 		return rc, resources1, skippedInvalidPolicies, responses4, err
 	}
 
-	responses7, err := c.applyCleanupPolicies(cps, resources1, variables.Namespace, rc, dClient, "resource")
-	if err != nil {
-		return rc, resources1, skippedInvalidPolicies, responses7, err
-	}
-
-	authzProcessor := processor.NewAuthzProcessor(rc, dClient, httpPols, envoyPols)
+	authzProcessor := processor.NewAuthzProcessor(rc, dClient, httpPols, envoyPols, c.AuditWarn)
 
 	httpResponses, err := authzProcessor.ApplyHTTPPolicies(httpRequests)
 	if err != nil {
@@ -517,13 +527,23 @@ func (c *ApplyCommandConfig) applyCommandHelper(out io.Writer) (*processor.Resul
 	responses = append(responses, responses4...)
 	responses = append(responses, responses5...)
 	responses = append(responses, responses6...)
-	responses = append(responses, responses7...)
 	responses = append(responses, httpResponses...)
 	responses = append(responses, envoyResponses...)
 	return rc, resources1, skippedInvalidPolicies, responses, nil
 }
 
 func (c *ApplyCommandConfig) getMutateLogPathIsDir() (bool, error) {
+	if c.OutputDir != "" || c.OutputFile != "" {
+		isDir := c.OutputDir != ""
+		c.MutateLogPath = c.OutputFile
+		if isDir {
+			c.MutateLogPath = c.OutputDir
+		}
+		if info, err := os.Stat(c.MutateLogPath); err == nil && info.IsDir() != isDir {
+			return false, fmt.Errorf("output destination %q has the wrong type", c.MutateLogPath)
+		}
+		return isDir, createFileOrFolder(c.MutateLogPath, isDir)
+	}
 	mutateLogPathIsDir, err := checkMutateLogPath(c.MutateLogPath)
 	if err != nil {
 		return false, fmt.Errorf("failed to create file/folder (%w)", err)
@@ -535,7 +555,6 @@ func (c *ApplyCommandConfig) applyPolicies(
 	out io.Writer,
 	store *store.Store,
 	vars *variables.Variables,
-	policies []kyvernov1.PolicyInterface,
 	vaps []admissionregistrationv1.ValidatingAdmissionPolicy,
 	vapBindings []admissionregistrationv1.ValidatingAdmissionPolicyBinding,
 	vpols []policiesv1beta1.ValidatingPolicyLike,
@@ -546,46 +565,134 @@ func (c *ApplyCommandConfig) applyPolicies(
 	resources []*unstructured.Unstructured,
 	parameterResources []*unstructured.Unstructured,
 	jsonPayloads []*unstructured.Unstructured,
-	exceptions []*kyvernov2.PolicyException,
 	celExceptions []*policiesv1beta1.PolicyException,
 	skipInvalidPolicies *SkippedInvalidPolicies,
 	dClient dclient.Interface,
 	userInfo *kyvernov2.RequestInfo,
 	mutateLogPathIsDir bool,
+	nsResolver celengine.NamespaceResolver,
 ) (*processor.ResultCounts, []*unstructured.Unstructured, []engineapi.EngineResponse, error) {
 	if vars != nil {
 		vars.SetInStore(store)
 	}
 	var rc processor.ResultCounts
-	// validate policies
-	validPolicies := make([]kyvernov1.PolicyInterface, 0, len(policies))
-	for _, pol := range policies {
-		// TODO we should return this info to the caller
-		sa := config.KyvernoUserName(config.KyvernoServiceAccountName())
-		_, err := policyvalidation.Validate(pol, nil, nil, true, sa, sa)
-		if err != nil {
-			log.Log.Error(err, "policy validation error")
-			rc.IncrementError(1)
-			if strings.HasPrefix(err.Error(), "variable 'element.name'") {
-				skipInvalidPolicies.invalid = append(skipInvalidPolicies.invalid, PolicyDiagnostic{name: pol.GetName(), reason: err.Error()})
-			} else {
-				skipInvalidPolicies.skipped = append(skipInvalidPolicies.skipped, PolicyDiagnostic{name: pol.GetName(), reason: err.Error()})
-			}
-			continue
-		}
-		validPolicies = append(validPolicies, pol)
-	}
 	var responses []engineapi.EngineResponse
-	namespaceCache := make(map[string]*unstructured.Unstructured)
 
 	params := make([]runtime.Object, len(parameterResources))
 	for i, p := range parameterResources {
 		params[i] = p
 	}
+
+	crdPreloaded := false
+	crdPreloadFailed := false
+	if len(c.CrdPaths) > 0 {
+		crdPreloaded = true
+		for _, crdPath := range c.CrdPaths {
+			if strings.TrimSpace(crdPath) == "" {
+				continue
+			}
+			if err := common.LoadCrdsFromPath(crdPath); err != nil {
+				if !c.ContinueOnFail {
+					return &rc, resources, responses, err
+				}
+				log.Log.V(2).Info(fmt.Sprintf("failed to load CRDs from %s: %v", crdPath, err))
+				rc.IncrementError(1)
+				crdPreloaded = false
+				crdPreloadFailed = true
+				break
+			}
+		}
+	}
+
+	var restMapper meta.RESTMapper
+	var contextProvider libs.Context
+	var vpolProvider vpolengine.Provider
+	var vpolProviderErr error
+	var vpolJSONProvider vpolengine.Provider
+	var vpolJSONProviderErr error
+	var mpolProvider mpolengine.Provider
+	var mpolProviderErr error
+
+	if !crdPreloadFailed && (len(resources) > 0 || len(jsonPayloads) > 0) && (len(vpols) != 0 || len(gpols) != 0 || len(mpols) != 0) {
+		var err error
+		restMapper, err = utils.GetRESTMapper(dClient)
+		if err != nil {
+			if !c.ContinueOnFail {
+				return &rc, resources, responses, err
+			}
+			rc.IncrementError(1)
+		} else {
+			contextProvider, err = processor.NewContextProvider(dClient, restMapper, nil, c.ContextPath, true, !c.Cluster, nil, store.GetHTTPMockIndex())
+			if err != nil {
+				if !c.ContinueOnFail {
+					return &rc, resources, responses, err
+				}
+				rc.IncrementError(1)
+				contextProvider = nil
+			} else {
+				if len(vpols) != 0 {
+					compiler := vpolcompiler.NewCompilerWithTrace(c.Explain)
+					var jsonPolicies []policiesv1beta1.ValidatingPolicyLike
+					var k8sPolicies []policiesv1beta1.ValidatingPolicyLike
+					for i := range vpols {
+						pol := vpols[i]
+						if pol.GetValidatingPolicySpec().EvaluationMode() == policieskyvernoio.EvaluationModeJSON {
+							jsonPolicies = append(jsonPolicies, pol)
+						} else {
+							k8sPolicies = append(k8sPolicies, pol)
+						}
+					}
+					if len(k8sPolicies) > 0 && len(resources) > 0 {
+						vpolProvider, err = vpolengine.NewProvider(compiler, k8sPolicies, celExceptions, celengine.ExceptionScopeAll)
+						if err != nil {
+							if !c.ContinueOnFail {
+								return &rc, resources, responses, err
+							}
+							vpolProvider = nil
+							vpolProviderErr = err
+						}
+					}
+					if len(jsonPolicies) > 0 {
+						vpolJSONProvider, err = vpolengine.NewProvider(compiler, jsonPolicies, celExceptions, celengine.ExceptionScopeAll)
+						if err != nil {
+							if !c.ContinueOnFail {
+								return &rc, resources, responses, err
+							}
+							vpolJSONProvider = nil
+							vpolJSONProviderErr = err
+						}
+					}
+				}
+
+				if len(mpols) != 0 {
+					compiler := mpolcompiler.NewCompilerWithTrace(c.Explain)
+					toCompile := slices.DeleteFunc(slices.Clone(mpols), func(policy policiesv1beta1.MutatingPolicyLike) bool {
+						if policy.GetSpec().EvaluationMode() == policieskyvernoio.EvaluationModeJSON {
+							return len(jsonPayloads) == 0
+						}
+						return len(resources) == 0
+					})
+					mpolProvider, err = mpolengine.NewProvider(compiler, toCompile, celExceptions, contextProvider, celengine.ExceptionScopeAll)
+					if err != nil {
+						if !c.ContinueOnFail {
+							return &rc, resources, responses, err
+						}
+						mpolProvider = nil
+						mpolProviderErr = err
+					}
+				}
+			}
+		}
+	}
+
+	if nsResolver == nil {
+		nsResolver = processor.GetNamespaceResolver(vars, dClient, c.Cluster)
+	}
+
 	for _, resource := range resources {
 		processor := processor.PolicyProcessor{
+			NamespaceResolver:                 nsResolver,
 			Store:                             store,
-			Policies:                          validPolicies,
 			ValidatingAdmissionPolicies:       vaps,
 			ValidatingAdmissionPolicyBindings: vapBindings,
 			ValidatingPolicies:                vpols,
@@ -594,7 +701,6 @@ func (c *ApplyCommandConfig) applyPolicies(
 			MutatingAdmissionPolicies:         maps,
 			MutatingAdmissionPolicyBindings:   mapBindings,
 			Resource:                          *resource,
-			PolicyExceptions:                  exceptions,
 			CELExceptions:                     celExceptions,
 			MutateLogPath:                     c.MutateLogPath,
 			MutateLogPathIsDir:                mutateLogPathIsDir,
@@ -610,10 +716,20 @@ func (c *ApplyCommandConfig) applyPolicies(
 			Cluster:                           c.Cluster,
 			Client:                            dClient,
 			AuditWarn:                         c.AuditWarn,
+			Explain:                           c.Explain,
+			TraceSink:                         c.traceSink(),
 			Subresources:                      vars.Subresources(),
 			Out:                               out,
 			CrdPaths:                          c.CrdPaths,
-			NamespaceCache:                    namespaceCache,
+			CrdPreloaded:                      crdPreloaded,
+			RESTMapper:                        restMapper,
+			ContextProvider:                   contextProvider,
+			VpolProvider:                      vpolProvider,
+			VpolProviderErr:                   vpolProviderErr,
+			VpolJSONProvider:                  vpolJSONProvider,
+			VpolJSONProviderErr:               vpolJSONProviderErr,
+			MpolProvider:                      mpolProvider,
+			MpolProviderErr:                   mpolProviderErr,
 		}
 		ers, err := processor.ApplyPoliciesOnResource()
 		if err != nil {
@@ -627,8 +743,8 @@ func (c *ApplyCommandConfig) applyPolicies(
 	}
 	for _, resource := range jsonPayloads {
 		processor := processor.PolicyProcessor{
+			NamespaceResolver:                 nsResolver,
 			Store:                             store,
-			Policies:                          validPolicies,
 			ValidatingAdmissionPolicies:       vaps,
 			ValidatingAdmissionPolicyBindings: vapBindings,
 			ValidatingPolicies:                vpols,
@@ -636,7 +752,6 @@ func (c *ApplyCommandConfig) applyPolicies(
 			MutatingAdmissionPolicies:         maps,
 			MutatingAdmissionPolicyBindings:   mapBindings,
 			JsonPayload:                       *resource,
-			PolicyExceptions:                  exceptions,
 			CELExceptions:                     celExceptions,
 			MutateLogPath:                     c.MutateLogPath,
 			MutateLogPathIsDir:                mutateLogPathIsDir,
@@ -651,10 +766,20 @@ func (c *ApplyCommandConfig) applyPolicies(
 			Cluster:                           c.Cluster,
 			Client:                            dClient,
 			AuditWarn:                         c.AuditWarn,
+			Explain:                           c.Explain,
+			TraceSink:                         c.traceSink(),
 			Subresources:                      vars.Subresources(),
 			Out:                               out,
 			CrdPaths:                          c.CrdPaths,
-			NamespaceCache:                    namespaceCache,
+			CrdPreloaded:                      crdPreloaded,
+			RESTMapper:                        restMapper,
+			ContextProvider:                   contextProvider,
+			VpolProvider:                      vpolProvider,
+			VpolProviderErr:                   vpolProviderErr,
+			VpolJSONProvider:                  vpolJSONProvider,
+			VpolJSONProviderErr:               vpolJSONProviderErr,
+			MpolProvider:                      mpolProvider,
+			MpolProviderErr:                   mpolProviderErr,
 		}
 		ers, err := processor.ApplyPoliciesOnResource()
 		if err != nil {
@@ -665,16 +790,15 @@ func (c *ApplyCommandConfig) applyPolicies(
 			return &rc, resources, responses, fmt.Errorf("failed to apply policies on resource %s (%w)", resource.GetName(), err)
 		}
 		responses = append(responses, ers...)
-	}
-	for _, policy := range validPolicies {
-		if policy.GetNamespace() == "" && policy.GetKind() == "Policy" {
-			log.Log.V(3).Info(fmt.Sprintf("Policy %s has no namespace detected. Ensure that namespaced policies are correctly loaded.", policy.GetNamespace()))
-		}
+		*resource = processor.JsonPayload
 	}
 	return &rc, resources, responses, nil
 }
 
+// applyImageValidatingPolicies evaluates image validating policies against target resources,
+// updating result counts and returning engine responses.
 func (c *ApplyCommandConfig) applyImageValidatingPolicies(
+	out io.Writer,
 	ivps []policiesv1beta1.ImageValidatingPolicyLike,
 	jsonPayloads []*unstructured.Unstructured,
 	resources []*unstructured.Unstructured,
@@ -688,10 +812,6 @@ func (c *ApplyCommandConfig) applyImageValidatingPolicies(
 	if len(ivps) == 0 {
 		return nil, nil
 	}
-	provider, err := ivpolengine.NewProvider(ivps, celExceptions)
-	if err != nil {
-		return nil, err
-	}
 
 	var lister corev1listers.SecretLister
 	if dclient != nil {
@@ -702,19 +822,12 @@ func (c *ApplyCommandConfig) applyImageValidatingPolicies(
 		// This informer will automatically die at the end of this function and thats ok,
 		// we don't care about it past applying image validating policies anyways
 		defer close(stopCh)
+		secretsInformer := informerFactory.Core().V1().Secrets()
 		informerFactory.Start(stopCh)
 		informerFactory.WaitForCacheSync(stopCh)
 
-		lister = informerFactory.Core().V1().Secrets().Lister()
+		lister = secretsInformer.Lister()
 	}
-	engine := ivpolengine.NewEngine(
-		provider,
-		namespaceProvider,
-		matching.NewMatcher(),
-		lister,
-		imageverifycache.DisabledImageVerifyCache(),
-		config.NewDefaultConfiguration(false),
-	)
 
 	restMapper, err := utils.GetRESTMapper(dclient)
 	if err != nil {
@@ -722,8 +835,30 @@ func (c *ApplyCommandConfig) applyImageValidatingPolicies(
 	}
 	contextProvider, err := processor.NewContextProvider(dclient, restMapper, nil, c.ContextPath, c.RegistryAccess, !c.Cluster, nil, nil)
 	if err != nil {
+		if !c.ContinueOnFail {
+			return nil, err
+		}
+		log.Log.V(2).Info(fmt.Sprintf("failed to initialize context for image validating policies: %v", err))
+		if rc != nil {
+			rc.IncrementError(1)
+		}
+		return nil, nil
+	}
+
+	// Compilation captures the CLI library defaults, so initialize them first.
+	provider, err := ivpolengine.NewProvider(eval.NewCompilerWithTrace(lister, c.Explain), ivps, celExceptions, celengine.ExceptionScopeAll)
+	if err != nil {
 		return nil, err
 	}
+
+	engine := ivpolengine.NewEngine(
+		provider,
+		namespaceProvider,
+		matching.NewMatcher(),
+		lister,
+		nil,
+		config.NewDefaultConfiguration(false),
+	)
 
 	responses := make([]engineapi.EngineResponse, 0)
 	for _, resource := range resources {
@@ -759,7 +894,7 @@ func (c *ApplyCommandConfig) applyImageValidatingPolicies(
 		engineResponse, err := engine.HandleValidating(context.TODO(), request, nil)
 		if err != nil {
 			if c.ContinueOnFail {
-				fmt.Printf("failed to apply image validating policies on resource %s (%v)\n", resource.GetName(), err)
+				fmt.Fprintf(out, "failed to apply image validating policies on resource %s (%v)\n", resource.GetName(), err)
 				continue
 			}
 			return responses, fmt.Errorf("failed to apply image validating policies on resource %s (%w)", resource.GetName(), err)
@@ -770,9 +905,15 @@ func (c *ApplyCommandConfig) applyImageValidatingPolicies(
 		}
 
 		for _, r := range engineResponse.Policies {
+			c.printTrace(out, r.Trace)
+			if r.Result.Name() == "" {
+				// a traced policy that did not apply, or that a match condition skipped: it is only
+				// returned for its trace and has no result, like the untraced run, which omits it
+				continue
+			}
 			resp.PolicyResponse.Rules = []engineapi.RuleResponse{r.Result}
 			resp = resp.WithPolicy(engineapi.NewImageValidatingPolicyFromLike(r.Policy))
-			rc.AddValidatingPolicyResponse(resp)
+			rc.AddValidatingPolicyResponse(c.AuditWarn, resp)
 			responses = append(responses, resp)
 		}
 	}
@@ -787,10 +928,16 @@ func (c *ApplyCommandConfig) applyImageValidatingPolicies(
 	}
 
 	for _, json := range jsonPayloads {
-		result, err := eval.Evaluate(context.TODO(), ivpols, json.Object, nil, nil, lister)
+		result, err := eval.EvaluateWithTrace(context.TODO(), ivpols, json.Object, nil, nil, lister, c.Explain)
+		// before the error is handled, so a policy that errored still shows how far it got
+		for _, name := range slices.Sorted(maps.Keys(result)) {
+			if rslt := result[name]; rslt != nil {
+				c.printTrace(out, rslt.Trace)
+			}
+		}
 		if err != nil {
 			if c.ContinueOnFail {
-				fmt.Printf("failed to apply image validating policies on JSON payload: %v\n", err)
+				fmt.Fprintf(out, "failed to apply image validating policies on JSON payload: %v\n", err)
 				continue
 			}
 			return responses, fmt.Errorf("failed to apply image validating policies on JSON payload: %w", err)
@@ -800,6 +947,10 @@ func (c *ApplyCommandConfig) applyImageValidatingPolicies(
 			PolicyResponse: engineapi.PolicyResponse{},
 		}
 		for p, rslt := range result {
+			if rslt == nil || rslt.Skipped {
+				// a match condition excluded the payload, so there is nothing to report
+				continue
+			}
 			if rslt.Error != nil {
 				resp.PolicyResponse.Rules = []engineapi.RuleResponse{
 					*engineapi.RuleError("evaluation", engineapi.ImageVerify, "failed to evaluate policy for JSON", rslt.Error, nil),
@@ -814,14 +965,76 @@ func (c *ApplyCommandConfig) applyImageValidatingPolicies(
 				}
 			}
 			resp = resp.WithPolicy(engineapi.NewImageValidatingPolicyFromLike(pMap[p]))
-			rc.AddValidatingPolicyResponse(resp)
+			rc.AddValidatingPolicyResponse(c.AuditWarn, resp)
 			responses = append(responses, resp)
 		}
 	}
 	return responses, nil
 }
 
+// explainJSON reports whether the traces are written as one JSON document, with --explain
+// --output-format json.
+func (c *ApplyCommandConfig) explainJSON() bool {
+	return c.Explain && c.OutputFormat == "json"
+}
+
+// traceSink returns what the policy processor hands each decision trace to instead of printing
+// it: printTrace with --explain --output-format json, nothing otherwise.
+func (c *ApplyCommandConfig) traceSink() func(*trace.Decision) {
+	if !c.explainJSON() {
+		return nil
+	}
+	return func(d *trace.Decision) { c.printTrace(nil, d) }
+}
+
+// explainAsJSON runs apply with --explain --output-format json. Standard output then carries only
+// the decisions and the summary, as one trace.DecisionList, so that it can be parsed; everything
+// apply prints otherwise, its warnings, the mutated and generated resources and why it exits,
+// goes to standard error instead. When apply stops on an error, the list still holds the
+// decisions made before it, and the error, rather than standard output being left empty; the
+// command fails with the error as it does without --output-format json. Arguments that cannot
+// be used together are rejected before anything is written, as they are without it.
+func (c *ApplyCommandConfig) explainAsJSON(cmd *cobra.Command) error {
+	if err := c.checkArguments(); err != nil {
+		return err
+	}
+	// the decisions of an earlier run of the same command are not this run's
+	c.decisions = nil
+	stderr := cmd.ErrOrStderr()
+	rc, _, skipInvalidPolicies, _, err := c.applyCommandHelper(cmd.Context(), stderr)
+	if err != nil {
+		if printErr := printDecisions(cmd.OutOrStdout(), c.decisions, rc, err); printErr != nil {
+			return printErr
+		}
+		return err
+	}
+	cmd.SilenceErrors = true
+	printSkippedAndInvalidPolicies(stderr, skipInvalidPolicies)
+	if err := printDecisions(cmd.OutOrStdout(), c.decisions, rc, nil); err != nil {
+		return err
+	}
+	return exit(stderr, rc, c.warnExitCode, c.warnNoPassed)
+}
+
+// printTrace prints one decision trace, or with --output-format json keeps it for printDecisions.
+// It does nothing unless --explain is set and the policy was traced, so it is safe to call for
+// every response.
+func (c *ApplyCommandConfig) printTrace(out io.Writer, d *trace.Decision) {
+	if !c.Explain || d == nil {
+		return
+	}
+	if c.explainJSON() {
+		c.decisions = append(c.decisions, d)
+		return
+	}
+	trace.Render(out, d)
+	fmt.Fprintln(out)
+}
+
+// applyDeletingPolicies evaluates deleting policies against target resources,
+// updating result counts and returning engine responses.
 func (c *ApplyCommandConfig) applyDeletingPolicies(
+	out io.Writer,
 	dps []policiesv1beta1.DeletingPolicyLike,
 	resources []*unstructured.Unstructured,
 	celExceptions []*policiesv1beta1.PolicyException,
@@ -830,9 +1043,8 @@ func (c *ApplyCommandConfig) applyDeletingPolicies(
 	dclient dclient.Interface,
 	payloadType string,
 ) ([]engineapi.EngineResponse, error) {
-	provider, err := dpolengine.NewProvider(dpolcompiler.NewCompiler(), dps, celExceptions)
-	if err != nil {
-		return nil, err
+	if len(dps) == 0 || len(resources) == 0 {
+		return nil, nil
 	}
 
 	restMapper, err := utils.GetRESTMapper(dclient)
@@ -841,6 +1053,19 @@ func (c *ApplyCommandConfig) applyDeletingPolicies(
 	}
 
 	contextProvider, err := processor.NewContextProvider(dclient, restMapper, nil, c.ContextPath, c.RegistryAccess, !c.Cluster, nil, nil)
+	if err != nil {
+		if !c.ContinueOnFail {
+			return nil, err
+		}
+		log.Log.V(2).Info(fmt.Sprintf("failed to initialize context for deleting policies: %v", err))
+		if rc != nil {
+			rc.IncrementError(1)
+		}
+		return nil, nil
+	}
+
+	// Compilation captures the CLI library defaults, so initialize them first.
+	provider, err := dpolengine.NewProvider(dpolcompiler.NewCompilerWithTrace(c.Explain), dps, celExceptions, celengine.ExceptionScopeAll)
 	if err != nil {
 		return nil, err
 	}
@@ -861,6 +1086,9 @@ func (c *ApplyCommandConfig) applyDeletingPolicies(
 			}
 			policyName := dpol.Policy.GetName()
 			resp, err := engine.Handle(context.TODO(), dpol, *resource)
+			// before the error and not-matched branches below, so their traces are printed too;
+			// Trace is only ever set when the policy was compiled with --explain
+			c.printTrace(out, resp.Trace)
 			if err != nil {
 				response := engineapi.NewEngineResponse(*resource, genericPolicy, nil)
 				response = response.WithPolicyResponse(engineapi.PolicyResponse{Rules: []engineapi.RuleResponse{
@@ -868,10 +1096,10 @@ func (c *ApplyCommandConfig) applyDeletingPolicies(
 				}})
 
 				responses = append(responses, response)
-				rc.AddValidatingPolicyResponse(response)
+				rc.AddValidatingPolicyResponse(c.AuditWarn, response)
 
 				if c.ContinueOnFail {
-					fmt.Printf("failed to apply deleting policies on %s: %v\n", payloadType, err)
+					fmt.Fprintf(out, "failed to apply deleting policies on %s: %v\n", payloadType, err)
 					continue
 				}
 				return responses, fmt.Errorf("failed to apply deleting policies on %s: %w", payloadType, err)
@@ -898,162 +1126,7 @@ func (c *ApplyCommandConfig) applyDeletingPolicies(
 
 			responses = append(responses, response)
 
-			rc.AddValidatingPolicyResponse(response)
-		}
-	}
-
-	return responses, nil
-}
-
-func (c *ApplyCommandConfig) applyCleanupPolicies(
-	cps []kyvernov2.CleanupPolicyInterface,
-	resources []*unstructured.Unstructured,
-	namespaceProvider func(string) *corev1.Namespace,
-	rc *processor.ResultCounts,
-	dclient dclient.Interface,
-	payloadType string,
-) ([]engineapi.EngineResponse, error) {
-	if len(cps) == 0 || len(resources) == 0 {
-		return nil, nil
-	}
-
-	// Use a basic configuration for JMESPath and image info loading.
-	// Cleanup policies are destructive-intent selectors, so we only evaluate and report.
-	cfg := config.NewDefaultConfiguration(false)
-	jp := jmespath.New(cfg)
-	ctxFactory := factories.DefaultContextLoaderFactory(nil)
-
-	responses := make([]engineapi.EngineResponse, 0, len(cps)*len(resources))
-
-	for _, cp := range cps {
-		policyName := cp.GetName()
-		spec := cp.GetSpec()
-		if spec == nil {
-			// Treat missing spec as an evaluation error for each candidate resource.
-			for _, resource := range resources {
-				response := engineapi.NewEngineResponse(*resource, engineapi.NewCleanupPolicyFromInterface(cp), nil)
-				response = response.WithPolicyResponse(engineapi.PolicyResponse{
-					Rules: []engineapi.RuleResponse{
-						*engineapi.NewRuleResponse(policyName, engineapi.Deletion, "cleanup policy has no spec", engineapi.RuleStatusError, nil),
-					},
-				})
-				rc.AddValidatingPolicyResponse(response)
-				responses = append(responses, response)
-			}
-			continue
-		}
-
-		// Prepare an engine context and load policy context entries once.
-		// The condition evaluation will update the target resource and namespace for each candidate.
-		engineCtx := enginecontext.NewContext(jp)
-		ctxLoader := ctxFactory(nil, kyvernov1.Rule{})
-		if err := ctxLoader.Load(context.TODO(), jp, dclient, nil, spec.Context, engineCtx); err != nil {
-			for _, resource := range resources {
-				response := engineapi.NewEngineResponse(*resource, engineapi.NewCleanupPolicyFromInterface(cp), nil)
-				response = response.WithPolicyResponse(engineapi.PolicyResponse{
-					Rules: []engineapi.RuleResponse{
-						*engineapi.NewRuleResponse(policyName, engineapi.Deletion, err.Error(), engineapi.RuleStatusError, nil),
-					},
-				})
-				rc.AddValidatingPolicyResponse(response)
-				responses = append(responses, response)
-			}
-			if c.ContinueOnFail {
-				continue
-			}
-			return responses, err
-		}
-
-		engineCtx.Checkpoint()
-
-		for _, resource := range resources {
-			// Default to "not matched" unless all match/exclude checks pass and (if present) conditions evaluate to true.
-			status := engineapi.RuleStatusFail
-			message := fmt.Sprintf("%s did not match", payloadType)
-			wouldDelete := false
-
-			// 1) Namespace scope check (namespaced vs cluster-scoped)
-			if err := matchutils.CheckNamespace(cp.GetNamespace(), *resource); err == nil {
-				// 2) Resolve namespace labels for selector evaluation
-				var namespaceLabels map[string]string
-				if resource.GetNamespace() != "" && namespaceProvider != nil {
-					if nsObj := namespaceProvider(resource.GetNamespace()); nsObj != nil {
-						namespaceLabels = nsObj.GetLabels()
-					}
-				}
-
-				// 3) MatchResources check (nil error => match)
-				if err := matchutils.CheckMatchesResources(
-					*resource,
-					spec.MatchResources,
-					namespaceLabels,
-					kyvernov2.RequestInfo{},
-					resource.GroupVersionKind(),
-					"",
-				); err == nil {
-					// 4) ExcludeResources check (nil error => exclude matches => not deleted)
-					excluded := false
-					if spec.ExcludeResources != nil {
-						if err := matchutils.CheckMatchesResources(
-							*resource,
-							*spec.ExcludeResources,
-							namespaceLabels,
-							kyvernov2.RequestInfo{},
-							resource.GroupVersionKind(),
-							"",
-						); err == nil {
-							excluded = true
-						}
-					}
-
-					if !excluded {
-						// 5) Conditions evaluation (nil conditions => match => pass)
-						if spec.Conditions == nil {
-							wouldDelete = true
-						} else {
-							// Update context for this specific candidate.
-							engineCtx.Reset()
-							if resource.Object == nil {
-								status = engineapi.RuleStatusError
-								message = "resource object is nil"
-							} else if err := engineCtx.SetTargetResource(resource.Object); err != nil {
-								status = engineapi.RuleStatusError
-								message = err.Error()
-							} else if err := engineCtx.AddNamespace(resource.GetNamespace()); err != nil {
-								status = engineapi.RuleStatusError
-								message = err.Error()
-							} else if err := engineCtx.AddImageInfos(resource, cfg); err != nil {
-								status = engineapi.RuleStatusError
-								message = err.Error()
-							} else {
-								passed, err := conditions.CheckAnyAllConditions(log.Log, engineCtx, *spec.Conditions)
-								if err != nil {
-									status = engineapi.RuleStatusError
-									message = err.Error()
-								} else {
-									wouldDelete = passed
-								}
-							}
-						}
-					}
-				}
-			}
-
-			if status != engineapi.RuleStatusError {
-				if wouldDelete {
-					status = engineapi.RuleStatusPass
-					message = fmt.Sprintf("%s matched", payloadType)
-				}
-			}
-
-			response := engineapi.NewEngineResponse(*resource, engineapi.NewCleanupPolicyFromInterface(cp), nil)
-			response = response.WithPolicyResponse(engineapi.PolicyResponse{
-				Rules: []engineapi.RuleResponse{
-					*engineapi.NewRuleResponse(policyName, engineapi.Deletion, message, status, nil),
-				},
-			})
-			rc.AddValidatingPolicyResponse(response)
-			responses = append(responses, response)
+			rc.AddValidatingPolicyResponse(c.AuditWarn, response)
 		}
 	}
 
@@ -1081,15 +1154,17 @@ func (c *ApplyCommandConfig) loadResources(out io.Writer, paths []string, polici
 				return nil, nil, fmt.Errorf("failed to load JSON payload (%w)", err)
 			}
 
-			jsonPayloads = append(jsonPayloads, &unstructured.Unstructured{Object: payload.(map[string]interface{})})
+			object, ok := payload.(map[string]interface{})
+			if !ok {
+				return nil, nil, fmt.Errorf("JSON payload %s must be a top-level object", path)
+			}
+			jsonPayloads = append(jsonPayloads, &unstructured.Unstructured{Object: object})
 		}
 	}
 	return resources, jsonPayloads, nil
 }
 
-func (c *ApplyCommandConfig) loadPolicies(out io.Writer) (
-	[]kyvernov1.PolicyInterface,
-	[]*kyvernov2.PolicyException,
+func (c *ApplyCommandConfig) loadPolicies(ctx context.Context, out io.Writer) (
 	[]*policiesv1beta1.PolicyException,
 	[]admissionregistrationv1.ValidatingAdmissionPolicy,
 	[]admissionregistrationv1.ValidatingAdmissionPolicyBinding,
@@ -1099,15 +1174,12 @@ func (c *ApplyCommandConfig) loadPolicies(out io.Writer) (
 	[]policiesv1beta1.ImageValidatingPolicyLike,
 	[]policiesv1beta1.GeneratingPolicyLike,
 	[]policiesv1beta1.DeletingPolicyLike,
-	[]kyvernov2.CleanupPolicyInterface,
 	[]policiesv1beta1.MutatingPolicyLike,
 	[]*policiesv1beta1.ValidatingPolicy, // Envoy policies
 	[]*policiesv1beta1.ValidatingPolicy, // HTTP policies
 	error,
 ) {
 	// load policies
-	var policies []kyvernov1.PolicyInterface
-	var exceptions []*kyvernov2.PolicyException
 	var celExceptions []*policiesv1beta1.PolicyException
 	var vaps []admissionregistrationv1.ValidatingAdmissionPolicy
 	var vapBindings []admissionregistrationv1.ValidatingAdmissionPolicyBinding
@@ -1117,21 +1189,28 @@ func (c *ApplyCommandConfig) loadPolicies(out io.Writer) (
 	var ivps []policiesv1beta1.ImageValidatingPolicyLike
 	var gps []policiesv1beta1.GeneratingPolicyLike
 	var dps []policiesv1beta1.DeletingPolicyLike
-	var cps []kyvernov2.CleanupPolicyInterface
 	var mps []policiesv1beta1.MutatingPolicyLike
 	var envoyPols []*policiesv1beta1.ValidatingPolicy
 	var httpPols []*policiesv1beta1.ValidatingPolicy
 	for _, path := range c.PolicyPaths {
+		if source.IsOCI(path) {
+			tmpDir, cleanup, err := pull.ToTempDir(ctx, source.StripOCIPrefix(path), pull.NewKeychain())
+			if err != nil {
+				return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("failed to pull OCI bundle (%w)", err)
+			}
+			defer cleanup()
+			path = tmpDir
+		}
 		isGit := source.IsGit(path)
 		if isGit {
 			gitSourceURL, err := url.Parse(path)
 			if err != nil {
-				return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("failed to load policies (%w)", err)
+				return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("failed to load policies (%w)", err)
 			}
 			pathElems := strings.Split(gitSourceURL.Path[1:], "/")
 			if len(pathElems) <= 1 {
 				err := fmt.Errorf("invalid URL path %s - expected https://<any_git_source_domain>/:owner/:repository/:branch (without --git-branch flag) OR https://<any_git_source_domain>/:owner/:repository/:directory (with --git-branch flag)", gitSourceURL.Path)
-				return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("failed to parse URL (%w)", err)
+				return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("failed to parse URL (%w)", err)
 			}
 			gitSourceURL.Path = strings.Join([]string{pathElems[0], pathElems[1]}, "/")
 			repoURL := gitSourceURL.String()
@@ -1144,11 +1223,11 @@ func (c *ApplyCommandConfig) loadPolicies(out io.Writer) (
 			}
 			if _, err := c.cloneRepo(repoURL, fs, c.GitBranch, *auth); err != nil {
 				log.Log.V(3).Info(fmt.Sprintf("failed to clone repository  %v as it is not valid", repoURL), "error", err)
-				return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("failed to clone repository (%w)", err)
+				return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("failed to clone repository (%w)", err)
 			}
 			policyYamls, err := gitutils.ListYamls(fs, gitPathToYamls)
 			if err != nil {
-				return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("failed to list YAMLs in repository (%w)", err)
+				return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("failed to list YAMLs in repository (%w)", err)
 			}
 			for _, policyYaml := range policyYamls {
 				loaderResults, err := policy.Load(fs, "", policyYaml)
@@ -1158,21 +1237,21 @@ func (c *ApplyCommandConfig) loadPolicies(out io.Writer) (
 					}
 				}
 				if err != nil {
+					if pkgdeprecations.IsLegacyPolicyBlockError(err) {
+						return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
+					}
 					continue
 				}
 				c.recordPolicyWarnings(out, loaderResults.Warnings)
-				policies = append(policies, loaderResults.Policies...)
 				vaps = append(vaps, loaderResults.VAPs...)
 				vapBindings = append(vapBindings, loaderResults.VAPBindings...)
 				vps = append(vps, loaderResults.ValidatingPolicies...)
 				maps = append(maps, loaderResults.MAPs...)
 				mapBindings = append(mapBindings, loaderResults.MAPBindings...)
 				ivps = append(ivps, loaderResults.ImageValidatingPolicies...)
-				exceptions = append(exceptions, loaderResults.PolicyExceptions...)
 				celExceptions = append(celExceptions, loaderResults.PolicyCelExceptions...)
 				gps = append(gps, loaderResults.GeneratingPolicies...)
 				dps = append(dps, loaderResults.DeletingPolicies...)
-				cps = append(cps, loaderResults.CleanupPolicies...)
 				mps = append(mps, loaderResults.MutatingPolicies...)
 				envoyPols = append(envoyPols, loaderResults.EnvoyPolicies...)
 				httpPols = append(httpPols, loaderResults.HTTPPolicies...)
@@ -1184,40 +1263,56 @@ func (c *ApplyCommandConfig) loadPolicies(out io.Writer) (
 					log.Log.Error(err.Error, "Non-fatal parsing error for single document")
 				}
 			}
+			if err != nil && pkgdeprecations.IsLegacyPolicyBlockError(err) {
+				return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
+			}
 			if err != nil {
 				log.Log.V(3).Info("skipping invalid YAML file", "path", path, "error", err)
 			} else {
 				c.recordPolicyWarnings(out, loaderResults.Warnings)
-				policies = append(policies, loaderResults.Policies...)
 				vaps = append(vaps, loaderResults.VAPs...)
 				vapBindings = append(vapBindings, loaderResults.VAPBindings...)
 				vps = append(vps, loaderResults.ValidatingPolicies...)
 				maps = append(maps, loaderResults.MAPs...)
 				mapBindings = append(mapBindings, loaderResults.MAPBindings...)
 				ivps = append(ivps, loaderResults.ImageValidatingPolicies...)
-				exceptions = append(exceptions, loaderResults.PolicyExceptions...)
 				celExceptions = append(celExceptions, loaderResults.PolicyCelExceptions...)
 				gps = append(gps, loaderResults.GeneratingPolicies...)
 				dps = append(dps, loaderResults.DeletingPolicies...)
-				cps = append(cps, loaderResults.CleanupPolicies...)
 				mps = append(mps, loaderResults.MutatingPolicies...)
 				envoyPols = append(envoyPols, loaderResults.EnvoyPolicies...)
 				httpPols = append(httpPols, loaderResults.HTTPPolicies...)
 			}
 		}
-		for _, policy := range policies {
-			if policy.GetNamespace() == "" && policy.GetKind() == "Policy" {
-				log.Log.V(3).Info(fmt.Sprintf("Namespace is empty for a namespaced Policy %s. This might cause incorrect report generation.", policy.GetName()))
-			}
-		}
 	}
-	return policies, exceptions, celExceptions, vaps, vapBindings, maps, mapBindings, vps, ivps, gps, dps, cps, mps, envoyPols, httpPols, nil
+	return celExceptions, vaps, vapBindings, maps, mapBindings, vps, ivps, gps, dps, mps, envoyPols, httpPols, nil
 }
 
 func (c *ApplyCommandConfig) recordPolicyWarnings(out io.Writer, warnings []policy.LoaderWarning) {
 	for _, warning := range warnings {
 		msg := fmt.Sprintf("Warning: %s: %s", warning.Path, warning.Warning)
 		fmt.Fprintln(out, msg)
+		c.deprecationWarnings = append(c.deprecationWarnings, msg)
+	}
+}
+
+// recordGlobalContextEntryDeprecationWarnings warns, once per GlobalContextEntry, about any
+// projection still using jmesPath, routed through the same deprecationWarnings accumulator as
+// every other CLI deprecation warning so --warnings-as-errors picks it up for free.
+func (c *ApplyCommandConfig) recordGlobalContextEntryDeprecationWarnings(out io.Writer, gctxEntries []*kyvernov2.GlobalContextEntry) {
+	for _, gce := range gctxEntries {
+		var jmesPathFields []string
+		path := field.NewPath("spec", "projections")
+		for i, p := range gce.Spec.Projections {
+			if p.JMESPath != "" {
+				jmesPathFields = append(jmesPathFields, path.Index(i).Child("jmesPath").String())
+			}
+		}
+		if len(jmesPathFields) == 0 {
+			continue
+		}
+		msg := fmt.Sprintf("GlobalContextEntry %q: %s", gce.Name, pkgdeprecations.BuildProjectionWarning(jmesPathFields).Message)
+		fmt.Fprintln(out, "Warning: "+msg)
 		c.deprecationWarnings = append(c.deprecationWarnings, msg)
 	}
 }
@@ -1298,6 +1393,30 @@ func hasStdinPath(paths []string) bool {
 	return false
 }
 
+// checkExplainCompatible rejects --explain alongside the flags whose stdout is meant for another
+// program (a policy report or generated exceptions to parse, or a mutated resource to pipe into
+// kubectl). The trace is human-readable text written to the same stdout, so mixing the two would
+// leave that output unparseable. These are the same modes that already suppress the
+// "Applying N policy rule(s)" banner.
+func (c *ApplyCommandConfig) checkExplainCompatible() error {
+	if !c.Explain {
+		return nil
+	}
+	for _, f := range []struct {
+		set  bool
+		name string
+	}{
+		{c.PolicyReport, "--policy-report"},
+		{c.GenerateExceptions, "--generate-exceptions"},
+		{c.Stdin, "--stdin"},
+	} {
+		if f.set {
+			return fmt.Errorf("--explain cannot be used with %s: %s output must stay machine-readable, and the trace would be mixed into it", f.name, f.name)
+		}
+	}
+	return nil
+}
+
 func (c *ApplyCommandConfig) checkArguments() error {
 	if c.ValuesFile != "" && c.Variables != nil {
 		return fmt.Errorf("pass the values either using set flag or values_file flag")
@@ -1307,6 +1426,9 @@ func (c *ApplyCommandConfig) checkArguments() error {
 	}
 	if hasStdinPath(c.PolicyPaths) && hasStdinPath(c.ResourcePaths) {
 		return fmt.Errorf("a stdin pipe can be used for either policies or resources, not both")
+	}
+	if err := c.checkExplainCompatible(); err != nil {
+		return err
 	}
 	if len(c.ResourcePaths) != 0 && len(c.JSONPaths) != 0 {
 		return fmt.Errorf("both resource and json files can not be used together, use one or the other")
@@ -1335,11 +1457,21 @@ func (w WarnExitCodeError) Error() string {
 	return fmt.Sprintf("exit as warnExitCode is %d", w.ExitCode)
 }
 
+func flattenResources(resources []*unstructured.Unstructured) ([]*unstructured.Unstructured, error) {
+	return resource.FlattenResources(resources)
+}
+
 func createFakeClientFromResources(resources, targetResources, parameterResources []*unstructured.Unstructured) (dclient.Interface, error) {
 	allResources := make([]*unstructured.Unstructured, 0, len(resources)+len(targetResources)+len(parameterResources))
 	allResources = append(allResources, resources...)
 	allResources = append(allResources, targetResources...)
 	allResources = append(allResources, parameterResources...)
+
+	flatResources, err := flattenResources(allResources)
+	if err != nil {
+		return nil, err
+	}
+	allResources = flatResources
 
 	gvrToListKind := make(map[schema.GroupVersionResource]string)
 	// gvrToGVK holds the authoritative GVR→GVK mapping derived directly from
