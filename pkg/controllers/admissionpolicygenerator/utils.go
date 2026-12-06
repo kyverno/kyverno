@@ -4,7 +4,7 @@ import (
 	"fmt"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
-	celengine "github.com/kyverno/kyverno/pkg/cel/engine"
+	"github.com/kyverno/kyverno/pkg/admissionpolicy"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	admissionregistrationv1alpha1 "k8s.io/api/admissionregistration/v1alpha1"
 	admissionregistrationv1beta1 "k8s.io/api/admissionregistration/v1beta1"
@@ -105,21 +105,14 @@ func (c *controller) getMutatingAdmissionPolicyBindingBeta(name string) (*admiss
 // so the enable gate, namespace scoping, expiry, and kind+name matching stay in lockstep
 // with runtime enforcement instead of being reimplemented here.
 func (c *controller) getCELExceptions(policyName, kind, namespace string) ([]policiesv1beta1.PolicyException, error) {
-	if !c.polexEnabled {
-		return nil, nil
-	}
-
-	lister := celengine.NewPolicyExceptionLister(c.celpolexLister, c.exceptionNamespace)
-	polexs, err := lister.ListForPolicy(kind, policyName, namespace)
-	if err != nil {
-		return nil, err
-	}
-
-	var exceptions []policiesv1beta1.PolicyException
-	for _, polex := range polexs {
-		exceptions = append(exceptions, *polex)
-	}
-	return exceptions, nil
+	return admissionpolicy.ListMatchingCELExceptions(
+		c.celpolexLister,
+		c.exceptionNamespace,
+		c.polexEnabled,
+		policyName,
+		kind,
+		namespace,
+	)
 }
 
 func constructBindingName(polName string) string {

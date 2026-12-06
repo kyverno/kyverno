@@ -105,3 +105,102 @@ func TestReconcileResourceWebhooksRecordsPolicyStateAfterWrite(t *testing.T) {
 		}
 	}
 }
+
+func TestReconcileResourceWebhooksClearsRemovedPolicyState(t *testing.T) {
+	t.Parallel()
+	match := &admissionregistrationv1.MatchResources{ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+		RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+			Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+			Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods"}},
+		},
+	}}}
+
+	for _, kind := range []struct {
+		name     string
+		mutating bool
+		resource string
+		key      string
+	}{
+		{
+			name:     "validating",
+			resource: "validatingwebhookconfigurations",
+			key:      BuildRecorderKey(ValidatingPolicyType, "vpol", ""),
+		},
+		{
+			name:     "mutating",
+			mutating: true,
+			resource: "mutatingwebhookconfigurations",
+			key:      BuildRecorderKey(MutatingPolicyType, "mpol", ""),
+		},
+	} {
+		t.Run(kind.name, func(t *testing.T) {
+			t.Parallel()
+			vpol := &policiesv1beta1.ValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "vpol"},
+				Spec:       policiesv1beta1.ValidatingPolicySpec{MatchConstraints: match},
+			}
+			mpol := &policiesv1beta1.MutatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "mpol"},
+				Spec:       policiesv1beta1.MutatingPolicySpec{MatchConstraints: match},
+			}
+
+			client := fake.NewSimpleClientset()
+			webhooks := newTestIndexer(t)
+			c := newResourceWebhookTestController(t, client, webhooks, []any{vpol}, []any{mpol})
+			reconcile := c.reconcileResourceValidatingWebhookConfiguration
+			if kind.mutating {
+				reconcile = c.reconcileResourceMutatingWebhookConfiguration
+			}
+
+			require.NoError(t, reconcile(t.Context()))
+			ready, ok := c.stateRecorder.Ready(kind.key)
+			require.True(t, ok)
+			require.True(t, ready)
+
+			// Mark the policy Status.Generated=true so reconciling the webhook configuration drops it.
+			generatedVPol := vpol.DeepCopy()
+			generatedVPol.Status.Generated = true
+			generatedMPol := mpol.DeepCopy()
+			generatedMPol.Status.Generated = true
+
+			var stored runtime.Object
+			if kind.mutating {
+				cfg, err := client.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(t.Context(), config.MutatingWebhookConfigurationName, metav1.GetOptions{})
+				require.NoError(t, err)
+				stored = cfg.DeepCopy()
+			} else {
+				cfg, err := client.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(t.Context(), config.ValidatingWebhookConfigurationName, metav1.GetOptions{})
+				require.NoError(t, err)
+				stored = cfg.DeepCopy()
+			}
+
+			client2 := fake.NewSimpleClientset(stored.DeepCopyObject())
+			webhooks2 := newTestIndexer(t, stored.DeepCopyObject())
+			c2 := newResourceWebhookTestController(t, client2, webhooks2, []any{generatedVPol}, []any{generatedMPol})
+			c2.stateRecorder = c.stateRecorder
+			reconcile2 := c2.reconcileResourceValidatingWebhookConfiguration
+			if kind.mutating {
+				reconcile2 = c2.reconcileResourceMutatingWebhookConfiguration
+			}
+
+			// If the removal update fails, the ready entry must remain intact until a retry succeeds.
+			failing := true
+			client2.PrependReactor("update", kind.resource, func(clienttesting.Action) (bool, runtime.Object, error) {
+				if failing {
+					return true, nil, errors.New("removal write failed")
+				}
+				return false, nil, nil
+			})
+			require.Error(t, reconcile2(t.Context()))
+			readyFailed, okFailed := c2.stateRecorder.Ready(kind.key)
+			require.True(t, okFailed)
+			require.True(t, readyFailed, "recorder must retain ready entry when webhook removal write fails")
+
+			failing = false
+			require.NoError(t, reconcile2(t.Context()))
+			readyAfter, okAfter := c2.stateRecorder.Ready(kind.key)
+			require.False(t, okAfter)
+			require.False(t, readyAfter, "recorder must delete entry once webhook removal write succeeds")
+		})
+	}
+}

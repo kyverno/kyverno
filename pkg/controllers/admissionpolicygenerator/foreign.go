@@ -3,6 +3,7 @@ package admissionpolicygenerator
 import (
 	"context"
 
+	"github.com/kyverno/kyverno/pkg/admissionpolicy"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -49,13 +50,13 @@ func deleteIfGenerated[T metav1.Object](ctx context.Context, name string, owner 
 
 // deleteGeneratedVAP deletes the ValidatingAdmissionPolicy and binding generated for a ValidatingPolicy.
 func (c *controller) deleteGeneratedVAP(ctx context.Context, policyName string, owner types.UID) error {
-	vapName := "vpol-" + policyName
+	vapName := admissionpolicy.GeneratedValidatingAdmissionPolicyName(policyName)
 	if err := deleteIfGenerated(ctx, vapName, owner, c.getValidatingAdmissionPolicy, func(ctx context.Context, name string, opts metav1.DeleteOptions) error {
 		return c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies().Delete(ctx, name, opts)
 	}); err != nil {
 		return err
 	}
-	return deleteIfGenerated(ctx, constructBindingName(vapName), owner, c.getValidatingAdmissionPolicyBinding, func(ctx context.Context, name string, opts metav1.DeleteOptions) error {
+	return deleteIfGenerated(ctx, admissionpolicy.GeneratedValidatingAdmissionPolicyBindingName(policyName), owner, c.getValidatingAdmissionPolicyBinding, func(ctx context.Context, name string, opts metav1.DeleteOptions) error {
 		return c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, name, opts)
 	})
 }

@@ -6,6 +6,7 @@ import (
 
 	"github.com/go-logr/logr"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	"github.com/kyverno/kyverno/pkg/admissionpolicy"
 	"github.com/kyverno/kyverno/pkg/auth/checker"
 	versionedfake "github.com/kyverno/kyverno/pkg/client/clientset/versioned/fake"
 	policiesv1beta1listers "github.com/kyverno/kyverno/pkg/client/listers/policies.kyverno.io/v1beta1"
@@ -252,9 +253,10 @@ func TestReconcile_ValidatingPolicy_PerPolicyVAPGeneration(t *testing.T) {
 // (e.g. cluster does not support the VAP API), reconcile does not retry or fail.
 func TestReconcile_ValidatingPolicy_VAPListersUnavailable(t *testing.T) {
 	tests := []struct {
-		name          string
-		vapGenEnabled bool
-		wantMessage   string
+		name             string
+		vapGenEnabled    bool
+		initialGenerated bool
+		wantMessage      string
 	}{{
 		name:          "VAP generation disabled and VAP listers unavailable",
 		vapGenEnabled: false,
@@ -262,6 +264,11 @@ func TestReconcile_ValidatingPolicy_VAPListersUnavailable(t *testing.T) {
 		name:          "VAP generation enabled and VAP listers unavailable",
 		vapGenEnabled: true,
 		wantMessage:   "skip generating ValidatingAdmissionPolicy: requested but no ValidatingAdmissionPolicy API/informers are available.",
+	}, {
+		name:             "VAP generation disabled with stale Generated=true and VAP listers unavailable",
+		vapGenEnabled:    false,
+		initialGenerated: true,
+		wantMessage:      "skip generating ValidatingAdmissionPolicy: requested but no ValidatingAdmissionPolicy API/informers are available.",
 	}}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -272,6 +279,7 @@ func TestReconcile_ValidatingPolicy_VAPListersUnavailable(t *testing.T) {
 			vpol := disallowPrivilegeEscalationVpol(nil)
 			vpol.Spec.AutogenConfiguration.PodControllers.Controllers = []string{}
 			vpol.Spec.AutogenConfiguration.ValidatingAdmissionPolicy.Enabled = ptr.To(tt.vapGenEnabled)
+			vpol.Status.Generated = tt.initialGenerated
 
 			c, _, kyvernoClient := newVAPTestController(t, vpol)
 			c.vapLister = nil
@@ -287,4 +295,207 @@ func TestReconcile_ValidatingPolicy_VAPListersUnavailable(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestHandleVAPGeneration_NoSpuriousUpdateOnServerDefaultedVAP verifies that an unchanged
+// ValidatingPolicy whose generated ValidatingAdmissionPolicy and binding in the informer cache
+// carry API-server defaults (matchPolicy, namespaceSelector, objectSelector, rule scope,
+// failurePolicy) produces zero API Update or UpdateStatus calls on reconciliation.
+func TestHandleVAPGeneration_NoSpuriousUpdateOnServerDefaultedVAP(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	vpol := disallowPrivilegeEscalationVpol(nil)
+	vpol.UID = "vpol-uid-1"
+	vpol.Generation = 3
+	vpol.Spec.AutogenConfiguration.PodControllers.Controllers = []string{}
+	vpol.Status.Generated = true
+	vpol.Status.ConditionStatus.SetReadyByCondition(
+		policiesv1beta1.PolicyConditionTypeWebhookConfigured,
+		metav1.ConditionTrue,
+		admissionpolicy.VAPEnforcedMessage,
+	)
+	vpol.Status.ConditionStatus.Ready = ptr.To(true)
+	vpol.Status.ConditionStatus.Message = admissionpolicy.TypeCheckingWarningsPrefix + "spec.validations[0].expression: sample warning"
+
+	// Simulate the exact object stored by the Kubernetes API server (with all API-server defaults
+	// filled in, while the source ValidatingPolicy leaves matchPolicy, selectors, rule scope, and
+	// failurePolicy nil).
+	serverDefaultedVAP := &admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            admissionpolicy.GeneratedValidatingAdmissionPolicyName(vpol.Name),
+			ResourceVersion: "10",
+			Generation:      1,
+			Labels: map[string]string{
+				"app.kubernetes.io/managed-by": "kyverno",
+			},
+			Annotations: map[string]string{
+				admissionpolicy.AnnotationPolicyGeneration: "3",
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: policiesv1beta1.GroupVersion.String(),
+				Kind:       admissionpolicy.ValidatingPolicyKind,
+				Name:       vpol.Name,
+				UID:        vpol.UID,
+			}},
+		},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
+			FailurePolicy: ptr.To(admissionregistrationv1.Fail),
+			MatchConstraints: &admissionregistrationv1.MatchResources{
+				MatchPolicy:       ptr.To(admissionregistrationv1.Equivalent),
+				NamespaceSelector: &metav1.LabelSelector{},
+				ObjectSelector:    &metav1.LabelSelector{},
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+					RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+						Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+						Rule: admissionregistrationv1.Rule{
+							APIGroups:   []string{""},
+							APIVersions: []string{"v1"},
+							Resources:   []string{"pods"},
+							Scope:       ptr.To(admissionregistrationv1.AllScopes),
+						},
+					},
+				}},
+			},
+			MatchConditions: vpol.Spec.MatchConditions,
+			Validations:     vpol.Spec.Validations,
+		},
+		Status: admissionregistrationv1.ValidatingAdmissionPolicyStatus{
+			ObservedGeneration: 1,
+		},
+	}
+
+	serverDefaultedBinding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            admissionpolicy.GeneratedValidatingAdmissionPolicyBindingName(vpol.Name),
+			ResourceVersion: "10",
+			Labels: map[string]string{
+				"app.kubernetes.io/managed-by": "kyverno",
+			},
+			Annotations: map[string]string{
+				admissionpolicy.AnnotationPolicyGeneration: "3",
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: policiesv1beta1.GroupVersion.String(),
+				Kind:       admissionpolicy.ValidatingPolicyKind,
+				Name:       vpol.Name,
+				UID:        vpol.UID,
+			}},
+		},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+			PolicyName:        admissionpolicy.GeneratedValidatingAdmissionPolicyName(vpol.Name),
+			ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Audit},
+		},
+	}
+
+	c, kubeClient, kyvernoClient := newVAPTestController(t, vpol, serverDefaultedVAP, serverDefaultedBinding)
+	kubeClient.ClearActions()
+	kyvernoClient.ClearActions()
+
+	require.NoError(t, c.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(vpol)))
+
+	for _, action := range kubeClient.Actions() {
+		if action.GetVerb() == "create" || action.GetVerb() == "update" || action.GetVerb() == "delete" {
+			t.Fatalf("unexpected mutating kubeClient action on server-defaulted VAP/binding: %#v", action)
+		}
+	}
+	assert.Empty(t, statusUpdates(kyvernoClient.Actions()), "generator must not issue redundant status updates or clobber policystatus fields")
+
+	stored, err := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.True(t, stored.Status.ConditionStatus.IsReady())
+	assert.Equal(t, vpol.Status.ConditionStatus.Message, stored.Status.ConditionStatus.Message)
+}
+
+// TestHandleVAPGeneration_WritesOnlyGeneratedStatusAndAnnotation verifies the single-owner split:
+// admissionpolicy-generator writes status.generated and the policy-generation annotation on the
+// VAP and binding without mutating WebhookConfigured conditions owned by policystatus.
+func TestHandleVAPGeneration_WritesOnlyGeneratedStatusAndAnnotation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	vpol := disallowPrivilegeEscalationVpol(nil)
+	vpol.Generation = 4
+	vpol.Spec.AutogenConfiguration.PodControllers.Controllers = []string{}
+	vpol.Status.ConditionStatus.Message = "skip generating ValidatingAdmissionPolicy: previous transient message"
+
+	c, kubeClient, kyvernoClient := newVAPTestController(t, vpol)
+	require.NoError(t, c.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(vpol)))
+
+	createdVAP, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(
+		ctx,
+		admissionpolicy.GeneratedValidatingAdmissionPolicyName(vpol.Name),
+		metav1.GetOptions{},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, "4", createdVAP.Annotations[admissionpolicy.AnnotationPolicyGeneration])
+
+	createdBinding, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(
+		ctx,
+		admissionpolicy.GeneratedValidatingAdmissionPolicyBindingName(vpol.Name),
+		metav1.GetOptions{},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, "4", createdBinding.Annotations[admissionpolicy.AnnotationPolicyGeneration])
+
+	updated, err := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.True(t, updated.Status.Generated)
+	assert.Empty(t, updated.Status.ConditionStatus.Message, "stale skip message should be cleared on false->true transition")
+	assert.Empty(t, updated.Status.ConditionStatus.Conditions, "generator must not write WebhookConfigured directly")
+
+	// When generation is later disabled on a policy with a UID, same-named foreign VAP/binding
+	// objects (not owned by this policy UID) must be left untouched.
+	foreignVAP := &admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: admissionpolicy.GeneratedValidatingAdmissionPolicyName(vpol.Name),
+			UID:  "foreign-vap-uid",
+		},
+	}
+	foreignBinding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: admissionpolicy.GeneratedValidatingAdmissionPolicyBindingName(vpol.Name),
+			UID:  "foreign-binding-uid",
+		},
+	}
+	disabledVPol := updated.DeepCopy()
+	disabledVPol.UID = "vpol-uid-owned"
+	disabledVPol.Spec.AutogenConfiguration.ValidatingAdmissionPolicy.Enabled = ptr.To(false)
+	cForeign, kubeForeign, kyvernoForeign := newVAPTestController(t, disabledVPol, foreignVAP, foreignBinding)
+	require.NoError(t, cForeign.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(disabledVPol)))
+
+	_, vapGetErr := kubeForeign.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, foreignVAP.Name, metav1.GetOptions{})
+	assert.NoError(t, vapGetErr, "foreign unowned ValidatingAdmissionPolicy must not be deleted")
+	_, bindGetErr := kubeForeign.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, foreignBinding.Name, metav1.GetOptions{})
+	assert.NoError(t, bindGetErr, "foreign unowned ValidatingAdmissionPolicyBinding must not be deleted")
+	clearedPol, err := kyvernoForeign.PoliciesV1beta1().ValidatingPolicies().Get(ctx, disabledVPol.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.False(t, clearedPol.Status.Generated)
+
+	// Disabling spec.evaluation.admission.enabled while validatingAdmissionPolicy.enabled remains true
+	// must also delete the owned VAP/binding and clear status.generated.
+	admissionOffVPol := updated.DeepCopy()
+	admissionOffVPol.UID = "vpol-uid-adm-off"
+	admissionOffVPol.Spec.EvaluationConfiguration = &policiesv1beta1.EvaluationConfiguration{
+		Admission: &policiesv1beta1.AdmissionConfiguration{Enabled: ptr.To(false)},
+	}
+	ownedVAP := createdVAP.DeepCopy()
+	ownedVAP.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: policiesv1beta1.GroupVersion.String(),
+		Kind:       admissionpolicy.ValidatingPolicyKind,
+		Name:       admissionOffVPol.Name,
+		UID:        admissionOffVPol.UID,
+	}}
+	ownedBinding := createdBinding.DeepCopy()
+	ownedBinding.OwnerReferences = ownedVAP.OwnerReferences
+	cAdmOff, kubeAdmOff, kyvernoAdmOff := newVAPTestController(t, admissionOffVPol, ownedVAP, ownedBinding)
+	require.NoError(t, cAdmOff.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(admissionOffVPol)))
+
+	_, vapErr := kubeAdmOff.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, ownedVAP.Name, metav1.GetOptions{})
+	assert.True(t, apierrors.IsNotFound(vapErr), "owned VAP must be deleted when admission evaluation is disabled")
+	_, bindErr := kubeAdmOff.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, ownedBinding.Name, metav1.GetOptions{})
+	assert.True(t, apierrors.IsNotFound(bindErr), "owned VAPBinding must be deleted when admission evaluation is disabled")
+	admOffPol, err := kyvernoAdmOff.PoliciesV1beta1().ValidatingPolicies().Get(ctx, admissionOffVPol.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.False(t, admOffPol.Status.Generated)
 }

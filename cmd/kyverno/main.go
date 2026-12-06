@@ -26,7 +26,7 @@ import (
 	mpolengine "github.com/kyverno/kyverno/pkg/cel/policies/mpol/engine"
 	vpolcompiler "github.com/kyverno/kyverno/pkg/cel/policies/vpol/compiler"
 	vpolengine "github.com/kyverno/kyverno/pkg/cel/policies/vpol/engine"
-	"github.com/kyverno/kyverno/pkg/client/clientset/versioned"
+	kyvernoclient "github.com/kyverno/kyverno/pkg/client/clientset/versioned"
 	kyvernoinformer "github.com/kyverno/kyverno/pkg/client/informers/externalversions"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/kyverno/kyverno/pkg/config"
@@ -119,7 +119,7 @@ func createrLeaderControllers(
 	tlsInformer corev1informers.SecretInformer,
 	deploymentInformer appsv1informers.DeploymentInformer,
 	kubeClient kubernetes.Interface,
-	kyvernoClient versioned.Interface,
+	kyvernoClient kyvernoclient.Interface,
 	dynamicClient dclient.Interface,
 	certRenewer tls.CertRenewer,
 	runtime runtimeutils.Runtime,
@@ -251,6 +251,16 @@ func createrLeaderControllers(
 		configuration,
 		caSecretName,
 	)
+	vapsRegistered, _ := admissionpolicy.IsValidatingAdmissionPolicyRegistered(kubeClient)
+	mapVersion, mapVersionErr := admissionpolicy.PreferredMutatingAdmissionPolicyVersion(kubeClient)
+	mapsRegistered := mapVersionErr == nil
+	var vapInformer admissionregistrationv1informers.ValidatingAdmissionPolicyInformer
+	var vapBindingInformer admissionregistrationv1informers.ValidatingAdmissionPolicyBindingInformer
+	if vapsRegistered {
+		vapInformer = kubeInformer.Admissionregistration().V1().ValidatingAdmissionPolicies()
+		vapBindingInformer = kubeInformer.Admissionregistration().V1().ValidatingAdmissionPolicyBindings()
+	}
+
 	policyStatusController := policystatuscontroller.NewController(
 		dynamicClient,
 		kyvernoClient,
@@ -262,8 +272,13 @@ func createrLeaderControllers(
 		kyvernoInformer.Policies().V1beta1().NamespacedMutatingPolicies(),
 		kyvernoInformer.Policies().V1beta1().GeneratingPolicies(),
 		kyvernoInformer.Policies().V1beta1().NamespacedGeneratingPolicies(),
+		kyvernoInformer.Policies().V1beta1().PolicyExceptions(),
+		vapInformer,
+		vapBindingInformer,
 		reportsServiceAccountName,
 		stateRecorder,
+		internal.PolicyExceptionEnabled(),
+		internal.ExceptionNamespace(),
 	)
 	leaderControllers = append(leaderControllers, internal.NewController(webhookcontroller.ControllerName, webhookController, webhookcontroller.Workers))
 	leaderControllers = append(leaderControllers, internal.NewController(exceptionWebhookControllerName, exceptionWebhookController, 1))
@@ -271,20 +286,11 @@ func createrLeaderControllers(
 	leaderControllers = append(leaderControllers, internal.NewController(gctxWebhookControllerName, gctxWebhookController, 1))
 	leaderControllers = append(leaderControllers, internal.NewController(policystatuscontroller.ControllerName, policyStatusController, policystatuscontroller.Workers))
 
-	vapsRegistered, _ := admissionpolicy.IsValidatingAdmissionPolicyRegistered(kubeClient)
-	mapVersion, mapVersionErr := admissionpolicy.PreferredMutatingAdmissionPolicyVersion(kubeClient)
-	mapsRegistered := mapVersionErr == nil
 	if vapsRegistered || mapsRegistered {
 		checker := checker.NewSelfChecker(kubeClient.AuthorizationV1().SelfSubjectAccessReviews())
 
-		var vapInformer admissionregistrationv1informers.ValidatingAdmissionPolicyInformer
-		var vapBindingInformer admissionregistrationv1informers.ValidatingAdmissionPolicyBindingInformer
 		var mapV1Informer admissionregistrationv1informers.MutatingAdmissionPolicyInformer
 		var mapBindingV1Informer admissionregistrationv1informers.MutatingAdmissionPolicyBindingInformer
-		if vapsRegistered {
-			vapInformer = kubeInformer.Admissionregistration().V1().ValidatingAdmissionPolicies()
-			vapBindingInformer = kubeInformer.Admissionregistration().V1().ValidatingAdmissionPolicyBindings()
-		}
 
 		var mapBetaInformer admissionregistrationv1beta1informers.MutatingAdmissionPolicyInformer
 		var mapBindingBetaInformer admissionregistrationv1beta1informers.MutatingAdmissionPolicyBindingInformer
@@ -493,7 +499,7 @@ func main() {
 			tlsSecretName,
 			keyAlgorithm,
 		)
-		notifyChan := make(chan string)
+		notifyChan := make(chan string, 1024)
 		stateRecorder := webhookcontroller.NewStateRecorder(notifyChan)
 		eventGenerator := event.NewEventGenerator(
 			setup.EventsClient,
