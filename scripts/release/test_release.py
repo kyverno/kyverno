@@ -1288,14 +1288,21 @@ class RetryAndGates(unittest.TestCase):
                                     f"{name} references removed conformance suite {path}")
 
     def test_reusable_suites_pin_kyverno_code_and_keep_nonrelease_event_sha_default(self):
-        for name in ("tests-conformance.yaml", "tests-k6.yaml"):
+        expected_refs = {
+            "tests-conformance.yaml": "${{ inputs.release-sha || inputs.ref || github.sha }}",
+            "tests-k6.yaml": "${{ inputs.release-sha || github.sha }}",
+        }
+        for name, expected_ref in expected_refs.items():
             workflow = self.workflow(name)
-            self.assertEqual(workflow["on"]["workflow_call"]["inputs"]["release-sha"]["default"], "")
+            inputs = workflow["on"]["workflow_call"]["inputs"]
+            self.assertEqual(inputs["release-sha"]["default"], "")
+            if name == "tests-conformance.yaml":
+                self.assertEqual(inputs["ref"]["default"], "")
             for job in workflow["jobs"].values():
                 for step in job.get("steps", []):
                     if step.get("uses", "").startswith("actions/checkout@") and \
                             step.get("with", {}).get("repository", "") != "kyverno/policies":
-                        self.assertEqual(step["with"]["ref"], "${{ inputs.release-sha || github.sha }}", name)
+                        self.assertEqual(step["with"]["ref"], expected_ref, name)
     def test_prerelease_never_submits_krew(self):
         metadata = release.plan("v1.20.2-rc.3", SHA, MAPPING)
         with patch.object(krew, "check_seal"), patch.object(krew.Path, "read_text",
