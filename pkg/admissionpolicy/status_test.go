@@ -103,7 +103,20 @@ func TestEvaluateValidatingAdmissionPolicyStatus(t *testing.T) {
 			},
 			binding:      validBinding,
 			wantReady:    false,
-			wantCondSub:  "older policy instance",
+			wantCondSub:  "does not belong to current policy instance",
+			wantEmptyMsg: true,
+		},
+		{
+			name:      "unowned VAP when policyUID is set",
+			policyGen: 1,
+			vap: func() *admissionregistrationv1.ValidatingAdmissionPolicy {
+				v := validVAP()
+				v.OwnerReferences = nil
+				return v
+			},
+			binding:      validBinding,
+			wantReady:    false,
+			wantCondSub:  "does not belong to current policy instance",
 			wantEmptyMsg: true,
 		},
 		{
@@ -173,7 +186,20 @@ func TestEvaluateValidatingAdmissionPolicyStatus(t *testing.T) {
 				return b
 			},
 			wantReady:    false,
-			wantCondSub:  "older policy instance",
+			wantCondSub:  "does not belong to current policy instance",
+			wantEmptyMsg: true,
+		},
+		{
+			name:      "unowned VAPBinding when policyUID is set",
+			policyGen: 1,
+			vap:       validVAP,
+			binding: func() *admissionregistrationv1.ValidatingAdmissionPolicyBinding {
+				b := validBinding()
+				b.OwnerReferences = nil
+				return b
+			},
+			wantReady:    false,
+			wantCondSub:  "does not belong to current policy instance",
 			wantEmptyMsg: true,
 		},
 		{

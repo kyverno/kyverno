@@ -135,8 +135,8 @@ func EvaluateValidatingAdmissionPolicyStatus(
 	if vap == nil || vap.DeletionTimestamp != nil {
 		return false, fmt.Sprintf("Generated ValidatingAdmissionPolicy %q is not yet available.", vapName), ""
 	}
-	if hasMismatchedOwnerUID(vap.OwnerReferences, policyName, policyUID) {
-		return false, fmt.Sprintf("Generated ValidatingAdmissionPolicy %q belongs to an older policy instance.", vapName), ""
+	if !hasMatchingOwnerReference(vap.OwnerReferences, policyName, policyUID) {
+		return false, fmt.Sprintf("Generated ValidatingAdmissionPolicy %q does not belong to current policy instance.", vapName), ""
 	}
 	if policyGeneration > 0 {
 		vapGen, ok := parseGenerationAnnotation(vap.Annotations)
@@ -150,8 +150,8 @@ func EvaluateValidatingAdmissionPolicyStatus(
 	if binding == nil || binding.DeletionTimestamp != nil {
 		return false, fmt.Sprintf("Generated ValidatingAdmissionPolicyBinding %q is not yet available.", bindingName), ""
 	}
-	if hasMismatchedOwnerUID(binding.OwnerReferences, policyName, policyUID) {
-		return false, fmt.Sprintf("Generated ValidatingAdmissionPolicyBinding %q belongs to an older policy instance.", bindingName), ""
+	if !hasMatchingOwnerReference(binding.OwnerReferences, policyName, policyUID) {
+		return false, fmt.Sprintf("Generated ValidatingAdmissionPolicyBinding %q does not belong to current policy instance.", bindingName), ""
 	}
 	if binding.Spec.PolicyName != vapName {
 		return false, fmt.Sprintf("Generated ValidatingAdmissionPolicyBinding %q targets policy %q instead of %q.", bindingName, binding.Spec.PolicyName, vapName), ""
@@ -213,12 +213,15 @@ func formatExpressionWarnings(tc *admissionregistrationv1.TypeChecking) string {
 	return strings.Join(parts, "; ")
 }
 
-func hasMismatchedOwnerUID(refs []metav1.OwnerReference, policyName string, policyUID types.UID) bool {
+func hasMatchingOwnerReference(refs []metav1.OwnerReference, policyName string, policyUID types.UID) bool {
 	if policyUID == "" {
-		return false
+		return true
 	}
 	for _, ref := range refs {
-		if ref.Kind == ValidatingPolicyKind && ref.Name == policyName && ref.UID != "" && ref.UID != policyUID {
+		if ref.Kind == ValidatingPolicyKind &&
+			ref.Name == policyName &&
+			ref.UID == policyUID &&
+			(ref.APIVersion == "" || strings.HasPrefix(ref.APIVersion, "policies.kyverno.io/")) {
 			return true
 		}
 	}
