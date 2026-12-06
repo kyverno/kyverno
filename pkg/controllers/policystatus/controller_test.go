@@ -1332,6 +1332,36 @@ func TestReconcile_ValidatingPolicy_GenerationEligibilityAndHandoffs(t *testing.
 		assert.Nil(t, findCondition(updated.Status.ConditionStatus.Conditions, policiesv1beta1.PolicyConditionTypeWebhookConfigured))
 	})
 
+	t.Run("disabling admission while VAP is still generated marks WebhookConfigured=False until VAP is removed", func(t *testing.T) {
+		t.Parallel()
+		vpol := &policiesv1beta1.ValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "require-labels", Generation: 2},
+			Spec: policiesv1beta1.ValidatingPolicySpec{
+				MatchConstraints:     emptyMatchResources,
+				AutogenConfiguration: vapGenAutogenConfig(),
+				EvaluationConfiguration: &policiesv1beta1.EvaluationConfiguration{
+					Admission:  &policiesv1beta1.AdmissionConfiguration{Enabled: boolPtr(false)},
+					Background: &policiesv1beta1.BackgroundConfiguration{Enabled: boolPtr(true)},
+				},
+			},
+			Status: policiesv1beta1.ValidatingPolicyStatus{
+				Generated: true,
+			},
+		}
+
+		c, kyvernoClient := newObservedControllers(t, vpol)
+		key := webhook.BuildRecorderKey(webhook.ValidatingPolicyType, vpol.Name, "")
+		require.NoError(t, c.reconcile(ctx, logr.Discard(), key, "", ""))
+
+		updated, err := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.False(t, updated.Status.ConditionStatus.IsReady(), "must not report ready while generated VAP is still being removed after disabling admission")
+		cond := findCondition(updated.Status.ConditionStatus.Conditions, policiesv1beta1.PolicyConditionTypeWebhookConfigured)
+		require.NotNil(t, cond)
+		assert.Equal(t, metav1.ConditionFalse, cond.Status)
+		assert.Contains(t, cond.Message, "admission evaluation is disabled")
+	})
+
 	t.Run("MutatingPolicy with Generated=true stays ready", func(t *testing.T) {
 		t.Parallel()
 		mpol := &policiesv1beta1.MutatingPolicy{
