@@ -14,6 +14,7 @@ import (
 	"github.com/kyverno/sdk/extensions/cel/libs/resource"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -348,6 +349,19 @@ func Test_WatchedSources_RecordedAndIsolatedAcrossClones(t *testing.T) {
 		ItemRVs:         map[types.UID]string{"uid-existing": "42"},
 	}, got[2])
 
+	// Recreating existing-sec with a new UID during the same evaluation must update existing.UID!
+	require.NoError(t, fakeClient.GetDynamicInterface().Resource(secretGVR).Namespace("source-ns").Delete(context.Background(), "existing-sec", metav1.DeleteOptions{}))
+	recreatedSecret := existingSecret.DeepCopy()
+	recreatedSecret.SetUID("uid-recreated")
+	recreatedSecret.SetResourceVersion("99")
+	_, err = fakeClient.GetDynamicInterface().Resource(secretGVR).Namespace("source-ns").Create(context.Background(), recreatedSecret, metav1.CreateOptions{})
+	require.NoError(t, err)
+	_, err = worker.GetResource("v1", "secrets", "source-ns", "existing-sec")
+	require.NoError(t, err)
+	gotAfterRecreate := tracker.GetWatchedSources()
+	assert.Equal(t, types.UID("uid-recreated"), gotAfterRecreate[1].UID)
+	assert.Equal(t, "99", gotAfterRecreate[1].ResourceVersion)
+
 	// Base context and a subsequent Clone() must remain isolated and default back to opt-in (disabled).
 	assert.Empty(t, base.GetWatchedSources())
 	freshClone := worker.Clone()
@@ -385,6 +399,12 @@ func Test_WatchedSources_RecordedAndIsolatedAcrossClones(t *testing.T) {
 	assert.Equal(t, secretGVR, fakeSources[2].GVR)
 	assert.Equal(t, map[string]string{"sync": "true"}, fakeSources[2].Selector)
 	assert.Equal(t, map[types.UID]string{"uid-existing": "42"}, fakeSources[2].ItemRVs)
+
+	require.NoError(t, fake.AddResource(secretGVR, recreatedSecret))
+	_, err = fake.GetResource("v1", "secrets", "source-ns", "existing-sec")
+	require.NoError(t, err)
+	assert.Equal(t, types.UID("uid-recreated"), fake.GetWatchedSources()[1].UID)
+	assert.Equal(t, "99", fake.GetWatchedSources()[1].ResourceVersion)
 
 	fakeClone := fake.Clone()
 	_, _ = fakeClone.GetResource("v1", "secrets", "source-ns", "existing-sec")
