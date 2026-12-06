@@ -236,8 +236,9 @@ type WatchManager struct {
 	// pendingSourceRequeues holds unsubmitted trigger requeues awaiting backoff retry per policyKey.
 	pendingSourceRequeues map[string][]pendingSourceRequeue
 	requeueRetrying       map[string]bool
-	// pendingCloneDeletes retains failed source-driven downstream clone deletions for backoff retry.
-	pendingCloneDeletes map[pendingCloneDeleteKey]struct{}
+	// pendingCloneDeletes retains failed source-driven downstream clone deletions for backoff retry,
+	// mapping each key to the latest conflict-verified live ResourceVersion (or "" to use cached RV).
+	pendingCloneDeletes map[pendingCloneDeleteKey]string
 	cloneDeleteRetrying bool
 	// refCount tracks the number of policies watching the same downstream GVR.
 	refCount map[schema.GroupVersionResource]int
@@ -2159,9 +2160,11 @@ func (wm *WatchManager) enqueuePendingCloneDeleteLocked(key pendingCloneDeleteKe
 		return
 	}
 	if wm.pendingCloneDeletes == nil {
-		wm.pendingCloneDeletes = map[pendingCloneDeleteKey]struct{}{}
+		wm.pendingCloneDeletes = map[pendingCloneDeleteKey]string{}
 	}
-	wm.pendingCloneDeletes[key] = struct{}{}
+	if _, exists := wm.pendingCloneDeletes[key]; !exists {
+		wm.pendingCloneDeletes[key] = ""
+	}
 	if wm.cloneDeleteRetrying {
 		return
 	}
@@ -2199,7 +2202,8 @@ func (wm *WatchManager) enqueuePendingCloneDeleteLocked(key pendingCloneDeleteKe
 					wm.lock.Unlock()
 					break
 				}
-				if _, stillPending := wm.pendingCloneDeletes[k]; !stillPending {
+				overrideRV, stillPending := wm.pendingCloneDeletes[k]
+				if !stillPending {
 					wm.lock.Unlock()
 					continue
 				}
@@ -2222,7 +2226,10 @@ func (wm *WatchManager) enqueuePendingCloneDeleteLocked(key pendingCloneDeleteKe
 					wm.lock.Unlock()
 					continue
 				}
-				checkedRV := res.Data.GetResourceVersion()
+				checkedRV := overrideRV
+				if checkedRV == "" {
+					checkedRV = res.Data.GetResourceVersion()
+				}
 				resCopy := res
 				resCopy.Data = res.Data.DeepCopy()
 				wm.lock.Unlock()
@@ -2257,12 +2264,8 @@ func (wm *WatchManager) enqueuePendingCloneDeleteLocked(key pendingCloneDeleteKe
 						if liveObj.GetUID() != k.downstreamUID || types.UID(liveObj.GetLabels()[common.GenerateSourceUIDLabel]) != k.sourceUID {
 							// Downstream was refreshed in-place or replaced with a new source UID; discard stale cleanup.
 							delete(wm.pendingCloneDeletes, k)
-						} else if dw := wm.dynamicWatchers[k.gvr]; dw != nil {
-							if cur, ok := dw.metadataCache[k.downstreamUID]; ok && types.UID(cur.Labels[common.GenerateSourceUIDLabel]) == k.sourceUID {
-								cur.Data = liveObj.DeepCopy()
-								cur.Labels = liveObj.GetLabels()
-								dw.metadataCache[k.downstreamUID] = cur
-							}
+						} else if _, stillPending := wm.pendingCloneDeletes[k]; stillPending {
+							wm.pendingCloneDeletes[k] = liveObj.GetResourceVersion()
 						}
 					}
 					wm.lock.Unlock()
