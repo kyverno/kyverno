@@ -74,9 +74,12 @@ shutdown behind the propagation lock. A stopped manager rejects new watcher regi
 Source propagation failures are coalesced per source UID/GVR and retried with backoff and aggregate pacing.
 Retries fetch the live source outside the manager lock, then recheck both retry-entry and watcher identity under
 the propagation lock. A newer source event invalidates the previous retry entry, even when its own write fails.
-Watcher teardown cancels pending timers, and the replay guards reject work for replaced watchers. Timeout
-errors are rate-limited by the worker queue. Later attempts get fresh contexts, reconcile the live UR state,
-and clear the queue's retry count on success.
+Watcher teardown cancels pending timers, and the replay guards reject work for replaced watchers. Reconciliation
+deadline errors remain rate-limited by the worker queue beyond the ordinary error retry limit: a timed-out UR
+can remain Pending without another status event. Later attempts get fresh contexts, reconcile the live UR state,
+and clear the queue's retry count on success. Ordinary watch events start their API deadline after acquiring
+the propagation lock. An explicit-context source event that expires while waiting retains a live-refetch retry;
+cached downstream drift events are never queued as source retries.
 
 ## Trigger resolution prefers live state, but the admission payload isn't fully off-limits
 

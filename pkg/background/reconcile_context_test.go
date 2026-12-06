@@ -209,19 +209,25 @@ func TestWorker_TimeoutThenRetrySucceeds(t *testing.T) {
 			t.Fatal("worker did not finish the queued reconciliation")
 		}
 	}
-	processOne()
-	firstCtx := trigger.observed
-	require.NotNil(t, firstCtx)
-	require.ErrorIs(t, firstCtx.Err(), context.DeadlineExceeded)
-	require.Equal(t, 1, c.queue.NumRequeues(key), "timeout must be rate-limited for retry")
-	require.Zero(t, c.queue.Len(), "failed request must wait for its retry deadline")
-	pending, err := client.KyvernoV2().UpdateRequests(ur.Namespace).Get(context.Background(), ur.Name, metav1.GetOptions{})
-	require.NoError(t, err)
-	require.Equal(t, kyvernov2.Pending, pending.Status.State, "timeout must retain retryable work")
-	awaitQueueDeadline(t, clk, clk.Now().Add(500*time.Millisecond))
+	var firstCtx context.Context
+	for attempt := 0; attempt < maxRetries+2; attempt++ {
+		processOne()
+		if firstCtx == nil {
+			firstCtx = trigger.observed
+		}
+		require.NotNil(t, trigger.observed)
+		require.ErrorIs(t, trigger.observed.Err(), context.DeadlineExceeded)
+		require.Equal(t, attempt+1, c.queue.NumRequeues(key), "timeouts must remain retryable beyond the ordinary error limit")
+		require.Zero(t, c.queue.Len(), "failed request must wait for its retry deadline")
+		pending, err := client.KyvernoV2().UpdateRequests(ur.Namespace).Get(context.Background(), ur.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		require.Equal(t, kyvernov2.Pending, pending.Status.State, "timeout must retain retryable work")
+		delay := min((500*time.Millisecond)<<min(attempt, 6), 30*time.Second)
+		awaitQueueDeadline(t, clk, clk.Now().Add(delay))
+		clk.Step(delay)
+		require.Eventually(t, func() bool { return c.queue.Len() == 1 }, 5*time.Second, time.Millisecond)
+	}
 	trigger.block = false
-	clk.Step(500 * time.Millisecond)
-	require.Eventually(t, func() bool { return c.queue.Len() == 1 }, 5*time.Second, time.Millisecond)
 	processOne()
 	secondCtx := trigger.observed
 	require.NotSame(t, firstCtx, secondCtx)
@@ -229,7 +235,7 @@ func TestWorker_TimeoutThenRetrySucceeds(t *testing.T) {
 	secondDeadline, ok := secondCtx.Deadline()
 	require.True(t, ok)
 	require.True(t, secondDeadline.After(firstDeadline), "retry must receive a fresh reconciliation deadline")
-	_, err = client.KyvernoV2().UpdateRequests(ur.Namespace).Get(context.Background(), ur.Name, metav1.GetOptions{})
+	_, err := client.KyvernoV2().UpdateRequests(ur.Namespace).Get(context.Background(), ur.Name, metav1.GetOptions{})
 	require.True(t, apierrors.IsNotFound(err), "successful retry must delete the completed request")
 	require.Zero(t, c.queue.NumRequeues(key), "successful retry must forget its failure count")
 	require.Zero(t, c.queue.Len())

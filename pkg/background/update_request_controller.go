@@ -2,6 +2,7 @@ package background
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -202,7 +203,9 @@ func (c *controller) handleErr(err error, key interface{}) {
 		return
 	}
 
-	if c.queue.NumRequeues(key) < maxRetries {
+	// A deadline can leave a live UR Pending without a status event to enqueue it
+	// again. Keep that work rate-limited until it succeeds or is deleted.
+	if errors.Is(err, context.DeadlineExceeded) || c.queue.NumRequeues(key) < maxRetries {
 		logger.V(3).Info("retrying update request", "key", key, "error", err.Error())
 		c.queue.AddRateLimited(key)
 		return

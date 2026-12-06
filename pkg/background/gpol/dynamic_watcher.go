@@ -920,9 +920,12 @@ func (wm *WatchManager) handleAdd(obj *unstructured.Unstructured, gvr schema.Gro
 }
 
 func (wm *WatchManager) handleUpdate(obj *unstructured.Unstructured, gvr schema.GroupVersionResource) {
+	wm.lock.Lock()
+	defer wm.lock.Unlock()
+	// Waiting for another source must not consume this event's API budget.
 	ctx, cancel := context.WithTimeout(wm.lifetimeContext(), 30*time.Second)
 	defer cancel()
-	wm.handleUpdateWithContext(ctx, obj, gvr, nil)
+	wm.handleUpdateLocked(ctx, obj, gvr, nil)
 }
 
 // expectedRetry identifies a delayed replay. Validate it under the same lock as
@@ -930,11 +933,22 @@ func (wm *WatchManager) handleUpdate(obj *unstructured.Unstructured, gvr schema.
 func (wm *WatchManager) handleUpdateWithContext(ctx context.Context, obj *unstructured.Unstructured, gvr schema.GroupVersionResource, expectedRetry *sourceSyncRetry) {
 	wm.lock.Lock()
 	defer wm.lock.Unlock()
+	wm.handleUpdateLocked(ctx, obj, gvr, expectedRetry)
+}
 
+// handleUpdateLocked requires wm.lock to cover event identity checks and writes.
+func (wm *WatchManager) handleUpdateLocked(ctx context.Context, obj *unstructured.Unstructured, gvr schema.GroupVersionResource, expectedRetry *sourceSyncRetry) {
 	if ctx.Err() != nil {
-		// A retry may spend its budget waiting for the synchronization lock.
-		// Preserve the work rather than leaving an entry with no timer.
-		if expectedRetry != nil && wm.sourceRetries[sourceSyncKey(obj, gvr)] == expectedRetry && wm.dynamicWatchers[gvr] == expectedRetry.watcher {
+		// Explicit-context callers and retries can expire waiting for the lock.
+		// Retain source work, but never replay downstream drift as a source event.
+		if expectedRetry == nil {
+			if w := wm.dynamicWatchers[gvr]; w != nil {
+				if _, downstream := w.metadataCache[obj.GetUID()]; !downstream {
+					wm.clearSourceSyncRetry(sourceSyncKey(obj, gvr))
+					wm.scheduleSourceSyncRetry(obj, gvr)
+				}
+			}
+		} else if wm.sourceRetries[sourceSyncKey(obj, gvr)] == expectedRetry && wm.dynamicWatchers[gvr] == expectedRetry.watcher {
 			wm.scheduleSourceSyncRetryKey(sourceSyncKey(obj, gvr))
 		}
 		return

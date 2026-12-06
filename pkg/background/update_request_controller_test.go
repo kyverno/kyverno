@@ -320,6 +320,21 @@ func TestHandleErr_NilError(t *testing.T) {
 	assert.Equal(t, 0, c.queue.NumRequeues(key))
 }
 
+func TestHandleErr_DeadlineExceptionKeepsOrdinaryRetryLimit(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	informer := versionedinformers.NewSharedInformerFactory(client, 0).Kyverno().V2().UpdateRequests()
+	c := NewController(client, nil, informer, nil, nil, nil, nil, nil, nil, nil, nil, nil).(*controller)
+	t.Cleanup(c.queue.ShutDown)
+	key := "default/retry-control"
+	for i := 0; i < maxRetries; i++ {
+		c.handleErr(errors.New("ordinary failure"), key)
+	}
+	c.handleErr(fmt.Errorf("API timed out: %w", context.DeadlineExceeded), key)
+	require.Equal(t, maxRetries+1, c.queue.NumRequeues(key), "wrapped deadlines must remain retryable")
+	c.handleErr(errors.New("ordinary failure"), key)
+	require.Zero(t, c.queue.NumRequeues(key), "ordinary failures must retain their existing retry limit")
+}
+
 func TestUpdateUR_SkipsCompletedState(t *testing.T) {
 	c := &controller{
 		queue: newTestQueue(),

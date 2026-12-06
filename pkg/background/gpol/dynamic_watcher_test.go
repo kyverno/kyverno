@@ -3047,27 +3047,57 @@ func TestSyncWatchers_WatchLifetime(t *testing.T) {
 
 type lifecycleSourceClient struct {
 	*MockClient
-	listEntered chan context.Context
+	listEntered    chan context.Context
+	writeEntered   chan context.Context
+	writeOperation string
+	testDone       <-chan struct{}
 }
 
 func (c *lifecycleSourceClient) ListResource(ctx context.Context, apiVersion, kind, namespace string, selector *metav1.LabelSelector) (*unstructured.UnstructuredList, error) {
 	if c.listEntered == nil {
 		return c.MockClient.ListResource(ctx, apiVersion, kind, namespace, selector)
 	}
-	c.listEntered <- ctx
-	<-ctx.Done()
-	return nil, ctx.Err()
+	return nil, c.waitForCancellation(ctx, c.listEntered)
+}
+
+func (c *lifecycleSourceClient) waitForCancellation(ctx context.Context, entered chan context.Context) error {
+	entered <- ctx
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.testDone:
+		return errors.New("test ended before API cancellation")
+	}
+}
+
+func (c *lifecycleSourceClient) UpdateResource(ctx context.Context, apiVersion, kind, namespace string, obj interface{}, dryRun bool, subresources ...string) (*unstructured.Unstructured, error) {
+	if c.writeOperation == "update" {
+		return nil, c.waitForCancellation(ctx, c.writeEntered)
+	}
+	return c.MockClient.UpdateResource(ctx, apiVersion, kind, namespace, obj, dryRun, subresources...)
+}
+
+func (c *lifecycleSourceClient) ApplyResource(ctx context.Context, apiVersion, kind, namespace, name string, obj interface{}, dryRun bool, fieldManager string, subresources ...string) (*unstructured.Unstructured, error) {
+	if c.writeOperation == "apply" {
+		return nil, c.waitForCancellation(ctx, c.writeEntered)
+	}
+	return c.MockClient.ApplyResource(ctx, apiVersion, kind, namespace, name, obj, dryRun, fieldManager, subresources...)
 }
 
 func TestWatchManager_LifecycleCancellation(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		blockLookup  bool
-		explicitStop bool
+		name           string
+		blockLookup    bool
+		explicitStop   bool
+		writeOperation string
 	}{
 		{name: "leader ends during refetch", blockLookup: true},
 		{name: "leader ends during propagation"},
 		{name: "explicit stop during propagation", explicitStop: true},
+		{name: "leader ends during update", writeOperation: "update"},
+		{name: "explicit stop during update", writeOperation: "update", explicitStop: true},
+		{name: "leader ends during apply", writeOperation: "apply"},
+		{name: "explicit stop during apply", writeOperation: "apply", explicitStop: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			connected := make(chan context.Context, 1)
@@ -3087,7 +3117,10 @@ func TestWatchManager_LifecycleCancellation(t *testing.T) {
 				}
 				return source.DeepCopy(), nil
 			}}}
-			if !tc.blockLookup {
+			client.testDone = t.Context().Done()
+			if tc.writeOperation != "" {
+				client.writeOperation, client.writeEntered = tc.writeOperation, entered
+			} else if !tc.blockLookup {
 				client.listEntered = entered
 			}
 			leaderCtx, cancelLeader := context.WithCancel(context.Background())
@@ -3098,8 +3131,9 @@ func TestWatchManager_LifecycleCancellation(t *testing.T) {
 			wm.restMapper = &mockRESTMapper{fn: func(schema.GroupKind, string) (*meta.RESTMapping, error) {
 				return &meta.RESTMapping{Resource: gvr}, nil
 			}}
-			target := makeUnstructured("100", "", "v1", "Secret", "target", "tenant", "target-uid", nil)
-			require.NoError(t, wm.SyncWatchersWithContext(context.Background(), "policy", nil, []*unstructured.Unstructured{target}, false))
+			target := makeUnstructured("100", "", "v1", "Secret", "target", "tenant", "target-uid", map[string]string{common.GenerateSourceUIDLabel: string(source.GetUID())})
+			client.listItems = []unstructured.Unstructured{*target}
+			require.NoError(t, wm.SyncWatchersWithContext(context.Background(), "policy", nil, []*unstructured.Unstructured{target}, tc.writeOperation == "apply"))
 			var watchCtx context.Context
 			select {
 			case watchCtx = <-connected:
@@ -3170,6 +3204,57 @@ func TestHandleUpdate_ExpiredReplayKeepsRetryScheduled(t *testing.T) {
 	defer wm.lock.Unlock()
 	require.Same(t, retry, wm.sourceRetries[key])
 	require.NotNil(t, retry.timer, "a replay that expires while waiting must not lose its pending work")
+}
+
+func TestHandleUpdate_ExpiredFreshSourceRecovers(t *testing.T) {
+	gvr := schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
+	source := makeUnstructured("100", "", "v1", "Secret", "source", "platform", "source-uid", nil)
+	latest := source.DeepCopy()
+	latest.SetAnnotations(map[string]string{"revision": "latest"})
+	target := makeUnstructured("50", "", "v1", "Secret", "target", "tenant", "target-uid", map[string]string{common.GenerateSourceUIDLabel: string(source.GetUID())})
+	updated := make(chan string, 1)
+	client := &MockClient{listItems: []unstructured.Unstructured{*target}, getFn: func(context.Context, string, string, string, string) (*unstructured.Unstructured, error) {
+		return latest.DeepCopy(), nil
+	}, updateFn: func(obj interface{}) {
+		updated <- obj.(*unstructured.Unstructured).GetAnnotations()["revision"]
+	}}
+	wm := &WatchManager{log: logging.WithName("test"), client: client,
+		dynamicWatchers: map[schema.GroupVersionResource]*watcher{gvr: {metadataCache: map[types.UID]Resource{target.GetUID(): {Data: target, Labels: target.GetLabels()}}}},
+		sourceRetries:   map[sourceSyncRetryKey]*sourceSyncRetry{},
+	}
+	t.Cleanup(wm.StopWatchers)
+	wm.lock.Lock()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	t.Cleanup(cancel)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wm.handleUpdateWithContext(ctx, source, gvr, nil)
+	}()
+	<-ctx.Done()
+	wm.lock.Unlock()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expired event handler did not return")
+	}
+	select {
+	case revision := <-updated:
+		require.Equal(t, "latest", revision, "retry must refetch persisted source state without another event")
+	case <-time.After(5 * time.Second):
+		t.Fatal("expired fresh source event was discarded")
+	}
+}
+
+func TestHandleUpdate_ExpiredDownstreamIsNotRetriedAsSource(t *testing.T) {
+	gvr := schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
+	target := makeUnstructured("100", "", "v1", "Secret", "target", "tenant", "target-uid", nil)
+	wm := &WatchManager{dynamicWatchers: map[schema.GroupVersionResource]*watcher{gvr: {metadataCache: map[types.UID]Resource{target.GetUID(): {Data: target}}}}, sourceRetries: map[sourceSyncRetryKey]*sourceSyncRetry{}}
+	t.Cleanup(wm.StopWatchers)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	wm.handleUpdateWithContext(ctx, target, gvr, nil)
+	require.Empty(t, wm.sourceRetries, "a downstream UID must not become a source retry")
 }
 
 func TestTrackSyncFailure_LogsDownstreamIdentity(t *testing.T) {
