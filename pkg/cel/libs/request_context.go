@@ -5,8 +5,8 @@ import (
 	"sync"
 
 	"github.com/google/go-containerregistry/pkg/v1/remote"
-	"github.com/kyverno/sdk/extensions/cel/libs/imagedata"
-	"github.com/kyverno/sdk/extensions/cel/libs/resource"
+	"github.com/kyverno/kyverno/pkg/sdk/extensions/cel/libs/imagedata"
+	"github.com/kyverno/kyverno/pkg/sdk/extensions/cel/libs/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 

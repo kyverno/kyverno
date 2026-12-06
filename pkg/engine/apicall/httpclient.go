@@ -65,7 +65,7 @@ type scopedTokenClient struct {
 
 // NewScopedTokenClient returns a *scopedTokenClient that injects the scoped
 // APICall token into outbound HTTP requests. This concrete type satisfies the
-// ClientInterface expected by github.com/kyverno/sdk/cel/libs/http.NewHTTP.
+// ClientInterface expected by github.com/kyverno/kyverno/pkg/sdk/cel/libs/http.NewHTTP.
 func NewScopedTokenClient() *scopedTokenClient {
 	return &scopedTokenClient{
 		inner: &http.Client{

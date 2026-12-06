@@ -4,8 +4,8 @@ import (
 	"testing"
 
 	"github.com/kyverno/kyverno/pkg/cel/libs"
-	"github.com/kyverno/sdk/extensions/cel/libs/generator"
-	"github.com/kyverno/sdk/extensions/cel/libs/resource"
+	"github.com/kyverno/kyverno/pkg/sdk/extensions/cel/libs/generator"
+	"github.com/kyverno/kyverno/pkg/sdk/extensions/cel/libs/resource"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )

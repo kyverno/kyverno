@@ -9,7 +9,7 @@ import (
 
 	"github.com/go-logr/logr"
 	gcrv1 "github.com/google/go-containerregistry/pkg/v1"
-	"github.com/kyverno/sdk/extensions/imagedataloader"
+	"github.com/kyverno/kyverno/pkg/sdk/extensions/imagedataloader"
 	"github.com/notaryproject/notation-go"
 	notationlog "github.com/notaryproject/notation-go/log"
 	"github.com/pkg/errors"

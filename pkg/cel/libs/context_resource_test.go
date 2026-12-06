@@ -8,7 +8,7 @@ import (
 
 	"github.com/google/cel-go/cel"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
-	"github.com/kyverno/sdk/extensions/cel/libs/resource"
+	"github.com/kyverno/kyverno/pkg/sdk/extensions/cel/libs/resource"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/runtime/schema"

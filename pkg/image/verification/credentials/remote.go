@@ -6,7 +6,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
-	"github.com/kyverno/sdk/extensions/regcreds"
+	"github.com/kyverno/kyverno/pkg/sdk/extensions/regcreds"
 	corev1listers "k8s.io/client-go/listers/core/v1"
 )
 

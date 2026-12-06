@@ -47,6 +47,8 @@ pkg/                  # Core library code
   image/              #   Image signature/attestation verification (cosign + notary verifiers live under
                       #   image/verifiers/{cpol,ivpol}/{cosign,notary}; pkg/cosign and pkg/notary no longer exist)
   sigstoretuf/        #   TUF root/trust management for sigstore, used by pkg/image's cosign verifiers
+  sdk/                #   In-tree port of github.com/kyverno/sdk: generic engine core, CEL extension libs
+                      #   (sdk/extensions/cel/libs/*), image data loader, registry client and credentials
   utils/              #   Shared utilities
 ext/                  # Small standalone utility packages
 charts/               # Helm charts
