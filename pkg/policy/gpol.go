@@ -5,6 +5,8 @@ import (
 	"strings"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	"github.com/kyverno/kyverno/api/kyverno"
+	kyvernov2 "github.com/kyverno/kyverno/api/kyverno/v2"
 	"github.com/kyverno/kyverno/pkg/background/common"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	matchutils "github.com/kyverno/kyverno/pkg/utils/match"
@@ -126,6 +128,28 @@ func (pc *policyController) handleNamespacedGenerateExisting(ngpol *policiesv1be
 	var errs []error
 	for _, batch := range splitUR(ur, generateBatchSize) {
 		if err := pc.submitUR(context.TODO(), batch); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return multierr.Combine(errs...)
+}
+
+func (pc *policyController) requeueGeneratingPolicyTriggers(ctx context.Context, policyKey string, triggers []kyverno.ResourceSpec) error {
+	if len(triggers) == 0 {
+		return nil
+	}
+	ur := newUrMeta()
+	ur.Labels = common.GenerateLabelsSet(policyKey)
+	ur.Spec = kyvernov2.UpdateRequestSpec{
+		Type:   kyvernov2.CELGenerate,
+		Policy: policyKey,
+	}
+	for _, trigger := range triggers {
+		addRuleContext(ur, policyKey, trigger, false, true, false)
+	}
+	var errs []error
+	for _, batch := range splitUR(ur, generateBatchSize) {
+		if err := pc.submitUR(ctx, batch); err != nil {
 			errs = append(errs, err)
 		}
 	}

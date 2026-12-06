@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/kyverno/kyverno/api/kyverno"
@@ -57,6 +59,22 @@ type Context interface {
 	Clone() Context
 }
 
+// WatchedSource describes a cluster resource or collection read via resource.Get or resource.List
+// during a GeneratingPolicy evaluation so WatchManager can watch for missing or recreated sources.
+type WatchedSource struct {
+	GVR       schema.GroupVersionResource
+	Namespace string
+	Name      string
+	Selector  map[string]string
+	Found     bool
+}
+
+// SourceTracker is implemented by Context providers that record resource.Get / resource.List reads.
+type SourceTracker interface {
+	GetWatchedSources() []WatchedSource
+	ClearWatchedSources()
+}
+
 type generateContext struct {
 	policyName         string
 	policyNamespace    string
@@ -75,6 +93,7 @@ type contextProvider struct {
 	imagedata          imagedataloader.Fetcher
 	gctxStore          gctxstore.Store
 	generatedResources []*unstructured.Unstructured
+	watchedSources     []WatchedSource
 	// UID-qualified identities from the current UpdateRequest, isolated per
 	// evaluation. These authorize only matching legacy downstream objects.
 	acknowledgedGeneratedResources map[string]string
@@ -203,9 +222,16 @@ func (cp *contextProvider) ListResourcesContext(ctx context.Context, apiVersion,
 		labelSelector = labels.SelectorFromSet(l)
 	}
 
-	return resourceInteface.List(ctx, metav1.ListOptions{
+	list, err := resourceInteface.List(ctx, metav1.ListOptions{
 		LabelSelector: labelSelector.String(),
 	})
+	cp.recordWatchedSource(WatchedSource{
+		GVR:       groupVersion.WithResource(resource),
+		Namespace: namespace,
+		Selector:  maps.Clone(l),
+		Found:     err == nil && list != nil && len(list.Items) > 0,
+	})
+	return list, err
 }
 
 func (cp *contextProvider) GetResource(apiVersion, resource, namespace, name string) (*unstructured.Unstructured, error) {
@@ -232,7 +258,16 @@ func (cp *contextProvider) GetResourceContext(ctx context.Context, apiVersion, r
 	}
 
 	resourceInteface := cp.getResourceClient(groupVersion, resource, namespace)
-	return resourceInteface.Get(ctx, name, metav1.GetOptions{}, subresources...)
+	res, err := resourceInteface.Get(ctx, name, metav1.GetOptions{}, subresources...)
+	if len(subresources) == 0 {
+		cp.recordWatchedSource(WatchedSource{
+			GVR:       groupVersion.WithResource(resource),
+			Namespace: namespace,
+			Name:      name,
+			Found:     err == nil && res != nil,
+		})
+	}
+	return res, err
 }
 
 func (cp *contextProvider) PostResource(apiVersion, resource, namespace string, data map[string]any) (*unstructured.Unstructured, error) {
@@ -599,6 +634,34 @@ func (cp *contextProvider) ClearGeneratedResources() {
 	cp.generatedResources = make([]*unstructured.Unstructured, 0)
 }
 
+func (cp *contextProvider) recordWatchedSource(src WatchedSource) {
+	for i := range cp.watchedSources {
+		existing := &cp.watchedSources[i]
+		if existing.GVR == src.GVR &&
+			existing.Namespace == src.Namespace &&
+			existing.Name == src.Name &&
+			maps.Equal(existing.Selector, src.Selector) {
+			if src.Found {
+				existing.Found = true
+			}
+			return
+		}
+	}
+	cp.watchedSources = append(cp.watchedSources, src)
+}
+
+func (cp *contextProvider) GetWatchedSources() []WatchedSource {
+	out := slices.Clone(cp.watchedSources)
+	for i := range out {
+		out[i].Selector = maps.Clone(out[i].Selector)
+	}
+	return out
+}
+
+func (cp *contextProvider) ClearWatchedSources() {
+	cp.watchedSources = make([]WatchedSource, 0)
+}
+
 func (cp *contextProvider) getResourceClient(groupVersion schema.GroupVersion, resource string, namespace string) dynamic.ResourceInterface {
 	client := cp.client.GetDynamicInterface().Resource(groupVersion.WithResource(resource))
 	if namespace != "" {
@@ -628,8 +691,9 @@ func (cp *contextProvider) Clone() Context {
 	// Only the copied top-level struct fields and the per-worker generatedResources list are isolated here.
 	clone := *cp
 
-	// generatedResources is per-evaluation state. Ensure each worker starts with a clean slate.
+	// generatedResources and watchedSources are per-evaluation state. Ensure each worker starts with a clean slate.
 	clone.generatedResources = make([]*unstructured.Unstructured, 0)
+	clone.watchedSources = make([]WatchedSource, 0)
 
 	return &clone
 }

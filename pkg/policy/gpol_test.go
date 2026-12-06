@@ -6,6 +6,8 @@ import (
 
 	"github.com/go-logr/logr"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	"github.com/kyverno/kyverno/api/kyverno"
+	kyvernov2 "github.com/kyverno/kyverno/api/kyverno/v2"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -886,4 +888,33 @@ func TestGetGpolTriggers_WildcardAPIGroups(t *testing.T) {
 		}, versionsBySubresource)
 	})
 
+}
+
+func TestRequeueGeneratingPolicyTriggers_SubmitsSynchronizedUR(t *testing.T) {
+	t.Parallel()
+
+	gen := &captureURGenerator{}
+	pc := &policyController{
+		urGenerator: gen,
+		log:         logr.Discard(),
+	}
+
+	triggers := []kyverno.ResourceSpec{
+		{APIVersion: "v1", Kind: "Namespace", Name: "target-ns-1", UID: "uid-1"},
+		{APIVersion: "v1", Kind: "Namespace", Name: "target-ns-2", UID: "uid-2"},
+	}
+	require.NoError(t, pc.requeueGeneratingPolicyTriggers(context.Background(), "clone-secret-pol", triggers))
+	require.Len(t, gen.captured, 1)
+
+	ur := gen.captured[0]
+	assert.Equal(t, kyvernov2.CELGenerate, ur.Spec.Type)
+	assert.Equal(t, "clone-secret-pol", ur.Spec.Policy)
+	require.Len(t, ur.Spec.RuleContext, 2)
+	for i, rc := range ur.Spec.RuleContext {
+		assert.True(t, rc.Synchronize)
+		assert.False(t, rc.CacheRestore)
+		assert.False(t, rc.DeleteDownstream)
+		assert.Equal(t, triggers[i].Name, rc.Trigger.Name)
+		assert.Equal(t, triggers[i].UID, rc.Trigger.UID)
+	}
 }

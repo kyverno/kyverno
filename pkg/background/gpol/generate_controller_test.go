@@ -2,7 +2,9 @@ package gpol
 
 import (
 	"context"
+	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -132,20 +134,31 @@ func (r *recordingEventGen) Add(infos ...event.Info) {
 }
 
 type recordingStatusControl struct {
+	mu      sync.Mutex
 	failed  bool
 	success bool
 	message string
 }
 
 func (r *recordingStatusControl) Failed(_ string, message string, _ []kyverno.ResourceSpec) (*kyvernov2.UpdateRequest, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.failed = true
 	r.message = message
 	return nil, nil
 }
 
 func (r *recordingStatusControl) Success(string, []kyverno.ResourceSpec) (*kyvernov2.UpdateRequest, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.success = true
 	return nil, nil
+}
+
+func (r *recordingStatusControl) isFailed() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.failed
 }
 
 func (r *recordingStatusControl) Skip(string, []kyverno.ResourceSpec) (*kyvernov2.UpdateRequest, error) {
@@ -953,4 +966,269 @@ func TestProcessUR_SyncRevertsEditMadeBeforeCacheRefresh(t *testing.T) {
 			assert.Equal(t, reportutils.CalculateResourceHash(*f.written()), f.cachedHash())
 		})
 	}
+}
+
+type uidAssigningClient struct {
+	dclient.Interface
+	seq atomic.Int64
+}
+
+func (c *uidAssigningClient) CreateResource(ctx context.Context, apiVersion, kind, namespace string, obj interface{}, dryRun bool) (*unstructured.Unstructured, error) {
+	if u, ok := obj.(*unstructured.Unstructured); ok {
+		cp := u.DeepCopy()
+		n := c.seq.Add(1)
+		if cp.GetUID() == "" {
+			cp.SetUID(types.UID(fmt.Sprintf("gen-uid-%d", n)))
+		}
+		if cp.GetResourceVersion() == "" {
+			cp.SetResourceVersion(fmt.Sprintf("%d", n))
+		}
+		obj = cp
+	}
+	return c.Interface.CreateResource(ctx, apiVersion, kind, namespace, obj, dryRun)
+}
+
+// TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated is an end-to-end regression test
+// for issue #10715 on CEL GeneratingPolicy:
+//  1. A clone policy (resource.get) created BEFORE its source Secret exists registers a source
+//     watch and immediately clones into all target namespaces when the source Secret is created,
+//     and also re-clones when the source Secret is deleted and recreated with a new UID.
+//  2. A cloneList policy (resource.list with label selector) created BEFORE any matching Secret
+//     exists clones newly created or newly labeled Secrets, and cleans up clones when the label
+//     is removed.
+func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
+	prevReportingCfg := reportutils.ReportingCfg
+	reportutils.ReportingCfg = reportutils.NewReportingConfig(nil)
+	t.Cleanup(func() { reportutils.ReportingCfg = prevReportingCfg })
+
+	prevLibsCtx := libs.LibraryContext
+	t.Cleanup(func() { libs.LibraryContext = prevLibsCtx })
+
+	newHarness := func(t *testing.T, policy *policiesv1beta1.GeneratingPolicy, initialObjs ...runtime.Object) (*CELGenerateController, *WatchManager, *uidAssigningClient, *recordingStatusControl) {
+		t.Helper()
+		compiled, errs := gpolcompiler.NewCompiler().Compile(policy, nil)
+		require.Empty(t, errs)
+
+		fake, err := dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			{Version: "v1", Resource: "secrets"}:    "SecretList",
+			{Version: "v1", Resource: "namespaces"}: "NamespaceList",
+		}, initialObjs...)
+		require.NoError(t, err)
+		fake.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{
+			{Version: "v1", Resource: "secrets"},
+			{Version: "v1", Resource: "namespaces"},
+		}))
+		client := &uidAssigningClient{Interface: fake}
+
+		mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Version: "v1"}})
+		mapper.Add(schema.GroupVersionKind{Version: "v1", Kind: "Secret"}, meta.RESTScopeNamespace)
+		mapper.Add(schema.GroupVersionKind{Version: "v1", Kind: "Namespace"}, meta.RESTScopeRoot)
+
+		libsCtx, err := libs.NewContextProvider(client, nil, nil, mapper, false)
+		require.NoError(t, err)
+
+		wm := NewWatchManager(logging.WithName("test-watch-manager"), client)
+		t.Cleanup(wm.StopWatchers)
+
+		statusControl := &recordingStatusControl{}
+		ctrl := &CELGenerateController{
+			client:     client,
+			restMapper: mapper,
+			context:    libsCtx,
+			engine: gpolengine.NewEngine(func(name string) *corev1.Namespace {
+				return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}
+			}, nil),
+			provider:      &testProvider{policy: gpolengine.Policy{Policy: policy, CompiledPolicy: compiled}},
+			watchManager:  wm,
+			statusControl: statusControl,
+			eventGen:      testEventGen{},
+			log:           logging.WithName("test-gpol-controller"),
+		}
+		wm.SetRequeueTriggerFunc(func(_ context.Context, policyKey string, triggers []kyverno.ResourceSpec) error {
+			rc := make([]kyvernov2.RuleContext, 0, len(triggers))
+			for _, tr := range triggers {
+				rc = append(rc, kyvernov2.RuleContext{
+					Rule:        policyKey,
+					Trigger:     tr,
+					Synchronize: true,
+				})
+			}
+			return ctrl.ProcessUR(&kyvernov2.UpdateRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "ur-requeued"},
+				Spec: kyvernov2.UpdateRequestSpec{
+					Type:        kyvernov2.CELGenerate,
+					Policy:      policyKey,
+					RuleContext: rc,
+				},
+			})
+		})
+		return ctrl, wm, client, statusControl
+	}
+
+	t.Run("resource.get clone policy created before source and across source delete+recreate", func(t *testing.T) {
+		ns1 := makeUnstructured("1", "", "v1", "Namespace", "target-namespace-1", "", "uid-ns-1", nil)
+		ns2 := makeUnstructured("1", "", "v1", "Namespace", "target-namespace-2", "", "uid-ns-2", nil)
+		policy := &policiesv1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "clone-secret-1-policy"},
+			Spec: policiesv1beta1.GeneratingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+					SynchronizationConfiguration:  &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+					GenerateExistingConfiguration: &policiesv1beta1.GenerateExistingConfiguration{Enabled: ptr.To(true)},
+				},
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+							Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
+						},
+					}},
+				},
+				Variables: []admissionregistrationv1.Variable{
+					{Name: "nsName", Expression: "object.metadata.name"},
+					{Name: "source", Expression: `resource.Get("v1", "secrets", "source-namespace", "source-secret-1")`},
+				},
+				Generation: []policiesv1beta1.Generation{
+					{Expression: `generator.Apply(variables.nsName, [variables.source])`},
+				},
+			},
+		}
+
+		ctrl, wm, client, statusCtrl := newHarness(t, policy, ns1, ns2)
+
+		initialUR := &kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-initial"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELGenerate,
+				Policy: policy.Name,
+				RuleContext: []kyvernov2.RuleContext{
+					{Rule: policy.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*ns1)},
+					{Rule: policy.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*ns2)},
+				},
+			},
+		}
+
+		// Step 1: Policy evaluated BEFORE source-secret-1 exists -> UR fails diagnostically,
+		// AND WatchManager registers the source watch on v1/secrets.
+		require.NoError(t, ctrl.ProcessUR(initialUR))
+		assert.True(t, statusCtrl.isFailed(), "missing source.Get should still surface failure on the initial UR")
+
+		secretGVR := schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
+		wm.lock.Lock()
+		assert.GreaterOrEqual(t, wm.refCount[secretGVR], 1, "source watch must be registered despite initial NotFound")
+		wm.lock.Unlock()
+
+		// Step 2: Create source-secret-1 in source-namespace -> live watch delivers Added -> clones into both target namespaces!
+		sourceV1 := makeUnstructured("10", "", "v1", "Secret", "source-secret-1", "source-namespace", "uid-source-v1", nil)
+		require.NoError(t, unstructured.SetNestedField(sourceV1.Object, "dmFsdWUx", "data", "key1"))
+		_, err := client.GetDynamicInterface().Resource(secretGVR).Namespace("source-namespace").Create(context.Background(), sourceV1, metav1.CreateOptions{})
+		require.NoError(t, err)
+
+		for _, targetNS := range []string{"target-namespace-1", "target-namespace-2"} {
+			require.Eventually(t, func() bool {
+				cloned, getErr := client.GetResource(context.Background(), "v1", "Secret", targetNS, "source-secret-1")
+				if getErr != nil || cloned == nil {
+					return false
+				}
+				val, _, _ := unstructured.NestedString(cloned.Object, "data", "key1")
+				return val == "dmFsdWUx" && cloned.GetLabels()[common.GenerateSourceUIDLabel] == "uid-source-v1"
+			}, 3*time.Second, 20*time.Millisecond, "expected secret cloned into %s after source creation", targetNS)
+		}
+
+		// Step 3: Delete source-secret-1 -> clones are deleted from both target namespaces, while source watch stays active.
+		require.NoError(t, client.GetDynamicInterface().Resource(secretGVR).Namespace("source-namespace").Delete(context.Background(), "source-secret-1", metav1.DeleteOptions{}))
+		for _, targetNS := range []string{"target-namespace-1", "target-namespace-2"} {
+			require.Eventually(t, func() bool {
+				_, getErr := client.GetResource(context.Background(), "v1", "Secret", targetNS, "source-secret-1")
+				return getErr != nil
+			}, 3*time.Second, 20*time.Millisecond, "expected clone in %s deleted when source deleted", targetNS)
+		}
+
+		// Step 4: Recreate source-secret-1 with a brand-new UID and new data -> clones are immediately recreated!
+		sourceV2 := makeUnstructured("20", "", "v1", "Secret", "source-secret-1", "source-namespace", "uid-source-v2", nil)
+		require.NoError(t, unstructured.SetNestedField(sourceV2.Object, "cm90YXRlZA==", "data", "key1"))
+		_, err = client.GetDynamicInterface().Resource(secretGVR).Namespace("source-namespace").Create(context.Background(), sourceV2, metav1.CreateOptions{})
+		require.NoError(t, err)
+
+		for _, targetNS := range []string{"target-namespace-1", "target-namespace-2"} {
+			require.Eventually(t, func() bool {
+				cloned, getErr := client.GetResource(context.Background(), "v1", "Secret", targetNS, "source-secret-1")
+				if getErr != nil || cloned == nil {
+					return false
+				}
+				val, _, _ := unstructured.NestedString(cloned.Object, "data", "key1")
+				return val == "cm90YXRlZA==" && cloned.GetLabels()[common.GenerateSourceUIDLabel] == "uid-source-v2"
+			}, 3*time.Second, 20*time.Millisecond, "expected secret re-cloned into %s after source recreation", targetNS)
+		}
+	})
+
+	t.Run("resource.list cloneList policy created before labeled sources and across label updates", func(t *testing.T) {
+		ns1 := makeUnstructured("1", "", "v1", "Namespace", "target-ns", "", "uid-target-ns", nil)
+		policy := &policiesv1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "sync-labeled-secrets"},
+			Spec: policiesv1beta1.GeneratingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+					SynchronizationConfiguration:  &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+					GenerateExistingConfiguration: &policiesv1beta1.GenerateExistingConfiguration{Enabled: ptr.To(true)},
+				},
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+							Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
+						},
+					}},
+				},
+				Variables: []admissionregistrationv1.Variable{
+					{Name: "nsName", Expression: "object.metadata.name"},
+					{Name: "sources", Expression: `resource.List("v1", "secrets", "source-ns", {"kyverno.example.com/sync": "true"}).items`},
+				},
+				Generation: []policiesv1beta1.Generation{
+					{Expression: `generator.Apply(variables.nsName, variables.sources)`},
+				},
+			},
+		}
+
+		ctrl, _, client, statusCtrl := newHarness(t, policy, ns1)
+		secretGVR := schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
+
+		initialUR := &kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-list-initial"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELGenerate,
+				Policy: policy.Name,
+				RuleContext: []kyvernov2.RuleContext{
+					{Rule: policy.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*ns1)},
+				},
+			},
+		}
+
+		// Step 1: Evaluated when 0 matching secrets exist -> UR succeeds with 0 resources and registers source watch.
+		require.NoError(t, ctrl.ProcessUR(initialUR))
+		assert.False(t, statusCtrl.isFailed())
+
+		// Step 2: Create a matching labeled Secret -> immediately cloned into target-ns!
+		labeledSec := makeUnstructured("10", "", "v1", "Secret", "sec-a", "source-ns", "uid-sec-a", map[string]string{
+			"kyverno.example.com/sync": "true",
+		})
+		require.NoError(t, unstructured.SetNestedField(labeledSec.Object, "YWFh", "data", "k"))
+		_, err := client.GetDynamicInterface().Resource(secretGVR).Namespace("source-ns").Create(context.Background(), labeledSec, metav1.CreateOptions{})
+		require.NoError(t, err)
+
+		require.Eventually(t, func() bool {
+			cloned, getErr := client.GetResource(context.Background(), "v1", "Secret", "target-ns", "sec-a")
+			return getErr == nil && cloned != nil
+		}, 3*time.Second, 20*time.Millisecond)
+
+		// Step 3: Remove the matching label from sec-a -> clone in target-ns is cleaned up!
+		unlabeledSec := labeledSec.DeepCopy()
+		unlabeledSec.SetResourceVersion("11")
+		unlabeledSec.SetLabels(map[string]string{})
+		_, err = client.GetDynamicInterface().Resource(secretGVR).Namespace("source-ns").Update(context.Background(), unlabeledSec, metav1.UpdateOptions{})
+		require.NoError(t, err)
+
+		require.Eventually(t, func() bool {
+			_, getErr := client.GetResource(context.Background(), "v1", "Secret", "target-ns", "sec-a")
+			return getErr != nil
+		}, 3*time.Second, 20*time.Millisecond, "deselected secret clone must be cleaned up")
+	})
 }

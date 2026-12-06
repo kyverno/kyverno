@@ -150,6 +150,9 @@ func NewPolicyController(
 	pc.nmpolLister = nmpolInformer.Lister()
 
 	pc.informersSynced = []cache.InformerSynced{gpolInformer.Informer().HasSynced, ngpolInformer.Informer().HasSynced, mpolInformer.Informer().HasSynced, nmpolInformer.Informer().HasSynced, urInformer.Informer().HasSynced}
+	if watchManager != nil {
+		watchManager.SetRequeueTriggerFunc(pc.requeueGeneratingPolicyTriggers)
+	}
 
 	return &pc, nil
 }
