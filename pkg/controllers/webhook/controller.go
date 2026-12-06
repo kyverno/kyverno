@@ -2,6 +2,7 @@ package webhook
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -55,6 +56,11 @@ const (
 	maxRetries                = 10
 	tickerInterval            = 10 * time.Second
 )
+
+// errWebhookHealthUnknown is returned when webhook health expires while a resource
+// webhook configuration is being built. The build is abandoned so that a configuration
+// without policy webhooks is never published.
+var errWebhookHealthUnknown = errors.New("webhook health is not confirmed")
 
 var (
 	none                 = admissionregistrationv1.SideEffectClassNone
@@ -711,7 +717,11 @@ func (c *controller) reconcile(ctx context.Context, logger logr.Logger, key, nam
 				// every rule. Requeue and keep the persisted configuration until the
 				// watchdog confirms health (it refreshes on its own ticker).
 				c.enqueueResourceWebhooks(1 * time.Second)
-			} else if err := c.reconcileResourceMutatingWebhookConfiguration(ctx); err != nil {
+			} else if err := c.reconcileResourceMutatingWebhookConfiguration(ctx); errors.Is(err, errWebhookHealthUnknown) {
+				// Health expired after the check above: nothing was published, so
+				// requeue like the guard above and keep policy readiness as is.
+				c.enqueueResourceWebhooks(1 * time.Second)
+			} else if err != nil {
 				c.stateRecorder.Reset()
 				return err
 			}
@@ -726,7 +736,11 @@ func (c *controller) reconcile(ctx context.Context, logger logr.Logger, key, nam
 				// every rule. Requeue and keep the persisted configuration until the
 				// watchdog confirms health (it refreshes on its own ticker).
 				c.enqueueResourceWebhooks(1 * time.Second)
-			} else if err := c.reconcileResourceValidatingWebhookConfiguration(ctx); err != nil {
+			} else if err := c.reconcileResourceValidatingWebhookConfiguration(ctx); errors.Is(err, errWebhookHealthUnknown) {
+				// Health expired after the check above: nothing was published, so
+				// requeue like the guard above and keep policy readiness as is.
+				c.enqueueResourceWebhooks(1 * time.Second)
+			} else if err != nil {
 				c.stateRecorder.Reset()
 				return err
 			}
@@ -903,6 +917,9 @@ func (c *controller) buildResourceMutatingWebhookConfigurationWithPolicies(_ con
 
 	var errs []error
 	policies, err := c.buildForJSONPoliciesMutation(cfg, caBundle, result)
+	if errors.Is(err, errWebhookHealthUnknown) {
+		return nil, nil, err
+	}
 	if err != nil {
 		errs = append(errs, fmt.Errorf("failed to build webhook rules for imageverificationpolicies: %v", err))
 	}
@@ -918,7 +935,7 @@ func (c *controller) buildResourceMutatingWebhookConfigurationWithPolicies(_ con
 
 func (c *controller) buildForJSONPoliciesMutation(cfg config.Configuration, caBundle []byte, result *admissionregistrationv1.MutatingWebhookConfiguration) ([]engineapi.GenericPolicy, error) {
 	if !c.watchdogCheck() {
-		return nil, nil
+		return nil, errWebhookHealthUnknown
 	}
 
 	mpols, err := c.getMutatingPolicies()
@@ -1036,6 +1053,9 @@ func (c *controller) buildResourceValidatingWebhookConfigurationWithPolicies(ctx
 
 	var errs []error
 	policies, err := c.buildForJSONPoliciesValidation(cfg, caBundle, webhookConfig)
+	if errors.Is(err, errWebhookHealthUnknown) {
+		return nil, nil, err
+	}
 	if err != nil {
 		errs = append(errs, fmt.Errorf("failed to build webhook rules for validatingpolicies: %v", err))
 	}
@@ -1056,7 +1076,7 @@ func (c *controller) buildResourceValidatingWebhookConfigurationWithPolicies(ctx
 
 func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, caBundle []byte, result *admissionregistrationv1.ValidatingWebhookConfiguration) ([]engineapi.GenericPolicy, error) {
 	if !c.watchdogCheck() {
-		return nil, nil
+		return nil, errWebhookHealthUnknown
 	}
 
 	pols, err := c.getValidatingPolicies()
