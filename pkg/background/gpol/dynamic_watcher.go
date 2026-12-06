@@ -232,7 +232,8 @@ type WatchManager struct {
 	// (policyKey, triggerUID) so evaluations started before removal cannot resurrect watches.
 	triggerRemovedSeq map[string]map[types.UID]uint64
 	// requeueTriggers enqueues triggers when a watched source appears or changes label-selector membership.
-	requeueTriggers RequeueTriggerFunc
+	requeueTriggers     RequeueTriggerFunc
+	policyHasExceptions func(policyKey string) bool
 	// pendingSourceRequeues holds unsubmitted trigger requeues awaiting backoff retry per policyKey.
 	pendingSourceRequeues map[string][]pendingSourceRequeue
 	requeueRetrying       map[string]bool
@@ -298,6 +299,28 @@ func (wm *WatchManager) SetRequeueTriggerFunc(fn RequeueTriggerFunc) {
 	wm.lock.Lock()
 	defer wm.lock.Unlock()
 	wm.requeueTriggers = fn
+}
+
+// SetPolicyHasExceptionsFunc registers an optional callback reporting whether policyKey currently
+// has active PolicyExceptions that require full CEL evaluation rather than direct clone fast-path.
+func (wm *WatchManager) SetPolicyHasExceptionsFunc(fn func(policyKey string) bool) {
+	if wm == nil {
+		return
+	}
+	wm.lock.Lock()
+	defer wm.lock.Unlock()
+	wm.policyHasExceptions = fn
+}
+
+func (wm *WatchManager) ensurePolicyHasExceptionsFunc(fn func(policyKey string) bool) {
+	if wm == nil || fn == nil {
+		return
+	}
+	wm.lock.Lock()
+	if wm.policyHasExceptions == nil {
+		wm.policyHasExceptions = fn
+	}
+	wm.lock.Unlock()
 }
 
 // pendingGenerate is an open generate window for one policy/trigger pair.
@@ -1905,6 +1928,9 @@ func (wm *WatchManager) collectFastPathCandidatesLocked(
 	if sourceUID == "" || !entry.complete || !entry.allowDirectClone || entry.expectedDownstreams <= 0 {
 		return nil, false
 	}
+	if wm.policyHasExceptions != nil && wm.policyHasExceptions(policyKey) {
+		return nil, false
+	}
 	var observed []libs.WatchedSource
 	for _, src := range entry.sources {
 		if src.GVR == gvr && sourceObservedUID(src, sourceUID) {
@@ -2576,13 +2602,14 @@ func (wm *WatchManager) hasLiveSourceWatchLocked(gvr schema.GroupVersionResource
 }
 
 func (wm *WatchManager) authorizeDirectCloneUpdateLocked(
+	policyKey string,
 	entry triggerWatchedSources,
 	gvr schema.GroupVersionResource,
 	obj *unstructured.Unstructured,
 ) (allow bool, needsRequeue bool) {
-	if !entry.complete || !entry.allowDirectClone {
-		// Do not authorize a direct copy when evaluation was incomplete or policy matching/expressions
-		// can depend on source content beyond pure single-dependency cloning.
+	if !entry.complete || !entry.allowDirectClone || (wm.policyHasExceptions != nil && wm.policyHasExceptions(policyKey)) {
+		// Do not authorize a direct copy when evaluation was incomplete, PolicyExceptions apply,
+		// or policy matching/expressions can depend on source content beyond pure cloning.
 		return false, !wm.hasLiveSourceWatchLocked(gvr, obj.GetNamespace())
 	}
 	uid := obj.GetUID()
@@ -2726,7 +2753,7 @@ func (wm *WatchManager) handleUpdateFromWatcher(expectedWatcher *watcher, obj *u
 				dTriggerUID := types.UID(cached.Labels[common.GenerateTriggerUIDLabel])
 				if obj.GetLabels()[kyverno.LabelAppManagedBy] != kyverno.ValueKyvernoApp {
 					if entry, tracked := wm.watchedSources[dPolicyKey][dTriggerUID]; tracked {
-						allow, needsRequeue := wm.authorizeDirectCloneUpdateLocked(entry, gvr, obj)
+						allow, needsRequeue := wm.authorizeDirectCloneUpdateLocked(dPolicyKey, entry, gvr, obj)
 						if !allow {
 							if needsRequeue {
 								requeueFn = wm.requeueTriggers

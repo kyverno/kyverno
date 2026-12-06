@@ -89,10 +89,13 @@ func (e *capturingEngine) Handle(_ context.Context, req celengine.EngineRequest,
 }
 
 type testProvider struct {
+	mu     sync.Mutex
 	policy gpolengine.Policy
 }
 
 func (p *testProvider) Get(context.Context, string) (gpolengine.Policy, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	return p.policy, nil
 }
 
@@ -1767,10 +1770,44 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 				{Expression: `generator.Apply("ns-a", [variables.source])`},
 			},
 		}), "literal inline target namespace must remain eligible for direct clone fast path")
-		assert.True(t, celExprReferencesOldObject(`request.operation == 'UPDATE' && request.oldObject.metadata.labels.phase == 'v1'`))
-		assert.True(t, celExprReferencesOldObject(`(request).oldObject != null`))
-		assert.True(t, celExprReferencesOldObject(`request["oldObject"] != null`))
-		assert.False(t, celExprReferencesOldObject(`object.oldObject == "custom-field"`))
+		for _, tc := range []struct {
+			name string
+			expr string
+			want bool
+		}{
+			{
+				name: "request.oldObject field chain",
+				expr: `request.operation == 'UPDATE' && request.oldObject.metadata.labels.phase == 'v1'`,
+				want: true,
+			},
+			{
+				name: "single parenthesized request receiver",
+				expr: `(request).oldObject != null`,
+				want: true,
+			},
+			{
+				name: "nested parenthesized request receiver",
+				expr: `((request)).oldObject != null`,
+				want: true,
+			},
+			{
+				name: "bracket indexed request receiver",
+				expr: `request["oldObject"] != null`,
+				want: true,
+			},
+			{
+				name: "unrelated object field named oldObject",
+				expr: `object.oldObject == "custom-field"`,
+				want: false,
+			},
+			{
+				name: "parenthesized unrelated object receiver",
+				expr: `(object).oldObject != null`,
+				want: false,
+			},
+		} {
+			assert.Equal(t, tc.want, celExprReferencesOldObject(tc.expr), tc.name)
+		}
 
 		ctrl, _, client, _ := newHarness(t, policy, ns1, src)
 		var (
@@ -2035,6 +2072,98 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 		preservedGuarded, err := clientG.GetResource(context.Background(), "v1", "Secret", "oldobj-target-ns", "oldobj-sec")
 		require.NoError(t, err, "synthetic UPDATE on CREATE+UPDATE policy must not turn into CREATE non-match and delete clone")
 		require.NotNil(t, preservedGuarded)
+
+		// Unknown-operation catch-up/reconnect requeue (Operation == "", Synchronize == true) must also preserve the clone instead of falling back to CREATE!
+		unknownOpGuardedUR := syntheticGuardedUR.DeepCopy()
+		unknownOpGuardedUR.Spec.Context.AdmissionRequestInfo.Operation = ""
+		require.NoError(t, ctrlG.ProcessUR(unknownOpGuardedUR))
+		assert.False(t, statusCtrlG.isFailed())
+		preservedAfterUnknownOp, err := clientG.GetResource(context.Background(), "v1", "Secret", "oldobj-target-ns", "oldobj-sec")
+		require.NoError(t, err, "empty-operation catch-up/reconnect requeue must not delete clone on oldObject-gated policy")
+		require.NotNil(t, preservedAfterUnknownOp)
+
+		// Also verify PolicyException added AFTER initial evaluation disables the direct-clone fast path and re-evaluates the exemption!
+		polexTargetNS := makeUnstructured("1", "", "v1", "Namespace", "polex-target-ns", "", "uid-polex-ns", nil)
+		polexSrc := makeUnstructured("2", "", "v1", "Secret", "polex-sec", "polex-src-ns", "uid-polex-src", nil)
+		require.NoError(t, unstructured.SetNestedField(polexSrc.Object, "djE=", "data", "k"))
+		purePolicy := &policiesv1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "polex-clone-policy"},
+			Spec: policiesv1beta1.GeneratingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+					SynchronizationConfiguration:  &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+					GenerateExistingConfiguration: &policiesv1beta1.GenerateExistingConfiguration{Enabled: ptr.To(true)},
+				},
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+							Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
+						},
+					}},
+				},
+				Variables: []admissionregistrationv1.Variable{
+					{Name: "nsName", Expression: "object.metadata.name"},
+					{Name: "source", Expression: `resource.Get("v1", "secrets", "polex-src-ns", "polex-sec")`},
+				},
+				Generation: []policiesv1beta1.Generation{
+					{Expression: `generator.Apply(variables.nsName, [variables.source])`},
+				},
+			},
+		}
+		ctrlP, wmP, clientP, _ := newHarness(t, purePolicy, polexTargetNS, polexSrc)
+		require.NoError(t, ctrlP.ProcessUR(&kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-polex-init"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELGenerate,
+				Policy: purePolicy.Name,
+				RuleContext: []kyvernov2.RuleContext{
+					{Rule: purePolicy.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*polexTargetNS)},
+				},
+			},
+		}))
+		initialPolexClone, err := clientP.GetResource(context.Background(), "v1", "Secret", "polex-target-ns", "polex-sec")
+		require.NoError(t, err)
+		require.NotNil(t, initialPolexClone)
+
+		// Dynamically attach a matching PolicyException to the provider after initial evaluation!
+		polex := &policiesv1beta1.PolicyException{
+			ObjectMeta: metav1.ObjectMeta{Name: "exempt-polex-target", Namespace: "default"},
+			Spec: policiesv1beta1.PolicyExceptionSpec{
+				PolicyRefs: []policiesv1beta1.PolicyRef{{Name: purePolicy.Name, Kind: "GeneratingPolicy"}},
+				MatchConditions: []admissionregistrationv1.MatchCondition{{
+					Name:       "exempt-ns",
+					Expression: `object.metadata.name == "polex-target-ns"`,
+				}},
+			},
+		}
+		compiledWithPolex, errs := gpolcompiler.NewCompiler().Compile(purePolicy, []*policiesv1beta1.PolicyException{polex})
+		require.Empty(t, errs)
+		prov := ctrlP.provider.(*testProvider)
+		prov.mu.Lock()
+		prov.policy = gpolengine.Policy{
+			Policy:         purePolicy,
+			Exceptions:     []*policiesv1beta1.PolicyException{polex},
+			CompiledPolicy: compiledWithPolex,
+		}
+		prov.mu.Unlock()
+
+		// Source update must NOT bypass the newly active PolicyException via direct fast path; it must requeue ProcessUR (releasing source watch on RuleStatusSkip) and never propagate djI=!
+		polexSrcV2 := polexSrc.DeepCopy()
+		polexSrcV2.SetResourceVersion("9")
+		require.NoError(t, unstructured.SetNestedField(polexSrcV2.Object, "djI=", "data", "k"))
+		_, err = clientP.GetDynamicInterface().Resource(secretGVR).Namespace("polex-src-ns").Update(context.Background(), polexSrcV2, metav1.UpdateOptions{})
+		require.NoError(t, err)
+
+		require.Eventually(t, func() bool {
+			wmP.lock.Lock()
+			_, stillWatchingSources := wmP.watchedSources[purePolicy.Name]
+			wmP.lock.Unlock()
+			return !stillWatchingSources
+		}, 3*time.Second, 20*time.Millisecond, "newly active PolicyException must force ProcessUR re-evaluation instead of direct-clone fast path")
+		afterPolexClone, err := clientP.GetResource(context.Background(), "v1", "Secret", "polex-target-ns", "polex-sec")
+		require.NoError(t, err)
+		gotVal, _, _ := unstructured.NestedString(afterPolexClone.Object, "data", "k")
+		assert.Equal(t, "djE=", gotVal, "exempted trigger must not receive updated source data via fast path")
 	})
 }
 
