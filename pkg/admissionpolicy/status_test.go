@@ -1,6 +1,7 @@
 package admissionpolicy
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -408,6 +409,15 @@ func TestCanGenerateVAP(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, ok)
 	assert.Contains(t, reason, "skip generating ValidatingAdmissionPolicy:")
+
+	// Exception-list callback failure propagates a non-nil error.
+	sentinelErr := errors.New("polex list failed")
+	ok, _, _, err = CanGenerateVAP(vpolEligible, func() ([]policiesv1beta1.PolicyException, error) {
+		return nil, sentinelErr
+	})
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "polex list failed")
+	assert.False(t, ok)
 
 	// Eligible policy with compatible exceptions returns true.
 	ok, reason, _, err = CanGenerateVAP(vpolEligible, func() ([]policiesv1beta1.PolicyException, error) {

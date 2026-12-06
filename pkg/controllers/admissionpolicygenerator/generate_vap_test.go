@@ -253,9 +253,10 @@ func TestReconcile_ValidatingPolicy_PerPolicyVAPGeneration(t *testing.T) {
 // (e.g. cluster does not support the VAP API), reconcile does not retry or fail.
 func TestReconcile_ValidatingPolicy_VAPListersUnavailable(t *testing.T) {
 	tests := []struct {
-		name          string
-		vapGenEnabled bool
-		wantMessage   string
+		name             string
+		vapGenEnabled    bool
+		initialGenerated bool
+		wantMessage      string
 	}{{
 		name:          "VAP generation disabled and VAP listers unavailable",
 		vapGenEnabled: false,
@@ -263,6 +264,11 @@ func TestReconcile_ValidatingPolicy_VAPListersUnavailable(t *testing.T) {
 		name:          "VAP generation enabled and VAP listers unavailable",
 		vapGenEnabled: true,
 		wantMessage:   "skip generating ValidatingAdmissionPolicy: requested but no ValidatingAdmissionPolicy API/informers are available.",
+	}, {
+		name:             "VAP generation disabled with stale Generated=true and VAP listers unavailable",
+		vapGenEnabled:    false,
+		initialGenerated: true,
+		wantMessage:      "skip generating ValidatingAdmissionPolicy: requested but no ValidatingAdmissionPolicy API/informers are available.",
 	}}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -273,6 +279,7 @@ func TestReconcile_ValidatingPolicy_VAPListersUnavailable(t *testing.T) {
 			vpol := disallowPrivilegeEscalationVpol(nil)
 			vpol.Spec.AutogenConfiguration.PodControllers.Controllers = []string{}
 			vpol.Spec.AutogenConfiguration.ValidatingAdmissionPolicy.Enabled = ptr.To(tt.vapGenEnabled)
+			vpol.Status.Generated = tt.initialGenerated
 
 			c, _, kyvernoClient := newVAPTestController(t, vpol)
 			c.vapLister = nil

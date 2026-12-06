@@ -922,35 +922,66 @@ func TestReconcile_ValidatingPolicy_ClearsResolvedTypeCheckingWarnings(t *testin
 
 func TestReconcile_ValidatingPolicy_PropagatesTransientVAPLookupError(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
 
-	vpol := &policiesv1beta1.ValidatingPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "require-labels"},
-		Spec: policiesv1beta1.ValidatingPolicySpec{
-			MatchConstraints:     emptyMatchResources,
-			AutogenConfiguration: vapGenAutogenConfig(),
-		},
-		Status: policiesv1beta1.ValidatingPolicyStatus{Generated: true},
+	for _, resource := range []string{"validatingadmissionpolicies", "validatingadmissionpolicybindings"} {
+		t.Run(resource, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+
+			vpol := &policiesv1beta1.ValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "require-labels"},
+				Spec: policiesv1beta1.ValidatingPolicySpec{
+					MatchConstraints:     emptyMatchResources,
+					AutogenConfiguration: vapGenAutogenConfig(),
+				},
+				Status: policiesv1beta1.ValidatingPolicyStatus{Generated: true},
+			}
+
+			dc := dclient.NewEmptyFakeClient()
+			kube := dc.GetKubeClient().(*kubefake.Clientset)
+			_, err := kube.AdmissionregistrationV1().ValidatingAdmissionPolicies().Create(ctx, &admissionregistrationv1.ValidatingAdmissionPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "vpol-require-labels", Generation: 1},
+				Status:     admissionregistrationv1.ValidatingAdmissionPolicyStatus{ObservedGeneration: 1},
+			}, metav1.CreateOptions{})
+			require.NoError(t, err)
+			_, err = kube.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Create(ctx, &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: "vpol-require-labels-binding"},
+				Spec:       admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{PolicyName: "vpol-require-labels"},
+			}, metav1.CreateOptions{})
+			require.NoError(t, err)
+
+			failing := true
+			kube.PrependReactor("get", resource, func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if failing {
+					return true, nil, apierrors.NewInternalError(errors.New("transient apiserver error"))
+				}
+				return false, nil, nil
+			})
+
+			kyvernoClient := versionedfake.NewSimpleClientset(vpol)
+			c := controller{
+				dclient:          dc,
+				client:           kyvernoClient,
+				authChecker:      auth.NewSubjectChecker(dc.GetKubeClient().AuthorizationV1().SubjectAccessReviews(), "", nil),
+				polStateRecorder: webhook.NewStateRecorder(nil),
+			}
+
+			key := webhook.BuildRecorderKey(webhook.ValidatingPolicyType, vpol.Name, "")
+			err = c.reconcile(ctx, logr.Discard(), key, "", "")
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "transient apiserver error")
+
+			afterErr, getErr := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
+			require.NoError(t, getErr)
+			assert.Empty(t, afterErr.Status.ConditionStatus.Conditions, "persisted status must remain unchanged when lookup fails")
+
+			failing = false
+			require.NoError(t, c.reconcile(ctx, logr.Discard(), key, "", ""))
+			recovered, getErr := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
+			require.NoError(t, getErr)
+			assert.True(t, recovered.Status.ConditionStatus.IsReady(), "readiness must recover once transient lookup error clears")
+		})
 	}
-
-	dc := dclient.NewEmptyFakeClient()
-	kube := dc.GetKubeClient().(*kubefake.Clientset)
-	kube.PrependReactor("get", "validatingadmissionpolicies", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		return true, nil, apierrors.NewInternalError(errors.New("transient apiserver error"))
-	})
-
-	kyvernoClient := versionedfake.NewSimpleClientset(vpol)
-	c := controller{
-		dclient:          dc,
-		client:           kyvernoClient,
-		authChecker:      auth.NewSubjectChecker(dc.GetKubeClient().AuthorizationV1().SubjectAccessReviews(), "", nil),
-		polStateRecorder: webhook.NewStateRecorder(nil),
-	}
-
-	key := webhook.BuildRecorderKey(webhook.ValidatingPolicyType, vpol.Name, "")
-	err := c.reconcile(ctx, logr.Discard(), key, "", "")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "transient apiserver error")
 }
 
 func TestNewController_VAPAndPolexInformerEventsEnqueuePolicy(t *testing.T) {
