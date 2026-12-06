@@ -3085,6 +3085,7 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 					tr.UID: {
 						trigger:             tr,
 						complete:            true,
+						allowDirectClone:    true,
 						expectedDownstreams: 1,
 						sources: []libs.WatchedSource{{
 							GVR:       secretGVR,
@@ -3262,6 +3263,7 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 							sources:             []libs.WatchedSource{srcSpec},
 							commitSeq:           1,
 							complete:            true,
+							allowDirectClone:    true,
 							expectedDownstreams: expectedDownstreams,
 						},
 					},
@@ -3312,6 +3314,14 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		wmReplacedUID, swReplacedUID, reqReplacedUID := makeSetup(watch.MockWatcher{StopFunc: func() {}}, 1, "uid-clone-replaced")
 		wmReplacedUID.handleSourceUpdate(swReplacedUID, key, updatedSrc)
 		assert.Equal(t, int32(1), reqReplacedUID.Load(), "same-name target with mismatched UID must requeue trigger")
+
+		// Case 6: Policy where allowDirectClone is false (e.g. matchConditions or expressions inspect source content) MUST requeue!
+		wmNonPure, swNonPure, reqNonPure := makeSetup(watch.MockWatcher{StopFunc: func() {}}, 1, "uid-clone-1")
+		entryNonPure := wmNonPure.watchedSources["pol-fast"][tr.UID]
+		entryNonPure.allowDirectClone = false
+		wmNonPure.watchedSources["pol-fast"][tr.UID] = entryNonPure
+		wmNonPure.handleSourceUpdate(swNonPure, key, updatedSrc)
+		assert.Equal(t, int32(1), reqNonPure.Load(), "non-pure clone policy must requeue trigger on source update")
 	})
 
 	t.Run("multi-list selectors authorize direct clone update via selecting dependency provenance", func(t *testing.T) {
@@ -3362,6 +3372,7 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 						trigger:             tr,
 						commitSeq:           1,
 						complete:            true,
+						allowDirectClone:    true,
 						expectedDownstreams: 1,
 						sources: []libs.WatchedSource{
 							{
@@ -3399,9 +3410,10 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		// If provenance is unavailable (ItemRVs nil, complete true) and no sourceWatcher is live, handleUpdateFromWatcher must requeue rather than drop!
 		updatedData = ""
 		wm.watchedSources["pol-dual-list"][tr.UID] = triggerWatchedSources{
-			trigger:   tr,
-			commitSeq: 2,
-			complete:  true,
+			trigger:          tr,
+			commitSeq:        2,
+			complete:         true,
+			allowDirectClone: true,
 			sources: []libs.WatchedSource{
 				{GVR: secretGVR, Namespace: "source-ns", Selector: map[string]string{"env": "prod"}, Found: true},
 				{GVR: secretGVR, Namespace: "source-ns", Selector: map[string]string{"env": "dev"}, Found: true},
@@ -3428,11 +3440,43 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		assert.Empty(t, updatedData, "partial evaluation named Get must never authorize copying deselected clone data")
 		assert.Equal(t, int32(2), fallbackRequeues.Load(), "partial evaluation entry must re-evaluate trigger")
 
-		// Downstream ListResource error in handleUpdateFromWatcher must requeue the affected trigger so clones do not stay stale!
+		// Even on a complete evaluation with allowDirectClone=true, a named Get MUST NOT mask a non-matching sibling List selector!
 		wm.watchedSources["pol-dual-list"][tr.UID] = triggerWatchedSources{
 			trigger:             tr,
 			commitSeq:           4,
 			complete:            true,
+			allowDirectClone:    true,
+			expectedDownstreams: 1,
+			sources: []libs.WatchedSource{
+				{GVR: secretGVR, Namespace: "source-ns", Name: "prod-sec", Found: true, UID: "uid-src-prod"},
+				{GVR: secretGVR, Namespace: "source-ns", Selector: map[string]string{"env": "prod"}, Found: true},
+			},
+		}
+		wm.handleUpdateFromWatcher(dw, deselectedSecret, secretGVR)
+		assert.Empty(t, updatedData, "matching named Get must not mask non-matching sibling List selector")
+		assert.Equal(t, int32(3), fallbackRequeues.Load(), "deselected sibling List selector must re-evaluate trigger")
+
+		// Non-pure clone entry (allowDirectClone == false) must reject direct copy and requeue when no live sourceWatcher exists!
+		wm.watchedSources["pol-dual-list"][tr.UID] = triggerWatchedSources{
+			trigger:             tr,
+			commitSeq:           5,
+			complete:            true,
+			allowDirectClone:    false,
+			expectedDownstreams: 1,
+			sources: []libs.WatchedSource{
+				{GVR: secretGVR, Namespace: "source-ns", Selector: map[string]string{"env": "prod"}, Found: true, ItemRVs: map[types.UID]string{"uid-src-prod": "1"}},
+			},
+		}
+		wm.handleUpdateFromWatcher(dw, prodUpdated, secretGVR)
+		assert.Empty(t, updatedData, "allowDirectClone=false must block direct clone propagation")
+		assert.Equal(t, int32(4), fallbackRequeues.Load(), "allowDirectClone=false without live sourceWatcher must requeue trigger")
+
+		// Downstream ListResource error in handleUpdateFromWatcher must requeue the affected trigger so clones do not stay stale!
+		wm.watchedSources["pol-dual-list"][tr.UID] = triggerWatchedSources{
+			trigger:             tr,
+			commitSeq:           6,
+			complete:            true,
+			allowDirectClone:    true,
 			expectedDownstreams: 1,
 			sources: []libs.WatchedSource{
 				{GVR: secretGVR, Namespace: "source-ns", Selector: map[string]string{"env": "prod"}, Found: true, ItemRVs: map[types.UID]string{"uid-src-prod": "1"}},
@@ -3440,7 +3484,7 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		}
 		mc.err = errors.New("simulated downstream list failure")
 		wm.handleUpdateFromWatcher(dw, prodUpdated, secretGVR)
-		assert.Equal(t, int32(3), fallbackRequeues.Load(), "failed downstream ListResource must requeue trigger")
+		assert.Equal(t, int32(5), fallbackRequeues.Load(), "failed downstream ListResource must requeue trigger")
 		mc.err = nil
 
 		// Downstream LIST succeeds but propagateToDownstream (UpdateResource) fails -> must requeue affected trigger and leave cache hash unchanged!
@@ -3448,40 +3492,53 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		failUpdateClient := &failingUpdateClient{MockClient: mc}
 		wm.client = failUpdateClient
 		wm.handleUpdateFromWatcher(dw, prodUpdated, secretGVR)
-		assert.Equal(t, int32(4), fallbackRequeues.Load(), "failed downstream propagation must requeue affected trigger")
+		assert.Equal(t, int32(6), fallbackRequeues.Load(), "failed downstream propagation must requeue affected trigger")
 		assert.Equal(t, priorHash, dw.metadataCache[prodClone.GetUID()].Hash, "failed propagation must leave cached hash unchanged")
 		wm.client = mc
 
-		// Cross-GVR cached clone cleanup across reconnect, handleSourceDelete, and named-source catch-up (including DeleteResource failure path)!
+		// Cross-GVR cached clone cleanup across reconnect, handleSourceDelete, and named-source catch-up (including DeleteResource failure path and policy scoping)!
 		cmGVR := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
-		makeCrossCloneRes := func(sourceUID types.UID) (*unstructured.Unstructured, Resource) {
-			clone := makeUnstructured("30", "", "v1", "ConfigMap", "derived-cm", "target-ns", "uid-cross-cm", map[string]string{
+		makeCrossCloneRes := func(policyKey, name string, cloneUID, triggerUID, sourceUID types.UID) (*unstructured.Unstructured, Resource) {
+			clone := makeUnstructured("30", "", "v1", "ConfigMap", name, "target-ns", cloneUID, map[string]string{
 				kyverno.LabelAppManagedBy:       kyverno.ValueKyvernoApp,
-				common.GenerateTriggerUIDLabel:  string(tr.UID),
+				common.GenerateTriggerUIDLabel:  string(triggerUID),
 				common.GenerateSourceUIDLabel:   string(sourceUID),
-				common.GeneratePolicyLabel:      "pol-dual-list",
+				common.GeneratePolicyLabel:      policyKey,
 				common.GeneratePolicyScopeLabel: common.GeneratePolicyScopeCluster,
 			})
 			return clone, Resource{
 				Name:      clone.GetName(),
 				Namespace: clone.GetNamespace(),
-				PolicyKey: "pol-dual-list",
+				PolicyKey: policyKey,
 				Hash:      "hash-cm",
 				Labels:    clone.GetLabels(),
 				Data:      clone,
 			}
 		}
 
-		// 1. Reconnect cleanup: failure path retains cached clone when DeleteResource errors, then success control removes it!
-		crossClone, crossRes := makeCrossCloneRes("uid-vanished-sec")
+		// 1. Reconnect cleanup: failure path retains cached clone when DeleteResource errors, unrelated policy clones are untouched, and matched clones are deleted!
+		crossClone, crossRes := makeCrossCloneRes("pol-dual-list", "derived-cm", "uid-cross-cm", tr.UID, "uid-vanished-sec")
+		unrelatedClone, unrelatedRes := makeCrossCloneRes("unrelated-pol", "unrelated-cm", "uid-unrelated-cm", "uid-other-tr", "uid-unrelated-sec")
+		wm.watchedSources["pol-dual-list"][tr.UID] = triggerWatchedSources{
+			trigger:   tr,
+			commitSeq: 7,
+			complete:  true,
+			sources: []libs.WatchedSource{
+				{GVR: secretGVR, Namespace: "source-ns", Name: "vanished", Found: true, UID: "uid-vanished-sec"},
+			},
+		}
 		wm.dynamicWatchers[cmGVR] = &watcher{
-			watcher:       watch.MockWatcher{StopFunc: func() {}},
-			metadataCache: map[types.UID]Resource{crossClone.GetUID(): crossRes},
+			watcher: watch.MockWatcher{StopFunc: func() {}},
+			metadataCache: map[types.UID]Resource{
+				crossClone.GetUID():     crossRes,
+				unrelatedClone.GetUID(): unrelatedRes,
+			},
 		}
 		reconKey := sourceWatchKey{GVR: secretGVR, Namespace: "source-ns"}
 		reconSW := &sourceWatcher{
 			lastObjects: map[types.UID]sourceObjState{
-				"uid-vanished-sec": {name: "vanished", namespace: "source-ns", resourceVersion: "9"},
+				"uid-vanished-sec":  {name: "vanished", namespace: "source-ns", resourceVersion: "9"},
+				"uid-unrelated-sec": {name: "unrelated-sec", namespace: "source-ns", resourceVersion: "9"},
 			},
 		}
 		wm.sourceWatchers = map[sourceWatchKey]*sourceWatcher{reconKey: reconSW}
@@ -3495,24 +3552,39 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		mc.deleteFn = nil
 		mc.deleted = nil
 		reconSW.lastObjects = map[types.UID]sourceObjState{
-			"uid-vanished-sec": {name: "vanished", namespace: "source-ns", resourceVersion: "9"},
+			"uid-vanished-sec":  {name: "vanished", namespace: "source-ns", resourceVersion: "9"},
+			"uid-unrelated-sec": {name: "unrelated-sec", namespace: "source-ns", resourceVersion: "9"},
 		}
 		wm.reconcileSourceStateAfterReconnect(reconSW, reconKey, map[types.UID]sourceObjState{})
-		assert.Contains(t, mc.deleted, "ConfigMap/target-ns/derived-cm", "reconnect source disappearance must delete cross-GVR cached clone")
+		assert.Contains(t, mc.deleted, "ConfigMap/target-ns/derived-cm", "reconnect source disappearance must delete cross-GVR cached clone for matching watchedSource")
+		assert.NotContains(t, mc.deleted, "ConfigMap/target-ns/unrelated-cm", "unwatched Secret disappearing from namespace LIST must not delete another policy's clone")
 		_, stillCached := wm.dynamicWatchers[cmGVR].metadataCache[crossClone.GetUID()]
 		assert.False(t, stillCached)
+		_, unrelatedStillCached := wm.dynamicWatchers[cmGVR].metadataCache[unrelatedClone.GetUID()]
+		assert.True(t, unrelatedStillCached)
 
-		// 2. handleSourceDelete cleanup: independently deletes cross-GVR cached clone on delete event!
-		delClone, delRes := makeCrossCloneRes("uid-deleted-sec")
+		// 2. handleSourceDelete cleanup: independently deletes cross-GVR cached clone only for matched watchedSources!
+		delClone, delRes := makeCrossCloneRes("pol-dual-list", "derived-cm", "uid-cross-cm", tr.UID, "uid-deleted-sec")
+		wm.watchedSources["pol-dual-list"][tr.UID] = triggerWatchedSources{
+			trigger:   tr,
+			commitSeq: 8,
+			complete:  true,
+			sources: []libs.WatchedSource{
+				{GVR: secretGVR, Namespace: "source-ns", Name: "deleted-sec", Found: true, UID: "uid-deleted-sec"},
+			},
+		}
 		wm.dynamicWatchers[cmGVR].metadataCache[delClone.GetUID()] = delRes
 		mc.deleted = nil
+		wm.handleSourceDelete(reconSW, reconKey, makeUnstructured("10", "", "v1", "Secret", "unrelated-sec", "source-ns", "uid-unrelated-sec", nil))
+		assert.Empty(t, mc.deleted, "handleSourceDelete for unwatched Secret must not delete another policy's clone")
+
 		deletedSrcObj := makeUnstructured("10", "", "v1", "Secret", "deleted-sec", "source-ns", "uid-deleted-sec", nil)
 		wm.handleSourceDelete(reconSW, reconKey, deletedSrcObj)
 		assert.Contains(t, mc.deleted, "ConfigMap/target-ns/derived-cm", "handleSourceDelete must delete cross-GVR cached clone")
 		_, stillCachedAfterDel := wm.dynamicWatchers[cmGVR].metadataCache[delClone.GetUID()]
 		assert.False(t, stillCachedAfterDel)
 
-		// 3. sourceChangedSinceObservation catch-up cleanup: transient GET error retains clone; NotFound deletes cross-GVR clone and reports changed!
+		// 3. sourceChangedSinceObservationForTrigger catch-up cleanup: transient GET error retains clone; NotFound deletes only matching policy/trigger clone!
 		catchScheme := runtime.NewScheme()
 		catchDyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(catchScheme, map[schema.GroupVersionResource]string{
 			secretGVR: "SecretList",
@@ -3527,8 +3599,10 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		})
 		mc.deleted = nil
 		wm.client = &dynBackedMockClient{MockClient: mc, dyn: catchDyn}
-		catchClone, catchRes := makeCrossCloneRes("uid-catchup-sec")
+		catchClone, catchRes := makeCrossCloneRes("pol-dual-list", "derived-cm", "uid-cross-cm", tr.UID, "uid-catchup-sec")
+		otherPolClone, otherPolRes := makeCrossCloneRes("other-pol", "other-cm", "uid-other-cm", "uid-other-tr", "uid-catchup-sec")
 		wm.dynamicWatchers[cmGVR].metadataCache[catchClone.GetUID()] = catchRes
+		wm.dynamicWatchers[cmGVR].metadataCache[otherPolClone.GetUID()] = otherPolRes
 		observedSrc := libs.WatchedSource{
 			GVR:       secretGVR,
 			Namespace: "source-ns",
@@ -3537,7 +3611,7 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 			UID:       "uid-catchup-sec",
 		}
 
-		changed, catchErr := wm.sourceChangedSinceObservation(context.Background(), observedSrc)
+		changed, catchErr := wm.sourceChangedSinceObservationForTrigger(context.Background(), "pol-dual-list", tr.UID, observedSrc)
 		require.Error(t, catchErr)
 		assert.False(t, changed)
 		assert.Empty(t, mc.deleted, "transient catch-up GET error must not delete cached clone")
@@ -3545,10 +3619,11 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		assert.True(t, retainedOnGetErr)
 
 		failCatchGet.Store(false)
-		changed, catchErr = wm.sourceChangedSinceObservation(context.Background(), observedSrc)
+		changed, catchErr = wm.sourceChangedSinceObservationForTrigger(context.Background(), "pol-dual-list", tr.UID, observedSrc)
 		require.NoError(t, catchErr)
 		assert.True(t, changed, "NotFound on previously Found source must report changed")
-		assert.Contains(t, mc.deleted, "ConfigMap/target-ns/derived-cm", "NotFound catch-up must delete cross-GVR cached clone")
+		assert.Contains(t, mc.deleted, "ConfigMap/target-ns/derived-cm", "NotFound catch-up must delete cross-GVR cached clone for matching trigger")
+		assert.NotContains(t, mc.deleted, "ConfigMap/target-ns/other-cm", "scoped catch-up cleanup must not delete another policy's clone")
 		_, retainedAfterNotFound := wm.dynamicWatchers[cmGVR].metadataCache[catchClone.GetUID()]
 		assert.False(t, retainedAfterNotFound)
 		wm.client = mc
