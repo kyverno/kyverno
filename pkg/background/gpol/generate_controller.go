@@ -747,7 +747,7 @@ func isPureClonePolicySpec(spec *policiesv1beta1.GeneratingPolicySpec) bool {
 		return false
 	}
 	for _, mc := range spec.MatchConditions {
-		if celTokensHaveAnyIdent(scanCELTokens(mc.Expression), "resource", "globalcontext", "http", "imagedata", "namespaceObject") {
+		if celTokensHaveAnyIdent(scanCELTokens(mc.Expression), "resource", "globalcontext", "http", "imagedata", "namespaceObject", "variables") {
 			return false
 		}
 	}
@@ -1099,10 +1099,69 @@ func celExprReferencesOldObject(expr string) bool {
 	toks := scanCELTokens(expr)
 	for i, tok := range toks {
 		if tok.isIdent && tok.val == "oldObject" {
-			if i == 0 || toks[i-1].val != "." || (i >= 2 && toks[i-2].isIdent && toks[i-2].val == "request") {
+			// Top-level oldObject (including optional oldObject.?foo where toks[i-1] is not '.'):
+			if i == 0 || toks[i-1].val != "." {
+				return true
+			}
+			// Explicit request.oldObject or parenthesized (request).oldObject:
+			if i >= 2 && isRequestReceiverAtEnd(toks[:i-1]) {
 				return true
 			}
 		}
+		// Optional/bracket access on request (or (request)): .?oldObject or ["oldObject"] / [?"oldObject"]
+		if !tok.isIdent && tok.val == "." && i >= 1 && i+2 < len(toks) &&
+			toks[i+1].val == "?" && toks[i+2].isIdent && toks[i+2].val == "oldObject" &&
+			isRequestReceiverAtEnd(toks[:i]) {
+			return true
+		}
+		if !tok.isIdent && tok.val == "[" && i >= 1 && i+1 < len(toks) && isRequestReceiverAtEnd(toks[:i]) {
+			idx := i + 1
+			if toks[idx].val == "?" && idx+1 < len(toks) {
+				idx++
+			}
+			if isCELStringLiteralToken(toks[idx]) && strings.Trim(toks[idx].val, "\"'`") == "oldObject" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isRequestReceiverAtEnd(prefix []celToken) bool {
+	if len(prefix) == 0 {
+		return false
+	}
+	last := len(prefix) - 1
+	if prefix[last].isIdent && prefix[last].val == "request" {
+		return last == 0 || prefix[last-1].val != "."
+	}
+	if !prefix[last].isIdent && prefix[last].val == ")" {
+		depth := 0
+		openIdx := -1
+		for j := last; j >= 0; j-- {
+			if !prefix[j].isIdent {
+				switch prefix[j].val {
+				case ")":
+					depth++
+				case "(":
+					depth--
+					if depth == 0 {
+						openIdx = j
+					}
+				}
+				if openIdx >= 0 {
+					break
+				}
+			}
+		}
+		if openIdx < 0 || (openIdx > 0 && (prefix[openIdx-1].isIdent || prefix[openIdx-1].val == ".")) {
+			return false
+		}
+		inner := prefix[openIdx+1 : last]
+		if len(inner) == 1 && inner[0].isIdent && inner[0].val == "request" {
+			return true
+		}
+		return isRequestReceiverAtEnd(inner)
 	}
 	return false
 }

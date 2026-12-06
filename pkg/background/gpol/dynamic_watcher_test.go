@@ -3706,26 +3706,34 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		assert.True(t, otherPolSameTrCached, "different-policy same-trigger control clone must remain cached")
 		wm.client = mc
 
-		// 4. handleDelete must NOT recreate a clone whose source-delete cleanup is pending!
-		mc.created = nil
-		mc.applied = nil
+		// 4. handleDelete on an isolated WatchManager must NOT recreate a clone whose source-delete cleanup is pending!
+		pendMC := &MockClient{}
 		pendClone, pendRes := makeCrossCloneRes("pol-dual-list", "pend-del-cm", "uid-pend-del-cm", tr.UID, "uid-pend-src")
-		wm.dynamicWatchers[cmGVR].metadataCache[pendClone.GetUID()] = pendRes
-		wm.pendingCloneDeletes = map[pendingCloneDeleteKey]struct{}{
-			{
-				gvr:           cmGVR,
-				policyKey:     "pol-dual-list",
-				triggerUID:    tr.UID,
-				sourceUID:     "uid-pend-src",
-				downstreamUID: pendClone.GetUID(),
-			}: {},
+		pendWM := &WatchManager{
+			log:    logging.WithName("test"),
+			client: pendMC,
+			dynamicWatchers: map[schema.GroupVersionResource]*watcher{
+				cmGVR: {
+					watcher:       watch.MockWatcher{StopFunc: func() {}},
+					metadataCache: map[types.UID]Resource{pendClone.GetUID(): pendRes},
+				},
+			},
+			pendingCloneDeletes: map[pendingCloneDeleteKey]string{
+				{
+					gvr:           cmGVR,
+					policyKey:     "pol-dual-list",
+					triggerUID:    tr.UID,
+					sourceUID:     "uid-pend-src",
+					downstreamUID: pendClone.GetUID(),
+				}: "",
+			},
 		}
-		wm.handleDelete(pendClone, cmGVR)
-		assert.Empty(t, mc.created, "handleDelete must not recreate clone while pending source-delete cleanup owns its deletion")
-		assert.Empty(t, mc.applied)
-		_, pendStillCached := wm.dynamicWatchers[cmGVR].metadataCache[pendClone.GetUID()]
+		pendWM.handleDelete(pendClone, cmGVR)
+		assert.Empty(t, pendMC.created, "handleDelete must not recreate clone while pending source-delete cleanup owns its deletion")
+		assert.Empty(t, pendMC.applied)
+		_, pendStillCached := pendWM.dynamicWatchers[cmGVR].metadataCache[pendClone.GetUID()]
 		assert.False(t, pendStillCached)
-		assert.Empty(t, wm.pendingCloneDeletes)
+		assert.Empty(t, pendWM.pendingCloneDeletes)
 
 		// 5. Retry conditional DELETE (UID + ResourceVersion):
 		//    5a) In-place clone refresh between selection and DELETE returns 409 Conflict -> re-read sees new source-uid and discards stale cleanup!
@@ -3772,20 +3780,23 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		assert.Equal(t, "30", sawRVPrecond.Load(), "retry DELETE must include checked ResourceVersion precondition")
 		assert.Equal(t, int32(1), refreshRetryAttempts.Load(), "discarded stale cleanup must not issue another DELETE against refreshed clone")
 
-		//    5b) Conflict where live object still carries the SAME deleted source UID updates cached RV and retries until deleted!
+		//    5b) Conflict where live object still carries the SAME deleted source UID records the checked RV in pendingCloneDeletes (without mutating cached desired Data) and retries until deleted!
 		bumpClone, bumpRes := makeCrossCloneRes("pol-dual-list", "bump-cm", "uid-bump-cm", tr.UID, "uid-src-bump")
 		bumpClone.SetResourceVersion("40")
+		require.NoError(t, unstructured.SetNestedField(bumpClone.Object, "desired", "data", "k"))
 		bumpRes.Data = bumpClone
 		wm.dynamicWatchers[cmGVR].metadataCache[bumpClone.GetUID()] = bumpRes
 		var (
-			failInitialBumpDel atomic.Bool
-			deletedWithNewRV   atomic.Bool
+			failInitialBumpDel     atomic.Bool
+			deletedWithNewRV       atomic.Bool
+			cachedDesiredPreserved atomic.Bool
 		)
 		failInitialBumpDel.Store(true)
 		mc.getFn = func(_ context.Context, _, _, _, name string) (*unstructured.Unstructured, error) {
 			if name == "bump-cm" {
 				bumped := bumpClone.DeepCopy()
 				bumped.SetResourceVersion("41")
+				_ = unstructured.SetNestedField(bumped.Object, "user-drift", "data", "k")
 				return bumped, nil
 			}
 			return nil, apierrors.NewNotFound(cmGVR.GroupResource(), name)
@@ -3799,6 +3810,10 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 					return apierrors.NewConflict(cmGVR.GroupResource(), "bump-cm", errors.New("rv bumped to 41"))
 				}
 				if *options.Preconditions.ResourceVersion == "41" {
+					wm.lock.Lock()
+					val, _, _ := unstructured.NestedString(wm.dynamicWatchers[cmGVR].metadataCache[bumpClone.GetUID()].Data.Object, "data", "k")
+					wm.lock.Unlock()
+					cachedDesiredPreserved.Store(val == "desired")
 					deletedWithNewRV.Store(true)
 					return nil
 				}
@@ -3816,6 +3831,7 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 			wm.lock.Unlock()
 			return !stillCachedBump && pendingCount == 0 && deletedWithNewRV.Load()
 		}, time.Second, 5*time.Millisecond, "conflict with unchanged source UID must refresh RV and retry deletion")
+		assert.True(t, cachedDesiredPreserved.Load(), "conflict re-read must not overwrite cached desired Data")
 		mc.deleteFn = nil
 		mc.getFn = nil
 	})

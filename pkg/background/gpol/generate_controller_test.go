@@ -1739,6 +1739,38 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 				{Expression: `generator.Apply(variables.nsName, [variables.source])`},
 			},
 		}), "plain static clone policy must remain eligible for direct clone fast path")
+		assert.False(t, isPureClonePolicySpec(&policiesv1beta1.GeneratingPolicySpec{
+			MatchConditions: []admissionregistrationv1.MatchCondition{
+				{Name: "var-mc", Expression: `variables.source.data.allow == "dHJ1ZQ=="`},
+			},
+			Variables: []admissionregistrationv1.Variable{
+				{Name: "nsName", Expression: "object.metadata.name"},
+				{Name: "source", Expression: `resource.Get("v1", "secrets", "mc-src-ns", "s1")`},
+			},
+			Generation: []policiesv1beta1.Generation{
+				{Expression: `generator.Apply(variables.nsName, [variables.source])`},
+			},
+		}), "matchCondition referencing source variable must disable direct clone fast path")
+		assert.False(t, isPureClonePolicySpec(&policiesv1beta1.GeneratingPolicySpec{
+			Variables: []admissionregistrationv1.Variable{
+				{Name: "source", Expression: `resource.Get("v1", "secrets", "mc-src-ns", "s1")`},
+			},
+			Generation: []policiesv1beta1.Generation{
+				{Expression: `generator.Apply(request.operation == "CREATE" ? "ns-a" : "ns-b", [variables.source])`},
+			},
+		}), "operation-dependent inline target namespace must disable direct clone fast path")
+		assert.True(t, isPureClonePolicySpec(&policiesv1beta1.GeneratingPolicySpec{
+			Variables: []admissionregistrationv1.Variable{
+				{Name: "source", Expression: `resource.Get("v1", "secrets", "mc-src-ns", "s1")`},
+			},
+			Generation: []policiesv1beta1.Generation{
+				{Expression: `generator.Apply("ns-a", [variables.source])`},
+			},
+		}), "literal inline target namespace must remain eligible for direct clone fast path")
+		assert.True(t, celExprReferencesOldObject(`request.operation == 'UPDATE' && request.oldObject.metadata.labels.phase == 'v1'`))
+		assert.True(t, celExprReferencesOldObject(`(request).oldObject != null`))
+		assert.True(t, celExprReferencesOldObject(`request["oldObject"] != null`))
+		assert.False(t, celExprReferencesOldObject(`object.oldObject == "custom-field"`))
 
 		ctrl, _, client, _ := newHarness(t, policy, ns1, src)
 		var (
