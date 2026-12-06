@@ -341,3 +341,67 @@ func TestMutate_LogsOnlyPoliciesThatChangedResource(t *testing.T) {
 	require.Len(t, lines, 1)
 	assert.Equal(t, "add-label", lines[0]["policy"])
 }
+
+func newDeploymentPolicyWithMutations(name string, mutations ...admissionregistrationv1alpha1.Mutation) *policiesv1beta1.MutatingPolicy {
+	policy := newDeploymentPolicy(name, admissionregistrationv1alpha1.Mutation{})
+	policy.Spec.Mutations = mutations
+	return policy
+}
+
+func TestMutate_LogsOnlyChangedMutationsOfAPolicy(t *testing.T) {
+	policy := newDeploymentPolicyWithMutations("two-mutations",
+		admissionregistrationv1alpha1.Mutation{
+			PatchType:          admissionregistrationv1alpha1.PatchTypeApplyConfiguration,
+			ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `Object{}`},
+		},
+		admissionregistrationv1alpha1.Mutation{
+			PatchType:          admissionregistrationv1alpha1.PatchTypeApplyConfiguration,
+			ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `Object{metadata: Object.metadata{labels: {"team": "platform"}}}`},
+		},
+	)
+	var log capturedLog
+	resp := newTraceTestHandler(t, false, []policiesv1beta1.MutatingPolicyLike{policy}, nil).mutate(
+		context.Background(),
+		log.logger(2),
+		deploymentRequest(),
+		[]string{"two-mutations"},
+		mpolengine.MatchNames("two-mutations"),
+	)
+	require.True(t, resp.Allowed)
+
+	lines := appliedLines(&log)
+	require.Len(t, lines, 1)
+	assert.Equal(t, []any{"mutations[1] (applyConfiguration)"}, lines[0]["rules"])
+}
+
+// TestMutate_LogsPoliciesWhosePatchesCancelOut: two policies change the resource in opposite
+// directions, so the aggregate patch handed to the API server is empty. Both still applied,
+// so both must be logged.
+func TestMutate_LogsPoliciesWhosePatchesCancelOut(t *testing.T) {
+	policies := []policiesv1beta1.MutatingPolicyLike{
+		newDeploymentPolicy("add-team", admissionregistrationv1alpha1.Mutation{
+			PatchType:          admissionregistrationv1alpha1.PatchTypeApplyConfiguration,
+			ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `Object{metadata: Object.metadata{labels: {"team": "platform"}}}`},
+		}),
+		newDeploymentPolicy("remove-team", admissionregistrationv1alpha1.Mutation{
+			PatchType: admissionregistrationv1alpha1.PatchTypeJSONPatch,
+			JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: `[JSONPatch{op: "remove", path: "/metadata/labels/team"}, JSONPatch{op: "remove", path: "/metadata/labels"}]`},
+		}),
+	}
+	names := []string{"add-team", "remove-team"}
+	var log capturedLog
+	resp := newTraceTestHandler(t, false, policies, nil).mutate(
+		context.Background(),
+		log.logger(2),
+		deploymentRequest(),
+		names,
+		mpolengine.MatchNames(names...),
+	)
+	require.True(t, resp.Allowed)
+	require.Empty(t, resp.Patch, "the two policies cancel each other out")
+
+	lines := appliedLines(&log)
+	require.Len(t, lines, 2)
+	assert.Equal(t, "add-team", lines[0]["policy"])
+	assert.Equal(t, "remove-team", lines[1]["policy"])
+}

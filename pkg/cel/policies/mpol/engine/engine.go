@@ -68,6 +68,9 @@ type MutatingPolicyResponse struct {
 	// Patched reports whether this policy changed the resource relative to the
 	// preceding state in the evaluation chain.
 	Patched bool
+	// ChangedMutations holds the indexes (into the policy's spec.mutations) of the
+	// mutations that actually changed the resource during this evaluation.
+	ChangedMutations []int
 	// Trace explains how this policy reached its result. It is nil unless the policy was
 	// compiled with tracing on, so callers must nil-check it. Mirrors vpol's
 	// ValidatingPolicyResponse.Trace (pkg/cel/engine/response.go).
@@ -449,6 +452,7 @@ func (e *engineImpl) handlePolicy(ctx context.Context, mpol Policy, attr admissi
 	} else {
 		// Surface evaluated audit annotations as report result properties on successful evaluation.
 		ruleResponse.Rules = append(ruleResponse.Rules, engineapi.RulePass("", engineapi.Mutation, "success", result.AuditAnnotations).WithStats(engineapi.NewExecutionStats(startTime, time.Now())))
+		ruleResponse.ChangedMutations = result.ChangedMutations
 		if tracing && result.Trace != nil {
 			result.Trace.Scope = scope
 			ruleResponse.Trace = result.Trace
