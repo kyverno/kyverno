@@ -3451,6 +3451,40 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		assert.Equal(t, int32(4), fallbackRequeues.Load(), "failed downstream propagation must requeue affected trigger")
 		assert.Equal(t, priorHash, dw.metadataCache[prodClone.GetUID()].Hash, "failed propagation must leave cached hash unchanged")
 		wm.client = mc
+
+		// Cross-GVR cached clone cleanup on reconnect when a previously observed source UID disappears!
+		cmGVR := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
+		crossClone := makeUnstructured("30", "", "v1", "ConfigMap", "derived-cm", "target-ns", "uid-cross-cm", map[string]string{
+			kyverno.LabelAppManagedBy:       kyverno.ValueKyvernoApp,
+			common.GenerateTriggerUIDLabel:  string(tr.UID),
+			common.GenerateSourceUIDLabel:   "uid-vanished-sec",
+			common.GeneratePolicyLabel:      "pol-dual-list",
+			common.GeneratePolicyScopeLabel: common.GeneratePolicyScopeCluster,
+		})
+		wm.dynamicWatchers[cmGVR] = &watcher{
+			watcher: watch.MockWatcher{StopFunc: func() {}},
+			metadataCache: map[types.UID]Resource{
+				crossClone.GetUID(): {
+					Name:      crossClone.GetName(),
+					Namespace: crossClone.GetNamespace(),
+					PolicyKey: "pol-dual-list",
+					Hash:      "hash-cm",
+					Labels:    crossClone.GetLabels(),
+					Data:      crossClone,
+				},
+			},
+		}
+		reconKey := sourceWatchKey{GVR: secretGVR, Namespace: "source-ns"}
+		reconSW := &sourceWatcher{
+			lastObjects: map[types.UID]sourceObjState{
+				"uid-vanished-sec": {name: "vanished", namespace: "source-ns", resourceVersion: "9"},
+			},
+		}
+		wm.sourceWatchers = map[sourceWatchKey]*sourceWatcher{reconKey: reconSW}
+		wm.reconcileSourceStateAfterReconnect(reconSW, reconKey, map[types.UID]sourceObjState{})
+		assert.Contains(t, mc.deleted, "ConfigMap/target-ns/derived-cm", "reconnect source disappearance must delete cross-GVR cached clone")
+		_, stillCached := wm.dynamicWatchers[cmGVR].metadataCache[crossClone.GetUID()]
+		assert.False(t, stillCached)
 	})
 
 	t.Run("RemoveTriggerSources invalidates in-flight tokens and failed second pass stops pass-one watchers", func(t *testing.T) {
