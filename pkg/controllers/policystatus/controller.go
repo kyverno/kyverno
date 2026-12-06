@@ -683,10 +683,14 @@ func (c controller) reconcileBeta1Conditions(ctx context.Context, policy enginea
 			return nil, err
 		}
 		if !canGen {
+			msg := "Removing generated ValidatingAdmissionPolicy; waiting for webhook reconciliation."
+			if !admissionEnabled {
+				msg = "Removing generated ValidatingAdmissionPolicy; admission evaluation is disabled."
+			}
 			status.SetReadyByCondition(
 				policiesv1beta1.PolicyConditionTypeWebhookConfigured,
 				metav1.ConditionFalse,
-				"Removing generated ValidatingAdmissionPolicy; waiting for webhook reconciliation.",
+				msg,
 			)
 			if strings.HasPrefix(status.Message, admissionpolicy.TypeCheckingWarningsPrefix) {
 				status.Message = ""

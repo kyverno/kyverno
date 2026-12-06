@@ -401,6 +401,30 @@ func TestCanGenerateVAP(t *testing.T) {
 	assert.False(t, listCalled, "listExceptions must not run when VAP generation is not enabled")
 	assert.Contains(t, reason, "not enabled")
 
+	// Admission evaluation disabled skips VAP generation even when validatingAdmissionPolicy.enabled is true.
+	vpolAdmissionOff := &policiesv1beta1.ValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "p"},
+		Spec: policiesv1beta1.ValidatingPolicySpec{
+			MatchConstraints: podsRule,
+			EvaluationConfiguration: &policiesv1beta1.EvaluationConfiguration{
+				Admission: &policiesv1beta1.AdmissionConfiguration{Enabled: ptr.To(false)},
+			},
+			AutogenConfiguration: &policiesv1beta1.ValidatingPolicyAutogenConfiguration{
+				PodControllers:            &policiesv1beta1.PodControllersGenerationConfiguration{Controllers: []string{}},
+				ValidatingAdmissionPolicy: &policiesv1beta1.VapGenerationConfiguration{Enabled: ptr.To(true)},
+			},
+			Validations: []admissionregistrationv1.Validation{{Expression: "true"}},
+		},
+	}
+	ok, reason, _, err = CanGenerateVAP(vpolAdmissionOff, func() ([]policiesv1beta1.PolicyException, error) {
+		listCalled = true
+		return nil, nil
+	})
+	require.NoError(t, err)
+	assert.False(t, ok)
+	assert.False(t, listCalled, "listExceptions must not run when admission evaluation is disabled")
+	assert.Contains(t, reason, "admission evaluation is disabled")
+
 	// Pod-controller autogen enabled skips VAP generation without calling listExceptions.
 	vpolAutogen := &policiesv1beta1.ValidatingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "p"},

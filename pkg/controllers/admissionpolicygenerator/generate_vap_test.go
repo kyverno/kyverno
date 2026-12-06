@@ -471,4 +471,31 @@ func TestHandleVAPGeneration_WritesOnlyGeneratedStatusAndAnnotation(t *testing.T
 	clearedPol, err := kyvernoForeign.PoliciesV1beta1().ValidatingPolicies().Get(ctx, disabledVPol.Name, metav1.GetOptions{})
 	require.NoError(t, err)
 	assert.False(t, clearedPol.Status.Generated)
+
+	// Disabling spec.evaluation.admission.enabled while validatingAdmissionPolicy.enabled remains true
+	// must also delete the owned VAP/binding and clear status.generated.
+	admissionOffVPol := updated.DeepCopy()
+	admissionOffVPol.UID = "vpol-uid-adm-off"
+	admissionOffVPol.Spec.EvaluationConfiguration = &policiesv1beta1.EvaluationConfiguration{
+		Admission: &policiesv1beta1.AdmissionConfiguration{Enabled: ptr.To(false)},
+	}
+	ownedVAP := createdVAP.DeepCopy()
+	ownedVAP.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: policiesv1beta1.GroupVersion.String(),
+		Kind:       admissionpolicy.ValidatingPolicyKind,
+		Name:       admissionOffVPol.Name,
+		UID:        admissionOffVPol.UID,
+	}}
+	ownedBinding := createdBinding.DeepCopy()
+	ownedBinding.OwnerReferences = ownedVAP.OwnerReferences
+	cAdmOff, kubeAdmOff, kyvernoAdmOff := newVAPTestController(t, admissionOffVPol, ownedVAP, ownedBinding)
+	require.NoError(t, cAdmOff.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(admissionOffVPol)))
+
+	_, vapErr := kubeAdmOff.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, ownedVAP.Name, metav1.GetOptions{})
+	assert.True(t, apierrors.IsNotFound(vapErr), "owned VAP must be deleted when admission evaluation is disabled")
+	_, bindErr := kubeAdmOff.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, ownedBinding.Name, metav1.GetOptions{})
+	assert.True(t, apierrors.IsNotFound(bindErr), "owned VAPBinding must be deleted when admission evaluation is disabled")
+	admOffPol, err := kyvernoAdmOff.PoliciesV1beta1().ValidatingPolicies().Get(ctx, admissionOffVPol.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.False(t, admOffPol.Status.Generated)
 }

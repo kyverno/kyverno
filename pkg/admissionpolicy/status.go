@@ -93,6 +93,9 @@ func CanGenerateVAP(
 	if pol == nil || !pol.GetSpec().GenerateValidatingAdmissionPolicyEnabled() {
 		return false, "skip generating ValidatingAdmissionPolicy: not enabled.", nil, nil
 	}
+	if !pol.GetSpec().AdmissionEnabled() {
+		return false, "skip generating ValidatingAdmissionPolicy: admission evaluation is disabled.", nil, nil
+	}
 	// Read autogen from the spec: status.autogen is written later by the
 	// policystatus controller and can still be empty on a new policy.
 	autogenConfigs, err := vpolautogen.Autogen(pol)
