@@ -352,21 +352,21 @@ func TestIsPodTemplateSpec(t *testing.T) {
 
 func TestExtractPodTemplates_ContainersWithoutImage(t *testing.T) {
 	// The image is set outside the template, as the Flink operator does with spec.image.
+	operatorTemplate := map[string]any{"spec": map[string]any{"containers": []any{
+		map[string]any{"name": "flink-main-container", "securityContext": map[string]any{"privileged": true}},
+	}}}
 	operator := map[string]any{"spec": map[string]any{
-		"image": "flink:1.19",
-		"podTemplate": map[string]any{"spec": map[string]any{"containers": []any{
-			map[string]any{"name": "flink-main-container"},
-		}}},
+		"image":       "flink:1.19",
+		"podTemplate": operatorTemplate,
 	}}
-	got := ExtractPodTemplates(operator)
-	assert.Len(t, got, 1)
-	assert.Equal(t, "spec.podTemplate", got[0].Path)
+	assert.Equal(t, []Extracted{{Template: operatorTemplate, Path: "spec.podTemplate"}}, ExtractPodTemplates(operator))
 
-	mixed := map[string]any{"spec": map[string]any{"template": map[string]any{"spec": map[string]any{"containers": []any{
+	// The sidecar without an image must stay in the extracted template, so a
+	// policy is evaluated against its privileged securityContext.
+	mixedTemplate := map[string]any{"spec": map[string]any{"containers": []any{
 		container("app", "nginx"),
 		map[string]any{"name": "sidecar", "securityContext": map[string]any{"privileged": true}},
-	}}}}}
-	got = ExtractPodTemplates(mixed)
-	assert.Len(t, got, 1)
-	assert.Equal(t, "spec.template", got[0].Path)
+	}}}
+	mixed := map[string]any{"spec": map[string]any{"template": mixedTemplate}}
+	assert.Equal(t, []Extracted{{Template: mixedTemplate, Path: "spec.template"}}, ExtractPodTemplates(mixed))
 }
