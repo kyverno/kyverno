@@ -25,6 +25,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/utils/generator"
 	kubeutils "github.com/kyverno/kyverno/pkg/utils/kube"
 	"go.uber.org/multierr"
+	admissionv1 "k8s.io/api/admission/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/labels"
@@ -94,6 +95,7 @@ type policyController struct {
 
 	pendingRequeueMu       sync.Mutex
 	pendingTriggerRequeues map[string][]kyverno.ResourceSpec
+	pendingRequeueOps      map[string]admissionv1.Operation
 }
 
 // NewPolicyController create a new PolicyController

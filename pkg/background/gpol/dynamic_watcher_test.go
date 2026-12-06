@@ -3010,11 +3010,99 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		require.Error(t, err)
 
 		wm.lock.Lock()
-		assert.Equal(t, 1, wm.sourceRefCount[sourceWatchKey{GVR: secretGVR, Namespace: "source-ns"}])
-		assert.Zero(t, wm.sourceRefCount[sourceWatchKey{GVR: cmGVR, Namespace: "source-ns"}])
-		require.Len(t, wm.watchedSources["pol-tx"]["uid-1"].sources, 1)
-		assert.Equal(t, secretGVR, wm.watchedSources["pol-tx"]["uid-1"].sources[0].GVR)
+		secRefs := wm.sourceRefCount[sourceWatchKey{GVR: secretGVR, Namespace: "source-ns"}]
+		cmRefs := wm.sourceRefCount[sourceWatchKey{GVR: cmGVR, Namespace: "source-ns"}]
+		keptSources := append([]libs.WatchedSource(nil), wm.watchedSources["pol-tx"]["uid-1"].sources...)
 		wm.lock.Unlock()
+
+		assert.Equal(t, 1, secRefs)
+		assert.Zero(t, cmRefs)
+		require.Len(t, keptSources, 1)
+		assert.Equal(t, secretGVR, keptSources[0].GVR)
+	})
+
+	t.Run("stale eval token does not overwrite newer source set and deselected source update skips clone copy", func(t *testing.T) {
+		t.Parallel()
+		fakeClient, err := dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			secretGVR: "SecretList",
+		})
+		require.NoError(t, err)
+		fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{secretGVR}))
+
+		wm := NewWatchManager(logging.WithName("test"), fakeClient)
+		t.Cleanup(wm.Shutdown)
+
+		tr := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "ns-1", UID: "uid-1"}
+		tokOlder := wm.NextSourceEvalToken("pol-seq", tr.UID)
+		tokNewer := wm.NextSourceEvalToken("pol-seq", tr.UID)
+
+		// Newer evaluation commits first with sec-new.
+		require.NoError(t, wm.SyncSourceWatchersWithToken("pol-seq", &tr, []libs.WatchedSource{{
+			GVR:       secretGVR,
+			Namespace: "source-ns",
+			Name:      "sec-new",
+		}}, tokNewer))
+
+		// Older evaluation arriving later must NOT overwrite sec-new with sec-stale.
+		require.NoError(t, wm.SyncSourceWatchersWithToken("pol-seq", &tr, []libs.WatchedSource{{
+			GVR:       secretGVR,
+			Namespace: "source-ns",
+			Name:      "sec-stale",
+		}}, tokOlder))
+
+		wm.lock.Lock()
+		committed := append([]libs.WatchedSource(nil), wm.watchedSources["pol-seq"][tr.UID].sources...)
+		wm.lock.Unlock()
+		require.Len(t, committed, 1)
+		assert.Equal(t, "sec-new", committed[0].Name)
+
+		// Verify handleUpdateFromWatcher skips propagating a source revision that lost its List selector label.
+		clonedDownstream := makeUnstructured("4", "", "v1", "Secret", "sec-list", "target-ns", "uid-down", map[string]string{
+			kyverno.LabelAppManagedBy:       kyverno.ValueKyvernoApp,
+			common.GeneratePolicyLabel:      "pol-list",
+			common.GeneratePolicyScopeLabel: common.GeneratePolicyScopeCluster,
+			common.GenerateTriggerUIDLabel:  string(tr.UID),
+			common.GenerateSourceUIDLabel:   "uid-src-list",
+		})
+		mc := &MockClient{listItems: []unstructured.Unstructured{*clonedDownstream}}
+		dw := &watcher{metadataCache: map[types.UID]Resource{
+			clonedDownstream.GetUID(): {
+				Name:      clonedDownstream.GetName(),
+				Namespace: clonedDownstream.GetNamespace(),
+				Labels:    clonedDownstream.GetLabels(),
+				Hash:      reportutils.CalculateResourceHash(*clonedDownstream),
+				Data:      clonedDownstream,
+				PolicyKey: "pol-list",
+			},
+		}}
+		wm2 := &WatchManager{
+			log:             logging.WithName("test"),
+			client:          mc,
+			dynamicWatchers: map[schema.GroupVersionResource]*watcher{secretGVR: dw},
+			watchedSources: map[string]map[types.UID]triggerWatchedSources{
+				"pol-list": {
+					tr.UID: {
+						trigger: tr,
+						sources: []libs.WatchedSource{{
+							GVR:       secretGVR,
+							Namespace: "source-ns",
+							Selector:  map[string]string{"sync": "true"},
+						}},
+					},
+				},
+			},
+		}
+		deselectedSrc := makeUnstructured("5", "", "v1", "Secret", "sec-list", "source-ns", "uid-src-list", map[string]string{})
+		wm2.handleUpdateFromWatcher(dw, deselectedSrc, secretGVR)
+		assert.Empty(t, mc.updated, "must not copy deselected source data onto downstream before cleanup")
+
+		// Shutdown must prevent new downstream watch registrations (#10).
+		wm2.Shutdown()
+		require.NoError(t, wm2.SyncWatchers("pol-list", &tr, []*unstructured.Unstructured{clonedDownstream}, false))
+		wm2.lock.Lock()
+		emptyAfterShutdown := len(wm2.dynamicWatchers) == 0 && len(wm2.policyRefs) == 0
+		wm2.lock.Unlock()
+		assert.True(t, emptyAfterShutdown)
 	})
 
 	t.Run("closed source watch stream self-heals and retries unsubmitted requeues", func(t *testing.T) {
