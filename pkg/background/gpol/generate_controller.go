@@ -79,7 +79,7 @@ func NewCELGenerateController(
 		log.Error(err, "failed to get RESTMapper, falling back to default mapper")
 		restMapper = meta.NewDefaultRESTMapper(nil)
 	}
-	return &CELGenerateController{
+	ctrl := &CELGenerateController{
 		client:        client,
 		kyvernoClient: kyvernoClient,
 		restMapper:    restMapper,
@@ -92,9 +92,22 @@ func NewCELGenerateController(
 		log:           log,
 		configuration: configuration,
 	}
+	ctrl.bindWatchManagerCallbacks()
+	return ctrl
+}
+
+func (c *CELGenerateController) bindWatchManagerCallbacks() {
+	if c == nil || c.watchManager == nil || c.provider == nil {
+		return
+	}
+	c.watchManager.ensurePolicyHasExceptionsFunc(func(policyKey string) bool {
+		p, err := c.provider.Get(context.Background(), policyKey)
+		return err != nil || len(p.Exceptions) > 0
+	})
 }
 
 func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
+	c.bindWatchManagerCallbacks()
 	logger := c.log.WithValues("name", ur.GetName(), "policy", ur.Spec.GetPolicyKey())
 	generatedResources := make([]kyverno.ResourceSpec, 0)
 	logger.V(2).Info("start processing UR", "ur", ur.Name, "resourceVersion", ur.GetResourceVersion())
@@ -176,7 +189,7 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 		if admissionRequest == nil {
 			preferredOp := ur.Spec.Context.AdmissionRequestInfo.Operation
 			op, opAllowed := selectBackgroundOperation(matchConstraints, triggerGVR, trigger.GetName(), preferredOp)
-			if !opAllowed || (op == admissionv1.Update && hasOldObjectMatch) {
+			if !opAllowed || (hasOldObjectMatch && (op == admissionv1.Update || (preferredOp == "" && ur.Spec.RuleContext[i].Synchronize))) {
 				if !isSync {
 					c.watchManager.RemoveTriggerSources(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger)
 				}
@@ -329,7 +342,7 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 						}
 					}
 					completeDownstreams := watchersSynced && (!ur.Spec.RuleContext[i].CacheRestore || len(resourcesToSync) > 0)
-					allowDirectClone := completeDownstreams && canAllowDirectCloneFastPath(policySpec, trigger.GetUID(), trackedSources, resourcesToSync)
+					allowDirectClone := completeDownstreams && len(policy.Exceptions) == 0 && canAllowDirectCloneFastPath(policySpec, trigger.GetUID(), trackedSources, resourcesToSync)
 					if err := c.watchManager.SyncSourceWatchersWithState(
 						ur.Spec.GetPolicyKey(),
 						&ur.Spec.RuleContext[i].Trigger,
