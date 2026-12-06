@@ -351,22 +351,29 @@ func TestIsPodTemplateSpec(t *testing.T) {
 }
 
 func TestExtractPodTemplates_ContainersWithoutImage(t *testing.T) {
+	// Each call builds a fresh map, so the expected template never aliases the
+	// input that extraction returns a reference to.
+	//
 	// The image is set outside the template, as the Flink operator does with spec.image.
-	operatorTemplate := map[string]any{"spec": map[string]any{"containers": []any{
-		map[string]any{"name": "flink-main-container", "securityContext": map[string]any{"privileged": true}},
-	}}}
+	operatorTemplate := func() map[string]any {
+		return map[string]any{"spec": map[string]any{"containers": []any{
+			map[string]any{"name": "flink-main-container", "securityContext": map[string]any{"privileged": true}},
+		}}}
+	}
 	operator := map[string]any{"spec": map[string]any{
 		"image":       "flink:1.19",
-		"podTemplate": operatorTemplate,
+		"podTemplate": operatorTemplate(),
 	}}
-	assert.Equal(t, []Extracted{{Template: operatorTemplate, Path: "spec.podTemplate"}}, ExtractPodTemplates(operator))
+	assert.Equal(t, []Extracted{{Template: operatorTemplate(), Path: "spec.podTemplate"}}, ExtractPodTemplates(operator))
 
 	// The sidecar without an image must stay in the extracted template, so a
 	// policy is evaluated against its privileged securityContext.
-	mixedTemplate := map[string]any{"spec": map[string]any{"containers": []any{
-		container("app", "nginx"),
-		map[string]any{"name": "sidecar", "securityContext": map[string]any{"privileged": true}},
-	}}}
-	mixed := map[string]any{"spec": map[string]any{"template": mixedTemplate}}
-	assert.Equal(t, []Extracted{{Template: mixedTemplate, Path: "spec.template"}}, ExtractPodTemplates(mixed))
+	mixedTemplate := func() map[string]any {
+		return map[string]any{"spec": map[string]any{"containers": []any{
+			container("app", "nginx"),
+			map[string]any{"name": "sidecar", "securityContext": map[string]any{"privileged": true}},
+		}}}
+	}
+	mixed := map[string]any{"spec": map[string]any{"template": mixedTemplate()}}
+	assert.Equal(t, []Extracted{{Template: mixedTemplate(), Path: "spec.template"}}, ExtractPodTemplates(mixed))
 }
