@@ -3767,9 +3767,7 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 			// Simulate in-place clone refresh updating RV to 31 before retry DELETE lands!
 			return apierrors.NewConflict(cmGVR.GroupResource(), "refresh-cm", errors.New("rv conflict"))
 		}
-		wm.lock.Lock()
-		assert.False(t, wm.deleteClonesForPolicyTriggerSourceLocked("pol-dual-list", tr.UID, "uid-src-old"))
-		wm.lock.Unlock()
+		assert.False(t, wm.deleteClonesByPolicyTriggerSourceUID(context.Background(), "pol-dual-list", tr.UID, "uid-src-old"))
 		failInitialRefreshDel.Store(false)
 		require.Eventually(t, func() bool {
 			wm.lock.Lock()
@@ -3820,9 +3818,7 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 			}
 			return errors.New("missing expected RV precondition")
 		}
-		wm.lock.Lock()
-		assert.False(t, wm.deleteClonesForPolicyTriggerSourceLocked("pol-dual-list", tr.UID, "uid-src-bump"))
-		wm.lock.Unlock()
+		assert.False(t, wm.deleteClonesByPolicyTriggerSourceUID(context.Background(), "pol-dual-list", tr.UID, "uid-src-bump"))
 		failInitialBumpDel.Store(false)
 		require.Eventually(t, func() bool {
 			wm.lock.Lock()

@@ -2111,6 +2111,21 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 			},
 		}
 		ctrlP, wmP, clientP, _ := newHarness(t, purePolicy, polexTargetNS, polexSrc)
+		var (
+			polexWritesMu sync.Mutex
+			polexWrites   []string
+		)
+		clientP.writeMu.Lock()
+		clientP.onWrite = func(namespace string, obj *unstructured.Unstructured) {
+			if namespace == "polex-target-ns" && obj.GetName() == "polex-sec" {
+				val, _, _ := unstructured.NestedString(obj.Object, "data", "k")
+				polexWritesMu.Lock()
+				polexWrites = append(polexWrites, val)
+				polexWritesMu.Unlock()
+			}
+		}
+		clientP.writeMu.Unlock()
+
 		require.NoError(t, ctrlP.ProcessUR(&kyvernov2.UpdateRequest{
 			ObjectMeta: metav1.ObjectMeta{Name: "ur-polex-init"},
 			Spec: kyvernov2.UpdateRequestSpec{
@@ -2160,10 +2175,42 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 			wmP.lock.Unlock()
 			return !stillWatchingSources
 		}, 3*time.Second, 20*time.Millisecond, "newly active PolicyException must force ProcessUR re-evaluation instead of direct-clone fast path")
+
+		// Send a SECOND source revision AFTER watchedSources removal and deterministically process its downstream watch event!
+		polexSrcV3 := polexSrcV2.DeepCopy()
+		polexSrcV3.SetResourceVersion("10")
+		require.NoError(t, unstructured.SetNestedField(polexSrcV3.Object, "djM=", "data", "k"))
+		_, err = clientP.GetDynamicInterface().Resource(secretGVR).Namespace("polex-src-ns").Update(context.Background(), polexSrcV3, metav1.UpdateOptions{})
+		require.NoError(t, err)
+		wmP.handleUpdate(polexSrcV3, secretGVR)
+
+		polexWritesMu.Lock()
+		assert.NotContains(t, polexWrites, "djI=", "first post-exception source revision must never write to target Secret")
+		assert.NotContains(t, polexWrites, "djM=", "post-skip source revision after watchedSources removal must never write to target Secret")
+		polexWritesMu.Unlock()
+
 		afterPolexClone, err := clientP.GetResource(context.Background(), "v1", "Secret", "polex-target-ns", "polex-sec")
 		require.NoError(t, err)
 		gotVal, _, _ := unstructured.NestedString(afterPolexClone.Object, "data", "k")
 		assert.Equal(t, "djE=", gotVal, "exempted trigger must not receive updated source data via fast path")
+
+		// Also verify policyReferencesOldObject covers Variables and Generation expressions, and canAllowDirectCloneFastPath rejects cross-GVR clones!
+		assert.True(t, policyReferencesOldObject(&policiesv1beta1.GeneratingPolicySpec{
+			Variables: []admissionregistrationv1.Variable{{Name: "prev", Expression: "oldObject.metadata.name"}},
+		}))
+		assert.True(t, policyReferencesOldObject(&policiesv1beta1.GeneratingPolicySpec{
+			Generation: []policiesv1beta1.Generation{{Expression: `generator.Apply(request.oldObject.metadata.name, [])`}},
+		}))
+		cmFromSec := makeUnstructured("1", "", "v1", "ConfigMap", "derived-cm", "polex-target-ns", "uid-cm-from-sec", map[string]string{
+			common.GenerateSourceUIDLabel: "uid-polex-src",
+		})
+		assert.False(t, canAllowDirectCloneFastPath(
+			&purePolicy.Spec,
+			ctrlP.restMapper,
+			polexTargetNS.GetUID(),
+			[]libs.WatchedSource{{GVR: secretGVR, Namespace: "polex-src-ns", Name: "polex-sec", Found: true, UID: "uid-polex-src"}},
+			[]*unstructured.Unstructured{cmFromSec},
+		), "cross-GVR generated resource must disable direct-clone fast path")
 	})
 }
 
