@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,13 +23,16 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes"
 	eventsv1 "k8s.io/client-go/kubernetes/typed/events/v1"
 	"k8s.io/client-go/rest"
+	ktesting "k8s.io/client-go/testing"
 )
 
 type mockRESTMapper struct {
@@ -2780,38 +2784,32 @@ func TestWatchManager_WatchedSourcesLifecycleAndEvents(t *testing.T) {
 	t.Parallel()
 
 	secretGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}
+	nsKey := sourceWatchKey{GVR: secretGVR, Namespace: "source-ns"}
 	triggerA := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "target-ns-1", UID: "uid-ns-1"}
 	triggerB := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "target-ns-2", UID: "uid-ns-2"}
 
-	stopped := false
-	mc := &MockClient{listItems: []unstructured.Unstructured{}}
-	wm := &WatchManager{
-		log:    logging.WithName("test"),
-		client: mc,
-		dynamicWatchers: map[schema.GroupVersionResource]*watcher{
-			secretGVR: {
-				watcher:       watch.MockWatcher{StopFunc: func() { stopped = true }},
-				metadataCache: map[types.UID]Resource{},
-			},
-		},
-		policyRefs:     map[string][]schema.GroupVersionResource{},
-		sourceRefs:     map[string][]schema.GroupVersionResource{},
-		watchedSources: map[string]map[types.UID]triggerWatchedSources{},
-		refCount:       map[schema.GroupVersionResource]int{},
-	}
+	fakeClient, err := dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		secretGVR: "SecretList",
+	})
+	require.NoError(t, err)
+	fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{secretGVR}))
+
+	wm := NewWatchManager(logging.WithName("test"), fakeClient)
+	wm.sourceRetryInterval = 10 * time.Millisecond
+	t.Cleanup(wm.Shutdown)
 
 	var (
 		mu       sync.Mutex
 		requeued map[string][]kyverno.ResourceSpec
 	)
-	wm.SetRequeueTriggerFunc(func(_ context.Context, policyKey string, triggers []kyverno.ResourceSpec) error {
+	wm.SetRequeueTriggerFunc(func(_ context.Context, policyKey string, triggers []kyverno.ResourceSpec) ([]kyverno.ResourceSpec, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		if requeued == nil {
 			requeued = map[string][]kyverno.ResourceSpec{}
 		}
 		requeued[policyKey] = append(requeued[policyKey], triggers...)
-		return nil
+		return nil, nil
 	})
 	takeRequeued := func() map[string][]kyverno.ResourceSpec {
 		mu.Lock()
@@ -2821,78 +2819,307 @@ func TestWatchManager_WatchedSourcesLifecycleAndEvents(t *testing.T) {
 		return out
 	}
 
-	// Register named source for triggerA and label-selected source for triggerB.
-	require.NoError(t, wm.SyncSourceWatchers("clone-pol", &triggerA, []libs.WatchedSource{{
-		GVR:       secretGVR,
-		Namespace: "source-ns",
-		Name:      "source-secret",
-		Found:     true,
-	}}))
+	// Register triggerA with BOTH a named Get and a labeled List on the same GVR/namespace:
+	// a single Added event matching both must enqueue triggerA at most once (deduplicated),
+	// and a later List selector exit must NOT be hidden by the still-matching named Get.
+	require.NoError(t, wm.SyncSourceWatchers("combo-pol", &triggerA, []libs.WatchedSource{
+		{
+			GVR:       secretGVR,
+			Namespace: "source-ns",
+			Name:      "source-secret",
+			Found:     false,
+		},
+		{
+			GVR:       secretGVR,
+			Namespace: "source-ns",
+			Selector:  map[string]string{"sync": "true"},
+			Found:     false,
+		},
+	}))
 	require.NoError(t, wm.SyncSourceWatchers("list-pol", &triggerB, []libs.WatchedSource{{
 		GVR:       secretGVR,
 		Namespace: "source-ns",
 		Selector:  map[string]string{"sync": "true"},
-		Found:     true,
+		Found:     false,
 	}}))
-	assert.Equal(t, 2, wm.refCount[secretGVR], "one source ref per policy")
 
-	// Kyverno-managed downstream objects must never fire source requeue on handleAdd.
+	wm.lock.Lock()
+	assert.Equal(t, 2, wm.sourceRefCount[nsKey], "one namespace-scoped source ref per policy")
+	sw := wm.sourceWatchers[nsKey]
+	wm.lock.Unlock()
+	require.NotNil(t, sw)
+
+	// Kyverno-managed downstream objects must never fire source requeue on handleSourceAdd.
 	kyvernoManaged := makeUnstructured("1", "", "v1", "Secret", "source-secret", "source-ns", "uid-kyverno", map[string]string{
 		kyverno.LabelAppManagedBy: kyverno.ValueKyvernoApp,
 		"sync":                    "true",
 	})
-	wm.handleAdd(kyvernoManaged, secretGVR)
+	wm.handleSourceAdd(sw, nsKey, kyvernoManaged)
 	assert.Empty(t, takeRequeued())
 
-	// Adding source-secret without label sync=true triggers clone-pol (triggerA) only.
-	srcNamed := makeUnstructured("2", "", "v1", "Secret", "source-secret", "source-ns", "uid-src-1", nil)
-	wm.handleAdd(srcNamed, secretGVR)
-	got := takeRequeued()
-	require.Len(t, got, 1)
-	assert.Equal(t, []kyverno.ResourceSpec{triggerA}, got["clone-pol"])
-
-	// Updating an existing secret to add sync=true triggers list-pol (triggerB).
-	srcLabeled := makeUnstructured("3", "", "v1", "Secret", "other-secret", "source-ns", "uid-src-2", map[string]string{
+	// Adding source-secret WITH sync=true matches both WatchedSources of combo-pol,
+	// yet combo-pol must receive triggerA only ONCE (no duplicate RuleContexts).
+	srcBoth := makeUnstructured("2", "", "v1", "Secret", "source-secret", "source-ns", "uid-src-1", map[string]string{
 		"sync": "true",
 	})
-	wm.handleUpdate(srcLabeled, secretGVR)
-	got = takeRequeued()
-	require.Len(t, got, 1)
+	wm.handleSourceAdd(sw, nsKey, srcBoth)
+	got := takeRequeued()
+	require.Len(t, got, 2)
+	assert.Equal(t, []kyverno.ResourceSpec{triggerA}, got["combo-pol"], "must deduplicate trigger across multiple matching selectors")
 	assert.Equal(t, []kyverno.ResourceSpec{triggerB}, got["list-pol"])
 
-	// Simulate that list-pol now has a cached downstream cloned from uid-src-2; removing sync=true
-	// must requeue triggerB instead of propagating data to the deselected clone.
-	clonedDownstream := makeUnstructured("4", "", "v1", "Secret", "other-secret", "target-ns-2", "uid-down-2", map[string]string{
-		kyverno.LabelAppManagedBy:       kyverno.ValueKyvernoApp,
-		common.GeneratePolicyLabel:      "list-pol",
-		common.GeneratePolicyScopeLabel: common.GeneratePolicyScopeCluster,
-		common.GenerateTriggerUIDLabel:  string(triggerB.UID),
-		common.GenerateSourceUIDLabel:   "uid-src-2",
+	// Removing sync=true from source-secret exits the List selector while the named Get still matches:
+	// BOTH combo-pol and list-pol must be requeued (matching Get must NOT hide List selector exit).
+	srcLostLabel := makeUnstructured("3", "", "v1", "Secret", "source-secret", "source-ns", "uid-src-1", map[string]string{})
+	wm.handleSourceUpdate(sw, nsKey, srcLostLabel)
+	got = takeRequeued()
+	require.Len(t, got, 2)
+	assert.Equal(t, []kyverno.ResourceSpec{triggerA}, got["combo-pol"])
+	assert.Equal(t, []kyverno.ResourceSpec{triggerB}, got["list-pol"])
+
+	// Re-adding sync=true enters the List selector again and requeues both policies.
+	srcRegainedLabel := makeUnstructured("4", "", "v1", "Secret", "source-secret", "source-ns", "uid-src-1", map[string]string{
+		"sync": "true",
 	})
-	wm.dynamicWatchers[secretGVR].metadataCache[clonedDownstream.GetUID()] = Resource{
-		Name:      clonedDownstream.GetName(),
-		Namespace: clonedDownstream.GetNamespace(),
-		Labels:    clonedDownstream.GetLabels(),
-		Hash:      reportutils.CalculateResourceHash(*clonedDownstream),
-		Data:      clonedDownstream,
-		PolicyKey: "list-pol",
-	}
-	mc.listItems = []unstructured.Unstructured{*clonedDownstream}
-
-	srcUnlabeled := makeUnstructured("5", "", "v1", "Secret", "other-secret", "source-ns", "uid-src-2", map[string]string{})
-	wm.handleUpdate(srcUnlabeled, secretGVR)
+	wm.handleSourceUpdate(sw, nsKey, srcRegainedLabel)
 	got = takeRequeued()
-	require.Len(t, got, 1)
-	assert.Equal(t, []kyverno.ResourceSpec{triggerB}, got["list-pol"])
-	assert.Empty(t, mc.updated, "deselected source update must not propagate directly before cleanup")
+	require.Len(t, got, 2)
 
-	// Deleting triggerA drops clone-pol's source ref while list-pol keeps the watcher running.
-	wm.DeleteDownstreams("clone-pol", &triggerA)
-	assert.Equal(t, 1, wm.refCount[secretGVR])
-	assert.False(t, stopped)
+	// DeleteDownstreams keeps triggerA's source registration intact (for non-matching re-evaluations),
+	// whereas RemoveTriggerSources drops triggerA's source ref while list-pol keeps the watcher running.
+	wm.DeleteDownstreams("combo-pol", &triggerA)
+	wm.lock.Lock()
+	assert.Equal(t, 2, wm.sourceRefCount[nsKey], "DeleteDownstreams must retain source registrations")
+	wm.lock.Unlock()
 
-	// Removing list-pol releases the final ref and stops the watcher.
+	wm.RemoveTriggerSources("combo-pol", &triggerA)
+	wm.lock.Lock()
+	assert.Equal(t, 1, wm.sourceRefCount[nsKey])
+	wm.lock.Unlock()
+	assert.False(t, sw.isStopped())
+
+	// Removing list-pol releases the final ref and stops the namespace-scoped source watcher.
 	wm.RemoveWatchersForPolicy("list-pol", true)
-	assert.Zero(t, wm.refCount[secretGVR])
-	assert.True(t, stopped)
+	wm.lock.Lock()
+	assert.Zero(t, wm.sourceRefCount[nsKey])
+	wm.lock.Unlock()
+	assert.True(t, sw.isStopped())
+}
+
+func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
+	t.Parallel()
+
+	secretGVR := schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
+	cmGVR := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
+
+	t.Run("shared watcher catch-up and stale-RV catch-up fire outside lock", func(t *testing.T) {
+		t.Parallel()
+		existingSec := makeUnstructured("15", "", "v1", "Secret", "already-created", "source-ns", "uid-s1", nil)
+		fakeClient, err := dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			secretGVR: "SecretList",
+		}, existingSec)
+		require.NoError(t, err)
+		fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{secretGVR}))
+
+		wm := NewWatchManager(logging.WithName("test"), fakeClient)
+		t.Cleanup(wm.Shutdown)
+
+		var (
+			mu   sync.Mutex
+			hits []types.UID
+		)
+		wm.SetRequeueTriggerFunc(func(_ context.Context, _ string, triggers []kyverno.ResourceSpec) ([]kyverno.ResourceSpec, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, tr := range triggers {
+				hits = append(hits, tr.UID)
+			}
+			return nil, nil
+		})
+
+		// Trigger 1 starts the source watcher on source-ns/secrets.
+		tr1 := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "ns-1", UID: "uid-1"}
+		require.NoError(t, wm.SyncSourceWatchers("pol-a", &tr1, []libs.WatchedSource{{
+			GVR:             secretGVR,
+			Namespace:       "source-ns",
+			Name:            "already-created",
+			Found:           true,
+			ResourceVersion: "15",
+		}}))
+		mu.Lock()
+		assert.Empty(t, hits, "matching RV 15 needs no catch-up requeue")
+		mu.Unlock()
+
+		// Trigger 2 shares the ALREADY-running watcher, observed Found=false before creation -> must catch up!
+		tr2 := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "ns-2", UID: "uid-2"}
+		require.NoError(t, wm.SyncSourceWatchers("pol-b", &tr2, []libs.WatchedSource{{
+			GVR:       secretGVR,
+			Namespace: "source-ns",
+			Name:      "already-created",
+			Found:     false,
+		}}))
+		mu.Lock()
+		assert.Equal(t, []types.UID{"uid-2"}, hits, "shared watcher must still catch up missing observation")
+		hits = nil
+		mu.Unlock()
+
+		// Trigger 3 observed Found=true at stale RV "10", while live object is at RV "15" -> must catch up!
+		tr3 := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "ns-3", UID: "uid-3"}
+		require.NoError(t, wm.SyncSourceWatchers("pol-c", &tr3, []libs.WatchedSource{{
+			GVR:             secretGVR,
+			Namespace:       "source-ns",
+			Name:            "already-created",
+			Found:           true,
+			ResourceVersion: "10",
+		}}))
+		mu.Lock()
+		assert.Equal(t, []types.UID{"uid-3"}, hits, "stale RV observation must trigger catch-up requeue")
+		mu.Unlock()
+	})
+
+	t.Run("failed initial LIST does not fall back to RV 1 and rolls back transactionally", func(t *testing.T) {
+		t.Parallel()
+		scheme := runtime.NewScheme()
+		dynFake := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+			secretGVR: "SecretList",
+			cmGVR:     "ConfigMapList",
+		})
+		dynFake.PrependReactor("list", "configmaps", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("apiserver unavailable")
+		})
+		disco := dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{secretGVR, cmGVR})
+		client := dclient.NewFakeClientWithDisco(dynFake, nil, disco)
+
+		wm := NewWatchManager(logging.WithName("test"), client)
+		t.Cleanup(wm.Shutdown)
+
+		tr := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "ns-1", UID: "uid-1"}
+		require.NoError(t, wm.SyncSourceWatchers("pol-tx", &tr, []libs.WatchedSource{{
+			GVR:       secretGVR,
+			Namespace: "source-ns",
+			Name:      "sec-a",
+		}}))
+
+		// Attempt to switch pol-tx from Secret (valid) to ConfigMap (LIST fails):
+		// must return an error, register no ConfigMap watcher, and preserve Secret registration!
+		err := wm.SyncSourceWatchers("pol-tx", &tr, []libs.WatchedSource{{
+			GVR:       cmGVR,
+			Namespace: "source-ns",
+			Name:      "cm-b",
+		}})
+		require.Error(t, err)
+
+		wm.lock.Lock()
+		assert.Equal(t, 1, wm.sourceRefCount[sourceWatchKey{GVR: secretGVR, Namespace: "source-ns"}])
+		assert.Zero(t, wm.sourceRefCount[sourceWatchKey{GVR: cmGVR, Namespace: "source-ns"}])
+		require.Len(t, wm.watchedSources["pol-tx"]["uid-1"].sources, 1)
+		assert.Equal(t, secretGVR, wm.watchedSources["pol-tx"]["uid-1"].sources[0].GVR)
+		wm.lock.Unlock()
+	})
+
+	t.Run("closed source watch stream self-heals and retries unsubmitted requeues", func(t *testing.T) {
+		t.Parallel()
+		scheme := runtime.NewScheme()
+		dynFake := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+			secretGVR: "SecretList",
+		})
+		var (
+			watchMu    sync.Mutex
+			watches    []*watch.RaceFreeFakeWatcher
+			watchCalls atomic.Int32
+		)
+		dynFake.PrependWatchReactor("secrets", func(action ktesting.Action) (bool, watch.Interface, error) {
+			// Verify namespace-local watch scoping (Thread #8)!
+			assert.Equal(t, "source-ns", action.GetNamespace())
+			fw := watch.NewRaceFreeFake()
+			watchMu.Lock()
+			watches = append(watches, fw)
+			watchMu.Unlock()
+			watchCalls.Add(1)
+			return true, fw, nil
+		})
+		disco := dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{secretGVR})
+		client := dclient.NewFakeClientWithDisco(dynFake, nil, disco)
+
+		wm := NewWatchManager(logging.WithName("test"), client)
+		wm.sourceRetryInterval = 10 * time.Millisecond
+		t.Cleanup(wm.Shutdown)
+
+		var requeueCalls atomic.Int32
+		wm.SetRequeueTriggerFunc(func(_ context.Context, _ string, triggers []kyverno.ResourceSpec) ([]kyverno.ResourceSpec, error) {
+			n := requeueCalls.Add(1)
+			if n == 1 {
+				// Simulate transient creation failure: return triggers as unsubmitted for backoff retry!
+				return triggers, errors.New("transient create failure")
+			}
+			return nil, nil
+		})
+
+		tr := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "ns-1", UID: "uid-1"}
+		require.NoError(t, wm.SyncSourceWatchers("pol-heal", &tr, []libs.WatchedSource{{
+			GVR:       secretGVR,
+			Namespace: "source-ns",
+			Name:      "rotated-sec",
+			Found:     false,
+		}}))
+		require.Eventually(t, func() bool { return watchCalls.Load() >= 1 }, time.Second, 5*time.Millisecond)
+
+		// Send Gone error to force RetryWatcher to close its ResultChan, simulating an expired RV.
+		watchMu.Lock()
+		firstWatch := watches[0]
+		watchMu.Unlock()
+		firstWatch.Error(&metav1.Status{Reason: metav1.StatusReasonExpired, Code: 410})
+		firstWatch.Stop()
+
+		// Wait for runSourceWatcher -> reconnectSourceWatcher to establish a fresh watch!
+		require.Eventually(t, func() bool { return watchCalls.Load() >= 2 }, 2*time.Second, 10*time.Millisecond)
+
+		// Deliver Added on the reconnected watch -> attempt 1 fails -> backoff retry succeeds on attempt 2!
+		watchMu.Lock()
+		reconnectedWatch := watches[len(watches)-1]
+		watchMu.Unlock()
+		reconnectedWatch.Add(makeUnstructured("20", "", "v1", "Secret", "rotated-sec", "source-ns", "uid-rot", nil))
+
+		require.Eventually(t, func() bool { return requeueCalls.Load() >= 2 }, 2*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("retired downstream watcher event is dropped and empty cache skips ListResource", func(t *testing.T) {
+		t.Parallel()
+		listCalled := false
+		mc := &MockClient{listItems: nil}
+		counting := &listCountingClient{MockClient: mc, onList: func() { listCalled = true }}
+
+		retired := &watcher{metadataCache: map[types.UID]Resource{}}
+		replacement := &watcher{metadataCache: map[types.UID]Resource{}}
+		wm := &WatchManager{
+			log:    logging.WithName("test"),
+			client: counting,
+			dynamicWatchers: map[schema.GroupVersionResource]*watcher{
+				secretGVR: replacement,
+			},
+		}
+
+		src := makeUnstructured("5", "", "v1", "Secret", "sec", "ns", "uid-src", nil)
+		// 1. Event from retired watcher must be ignored even if replacement had cached clones.
+		replacement.metadataCache["uid-clone"] = Resource{Name: "clone", Namespace: "target"}
+		wm.handleUpdateFromWatcher(retired, src, secretGVR)
+		assert.False(t, listCalled, "retired watcher event must be dropped before ListResource")
+
+		// 2. Active watcher with empty metadataCache must skip ListResource completely.
+		replacement.metadataCache = map[types.UID]Resource{}
+		wm.handleUpdateFromWatcher(replacement, src, secretGVR)
+		assert.False(t, listCalled, "empty metadataCache must skip ListResource")
+	})
+}
+
+type listCountingClient struct {
+	*MockClient
+	onList func()
+}
+
+func (c *listCountingClient) ListResource(ctx context.Context, apiVersion, kind, namespace string, lselector *metav1.LabelSelector) (*unstructured.UnstructuredList, error) {
+	if c.onList != nil {
+		c.onList()
+	}
+	return c.MockClient.ListResource(ctx, apiVersion, kind, namespace, lselector)
 }

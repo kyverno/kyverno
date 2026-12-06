@@ -3,14 +3,15 @@ package libs
 import (
 	"fmt"
 	"maps"
-	"slices"
 
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/kyverno/kyverno/api/kyverno"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 type FakeContextProvider struct {
@@ -20,6 +21,7 @@ type FakeContextProvider struct {
 	httpMocks          map[string]interface{}
 	generatedResources []*unstructured.Unstructured
 	watchedSources     []WatchedSource
+	trackSources       bool
 	policyName         string
 	policyNamespace    string
 	triggerName        string
@@ -129,12 +131,27 @@ func (cp *FakeContextProvider) ListResources(apiVersion, resource, namespace str
 		sel = labels.SelectorFromSet(l)
 	}
 	var out unstructured.UnstructuredList
+	var itemRVs map[types.UID]string
 	for _, obj := range resources[namespace] {
 		if sel.Matches(labels.Set(obj.GetLabels())) {
 			out.Items = append(out.Items, *obj)
+			if obj.GetLabels()[kyverno.LabelAppManagedBy] != kyverno.ValueKyvernoApp {
+				if uid := obj.GetUID(); uid != "" {
+					if itemRVs == nil {
+						itemRVs = make(map[types.UID]string)
+					}
+					itemRVs[uid] = obj.GetResourceVersion()
+				}
+			}
 		}
 	}
-	cp.recordWatchedSource(WatchedSource{GVR: gvr, Namespace: namespace, Selector: maps.Clone(l), Found: len(out.Items) > 0})
+	cp.recordWatchedSource(WatchedSource{
+		GVR:       gvr,
+		Namespace: namespace,
+		Selector:  maps.Clone(l),
+		Found:     len(itemRVs) > 0 || hasNonKyvernoItem(out.Items),
+		ItemRVs:   itemRVs,
+	})
 	return &out, nil
 }
 
@@ -159,7 +176,18 @@ func (cp *FakeContextProvider) GetResource(apiVersion, resource, namespace, name
 		cp.recordWatchedSource(WatchedSource{GVR: gvr, Namespace: namespace, Name: name, Found: false})
 		return nil, kerrors.NewNotFound(gvr.GroupResource(), name)
 	}
-	cp.recordWatchedSource(WatchedSource{GVR: gvr, Namespace: namespace, Name: name, Found: true})
+	found := resourced.GetLabels()[kyverno.LabelAppManagedBy] != kyverno.ValueKyvernoApp
+	var rv string
+	if found {
+		rv = resourced.GetResourceVersion()
+	}
+	cp.recordWatchedSource(WatchedSource{
+		GVR:             gvr,
+		Namespace:       namespace,
+		Name:            name,
+		Found:           found,
+		ResourceVersion: rv,
+	})
 	return resourced, nil
 }
 
@@ -196,32 +224,36 @@ func (cp *FakeContextProvider) ClearGeneratedResources() {
 	cp.generatedResources = make([]*unstructured.Unstructured, 0)
 }
 
+func (cp *FakeContextProvider) EnableSourceTracking() {
+	cp.trackSources = true
+}
+
 func (cp *FakeContextProvider) recordWatchedSource(src WatchedSource) {
+	if !cp.trackSources {
+		return
+	}
 	for i := range cp.watchedSources {
 		existing := &cp.watchedSources[i]
-		if existing.GVR == src.GVR &&
-			existing.Namespace == src.Namespace &&
-			existing.Name == src.Name &&
-			maps.Equal(existing.Selector, src.Selector) {
-			if src.Found {
-				existing.Found = true
-			}
+		if existing.SameTarget(src) {
+			existing.Found = src.Found
+			existing.ResourceVersion = src.ResourceVersion
+			existing.ItemRVs = maps.Clone(src.ItemRVs)
 			return
 		}
 	}
-	cp.watchedSources = append(cp.watchedSources, src)
+	cp.watchedSources = append(cp.watchedSources, src.Clone())
 }
 
 func (cp *FakeContextProvider) GetWatchedSources() []WatchedSource {
-	out := slices.Clone(cp.watchedSources)
-	for i := range out {
-		out[i].Selector = maps.Clone(out[i].Selector)
+	out := make([]WatchedSource, len(cp.watchedSources))
+	for i := range cp.watchedSources {
+		out[i] = cp.watchedSources[i].Clone()
 	}
 	return out
 }
 
 func (cp *FakeContextProvider) ClearWatchedSources() {
-	cp.watchedSources = make([]WatchedSource, 0)
+	cp.watchedSources = nil
 }
 
 func (cp *FakeContextProvider) SetGenerateContext(polName, policyNamespace, triggerName, triggerNamespace, triggerAPIVersion, triggerGroup, triggerKind, triggerUID string, restoreCache, useServerSideApply bool) {
@@ -244,7 +276,8 @@ func (f *FakeContextProvider) Clone() Context {
 
 	// generatedResources and watchedSources are per-evaluation state. Ensure each worker starts with a clean slate.
 	clone.generatedResources = make([]*unstructured.Unstructured, 0)
-	clone.watchedSources = make([]WatchedSource, 0)
+	clone.watchedSources = nil
+	clone.trackSources = false
 
 	return &clone
 }

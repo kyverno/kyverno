@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"slices"
 
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/kyverno/kyverno/api/kyverno"
@@ -29,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	corev1listers "k8s.io/client-go/listers/core/v1"
 	"k8s.io/klog/v2"
@@ -60,17 +60,41 @@ type Context interface {
 }
 
 // WatchedSource describes a cluster resource or collection read via resource.Get or resource.List
-// during a GeneratingPolicy evaluation so WatchManager can watch for missing or recreated sources.
+// during a GeneratingPolicy evaluation so WatchManager can watch for missing, updated, or recreated sources.
 type WatchedSource struct {
-	GVR       schema.GroupVersionResource
-	Namespace string
-	Name      string
-	Selector  map[string]string
-	Found     bool
+	GVR             schema.GroupVersionResource
+	Namespace       string
+	Name            string
+	Selector        map[string]string
+	Found           bool
+	ResourceVersion string
+	ItemRVs         map[types.UID]string
 }
 
-// SourceTracker is implemented by Context providers that record resource.Get / resource.List reads.
+// Clone returns an isolated deep copy of s.
+func (s WatchedSource) Clone() WatchedSource {
+	return WatchedSource{
+		GVR:             s.GVR,
+		Namespace:       s.Namespace,
+		Name:            s.Name,
+		Selector:        maps.Clone(s.Selector),
+		Found:           s.Found,
+		ResourceVersion: s.ResourceVersion,
+		ItemRVs:         maps.Clone(s.ItemRVs),
+	}
+}
+
+// SameTarget reports whether s and other refer to the same GVR, namespace, name, and label selector.
+func (s WatchedSource) SameTarget(other WatchedSource) bool {
+	return s.GVR == other.GVR &&
+		s.Namespace == other.Namespace &&
+		s.Name == other.Name &&
+		maps.Equal(s.Selector, other.Selector)
+}
+
+// SourceTracker is implemented by Context providers that opt-in to recording resource.Get / resource.List reads.
 type SourceTracker interface {
+	EnableSourceTracking()
 	GetWatchedSources() []WatchedSource
 	ClearWatchedSources()
 }
@@ -94,6 +118,7 @@ type contextProvider struct {
 	gctxStore          gctxstore.Store
 	generatedResources []*unstructured.Unstructured
 	watchedSources     []WatchedSource
+	trackSources       bool
 	// UID-qualified identities from the current UpdateRequest, isolated per
 	// evaluation. These authorize only matching legacy downstream objects.
 	acknowledgedGeneratedResources map[string]string
@@ -225,12 +250,35 @@ func (cp *contextProvider) ListResourcesContext(ctx context.Context, apiVersion,
 	list, err := resourceInteface.List(ctx, metav1.ListOptions{
 		LabelSelector: labelSelector.String(),
 	})
-	cp.recordWatchedSource(WatchedSource{
-		GVR:       groupVersion.WithResource(resource),
-		Namespace: namespace,
-		Selector:  maps.Clone(l),
-		Found:     err == nil && list != nil && len(list.Items) > 0,
-	})
+	if cp.trackSources {
+		var itemRVs map[types.UID]string
+		if err == nil && list != nil {
+			for i := range list.Items {
+				item := &list.Items[i]
+				if item.GetLabels()[kyverno.LabelAppManagedBy] == kyverno.ValueKyvernoApp {
+					continue
+				}
+				if uid := item.GetUID(); uid != "" {
+					if itemRVs == nil {
+						itemRVs = make(map[types.UID]string)
+					}
+					itemRVs[uid] = item.GetResourceVersion()
+				}
+			}
+		}
+		var listRV string
+		if err == nil && list != nil {
+			listRV = list.GetResourceVersion()
+		}
+		cp.recordWatchedSource(WatchedSource{
+			GVR:             groupVersion.WithResource(resource),
+			Namespace:       namespace,
+			Selector:        maps.Clone(l),
+			Found:           len(itemRVs) > 0 || (err == nil && list != nil && len(list.Items) > 0 && itemRVs == nil && hasNonKyvernoItem(list.Items)),
+			ResourceVersion: listRV,
+			ItemRVs:         itemRVs,
+		})
+	}
 	return list, err
 }
 
@@ -259,12 +307,18 @@ func (cp *contextProvider) GetResourceContext(ctx context.Context, apiVersion, r
 
 	resourceInteface := cp.getResourceClient(groupVersion, resource, namespace)
 	res, err := resourceInteface.Get(ctx, name, metav1.GetOptions{}, subresources...)
-	if len(subresources) == 0 {
+	if len(subresources) == 0 && cp.trackSources {
+		found := err == nil && res != nil && res.GetLabels()[kyverno.LabelAppManagedBy] != kyverno.ValueKyvernoApp
+		var rv string
+		if found {
+			rv = res.GetResourceVersion()
+		}
 		cp.recordWatchedSource(WatchedSource{
-			GVR:       groupVersion.WithResource(resource),
-			Namespace: namespace,
-			Name:      name,
-			Found:     err == nil && res != nil,
+			GVR:             groupVersion.WithResource(resource),
+			Namespace:       namespace,
+			Name:            name,
+			Found:           found,
+			ResourceVersion: rv,
 		})
 	}
 	return res, err
@@ -634,32 +688,45 @@ func (cp *contextProvider) ClearGeneratedResources() {
 	cp.generatedResources = make([]*unstructured.Unstructured, 0)
 }
 
+func hasNonKyvernoItem(items []unstructured.Unstructured) bool {
+	for i := range items {
+		if items[i].GetLabels()[kyverno.LabelAppManagedBy] != kyverno.ValueKyvernoApp {
+			return true
+		}
+	}
+	return false
+}
+
+func (cp *contextProvider) EnableSourceTracking() {
+	cp.trackSources = true
+}
+
 func (cp *contextProvider) recordWatchedSource(src WatchedSource) {
+	if !cp.trackSources {
+		return
+	}
 	for i := range cp.watchedSources {
 		existing := &cp.watchedSources[i]
-		if existing.GVR == src.GVR &&
-			existing.Namespace == src.Namespace &&
-			existing.Name == src.Name &&
-			maps.Equal(existing.Selector, src.Selector) {
-			if src.Found {
-				existing.Found = true
-			}
+		if existing.SameTarget(src) {
+			existing.Found = src.Found
+			existing.ResourceVersion = src.ResourceVersion
+			existing.ItemRVs = maps.Clone(src.ItemRVs)
 			return
 		}
 	}
-	cp.watchedSources = append(cp.watchedSources, src)
+	cp.watchedSources = append(cp.watchedSources, src.Clone())
 }
 
 func (cp *contextProvider) GetWatchedSources() []WatchedSource {
-	out := slices.Clone(cp.watchedSources)
-	for i := range out {
-		out[i].Selector = maps.Clone(out[i].Selector)
+	out := make([]WatchedSource, len(cp.watchedSources))
+	for i := range cp.watchedSources {
+		out[i] = cp.watchedSources[i].Clone()
 	}
 	return out
 }
 
 func (cp *contextProvider) ClearWatchedSources() {
-	cp.watchedSources = make([]WatchedSource, 0)
+	cp.watchedSources = nil
 }
 
 func (cp *contextProvider) getResourceClient(groupVersion schema.GroupVersion, resource string, namespace string) dynamic.ResourceInterface {
@@ -691,9 +758,11 @@ func (cp *contextProvider) Clone() Context {
 	// Only the copied top-level struct fields and the per-worker generatedResources list are isolated here.
 	clone := *cp
 
-	// generatedResources and watchedSources are per-evaluation state. Ensure each worker starts with a clean slate.
+	// generatedResources and watchedSources are per-evaluation state. Ensure each worker starts with a clean slate
+	// and must explicitly opt in via EnableSourceTracking().
 	clone.generatedResources = make([]*unstructured.Unstructured, 0)
-	clone.watchedSources = make([]WatchedSource, 0)
+	clone.watchedSources = nil
+	clone.trackSources = false
 
 	return &clone
 }

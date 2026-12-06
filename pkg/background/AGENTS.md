@@ -53,10 +53,12 @@ legacy-only helpers in `pkg/background/common` (`ManageLabels`, `MutateLabelsSet
 `GenerateSource*` label constants in `constants.go` that gpol writes onto downstream resources. The CEL
 paths go through the CEL engines built on `pkg/cel`, use `libs.Context` for CEL global
 context, and **gpol additionally owns a process-wide, in-memory `WatchManager`** (mutex-protected maps of dynamic
-watchers, policy refs, ref counts) for downstream drift-detection — this state is not persisted; on restart,
-watches rebuild from the policy's already-generated resources. gpol's watcher-sync/stale-downstream-cleanup runs
-in a fire-and-forget goroutine **after** the UR is already marked complete, so a sync failure there is only
-logged, never reflected in UR status.
+downstream watchers, namespace-scoped source watchers, policy/source refs, and ref counts) for downstream
+drift-detection and synchronized `resource.Get` / `resource.List` source tracking — this state is not persisted; on
+restart, downstream and source watches rebuild when `PolicyController` reconciles existing policies and triggers.
+Both downstream watcher sync (`SyncWatchers` / `AddWatchers`), stale-downstream cleanup, and source watcher sync
+(`SyncSourceWatchers` / `AddSourceWatchers`) run synchronously inside `ProcessUR`, and passing-result watcher-sync
+errors are recorded as UR failures.
 
 ## Trigger resolution prefers live state, but the admission payload isn't fully off-limits
 

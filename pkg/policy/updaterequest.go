@@ -2,6 +2,7 @@ package policy
 
 import (
 	"context"
+	"errors"
 
 	"github.com/kyverno/kyverno/api/kyverno"
 	kyvernov2 "github.com/kyverno/kyverno/api/kyverno/v2"
@@ -22,13 +23,34 @@ func (pc *policyController) submitUR(ctx context.Context, ur *kyvernov2.UpdateRe
 	if err != nil {
 		return err
 	}
-	if created != nil {
+	if created != nil && pc.kyvernoClient != nil {
 		updated := created.DeepCopy()
 		updated.Status.State = kyvernov2.Pending
 		_, err = pc.kyvernoClient.KyvernoV2().UpdateRequests(config.KyvernoNamespace()).UpdateStatus(ctx, updated, metav1.UpdateOptions{})
 		return err
 	}
 	return nil
+}
+
+// submitSourceUR creates a source-triggered UpdateRequest and distinguishes creation failure
+// (including updateRequestThreshold skips where Generate returns (nil, nil)) from a post-create
+// UpdateStatus failure, which update_request_controller already recovers (#18194).
+func (pc *policyController) submitSourceUR(ctx context.Context, ur *kyvernov2.UpdateRequest) (bool, error) {
+	created, err := pc.urGenerator.Generate(ctx, pc.kyvernoClient, ur, pc.log)
+	if err != nil {
+		return false, err
+	}
+	if created == nil {
+		return false, errors.New("UpdateRequest creation skipped due to updateRequestThreshold")
+	}
+	if pc.kyvernoClient != nil {
+		updated := created.DeepCopy()
+		updated.Status.State = kyvernov2.Pending
+		if _, statusErr := pc.kyvernoClient.KyvernoV2().UpdateRequests(config.KyvernoNamespace()).UpdateStatus(ctx, updated, metav1.UpdateOptions{}); statusErr != nil {
+			pc.log.Error(statusErr, "failed to set Pending status on created UpdateRequest; background recovery will pick it up", "ur", created.GetName())
+		}
+	}
+	return true, nil
 }
 
 func newGenerateUR(policy engineapi.GenericPolicy) *kyvernov2.UpdateRequest {

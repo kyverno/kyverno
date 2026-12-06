@@ -44,7 +44,9 @@ math, random, resource, time, transform, user, x509, yaml — plus this repo's o
 abstraction is one generic interface, `Engine[T any] { Handle(ctx, EngineRequest, predicate func(T) bool) }`,
 instantiated per kind. `pkg/cel/libs/context.go` is the glue between CEL and live cluster state — it wires
 `pkg/clients/dclient`, `pkg/globalcontext/store`, and `pkg/background/common` into CEL's `resource.Get`,
-`globalContext.get`, and generator functions.
+`globalContext.get`, and generator functions. Synchronized `gpol` workers opt into source-read tracking on their
+cloned `libs.Context` via `libs.SourceTracker.EnableSourceTracking()`, recording primary `resource.Get` and
+`resource.List` observations as `libs.WatchedSource` values while shared admission providers leave tracking disabled.
 
 **Namespaced policies cannot use `globalContext`** — a namespaced `ValidatingPolicy` whose expression calls
 `globalContext.get(...)` fails validation with an explicit error (see `vpol/validate_test.go`'s

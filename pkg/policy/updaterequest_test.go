@@ -24,8 +24,9 @@ type captureURGenerator struct {
 }
 
 func (g *captureURGenerator) Generate(_ context.Context, _ versioned.Interface, resource *kyvernov2.UpdateRequest, _ logr.Logger) (*kyvernov2.UpdateRequest, error) {
-	g.captured = append(g.captured, resource.DeepCopy())
-	return nil, nil
+	cp := resource.DeepCopy()
+	g.captured = append(g.captured, cp)
+	return cp, nil
 }
 
 func makeUR(n int) *kyvernov2.UpdateRequest {

@@ -3,10 +3,12 @@ package policy
 import (
 	"context"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	"github.com/kyverno/kyverno/api/kyverno"
 	"github.com/kyverno/kyverno/pkg/background/gpol"
 	celpolicies "github.com/kyverno/kyverno/pkg/cel/policies"
 	gpolengine "github.com/kyverno/kyverno/pkg/cel/policies/gpol/engine"
@@ -89,6 +91,9 @@ type policyController struct {
 
 	// mapper
 	restMapper meta.RESTMapper
+
+	pendingRequeueMu       sync.Mutex
+	pendingTriggerRequeues map[string][]kyverno.ResourceSpec
 }
 
 // NewPolicyController create a new PolicyController
@@ -186,6 +191,7 @@ func (pc *policyController) updatePolicy(old, new interface{}) {
 		// If the policy is updated to disable synchronization, we need to remove the watchers.
 		if oldgpol.Spec.SynchronizationEnabled() && !newgpol.Spec.SynchronizationEnabled() {
 			logger.V(2).Info("removing watchers for generating policy", "name", oldgpol.GetName())
+			pc.clearPendingTriggerRequeue(oldgpol.GetName())
 			pc.watchManager.RemoveWatchersForPolicy(oldgpol.GetName(), false)
 		}
 	}
@@ -200,6 +206,7 @@ func (pc *policyController) updatePolicy(old, new interface{}) {
 		policyKey := oldngpol.GetNamespace() + "/" + oldngpol.GetName()
 		if oldngpol.Spec.SynchronizationEnabled() && !newngpol.Spec.SynchronizationEnabled() {
 			logger.V(2).Info("removing watchers for namespaced generating policy", "name", policyKey)
+			pc.clearPendingTriggerRequeue(policyKey)
 			pc.watchManager.RemoveWatchersForPolicy(policyKey, false)
 		}
 	}
@@ -231,6 +238,7 @@ func (pc *policyController) deletePolicy(obj interface{}) {
 	switch kubeutils.GetObjectWithTombstone(obj).(type) {
 	case *policiesv1beta1.GeneratingPolicy:
 		gpol := kubeutils.GetObjectWithTombstone(obj).(*policiesv1beta1.GeneratingPolicy)
+		pc.clearPendingTriggerRequeue(gpol.GetName())
 		if gpol.Spec.OrphanDownstreamOnPolicyDeleteEnabled() {
 			pc.watchManager.RemoveWatchersForPolicy(gpol.GetName(), false)
 		} else {
@@ -240,6 +248,7 @@ func (pc *policyController) deletePolicy(obj interface{}) {
 	case *policiesv1beta1.NamespacedGeneratingPolicy:
 		ngpol := kubeutils.GetObjectWithTombstone(obj).(*policiesv1beta1.NamespacedGeneratingPolicy)
 		policyKey := ngpol.GetNamespace() + "/" + ngpol.GetName()
+		pc.clearPendingTriggerRequeue(policyKey)
 		if ngpol.Spec.OrphanDownstreamOnPolicyDeleteEnabled() {
 			pc.watchManager.RemoveWatchersForPolicy(policyKey, false)
 		} else {
@@ -363,7 +372,8 @@ func (pc *policyController) handleErr(err error, key interface{}) {
 		return
 	}
 
-	if pc.queue.NumRequeues(key) < maxRetries {
+	keyStr, _ := key.(string)
+	if strings.HasPrefix(keyStr, "requeue/") || pc.queue.NumRequeues(key) < maxRetries {
 		logger.Error(err, "failed to sync policy", "key", key)
 		pc.queue.AddRateLimited(key)
 		return
@@ -387,6 +397,8 @@ func (pc *policyController) syncPolicy(key string) error {
 	polName := parts[1]
 	var errs []error
 	switch polType {
+	case "requeue":
+		return pc.flushPendingTriggerRequeue(context.TODO(), polName)
 	case "gpol":
 		gpol, err := pc.gpolLister.Get(polName)
 		if err != nil {
