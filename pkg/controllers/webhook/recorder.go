@@ -14,6 +14,8 @@ type Recorder struct {
 type StateRecorder interface {
 	Ready(string) (bool, bool)
 	Record(string)
+	Unrecord(string)
+	ResetScope(func(policyType string) bool, ...string)
 	Reset()
 	NotifyChannel() <-chan string
 }
@@ -44,6 +46,64 @@ func (s *Recorder) Record(key string) {
 
 	if s.notifyChan != nil && (!ok || !ready) {
 		s.notifyChan <- key
+	}
+}
+
+// Unrecord removes key from the recorded state so Ready(key) reports (false, false),
+// preserving "never recorded" semantics for policies that are not managed by Kyverno's
+// admission webhooks. If key was previously recorded as ready, listeners are notified
+// without blocking.
+func (s *Recorder) Unrecord(key string) {
+	if key == "" {
+		return
+	}
+	s.lock.Lock()
+	wasReady, ok := s.data[key]
+	delete(s.data, key)
+	s.lock.Unlock()
+
+	if ok && wasReady {
+		s.notifyNonBlocking(key)
+	}
+}
+
+// ResetScope deletes recorded keys matching isScope that are no longer in activeKeys,
+// without disturbing active keys or other scopes, and notifies listeners without
+// blocking for each key that transitioned out of ready.
+func (s *Recorder) ResetScope(isScope func(policyType string) bool, activeKeys ...string) {
+	active := make(map[string]struct{}, len(activeKeys))
+	for _, k := range activeKeys {
+		if k != "" {
+			active[k] = struct{}{}
+		}
+	}
+	var transitioned []string
+	s.lock.Lock()
+	for k, wasReady := range s.data {
+		polType, _, _ := ParseRecorderKey(k)
+		if isScope(polType) {
+			if _, ok := active[k]; !ok {
+				delete(s.data, k)
+				if wasReady {
+					transitioned = append(transitioned, k)
+				}
+			}
+		}
+	}
+	s.lock.Unlock()
+
+	for _, k := range transitioned {
+		s.notifyNonBlocking(k)
+	}
+}
+
+func (s *Recorder) notifyNonBlocking(key string) {
+	if s.notifyChan == nil {
+		return
+	}
+	select {
+	case s.notifyChan <- key:
+	default:
 	}
 }
 

@@ -8,7 +8,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/kyverno/kyverno/pkg/auth/checker"
 	celpolicies "github.com/kyverno/kyverno/pkg/cel/policies"
-	"github.com/kyverno/kyverno/pkg/client/clientset/versioned"
+	kyvernoclient "github.com/kyverno/kyverno/pkg/client/clientset/versioned"
 	policiesv1beta1informers "github.com/kyverno/kyverno/pkg/client/informers/externalversions/policies.kyverno.io/v1beta1"
 	policiesv1beta1listers "github.com/kyverno/kyverno/pkg/client/listers/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
@@ -18,6 +18,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/logging"
 	"github.com/kyverno/kyverno/pkg/toggle"
 	controllerutils "github.com/kyverno/kyverno/pkg/utils/controller"
+	datautils "github.com/kyverno/kyverno/pkg/utils/data"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	admissionregistrationv1informers "k8s.io/client-go/informers/admissionregistration/v1"
@@ -43,7 +44,7 @@ const (
 type controller struct {
 	// clients
 	client          kubernetes.Interface
-	kyvernoClient   versioned.Interface
+	kyvernoClient   kyvernoclient.Interface
 	discoveryClient dclient.IDiscovery
 
 	// listers
@@ -76,7 +77,7 @@ type controller struct {
 
 func NewController(
 	client kubernetes.Interface,
-	kyvernoClient versioned.Interface,
+	kyvernoClient kyvernoclient.Interface,
 	discoveryClient dclient.IDiscovery,
 	vpolInformer policiesv1beta1informers.ValidatingPolicyInformer,
 	nvpolInformer policiesv1beta1informers.NamespacedValidatingPolicyInformer,
@@ -227,7 +228,7 @@ func (c *controller) reconcile(ctx context.Context, logger logr.Logger, key, nam
 		generateValidatingAdmissionPolicy := toggle.FromContext(ctx).GenerateValidatingAdmissionPolicy()
 		if !generateValidatingAdmissionPolicy {
 			if !vpol.Spec.GenerateValidatingAdmissionPolicyEnabled() {
-				if c.vapLister == nil || c.vapbindingLister == nil {
+				if !vpol.Status.Generated && (c.vapLister == nil || c.vapbindingLister == nil) {
 					return nil
 				}
 			} else {
@@ -274,8 +275,14 @@ func (c *controller) reconcile(ctx context.Context, logger logr.Logger, key, nam
 func (c *controller) updatePolicyStatus(ctx context.Context, policy engineapi.GenericPolicy, generated bool, msg string) error {
 	if vpol := policy.AsValidatingPolicy(); vpol != nil {
 		latest := vpol.DeepCopy()
+		wasGenerated := latest.Status.Generated
 		latest.Status.Generated = generated
-		latest.Status.GetConditionStatus().Message = msg
+		if !generated || !wasGenerated || msg != "" {
+			latest.Status.GetConditionStatus().Message = msg
+		}
+		if datautils.DeepEqual(vpol.Status, latest.Status) {
+			return nil
+		}
 
 		new, err := c.kyvernoClient.PoliciesV1beta1().ValidatingPolicies().UpdateStatus(ctx, latest, metav1.UpdateOptions{})
 		if err != nil {

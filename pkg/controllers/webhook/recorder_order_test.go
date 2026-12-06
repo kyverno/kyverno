@@ -105,3 +105,44 @@ func TestReconcileResourceWebhooksRecordsPolicyStateAfterWrite(t *testing.T) {
 		}
 	}
 }
+
+func TestReconcileResourceWebhooksClearsRemovedPolicyState(t *testing.T) {
+	t.Parallel()
+	match := &admissionregistrationv1.MatchResources{ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+		RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+			Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+			Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods"}},
+		},
+	}}}
+	vpol := &policiesv1beta1.ValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "vpol"},
+		Spec:       policiesv1beta1.ValidatingPolicySpec{MatchConstraints: match},
+	}
+	vpolKey := BuildRecorderKey(ValidatingPolicyType, vpol.Name, "")
+
+	client := fake.NewSimpleClientset()
+	webhooks := newTestIndexer(t)
+	c := newResourceWebhookTestController(t, client, webhooks, []any{vpol}, nil)
+
+	require.NoError(t, c.reconcileResourceValidatingWebhookConfiguration(t.Context()))
+	ready, ok := c.stateRecorder.Ready(vpolKey)
+	require.True(t, ok)
+	require.True(t, ready)
+
+	// Once VAP generation marks the policy Status.Generated=true, reconciling the webhook
+	// configuration drops it from Kyverno's webhook and removes its recorder entry.
+	generatedVPol := vpol.DeepCopy()
+	generatedVPol.Status.Generated = true
+	storedCfg, err := client.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(t.Context(), config.ValidatingWebhookConfigurationName, metav1.GetOptions{})
+	require.NoError(t, err)
+
+	client2 := fake.NewSimpleClientset(storedCfg.DeepCopy())
+	webhooks2 := newTestIndexer(t, storedCfg.DeepCopy())
+	c2 := newResourceWebhookTestController(t, client2, webhooks2, []any{generatedVPol}, nil)
+	c2.stateRecorder = c.stateRecorder
+
+	require.NoError(t, c2.reconcileResourceValidatingWebhookConfiguration(t.Context()))
+	readyAfter, okAfter := c2.stateRecorder.Ready(vpolKey)
+	require.False(t, okAfter)
+	require.False(t, readyAfter, "recorder must delete entry when policy is removed from webhook configuration")
+}
