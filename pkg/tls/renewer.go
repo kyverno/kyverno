@@ -147,6 +147,7 @@ func (c *certRenewer) RenewCA(ctx context.Context) error {
 				var extra map[string][]byte
 				if oldCA == nil {
 					extra = map[string][]byte{previousCAKey: nil}
+					c.warnPreviousCAExpired(ctx, valid)
 				}
 				if err := c.writeSecret(ctx, c.caSecret, key, extra, valid...); err != nil {
 					return fmt.Errorf("failed to remove expired CAs (%w)", err)
@@ -167,6 +168,8 @@ func (c *certRenewer) RenewCA(ctx context.Context) error {
 	// depend on it
 	if oldCA, _ := previousCA(secret, certs, time.Now()); oldCA != nil && !slices.Contains(due, oldCA) {
 		due = append([]*x509.Certificate{oldCA}, due...)
+	} else if oldCA == nil && secret != nil && len(secret.Data[previousCAKey]) > 0 {
+		c.warnPreviousCAExpired(ctx, certs)
 	}
 	certs = due
 	// a due renewal keeps the existing key, so the new CA also verifies the current serving
@@ -290,13 +293,6 @@ func (c *certRenewer) RenewTLS(ctx context.Context) error {
 			signer, signerKey = oldCA, oldKey
 		}
 	}
-	// the CA behind a still valid serving certificate is gone, as when a retained CA expired before the new
-	// one was published: RenewCA has already dropped it and its key, so the certificate is the evidence
-	if cert != nil && now.Before(cert.NotAfter) && !validateCert(now, cert, caCerts...) {
-		if ready, _ := c.newCAReady(ctx, signer, now); !ready {
-			c.logger.Info("the CA that signed the serving certificate expired before the new CA was published, signing with the new CA; webhook clients that only trust the old CA will fail verification until they have the new one")
-		}
-	}
 	tlsKey, tlsCert, err := generateTLS(c.server, signer, signerKey, c.tlsValidityDuration, c.commonName, c.dnsNames, c.keyAlgorithm)
 	if err != nil {
 		return fmt.Errorf("failed to generate TLS (%w)", err)
@@ -305,6 +301,19 @@ func (c *certRenewer) RenewTLS(ctx context.Context) error {
 		return fmt.Errorf("failed to write TLS (%w)", err)
 	}
 	return nil
+}
+
+// warnPreviousCAExpired says so when a retained CA expires before the newest CA is published: nothing is
+// left to renew under, so webhook clients that only trust the old CA fail until they have the new one. It
+// is reported here because this is where the retained key is dropped, whatever state the serving
+// certificate is in.
+func (c *certRenewer) warnPreviousCAExpired(ctx context.Context, certs []*x509.Certificate) {
+	if len(certs) == 0 {
+		return
+	}
+	if ready, _ := c.newCAReady(ctx, certs[len(certs)-1], time.Now()); !ready {
+		c.logger.Info("the previous CA expired before the new CA was published, signing with the new CA; webhook clients that only trust the old CA will fail verification until they have the new one")
+	}
 }
 
 // newCAReady reports whether clients can be expected to trust ca: it has been in the bundle for a
