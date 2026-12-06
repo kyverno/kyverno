@@ -96,9 +96,27 @@ type sourceObjState struct {
 }
 
 type triggerWatchedSources struct {
-	trigger   kyverno.ResourceSpec
-	sources   []libs.WatchedSource
-	commitSeq uint64
+	trigger             kyverno.ResourceSpec
+	sources             []libs.WatchedSource
+	commitSeq           uint64
+	complete            bool
+	expectedDownstreams int
+}
+
+type pendingSourceRequeue struct {
+	trigger kyverno.ResourceSpec
+	op      admissionv1.Operation
+}
+
+func sourceObservedUID(src libs.WatchedSource, uid types.UID) bool {
+	if uid == "" {
+		return false
+	}
+	if src.UID == uid {
+		return true
+	}
+	_, inList := src.ItemRVs[uid]
+	return inList
 }
 
 func matchesWatchedSource(src libs.WatchedSource, gvr schema.GroupVersionResource, obj *unstructured.Unstructured) bool {
@@ -201,11 +219,13 @@ type WatchManager struct {
 	// triggerSourceSeq allocates monotonically increasing tokens per (policyKey, triggerUID)
 	// so an older concurrent evaluation cannot overwrite a newer evaluation's source set.
 	triggerSourceSeq map[string]map[types.UID]uint64
+	// triggerRemovedSeq records the latest token invalidated by RemoveTriggerSources per
+	// (policyKey, triggerUID) so evaluations started before removal cannot resurrect watches.
+	triggerRemovedSeq map[string]map[types.UID]uint64
 	// requeueTriggers enqueues triggers when a watched source appears or changes label-selector membership.
 	requeueTriggers RequeueTriggerFunc
 	// pendingSourceRequeues holds unsubmitted trigger requeues awaiting backoff retry per policyKey.
-	pendingSourceRequeues map[string][]kyverno.ResourceSpec
-	pendingRequeueOps     map[string]admissionv1.Operation
+	pendingSourceRequeues map[string][]pendingSourceRequeue
 	requeueRetrying       map[string]bool
 	// refCount tracks the number of policies watching the same downstream GVR.
 	refCount map[schema.GroupVersionResource]int
@@ -376,26 +396,47 @@ func (wm *WatchManager) nextSourceEvalTokenLocked(policyName string, triggerUID 
 // namespace (requiring get, list, watch on that namespace), while unscoped reads (src.Namespace == "")
 // open an all-namespaces LIST+WATCH (requiring cluster-wide list and watch on the GVR).
 func (wm *WatchManager) SyncSourceWatchers(policyName string, trigger *kyverno.ResourceSpec, sources []libs.WatchedSource) error {
-	return wm.registerSourceWatchers(policyName, trigger, sources, false, 0)
+	return wm.registerSourceWatchers(policyName, trigger, sources, false, 0, false, 0)
 }
 
 // SyncSourceWatchersWithToken is SyncSourceWatchers ordered by an evaluation token from NextSourceEvalToken.
 func (wm *WatchManager) SyncSourceWatchersWithToken(policyName string, trigger *kyverno.ResourceSpec, sources []libs.WatchedSource, evalToken uint64) error {
-	return wm.registerSourceWatchers(policyName, trigger, sources, false, evalToken)
+	return wm.registerSourceWatchers(policyName, trigger, sources, false, evalToken, false, 0)
+}
+
+// SyncSourceWatchersWithState records watched sources together with whether the desired downstream
+// set for trigger was completely synced and how many downstream objects belong to that desired set.
+func (wm *WatchManager) SyncSourceWatchersWithState(
+	policyName string,
+	trigger *kyverno.ResourceSpec,
+	sources []libs.WatchedSource,
+	evalToken uint64,
+	complete bool,
+	expectedDownstreams int,
+) error {
+	return wm.registerSourceWatchers(policyName, trigger, sources, false, evalToken, complete, expectedDownstreams)
 }
 
 // AddSourceWatchers merges newly observed source dependencies into any existing registration for
 // trigger without dropping dependencies that a partial/failed evaluation did not reach.
 func (wm *WatchManager) AddSourceWatchers(policyName string, trigger *kyverno.ResourceSpec, sources []libs.WatchedSource) error {
-	return wm.registerSourceWatchers(policyName, trigger, sources, true, 0)
+	return wm.registerSourceWatchers(policyName, trigger, sources, true, 0, false, 0)
 }
 
 // AddSourceWatchersWithToken is AddSourceWatchers ordered by an evaluation token from NextSourceEvalToken.
 func (wm *WatchManager) AddSourceWatchersWithToken(policyName string, trigger *kyverno.ResourceSpec, sources []libs.WatchedSource, evalToken uint64) error {
-	return wm.registerSourceWatchers(policyName, trigger, sources, true, evalToken)
+	return wm.registerSourceWatchers(policyName, trigger, sources, true, evalToken, false, 0)
 }
 
-func (wm *WatchManager) registerSourceWatchers(policyName string, trigger *kyverno.ResourceSpec, sources []libs.WatchedSource, merge bool, evalToken uint64) error {
+func (wm *WatchManager) registerSourceWatchers(
+	policyName string,
+	trigger *kyverno.ResourceSpec,
+	sources []libs.WatchedSource,
+	merge bool,
+	evalToken uint64,
+	complete bool,
+	expectedDownstreams int,
+) error {
 	if trigger == nil || trigger.UID == "" {
 		return nil
 	}
@@ -410,13 +451,17 @@ func (wm *WatchManager) registerSourceWatchers(policyName string, trigger *kyver
 	if evalToken == 0 {
 		evalToken = wm.nextSourceEvalTokenLocked(policyName, trigger.UID)
 	}
+	if evalToken <= wm.triggerRemovedSeq[policyName][trigger.UID] {
+		wm.lock.Unlock()
+		return nil
+	}
 	prevEntry := wm.watchedSources[policyName][trigger.UID]
-	if !merge && prevEntry.commitSeq > evalToken {
+	if (!merge || prevEntry.complete) && prevEntry.commitSeq > evalToken {
 		wm.lock.Unlock()
 		return nil
 	}
 	if !merge && len(sources) == 0 {
-		wm.removeTriggerSourcesLocked(policyName, trigger)
+		wm.deleteTriggerSourcesEntryLocked(policyName, trigger.UID)
 		wm.lock.Unlock()
 		return nil
 	}
@@ -451,7 +496,17 @@ func (wm *WatchManager) registerSourceWatchers(policyName string, trigger *kyver
 	var (
 		requeueFn RequeueTriggerFunc
 		checkCtx  context.Context
+		installed map[sourceWatchKey]*sourceWatcher
 	)
+	cleanupInstalledLocked := func() {
+		for key, sw := range installed {
+			if wm.sourceRefCount[key] <= 0 && wm.sourceWatchers[key] == sw {
+				sw.stop()
+				delete(wm.sourceWatchers, key)
+				delete(wm.sourceRefCount, key)
+			}
+		}
+	}
 	// Loop in case another policy releases a shared (GVR, Namespace) watcher during our unlocked
 	// LIST window so every effective key is guaranteed to have a live watcher under wm.lock.
 	for {
@@ -465,19 +520,23 @@ func (wm *WatchManager) registerSourceWatchers(policyName string, trigger *kyver
 			sw, initialW, err := wm.prepareSourceWatcher(parentCtx, key)
 			if err != nil {
 				stopPending()
+				if len(installed) > 0 {
+					wm.lock.Lock()
+					cleanupInstalledLocked()
+					wm.lock.Unlock()
+				}
 				return err
 			}
 			started[key] = pendingStart{sw: sw, initialW: initialW}
 		}
 
 		wm.lock.Lock()
-		if wm.shuttingDown || wm.policySourceGen[policyName] != startPolicyGen {
-			wm.lock.Unlock()
-			stopPending()
-			return nil
-		}
 		curEntry := wm.watchedSources[policyName][trigger.UID]
-		if !merge && curEntry.commitSeq > evalToken {
+		if wm.shuttingDown ||
+			wm.policySourceGen[policyName] != startPolicyGen ||
+			evalToken <= wm.triggerRemovedSeq[policyName][trigger.UID] ||
+			((!merge || curEntry.complete) && curEntry.commitSeq > evalToken) {
+			cleanupInstalledLocked()
 			wm.lock.Unlock()
 			stopPending()
 			return nil
@@ -505,6 +564,10 @@ func (wm *WatchManager) registerSourceWatchers(policyName string, trigger *kyver
 				continue
 			}
 			wm.sourceWatchers[key] = ps.sw
+			if installed == nil {
+				installed = make(map[sourceWatchKey]*sourceWatcher, len(started))
+			}
+			installed[key] = ps.sw
 			done := wm.registerInflightLocked()
 			go wm.runSourceWatcher(key, ps.sw, ps.initialW, done)
 		}
@@ -533,10 +596,18 @@ func (wm *WatchManager) registerSourceWatchers(policyName string, trigger *kyver
 		if curEntry.commitSeq > commitSeq {
 			commitSeq = curEntry.commitSeq
 		}
+		entryComplete := complete
+		entryExpected := expectedDownstreams
+		if merge {
+			entryComplete = false
+			entryExpected = 0
+		}
 		wm.watchedSources[policyName][trigger.UID] = triggerWatchedSources{
-			trigger:   triggerCopy,
-			sources:   effective,
-			commitSeq: commitSeq,
+			trigger:             triggerCopy,
+			sources:             effective,
+			commitSeq:           commitSeq,
+			complete:            entryComplete,
+			expectedDownstreams: entryExpected,
 		}
 		for _, src := range effective {
 			wm.rememberSourceKeyLocked(policyName, watchKeyForSource(src))
@@ -668,23 +739,42 @@ func (wm *WatchManager) rememberSourceKeyLocked(policyName string, key sourceWat
 	wm.sourceRefCount[key]++
 }
 
-func (wm *WatchManager) removeTriggerSourcesLocked(policyName string, trigger *kyverno.ResourceSpec) {
-	if len(wm.watchedSources) == 0 {
-		return
-	}
-	byTrigger, ok := wm.watchedSources[policyName]
-	if !ok {
-		return
-	}
-	if trigger == nil {
-		delete(wm.watchedSources, policyName)
-	} else {
-		delete(byTrigger, trigger.UID)
+func (wm *WatchManager) deleteTriggerSourcesEntryLocked(policyName string, triggerUID types.UID) {
+	if byTrigger, ok := wm.watchedSources[policyName]; ok {
+		delete(byTrigger, triggerUID)
 		if len(byTrigger) == 0 {
 			delete(wm.watchedSources, policyName)
 		}
 	}
 	wm.reconcileSourceRefsLocked(policyName)
+}
+
+func (wm *WatchManager) removeTriggerSourcesLocked(policyName string, trigger *kyverno.ResourceSpec) {
+	if policyName == "" {
+		return
+	}
+	if trigger == nil {
+		if wm.policySourceGen == nil {
+			wm.policySourceGen = map[string]uint64{}
+		}
+		wm.policySourceGen[policyName]++
+		delete(wm.watchedSources, policyName)
+		delete(wm.triggerSourceSeq, policyName)
+		delete(wm.triggerRemovedSeq, policyName)
+		wm.reconcileSourceRefsLocked(policyName)
+		return
+	}
+	if trigger.UID != "" {
+		removedSeq := wm.nextSourceEvalTokenLocked(policyName, trigger.UID)
+		if wm.triggerRemovedSeq == nil {
+			wm.triggerRemovedSeq = map[string]map[types.UID]uint64{}
+		}
+		if wm.triggerRemovedSeq[policyName] == nil {
+			wm.triggerRemovedSeq[policyName] = map[types.UID]uint64{}
+		}
+		wm.triggerRemovedSeq[policyName][trigger.UID] = removedSeq
+	}
+	wm.deleteTriggerSourcesEntryLocked(policyName, trigger.UID)
 }
 
 func (wm *WatchManager) reconcileSourceRefsLocked(policyName string) {
@@ -763,6 +853,9 @@ func (wm *WatchManager) sourceChangedSinceObservation(parentCtx context.Context,
 		}
 		existsNow := obj != nil && obj.GetLabels()[kyverno.LabelAppManagedBy] != kyverno.ValueKyvernoApp
 		if existsNow != src.Found {
+			return true, nil
+		}
+		if existsNow && src.UID != "" && obj.GetUID() != src.UID {
 			return true, nil
 		}
 		if existsNow && src.ResourceVersion != "" && obj.GetResourceVersion() != src.ResourceVersion {
@@ -1377,14 +1470,8 @@ func (wm *WatchManager) RemoveWatchersForPolicy(policyName string, deleteDownstr
 	} else {
 		logger.V(4).Info("no watchers found for policy")
 	}
-	if wm.policySourceGen == nil {
-		wm.policySourceGen = map[string]uint64{}
-	}
-	wm.policySourceGen[policyName]++
 	wm.removeTriggerSourcesLocked(policyName, nil)
-	delete(wm.triggerSourceSeq, policyName)
 	delete(wm.pendingSourceRequeues, policyName)
-	delete(wm.pendingRequeueOps, policyName)
 }
 
 // Shutdown permanently stops all watchers, cancels in-flight watch/list I/O, prevents new
@@ -1425,8 +1512,8 @@ func (wm *WatchManager) StopWatchers() {
 		wm.sourceRefCount = map[sourceWatchKey]int{}
 		wm.watchedSources = map[string]map[types.UID]triggerWatchedSources{}
 		wm.triggerSourceSeq = map[string]map[types.UID]uint64{}
-		wm.pendingSourceRequeues = map[string][]kyverno.ResourceSpec{}
-		wm.pendingRequeueOps = map[string]admissionv1.Operation{}
+		wm.triggerRemovedSeq = map[string]map[types.UID]uint64{}
+		wm.pendingSourceRequeues = map[string][]pendingSourceRequeue{}
 		wm.requeueRetrying = map[string]bool{}
 		wm.refCount = map[schema.GroupVersionResource]int{}
 		wm.unmappedAcknowledged = map[string]map[types.UID]Resource{}
@@ -1723,26 +1810,60 @@ func (wm *WatchManager) handleSourceAdd(sw *sourceWatcher, key sourceWatchKey, o
 	wm.dispatchRequeueWithOp(requeueFn, admissionv1.Create, toRequeue)
 }
 
-func (wm *WatchManager) handledByDownstreamFastPathLocked(policyKey string, triggerUID types.UID, gvr schema.GroupVersionResource, sourceUID types.UID) bool {
-	if sourceUID == "" {
+func (wm *WatchManager) handledByDownstreamFastPathLocked(
+	policyKey string,
+	entry triggerWatchedSources,
+	gvr schema.GroupVersionResource,
+	sourceUID types.UID,
+	updatedObj *unstructured.Unstructured,
+) bool {
+	if sourceUID == "" || !entry.complete || entry.expectedDownstreams <= 0 {
 		return false
+	}
+	var observed []libs.WatchedSource
+	for _, src := range entry.sources {
+		if src.GVR == gvr && sourceObservedUID(src, sourceUID) {
+			observed = append(observed, src)
+		}
+	}
+	if len(observed) == 0 {
+		return false
+	}
+	if updatedObj != nil {
+		for _, src := range observed {
+			if !matchesWatchedSource(src, gvr, updatedObj) {
+				return false
+			}
+		}
 	}
 	dw, exists := wm.dynamicWatchers[gvr]
-	if !exists || dw == nil {
+	if !exists || dw == nil || dw.watcher == nil {
 		return false
 	}
-	for _, res := range dw.metadataCache {
-		if !matchesResourcePolicy(res, policyKey) {
-			continue
+	liveClonesForTrigger := 0
+	hasMatchingSourceClone := false
+	for _, refGVR := range wm.policyRefs[policyKey] {
+		w := wm.dynamicWatchers[refGVR]
+		if w == nil || w.watcher == nil {
+			return false
 		}
-		if types.UID(res.Labels[common.GenerateTriggerUIDLabel]) != triggerUID {
-			continue
-		}
-		if types.UID(res.Labels[common.GenerateSourceUIDLabel]) == sourceUID {
-			return true
+		for _, res := range w.metadataCache {
+			if !matchesResourcePolicy(res, policyKey) {
+				continue
+			}
+			if types.UID(res.Labels[common.GenerateTriggerUIDLabel]) != entry.trigger.UID {
+				continue
+			}
+			if res.Hash == "" || res.Labels[common.GenerateSourceUIDLabel] == "" {
+				return false
+			}
+			liveClonesForTrigger++
+			if refGVR == gvr && types.UID(res.Labels[common.GenerateSourceUIDLabel]) == sourceUID {
+				hasMatchingSourceClone = true
+			}
 		}
 	}
-	return false
+	return hasMatchingSourceClone && liveClonesForTrigger == entry.expectedDownstreams
 }
 
 func (wm *WatchManager) handleSourceUpdate(sw *sourceWatcher, key sourceWatchKey, obj *unstructured.Unstructured) {
@@ -1777,7 +1898,7 @@ func (wm *WatchManager) handleSourceUpdate(sw *sourceWatcher, key sourceWatchKey
 						break
 					}
 					if matchesNow && prevObj.resourceVersion != obj.GetResourceVersion() &&
-						!wm.handledByDownstreamFastPathLocked(policyKey, entry.trigger.UID, key.GVR, uid) {
+						!wm.handledByDownstreamFastPathLocked(policyKey, entry, key.GVR, uid, obj) {
 						appendUniqueTrigger(&toRequeue, policyKey, entry.trigger)
 						break
 					}
@@ -1821,7 +1942,7 @@ func (wm *WatchManager) handleSourceDelete(sw *sourceWatcher, key sourceWatchKey
 					}
 					matched := matchesWatchedSource(src, key.GVR, obj) ||
 						(hadPrev && matchesSourceMeta(src, key.GVR, prevObj.namespace, prevObj.name, prevObj.labels))
-					if matched && !wm.handledByDownstreamFastPathLocked(policyKey, entry.trigger.UID, key.GVR, uid) {
+					if matched && !wm.handledByDownstreamFastPathLocked(policyKey, entry, key.GVR, uid, nil) {
 						appendUniqueTrigger(&toRequeue, policyKey, entry.trigger)
 						break
 					}
@@ -1927,6 +2048,24 @@ func (wm *WatchManager) dispatchRequeueWithOp(requeueFn RequeueTriggerFunc, op a
 	}
 }
 
+func appendUniquePendingSourceRequeue(pending *map[string][]pendingSourceRequeue, policyKey string, op admissionv1.Operation, trigger kyverno.ResourceSpec) {
+	if policyKey == "" || trigger.UID == "" {
+		return
+	}
+	if *pending == nil {
+		*pending = map[string][]pendingSourceRequeue{}
+	}
+	for _, existing := range (*pending)[policyKey] {
+		if existing.op == op && existing.trigger.UID == trigger.UID {
+			return
+		}
+	}
+	(*pending)[policyKey] = append((*pending)[policyKey], pendingSourceRequeue{
+		trigger: trigger,
+		op:      op,
+	})
+}
+
 func (wm *WatchManager) scheduleRequeueRetry(requeueFn RequeueTriggerFunc, policyKey string, op admissionv1.Operation, triggers []kyverno.ResourceSpec) {
 	wm.lock.Lock()
 	if wm.shuttingDown {
@@ -1934,19 +2073,13 @@ func (wm *WatchManager) scheduleRequeueRetry(requeueFn RequeueTriggerFunc, polic
 		return
 	}
 	if wm.pendingSourceRequeues == nil {
-		wm.pendingSourceRequeues = map[string][]kyverno.ResourceSpec{}
-	}
-	if wm.pendingRequeueOps == nil {
-		wm.pendingRequeueOps = map[string]admissionv1.Operation{}
+		wm.pendingSourceRequeues = map[string][]pendingSourceRequeue{}
 	}
 	if wm.requeueRetrying == nil {
 		wm.requeueRetrying = map[string]bool{}
 	}
 	for _, tr := range triggers {
-		appendUniqueTrigger(&wm.pendingSourceRequeues, policyKey, tr)
-	}
-	if op != "" {
-		wm.pendingRequeueOps[policyKey] = op
+		appendUniquePendingSourceRequeue(&wm.pendingSourceRequeues, policyKey, op, tr)
 	}
 	if wm.requeueRetrying[policyKey] {
 		wm.lock.Unlock()
@@ -1975,29 +2108,46 @@ func (wm *WatchManager) scheduleRequeueRetry(requeueFn RequeueTriggerFunc, polic
 				wm.lock.Unlock()
 				return
 			}
-			batch := wm.pendingSourceRequeues[policyKey]
-			batchOp := wm.pendingRequeueOps[policyKey]
+			items := wm.pendingSourceRequeues[policyKey]
 			delete(wm.pendingSourceRequeues, policyKey)
-			delete(wm.pendingRequeueOps, policyKey)
-			if len(batch) == 0 {
+			if len(items) == 0 {
 				wm.requeueRetrying[policyKey] = false
 				wm.lock.Unlock()
 				return
 			}
 			wm.lock.Unlock()
 
-			unsubmitted, err := requeueFn(WithSourceEventOperation(retryCtx, batchOp), policyKey, batch)
-			if err != nil && retryCtx.Err() == nil {
-				wm.log.Error(err, "retrying trigger requeue failed", "policy", policyKey)
+			type opBatch struct {
+				op       admissionv1.Operation
+				triggers []kyverno.ResourceSpec
+			}
+			var batches []opBatch
+			batchIdx := make(map[admissionv1.Operation]int)
+			for _, item := range items {
+				idx, exists := batchIdx[item.op]
+				if !exists {
+					idx = len(batches)
+					batchIdx[item.op] = idx
+					batches = append(batches, opBatch{op: item.op})
+				}
+				batches[idx].triggers = append(batches[idx].triggers, item.trigger)
+			}
+
+			for _, b := range batches {
+				unsubmitted, err := requeueFn(WithSourceEventOperation(retryCtx, b.op), policyKey, b.triggers)
+				if err != nil && retryCtx.Err() == nil {
+					wm.log.Error(err, "retrying trigger requeue failed", "policy", policyKey)
+				}
+				if len(unsubmitted) > 0 {
+					wm.lock.Lock()
+					for _, tr := range unsubmitted {
+						appendUniquePendingSourceRequeue(&wm.pendingSourceRequeues, policyKey, b.op, tr)
+					}
+					wm.lock.Unlock()
+				}
 			}
 
 			wm.lock.Lock()
-			for _, tr := range unsubmitted {
-				appendUniqueTrigger(&wm.pendingSourceRequeues, policyKey, tr)
-			}
-			if len(unsubmitted) > 0 && batchOp != "" && wm.pendingRequeueOps[policyKey] == "" {
-				wm.pendingRequeueOps[policyKey] = batchOp
-			}
 			if len(wm.pendingSourceRequeues[policyKey]) == 0 {
 				wm.requeueRetrying[policyKey] = false
 				wm.lock.Unlock()
@@ -2015,13 +2165,71 @@ func (wm *WatchManager) scheduleRequeueRetry(requeueFn RequeueTriggerFunc, polic
 	}()
 }
 
+func (wm *WatchManager) authorizeDirectCloneUpdateLocked(
+	entry triggerWatchedSources,
+	gvr schema.GroupVersionResource,
+	obj *unstructured.Unstructured,
+) (allow bool, needsRequeue bool) {
+	uid := obj.GetUID()
+	var observed []libs.WatchedSource
+	for _, src := range entry.sources {
+		if src.GVR == gvr && sourceObservedUID(src, uid) {
+			observed = append(observed, src)
+		}
+	}
+	if len(observed) > 0 {
+		for _, src := range observed {
+			if !matchesWatchedSource(src, gvr, obj) {
+				return false, false
+			}
+		}
+		return true, false
+	}
+
+	hasApplicable := false
+	matchedAny := false
+	unmatchedSelector := false
+	for _, src := range entry.sources {
+		if src.GVR != gvr || (src.Namespace != "" && src.Namespace != obj.GetNamespace()) {
+			continue
+		}
+		hasApplicable = true
+		if matchesWatchedSource(src, gvr, obj) {
+			matchedAny = true
+		} else if len(src.Selector) > 0 {
+			unmatchedSelector = true
+		}
+	}
+	if !hasApplicable {
+		return true, false
+	}
+	if !matchedAny {
+		return false, false
+	}
+	if unmatchedSelector {
+		nsKey := sourceWatchKey{GVR: gvr, Namespace: obj.GetNamespace()}
+		clusterKey := sourceWatchKey{GVR: gvr, Namespace: ""}
+		hasLiveSourceWatch := (wm.sourceWatchers[nsKey] != nil && !wm.sourceWatchers[nsKey].isClosed() && !wm.sourceWatchers[nsKey].isStopped()) ||
+			(wm.sourceWatchers[clusterKey] != nil && !wm.sourceWatchers[clusterKey].isClosed() && !wm.sourceWatchers[clusterKey].isStopped())
+		return false, !hasLiveSourceWatch
+	}
+	return true, false
+}
+
 func (wm *WatchManager) handleUpdate(obj *unstructured.Unstructured, gvr schema.GroupVersionResource) {
 	wm.handleUpdateFromWatcher(nil, obj, gvr)
 }
 
 func (wm *WatchManager) handleUpdateFromWatcher(expectedWatcher *watcher, obj *unstructured.Unstructured, gvr schema.GroupVersionResource) {
+	var (
+		requeueFn       RequeueTriggerFunc
+		fallbackRequeue map[string][]kyverno.ResourceSpec
+	)
 	wm.lock.Lock()
-	defer wm.lock.Unlock()
+	defer func() {
+		wm.lock.Unlock()
+		wm.dispatchRequeueWithOp(requeueFn, admissionv1.Update, fallbackRequeue)
+	}()
 
 	wm.log.V(4).Info("Resource updated", "name", obj.GetName(), "namespace", obj.GetNamespace())
 	watcher, exists := wm.dynamicWatchers[gvr]
@@ -2069,18 +2277,12 @@ func (wm *WatchManager) handleUpdateFromWatcher(expectedWatcher *watcher, obj *u
 				dTriggerUID := types.UID(cached.Labels[common.GenerateTriggerUIDLabel])
 				if obj.GetLabels()[kyverno.LabelAppManagedBy] != kyverno.ValueKyvernoApp {
 					if entry, tracked := wm.watchedSources[dPolicyKey][dTriggerUID]; tracked {
-						deselected := false
-						for _, src := range entry.sources {
-							if src.GVR == gvr && len(src.Selector) > 0 &&
-								(src.Namespace == "" || src.Namespace == obj.GetNamespace()) &&
-								!matchesWatchedSource(src, gvr, obj) {
-								deselected = true
-								break
+						allow, needsRequeue := wm.authorizeDirectCloneUpdateLocked(entry, gvr, obj)
+						if !allow {
+							if needsRequeue {
+								requeueFn = wm.requeueTriggers
+								appendUniqueTrigger(&fallbackRequeue, dPolicyKey, entry.trigger)
 							}
-						}
-						if deselected {
-							// Do not propagate data from a revision that just exited the List selector;
-							// sourceWatcher is requeuing the trigger to remove this clone.
 							continue
 						}
 					}

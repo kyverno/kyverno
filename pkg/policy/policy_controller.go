@@ -8,7 +8,6 @@ import (
 
 	"github.com/go-logr/logr"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
-	"github.com/kyverno/kyverno/api/kyverno"
 	"github.com/kyverno/kyverno/pkg/background/gpol"
 	celpolicies "github.com/kyverno/kyverno/pkg/cel/policies"
 	gpolengine "github.com/kyverno/kyverno/pkg/cel/policies/gpol/engine"
@@ -25,7 +24,6 @@ import (
 	"github.com/kyverno/kyverno/pkg/utils/generator"
 	kubeutils "github.com/kyverno/kyverno/pkg/utils/kube"
 	"go.uber.org/multierr"
-	admissionv1 "k8s.io/api/admission/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/labels"
@@ -94,8 +92,7 @@ type policyController struct {
 	restMapper meta.RESTMapper
 
 	pendingRequeueMu       sync.Mutex
-	pendingTriggerRequeues map[string][]kyverno.ResourceSpec
-	pendingRequeueOps      map[string]admissionv1.Operation
+	pendingTriggerRequeues map[string][]pendingTriggerRequeue
 }
 
 // NewPolicyController create a new PolicyController

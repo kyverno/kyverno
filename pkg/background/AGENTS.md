@@ -57,8 +57,8 @@ downstream watchers, namespace-scoped source watchers, policy/source refs, and r
 drift-detection and synchronized `resource.Get` / `resource.List` source tracking — this state is not persisted; on
 restart, downstream and source watches rebuild when `PolicyController` reconciles existing policies and triggers.
 Both downstream watcher sync (`SyncWatchers` / `AddWatchers`), stale-downstream cleanup, and source watcher sync
-(`SyncSourceWatchers` / `AddSourceWatchers`) run synchronously inside `ProcessUR`, and passing-result watcher-sync
-errors are recorded as UR failures.
+(`SyncSourceWatchersWithState` / `AddSourceWatchersWithToken`) run synchronously inside `ProcessUR`, and
+passing-result watcher-sync errors are recorded as UR failures.
 
 ## Trigger resolution prefers live state, but the admission payload isn't fully off-limits
 
