@@ -70,6 +70,8 @@ Shared RetryWatchers outlive individual URs. The production manager inherits the
 leadership cancellation stops watches and retry timers and cancels in-flight synchronization API calls.
 `StopWatchers` cancels that manager context before taking its lock, so a blocked context-aware call cannot hold
 shutdown behind the propagation lock. A stopped manager rejects new watcher registrations.
+Synchronous watcher registration, generation-window reverts, and downstream cleanup combine the caller's UR
+context with the manager lifetime: request deadlines and values survive, and either owner can cancel the API call.
 
 Source propagation failures are coalesced per source UID/GVR and retried with backoff and aggregate pacing.
 Retries fetch the live source outside the manager lock, then recheck both retry-entry and watcher identity under

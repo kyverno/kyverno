@@ -3189,6 +3189,98 @@ func TestWatchManager_LifecycleCancellation(t *testing.T) {
 	}
 }
 
+func TestWatchManager_RequestOperationsHonorBothLifetimes(t *testing.T) {
+	for _, operation := range []string{"sync", "delete", "cleanup", "generate window"} {
+		for _, owner := range []string{"leader", "manager stop", "request"} {
+			t.Run(operation+"/"+owner, func(t *testing.T) {
+				entered := make(chan context.Context, 1)
+				client := &lifecycleSourceClient{MockClient: &MockClient{}, testDone: t.Context().Done(), writeOperation: "update", writeEntered: entered}
+				client.deleteFn = func(ctx context.Context, _, _, _, _ string, _ bool, _ metav1.DeleteOptions) error {
+					return client.waitForCancellation(ctx, entered)
+				}
+				leaderCtx, cancelLeader := context.WithCancel(context.Background())
+				t.Cleanup(cancelLeader)
+				wm := NewWatchManagerWithContext(leaderCtx, logging.WithName("test"), client)
+				t.Cleanup(wm.StopWatchers)
+				gvr := schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
+				target := makeUnstructured("100", "", "v1", "Secret", "target", "tenant", "target-uid", map[string]string{common.GenerateTriggerUIDLabel: "trigger-uid"})
+				wm.dynamicWatchers[gvr] = &watcher{metadataCache: map[types.UID]Resource{target.GetUID(): {
+					Name: target.GetName(), Namespace: target.GetNamespace(), Data: target, Labels: target.GetLabels(), Hash: "desired", PolicyKey: "policy",
+				}}}
+				wm.policyRefs["policy"] = []schema.GroupVersionResource{gvr}
+				wm.refCount[gvr] = 1
+				type requestKey struct{}
+				requestCtx, cancelRequest := context.WithTimeout(context.WithValue(context.Background(), requestKey{}, "request-value"), time.Minute)
+				t.Cleanup(cancelRequest)
+				call := func() error {
+					switch operation {
+					case "sync":
+						return wm.SyncWatchersWithContext(requestCtx, "policy", nil, nil, false)
+					case "delete":
+						wm.DeleteDownstreamsWithContext(requestCtx, "policy", nil)
+					case "cleanup":
+						wm.CleanupStaleDownstreamsWithContext(requestCtx, "policy", nil, nil)
+					case "generate window":
+						end := wm.BeginGenerateWithContext(requestCtx, "policy", "trigger-uid")
+						wm.handleUpdate(target.DeepCopy(), gvr)
+						end()
+					}
+					return nil
+				}
+				operationDone := make(chan error, 1)
+				go func() { operationDone <- call() }()
+				var operationCtx context.Context
+				select {
+				case operationCtx = <-entered:
+				case <-time.After(5 * time.Second):
+					t.Fatal("request operation did not reach its blocked API call")
+				}
+				deadline, ok := operationCtx.Deadline()
+				require.True(t, ok)
+				requestDeadline, _ := requestCtx.Deadline()
+				require.Equal(t, requestDeadline, deadline)
+				require.Equal(t, "request-value", operationCtx.Value(requestKey{}))
+				stopDone := make(chan struct{})
+				go func() {
+					defer close(stopDone)
+					switch owner {
+					case "leader":
+						cancelLeader()
+					case "manager stop":
+						wm.StopWatchers()
+					case "request":
+						cancelRequest()
+					}
+				}()
+				select {
+				case err := <-operationDone:
+					if operation == "sync" {
+						require.ErrorIs(t, err, context.Canceled)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("API call outlived its canceled owner")
+				}
+				select {
+				case <-stopDone:
+				case <-time.After(5 * time.Second):
+					t.Fatal("manager shutdown remained blocked on the request operation")
+				}
+				require.ErrorIs(t, operationCtx.Err(), context.Canceled)
+				if owner == "request" {
+					require.NoError(t, wm.lifetimeContext().Err(), "one UR must not cancel shared manager lifetime")
+				} else {
+					require.NoError(t, requestCtx.Err(), "manager shutdown must not mutate the caller's independent context")
+					require.Eventually(t, func() bool {
+						wm.lock.Lock()
+						defer wm.lock.Unlock()
+						return len(wm.dynamicWatchers) == 0
+					}, 5*time.Second, time.Millisecond)
+				}
+			})
+		}
+	}
+}
+
 func TestHandleUpdate_ExpiredReplayKeepsRetryScheduled(t *testing.T) {
 	gvr := schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
 	source := makeUnstructured("100", "", "v1", "Secret", "source", "platform", "source-uid", nil)
