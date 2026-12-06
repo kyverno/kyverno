@@ -1687,3 +1687,167 @@ func TestLegacyCompiledPolicy_Fallback(t *testing.T) {
 	assert.Empty(t, mutResp.Policies)
 	assert.NotEmpty(t, patches)
 }
+
+func TestHandle_NegativeObjectSelector(t *testing.T) {
+	cases := []struct {
+		name           string
+		requirement    metav1.LabelSelectorRequirement
+		operation      v1.Operation
+		rawObj         []byte
+		rawOldObj      []byte
+		wantValCount   int
+		wantMutPatched bool
+	}{
+		{
+			name: "NotIn excludes labeled pod on CREATE",
+			requirement: metav1.LabelSelectorRequirement{
+				Key:      "skip",
+				Operator: metav1.LabelSelectorOpNotIn,
+				Values:   []string{"true"},
+			},
+			operation:      v1.Create,
+			rawObj:         []byte(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"opted-out","namespace":"default","labels":{"skip":"true"}},"spec":{"containers":[{"name":"main","image":"ghcr.io/kyverno/test-verify-image:signed"}]}}`),
+			wantValCount:   0,
+			wantMutPatched: false,
+		},
+		{
+			name: "NotIn matches unlabeled pod on CREATE",
+			requirement: metav1.LabelSelectorRequirement{
+				Key:      "skip",
+				Operator: metav1.LabelSelectorOpNotIn,
+				Values:   []string{"true"},
+			},
+			operation:      v1.Create,
+			rawObj:         []byte(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"selected","namespace":"default"},"spec":{"containers":[{"name":"main","image":"ghcr.io/kyverno/test-verify-image:signed"}]}}`),
+			wantValCount:   1,
+			wantMutPatched: true,
+		},
+		{
+			name: "DoesNotExist excludes labeled pod on CREATE",
+			requirement: metav1.LabelSelectorRequirement{
+				Key:      "skip",
+				Operator: metav1.LabelSelectorOpDoesNotExist,
+			},
+			operation:      v1.Create,
+			rawObj:         []byte(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"opted-out","namespace":"default","labels":{"skip":"true"}},"spec":{"containers":[{"name":"main","image":"ghcr.io/kyverno/test-verify-image:signed"}]}}`),
+			wantValCount:   0,
+			wantMutPatched: false,
+		},
+		{
+			name: "NotIn excludes labeled pod on DELETE",
+			requirement: metav1.LabelSelectorRequirement{
+				Key:      "skip",
+				Operator: metav1.LabelSelectorOpNotIn,
+				Values:   []string{"true"},
+			},
+			operation:      v1.Delete,
+			rawOldObj:      []byte(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"opted-out","namespace":"default","labels":{"skip":"true"}},"spec":{"containers":[{"name":"main","image":"ghcr.io/kyverno/test-verify-image:signed"}]}}`),
+			wantValCount:   0,
+			wantMutPatched: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			testPolicy := &policiesv1beta1.ImageValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "ivpol-negative-selector"},
+				Spec: policiesv1beta1.ImageValidatingPolicySpec{
+					MatchConstraints: &admissionregistrationv1.MatchResources{
+						ObjectSelector: &metav1.LabelSelector{
+							MatchExpressions: []metav1.LabelSelectorRequirement{tc.requirement},
+						},
+						ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{
+							{
+								RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+									Operations: []admissionregistrationv1.OperationType{
+										admissionregistrationv1.Create,
+										admissionregistrationv1.Delete,
+									},
+									Rule: admissionregistrationv1.Rule{
+										APIGroups:   []string{""},
+										APIVersions: []string{"v1"},
+										Resources:   []string{"pods"},
+									},
+								},
+							},
+						},
+					},
+					EvaluationConfiguration: &policiesv1beta1.EvaluationConfiguration{
+						Mode: policieskyvernoio.EvaluationModeKubernetes,
+					},
+					ValidationConfigurations: policiesv1alpha1.ValidationConfiguration{
+						VerifyDigest: ptr.To(false),
+						Required:     ptr.To(false),
+					},
+					MatchImageReferences: []policiesv1beta1.MatchImageReference{
+						{Glob: "*"},
+					},
+					Validations: []admissionregistrationv1.Validation{
+						{
+							Expression: "true",
+						},
+					},
+				},
+			}
+
+			compiled, errs := iveval.NewCompiler(nil).Compile(testPolicy, nil)
+			require.Empty(t, errs)
+
+			provider := ProviderFunc(func(context.Context) ([]Policy, error) {
+				return []Policy{
+					{
+						Policy:         testPolicy,
+						CompiledPolicy: compiled,
+						Actions:        sets.New(admissionregistrationv1.Deny),
+					},
+				}, nil
+			})
+
+			eng := NewEngine(
+				provider,
+				func(string) *corev1.Namespace {
+					return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}}
+				},
+				matching.NewMatcher(),
+				nil,
+				nil,
+				config.NewDefaultConfiguration(false),
+			).(*engineImpl)
+			eng.newImageContext = func() (imagedataloader.ImageContext, error) {
+				return fakeImageContext{}, nil
+			}
+
+			req := engine.EngineRequest{
+				Request: v1.AdmissionRequest{
+					Operation:       tc.operation,
+					Kind:            metav1.GroupVersionKind{Group: "", Version: "v1", Kind: "Pod"},
+					Resource:        metav1.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"},
+					Namespace:       "default",
+					Name:            "test-pod",
+					Object:          apiruntime.RawExtension{Raw: tc.rawObj},
+					OldObject:       apiruntime.RawExtension{Raw: tc.rawOldObj},
+					RequestResource: &metav1.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"},
+				},
+				Context: libs.NewFakeContextProvider(),
+			}
+
+			valResp, err := eng.HandleValidating(context.Background(), req, nil)
+			require.NoError(t, err)
+			assert.Len(t, valResp.Policies, tc.wantValCount)
+			if tc.wantValCount > 0 {
+				assert.Equal(t, engineapi.RuleStatusPass, valResp.Policies[0].Result.Status())
+			}
+
+			if tc.operation == v1.Create {
+				mutResp, patches, err := eng.HandleMutating(context.Background(), req, nil)
+				require.NoError(t, err)
+				assert.Empty(t, mutResp.Policies)
+				if tc.wantMutPatched {
+					assert.NotEmpty(t, patches)
+				} else {
+					assert.Empty(t, patches)
+				}
+			}
+		})
+	}
+}

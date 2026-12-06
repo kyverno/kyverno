@@ -17,6 +17,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
@@ -573,4 +574,181 @@ func TestHandle(t *testing.T) {
 			assert.Nil(t, resp.Policies[0].Result)
 		})
 	})
+}
+
+func TestHandle_NegativeObjectSelector(t *testing.T) {
+	cases := []struct {
+		name        string
+		requirement metav1.LabelSelectorRequirement
+		operation   admissionv1.Operation
+		obj         *unstructured.Unstructured
+		oldObj      *unstructured.Unstructured
+		wantMatched bool
+	}{
+		{
+			name: "NotIn excludes labeled resource on CREATE",
+			requirement: metav1.LabelSelectorRequirement{
+				Key:      "skip",
+				Operator: metav1.LabelSelectorOpNotIn,
+				Values:   []string{"true"},
+			},
+			operation: admissionv1.Create,
+			obj: &unstructured.Unstructured{
+				Object: map[string]interface{}{
+					"apiVersion": "v1",
+					"kind":       "ConfigMap",
+					"metadata": map[string]interface{}{
+						"name":      "opted-out",
+						"namespace": "default",
+						"labels":    map[string]interface{}{"skip": "true"},
+					},
+				},
+			},
+			wantMatched: false,
+		},
+		{
+			name: "NotIn matches unlabeled resource on CREATE",
+			requirement: metav1.LabelSelectorRequirement{
+				Key:      "skip",
+				Operator: metav1.LabelSelectorOpNotIn,
+				Values:   []string{"true"},
+			},
+			operation: admissionv1.Create,
+			obj: &unstructured.Unstructured{
+				Object: map[string]interface{}{
+					"apiVersion": "v1",
+					"kind":       "ConfigMap",
+					"metadata": map[string]interface{}{
+						"name":      "selected",
+						"namespace": "default",
+					},
+				},
+			},
+			wantMatched: true,
+		},
+		{
+			name: "DoesNotExist excludes labeled resource on CREATE",
+			requirement: metav1.LabelSelectorRequirement{
+				Key:      "skip",
+				Operator: metav1.LabelSelectorOpDoesNotExist,
+			},
+			operation: admissionv1.Create,
+			obj: &unstructured.Unstructured{
+				Object: map[string]interface{}{
+					"apiVersion": "v1",
+					"kind":       "ConfigMap",
+					"metadata": map[string]interface{}{
+						"name":      "opted-out",
+						"namespace": "default",
+						"labels":    map[string]interface{}{"skip": "1"},
+					},
+				},
+			},
+			wantMatched: false,
+		},
+		{
+			name: "NotIn excludes labeled resource on DELETE",
+			requirement: metav1.LabelSelectorRequirement{
+				Key:      "skip",
+				Operator: metav1.LabelSelectorOpNotIn,
+				Values:   []string{"true"},
+			},
+			operation: admissionv1.Delete,
+			oldObj: &unstructured.Unstructured{
+				Object: map[string]interface{}{
+					"apiVersion": "v1",
+					"kind":       "ConfigMap",
+					"metadata": map[string]interface{}{
+						"name":      "opted-out",
+						"namespace": "default",
+						"labels":    map[string]interface{}{"skip": "true"},
+					},
+				},
+			},
+			wantMatched: false,
+		},
+	}
+
+	comp := compiler.NewCompiler()
+	engWithMatcher := NewEngine(nsResolver, matcher)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gpol := &v1beta1.GeneratingPolicy{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "generate-negative-selector",
+				},
+				Spec: v1beta1.GeneratingPolicySpec{
+					MatchConstraints: &admissionregistrationv1.MatchResources{
+						ObjectSelector: &metav1.LabelSelector{
+							MatchExpressions: []metav1.LabelSelectorRequirement{tc.requirement},
+						},
+						ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{
+							{
+								RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+									Operations: []admissionregistrationv1.OperationType{
+										admissionregistrationv1.Create,
+										admissionregistrationv1.Delete,
+									},
+									Rule: admissionregistrationv1.Rule{
+										APIGroups:   []string{""},
+										APIVersions: []string{"v1"},
+										Resources:   []string{"configmaps"},
+									},
+								},
+							},
+						},
+					},
+					Generation: []v1beta1.Generation{
+						{
+							Expression: `generator.Apply("default", [{"apiVersion": dyn("v1"), "kind": dyn("ConfigMap"), "metadata": {"name": dyn("cm-out")}}])`,
+						},
+					},
+				},
+			}
+
+			compiledGpol, errs := comp.Compile(gpol, nil)
+			assert.Empty(t, errs)
+
+			pol := Policy{
+				Policy:         gpol,
+				CompiledPolicy: compiledGpol,
+			}
+
+			var obj, oldObj runtime.Object
+			if tc.obj != nil {
+				obj = tc.obj
+			}
+			if tc.oldObj != nil {
+				oldObj = tc.oldObj
+			}
+
+			req := engine.Request(
+				libs.NewFakeContextProvider(),
+				schema.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"},
+				schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"},
+				"",
+				"test-cm",
+				"default",
+				tc.operation,
+				v1.UserInfo{},
+				obj,
+				oldObj,
+				false,
+				nil,
+			)
+
+			resp, err := engWithMatcher.Handle(context.TODO(), req, pol, false)
+			assert.NoError(t, err)
+			assert.NotNil(t, resp)
+			assert.Len(t, resp.Policies, 1)
+			if tc.wantMatched {
+				if assert.NotNil(t, resp.Policies[0].Result) {
+					assert.Equal(t, engineapi.RuleStatusPass, resp.Policies[0].Result.Status())
+				}
+			} else {
+				assert.Nil(t, resp.Policies[0].Result)
+			}
+		})
+	}
 }
