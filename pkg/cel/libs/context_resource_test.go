@@ -256,3 +256,68 @@ func evalNamespacedResourceExpr(t *testing.T, cp *contextProvider, policyNamespa
 	}
 	return out.Value(), nil
 }
+
+func Test_WatchedSources_RecordedAndIsolatedAcrossClones(t *testing.T) {
+	t.Parallel()
+
+	notFoundSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}`))
+	}))
+	t.Cleanup(notFoundSrv.Close)
+
+	dynNotFound, err := dynamic.NewForConfig(&rest.Config{Host: notFoundSrv.URL})
+	require.NoError(t, err)
+	disco := dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{
+		{Version: "v1", Resource: "secrets"},
+		{Version: "v1", Resource: "pods"},
+	})
+	base := &contextProvider{client: dclient.NewFakeClientWithDisco(dynNotFound, nil, disco)}
+	worker := base.Clone()
+
+	// Missing resource.Get still records the WatchedSource with Found=false.
+	_, err = worker.GetResource("v1", "secrets", "source-ns", "source-secret")
+	require.Error(t, err)
+
+	// Subresource Get (pods/status) must NOT record a primary-resource watch.
+	_, _ = worker.GetResource("v1", "pods/status", "source-ns", "my-pod")
+
+	tracker, ok := worker.(SourceTracker)
+	require.True(t, ok)
+	got := tracker.GetWatchedSources()
+	require.Len(t, got, 1)
+	assert.Equal(t, WatchedSource{
+		GVR:       schema.GroupVersionResource{Version: "v1", Resource: "secrets"},
+		Namespace: "source-ns",
+		Name:      "source-secret",
+		Found:     false,
+	}, got[0])
+
+	// Base context and fresh Clone() must remain completely isolated.
+	assert.Empty(t, base.GetWatchedSources())
+	freshClone := worker.Clone().(SourceTracker)
+	assert.Empty(t, freshClone.GetWatchedSources())
+
+	// FakeContextProvider records both GetResource and ListResources with label selector isolation.
+	fake := NewFakeContextProvider()
+	secretGVR := schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
+	_, err = fake.GetResource("v1", "secrets", "ns-a", "missing-sec")
+	require.Error(t, err)
+
+	selector := map[string]string{"sync": "true"}
+	_, _ = fake.ListResources("v1", "secrets", "ns-a", selector)
+	selector["sync"] = "mutated-by-caller"
+
+	fakeSources := fake.GetWatchedSources()
+	require.Len(t, fakeSources, 2)
+	assert.Equal(t, secretGVR, fakeSources[0].GVR)
+	assert.Equal(t, "missing-sec", fakeSources[0].Name)
+	assert.False(t, fakeSources[0].Found)
+	assert.Equal(t, secretGVR, fakeSources[1].GVR)
+	assert.Equal(t, map[string]string{"sync": "true"}, fakeSources[1].Selector)
+	assert.False(t, fakeSources[1].Found)
+
+	fake.ClearWatchedSources()
+	assert.Empty(t, fake.GetWatchedSources())
+}

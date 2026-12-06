@@ -19,6 +19,7 @@ type FakeContextProvider struct {
 	globalReferences   map[string]any
 	httpMocks          map[string]interface{}
 	generatedResources []*unstructured.Unstructured
+	watchedSources     []WatchedSource
 	policyName         string
 	policyNamespace    string
 	triggerName        string
@@ -112,7 +113,7 @@ func (cp *FakeContextProvider) ToGVR(apiVersion, kind string) (*schema.GroupVers
 	panic("not implemented")
 }
 
-func (cp *FakeContextProvider) ListResources(apiVersion, resource, namespace string, labels map[string]string) (*unstructured.UnstructuredList, error) {
+func (cp *FakeContextProvider) ListResources(apiVersion, resource, namespace string, l map[string]string) (*unstructured.UnstructuredList, error) {
 	gv, err := schema.ParseGroupVersion(apiVersion)
 	if err != nil {
 		return nil, err
@@ -120,9 +121,10 @@ func (cp *FakeContextProvider) ListResources(apiVersion, resource, namespace str
 	gvr := gv.WithResource(resource)
 	resources := cp.resources[gvr.String()]
 	if resources == nil {
+		cp.recordWatchedSource(WatchedSource{GVR: gvr, Namespace: namespace, Selector: maps.Clone(l), Found: false})
 		return nil, kerrors.NewBadRequest(fmt.Sprintf("%s resource not found", gvr.GroupResource()))
 	}
-	selector := k8slabels.SelectorFromSet(labels)
+	selector := k8slabels.SelectorFromSet(l)
 	var out unstructured.UnstructuredList
 	appendBucket := func(bucket map[string]*unstructured.Unstructured) {
 		// Sort keys so offline CEL indexing (e.g. items[0]) is deterministic.
@@ -140,6 +142,7 @@ func (cp *FakeContextProvider) ListResources(apiVersion, resource, namespace str
 			appendBucket(resources[ns])
 		}
 	}
+	cp.recordWatchedSource(WatchedSource{GVR: gvr, Namespace: namespace, Selector: maps.Clone(l), Found: len(out.Items) > 0})
 	return &out, nil
 }
 
@@ -151,16 +154,20 @@ func (cp *FakeContextProvider) GetResource(apiVersion, resource, namespace, name
 	gvr := gv.WithResource(resource)
 	resources := cp.resources[gvr.String()]
 	if resources == nil {
+		cp.recordWatchedSource(WatchedSource{GVR: gvr, Namespace: namespace, Name: name, Found: false})
 		return nil, kerrors.NewNotFound(gvr.GroupResource(), name)
 	}
 	namespaced := resources[namespace]
 	if namespaced == nil {
+		cp.recordWatchedSource(WatchedSource{GVR: gvr, Namespace: namespace, Name: name, Found: false})
 		return nil, kerrors.NewNotFound(gvr.GroupResource(), name)
 	}
 	resourced := namespaced[name]
 	if resourced == nil {
+		cp.recordWatchedSource(WatchedSource{GVR: gvr, Namespace: namespace, Name: name, Found: false})
 		return nil, kerrors.NewNotFound(gvr.GroupResource(), name)
 	}
+	cp.recordWatchedSource(WatchedSource{GVR: gvr, Namespace: namespace, Name: name, Found: true})
 	return resourced, nil
 }
 
@@ -197,6 +204,34 @@ func (cp *FakeContextProvider) ClearGeneratedResources() {
 	cp.generatedResources = make([]*unstructured.Unstructured, 0)
 }
 
+func (cp *FakeContextProvider) recordWatchedSource(src WatchedSource) {
+	for i := range cp.watchedSources {
+		existing := &cp.watchedSources[i]
+		if existing.GVR == src.GVR &&
+			existing.Namespace == src.Namespace &&
+			existing.Name == src.Name &&
+			maps.Equal(existing.Selector, src.Selector) {
+			if src.Found {
+				existing.Found = true
+			}
+			return
+		}
+	}
+	cp.watchedSources = append(cp.watchedSources, src)
+}
+
+func (cp *FakeContextProvider) GetWatchedSources() []WatchedSource {
+	out := slices.Clone(cp.watchedSources)
+	for i := range out {
+		out[i].Selector = maps.Clone(out[i].Selector)
+	}
+	return out
+}
+
+func (cp *FakeContextProvider) ClearWatchedSources() {
+	cp.watchedSources = make([]WatchedSource, 0)
+}
+
 func (cp *FakeContextProvider) SetGenerateContext(polName, policyNamespace, triggerName, triggerNamespace, triggerAPIVersion, triggerGroup, triggerKind, triggerUID string, restoreCache, useServerSideApply bool) {
 	cp.policyName = polName
 	cp.policyNamespace = policyNamespace
@@ -215,8 +250,9 @@ func (f *FakeContextProvider) Clone() Context {
 	// Only the copied top-level struct fields and the per-worker generatedResources list are isolated here.
 	clone := *f
 
-	// generatedResources is per-evaluation state. Ensure each worker starts with a clean slate.
+	// generatedResources and watchedSources are per-evaluation state. Ensure each worker starts with a clean slate.
 	clone.generatedResources = make([]*unstructured.Unstructured, 0)
+	clone.watchedSources = make([]WatchedSource, 0)
 
 	return &clone
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/kyverno/kyverno/api/kyverno"
 
 	"github.com/kyverno/kyverno/pkg/background/common"
+	"github.com/kyverno/kyverno/pkg/cel/libs"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/kyverno/kyverno/pkg/logging"
 	reportutils "github.com/kyverno/kyverno/pkg/utils/report"
@@ -2773,4 +2774,125 @@ func TestHandleUpdate_SourcePropagation_EveryDownstreamSelfHeals(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestWatchManager_WatchedSourcesLifecycleAndEvents(t *testing.T) {
+	t.Parallel()
+
+	secretGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}
+	triggerA := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "target-ns-1", UID: "uid-ns-1"}
+	triggerB := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "target-ns-2", UID: "uid-ns-2"}
+
+	stopped := false
+	mc := &MockClient{listItems: []unstructured.Unstructured{}}
+	wm := &WatchManager{
+		log:    logging.WithName("test"),
+		client: mc,
+		dynamicWatchers: map[schema.GroupVersionResource]*watcher{
+			secretGVR: {
+				watcher:       watch.MockWatcher{StopFunc: func() { stopped = true }},
+				metadataCache: map[types.UID]Resource{},
+			},
+		},
+		policyRefs:     map[string][]schema.GroupVersionResource{},
+		sourceRefs:     map[string][]schema.GroupVersionResource{},
+		watchedSources: map[string]map[types.UID]triggerWatchedSources{},
+		refCount:       map[schema.GroupVersionResource]int{},
+	}
+
+	var (
+		mu       sync.Mutex
+		requeued map[string][]kyverno.ResourceSpec
+	)
+	wm.SetRequeueTriggerFunc(func(_ context.Context, policyKey string, triggers []kyverno.ResourceSpec) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if requeued == nil {
+			requeued = map[string][]kyverno.ResourceSpec{}
+		}
+		requeued[policyKey] = append(requeued[policyKey], triggers...)
+		return nil
+	})
+	takeRequeued := func() map[string][]kyverno.ResourceSpec {
+		mu.Lock()
+		defer mu.Unlock()
+		out := requeued
+		requeued = nil
+		return out
+	}
+
+	// Register named source for triggerA and label-selected source for triggerB.
+	require.NoError(t, wm.SyncSourceWatchers("clone-pol", &triggerA, []libs.WatchedSource{{
+		GVR:       secretGVR,
+		Namespace: "source-ns",
+		Name:      "source-secret",
+		Found:     true,
+	}}))
+	require.NoError(t, wm.SyncSourceWatchers("list-pol", &triggerB, []libs.WatchedSource{{
+		GVR:       secretGVR,
+		Namespace: "source-ns",
+		Selector:  map[string]string{"sync": "true"},
+		Found:     true,
+	}}))
+	assert.Equal(t, 2, wm.refCount[secretGVR], "one source ref per policy")
+
+	// Kyverno-managed downstream objects must never fire source requeue on handleAdd.
+	kyvernoManaged := makeUnstructured("1", "", "v1", "Secret", "source-secret", "source-ns", "uid-kyverno", map[string]string{
+		kyverno.LabelAppManagedBy: kyverno.ValueKyvernoApp,
+		"sync":                    "true",
+	})
+	wm.handleAdd(kyvernoManaged, secretGVR)
+	assert.Empty(t, takeRequeued())
+
+	// Adding source-secret without label sync=true triggers clone-pol (triggerA) only.
+	srcNamed := makeUnstructured("2", "", "v1", "Secret", "source-secret", "source-ns", "uid-src-1", nil)
+	wm.handleAdd(srcNamed, secretGVR)
+	got := takeRequeued()
+	require.Len(t, got, 1)
+	assert.Equal(t, []kyverno.ResourceSpec{triggerA}, got["clone-pol"])
+
+	// Updating an existing secret to add sync=true triggers list-pol (triggerB).
+	srcLabeled := makeUnstructured("3", "", "v1", "Secret", "other-secret", "source-ns", "uid-src-2", map[string]string{
+		"sync": "true",
+	})
+	wm.handleUpdate(srcLabeled, secretGVR)
+	got = takeRequeued()
+	require.Len(t, got, 1)
+	assert.Equal(t, []kyverno.ResourceSpec{triggerB}, got["list-pol"])
+
+	// Simulate that list-pol now has a cached downstream cloned from uid-src-2; removing sync=true
+	// must requeue triggerB instead of propagating data to the deselected clone.
+	clonedDownstream := makeUnstructured("4", "", "v1", "Secret", "other-secret", "target-ns-2", "uid-down-2", map[string]string{
+		kyverno.LabelAppManagedBy:       kyverno.ValueKyvernoApp,
+		common.GeneratePolicyLabel:      "list-pol",
+		common.GeneratePolicyScopeLabel: common.GeneratePolicyScopeCluster,
+		common.GenerateTriggerUIDLabel:  string(triggerB.UID),
+		common.GenerateSourceUIDLabel:   "uid-src-2",
+	})
+	wm.dynamicWatchers[secretGVR].metadataCache[clonedDownstream.GetUID()] = Resource{
+		Name:      clonedDownstream.GetName(),
+		Namespace: clonedDownstream.GetNamespace(),
+		Labels:    clonedDownstream.GetLabels(),
+		Hash:      reportutils.CalculateResourceHash(*clonedDownstream),
+		Data:      clonedDownstream,
+		PolicyKey: "list-pol",
+	}
+	mc.listItems = []unstructured.Unstructured{*clonedDownstream}
+
+	srcUnlabeled := makeUnstructured("5", "", "v1", "Secret", "other-secret", "source-ns", "uid-src-2", map[string]string{})
+	wm.handleUpdate(srcUnlabeled, secretGVR)
+	got = takeRequeued()
+	require.Len(t, got, 1)
+	assert.Equal(t, []kyverno.ResourceSpec{triggerB}, got["list-pol"])
+	assert.Empty(t, mc.updated, "deselected source update must not propagate directly before cleanup")
+
+	// Deleting triggerA drops clone-pol's source ref while list-pol keeps the watcher running.
+	wm.DeleteDownstreams("clone-pol", &triggerA)
+	assert.Equal(t, 1, wm.refCount[secretGVR])
+	assert.False(t, stopped)
+
+	// Removing list-pol releases the final ref and stops the watcher.
+	wm.RemoveWatchersForPolicy("list-pol", true)
+	assert.Zero(t, wm.refCount[secretGVR])
+	assert.True(t, stopped)
 }
