@@ -15,7 +15,10 @@ func (c controller) updateVpolStatus(ctx context.Context, vpol *policiesv1beta1.
 	updateFunc := func(vpol *policiesv1beta1.ValidatingPolicy) error {
 		p := engineapi.NewValidatingPolicy(vpol)
 		// conditions
-		conditionStatus := c.reconcileBeta1Conditions(ctx, p)
+		conditionStatus, err := c.reconcileBeta1Conditions(ctx, p)
+		if err != nil {
+			return err
+		}
 		ready := true
 		for _, condition := range conditionStatus.Conditions {
 			if condition.Status != metav1.ConditionTrue {
@@ -58,7 +61,10 @@ func (c controller) updateNVpolStatus(ctx context.Context, nvpol *policiesv1beta
 	updateFunc := func(vpol *policiesv1beta1.NamespacedValidatingPolicy) error {
 		p := engineapi.NewNamespacedValidatingPolicy(vpol)
 		// conditions
-		conditionStatus := c.reconcileBeta1Conditions(ctx, p)
+		conditionStatus, err := c.reconcileBeta1Conditions(ctx, p)
+		if err != nil {
+			return err
+		}
 		ready := true
 		for _, condition := range conditionStatus.Conditions {
 			if condition.Status != metav1.ConditionTrue {
