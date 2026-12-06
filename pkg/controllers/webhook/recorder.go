@@ -8,6 +8,7 @@ import (
 type Recorder struct {
 	lock       sync.Mutex
 	data       map[string]bool
+	pending    map[string]struct{}
 	notifyChan chan string
 }
 
@@ -18,17 +19,34 @@ type StateRecorder interface {
 	ResetScope(func(policyType string) bool, ...string)
 	Reset()
 	NotifyChannel() <-chan string
+	DrainPending() []string
 }
 
 func NewStateRecorder(notifyChan chan string) StateRecorder {
 	return &Recorder{
 		data:       make(map[string]bool),
+		pending:    make(map[string]struct{}),
 		notifyChan: notifyChan,
 	}
 }
 
 func (s *Recorder) NotifyChannel() <-chan string {
 	return s.notifyChan
+}
+
+// DrainPending returns and clears any transition keys that overflowed notifyChan.
+func (s *Recorder) DrainPending() []string {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if len(s.pending) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(s.pending))
+	for k := range s.pending {
+		keys = append(keys, k)
+	}
+	clear(s.pending)
+	return keys
 }
 
 func (s *Recorder) Ready(key string) (bool, bool) {
@@ -98,12 +116,22 @@ func (s *Recorder) ResetScope(isScope func(policyType string) bool, activeKeys .
 }
 
 func (s *Recorder) notifyNonBlocking(key string) {
-	if s.notifyChan == nil {
+	if s.notifyChan == nil || key == "" {
 		return
 	}
 	select {
 	case s.notifyChan <- key:
 	default:
+		s.lock.Lock()
+		if s.pending == nil {
+			s.pending = make(map[string]struct{})
+		}
+		s.pending[key] = struct{}{}
+		s.lock.Unlock()
+		select {
+		case s.notifyChan <- "":
+		default:
+		}
 	}
 }
 

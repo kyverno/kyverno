@@ -200,4 +200,8 @@ func TestUnrecordAndResetScope(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("Unrecord or ResetScope blocked on unbuffered notifyChan without a reader")
 	}
+	// Overflowed transitions are retained losslessly in DrainPending().
+	overflowed := nonBlockingRec.DrainPending()
+	assert.ElementsMatch(t, []string{vpolA, vpolB}, overflowed)
+	assert.Empty(t, nonBlockingRec.DrainPending())
 }
