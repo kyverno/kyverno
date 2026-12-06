@@ -325,6 +325,16 @@ func TestIsPodTemplateSpec(t *testing.T) {
 		{
 			name: "container missing image",
 			v:    map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "a"}}}},
+			want: true,
+		},
+		{
+			name: "one container missing image among others",
+			v:    map[string]any{"spec": map[string]any{"containers": []any{container("a", "img:v1"), map[string]any{"name": "b"}}}},
+			want: true,
+		},
+		{
+			name: "container image of wrong type",
+			v:    map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "a", "image": 1}}}},
 			want: false,
 		},
 		{
@@ -338,4 +348,25 @@ func TestIsPodTemplateSpec(t *testing.T) {
 			assert.Equal(t, tt.want, isPodTemplateSpec(tt.v))
 		})
 	}
+}
+
+func TestExtractPodTemplates_ContainersWithoutImage(t *testing.T) {
+	// The image is set outside the template, as the Flink operator does with spec.image.
+	operator := map[string]any{"spec": map[string]any{
+		"image": "flink:1.19",
+		"podTemplate": map[string]any{"spec": map[string]any{"containers": []any{
+			map[string]any{"name": "flink-main-container"},
+		}}},
+	}}
+	got := ExtractPodTemplates(operator)
+	assert.Len(t, got, 1)
+	assert.Equal(t, "spec.podTemplate", got[0].Path)
+
+	mixed := map[string]any{"spec": map[string]any{"template": map[string]any{"spec": map[string]any{"containers": []any{
+		container("app", "nginx"),
+		map[string]any{"name": "sidecar", "securityContext": map[string]any{"privileged": true}},
+	}}}}}
+	got = ExtractPodTemplates(mixed)
+	assert.Len(t, got, 1)
+	assert.Equal(t, "spec.template", got[0].Path)
 }
