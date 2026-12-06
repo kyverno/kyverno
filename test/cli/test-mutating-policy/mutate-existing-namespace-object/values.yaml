@@ -3,9 +3,9 @@ kind: Value
 metadata:
   name: values
 namespaceSelector:
-- name: payments
-  labels:
+- labels:
     team: payments
-- name: platform
-  labels:
+  name: payments
+- labels:
     team: platform
+  name: platform
