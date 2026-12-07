@@ -1,3 +1,4 @@
+{{- include "kyverno.validateOpenReports" . -}}
 {{- if and (eq .Values.reportsController.enabled true) (eq .Values.reportsController.sanityChecks true) (not .Values.openreports.enabled) (eq .Values.crds.groups.wgpolicyk8s.clusterpolicyreports false) (eq .Values.crds.reportsServer.enabled false) }}
 {{- fail "CRD clusterpolicyreports disabled while reportsController enabled" }}
 {{- end }}

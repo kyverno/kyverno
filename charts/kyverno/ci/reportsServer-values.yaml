@@ -4,3 +4,6 @@ reportsServer:
   waitForReady: true
 openreports:
   installCrds: false
+crds:
+  reportsServer:
+    enabled: true

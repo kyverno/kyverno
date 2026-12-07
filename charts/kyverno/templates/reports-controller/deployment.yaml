@@ -1,5 +1,4 @@
 {{- if .Values.reportsController.enabled -}}
-{{- include "kyverno.validateOpenReports" . -}}
 {{- if not .Values.global.templating.debug -}}
 {{- $automountSAToken := .Values.reportsController.rbac.serviceAccount.automountServiceAccountToken }}
 apiVersion: apps/v1
