@@ -10,7 +10,8 @@ on:
   pull_request_target:
     branches:
       - main
-    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+    # `edited` covers a PR retargeted to main.
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled, edited]
 
 permissions: {}
 
@@ -60,13 +61,28 @@ jobs:
             const labels = pr.labels.map((l) => l.name);
 
             const files = await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number: issue_number, per_page: 100 });
+            // listFiles returns at most 3,000 files; a PR it can't list in full is oversized regardless.
+            const truncated = files.length < pr.changed_files;
             const counted = files.filter((f) => !EXCLUDED.some((re) => re.test(f.filename)));
             const lines = counted.reduce((sum, f) => sum + f.additions + f.deletions, 0);
-            core.info(`${lines} hand-written changed lines across ${counted.length} files (limit ${LIMIT})`);
+            core.info(`${lines} hand-written changed lines across ${counted.length} files (limit ${LIMIT}, truncated: ${truncated})`);
 
-            if (lines <= LIMIT || labels.includes(DEMO_DONE)) {
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number, per_page: 100 });
+            const own = comments.find((c) => c.user?.login === 'github-actions[bot]' && c.body?.includes(MARKER));
+            const rule = '[Keep PRs small](https://github.com/kyverno/kyverno/blob/main/CONTRIBUTING.md#keep-prs-small)';
+
+            if (labels.includes(DEMO_DONE) || (!truncated && lines <= LIMIT)) {
               if (labels.includes(NEEDS_DEMO)) {
                 await github.rest.issues.removeLabel({ owner, repo, issue_number, name: NEEDS_DEMO });
+              }
+              if (own) {
+                const reason = labels.includes(DEMO_DONE)
+                  ? `This PR has been demoed (\`${DEMO_DONE}\`).`
+                  : `This PR now changes **${lines}** hand-written lines, within the ~${LIMIT}-line limit in ${rule}.`;
+                const body = `${MARKER}\n✅ ${reason} No demo needed.`;
+                if (own.body !== body) {
+                  await github.rest.issues.updateComment({ owner, repo, comment_id: own.id, body });
+                }
               }
               return;
             }
@@ -74,13 +90,12 @@ jobs:
             if (!labels.includes(NEEDS_DEMO)) {
               await github.rest.issues.addLabels({ owner, repo, issue_number, labels: [NEEDS_DEMO] });
             }
-            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number, per_page: 100 });
-            if (comments.some((c) => c.body?.includes(MARKER))) {
-              return;
-            }
+            const size = truncated
+              ? `more than ${files.length} files, too many for the GitHub API to list`
+              : `**${lines}** hand-written lines (not counting generated files or \`test/\` fixtures)`;
             const body = [
               MARKER,
-              `This PR changes **${lines}** hand-written lines (not counting generated files or \`test/\` fixtures), which is over the ~${LIMIT}-line limit in [Keep PRs small](https://github.com/kyverno/kyverno/blob/main/CONTRIBUTING.md#keep-prs-small).`,
+              `This PR changes ${size}, which is over the ~${LIMIT}-line limit in ${rule}.`,
               '',
               'Before it is reviewed, please either:',
               '- split it into smaller, single-purpose PRs, or',
@@ -88,4 +103,8 @@ jobs:
               '',
               `After the demo, a maintainer will add the \`${DEMO_DONE}\` label.`,
             ].join('\n');
-            await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            if (!own) {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            } else if (own.body !== body) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: own.id, body });
+            }

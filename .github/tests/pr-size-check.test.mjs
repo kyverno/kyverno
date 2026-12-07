@@ -6,10 +6,12 @@ import { fakeCore, inlineScript, runScript } from './inline-script.mjs';
 
 const source = inlineScript('.github/workflows/pr-size-check.yaml');
 const MARKER = '<!-- pr-size-check -->';
+const BOT = 'github-actions[bot]';
 
 const file = (filename, additions, deletions = 0) => ({ filename, additions, deletions });
+const comment = (id, body, login = BOT) => ({ id, body, user: { login } });
 
-async function run({ files, labels = [], comments = [] }) {
+async function run({ files, labels = [], comments = [], changedFiles = files.length }) {
   const writes = [];
   const core = fakeCore();
   const github = {
@@ -23,12 +25,13 @@ async function run({ files, labels = [], comments = [] }) {
         addLabels: async a => { writes.push(['addLabels', a.labels]); },
         removeLabel: async a => { writes.push(['removeLabel', a.name]); },
         createComment: async a => { writes.push(['createComment', a.body]); },
+        updateComment: async a => { writes.push(['updateComment', a.comment_id, a.body]); },
       },
     },
   };
   const context = {
     repo: { owner: 'o', repo: 'r' },
-    payload: { pull_request: { number: 1, labels: labels.map(name => ({ name })) } },
+    payload: { pull_request: { number: 1, changed_files: changedFiles, labels: labels.map(name => ({ name })) } },
   };
   await runScript(source, { github, context, core });
   return { writes, core };
@@ -39,11 +42,6 @@ test('a PR under the limit is left alone', async () => {
   assert.deepEqual(writes, []);
 });
 
-test('a PR that shrinks under the limit loses needs-demo', async () => {
-  const { writes } = await run({ files: [file('pkg/a.go', 10)], labels: ['needs-demo'] });
-  assert.deepEqual(writes, [['removeLabel', 'needs-demo']]);
-});
-
 test('a PR over the limit gets needs-demo and one comment', async () => {
   const { writes } = await run({ files: [file('pkg/a.go', 400, 101)] });
   assert.deepEqual(writes.map(w => w[0]), ['addLabels', 'createComment']);
@@ -52,18 +50,59 @@ test('a PR over the limit gets needs-demo and one comment', async () => {
   assert.ok(writes[1][1].includes('**501**'));
 });
 
-test('the comment is not posted twice', async () => {
-  const { writes } = await run({
-    files: [file('pkg/a.go', 600)],
-    labels: ['needs-demo'],
-    comments: [{ body: `${MARKER}\nearlier` }],
-  });
+test('an up-to-date comment is not posted or edited again', async () => {
+  const first = await run({ files: [file('pkg/a.go', 600)] });
+  const body = first.writes[1][1];
+  const { writes } = await run({ files: [file('pkg/a.go', 600)], labels: ['needs-demo'], comments: [comment(7, body)] });
   assert.deepEqual(writes, []);
 });
 
-test('demo-done clears needs-demo on an oversized PR', async () => {
-  const { writes } = await run({ files: [file('pkg/a.go', 600)], labels: ['needs-demo', 'demo-done'] });
-  assert.deepEqual(writes, [['removeLabel', 'needs-demo']]);
+test('a stale count is updated in place', async () => {
+  const { writes } = await run({
+    files: [file('pkg/a.go', 900)],
+    labels: ['needs-demo'],
+    comments: [comment(7, `${MARKER}\nThis PR changes **600** hand-written lines`)],
+  });
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0][0], 'updateComment');
+  assert.equal(writes[0][1], 7);
+  assert.ok(writes[0][2].includes('**900**'));
+});
+
+test('a PR that shrinks under the limit loses needs-demo and its comment is resolved', async () => {
+  const { writes } = await run({
+    files: [file('pkg/a.go', 10)],
+    labels: ['needs-demo'],
+    comments: [comment(7, `${MARKER}\nold`)],
+  });
+  assert.deepEqual(writes[0], ['removeLabel', 'needs-demo']);
+  assert.equal(writes[1][0], 'updateComment');
+  assert.ok(writes[1][2].includes('within the ~500-line limit'));
+});
+
+test('demo-done clears needs-demo and resolves the comment', async () => {
+  const { writes } = await run({
+    files: [file('pkg/a.go', 600)],
+    labels: ['needs-demo', 'demo-done'],
+    comments: [comment(7, `${MARKER}\nold`)],
+  });
+  assert.deepEqual(writes[0], ['removeLabel', 'needs-demo']);
+  assert.equal(writes[1][0], 'updateComment');
+  assert.ok(writes[1][2].includes('has been demoed'));
+});
+
+test('a marker posted by someone else does not suppress the comment', async () => {
+  const { writes } = await run({
+    files: [file('pkg/a.go', 600)],
+    comments: [comment(7, `${MARKER}\nspoofed`, 'someone')],
+  });
+  assert.deepEqual(writes.map(w => w[0]), ['addLabels', 'createComment']);
+});
+
+test('a PR the API cannot list in full is treated as oversized', async () => {
+  const { writes } = await run({ files: [file('pkg/a.go', 10)], changedFiles: 3500 });
+  assert.deepEqual(writes.map(w => w[0]), ['addLabels', 'createComment']);
+  assert.ok(writes[1][1].includes('too many for the GitHub API to list'));
 });
 
 test('generated files, go.sum and test fixtures are not counted', async () => {

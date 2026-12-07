@@ -15,7 +15,11 @@ rule:
         - kind: channel_type
         - kind: qualified_type
           regex: '^(sync\.(Cond|WaitGroup|RWMutex|Map)|atomic\.\w+)$'
-        - pattern: atomic.$FN($$$)
+        - kind: call_expression
+          has:
+            field: function
+            kind: selector_expression
+            regex: '^atomic\.'
     - not:
         any:
           - follows:
