@@ -21,9 +21,9 @@ variables: {{ .Values }}
 # list of expected results
 results:
 {{- range .Results }}
-  - policy: {{ .Policy }}
+  - policy: {{ printf "%q" .Policy }}
 {{- if .Rule }}
-    rule: {{ .Rule }}
+    rule: {{ printf "%q" .Rule }}
 {{- end }}
     resources:
 {{- if .Namespace }}

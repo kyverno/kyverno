@@ -196,7 +196,7 @@ func TestCommandWithResults(t *testing.T) {
       - "res2"`)
 
 	// Verify standard pass result does not include patchedResources
-	if start := strings.Index(outputStr, "policy: pol1"); assert.GreaterOrEqual(t, start, 0) {
+	if start := strings.Index(outputStr, `policy: "pol1"`); assert.GreaterOrEqual(t, start, 0) {
 		entry := outputStr[start:]
 		if end := strings.Index(entry, "\n  - policy:"); end >= 0 {
 			entry = entry[:end]
@@ -205,7 +205,7 @@ func TestCommandWithResults(t *testing.T) {
 	}
 
 	// Verify 6-part result renders quoted patchedResources
-	if start := strings.Index(outputStr, "policy: pol2"); assert.GreaterOrEqual(t, start, 0) {
+	if start := strings.Index(outputStr, `policy: "pol2"`); assert.GreaterOrEqual(t, start, 0) {
 		entry := outputStr[start:]
 		if end := strings.Index(entry, "\n  - policy:"); end >= 0 {
 			entry = entry[:end]
@@ -214,7 +214,7 @@ func TestCommandWithResults(t *testing.T) {
 	}
 
 	// Verify ruleless policy result omits rule field
-	if start := strings.Index(outputStr, "policy: pol-ruleless"); assert.GreaterOrEqual(t, start, 0) {
+	if start := strings.Index(outputStr, `policy: "pol-ruleless"`); assert.GreaterOrEqual(t, start, 0) {
 		entry := outputStr[start:]
 		if end := strings.Index(entry, "\n  - policy:"); end >= 0 {
 			entry = entry[:end]
@@ -224,7 +224,7 @@ func TestCommandWithResults(t *testing.T) {
 
 	assertResult := func(policy, expectedResult string) {
 		for _, entry := range strings.Split(outputStr, "policy: ") {
-			if strings.HasPrefix(entry, policy+"\n") {
+			if strings.HasPrefix(entry, `"`+policy+`"`+"\n") {
 				assert.Contains(t, entry, "result: "+expectedResult)
 				return
 			}
@@ -309,4 +309,34 @@ func TestCommandWithNumericAndBooleanName(t *testing.T) {
 			assert.Equal(t, name, testCases[0].Test.ObjectMeta.Name)
 		})
 	}
+}
+
+func TestCommandWithWhitespaceAndYAMLSpecialIdentifiers(t *testing.T) {
+	cmd := Command()
+	b := bytes.NewBufferString("")
+	cmd.SetOut(b)
+	cmd.SetArgs([]string{
+		"--pass", "yes,yes, res1 ,   ,Pod",
+		"--pass", " pol1 , rule1 , res2 , ns1 ,Pod",
+	})
+	err := cmd.Execute()
+	require.NoError(t, err)
+
+	testFile := filepath.Join(t.TempDir(), "kyverno-test.yaml")
+	err = os.WriteFile(testFile, b.Bytes(), 0600)
+	require.NoError(t, err)
+
+	testCases := test.LoadTest(nil, testFile)
+	require.Len(t, testCases, 1)
+	require.NoError(t, testCases[0].Err)
+	require.NotNil(t, testCases[0].Test)
+	require.Len(t, testCases[0].Test.Results, 2)
+
+	assert.Equal(t, "yes", testCases[0].Test.Results[0].Policy)
+	assert.Equal(t, "yes", testCases[0].Test.Results[0].Rule)
+	assert.Equal(t, []string{"res1"}, testCases[0].Test.Results[0].Resources)
+
+	assert.Equal(t, "pol1", testCases[0].Test.Results[1].Policy)
+	assert.Equal(t, "rule1", testCases[0].Test.Results[1].Rule)
+	assert.Equal(t, []string{"ns1/res2"}, testCases[0].Test.Results[1].Resources)
 }

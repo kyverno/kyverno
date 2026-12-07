@@ -107,23 +107,31 @@ func Command() *cobra.Command {
 
 func parseResult(test string, status string) *result {
 	parts := strings.Split(test, ",")
-	if len(parts) < 5 || len(parts) > 6 ||
-		strings.TrimSpace(parts[0]) == "" ||
-		strings.TrimSpace(parts[2]) == "" ||
-		strings.TrimSpace(parts[4]) == "" ||
-		(len(parts) == 6 && strings.TrimSpace(parts[5]) == "") {
+	if len(parts) < 5 || len(parts) > 6 {
+		return nil
+	}
+	policy := strings.TrimSpace(parts[0])
+	rule := strings.TrimSpace(parts[1])
+	resource := strings.TrimSpace(parts[2])
+	namespace := strings.TrimSpace(parts[3])
+	kind := strings.TrimSpace(parts[4])
+	if policy == "" || resource == "" || kind == "" {
 		return nil
 	}
 	res := &result{
-		Policy:    parts[0],
-		Rule:      parts[1],
-		Resource:  parts[2],
-		Namespace: parts[3],
-		Kind:      parts[4],
+		Policy:    policy,
+		Rule:      rule,
+		Resource:  resource,
+		Namespace: namespace,
+		Kind:      kind,
 		Result:    status,
 	}
 	if len(parts) == 6 {
-		res.PatchedResource = parts[5]
+		patchedResource := strings.TrimSpace(parts[5])
+		if patchedResource == "" {
+			return nil
+		}
+		res.PatchedResource = patchedResource
 	}
 	return res
 }
