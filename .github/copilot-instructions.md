@@ -2,6 +2,13 @@ Kyverno is a Kubernetes-native policy engine for security, compliance, and gover
 background scans. This file is instructions for *how* to review here — facts about specific packages, CI behavior,
 and process live in the files it points to below; don't restate their content here, read them.
 
+## When writing code instead of reviewing
+
+Follow the root [`AGENTS.md`](../AGENTS.md): its "Coding Conventions", "Simplicity first", and "Design rules"
+sections, and its "Pull Request Guidelines". In particular, never write replies to human reviewers for anyone, and
+don't write PR or issue descriptions for a contributor — [`CONTRIBUTING.md`](../CONTRIBUTING.md) requires those to
+be human-written.
+
 ## Priorities
 
 1. **Kyverno operates as a Kubernetes admission controller, enforcing security and best-practice policies on every

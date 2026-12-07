@@ -27,6 +27,25 @@ In the process of submitting your PRs, please read and abide by the template pro
 3. Test your change with the [Kyverno CLI](https://kyverno.io/docs/kyverno-cli/) and provide a test manifest in the proper format. If your feature/fix does not work with the CLI, a separate issue requesting CLI support must be made. For changes that can be tested as an end user, we require conformance/e2e tests by using the `chainsaw` tool. See the [Chainsaw quick-start guide](https://kyverno.github.io/chainsaw/latest/quick-start/) for how and when to write these tests. If your change touches the CEL admission path (`pkg/cel/policies/*` or `pkg/webhooks/resource/{vpol,mpol}`), see [Performance benchmarks](docs/dev/README.md#performance-benchmarks) for how the `make check-perf` gate works (it runs post-merge, not per pull request) and what to do if it fails.
 4. Indicate which release this PR is triaged for (maintainers). This step is important, especially for the documentation maintainers, in order to understand when and where the necessary changes should be made.
 
+### Write your own PR descriptions and replies
+
+AI can help write the code, but explaining it is your job. Grammar, spelling, and translation tools are fine on text you wrote; pasting generated text is not.
+
+- **Replies to human reviewers: always yours, no exceptions.** Everyone, maintainers included, answers human review in their own words. A reviewer is spending their time on your change; they should be talking to you. Replies to review bots aren't covered by this.
+- **PR and issue descriptions: yours.** Explain what changed, why, and how you verified it. Maintainers are strongly encouraged to follow this too.
+- **Code comments: preferably yours.** If AI wrote a comment, rewrite it in your own words or remove it.
+
+If the description or your replies read as generated, or you can't answer follow-up questions about your own change, the PR may be closed.
+
+### Keep PRs small
+
+Keep PRs small and single-purpose: one logical change per PR. A PR with more than ~500 hand-written changed lines, not counting generated files (see [ARCHITECTURE.md](ARCHITECTURE.md)'s "Generated / no-edit zones") or test fixtures under `test/`, won't be reviewed until its author has demoed it, in one of two ways:
+
+- Present it at a [Kyverno maintainers meeting](https://kyverno.io/community/#community-meetings). Add it to the meeting agenda and link the agenda item in the PR.
+- Post a recorded demo video on the PR.
+
+A bot labels oversized PRs `needs-demo`; a maintainer adds `demo-done` once the demo has happened. Splitting the work into smaller PRs avoids this step. This rule applies to everyone, maintainers included.
+
 ### The E2E Gate status
 
 The `Tests` workflow (the conformance/e2e suite, the k6 tests and the performance benchmarks) is too slow to run on every pull request, so it runs after merge, in scheduled batches on `main` and the supported release branches. The failed jobs of a failed run are re-run once automatically. When any part of it still fails, a tracking issue labelled `e2e-failure` is opened, and every open pull request to that branch, except one a maintainer has bypassed (see the end of this section), shows a red **E2E Gate** status until the branch passes again.

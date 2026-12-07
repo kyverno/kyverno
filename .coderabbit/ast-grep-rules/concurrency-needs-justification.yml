@@ -1,0 +1,26 @@
+id: concurrency-needs-justification
+language: go
+severity: warning
+message: New concurrency primitive. Justify it with a `// concurrency:` comment directly above, or use something simpler.
+note: |
+  AGENTS.md "Simplicity first": goroutines, channels, select, sync.WaitGroup/Cond and atomics are allowed only when
+  sequential code, the controller workqueue (pkg/utils/controller.Run), informers, wait.UntilWithContext, errgroup,
+  and a plain sync.Mutex all don't fit. The `// concurrency:` comment says why. Tests are excluded.
+rule:
+  all:
+    - any:
+        - kind: go_statement
+        - kind: select_statement
+        - kind: channel_type
+        - pattern: sync.Cond
+        - pattern: sync.WaitGroup
+        - pattern: atomic.$FN($$$)
+    - not:
+        follows:
+          stopBy: neighbor
+          regex: "^// concurrency:"
+files:
+  - "pkg/**/*.go"
+ignores:
+  - "**/*_test.go"
+  - "pkg/client/**"
