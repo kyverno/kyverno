@@ -68,3 +68,58 @@ func TestCleanUpWgPolicyReportsListError(t *testing.T) {
 		})
 	}
 }
+
+func TestCleanUpWgPolicyReportsDeleteError(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		resource string
+		failName string
+	}{
+		{"policyreports", "policyreports", "managed-a"},
+		{"clusterpolicyreports", "clusterpolicyreports", "managed-cluster-a"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			client := fake.NewSimpleClientset(
+				polr("a", "managed-a", managedByKyverno),
+				polr("b", "managed-b", managedByKyverno),
+				polr("a", "unmanaged", nil),
+				cpolr("managed-cluster-a", managedByKyverno),
+				cpolr("managed-cluster-b", managedByKyverno),
+				cpolr("unmanaged-cluster", nil),
+			)
+			client.PrependReactor("delete", tt.resource, func(a k8stesting.Action) (bool, runtime.Object, error) {
+				if a.(k8stesting.DeleteAction).GetName() == tt.failName {
+					return true, nil, errors.New("boom")
+				}
+				return false, nil, nil
+			})
+			wg := client.Wgpolicyk8sV1alpha2()
+			require.NoError(t, cleanUpWgPolicyReports(logr.Discard(), wg))
+
+			wantPolr := []string{"unmanaged"}
+			wantCpolr := []string{"unmanaged-cluster"}
+			if tt.resource == "policyreports" {
+				wantPolr = []string{"managed-a", "unmanaged"} // managed-b must still be deleted
+			} else {
+				wantCpolr = []string{"managed-cluster-a", "unmanaged-cluster"} // managed-cluster-b must still be deleted
+			}
+			polrs, err := wg.PolicyReports(metav1.NamespaceAll).List(context.Background(), metav1.ListOptions{})
+			require.NoError(t, err)
+			var gotPolr []string
+			for _, r := range polrs.Items {
+				gotPolr = append(gotPolr, r.Name)
+			}
+			assert.ElementsMatch(t, wantPolr, gotPolr)
+			cpolrs, err := wg.ClusterPolicyReports().List(context.Background(), metav1.ListOptions{})
+			require.NoError(t, err)
+			var gotCpolr []string
+			for _, r := range cpolrs.Items {
+				gotCpolr = append(gotCpolr, r.Name)
+			}
+			assert.ElementsMatch(t, wantCpolr, gotCpolr)
+		})
+	}
+}

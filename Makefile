@@ -1025,6 +1025,11 @@ verify-policyexceptions-namespace-guard: helm-setup-dependency-charts ## Verify 
 	@echo Verify policyExceptions namespace guard... >&2
 	@HELM=$(HELM) KUBE_VERSION=$(KUBE_VERSION) ./scripts/verify-policyexceptions-namespace-guard.sh
 
+.PHONY: verify-openreports-chart-guards
+verify-openreports-chart-guards: helm-setup-dependency-charts ## Verify the OpenReports chart guards and reports-controller sanity-check flag (no cluster needed)
+	@echo Verify OpenReports chart guards... >&2
+	@HELM=$(HELM) KUBE_VERSION=$(KUBE_VERSION) ./scripts/verify-openreports-chart-guards.sh
+
 .PHONY: verify-policies-psa-version
 verify-policies-psa-version: $(HELM) ## Verify the policies chart renders the PSA behavior for each podSecurityVersion and the pss-psa-version CLI test policies are up to date (no cluster needed)
 	@echo Verify podSecurityVersion rendering... >&2
