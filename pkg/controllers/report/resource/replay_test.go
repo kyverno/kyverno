@@ -2,6 +2,7 @@ package resource
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -40,7 +41,12 @@ func TestStartWatcher_RestartReplaysKnownResources(t *testing.T) {
 		return true, list, nil
 	})
 	meta := metadatafake.NewSimpleMetadataClient(metadatafake.NewTestScheme())
+	metaLists := 0
 	meta.PrependReactor("list", "*", func(clienttesting.Action) (bool, runtime.Object, error) {
+		metaLists++
+		if metaLists == 1 {
+			return true, nil, errors.New("list failed")
+		}
 		return true, &metav1.List{ListMeta: metav1.ListMeta{ResourceVersion: "1"}}, nil
 	})
 	dc, err := dclient.NewClient(ctx, dyn, kubefake.NewSimpleClientset(), time.Hour, false, nil)
@@ -60,6 +66,12 @@ func TestStartWatcher_RestartReplaysKnownResources(t *testing.T) {
 	assert.Equal(t, []EventType{Added}, events, "a resource listed for the first time is new")
 
 	c.dynamicWatchers[gvr] = w
+	// a restart whose LIST fails notifies nothing and keeps the known resources for the retry
+	_, err = c.startWatcher(ctx, logr.Discard(), gvr, gvk, errChan)
+	require.Error(t, err)
+	assert.Equal(t, []EventType{Added}, events, "a failed restart notifies nothing")
+	assert.Contains(t, c.dynamicWatchers[gvr].hashes, types.UID("cm-uid"), "a failed restart keeps the known resources")
+
 	restarted, err := c.startWatcher(ctx, logr.Discard(), gvr, gvk, errChan)
 	require.NoError(t, err)
 	t.Cleanup(restarted.watcher.Stop)

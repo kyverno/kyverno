@@ -85,6 +85,21 @@ func TestHandleResourceEvent_DeletedIsIgnored(t *testing.T) {
 	})
 }
 
+func TestHandleResourceEvent_ReplayIsDelayed(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		c := newEnqueueTestController()
+		defer c.queue.ShutDown()
+
+		c.handleResourceEvent(reportresource.Replayed, "uid-1", schema.GroupVersionKind{}, reportresource.Resource{Namespace: "ns"})
+		synctest.Wait()
+		assert.Equal(t, 0, c.queue.Len(), "a replay does not scan right away")
+		time.Sleep(enqueueDelay)
+		synctest.Wait()
+		assert.Equal(t, 1, c.queue.Len(), "a replay is scanned after enqueueDelay")
+	})
+}
+
 func TestHandleResourceEvent_ReplayCoalescesWithPendingModified(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
