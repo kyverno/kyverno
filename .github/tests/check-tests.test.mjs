@@ -185,6 +185,11 @@ async function plan({
           assert.equal(a.state, 'open');
           lists.push(a.labels);
           if (listError) throw new Error('Bad Gateway');
+          if (!a.labels) {
+            // The unfiltered list, in pages.
+            const page = a.page || 1;
+            return { data: emptyLists.includes('(unfiltered)') ? [] : open.slice((page - 1) * 100, page * 100) };
+          }
           return { data: emptyLists.includes(a.labels) ? [] : open.filter(i => i.labels.some(l => l.name === a.labels)) };
         },
         update: forbidden, createComment: forbidden, addLabels: forbidden, removeLabel: forbidden, create: forbidden,
@@ -372,19 +377,25 @@ test('reduced run passes, two issues for the branch and one has full-matrix: bot
 
 test('an empty issue list never closes anything', async () => {
   // Both lists come back empty although the issue is open.
-  const both = await plan({ matrix: 'reduced', open: [issue(5, HELD)], emptyLists: ['workflow-failure', 'full-matrix'] });
+  const both = await plan({ matrix: 'reduced', open: [issue(5, HELD)], emptyLists: ['workflow-failure', 'full-matrix', '(unfiltered)'] });
   assert.equal(both.sync, false);
-  assert.deepEqual(both.lists, ['workflow-failure', 'full-matrix']);
+  assert.deepEqual(both.lists, ['workflow-failure', 'full-matrix', undefined]);
   assert.ok(both.log.some(l => l.startsWith('info:') && l.includes('nothing to close')));
   // One list is enough to see the label.
   for (const label of ['workflow-failure', 'full-matrix']) {
-    const one = await plan({ matrix: 'reduced', open: [issue(5, HELD)], emptyLists: [label] });
+    const one = await plan({ matrix: 'reduced', open: [issue(5, HELD)], emptyLists: [label, '(unfiltered)'] });
     assert.equal(one.sync, false, `empty ${label} list`);
     assert.ok(one.log.some(l => l.startsWith('notice:') && l.includes('#5')));
   }
   // The same holds for an issue without the label: it is closed by the next run that sees it.
-  assert.equal((await plan({ matrix: 'reduced', open: [issue(5, PLAIN)], emptyLists: ['workflow-failure'] })).sync, false);
+  assert.equal((await plan({ matrix: 'reduced', open: [issue(5, PLAIN)], emptyLists: ['workflow-failure', '(unfiltered)'] })).sync, false);
   assert.equal((await plan({ matrix: 'reduced', open: [] })).sync, false);
+});
+
+test('an issue that carries neither workflow-failure nor full-matrix is found in the unfiltered list and closed', async () => {
+  const r = await plan({ matrix: 'reduced', open: [issue(5, ['e2e-failure'])] });
+  assert.equal(r.sync, true);
+  assert.deepEqual(r.lists, ['workflow-failure', 'full-matrix', undefined]);
 });
 
 test('an issue whose workflow-failure label was removed still holds a reduced run', async () => {

@@ -1,6 +1,9 @@
 package extract
 
 import (
+	"maps"
+
+	celcompiler "github.com/kyverno/kyverno/pkg/cel/compiler"
 	admissionv1 "k8s.io/api/admission/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -85,6 +88,70 @@ func SynthesizePodAdmissionRequest(original *admissionv1.AdmissionRequest, attr 
 	req.Object = runtime.RawExtension{Object: attr.GetObject()}
 	req.OldObject = runtime.RawExtension{Object: attr.GetOldObject()}
 	return req
+}
+
+// WorkloadView is what a PolicyException sees for one extracted pod template: the workload
+// itself (apiVersion, kind, metadata, status, ...) with its spec replaced by the template's pod
+// spec. It mirrors what an exception sees for a built-in pod controller, where autogen rewrites
+// object.spec to the pod template's spec but leaves object.metadata on the controller. The
+// template's own metadata is not part of it, so a template cannot claim a name or labels its
+// workload does not have. Returns nil when tpl or workload is nil or empty.
+//
+// The result shares its values with workload and tpl; it is only meant to be read.
+func WorkloadView(tpl *Extracted, workload *unstructured.Unstructured) map[string]any {
+	if tpl == nil || workload == nil || len(workload.Object) == 0 {
+		return nil
+	}
+	view := maps.Clone(workload.Object)
+	if spec, ok := tpl.Template["spec"].(map[string]any); ok {
+		view["spec"] = spec
+	} else {
+		delete(view, "spec")
+	}
+	return view
+}
+
+// ExceptionTarget builds what PolicyExceptions are matched against while a policy evaluates the
+// Pod synthesized from newTpl/oldTpl (the same pair given to SynthesizePodAttributes): the
+// WorkloadView of each side, and the workload's own admission request with its object and
+// oldObject replaced by those same views. newObj and oldObj are the admitted workload's object
+// and oldObject; request builds the request variable from the workload's admission request, and
+// may be nil.
+//
+// request.object and request.oldObject get the views too because autogen rewrites an exception's
+// request.object.spec the same way as its object.spec for the built-in pod controllers: there
+// both read the pod template's spec, while metadata stays the controller's.
+func ExceptionTarget(newTpl, oldTpl *Extracted, newObj, oldObj *unstructured.Unstructured, request func() (map[string]any, error)) celcompiler.ExceptionTarget {
+	object := WorkloadView(newTpl, newObj)
+	oldObject := WorkloadView(oldTpl, oldObj)
+	target := celcompiler.ExceptionTarget{
+		Object:    object,
+		OldObject: oldObject,
+	}
+	if request != nil {
+		target.Request = func() (map[string]any, error) {
+			base, err := request()
+			if err != nil || base == nil {
+				return base, err
+			}
+			// request may be shared by several templates: never modify what it returns
+			out := maps.Clone(base)
+			out["object"] = nilIfAbsent(object)
+			out["oldObject"] = nilIfAbsent(oldObject)
+			return out, nil
+		}
+	}
+	return target
+}
+
+// nilIfAbsent returns object, or an untyped nil when there is none: BuildRawRequestMap keeps an
+// absent side as a present null key, so has(request.object) holds on a DELETE, and a typed nil
+// map would not reach CEL as null.
+func nilIfAbsent(object map[string]any) any {
+	if object == nil {
+		return nil
+	}
+	return object
 }
 
 func buildPod(tpl Extracted, parent admission.Attributes) *unstructured.Unstructured {
