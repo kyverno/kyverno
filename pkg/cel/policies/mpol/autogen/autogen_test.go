@@ -1687,6 +1687,10 @@ func TestAutogenAliasedObjectFallsBackToExtraction(t *testing.T) {
 		matchConditions: []admissionregistrationv1.MatchCondition{{Name: "default-namespace", Expression: `cel.bind(p, object, p.metadata.namespace == "default")`}},
 		mutations:       labelCount("object.spec.containers.size()"),
 	}, {
+		name:            "dyn(object) reading only the namespace keeps the rewrite",
+		matchConditions: []admissionregistrationv1.MatchCondition{{Name: "default-namespace", Expression: `dyn(object).metadata.namespace == "default"`}},
+		mutations:       labelCount("object.spec.containers.size()"),
+	}, {
 		name:            "cel.bind reading the namespace and the spec falls back to extraction",
 		matchConditions: []admissionregistrationv1.MatchCondition{{Name: "default-with-containers", Expression: `cel.bind(p, object, p.spec.containers.size() > 0 && p.metadata.namespace == "default")`}},
 		mutations:       labelCount("object.spec.containers.size()"),

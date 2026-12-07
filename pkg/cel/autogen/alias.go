@@ -26,9 +26,10 @@ func ReadsAliasedObject(expression string) bool {
 
 // ReadsAliasedObjectMutating is ReadsAliasedObject for the MutatingPolicy rewrite,
 // which moves only spec, metadata.labels and metadata.annotations to the pod
-// template. An object bound with cel.bind is not reported when every read of the
-// binding reaches another field, such as metadata.namespace: the generated rule
-// reads that field from the workload, as it would for a direct object read.
+// template. An object passed through dyn or bound with cel.bind is not reported
+// when every read of it reaches another field, such as metadata.namespace: the
+// generated rule reads that field from the workload, as it would for a direct
+// object read.
 func ReadsAliasedObjectMutating(expression string) bool {
 	return readsAliasedObject(expression, true)
 }
@@ -44,6 +45,10 @@ func readsAliasedObject(expression string, mutating bool) bool {
 		return false
 	}
 	native := parsed.NativeRep()
+	var parents map[int64]ast.Expr
+	if mutating {
+		parents = parentsOf(native.Expr())
+	}
 	direct := sets.New[int64]()
 	// source offsets of the reads, as macros such as optMap repeat their target
 	reads := sets.New[int32]()
@@ -60,10 +65,8 @@ func readsAliasedObject(expression string, mutating bool) bool {
 		if operand, ok := nullComparand(e); ok {
 			direct.Insert(operand.ID())
 		}
-		if mutating {
-			if init, ok := bindsObjectToWorkloadReads(e); ok {
-				direct.Insert(init.ID())
-			}
+		if mutating && isObjectRoot(e) && !direct.Has(e.ID()) && readsOnlyWorkloadFields(e, parents) {
+			direct.Insert(e.ID())
 		}
 		if bindsRootName(e) || (isObjectRoot(e) || isRequest(e)) && !direct.Has(e.ID()) {
 			aliased = true
@@ -72,59 +75,94 @@ func readsAliasedObject(expression string, mutating bool) bool {
 	return aliased || rewritableReads([]byte(expression)) < reads.Len()
 }
 
-// bindsObjectToWorkloadReads returns the bound value of e when e is
-// cel.bind(p, object, result) and result reads p only at fields the mutating
-// rewrite leaves on the workload.
-func bindsObjectToWorkloadReads(e ast.Expr) (ast.Expr, bool) {
-	if e.Kind() != ast.ComprehensionKind {
-		return nil, false
-	}
-	c := e.AsComprehension()
-	// cel.bind expands to a comprehension over an empty list with this iteration variable
-	if c.IterVar() != "#unused" || !isObjectRoot(c.AccuInit()) {
-		return nil, false
-	}
-	name := c.AccuVar()
-	// the field access made on each operand, by operand ID. Every use of name is its
-	// own node with its own ID, so each use is checked on its own.
-	accesses := map[int64]ast.Expr{}
-	var uses []int64
-	shadowed := false
-	ast.PreOrderVisit(c.Result(), ast.NewExprVisitor(func(e ast.Expr) {
-		if operand, _, ok := fieldAccess(e); ok {
-			accesses[operand.ID()] = e
+// parentsOf maps each node under root to the selection, call, list or
+// comprehension it is a part of. Map and struct entries are not recorded, so a
+// value used in one has no parent.
+func parentsOf(root ast.Expr) map[int64]ast.Expr {
+	parents := map[int64]ast.Expr{}
+	ast.PreOrderVisit(root, ast.NewExprVisitor(func(e ast.Expr) {
+		var children []ast.Expr
+		switch e.Kind() {
+		case ast.SelectKind:
+			children = []ast.Expr{e.AsSelect().Operand()}
+		case ast.CallKind:
+			call := e.AsCall()
+			if call.IsMemberFunction() {
+				children = append(children, call.Target())
+			}
+			children = append(children, call.Args()...)
+		case ast.ComprehensionKind:
+			c := e.AsComprehension()
+			children = []ast.Expr{c.IterRange(), c.AccuInit(), c.LoopCondition(), c.LoopStep(), c.Result()}
+		case ast.ListKind:
+			children = e.AsList().Elements()
 		}
-		if e.Kind() == ast.IdentKind && e.AsIdent() == name {
-			uses = append(uses, e.ID())
-		}
-		if e.Kind() == ast.ComprehensionKind {
-			inner := e.AsComprehension()
-			shadowed = shadowed || slices.Contains([]string{inner.IterVar(), inner.IterVar2(), inner.AccuVar()}, name)
+		for _, child := range children {
+			parents[child.ID()] = e
 		}
 	}))
-	if shadowed {
-		return nil, false
+	return parents
+}
+
+// readsOnlyWorkloadFields reports whether e, which evaluates to the object, is
+// only read at fields the mutating rewrite leaves on the workload. It follows
+// the value through dyn and cel.bind; any other use, such as comparing or
+// passing the whole value, is not followed.
+func readsOnlyWorkloadFields(e ast.Expr, parents map[int64]ast.Expr) bool {
+	parent, ok := parents[e.ID()]
+	if !ok {
+		return false
 	}
-	for _, use := range uses {
-		first, ok := accesses[use]
-		if !ok {
-			return nil, false
-		}
-		_, field, _ := fieldAccess(first)
-		if field == "spec" {
-			return nil, false
-		}
-		if field == "metadata" {
-			second, ok := accesses[first.ID()]
+	if operand, field, ok := fieldAccess(parent); ok && operand.ID() == e.ID() {
+		switch field {
+		case "spec":
+			return false
+		case "metadata":
+			next, ok := parents[parent.ID()]
 			if !ok {
-				return nil, false
+				return false
 			}
-			if _, sub, _ := fieldAccess(second); sub == "labels" || sub == "annotations" {
-				return nil, false
-			}
+			operand, sub, ok := fieldAccess(next)
+			return ok && operand.ID() == parent.ID() && sub != "labels" && sub != "annotations"
+		}
+		return true
+	}
+	switch parent.Kind() {
+	case ast.CallKind:
+		if call := parent.AsCall(); call.FunctionName() == "dyn" && len(call.Args()) == 1 {
+			return readsOnlyWorkloadFields(parent, parents)
+		}
+	case ast.ComprehensionKind:
+		c := parent.AsComprehension()
+		// cel.bind expands to a comprehension over an empty list with this iteration variable
+		if c.IterVar() == "#unused" && c.AccuInit().ID() == e.ID() {
+			return bindingReadsOnlyWorkloadFields(c, parents)
 		}
 	}
-	return c.AccuInit(), true
+	return false
+}
+
+// bindingReadsOnlyWorkloadFields reports whether every use of a cel.bind
+// variable in its result reads only workload fields. Every use is its own node,
+// so each one is checked.
+func bindingReadsOnlyWorkloadFields(c ast.ComprehensionExpr, parents map[int64]ast.Expr) bool {
+	name := c.AccuVar()
+	safe := true
+	ast.PreOrderVisit(c.Result(), ast.NewExprVisitor(func(e ast.Expr) {
+		switch e.Kind() {
+		case ast.IdentKind:
+			if e.AsIdent() == name && !readsOnlyWorkloadFields(e, parents) {
+				safe = false
+			}
+		case ast.ComprehensionKind:
+			// a nested binding of the same name hides this one
+			inner := e.AsComprehension()
+			if slices.Contains([]string{inner.IterVar(), inner.IterVar2(), inner.AccuVar()}, name) {
+				safe = false
+			}
+		}
+	}))
+	return safe
 }
 
 // fieldAccess splits a read of a constant field, written as a selection

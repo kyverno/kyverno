@@ -102,7 +102,15 @@ func TestReadsAliasedObjectMutating(t *testing.T) {
 		{name: "bound_value", expression: "cel.bind(p, object, p == null)", want: true},
 		{name: "bound_namespace_then_value", expression: `cel.bind(p, object, p.metadata.namespace == "default" && dyn(p).spec.hostNetwork)`, want: true},
 		{name: "bound_name_shadowed", expression: `cel.bind(p, object, cel.bind(p, {"spec": {}}, has(p.spec)))`, want: true},
-		{name: "dyn_object_namespace", expression: `dyn(object).metadata.namespace == "default"`, want: true},
+		{name: "dyn_object_namespace", expression: `dyn(object).metadata.namespace == "default"`, want: false},
+		{name: "dyn_request_object_name", expression: `dyn(request.object).metadata.name != ""`, want: false},
+		{name: "bound_dyn_object_namespace", expression: `cel.bind(p, dyn(object), p.metadata.namespace == "default")`, want: false},
+		{name: "dyn_of_binding_namespace", expression: `cel.bind(p, object, dyn(p).metadata.namespace == "default")`, want: false},
+		{name: "dyn_object_spec", expression: "dyn(object).spec.hostNetwork", want: true},
+		{name: "dyn_object_labels", expression: `"app" in dyn(object).metadata.labels`, want: true},
+		{name: "dyn_object_namespace_then_spec", expression: `dyn(object).metadata.namespace == "default" && dyn(object).spec.hostNetwork`, want: true},
+		{name: "dyn_object_value", expression: "dyn(object) == null", want: true},
+		{name: "bound_dyn_object_spec", expression: "cel.bind(p, dyn(object), p.spec.hostNetwork)", want: true},
 		{name: "direct_read", expression: "object.spec.hostNetwork", want: false},
 	}
 	for _, tt := range tests {
