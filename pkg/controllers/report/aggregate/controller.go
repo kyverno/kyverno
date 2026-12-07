@@ -82,8 +82,7 @@ type controller struct {
 	// managedSelector matches reports managed by kyverno.
 	managedSelector labels.Selector
 
-	// metaClient lists kyverno.io policies/clusterpolicies by metadata only, to gate the
-	// startup sweep on legacy policy presence (decision C2) without a typed legacy client.
+	// metaClient checks for legacy kyverno.io policies at startup without a typed legacy client.
 	metaClient metaclient.UpstreamInterface
 
 	// reportUUIDToPolicyCache maps report UUIDs to policies that affect them for targeted reconciliation.
@@ -442,10 +441,59 @@ func (c *controller) legacyPoliciesPresent(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
-// enqueueAllReports queues every managed permanent report for reconciliation. It is used once at
-// startup, gated on legacy policy presence, to prune legacy-only results from reports that no
-// longer receive write events now that legacy policies produce no new ephemeral reports
-// (decision C2). AddAfter is not rate-limited, so this must stay gated, not run unconditionally.
+func cachedPolicyExists[T any](lister interface {
+	List(labels.Selector) ([]*T, error)
+}) bool {
+	if lister == nil {
+		return false
+	}
+	policies, err := lister.List(labels.Everything())
+	if err != nil {
+		logger.Error(err, "failed to list cached policies at startup")
+		return false
+	}
+	return len(policies) > 0
+}
+
+func (c *controller) watchedPoliciesPresent() bool {
+	return cachedPolicyExists(c.vpolLister) ||
+		cachedPolicyExists(c.nvpolLister) ||
+		cachedPolicyExists(c.ivpolLister) ||
+		cachedPolicyExists(c.nivpolLister) ||
+		cachedPolicyExists(c.gpolLister) ||
+		cachedPolicyExists(c.ngpolLister) ||
+		cachedPolicyExists(c.mpolLister) ||
+		cachedPolicyExists(c.nmpolLister) ||
+		cachedPolicyExists(c.vapLister) ||
+		cachedPolicyExists(c.mapV1Lister) ||
+		cachedPolicyExists(c.mapLister) ||
+		cachedPolicyExists(c.mapAlphaLister)
+}
+
+// startupSweep runs once after the policy and report informer caches have synced.
+// Initial policy Add events may have run before report metadata was available.
+// Sweep when a watched policy exists to cover that startup order, or when a legacy
+// policy exists to perform the original migration sweep.
+func (c *controller) startupSweep(ctx context.Context) {
+	if c.watchedPoliciesPresent() {
+		logger.V(2).Info("watched policies present; sweeping existing reports")
+		c.enqueueAllReports()
+		return
+	}
+
+	if present, err := c.legacyPoliciesPresent(ctx); err != nil {
+		logger.Error(err, "could not determine whether legacy policies exist; skipping startup report sweep")
+	} else if present {
+		logger.V(2).Info("legacy kyverno.io policies present; sweeping every report once to prune legacy results")
+		c.enqueueAllReports()
+	} else {
+		logger.V(2).Info("no policies present; skipping startup report sweep")
+	}
+}
+
+// enqueueAllReports queues every managed permanent report for reconciliation. Callers add the
+// items with AddAfter, which is not rate-limited, so this is only invoked once per controller
+// start by startupSweep.
 func (c *controller) enqueueAllReports() {
 	if list, err := c.polrLister.List(c.managedSelector); err != nil {
 		logger.Error(err, "failed to list policy reports for startup sweep")
@@ -466,18 +514,7 @@ func (c *controller) enqueueAllReports() {
 }
 
 func (c *controller) Run(ctx context.Context, workers int) {
-	// startup sweep: drop legacy-only results from existing reports (decision C2).
-	// Fail closed when the legacy-policy presence check is indeterminate.
-	if present, err := c.legacyPoliciesPresent(ctx); err != nil {
-		// Fail closed: sweeping on an indeterminate result would add a cluster-wide read burst
-		// exactly when the API server is already unhealthy. The next leader start retries.
-		logger.Error(err, "could not determine whether legacy policies exist; skipping startup report sweep")
-	} else if present {
-		logger.V(2).Info("legacy kyverno.io policies present; sweeping every report once to prune legacy results")
-		c.enqueueAllReports()
-	} else {
-		logger.V(2).Info("no legacy kyverno.io policies present; skipping startup report sweep")
-	}
+	c.startupSweep(ctx)
 	var group wait.Group
 	group.StartWithContext(ctx, func(ctx context.Context) {
 		controllerutils.Run(ctx, logger, ControllerName, time.Second, c.frontQueue, workers, maxRetries, c.frontReconcile)
