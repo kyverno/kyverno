@@ -3949,12 +3949,13 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 			},
 		}
 		ctrlAddHist, wmAddHist, clientAddHist, _ := newHarness(t, addHistPol, addHistNewNS, addHistSrc1)
-		var sawAddedCreateRequeue atomic.Int32
+		var (
+			completedAddedCreateRequeues atomic.Int32
+			lastAddedCreateFailed        atomic.Bool
+			lastAddedCreateSucceeded     atomic.Bool
+		)
 		wmAddHist.SetRequeueTriggerFunc(func(reqCtx context.Context, policyKey string, triggers []kyverno.ResourceSpec) ([]kyverno.ResourceSpec, error) {
 			op := SourceEventOperationFromContext(reqCtx)
-			if op == admissionv1.Create {
-				sawAddedCreateRequeue.Add(1)
-			}
 			rc := make([]kyvernov2.RuleContext, 0, len(triggers))
 			for _, tr := range triggers {
 				rc = append(rc, kyvernov2.RuleContext{Rule: policyKey, Trigger: tr, Synchronize: true})
@@ -3970,7 +3971,15 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 			if op != "" {
 				ur.Spec.Context.AdmissionRequestInfo.Operation = op
 			}
-			return nil, ctrlAddHist.ProcessUR(ur)
+			recStatus := &recordingStatusControl{}
+			ctrlAddHist.statusControl = recStatus
+			pErr := ctrlAddHist.ProcessUR(ur)
+			if op == admissionv1.Create {
+				lastAddedCreateSucceeded.Store(recStatus.isSuccess())
+				lastAddedCreateFailed.Store(recStatus.isFailed() || pErr != nil)
+				completedAddedCreateRequeues.Add(1)
+			}
+			return nil, pErr
 		})
 		rawAddHistOld, err := addHistOldNS.MarshalJSON()
 		require.NoError(t, err)
@@ -4009,8 +4018,10 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 		_, err = clientAddHist.GetDynamicInterface().Resource(secretGVR).Namespace("add-hist-src-ns").Create(context.Background(), addHistSrc2, metav1.CreateOptions{})
 		require.NoError(t, err)
 		require.Eventually(t, func() bool {
-			return sawAddedCreateRequeue.Load() >= 1
-		}, 5*time.Second, 20*time.Millisecond, "source Added event must dispatch synthetic CREATE requeue")
+			return completedAddedCreateRequeues.Load() >= 1
+		}, 5*time.Second, 20*time.Millisecond, "source Added event must finish processing synthetic CREATE requeue")
+		assert.True(t, lastAddedCreateSucceeded.Load(), "synthetic CREATE requeue must complete cleanly")
+		assert.False(t, lastAddedCreateFailed.Load(), "synthetic CREATE requeue must not fail")
 		gotHistSurvived, err := clientAddHist.GetResource(context.Background(), "v1", "Secret", "add-hist-ns", "hist-sec-1")
 		require.NoError(t, err, "missing UPDATE history on synthetic CREATE from source Added event must preserve existing clone")
 		require.NotNil(t, gotHistSurvived)
@@ -4029,7 +4040,7 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 		}, 5*time.Second, 20*time.Millisecond, "history-independent rejection of UPDATE must delete clone on synthetic CREATE")
 
 		// Verify updating a watched source to add app.kubernetes.io/managed-by=kyverno is handled as source departure
-		// (requeuing triggers and blocking direct-clone propagation) rather than silently keeping or copying it!
+		// (requeuing triggers and blocking direct-clone propagation, even across a failed reevaluation) rather than copying it!
 		mgdNS := makeUnstructured("1", "", "v1", "Namespace", "mgd-transition-ns", "", "uid-mgd-transition-ns", nil)
 		mgdSrc := makeUnstructured("2", "", "v1", "Secret", "mgd-sec", "mgd-src-ns", "uid-mgd-src", nil)
 		require.NoError(t, unstructured.SetNestedField(mgdSrc.Object, "djE=", "data", "k"))
@@ -4071,23 +4082,165 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, mgdClone)
 
+		var (
+			mgdWritesMu sync.Mutex
+			mgdWrites   []string
+		)
+		dynFakeMgd := clientMgd.Interface.GetDynamicInterface().(*dynamicfake.FakeDynamicClient)
+		recordMgdTargetWrite := func(action ktesting.Action) (bool, runtime.Object, error) {
+			if action.GetNamespace() != "mgd-transition-ns" {
+				return false, nil, nil
+			}
+			var obj runtime.Object
+			switch a := action.(type) {
+			case ktesting.CreateAction:
+				obj = a.GetObject()
+			case ktesting.UpdateAction:
+				obj = a.GetObject()
+			}
+			if u, ok := obj.(*unstructured.Unstructured); ok {
+				if val, _, _ := unstructured.NestedString(u.Object, "data", "k"); val != "" {
+					mgdWritesMu.Lock()
+					mgdWrites = append(mgdWrites, val)
+					mgdWritesMu.Unlock()
+				}
+			}
+			return false, nil, nil
+		}
+		dynFakeMgd.PrependReactor("create", "secrets", recordMgdTargetWrite)
+		dynFakeMgd.PrependReactor("update", "secrets", recordMgdTargetWrite)
+
 		// Transition mgdSrc to managed-by=kyverno with new payload: must NOT copy djI= into clone and must requeue to remove departed clone!
 		becameManaged := mgdSrc.DeepCopy()
 		becameManaged.SetResourceVersion("3")
 		becameManaged.SetLabels(map[string]string{kyverno.LabelAppManagedBy: kyverno.ValueKyvernoApp})
 		require.NoError(t, unstructured.SetNestedField(becameManaged.Object, "djI=", "data", "k"))
 		wmMgd.handleUpdate(becameManaged, secretGVR)
-		stillV1, err := clientMgd.GetResource(context.Background(), "v1", "Secret", "mgd-transition-ns", "mgd-sec")
-		if err == nil && stillV1 != nil {
-			gotVal, _, _ := unstructured.NestedString(stillV1.Object, "data", "k")
-			assert.Equal(t, "djE=", gotVal, "downstream watcher must not copy source content once managed-by=kyverno is added")
-		}
 		_, err = clientMgd.UpdateResource(context.Background(), "v1", "Secret", "mgd-src-ns", becameManaged, false)
 		require.NoError(t, err)
 		require.Eventually(t, func() bool {
 			_, gErr := clientMgd.GetResource(context.Background(), "v1", "Secret", "mgd-transition-ns", "mgd-sec")
 			return apierrors.IsNotFound(gErr)
 		}, 5*time.Second, 20*time.Millisecond, "managed-by=kyverno label addition on tracked source must requeue trigger as source departure")
+		mgdWritesMu.Lock()
+		assert.NotContains(t, mgdWrites, "djI=", "no write to target clone may contain managed revision djI=")
+		mgdWritesMu.Unlock()
+
+		// Also verify a second managed revision (djM=) remains blocked after a failed reevaluation merges a UID-less managed observation!
+		mgdFailNS := makeUnstructured("1", "", "v1", "Namespace", "mgd-fail-ns", "", "uid-mgd-fail-ns", nil)
+		mgdFailSrc := makeUnstructured("2", "", "v1", "Secret", "mgd-fail-sec", "mgd-fail-src-ns", "uid-mgd-fail-src", nil)
+		require.NoError(t, unstructured.SetNestedField(mgdFailSrc.Object, "djE=", "data", "k"))
+		mgdFailPol := &policiesv1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "managed-fail-merge-pol"},
+			Spec: policiesv1beta1.GeneratingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+					SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+				},
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+							Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
+						},
+					}},
+				},
+				Variables: []admissionregistrationv1.Variable{
+					{Name: "nsName", Expression: "object.metadata.name"},
+					{Name: "source", Expression: `resource.Get("v1", "secrets", "mgd-fail-src-ns", "mgd-fail-sec")`},
+				},
+				Generation: []policiesv1beta1.Generation{
+					{Expression: `generator.Apply(variables.nsName, [variables.source])`},
+				},
+			},
+		}
+		ctrlMgdFail, wmMgdFail, clientMgdFail, _ := newHarness(t, mgdFailPol, mgdFailNS, mgdFailSrc)
+		wmMgdFail.SetRequeueTriggerFunc(nil)
+		require.NoError(t, ctrlMgdFail.ProcessUR(&kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-mgdfail-seed"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELGenerate,
+				Policy: mgdFailPol.Name,
+				RuleContext: []kyvernov2.RuleContext{
+					{Rule: mgdFailPol.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*mgdFailNS)},
+				},
+			},
+		}))
+		mgdFailClone, err := clientMgdFail.GetResource(context.Background(), "v1", "Secret", "mgd-fail-ns", "mgd-fail-sec")
+		require.NoError(t, err)
+		require.NotNil(t, mgdFailClone)
+
+		var (
+			mgdFailWritesMu sync.Mutex
+			mgdFailWrites   []string
+		)
+		dynFakeMgdFail := clientMgdFail.Interface.GetDynamicInterface().(*dynamicfake.FakeDynamicClient)
+		recordMgdFailWrite := func(action ktesting.Action) (bool, runtime.Object, error) {
+			if action.GetNamespace() != "mgd-fail-ns" {
+				return false, nil, nil
+			}
+			var obj runtime.Object
+			switch a := action.(type) {
+			case ktesting.CreateAction:
+				obj = a.GetObject()
+			case ktesting.UpdateAction:
+				obj = a.GetObject()
+			}
+			if u, ok := obj.(*unstructured.Unstructured); ok {
+				if val, _, _ := unstructured.NestedString(u.Object, "data", "k"); val != "" {
+					mgdFailWritesMu.Lock()
+					mgdFailWrites = append(mgdFailWrites, val)
+					mgdFailWritesMu.Unlock()
+				}
+			}
+			return false, nil, nil
+		}
+		dynFakeMgdFail.PrependReactor("create", "secrets", recordMgdFailWrite)
+		dynFakeMgdFail.PrependReactor("update", "secrets", recordMgdFailWrite)
+
+		// Transition mgdFailSrc to managed-by=kyverno (djI=), then fail reevaluation AFTER resource.Get records Found=false, UID=""!
+		managedFailV2 := mgdFailSrc.DeepCopy()
+		managedFailV2.SetResourceVersion("3")
+		managedFailV2.SetLabels(map[string]string{kyverno.LabelAppManagedBy: kyverno.ValueKyvernoApp})
+		require.NoError(t, unstructured.SetNestedField(managedFailV2.Object, "djI=", "data", "k"))
+		_, err = clientMgdFail.UpdateResource(context.Background(), "v1", "Secret", "mgd-fail-src-ns", managedFailV2, false)
+		require.NoError(t, err)
+
+		failingMgdPol := mgdFailPol.DeepCopy()
+		failingMgdPol.Spec.Generation = []policiesv1beta1.Generation{
+			{Expression: `generator.Apply(variables.source.data.k != "" ? resource.Get("v1", "secrets", "mgd-fail-src-ns", "nonexistent-after-read").metadata.name : "x", [variables.source])`},
+		}
+		compiledFailingMgd, errsFailingMgd := gpolcompiler.NewCompiler().Compile(failingMgdPol, nil)
+		require.Empty(t, errsFailingMgd)
+		provMgdFail := ctrlMgdFail.provider.(*testProvider)
+		provMgdFail.mu.Lock()
+		provMgdFail.policy = gpolengine.Policy{Policy: failingMgdPol, CompiledPolicy: compiledFailingMgd}
+		provMgdFail.mu.Unlock()
+		statusMgdFail := &recordingStatusControl{}
+		ctrlMgdFail.statusControl = statusMgdFail
+		require.NoError(t, ctrlMgdFail.ProcessUR(&kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-mgdfail-reeval"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELGenerate,
+				Policy: failingMgdPol.Name,
+				RuleContext: []kyvernov2.RuleContext{
+					{Rule: failingMgdPol.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*mgdFailNS)},
+				},
+			},
+			Status: kyvernov2.UpdateRequestStatus{
+				GeneratedResources: []kyverno.ResourceSpec{common.ResourceSpecFromUnstructured(*mgdFailClone)},
+			},
+		}))
+		assert.True(t, statusMgdFail.isFailed(), "reevaluation must fail after merging UID-less managed observation")
+
+		// Deliver a second managed revision (djM=): recorded unmanaged source UID must still block direct-clone propagation!
+		managedFailV3 := managedFailV2.DeepCopy()
+		managedFailV3.SetResourceVersion("4")
+		require.NoError(t, unstructured.SetNestedField(managedFailV3.Object, "djM=", "data", "k"))
+		wmMgdFail.handleUpdate(managedFailV3, secretGVR)
+		mgdFailWritesMu.Lock()
+		assert.NotContains(t, mgdFailWrites, "djI=")
+		assert.NotContains(t, mgdFailWrites, "djM=", "second managed revision after failed reevaluation must remain blocked")
+		mgdFailWritesMu.Unlock()
 
 		// Verify transient HasExceptions lookup error forces a trigger requeue in handleUpdateFromWatcher
 		// (even when a live source watch exists) rather than consuming the source update as an exemption!
@@ -4128,6 +4281,11 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 				},
 			},
 		}))
+		wmErrEx.lock.Lock()
+		hasLiveWatch := wmErrEx.hasLiveSourceWatchLocked(secretGVR, "err-ex-src-ns")
+		wmErrEx.lock.Unlock()
+		require.True(t, hasLiveWatch, "live source watch must remain registered to test downstream-watcher exception-error fallback")
+
 		var failExCheck atomic.Bool
 		failExCheck.Store(true)
 		wmErrEx.SetPolicyExceptionsCheckFunc(func(string) (bool, error) {
@@ -4135,6 +4293,18 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 				return false, errors.New("transient exception lister failure")
 			}
 			return false, nil
+		})
+		updatedErrExSrc := errExSrc.DeepCopy()
+		updatedErrExSrc.SetResourceVersion("3")
+		require.NoError(t, unstructured.SetNestedField(updatedErrExSrc.Object, "djI=", "data", "k"))
+		// Serve updatedErrExSrc via GET reactor without triggering FakeDynamicClient's watch broadcaster,
+		// so sourceWatcher receives zero Modified events and ONLY handleUpdateFromWatcher can trigger fallbackRequeued!
+		dynFakeErrEx := clientErrEx.Interface.GetDynamicInterface().(*dynamicfake.FakeDynamicClient)
+		dynFakeErrEx.PrependReactor("get", "secrets", func(action ktesting.Action) (bool, runtime.Object, error) {
+			if ga, ok := action.(ktesting.GetAction); ok && ga.GetNamespace() == "err-ex-src-ns" && ga.GetName() == "err-ex-sec" {
+				return true, updatedErrExSrc.DeepCopy(), nil
+			}
+			return false, nil, nil
 		})
 		var fallbackRequeued atomic.Int32
 		wmErrEx.SetRequeueTriggerFunc(func(_ context.Context, policyKey string, triggers []kyverno.ResourceSpec) ([]kyverno.ResourceSpec, error) {
@@ -4153,26 +4323,33 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 				},
 			})
 		})
-		updatedErrExSrc := errExSrc.DeepCopy()
-		updatedErrExSrc.SetResourceVersion("3")
-		require.NoError(t, unstructured.SetNestedField(updatedErrExSrc.Object, "djI=", "data", "k"))
-		// Update object in store without relying on sourceWatcher (invoke handleUpdate directly while live source watch exists):
-		// transient exception lookup error MUST block direct copy AND force a fallback requeue that updates the clone!
-		_, err = clientErrEx.GetDynamicInterface().Resource(secretGVR).Namespace("err-ex-src-ns").Update(context.Background(), updatedErrExSrc, metav1.UpdateOptions{})
-		require.NoError(t, err)
 		wmErrEx.handleUpdate(updatedErrExSrc, secretGVR)
-		assert.GreaterOrEqual(t, fallbackRequeued.Load(), int32(1), "transient exception lookup error must force trigger requeue even when live source watch exists")
-		require.Eventually(t, func() bool {
-			got, gErr := clientErrEx.GetResource(context.Background(), "v1", "Secret", "err-ex-ns", "err-ex-sec")
-			if gErr != nil || got == nil {
-				return false
-			}
-			v, _, _ := unstructured.NestedString(got.Object, "data", "k")
-			return v == "djI="
-		}, 5*time.Second, 20*time.Millisecond, "forced requeue after transient exception error must update clone to latest source")
+		assert.Equal(t, int32(1), fallbackRequeued.Load(), "downstream watcher must force trigger requeue on exception lookup error even when live source watch exists")
+		gotErrExClone, err := clientErrEx.GetResource(context.Background(), "v1", "Secret", "err-ex-ns", "err-ex-sec")
+		require.NoError(t, err)
+		gotErrExVal, _, _ := unstructured.NestedString(gotErrExClone.Object, "data", "k")
+		assert.Equal(t, "djI=", gotErrExVal, "forced requeue after transient exception error must update clone to latest source")
 
-		// Verify an expiring PolicyException (spec.expiresAt) automatically clears skippedTriggers and re-evaluates
-		// once expiresAt passes so clones catch up and resume source synchronization!
+		// Verify matchedFullExceptionsExpiry bases automatic resumption on the LAST expiry of matched FULL exceptions,
+		// ignores scoped exceptions, and disables automatic resumption when any matched full exception has no deadline!
+		t1 := metav1.NewTime(time.Unix(1700000100, 0))
+		t2 := metav1.NewTime(time.Unix(1700000500, 0))
+		t3 := metav1.NewTime(time.Unix(1700000900, 0))
+		assert.True(t, matchedFullExceptionsExpiry([]engineapi.GenericException{
+			engineapi.NewCELPolicyException(&policiesv1beta1.PolicyException{Spec: policiesv1beta1.PolicyExceptionSpec{ExpiresAt: &t1}}),
+			engineapi.NewCELPolicyException(&policiesv1beta1.PolicyException{Spec: policiesv1beta1.PolicyExceptionSpec{ExpiresAt: &t2}}),
+		}).Equal(t2.Time), "two matched full exceptions must resume only after the later deadline")
+		assert.True(t, matchedFullExceptionsExpiry([]engineapi.GenericException{
+			engineapi.NewCELPolicyException(&policiesv1beta1.PolicyException{Spec: policiesv1beta1.PolicyExceptionSpec{ExpiresAt: &t1}}),
+			engineapi.NewCELPolicyException(&policiesv1beta1.PolicyException{Spec: policiesv1beta1.PolicyExceptionSpec{}}),
+		}).IsZero(), "a matched full exception without deadline must disable automatic timer resumption")
+		assert.True(t, matchedFullExceptionsExpiry([]engineapi.GenericException{
+			engineapi.NewCELPolicyException(&policiesv1beta1.PolicyException{Spec: policiesv1beta1.PolicyExceptionSpec{ExpiresAt: &t1}}),
+			engineapi.NewCELPolicyException(&policiesv1beta1.PolicyException{Spec: policiesv1beta1.PolicyExceptionSpec{ExpiresAt: &t3, AllowedValues: []string{"scoped"}}}),
+		}).Equal(t1.Time), "scoped exceptions must not delay resumption after the last matched full exception expires")
+
+		// Verify an expiring PolicyException (spec.expiresAt) blocks direct copies both before expiry AND after expiry
+		// while reevaluation is pending, and recovers exclusively via the expiry timer using a controlled clock!
 		expNS := makeUnstructured("1", "", "v1", "Namespace", "exp-polex-ns", "", "uid-exp-polex-ns", nil)
 		expSrc := makeUnstructured("2", "", "v1", "Secret", "exp-sec", "exp-src-ns", "uid-exp-src", nil)
 		require.NoError(t, unstructured.SetNestedField(expSrc.Object, "djE=", "data", "k"))
@@ -4210,7 +4387,35 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 				},
 			},
 		}))
-		expDeadline := metav1.NewTime(time.Now().Add(180 * time.Millisecond))
+
+		baseNow := time.Now()
+		var clockUnixNano atomic.Int64
+		clockUnixNano.Store(baseNow.UnixNano())
+		wmExp.nowFunc = func() time.Time {
+			return time.Unix(0, clockUnixNano.Load())
+		}
+		timerScheduled := make(chan time.Duration, 1)
+		releaseExpiryTimer := make(chan struct{})
+		var releaseTimerOnce sync.Once
+		fireExpiryTimer := func() {
+			releaseTimerOnce.Do(func() { close(releaseExpiryTimer) })
+		}
+		t.Cleanup(fireExpiryTimer)
+		wmExp.expiryWaitFunc = func(ctx context.Context, delay time.Duration) bool {
+			select {
+			case timerScheduled <- delay:
+			default:
+			}
+			select {
+			case <-ctx.Done():
+				return false
+			case <-releaseExpiryTimer:
+				return true
+			}
+		}
+
+		// Use a 1-hour future deadline so wall-clock time cannot accidentally expire it while testing active skip behavior.
+		expDeadline := metav1.NewTime(baseNow.Add(time.Hour))
 		expiringEx := &policiesv1beta1.PolicyException{
 			ObjectMeta: metav1.ObjectMeta{Name: "short-lived-ex", Namespace: "default"},
 			Spec: policiesv1beta1.PolicyExceptionSpec{
@@ -4238,29 +4443,94 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 				},
 			},
 		}))
+		select {
+		case scheduledDelay := <-timerScheduled:
+			assert.Greater(t, scheduledDelay, time.Duration(0), "expiry timer must be scheduled for positive future deadline")
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for expiry timer registration")
+		}
 		wmExp.lock.Lock()
-		assert.True(t, wmExp.isTriggerSkippedLocked(expPol.Name, expNS.GetUID()), "trigger must be marked skipped before exception expires")
+		assert.True(t, wmExp.isTriggerSkippedLocked(expPol.Name, expNS.GetUID()), "trigger must be marked skipped while exception is active")
 		wmExp.lock.Unlock()
 
-		// Update source while exception is active (before expiry): once expiresAt passes, automatic expiry requeue must catch clone up to djI=!
+		// Stage expSrcV2 (djI=) via GET reactor so FakeDynamicClient emits zero watch events:
+		// 1) While exception is active, handleUpdate must NOT copy djI=.
 		expSrcV2 := expSrc.DeepCopy()
 		expSrcV2.SetResourceVersion("3")
 		require.NoError(t, unstructured.SetNestedField(expSrcV2.Object, "djI=", "data", "k"))
-		_, err = clientExp.UpdateResource(context.Background(), "v1", "Secret", "exp-src-ns", expSrcV2, false)
+		dynFakeExp := clientExp.Interface.GetDynamicInterface().(*dynamicfake.FakeDynamicClient)
+		dynFakeExp.PrependReactor("get", "secrets", func(action ktesting.Action) (bool, runtime.Object, error) {
+			if ga, ok := action.(ktesting.GetAction); ok && ga.GetNamespace() == "exp-src-ns" && ga.GetName() == "exp-sec" {
+				return true, expSrcV2.DeepCopy(), nil
+			}
+			return false, nil, nil
+		})
+		wmExp.handleUpdate(expSrcV2, secretGVR)
+		cloneWhileActive, err := clientExp.GetResource(context.Background(), "v1", "Secret", "exp-polex-ns", "exp-sec")
 		require.NoError(t, err)
+		valWhileActive, _, _ := unstructured.NestedString(cloneWhileActive.Object, "data", "k")
+		assert.Equal(t, "djE=", valWhileActive, "clone must retain old value while PolicyException is active")
+
+		// 2) Advance controlled clock past expDeadline BEFORE reevaluation runs: even multiple back-to-back source events
+		// must remain blocked from direct copying while reevaluation is still pending!
+		requeueFnSaved := func(reqCtx context.Context, policyKey string, triggers []kyverno.ResourceSpec) ([]kyverno.ResourceSpec, error) {
+			rc := make([]kyvernov2.RuleContext, 0, len(triggers))
+			for _, tr := range triggers {
+				rc = append(rc, kyvernov2.RuleContext{Rule: policyKey, Trigger: tr, Synchronize: true})
+			}
+			return nil, ctrlExp.ProcessUR(&kyvernov2.UpdateRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "ur-exp-timer-reeval"},
+				Spec: kyvernov2.UpdateRequestSpec{
+					Type:        kyvernov2.CELGenerate,
+					Policy:      policyKey,
+					RuleContext: rc,
+				},
+			})
+		}
+		var pendingReevalCalls atomic.Int32
+		wmExp.SetRequeueTriggerFunc(func(context.Context, string, []kyverno.ResourceSpec) ([]kyverno.ResourceSpec, error) {
+			pendingReevalCalls.Add(1)
+			return nil, nil
+		})
+		clockUnixNano.Store(expDeadline.Add(time.Minute).UnixNano())
+		pastDeadline := metav1.NewTime(baseNow.Add(-time.Minute))
+		expiredEx := expiringEx.DeepCopy()
+		expiredEx.Spec.ExpiresAt = &pastDeadline
+		compiledExpired, errsExpired := gpolcompiler.NewCompiler().Compile(expPol, []*policiesv1beta1.PolicyException{expiredEx})
+		require.Empty(t, errsExpired)
+		provExp.mu.Lock()
+		provExp.policy = gpolengine.Policy{
+			Policy:         expPol,
+			CompiledPolicy: compiledExpired,
+			Exceptions:     []*policiesv1beta1.PolicyException{expiredEx},
+		}
+		provExp.mu.Unlock()
+		wmExp.handleUpdate(expSrcV2, secretGVR)
+		wmExp.handleUpdate(expSrcV2, secretGVR)
+		assert.Equal(t, int32(2), pendingReevalCalls.Load(), "post-expiry source updates before reevaluation completes must keep requeuing trigger")
+		cloneBeforeReeval, err := clientExp.GetResource(context.Background(), "v1", "Secret", "exp-polex-ns", "exp-sec")
+		require.NoError(t, err)
+		valBeforeReeval, _, _ := unstructured.NestedString(cloneBeforeReeval.Object, "data", "k")
+		assert.Equal(t, "djE=", valBeforeReeval, "expired skip must keep direct copying blocked until reevaluation completes")
+
+		// 3) Now wire real reevaluation and release ONLY the expiry timer without delivering any watch event!
+		wmExp.SetRequeueTriggerFunc(requeueFnSaved)
+		fireExpiryTimer()
 		require.Eventually(t, func() bool {
 			got, gErr := clientExp.GetResource(context.Background(), "v1", "Secret", "exp-polex-ns", "exp-sec")
 			if gErr != nil || got == nil {
 				return false
 			}
 			v, _, _ := unstructured.NestedString(got.Object, "data", "k")
-			return v == "djI="
-		}, 5*time.Second, 20*time.Millisecond, "clone must automatically catch up and resume sync once PolicyException expires")
-		wmExp.lock.Lock()
-		assert.False(t, wmExp.isTriggerSkippedLocked(expPol.Name, expNS.GetUID()), "expired skip marker must be cleared")
-		_, restoredWatch := wmExp.watchedSources[expPol.Name][expNS.GetUID()]
-		wmExp.lock.Unlock()
-		assert.True(t, restoredWatch, "watchedSources must be restored after PolicyException expiry")
+			if v != "djI=" {
+				return false
+			}
+			wmExp.lock.Lock()
+			_, hasMarker := wmExp.skippedTriggers[expPol.Name][expNS.GetUID()]
+			_, hasWatch := wmExp.watchedSources[expPol.Name][expNS.GetUID()]
+			wmExp.lock.Unlock()
+			return !hasMarker && hasWatch
+		}, 5*time.Second, 20*time.Millisecond, "expiry timer alone must update clone, clear skip marker, and restore watchedSources")
 	})
 }
 
