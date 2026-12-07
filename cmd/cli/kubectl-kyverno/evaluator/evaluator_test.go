@@ -184,8 +184,8 @@ func TestDecodeInput(t *testing.T) {
 	}
 }
 
+//nolint:paralleltest // policy loading shares process-global state (see LoadStrict)
 func TestLoadStrict(t *testing.T) {
-	t.Parallel()
 	set, err := LoadStrict(fixture("policies", "kubernetes"), fixture("policies", "http"))
 	require.NoError(t, err)
 	assert.Equal(t, 4, set.PolicyCount())
@@ -231,8 +231,8 @@ spec:
 	assert.Error(t, err)
 }
 
+//nolint:paralleltest // policy loading shares process-global state (see LoadStrict)
 func TestPolicySetPoliciesAndDigest(t *testing.T) {
-	t.Parallel()
 	a, err := LoadStrict(fixture("policies", "kubernetes"), fixture("policies", "json"), fixture("policies", "http"), fixture("policies", "envoy"))
 	require.NoError(t, err)
 	b, err := LoadStrict(fixture("policies", "envoy"), fixture("policies", "http"), fixture("policies", "json"), fixture("policies", "kubernetes"))
@@ -371,8 +371,9 @@ func TestOfflineNamespaceResolver(t *testing.T) {
 
 // TestLoadStrictRejectsUncompilablePolicies covers each compiler PolicySet.Compile dispatches to:
 // every policy below has a valid schema and a CEL expression that does not compile.
+//
+//nolint:paralleltest // policy loading shares process-global state (see LoadStrict)
 func TestLoadStrictRejectsUncompilablePolicies(t *testing.T) {
-	t.Parallel()
 	const broken = `"object.metadata.name =="`
 	match := `
   matchConstraints:
@@ -465,7 +466,6 @@ spec:
 	}}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
 			// the policy itself loads: only compiling it fails
 			results, err := policy.LoadBytes("test", []byte(tt.policy))
 			require.NoError(t, err)
@@ -670,8 +670,9 @@ spec:
 
 // TestLoadStrictRejectsUnownedEvaluationMode checks that a policy whose evaluation mode Kyverno
 // does not own fails strict loading instead of being left out without notice.
+//
+//nolint:paralleltest // policy loading shares process-global state (see LoadStrict)
 func TestLoadStrictRejectsUnownedEvaluationMode(t *testing.T) {
-	t.Parallel()
 	policy := func(name, mode string) string {
 		return `apiVersion: policies.kyverno.io/v1
 kind: ValidatingPolicy

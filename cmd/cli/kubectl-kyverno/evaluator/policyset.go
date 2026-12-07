@@ -218,6 +218,9 @@ func (s *PolicySet) Digest() (string, error) {
 // load: an unreadable path, a document that is not a supported policy, a legacy kyverno.io
 // kind, or a CEL policy that does not compile. It is the loader for long-running callers (kyverno serve), where silently skipping a
 // broken policy would turn into a silent allow for every later request.
+//
+// Loading shares process-global validator and CEL state, so it is not safe to call concurrently;
+// kyverno serve loads startup policies before serving and request policies under its lock.
 func LoadStrict(paths ...string) (*PolicySet, error) {
 	if len(paths) == 0 {
 		return nil, fmt.Errorf("at least one policy path is required")

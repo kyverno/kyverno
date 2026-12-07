@@ -113,3 +113,16 @@ func TestAbandonedHTTPCallsAreCapped(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, true, value.(map[string]any)["ok"])
 }
+
+// TestHTTPCallPanicIsError checks that a panic in the SDK call, which runs on its own goroutine
+// outside the caller's recovery, becomes an error instead of crashing the process.
+//
+//nolint:paralleltest // SetHTTPCallTimeout sets process-global state
+func TestHTTPCallPanicIsError(t *testing.T) {
+	t.Cleanup(func() { SetHTTPCallTimeout(0) })
+	require.Eventually(t, func() bool { return abandonedHTTPCalls.Load() == 0 }, 5*time.Second, 10*time.Millisecond)
+	SetHTTPCallTimeout(time.Second)
+	_, err := withHTTPCallTimeout(func() (any, error) { panic("boom") })
+	require.ErrorContains(t, err, "http call panicked: boom")
+	assert.EqualValues(t, 0, abandonedHTTPCalls.Load())
+}

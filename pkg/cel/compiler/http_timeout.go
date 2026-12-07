@@ -74,14 +74,23 @@ func withHTTPCallTimeout(call func() (any, error)) (any, error) {
 	)
 	done := make(chan result, 1)
 	go func() {
-		value, err := call()
-		done <- result{value, err}
-		mu.Lock()
-		defer mu.Unlock()
-		finished = true
-		if abandoned {
-			abandonedHTTPCalls.Add(-1)
-		}
+		var r result
+		// this goroutine is outside the caller's panic recovery, so a panic in the SDK call is
+		// turned into an error here instead of crashing the process; the deferred bookkeeping
+		// still marks the call finished and releases its abandoned-call slot
+		defer func() {
+			if p := recover(); p != nil {
+				r = result{err: fmt.Errorf("http call panicked: %v", p)}
+			}
+			done <- r
+			mu.Lock()
+			defer mu.Unlock()
+			finished = true
+			if abandoned {
+				abandonedHTTPCalls.Add(-1)
+			}
+		}()
+		r.value, r.err = call()
 	}()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
