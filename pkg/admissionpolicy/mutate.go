@@ -42,6 +42,27 @@ func Mutate(
 	isFake bool,
 	backgroundScan bool,
 ) (engineapi.EngineResponse, error) {
+	return MutateWithOperation(data, resource, gvk, gvr, namespaceSelectorMap, client, userInfo, isFake, backgroundScan, admission.Create, nil)
+}
+
+// MutateWithOperation is Mutate for a request with the given operation and old object, instead
+// of a CREATE. A DELETE has no object to mutate, so it returns an empty response.
+func MutateWithOperation(
+	data *engineapi.MutatingAdmissionPolicyData,
+	resource unstructured.Unstructured,
+	gvk schema.GroupVersionKind,
+	gvr schema.GroupVersionResource,
+	namespaceSelectorMap map[string]map[string]string,
+	client dclient.Interface,
+	userInfo *authenticationv1.UserInfo,
+	isFake bool,
+	backgroundScan bool,
+	operation admission.Operation,
+	oldObject runtime.Object,
+) (engineapi.EngineResponse, error) {
+	if operation == admission.Delete {
+		return engineapi.NewEngineResponse(resource, engineapi.NewMutatingAdmissionPolicy(data.GetDefinition()), nil), nil
+	}
 	var (
 		resPath       = fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName())
 		policy        = data.GetDefinition()
@@ -63,7 +84,7 @@ func Mutate(
 		}
 	}
 	user := ResolveUser(userInfo)
-	a := admission.NewAttributesRecord(resource.DeepCopyObject(), nil, gvk, resource.GetNamespace(), resource.GetName(), gvr, "", admission.Create, nil, false, user)
+	a := admission.NewAttributesRecord(resource.DeepCopyObject(), oldObject, gvk, resource.GetNamespace(), resource.GetName(), gvr, "", operation, nil, false, user)
 
 	if len(bindings) == 0 {
 		return processMAPNoBindings(policy, resource, namespace, gvr, a, resPath, backgroundScan)

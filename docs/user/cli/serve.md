@@ -42,7 +42,9 @@ accepted at startup, and each request it matches gets `decision: Error` with the
 It never gets `Allow`.
 
 This is unlike `apply`, which skips invalid files. A server that silently skipped a policy would
-allow every later request that policy should have checked.
+allow every later request that policy should have checked. For the same reason, a policy whose
+`spec.evaluation.mode` belongs to another controller (anything but `Kubernetes`, `JSON`, `HTTP`
+or `Envoy`) fails loading instead of being left out.
 
 ## Endpoints
 
@@ -96,7 +98,7 @@ would read from a file. Unknown fields are rejected.
 | `parameterResources` | `--parameter-resource` | VAP/MAP parameter objects |
 | `targetResources` | `--target-resource` | Existing objects that mutateExisting MutatingPolicies may mutate |
 | `customResourceDefinitions` | `--crd-paths` | CRDs for custom kinds in the payload or targets. They apply to this request only. |
-| `operation` | `request.operation` in `--values-file` | `CREATE` (default), `UPDATE` or `DELETE` |
+| `operation` | `request.operation` in `--values-file` | `CREATE` (default), `UPDATE` or `DELETE`. Applies to Kyverno policies and to ValidatingAdmissionPolicies and MutatingAdmissionPolicies. A MAP never mutates a `DELETE`. |
 
 ```sh
 jq -n --rawfile p policy.yaml --rawfile r pod.yaml \

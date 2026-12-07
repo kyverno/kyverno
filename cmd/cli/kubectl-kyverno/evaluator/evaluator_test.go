@@ -667,3 +667,32 @@ spec:
 		})
 	}
 }
+
+// TestLoadStrictRejectsUnownedEvaluationMode checks that a policy whose evaluation mode Kyverno
+// does not own fails strict loading instead of being left out without notice.
+func TestLoadStrictRejectsUnownedEvaluationMode(t *testing.T) {
+	t.Parallel()
+	policy := func(name, mode string) string {
+		return `apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: ` + name + `
+spec:
+  evaluation:
+    mode: ` + mode + `
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [apps]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [deployments]
+  validations:
+  - expression: "true"
+`
+	}
+	_, err := LoadStrictBytes([]byte(policy("owned", "Kubernetes")))
+	require.NoError(t, err)
+	_, err = LoadStrictBytes([]byte(policy("owned", "Kubernetes") + "---\n" + policy("unowned", "SomeOtherController")))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not supported by Kyverno")
+}

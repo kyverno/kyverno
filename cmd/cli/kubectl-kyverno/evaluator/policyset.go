@@ -268,5 +268,10 @@ func strict(source string, results *policy.LoaderResults, err error) error {
 		e := results.NonFatalErrors[0]
 		return fmt.Errorf("failed to load policies from %s: %s: %w", source, e.Path, e.Error)
 	}
+	// a policy the loader left out would silently not be evaluated, so strict loading rejects it
+	if results != nil && len(results.Skipped) > 0 {
+		s := results.Skipped[0]
+		return fmt.Errorf("failed to load policies from %s: %s: %s", source, s.Path, s.Warning)
+	}
 	return nil
 }

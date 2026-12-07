@@ -408,3 +408,56 @@ func TestBrokenAdmissionPolicyIsError(t *testing.T) {
 		})
 	}
 }
+
+// TestAdmissionPolicyOperation checks that the request's operation and old payload reach native
+// ValidatingAdmissionPolicies, not only Kyverno CEL policies: a VAP limited to UPDATE matches
+// only an UPDATE request, and sees the old object.
+//
+//nolint:paralleltest // newServerFromPaths sets the process-global CRD processor
+func TestAdmissionPolicyOperation(t *testing.T) {
+	policy := `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: no-replica-decrease
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [apps]
+      apiVersions: [v1]
+      operations: [UPDATE]
+      resources: [deployments]
+  validations:
+  - expression: "object.spec.replicas >= oldObject.spec.replicas"
+    message: replicas must not decrease
+`
+	payload := read(t, fixture("payloads", "kubernetes", "deployment-pass.yaml"))
+	old := strings.Replace(payload, "replicas: 1", "replicas: 3", 1)
+	require.NotEqual(t, payload, old)
+	cases := []struct {
+		name      string
+		operation string
+		old       string
+		want      Decision
+	}{
+		{"create does not match an UPDATE-only policy", "", "", DecisionNoMatch},
+		{"update without an old payload compares the resource with itself", "UPDATE", "", DecisionAllow},
+		{"update sees the old payload", "UPDATE", old, DecisionDeny},
+		{"delete does not match an UPDATE-only policy", "DELETE", "", DecisionNoMatch},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := newServerFromPaths(nil, Config{AllowRequestPolicies: true})
+			require.NoError(t, err)
+			code, resp, st := postRequest(t, s.Handler(), EvaluationRequest{
+				Mode:       evaluator.ModeKubernetes,
+				Policies:   policy,
+				Payload:    payload,
+				OldPayload: tc.old,
+				Operation:  tc.operation,
+			})
+			require.Equal(t, http.StatusOK, code, st.Message)
+			assert.Equal(t, tc.want, resp.Decision, "%+v", resp.Results)
+		})
+	}
+}
