@@ -61,6 +61,8 @@ reviews:
     - "!charts/kyverno/charts/crds/templates/**"
     - "!config/install-latest-testing.yaml"
     - "!docs/user/crd/**"
+    - "!docs/user/cli/commands/**"
+    - "!docs/user/cli/crd/**"
     # Double-star, not single: helm-docs generates 4 README.md files, 2 top-level plus 2 nested
     # (charts/kyverno/charts/{crds,grafana}/README.md) — a single-star glob only matched the top-level pair.
     - "!charts/**/README.md"

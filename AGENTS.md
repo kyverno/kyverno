@@ -246,7 +246,7 @@ without numbers, and "cleaner" are not reasons.
 | Closures returning closures, func-typed fields | A plain method on a struct can't express it. |
 | Package-level mutable state, `init()` | Never in new code. Pass dependencies explicitly. |
 | Reflection, `unsafe` | A library boundary forces it; state which one. |
-| Goroutines, channels, `select`, `sync.*`, atomics | Sequential code, the controller workqueue (`pkg/utils/controller.Run`), informers, `wait.UntilWithContext`, `errgroup`, and a plain `sync.Mutex` all don't fit; state why. |
+| Goroutines, channels, `select`, `sync.*`, atomics | Sequential code, the controller workqueue (`pkg/utils/controller.Run`), informers, `wait.UntilWithContext`, `errgroup`, and a plain `sync.Mutex` or `sync.Once` all don't fit; state why in a `// concurrency:` comment above the statement or function. |
 | New package | The code has a distinct responsibility and ≥2 importers; never `utils`/`helpers`/`common`. |
 
 **Existing interfaces are grandfathered.** The interface row applies only to interfaces a PR *adds*. Interfaces

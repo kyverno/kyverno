@@ -39,7 +39,7 @@ If the description or your replies read as generated, or you can't answer follow
 
 ### Keep PRs small
 
-Keep PRs small and single-purpose: one logical change per PR. A PR with more than ~500 hand-written changed lines, not counting generated files (see [ARCHITECTURE.md](ARCHITECTURE.md)'s "Generated / no-edit zones") or test fixtures under `test/`, won't be reviewed until its author has demoed it, in one of two ways:
+Keep PRs small and single-purpose: one logical change per PR. A PR against `main` with more than ~500 hand-written changed lines, not counting generated files (see [ARCHITECTURE.md](ARCHITECTURE.md)'s "Generated / no-edit zones", plus `go.sum` and the generated CLI docs under `docs/user/cli/`) or non-Go test fixtures under `test/`, won't be reviewed until its author has demoed it, in one of two ways:
 
 - Present it at a [Kyverno maintainers meeting](https://kyverno.io/community/#community-meetings). Add it to the meeting agenda and link the agenda item in the PR.
 - Post a recorded demo video on the PR.

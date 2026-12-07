@@ -36,8 +36,8 @@ jobs:
             const NEEDS_DEMO = 'needs-demo';
             const DEMO_DONE = 'demo-done';
             const MARKER = '<!-- pr-size-check -->';
-            // Generated files mirror .coderabbit.yaml's path_filters (ARCHITECTURE.md "Generated / no-edit
-            // zones"); keep the two lists in sync. test/ fixtures are excluded per CONTRIBUTING.md.
+            // Generated files: the same list as .coderabbit.yaml's path_filters (keep the two in sync), plus
+            // go.sum. Non-Go files under test/ are fixtures; Go code there (test/integration, test/fuzz) counts.
             const EXCLUDED = [
               /^pkg\/client\//,
               /^api\/.*\/zz_generated\.[^/]*\.go$/,
@@ -46,11 +46,12 @@ jobs:
               /^charts\/kyverno\/charts\/crds\/templates\//,
               /^config\/install-latest-testing\.yaml$/,
               /^docs\/user\/crd\//,
+              /^docs\/user\/cli\/(commands|crd)\//,
               /^charts\/(.*\/)?README\.md$/,
               /^pkg\/clients\/.*\.generated\.go$/,
               /^pkg\/config\/mocks\/mock_config\.go$/,
               /^go\.sum$/,
-              /^test\//,
+              /^test\/(?!.*\.go$)/,
             ];
 
             const pr = context.payload.pull_request;
