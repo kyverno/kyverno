@@ -165,7 +165,7 @@ spec:
             - --profile=true
             - --profilePort={{ .Values.reportsController.profiling.port }}
             {{- end }}
-            {{- if or (not .Values.reportsController.sanityChecks) .Values.crds.reportsServer.enabled }}
+            {{- if or (not .Values.reportsController.sanityChecks) .Values.crds.reportsServer.enabled .Values.reportsServer.enabled }}
             - --reportsCRDsSanityChecks=false
             {{- end }}
           env:
