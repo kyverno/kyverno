@@ -219,7 +219,7 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 			syncActive := ur.Spec.RuleContext[i].Synchronize || isSync
 			syntheticLacksOldObject := op == admissionv1.Update || (canMatchUpdate && preferredOp == "" && syncActive)
 			syntheticAmbiguousMatch = (syntheticLacksOldObject && matchCondsRefOldObject) ||
-				(preferredOp == "" && syncActive && matchCondsRefRequest)
+				(syncActive && matchCondsRefRequest)
 			needsOldObjectSkip := (op == admissionv1.Update && (genNeedsOldObject || auditNeedsOldObject)) ||
 				(canMatchUpdate && preferredOp == "" && ur.Spec.RuleContext[i].Synchronize && genNeedsOldObject)
 			if !opAllowed || needsOldObjectSkip {
@@ -279,7 +279,7 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 		var reportableEngineResponses []engineapi.EngineResponse
 		for _, res := range gpolResponse.Policies {
 			if res.Result == nil {
-				if syntheticAmbiguousMatch && !c.isSyntheticNonMatchAuthoritative(ctx, policy, triggerGVR, trigger, preferredOp, op, request) {
+				if syntheticAmbiguousMatch && !c.isSyntheticNonMatchAuthoritative(ctx, policy, triggerGVR, trigger, preferredOp, op, matchCondsRefRequest, request) {
 					if isSync {
 						if syncErr := c.watchManager.AddSourceWatchersWithToken(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger, trackedSources, sourceToken); syncErr != nil {
 							logger.Error(syncErr, "failed to sync source watchers after non-authoritative synthetic non-match", "gpol", ur.Spec.GetPolicyKey())
@@ -1787,12 +1787,16 @@ func ruleMatchesGVR(rule admissionregistrationv1.Rule, gvr schema.GroupVersionRe
 	return len(rule.Resources) == 0
 }
 
+func celExprHasExternalEffects(expr string) bool {
+	return celTokensHaveAnyIdent(scanCELTokens(expr), "http", "generator", "imagedata", "globalcontext", "resource", "random", "time")
+}
+
 // isSyntheticNonMatchAuthoritative checks whether a trigger rejected during a synthetic
-// evaluation (without oldObject history or without an explicit admission operation) would
-// also be rejected by matchConstraints or history-independent matchConditions across every
-// candidate operation the policy permits. When it returns false, the non-match may be an
-// artifact of missing history or synthetic default operation selection, so existing
-// synchronized downstreams must be preserved.
+// evaluation (without oldObject history or without an authoritative trigger admission operation)
+// would also be rejected by matchConstraints or side-effect-free, history-independent
+// matchConditions across every candidate operation the policy permits. When it returns false,
+// the non-match may be an artifact of missing history or synthetic/source-event operation
+// selection, so existing synchronized downstreams must be preserved.
 func (c *CELGenerateController) isSyntheticNonMatchAuthoritative(
 	ctx context.Context,
 	policy gpolengine.Policy,
@@ -1800,6 +1804,7 @@ func (c *CELGenerateController) isSyntheticNonMatchAuthoritative(
 	trigger *unstructured.Unstructured,
 	preferredOp admissionv1.Operation,
 	selectedOp admissionv1.Operation,
+	matchCondsRefRequest bool,
 	request celengine.EngineRequest,
 ) bool {
 	pol := policy.Policy
@@ -1810,9 +1815,19 @@ func (c *CELGenerateController) isSyntheticNonMatchAuthoritative(
 	if spec == nil {
 		return false
 	}
+	for _, ex := range policy.Exceptions {
+		if ex == nil {
+			continue
+		}
+		for _, mc := range ex.Spec.MatchConditions {
+			if celExprHasExternalEffects(mc.Expression) {
+				return false
+			}
+		}
+	}
 	staticConds := make([]admissionregistrationv1.MatchCondition, 0, len(spec.MatchConditions))
 	for _, mc := range spec.MatchConditions {
-		if !celExprReferencesOldObject(mc.Expression) {
+		if !celExprReferencesOldObject(mc.Expression) && !celExprHasExternalEffects(mc.Expression) {
 			staticConds = append(staticConds, mc)
 		}
 	}
@@ -1838,7 +1853,7 @@ func (c *CELGenerateController) isSyntheticNonMatchAuthoritative(
 		return false
 	}
 	var candOps []admissionv1.Operation
-	if preferredOp == "" {
+	if preferredOp == "" || matchCondsRefRequest {
 		allOps := []admissionv1.Operation{admissionv1.Create, admissionv1.Update, admissionv1.Connect}
 		if spec.MatchConstraints == nil {
 			candOps = allOps
