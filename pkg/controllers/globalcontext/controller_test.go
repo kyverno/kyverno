@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/kyverno/kyverno/api/kyverno"
 	kyvernov2beta1 "github.com/kyverno/kyverno/api/kyverno/v2beta1"
 	kyvernov2beta1listers "github.com/kyverno/kyverno/pkg/client/listers/kyverno/v2beta1"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
@@ -203,7 +204,7 @@ func TestReconcile_InvalidProjectionEvictsCachedEntry(t *testing.T) {
 			gce := &kyvernov2beta1.GlobalContextEntry{
 				ObjectMeta: metav1.ObjectMeta{Name: "cached"},
 				Spec: kyvernov2beta1.GlobalContextEntrySpec{
-					APICall:     &kyvernov2beta1.ExternalAPICall{RefreshInterval: &metav1.Duration{Duration: time.Minute}},
+					APICall:     &kyvernov2beta1.ExternalAPICall{APICall: kyverno.APICall{URLPath: "/api"}, RefreshInterval: &metav1.Duration{Duration: time.Minute}},
 					Projections: []kyvernov2beta1.GlobalContextEntryProjection{tc.projection},
 				},
 			}
@@ -243,6 +244,22 @@ func TestReconcile_InvalidSpecEvictsCachedEntry(t *testing.T) {
 			APICall: &kyvernov2beta1.ExternalAPICall{},
 		}},
 		{name: "no source", spec: kyvernov2beta1.GlobalContextEntrySpec{}},
+		{name: "both sources", spec: kyvernov2beta1.GlobalContextEntrySpec{
+			KubernetesResource: &kyvernov2beta1.KubernetesResource{Group: "apps", Version: "v1", Resource: "deployments"},
+			APICall:            &kyvernov2beta1.ExternalAPICall{RefreshInterval: &metav1.Duration{Duration: time.Minute}},
+		}},
+		{name: "service and urlPath", spec: kyvernov2beta1.GlobalContextEntrySpec{
+			APICall: &kyvernov2beta1.ExternalAPICall{
+				RefreshInterval: &metav1.Duration{Duration: time.Minute},
+				APICall:         kyverno.APICall{Service: &kyverno.ServiceCall{URL: "http://x"}, URLPath: "/api"},
+			},
+		}},
+		{name: "data with non-POST method", spec: kyvernov2beta1.GlobalContextEntrySpec{
+			APICall: &kyvernov2beta1.ExternalAPICall{
+				RefreshInterval: &metav1.Duration{Duration: time.Minute},
+				APICall:         kyverno.APICall{URLPath: "/api", Method: "GET", Data: []kyverno.RequestData{{Key: "k"}}},
+			},
+		}},
 		{name: "resource without version", spec: kyvernov2beta1.GlobalContextEntrySpec{
 			KubernetesResource: &kyvernov2beta1.KubernetesResource{Group: "apps", Resource: "deployments"},
 		}},
@@ -274,7 +291,7 @@ func TestReconcile_ReportsDeprecationWhenBuildFails(t *testing.T) {
 	gce := &kyvernov2beta1.GlobalContextEntry{
 		ObjectMeta: metav1.ObjectMeta{Name: "bad"},
 		Spec: kyvernov2beta1.GlobalContextEntrySpec{
-			APICall:     &kyvernov2beta1.ExternalAPICall{RefreshInterval: &metav1.Duration{Duration: time.Minute}},
+			APICall:     &kyvernov2beta1.ExternalAPICall{APICall: kyverno.APICall{URLPath: "/api"}, RefreshInterval: &metav1.Duration{Duration: time.Minute}},
 			Projections: []kyvernov2beta1.GlobalContextEntryProjection{{Name: "count", JMESPath: "foo["}},
 		},
 	}

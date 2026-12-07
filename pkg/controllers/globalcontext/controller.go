@@ -248,16 +248,23 @@ func (c *controller) requeueStoreFull(logger logr.Logger, key any) {
 }
 
 func validateRunnable(gce *kyvernov2beta1.GlobalContextEntry) error {
+	spec := gce.Spec
+	path := field.NewPath("spec")
 	switch {
-	case gce.Spec.KubernetesResource != nil:
-		if errs := gce.Spec.KubernetesResource.Validate(field.NewPath("spec", "kubernetesResource")); len(errs) > 0 {
+	case spec.KubernetesResource != nil && spec.APICall != nil:
+		return fmt.Errorf("%w: kubernetesResource and apiCall are mutually exclusive", store.ErrInvalidEntry)
+	case spec.KubernetesResource != nil:
+		if errs := spec.KubernetesResource.Validate(path.Child("kubernetesResource")); len(errs) > 0 {
 			return fmt.Errorf("%w: %w", store.ErrInvalidEntry, errs.ToAggregate())
 		}
-		return nil
-	case gce.Spec.APICall == nil:
+	case spec.APICall == nil:
 		return fmt.Errorf("%w: entry needs kubernetesResource or apiCall", store.ErrInvalidEntry)
-	case gce.Spec.APICall.RefreshInterval == nil || gce.Spec.APICall.RefreshInterval.Duration <= 0:
+	case spec.APICall.RefreshInterval == nil || spec.APICall.RefreshInterval.Duration <= 0:
 		return fmt.Errorf("%w: apiCall.refreshInterval must be greater than 0", store.ErrInvalidEntry)
+	default:
+		if errs := spec.APICall.Validate(path.Child("apiCall")); len(errs) > 0 {
+			return fmt.Errorf("%w: %w", store.ErrInvalidEntry, errs.ToAggregate())
+		}
 	}
 	return nil
 }
