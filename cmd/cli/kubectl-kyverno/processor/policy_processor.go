@@ -152,9 +152,9 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 					Version: s.ParentResource.Version,
 					Kind:    s.ParentResource.Kind,
 				}
-				parent, name, ok := strings.Cut(s.Subresource.Name, "/")
-				if !ok || parent == "" || name == "" {
-					return nil, fmt.Errorf("invalid subresource name %q for %s: expected <parent>/<subresource> (e.g. deployments/scale)", s.Subresource.Name, subgvk)
+				_, name, err := common.ParseSubresourceName(s.Subresource.Name)
+				if err != nil {
+					return nil, fmt.Errorf("subresource %s: %w", subgvk, err)
 				}
 				subresource = name
 			}

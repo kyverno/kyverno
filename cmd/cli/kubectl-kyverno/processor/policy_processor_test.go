@@ -812,6 +812,7 @@ func Test_ApplyPoliciesOnResource_InvalidSubresourceName(t *testing.T) {
 		{name: "empty", subresourceName: ""},
 		{name: "missing subresource", subresourceName: "deployments/"},
 		{name: "missing parent", subresourceName: "/scale"},
+		{name: "extra separator", subresourceName: "deployments/scale/extra"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
