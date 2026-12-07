@@ -266,6 +266,12 @@ func validateRunnable(gce *kyvernov2beta1.GlobalContextEntry) error {
 			return fmt.Errorf("%w: %w", store.ErrInvalidEntry, errs.ToAggregate())
 		}
 	}
+	// the webhook only warns on bad projection names; CEL compile errors are handled at build
+	for i, p := range spec.Projections {
+		if errs := p.Validate(path.Child("projections").Index(i), gce.Name); len(errs) > 0 {
+			return fmt.Errorf("%w: %w", store.ErrInvalidProjection, errs.ToAggregate())
+		}
+	}
 	return nil
 }
 

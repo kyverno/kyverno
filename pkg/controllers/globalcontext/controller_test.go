@@ -286,6 +286,39 @@ func TestReconcile_InvalidSpecEvictsCachedEntry(t *testing.T) {
 	}
 }
 
+func TestReconcile_InvalidProjectionNameEvictsCachedEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		projection kyvernov2beta1.GlobalContextEntryProjection
+	}{
+		{name: "empty name", projection: kyvernov2beta1.GlobalContextEntryProjection{Expression: "object.size()"}},
+		{name: "name equals entry name", projection: kyvernov2beta1.GlobalContextEntryProjection{Name: "cached", Expression: "object.size()"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gce := &kyvernov2beta1.GlobalContextEntry{
+				ObjectMeta: metav1.ObjectMeta{Name: "cached"},
+				Spec: kyvernov2beta1.GlobalContextEntrySpec{
+					APICall:     &kyvernov2beta1.ExternalAPICall{APICall: kyverno.APICall{URLPath: "/api"}, RefreshInterval: &metav1.Duration{Duration: time.Minute}},
+					Projections: []kyvernov2beta1.GlobalContextEntryProjection{tc.projection},
+				},
+			}
+			old := &stubEntry{}
+			st := gctxstore.New(0)
+			assert.NoError(t, st.Set("cached", old))
+			c := &controller{
+				gceLister: &fakeGCELister{entries: []*kyvernov2beta1.GlobalContextEntry{gce}},
+				store:     st,
+				eventGen:  event.NewFake(),
+			}
+			err := c.reconcile(context.Background(), logr.Discard(), "cached", "", "cached")
+			assert.ErrorIs(t, err, gctxstore.ErrInvalidProjection)
+			_, ok := st.Get("cached")
+			assert.False(t, ok, "stale entry must be removed")
+			assert.True(t, old.stopped)
+		})
+	}
+}
+
 // An entry that fails to build still gets the DeprecatedFieldPresent Event.
 func TestReconcile_ReportsDeprecationWhenBuildFails(t *testing.T) {
 	gce := &kyvernov2beta1.GlobalContextEntry{
