@@ -668,6 +668,60 @@ spec:
 	}
 }
 
+// TestEvaluateCountsValidatingAdmissionPolicyErrors checks that a ValidatingAdmissionPolicy whose
+// evaluation returns an error (here, an invalid namespace selector) is counted as an error rather
+// than as a policy that did not match, and that failurePolicy Ignore skips it.
+//
+//nolint:paralleltest // Evaluate is documented as not safe for concurrent use
+func TestEvaluateCountsValidatingAdmissionPolicyErrors(t *testing.T) {
+	data.InjectProcessor(data.NewCRDProcessor(nil))
+	policy := func(failurePolicy, operator string) []byte {
+		return []byte(`apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: vap
+spec:
+  failurePolicy: ` + failurePolicy + `
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+      - key: team
+        operator: ` + operator + `
+    resourceRules:
+    - apiGroups: [apps]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [deployments]
+  validations:
+  - expression: "true"
+`)
+	}
+	cases := []struct {
+		name      string
+		policy    []byte
+		wantError int
+		wantPass  int
+	}{
+		{"valid policy passes", policy("Fail", "DoesNotExist"), 0, 1},
+		{"evaluation error is an error", policy("Fail", "Bogus"), 1, 0},
+		{"evaluation error with failurePolicy Ignore is skipped", policy("Ignore", "Bogus"), 0, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			set, err := LoadStrictBytes(tc.policy)
+			require.NoError(t, err)
+			in, err := DecodeInput(ModeKubernetes, readFixture(t, "payloads", "kubernetes", "deployment-pass.yaml"))
+			require.NoError(t, err)
+			in.Client, err = NewFakeClient(in.Resources, nil, nil)
+			require.NoError(t, err)
+			result, err := Evaluate(context.Background(), set, in, Options{})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantError, result.Counts.Error)
+			assert.Equal(t, tc.wantPass, result.Counts.Pass)
+		})
+	}
+}
+
 // TestLoadStrictRejectsUnownedEvaluationMode checks that a policy whose evaluation mode Kyverno
 // does not own fails strict loading instead of being left out without notice.
 //

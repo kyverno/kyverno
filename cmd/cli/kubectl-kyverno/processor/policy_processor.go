@@ -500,7 +500,20 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 				policyData.AddParam(param)
 			}
 			op, object, oldObject := p.requestShape(&resource)
-			validateResponse, _ := admissionpolicy.ValidateWithOperation(policyData, resource, gvk, gvr, p.NamespaceSelectorMap, p.Client, &user, !p.Cluster, admission.Operation(op), object, oldObject)
+			validateResponse, err := admissionpolicy.ValidateWithOperation(policyData, resource, gvk, gvr, p.NamespaceSelectorMap, p.Client, &user, !p.Cluster, admission.Operation(op), object, oldObject)
+			if err != nil {
+				log.Log.Error(err, "failed to apply VAP", "policy", policy.Name)
+				// with failurePolicy Ignore the API server carries on, so skip the policy;
+				// otherwise report a rule error, so a broken VAP is never mistaken for one
+				// that did not match
+				if policy.Spec.FailurePolicy != nil && *policy.Spec.FailurePolicy == admissionregistrationv1.Ignore {
+					continue
+				}
+				validateResponse = engineapi.NewEngineResponse(resource, engineapi.NewValidatingAdmissionPolicy(&policy), nil).
+					WithPolicyResponse(engineapi.PolicyResponse{Rules: []engineapi.RuleResponse{
+						*engineapi.RuleError(policy.Name, engineapi.Validation, "failed to apply validating admission policy", err, nil),
+					}})
+			}
 			vapResponses = append(vapResponses, validateResponse)
 			p.Rc.addValidatingAdmissionResponse(validateResponse)
 		}
