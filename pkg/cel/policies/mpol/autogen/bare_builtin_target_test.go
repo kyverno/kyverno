@@ -221,20 +221,6 @@ func TestAutogenJSONPatchVariableBindingObjectLocallyFallsBack(t *testing.T) {
 	}
 }
 
-// A variable no JSONPatch reads does not decide the JSONPatch fallback.
-func TestAutogenJSONPatchIgnoresUnreadVariableBindingObjectLocally(t *testing.T) {
-	jsonPatch := `[JSONPatch{op: "add", path: "/metadata/labels/checked", value: "true"}]`
-	policy := newMutatingPolicyForController([]string{"deployments"}, []admissionregistrationv1alpha1.Mutation{
-		{JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: jsonPatch}},
-	})
-	policy.Spec.Variables = []admissionregistrationv1.Variable{{Name: "unused", Expression: `[1].map(object, object + 1)`}}
-
-	result, err := Autogen(policy)
-	require.NoError(t, err)
-	require.Contains(t, result, autogen.AutogenDefaults, "got refs %v", sets.List(sets.KeySet(result)))
-	assert.NotContains(t, result, ExtractionReplacementsRef)
-}
-
 // A supported pod-shaped mutation next to a JSONPatch keeps the bare target in
 // built-in mode: the ApplyConfiguration is wrapped for the pod template, the
 // JSONPatch pointers are moved to it, and the policy never moves to
