@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	policieskyvernoio "github.com/kyverno/api/api/policies.kyverno.io"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/cel/autogen"
 	"github.com/stretchr/testify/assert"
@@ -1641,10 +1642,13 @@ func TestAutogenAliasedObjectFallsBackToExtraction(t *testing.T) {
 		}}}
 	}
 	tests := []struct {
-		name      string
-		variables []admissionregistrationv1.Variable
-		mutations []admissionregistrationv1alpha1.Mutation
-		aliased   bool
+		name             string
+		variables        []admissionregistrationv1.Variable
+		matchConditions  []admissionregistrationv1.MatchCondition
+		auditAnnotations []admissionregistrationv1.AuditAnnotation
+		mutations        []admissionregistrationv1alpha1.Mutation
+		jsonMode         bool
+		aliased          bool
 	}{{
 		name:      "variable bound to object",
 		variables: []admissionregistrationv1.Variable{{Name: "pod", Expression: "object"}},
@@ -1661,6 +1665,21 @@ func TestAutogenAliasedObjectFallsBackToExtraction(t *testing.T) {
 		}}},
 		aliased: true,
 	}, {
+		name:            "aliased read in a match condition",
+		matchConditions: []admissionregistrationv1.MatchCondition{{Name: "has-containers", Expression: "cel.bind(p, object, p.spec.containers.size() > 0)"}},
+		mutations:       labelCount("object.spec.containers.size()"),
+		aliased:         true,
+	}, {
+		name:             "aliased read in an audit annotation",
+		auditAnnotations: []admissionregistrationv1.AuditAnnotation{{Key: "containers", ValueExpression: "cel.bind(p, object, string(p.spec.containers.size()))"}},
+		mutations:        labelCount("object.spec.containers.size()"),
+		aliased:          true,
+	}, {
+		name:      "JSON mode keeps the rewrite",
+		variables: []admissionregistrationv1.Variable{{Name: "pod", Expression: "object"}},
+		mutations: labelCount("variables.pod.spec.containers.size()"),
+		jsonMode:  true,
+	}, {
 		name:      "direct read keeps the rewrite",
 		mutations: labelCount("object.spec.containers.size()"),
 	}}
@@ -1668,6 +1687,11 @@ func TestAutogenAliasedObjectFallsBackToExtraction(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			policy := newMutatingPolicyForController([]string{"deployments", "cronjobs"}, tt.mutations)
 			policy.Spec.Variables = tt.variables
+			policy.Spec.MatchConditions = tt.matchConditions
+			policy.Spec.AuditAnnotations = tt.auditAnnotations
+			if tt.jsonMode {
+				policy.Spec.EvaluationConfiguration = &policiesv1beta1.MutatingPolicyEvaluationConfiguration{Mode: policieskyvernoio.EvaluationModeJSON}
+			}
 			inputCopy := policy.DeepCopy()
 			result, err := Autogen(policy)
 			require.NoError(t, err)

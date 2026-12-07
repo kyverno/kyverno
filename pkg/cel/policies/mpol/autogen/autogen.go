@@ -135,7 +135,7 @@ func readsAliasedObject(spec *policiesv1beta1.MutatingPolicySpec) bool {
 	if spec.EvaluationMode() == policieskyvernoio.EvaluationModeJSON {
 		return false
 	}
-	expressions := make([]string, 0, len(spec.MatchConditions)+len(spec.Variables)+len(spec.Mutations))
+	expressions := make([]string, 0, len(spec.MatchConditions)+len(spec.Variables)+len(spec.Mutations)+len(spec.AuditAnnotations))
 	for _, c := range spec.MatchConditions {
 		expressions = append(expressions, c.Expression)
 	}
@@ -149,6 +149,9 @@ func readsAliasedObject(spec *policiesv1beta1.MutatingPolicySpec) bool {
 		if m.JSONPatch != nil {
 			expressions = append(expressions, m.JSONPatch.Expression)
 		}
+	}
+	for _, a := range spec.AuditAnnotations {
+		expressions = append(expressions, a.ValueExpression)
 	}
 	return slices.ContainsFunc(expressions, autogen.ReadsAliasedObject)
 }
