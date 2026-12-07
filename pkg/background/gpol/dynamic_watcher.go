@@ -98,6 +98,7 @@ type sourceObjState struct {
 type triggerWatchedSources struct {
 	trigger             kyverno.ResourceSpec
 	sources             []libs.WatchedSource
+	unmanagedSourceUIDs map[types.UID]struct{}
 	commitSeq           uint64
 	complete            bool
 	allowDirectClone    bool
@@ -139,12 +140,38 @@ func entryObservedSourceUID(entry triggerWatchedSources, gvr schema.GroupVersion
 	if uid == "" {
 		return false
 	}
+	if _, ok := entry.unmanagedSourceUIDs[uid]; ok {
+		return true
+	}
 	for _, src := range entry.sources {
 		if src.GVR == gvr && sourceObservedUID(src, uid) {
 			return true
 		}
 	}
 	return false
+}
+
+func collectUnmanagedSourceUIDs(prior map[types.UID]struct{}, sources []libs.WatchedSource) map[types.UID]struct{} {
+	var out map[types.UID]struct{}
+	if len(prior) > 0 {
+		out = maps.Clone(prior)
+	}
+	addUID := func(uid types.UID) {
+		if uid == "" {
+			return
+		}
+		if out == nil {
+			out = make(map[types.UID]struct{})
+		}
+		out[uid] = struct{}{}
+	}
+	for _, src := range sources {
+		addUID(src.UID)
+		for uid := range src.ItemRVs {
+			addUID(uid)
+		}
+	}
+	return out
 }
 
 func matchesWatchedSource(src libs.WatchedSource, gvr schema.GroupVersionResource, obj *unstructured.Unstructured) bool {
@@ -280,6 +307,8 @@ type WatchManager struct {
 	// for in-flight callbacks to finish before returning.
 	inflightWatchers    map[chan struct{}]struct{}
 	onStopWatchersDrain func(int)
+	nowFunc             func() time.Time
+	expiryWaitFunc      func(context.Context, time.Duration) bool
 
 	watchCtx     context.Context //nolint:containedctx // cancelled on StopWatchers/Shutdown to abort in-flight watch/list I/O
 	watchCancel  context.CancelFunc
@@ -734,6 +763,7 @@ func (wm *WatchManager) registerSourceWatchers(
 		wm.watchedSources[policyName][trigger.UID] = triggerWatchedSources{
 			trigger:             triggerCopy,
 			sources:             effective,
+			unmanagedSourceUIDs: collectUnmanagedSourceUIDs(curEntry.unmanagedSourceUIDs, effective),
 			commitSeq:           commitSeq,
 			complete:            entryComplete,
 			allowDirectClone:    entryAllowDirect,
@@ -845,7 +875,22 @@ func mergeWatchedSources(existing, incoming []libs.WatchedSource) []libs.Watched
 		replaced := false
 		for i := range out {
 			if out[i].SameTarget(s) {
-				out[i] = s.Clone()
+				merged := s.Clone()
+				if merged.UID == "" && out[i].UID != "" {
+					merged.UID = out[i].UID
+				}
+				if len(out[i].ItemRVs) > 0 {
+					if merged.ItemRVs == nil {
+						merged.ItemRVs = maps.Clone(out[i].ItemRVs)
+					} else {
+						for uid, rv := range out[i].ItemRVs {
+							if _, exists := merged.ItemRVs[uid]; !exists {
+								merged.ItemRVs[uid] = rv
+							}
+						}
+					}
+				}
+				out[i] = merged
 				replaced = true
 				break
 			}
@@ -855,6 +900,27 @@ func mergeWatchedSources(existing, incoming []libs.WatchedSource) []libs.Watched
 		}
 	}
 	return out
+}
+
+func (wm *WatchManager) now() time.Time {
+	if wm != nil && wm.nowFunc != nil {
+		return wm.nowFunc()
+	}
+	return time.Now()
+}
+
+func (wm *WatchManager) waitUntilExpiry(ctx context.Context, delay time.Duration) bool {
+	if wm != nil && wm.expiryWaitFunc != nil {
+		return wm.expiryWaitFunc(ctx, delay)
+	}
+	timer := time.NewTimer(delay)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 // RemoveTriggerSources drops any watched source dependencies recorded for trigger under policyName.
@@ -868,25 +934,24 @@ func (wm *WatchManager) RemoveTriggerSources(policyName string, trigger *kyverno
 // exempted by a PolicyException so downstream source watchers do not copy new source revisions into
 // existing clones while the exemption remains in effect.
 func (wm *WatchManager) MarkTriggerSkipped(policyName string, trigger *kyverno.ResourceSpec) {
-	wm.MarkTriggerSkippedWithTokenAndExpiry(policyName, trigger, 0, time.Time{}, time.Time{})
+	wm.MarkTriggerSkippedWithTokenAndExpiry(policyName, trigger, 0, time.Time{})
 }
 
 // MarkTriggerSkippedWithToken is MarkTriggerSkipped ordered by an evaluation token from
 // NextSourceEvalToken so an older concurrent skip cannot overwrite source watches committed
 // by a newer passing evaluation.
 func (wm *WatchManager) MarkTriggerSkippedWithToken(policyName string, trigger *kyverno.ResourceSpec, evalToken uint64) {
-	wm.MarkTriggerSkippedWithTokenAndExpiry(policyName, trigger, evalToken, time.Time{}, time.Time{})
+	wm.MarkTriggerSkippedWithTokenAndExpiry(policyName, trigger, evalToken, time.Time{})
 }
 
 // MarkTriggerSkippedWithTokenAndExpiry records an exception skip ordered by evalToken and, when
-// requeueAt is non-zero, schedules an expiry re-evaluation so synchronization resumes once the
-// PolicyException reaches spec.expiresAt.
+// expiresAt is non-zero, schedules an expiry re-evaluation while keeping direct source copying
+// blocked until a completed re-evaluation replaces the skip state.
 func (wm *WatchManager) MarkTriggerSkippedWithTokenAndExpiry(
 	policyName string,
 	trigger *kyverno.ResourceSpec,
 	evalToken uint64,
 	expiresAt time.Time,
-	requeueAt time.Time,
 ) {
 	if wm == nil || policyName == "" || trigger == nil || trigger.UID == "" {
 		return
@@ -918,27 +983,24 @@ func (wm *WatchManager) MarkTriggerSkippedWithTokenAndExpiry(
 		wm.skippedTriggers[policyName] = map[types.UID]skippedTriggerState{}
 	}
 	var expCancel context.CancelFunc
-	if !requeueAt.IsZero() {
+	if !expiresAt.IsZero() {
 		var expCtx context.Context
 		expCtx, expCancel = context.WithCancel(wm.ensureWatchContextLocked())
 		done := wm.registerInflightLocked()
 		triggerCopy := *trigger
 		expectedSeq := evalToken
+		now := wm.now()
 		go func() {
 			defer wm.finishInflight(done)
 			defer expCancel()
-			delay := time.Until(requeueAt)
+			delay := expiresAt.Sub(now)
 			if delay <= 0 {
 				delay = 0
 			} else {
 				delay += time.Millisecond
 			}
-			timer := time.NewTimer(delay)
-			select {
-			case <-expCtx.Done():
-				timer.Stop()
+			if !wm.waitUntilExpiry(expCtx, delay) {
 				return
-			case <-timer.C:
 			}
 			var requeueFn RequeueTriggerFunc
 			wm.lock.Lock()
@@ -947,9 +1009,8 @@ func (wm *WatchManager) MarkTriggerSkippedWithTokenAndExpiry(
 				wm.lock.Unlock()
 				return
 			}
-			if !cur.expiresAt.IsZero() && time.Now().After(cur.expiresAt) {
-				wm.clearTriggerSkippedLocked(policyName, triggerCopy.UID)
-			}
+			// Keep cur in skippedTriggers (in expiredPendingReeval state) so any source updates
+			// arriving before ProcessUR finishes stay blocked from direct copying and remain retryable.
 			requeueFn = wm.requeueTriggers
 			wm.lock.Unlock()
 			wm.dispatchRequeueWithOp(requeueFn, "", map[string][]kyverno.ResourceSpec{
@@ -965,21 +1026,22 @@ func (wm *WatchManager) MarkTriggerSkippedWithTokenAndExpiry(
 	}
 }
 
-func (wm *WatchManager) checkTriggerSkippedLocked(policyName string, triggerUID types.UID) (stillSkipped bool, justExpired bool) {
+func (wm *WatchManager) checkTriggerSkippedLocked(policyName string, triggerUID types.UID) (activeSkip bool, expiredPendingReeval bool) {
 	state, skipped := wm.skippedTriggers[policyName][triggerUID]
 	if !skipped {
 		return false, false
 	}
-	if !state.expiresAt.IsZero() && time.Now().After(state.expiresAt) {
-		wm.clearTriggerSkippedLocked(policyName, triggerUID)
+	if !state.expiresAt.IsZero() && wm.now().After(state.expiresAt) {
+		// Retain the expired marker until a completed evaluation replaces it, keeping direct
+		// source copying blocked and forcing trigger requeues on intervening source updates.
 		return false, true
 	}
 	return true, false
 }
 
 func (wm *WatchManager) isTriggerSkippedLocked(policyName string, triggerUID types.UID) bool {
-	stillSkipped, _ := wm.checkTriggerSkippedLocked(policyName, triggerUID)
-	return stillSkipped
+	activeSkip, _ := wm.checkTriggerSkippedLocked(policyName, triggerUID)
+	return activeSkip
 }
 
 // RequeuePolicyTriggers schedules background re-evaluation for all known triggers of policyName
