@@ -2,6 +2,7 @@ package aggregate
 
 import (
 	"context"
+	"sort"
 	"sync"
 	"time"
 
@@ -653,6 +654,13 @@ func (c *controller) findOwnedEphemeralReports(ctx context.Context, namespace, n
 	if err != nil {
 		return nil, err
 	}
+	// ByIndex returns items in cache iteration order, which is not stable. Two ephemeral reports
+	// for the same resource and policy can tie on timestamp, and MergeReports keeps whichever
+	// result it sees first, so order the candidates by name to keep the merged result
+	// deterministic across reconciles.
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].(metav1.Object).GetName() < items[j].(metav1.Object).GetName()
+	})
 	results := make([]reportsv1.ReportInterface, 0, len(items))
 	for _, item := range items {
 		meta := item.(metav1.Object)

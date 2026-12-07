@@ -3,6 +3,7 @@ package aggregate
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -10,11 +11,13 @@ import (
 	reportsv1 "github.com/kyverno/kyverno/api/reports/v1"
 	versionedfake "github.com/kyverno/kyverno/pkg/client/clientset/versioned/fake"
 	reportutils "github.com/kyverno/kyverno/pkg/utils/report"
+	openreportsv1alpha1 "github.com/openreports/reports-api/apis/openreports.io/v1alpha1"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	metafake "k8s.io/client-go/metadata/fake"
 	metadatainformers "k8s.io/client-go/metadata/metadatainformer"
 	k8stesting "k8s.io/client-go/testing"
@@ -133,5 +136,76 @@ func TestFindOwnedEphemeralReports_GetError(t *testing.T) {
 	require.Len(t, client.Actions(), 3)
 	for _, action := range client.Actions() {
 		require.Equal(t, "get", action.GetVerb(), "reconciliation must not write or delete reports after a GET error")
+	}
+}
+
+type fixedOrderIndexer struct {
+	cache.Indexer
+	items []any
+}
+
+func (i fixedOrderIndexer) ByIndex(_, _ string) ([]any, error) {
+	return slices.Clone(i.items), nil
+}
+
+// TestFindOwnedEphemeralReports_TiedTimestamps proves candidate ordering is deterministic.
+// Two ephemeral reports for the same resource and policy can carry the same timestamp, and
+// mergeReports keeps whichever candidate it sees first, so the order produced here decides the
+// merged result. Without sorting, ByIndex returns cache-iteration order and the same inputs
+// could produce either result.
+func TestFindOwnedEphemeralReports_TiedTimestamps(t *testing.T) {
+	t.Parallel()
+	for _, namespace := range []string{"default", ""} {
+		t.Run(namespace+"/reports", func(t *testing.T) {
+			t.Parallel()
+			newMeta := func(name string) metav1.ObjectMeta {
+				return metav1.ObjectMeta{
+					Name: name, Namespace: namespace, UID: types.UID(name),
+					Labels:          map[string]string{reportutils.LabelResourceUid: "resource"},
+					OwnerReferences: []metav1.OwnerReference{{UID: "resource"}},
+				}
+			}
+			newReport := func(meta metav1.ObjectMeta, result openreportsv1alpha1.Result) runtime.Object {
+				spec := reportsv1.EphemeralReportSpec{
+					Results: []openreportsv1alpha1.ReportResult{{
+						Policy:    "pol",
+						Source:    reportutils.SourceValidatingPolicy,
+						Result:    result,
+						Timestamp: metav1.Timestamp{Seconds: 100},
+					}},
+				}
+				if namespace == "" {
+					return &reportsv1.ClusterEphemeralReport{ObjectMeta: meta, Spec: spec}
+				}
+				return &reportsv1.EphemeralReport{ObjectMeta: meta, Spec: spec}
+			}
+			alpha := newMeta("alpha")
+			beta := newMeta("beta")
+			client := versionedfake.NewSimpleClientset(
+				newReport(beta, openreportsv1alpha1.Result("fail")),
+				newReport(alpha, openreportsv1alpha1.Result("pass")),
+			)
+			indexer := fixedOrderIndexer{
+				items: []any{
+					&metav1.PartialObjectMetadata{ObjectMeta: beta},
+					&metav1.PartialObjectMetadata{ObjectMeta: alpha},
+				},
+			}
+			c := &controller{client: client, ephrIndexer: indexer, cephrIndexer: indexer}
+
+			reports, err := c.findOwnedEphemeralReports(context.Background(), namespace, "resource")
+			require.NoError(t, err)
+			require.Len(t, reports, 2)
+			require.Equal(t, "alpha", reports[0].GetName(), "candidates must be ordered by name")
+			require.Equal(t, "beta", reports[1].GetName())
+
+			merged := map[string]openreportsv1alpha1.ReportResult{}
+			MergeReports(Maps{Vpol: sets.New("pol")}, merged, types.UID("resource"), reports...)
+			require.Len(t, merged, 1)
+			for _, result := range merged {
+				require.Equal(t, openreportsv1alpha1.Result("pass"), result.Result,
+					"with tied timestamps the first candidate by name must win")
+			}
+		})
 	}
 }
