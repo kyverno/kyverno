@@ -1534,6 +1534,7 @@ func TestAutogenUnconvertibleMutationStaysInExtractionMode(t *testing.T) {
 	})
 	t.Run("unconvertible mutation on bare built-in falls back to extraction", func(t *testing.T) {
 		policy := newMutatingPolicyForController([]string{"deployments"}, []admissionregistrationv1alpha1.Mutation{{ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `variables.podPatch`}}})
+		policy.Spec.AuditAnnotations = []admissionregistrationv1.AuditAnnotation{{Key: "containers", ValueExpression: "string(object.spec.containers.size())"}}
 		inputCopy := policy.DeepCopy()
 		result, err := Autogen(policy)
 		require.NoError(t, err)
@@ -1542,6 +1543,9 @@ func TestAutogenUnconvertibleMutationStaysInExtractionMode(t *testing.T) {
 		generated := result[ExtractionReplacementsRef]
 		require.Len(t, generated.Spec.Mutations, 1)
 		assert.Equal(t, `variables.podPatch`, generated.Spec.Mutations[0].ApplyConfiguration.Expression)
+		// the rewritten copy is discarded, so the audit annotation keeps its Pod-shaped expression
+		require.Len(t, generated.Spec.AuditAnnotations, 1)
+		assert.Equal(t, "string(object.spec.containers.size())", generated.Spec.AuditAnnotations[0].ValueExpression)
 		assert.Equal(t, inputCopy, policy, "input policy must be unchanged")
 	})
 	t.Run("unconvertible mutation on remapped explicit form falls back to extraction", func(t *testing.T) {
