@@ -260,7 +260,8 @@ type WatchManager struct {
 	pendingGenerates map[string]*pendingGenerate
 	// inflightWatchers tracks live watcher/retry goroutines so StopWatchers waits
 	// for in-flight callbacks to finish before returning.
-	inflightWatchers map[chan struct{}]struct{}
+	inflightWatchers    map[chan struct{}]struct{}
+	onStopWatchersDrain func(int)
 
 	watchCtx     context.Context //nolint:containedctx // cancelled on StopWatchers/Shutdown to abort in-flight watch/list I/O
 	watchCancel  context.CancelFunc
@@ -1763,9 +1764,13 @@ func (wm *WatchManager) StopWatchers() {
 		wm.cloneDeleteRetrying = false
 		wm.refCount = map[schema.GroupVersionResource]int{}
 		wm.unmappedAcknowledged = map[string]map[types.UID]Resource{}
+		drainHook := wm.onStopWatchersDrain
 		wm.lock.Unlock()
 		if len(dones) == 0 {
 			return
+		}
+		if drainHook != nil {
+			drainHook(len(dones))
 		}
 		for _, done := range dones {
 			<-done

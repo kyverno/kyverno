@@ -326,6 +326,13 @@ func TestHasExceptions_NoRecompilation(t *testing.T) {
 			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "clone-pol", Kind: "GeneratingPolicy"}},
 		},
 	}
+	nsPolex := &policiesv1beta1.PolicyException{
+		ObjectMeta: v1.ObjectMeta{Name: "exempt-ns-clone", Namespace: "tenant-a"},
+		Spec: policiesv1beta1.PolicyExceptionSpec{
+			Namespaces: []string{"tenant-a"},
+			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "ns-clone-pol", Kind: "NamespacedGeneratingPolicy"}},
+		},
+	}
 	polErr := errors.New("policy lister unavailable")
 	polexErr := errors.New("exception lister unavailable")
 
@@ -344,6 +351,14 @@ func TestHasExceptions_NoRecompilation(t *testing.T) {
 			gpolLister:  &fakeGpolLister{policy: gpol},
 			ngpolLister: &fakeNgpolLister{},
 			polexLister: &fakePolexLister{exceptions: []*policiesv1beta1.PolicyException{polex}},
+			want:        true,
+		},
+		{
+			name:        "namespaced policy with matching exception",
+			key:         "tenant-a/ns-clone-pol",
+			gpolLister:  &fakeGpolLister{policy: gpol},
+			ngpolLister: &fakeNgpolLister{policies: map[string]*policiesv1beta1.NamespacedGeneratingPolicy{"tenant-a/ns-clone-pol": ngpol}},
+			polexLister: &fakePolexLister{exceptions: []*policiesv1beta1.PolicyException{nsPolex}},
 			want:        true,
 		},
 		{
