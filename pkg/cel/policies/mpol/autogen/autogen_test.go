@@ -1593,3 +1593,18 @@ func TestConvertPodToTemplateExpression_StringLiteralsWithBraces(t *testing.T) {
 		})
 	}
 }
+
+func TestAutogenRewritesAuditAnnotations(t *testing.T) {
+	policy := newMutatingPolicyForController([]string{"deployments", "cronjobs"}, []admissionregistrationv1alpha1.Mutation{{ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{
+		Expression: `Object{metadata: Object.metadata{labels: {"checked": "true"}}}`,
+	}}})
+	policy.Spec.AuditAnnotations = []admissionregistrationv1.AuditAnnotation{{Key: "containers", ValueExpression: "string(object.spec.containers.size())"}}
+	inputCopy := policy.DeepCopy()
+	result, err := Autogen(policy)
+	require.NoError(t, err)
+	assert.Equal(t, inputCopy, policy, "input policy must be unchanged")
+	require.Contains(t, result, autogen.AutogenDefaults)
+	require.Contains(t, result, autogen.AutogenCronjobs)
+	assert.Equal(t, "string(object.spec.template.spec.containers.size())", result[autogen.AutogenDefaults].Spec.AuditAnnotations[0].ValueExpression)
+	assert.Equal(t, "string(object.spec.jobTemplate.spec.template.spec.containers.size())", result[autogen.AutogenCronjobs].Spec.AuditAnnotations[0].ValueExpression)
+}
