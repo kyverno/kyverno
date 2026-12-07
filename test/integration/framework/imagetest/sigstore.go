@@ -87,7 +87,7 @@ func isNilPredicate(predicate any) bool {
 	}
 	v := reflect.ValueOf(predicate)
 	switch v.Kind() {
-	case reflect.Map, reflect.Pointer, reflect.Slice:
+	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice:
 		return v.IsNil()
 	default:
 		return false

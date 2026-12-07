@@ -143,7 +143,11 @@ func TestVirtualSigstore_TrustedRootAndSigning(t *testing.T) {
 	})
 
 	t.Run("sign keyless attestation bundle with custom and nil predicate", func(t *testing.T) {
-		var typedNilMap map[string]any
+		var (
+			typedNilMap  map[string]any
+			typedNilFunc func()
+			typedNilChan chan struct{}
+		)
 		tests := []struct {
 			name          string
 			predicateType string
@@ -166,16 +170,32 @@ func TestVirtualSigstore_TrustedRootAndSigning(t *testing.T) {
 				wantPredicate: map[string]any{},
 			},
 			{
-				name:          "typed nil predicate falls back to empty object",
+				name:          "typed nil map predicate falls back to empty object",
 				predicateType: "",
 				predicate:     typedNilMap,
 				wantType:      DefaultPredicateType,
 				wantPredicate: map[string]any{},
 			},
 			{
+				name:          "typed nil func predicate falls back to empty object",
+				predicateType: "",
+				predicate:     typedNilFunc,
+				wantType:      DefaultPredicateType,
+				wantPredicate: map[string]any{},
+			},
+			{
+				name:          "typed nil chan predicate falls back to empty object",
+				predicateType: "",
+				predicate:     typedNilChan,
+				wantType:      DefaultPredicateType,
+				wantPredicate: map[string]any{},
+			},
+			{
 				name:          "struct predicate",
 				predicateType: "https://example.com/struct/v1",
-				predicate:     struct{ Builder string `json:"builder"` }{Builder: "kyverno"},
+				predicate: struct {
+					Builder string `json:"builder"`
+				}{Builder: "kyverno"},
 				wantType:      "https://example.com/struct/v1",
 				wantPredicate: map[string]any{"builder": "kyverno"},
 			},
