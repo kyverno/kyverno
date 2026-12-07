@@ -44,3 +44,50 @@ spec:
           containers:
           - name: web
             image: nginx
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web-pod
+  namespace: other
+spec:
+  containers:
+  - name: web
+    image: nginx
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: other
+spec:
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+      - name: web
+        image: nginx
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: web-cron
+  namespace: other
+spec:
+  schedule: "*/5 * * * *"
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            app: web
+        spec:
+          restartPolicy: Never
+          containers:
+          - name: web
+            image: nginx

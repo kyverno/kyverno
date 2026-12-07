@@ -28,3 +28,21 @@ results:
   resources:
   - default/web-pod
   result: pass
+- isMutatingPolicy: true
+  kind: CronJob
+  policy: label-container-count-bound-namespace
+  resources:
+  - other/web-cron
+  result: skip
+- isMutatingPolicy: true
+  kind: Deployment
+  policy: label-container-count-bound-namespace
+  resources:
+  - other/web
+  result: skip
+- isMutatingPolicy: true
+  kind: Pod
+  policy: label-container-count-bound-namespace
+  resources:
+  - other/web-pod
+  result: skip
