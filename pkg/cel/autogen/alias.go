@@ -85,7 +85,8 @@ func bindsObjectToWorkloadReads(e ast.Expr) (ast.Expr, bool) {
 		return nil, false
 	}
 	name := c.AccuVar()
-	// the field access made on each operand, by operand ID
+	// the field access made on each operand, by operand ID. Every use of name is its
+	// own node with its own ID, so each use is checked on its own.
 	accesses := map[int64]ast.Expr{}
 	var uses []int64
 	shadowed := false
