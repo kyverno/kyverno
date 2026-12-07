@@ -697,7 +697,6 @@ spec:` + evaluation + `
 }
 
 func TestLoad_MutatingAdmissionPolicyVersions(t *testing.T) {
-	t.Parallel()
 	const manifest = `
 apiVersion: admissionregistration.k8s.io/%[1]s
 kind: MutatingAdmissionPolicy
@@ -727,7 +726,6 @@ spec:
 `
 	for _, version := range []string{"v1alpha1", "v1beta1", "v1"} {
 		t.Run(version, func(t *testing.T) {
-			t.Parallel()
 			path := filepath.Join(t.TempDir(), "map.yaml")
 			require.NoError(t, os.WriteFile(path, []byte(fmt.Sprintf(manifest, version)), 0o600))
 
@@ -742,7 +740,6 @@ spec:
 }
 
 func TestLoad_MutatingAdmissionPolicyV1UnknownField(t *testing.T) {
-	t.Parallel()
 	path := filepath.Join(t.TempDir(), "map.yaml")
 	require.NoError(t, os.WriteFile(path, []byte(`
 apiVersion: admissionregistration.k8s.io/v1
