@@ -78,3 +78,45 @@ func TestReadsAliasedObject(t *testing.T) {
 		})
 	}
 }
+
+func TestReadsAliasedObjectMutating(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		expression string
+		want       bool
+	}{
+		{name: "bound_namespace", expression: `cel.bind(p, object, p.metadata.namespace == "default")`, want: false},
+		{name: "bound_name_and_kind", expression: `cel.bind(p, object, p.metadata.name != "" && p.kind == "Pod")`, want: false},
+		{name: "bound_optional_namespace", expression: `cel.bind(p, object, p.?metadata.?namespace.orValue("") == "default")`, want: false},
+		{name: "bound_request_object_namespace", expression: `cel.bind(p, request.object, p.metadata.namespace == "default")`, want: false},
+		{name: "bound_namespace_with_direct_spec", expression: `cel.bind(p, object, p.metadata.namespace == "default" && object.spec.containers.size() > 0)`, want: false},
+		{name: "bound_spec", expression: "cel.bind(p, object, p.spec.hostNetwork)", want: true},
+		{name: "bound_spec_then_namespace", expression: `cel.bind(p, object, p.spec.containers.size() > 0 && p.metadata.namespace == "default")`, want: true},
+		{name: "bound_namespace_then_spec", expression: `cel.bind(p, object, p.metadata.namespace == "default" && p.spec.containers.size() > 0)`, want: true},
+		{name: "bound_namespace_then_labels", expression: `cel.bind(p, object, p.metadata.namespace == "default" && "app" in p.metadata.labels)`, want: true},
+		{name: "bound_labels", expression: `cel.bind(p, object, "app" in p.metadata.labels)`, want: true},
+		{name: "bound_annotations", expression: `cel.bind(p, object, p.metadata.?annotations.hasValue())`, want: true},
+		{name: "bound_whole_metadata", expression: "cel.bind(p, object, size(p.metadata) > 0)", want: true},
+		{name: "bound_has_metadata", expression: "cel.bind(p, object, has(p.metadata))", want: true},
+		{name: "bound_value", expression: "cel.bind(p, object, p == null)", want: true},
+		{name: "bound_namespace_then_value", expression: `cel.bind(p, object, p.metadata.namespace == "default" && dyn(p).spec.hostNetwork)`, want: true},
+		{name: "bound_name_shadowed", expression: `cel.bind(p, object, cel.bind(p, {"spec": {}}, has(p.spec)))`, want: true},
+		{name: "dyn_object_namespace", expression: `dyn(object).metadata.namespace == "default"`, want: false},
+		{name: "dyn_request_object_name", expression: `dyn(request.object).metadata.name != ""`, want: false},
+		{name: "bound_dyn_object_namespace", expression: `cel.bind(p, dyn(object), p.metadata.namespace == "default")`, want: false},
+		{name: "dyn_of_binding_namespace", expression: `cel.bind(p, object, dyn(p).metadata.namespace == "default")`, want: false},
+		{name: "dyn_object_spec", expression: "dyn(object).spec.hostNetwork", want: true},
+		{name: "dyn_object_labels", expression: `"app" in dyn(object).metadata.labels`, want: true},
+		{name: "dyn_object_namespace_then_spec", expression: `dyn(object).metadata.namespace == "default" && dyn(object).spec.hostNetwork`, want: true},
+		{name: "dyn_object_value", expression: "dyn(object) == null", want: true},
+		{name: "bound_dyn_object_spec", expression: "cel.bind(p, dyn(object), p.spec.hostNetwork)", want: true},
+		{name: "direct_read", expression: "object.spec.hostNetwork", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, ReadsAliasedObjectMutating(tt.expression), tt.expression)
+		})
+	}
+}

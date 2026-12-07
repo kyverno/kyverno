@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	policieskyvernoio "github.com/kyverno/api/api/policies.kyverno.io"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/cel/autogen"
 	"github.com/stretchr/testify/assert"
@@ -1632,4 +1633,98 @@ func TestAutogenAuditAnnotationReadsSplitVariable(t *testing.T) {
 	assert.Contains(t, generated.Variables[0].Expression, "object.spec.template.spec.containers")
 	assert.NotContains(t, generated.Variables[0].Expression, "object.spec.containers")
 	assert.Equal(t, "string(variables.meta.labels.containers)", generated.AuditAnnotations[0].ValueExpression)
+}
+
+func TestAutogenAliasedObjectFallsBackToExtraction(t *testing.T) {
+	labelCount := func(read string) []admissionregistrationv1alpha1.Mutation {
+		return []admissionregistrationv1alpha1.Mutation{{ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{
+			Expression: `Object{metadata: Object.metadata{labels: {"containers": string(` + read + `)}}}`,
+		}}}
+	}
+	tests := []struct {
+		name             string
+		variables        []admissionregistrationv1.Variable
+		matchConditions  []admissionregistrationv1.MatchCondition
+		auditAnnotations []admissionregistrationv1.AuditAnnotation
+		mutations        []admissionregistrationv1alpha1.Mutation
+		jsonMode         bool
+		aliased          bool
+	}{{
+		name:      "variable bound to object",
+		variables: []admissionregistrationv1.Variable{{Name: "pod", Expression: "object"}},
+		mutations: labelCount("variables.pod.spec.containers.size()"),
+		aliased:   true,
+	}, {
+		name:      "cel.bind of object",
+		mutations: labelCount("cel.bind(p, object, p.spec.containers.size())"),
+		aliased:   true,
+	}, {
+		name: "aliased read in a JSONPatch",
+		mutations: []admissionregistrationv1alpha1.Mutation{{JSONPatch: &admissionregistrationv1alpha1.JSONPatch{
+			Expression: `[JSONPatch{op: "add", path: "/metadata/labels/containers", value: string(dyn(object).spec.containers.size())}]`,
+		}}},
+		aliased: true,
+	}, {
+		name:            "aliased read in a match condition",
+		matchConditions: []admissionregistrationv1.MatchCondition{{Name: "has-containers", Expression: "cel.bind(p, object, p.spec.containers.size() > 0)"}},
+		mutations:       labelCount("object.spec.containers.size()"),
+		aliased:         true,
+	}, {
+		name:             "aliased read in an audit annotation",
+		auditAnnotations: []admissionregistrationv1.AuditAnnotation{{Key: "containers", ValueExpression: "cel.bind(p, object, string(p.spec.containers.size()))"}},
+		mutations:        labelCount("object.spec.containers.size()"),
+		aliased:          true,
+	}, {
+		name:      "JSON mode keeps the rewrite",
+		variables: []admissionregistrationv1.Variable{{Name: "pod", Expression: "object"}},
+		mutations: labelCount("variables.pod.spec.containers.size()"),
+		jsonMode:  true,
+	}, {
+		name:      "direct read keeps the rewrite",
+		mutations: labelCount("object.spec.containers.size()"),
+	}, {
+		name:            "cel.bind reading only the namespace keeps the rewrite",
+		matchConditions: []admissionregistrationv1.MatchCondition{{Name: "default-namespace", Expression: `cel.bind(p, object, p.metadata.namespace == "default")`}},
+		mutations:       labelCount("object.spec.containers.size()"),
+	}, {
+		name:            "dyn(object) reading only the namespace keeps the rewrite",
+		matchConditions: []admissionregistrationv1.MatchCondition{{Name: "default-namespace", Expression: `dyn(object).metadata.namespace == "default"`}},
+		mutations:       labelCount("object.spec.containers.size()"),
+	}, {
+		name:            "cel.bind reading the namespace and the spec falls back to extraction",
+		matchConditions: []admissionregistrationv1.MatchCondition{{Name: "default-with-containers", Expression: `cel.bind(p, object, p.spec.containers.size() > 0 && p.metadata.namespace == "default")`}},
+		mutations:       labelCount("object.spec.containers.size()"),
+		aliased:         true,
+	}, {
+		name:            "cel.bind reading the labels falls back to extraction",
+		matchConditions: []admissionregistrationv1.MatchCondition{{Name: "has-app", Expression: `cel.bind(p, object, "app" in p.metadata.labels)`}},
+		mutations:       labelCount("object.spec.containers.size()"),
+		aliased:         true,
+	}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			policy := newMutatingPolicyForController([]string{"deployments", "cronjobs"}, tt.mutations)
+			policy.Spec.Variables = tt.variables
+			policy.Spec.MatchConditions = tt.matchConditions
+			policy.Spec.AuditAnnotations = tt.auditAnnotations
+			if tt.jsonMode {
+				policy.Spec.EvaluationConfiguration = &policiesv1beta1.MutatingPolicyEvaluationConfiguration{Mode: policieskyvernoio.EvaluationModeJSON}
+			}
+			inputCopy := policy.DeepCopy()
+			result, err := Autogen(policy)
+			require.NoError(t, err)
+			assert.Equal(t, inputCopy, policy, "input policy must be unchanged")
+			if !tt.aliased {
+				assert.Contains(t, result, autogen.AutogenDefaults)
+				assert.NotContains(t, result, ExtractionReplacementsRef)
+				return
+			}
+			require.Contains(t, result, ExtractionReplacementsRef, "got refs %v", sets.List(sets.KeySet(result)))
+			assert.NotContains(t, result, autogen.AutogenDefaults)
+			assert.NotContains(t, result, autogen.AutogenCronjobs)
+			generated := result[ExtractionReplacementsRef]
+			assert.Len(t, generated.Targets, 2)
+			assert.Equal(t, inputCopy.Spec.Mutations, generated.Spec.Mutations, "extraction mode keeps the expressions as written")
+		})
+	}
 }

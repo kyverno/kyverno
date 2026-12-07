@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	policieskyvernoio "github.com/kyverno/api/api/policies.kyverno.io"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/cel/autogen"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
@@ -50,6 +51,9 @@ func Autogen(policy policiesv1beta1.MutatingPolicyLike) (map[string]policiesv1be
 }
 
 func generateRuleForControllers(spec *policiesv1beta1.MutatingPolicySpec, configs sets.Set[string]) (map[string]policiesv1beta1.MutatingPolicyAutogen, error) {
+	// The rewrite cannot follow an aliased object to the pod template, so the
+	// generated rule would read Pod paths on the workload and fail.
+	aliased := readsAliasedObject(spec)
 	mapping := map[string][]policiesv1beta1.Target{}
 	specs := map[string]*policiesv1beta1.MutatingPolicySpec{}
 	for name := range configs {
@@ -63,7 +67,11 @@ func generateRuleForControllers(spec *policiesv1beta1.MutatingPolicySpec, config
 		remapped := autogen.ConfigsMap[name] == nil
 		generated := spec.DeepCopy()
 		if config.ReplacementsRef != autogen.ExtractionReplacementsRef {
-			if reason, ok := convertPodToTemplate(generated, config.ReplacementsRef, remapped); !ok {
+			reason, ok := "the policy reads object through an alias the pod template rewrite cannot follow", !aliased
+			if ok {
+				reason, ok = convertPodToTemplate(generated, config.ReplacementsRef, remapped)
+			}
+			if !ok {
 				// Not every mutation can be rewritten to the pod template
 				// safely, and convertPodToTemplate rewrites variables and match
 				// conditions in place before it reaches the mutation it cannot
@@ -118,6 +126,34 @@ func generateRuleForControllers(spec *policiesv1beta1.MutatingPolicySpec, config
 		}
 	}
 	return rules, nil
+}
+
+// readsAliasedObject reports whether an expression of spec reaches object in a way the pod
+// template rewrite cannot follow, such as a variable bound to object or cel.bind(p, object, ...).
+// A JSON payload has no admission request to extract from, so JSON mode policies keep the rewrite.
+func readsAliasedObject(spec *policiesv1beta1.MutatingPolicySpec) bool {
+	if spec.EvaluationMode() == policieskyvernoio.EvaluationModeJSON {
+		return false
+	}
+	expressions := make([]string, 0, len(spec.MatchConditions)+len(spec.Variables)+len(spec.Mutations)+len(spec.AuditAnnotations))
+	for _, c := range spec.MatchConditions {
+		expressions = append(expressions, c.Expression)
+	}
+	for _, v := range spec.Variables {
+		expressions = append(expressions, v.Expression)
+	}
+	for _, m := range spec.Mutations {
+		if m.ApplyConfiguration != nil {
+			expressions = append(expressions, m.ApplyConfiguration.Expression)
+		}
+		if m.JSONPatch != nil {
+			expressions = append(expressions, m.JSONPatch.Expression)
+		}
+	}
+	for _, a := range spec.AuditAnnotations {
+		expressions = append(expressions, a.ValueExpression)
+	}
+	return slices.ContainsFunc(expressions, autogen.ReadsAliasedObjectMutating)
 }
 
 // convertPodToTemplate rewrites a spec's expressions from their pod-shaped form
