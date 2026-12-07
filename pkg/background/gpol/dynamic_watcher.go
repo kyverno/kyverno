@@ -118,8 +118,10 @@ type pendingCloneDeleteKey struct {
 }
 
 type skippedTriggerState struct {
-	trigger kyverno.ResourceSpec
-	seq     uint64
+	trigger   kyverno.ResourceSpec
+	seq       uint64
+	expiresAt time.Time
+	cancel    context.CancelFunc
 }
 
 func sourceObservedUID(src libs.WatchedSource, uid types.UID) bool {
@@ -133,6 +135,18 @@ func sourceObservedUID(src libs.WatchedSource, uid types.UID) bool {
 	return inList
 }
 
+func entryObservedSourceUID(entry triggerWatchedSources, gvr schema.GroupVersionResource, uid types.UID) bool {
+	if uid == "" {
+		return false
+	}
+	for _, src := range entry.sources {
+		if src.GVR == gvr && sourceObservedUID(src, uid) {
+			return true
+		}
+	}
+	return false
+}
+
 func matchesWatchedSource(src libs.WatchedSource, gvr schema.GroupVersionResource, obj *unstructured.Unstructured) bool {
 	if obj == nil {
 		return false
@@ -141,6 +155,9 @@ func matchesWatchedSource(src libs.WatchedSource, gvr schema.GroupVersionResourc
 }
 
 func matchesSourceMeta(src libs.WatchedSource, gvr schema.GroupVersionResource, namespace, name string, objLabels map[string]string) bool {
+	if objLabels[kyverno.LabelAppManagedBy] == kyverno.ValueKyvernoApp {
+		return false
+	}
 	if src.GVR != gvr {
 		return false
 	}
@@ -240,8 +257,9 @@ type WatchManager struct {
 	// (policyKey, triggerUID) so evaluations started before removal cannot resurrect watches.
 	triggerRemovedSeq map[string]map[types.UID]uint64
 	// requeueTriggers enqueues triggers when a watched source appears or changes label-selector membership.
-	requeueTriggers     RequeueTriggerFunc
-	policyHasExceptions func(policyKey string) bool
+	requeueTriggers       RequeueTriggerFunc
+	policyHasExceptions   func(policyKey string) bool
+	policyExceptionsCheck func(policyKey string) (bool, error)
 	// pendingSourceRequeues holds unsubmitted trigger requeues awaiting backoff retry per policyKey.
 	pendingSourceRequeues map[string][]pendingSourceRequeue
 	requeueRetrying       map[string]bool
@@ -320,17 +338,46 @@ func (wm *WatchManager) SetPolicyHasExceptionsFunc(fn func(policyKey string) boo
 	wm.lock.Lock()
 	defer wm.lock.Unlock()
 	wm.policyHasExceptions = fn
+	if fn == nil {
+		wm.policyExceptionsCheck = nil
+	} else {
+		wm.policyExceptionsCheck = func(policyKey string) (bool, error) {
+			return fn(policyKey), nil
+		}
+	}
 }
 
-func (wm *WatchManager) ensurePolicyHasExceptionsFunc(fn func(policyKey string) bool) {
+func (wm *WatchManager) SetPolicyExceptionsCheckFunc(fn func(policyKey string) (bool, error)) {
+	if wm == nil {
+		return
+	}
+	wm.lock.Lock()
+	defer wm.lock.Unlock()
+	wm.policyExceptionsCheck = fn
+}
+
+func (wm *WatchManager) ensurePolicyExceptionsCheckFunc(fn func(policyKey string) (bool, error)) {
 	if wm == nil || fn == nil {
 		return
 	}
 	wm.lock.Lock()
-	if wm.policyHasExceptions == nil {
-		wm.policyHasExceptions = fn
+	if wm.policyExceptionsCheck == nil && wm.policyHasExceptions == nil {
+		wm.policyExceptionsCheck = fn
 	}
 	wm.lock.Unlock()
+}
+
+func (wm *WatchManager) checkPolicyExceptionsLocked(policyKey string) (bool, error) {
+	if wm == nil || policyKey == "" {
+		return false, nil
+	}
+	if wm.policyExceptionsCheck != nil {
+		return wm.policyExceptionsCheck(policyKey)
+	}
+	if wm.policyHasExceptions != nil {
+		return wm.policyHasExceptions(policyKey), nil
+	}
+	return false, nil
 }
 
 func (wm *WatchManager) hasPolicyExceptions(policyKey string) bool {
@@ -338,9 +385,14 @@ func (wm *WatchManager) hasPolicyExceptions(policyKey string) bool {
 		return false
 	}
 	wm.lock.Lock()
-	fn := wm.policyHasExceptions
+	checkFn := wm.policyExceptionsCheck
+	legacyFn := wm.policyHasExceptions
 	wm.lock.Unlock()
-	return fn != nil && fn(policyKey)
+	if checkFn != nil {
+		has, err := checkFn(policyKey)
+		return err != nil || has
+	}
+	return legacyFn != nil && legacyFn(policyKey)
 }
 
 // pendingGenerate is an open generate window for one policy/trigger pair.
@@ -816,13 +868,26 @@ func (wm *WatchManager) RemoveTriggerSources(policyName string, trigger *kyverno
 // exempted by a PolicyException so downstream source watchers do not copy new source revisions into
 // existing clones while the exemption remains in effect.
 func (wm *WatchManager) MarkTriggerSkipped(policyName string, trigger *kyverno.ResourceSpec) {
-	wm.MarkTriggerSkippedWithToken(policyName, trigger, 0)
+	wm.MarkTriggerSkippedWithTokenAndExpiry(policyName, trigger, 0, time.Time{}, time.Time{})
 }
 
 // MarkTriggerSkippedWithToken is MarkTriggerSkipped ordered by an evaluation token from
 // NextSourceEvalToken so an older concurrent skip cannot overwrite source watches committed
 // by a newer passing evaluation.
 func (wm *WatchManager) MarkTriggerSkippedWithToken(policyName string, trigger *kyverno.ResourceSpec, evalToken uint64) {
+	wm.MarkTriggerSkippedWithTokenAndExpiry(policyName, trigger, evalToken, time.Time{}, time.Time{})
+}
+
+// MarkTriggerSkippedWithTokenAndExpiry records an exception skip ordered by evalToken and, when
+// requeueAt is non-zero, schedules an expiry re-evaluation so synchronization resumes once the
+// PolicyException reaches spec.expiresAt.
+func (wm *WatchManager) MarkTriggerSkippedWithTokenAndExpiry(
+	policyName string,
+	trigger *kyverno.ResourceSpec,
+	evalToken uint64,
+	expiresAt time.Time,
+	requeueAt time.Time,
+) {
 	if wm == nil || policyName == "" || trigger == nil || trigger.UID == "" {
 		return
 	}
@@ -845,21 +910,76 @@ func (wm *WatchManager) MarkTriggerSkippedWithToken(policyName string, trigger *
 	}
 	wm.recordTriggerRemovedSeqLocked(policyName, trigger.UID, evalToken)
 	wm.deleteTriggerSourcesEntryLocked(policyName, trigger.UID)
+	wm.clearTriggerSkippedLocked(policyName, trigger.UID)
 	if wm.skippedTriggers == nil {
 		wm.skippedTriggers = map[string]map[types.UID]skippedTriggerState{}
 	}
 	if wm.skippedTriggers[policyName] == nil {
 		wm.skippedTriggers[policyName] = map[types.UID]skippedTriggerState{}
 	}
+	var expCancel context.CancelFunc
+	if !requeueAt.IsZero() {
+		var expCtx context.Context
+		expCtx, expCancel = context.WithCancel(wm.ensureWatchContextLocked())
+		done := wm.registerInflightLocked()
+		triggerCopy := *trigger
+		expectedSeq := evalToken
+		go func() {
+			defer wm.finishInflight(done)
+			defer expCancel()
+			delay := time.Until(requeueAt)
+			if delay <= 0 {
+				delay = 0
+			} else {
+				delay += time.Millisecond
+			}
+			timer := time.NewTimer(delay)
+			select {
+			case <-expCtx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			var requeueFn RequeueTriggerFunc
+			wm.lock.Lock()
+			cur, ok := wm.skippedTriggers[policyName][triggerCopy.UID]
+			if wm.shuttingDown || !ok || cur.seq != expectedSeq {
+				wm.lock.Unlock()
+				return
+			}
+			if !cur.expiresAt.IsZero() && time.Now().After(cur.expiresAt) {
+				wm.clearTriggerSkippedLocked(policyName, triggerCopy.UID)
+			}
+			requeueFn = wm.requeueTriggers
+			wm.lock.Unlock()
+			wm.dispatchRequeueWithOp(requeueFn, "", map[string][]kyverno.ResourceSpec{
+				policyName: {triggerCopy},
+			})
+		}()
+	}
 	wm.skippedTriggers[policyName][trigger.UID] = skippedTriggerState{
-		trigger: *trigger,
-		seq:     evalToken,
+		trigger:   *trigger,
+		seq:       evalToken,
+		expiresAt: expiresAt,
+		cancel:    expCancel,
 	}
 }
 
+func (wm *WatchManager) checkTriggerSkippedLocked(policyName string, triggerUID types.UID) (stillSkipped bool, justExpired bool) {
+	state, skipped := wm.skippedTriggers[policyName][triggerUID]
+	if !skipped {
+		return false, false
+	}
+	if !state.expiresAt.IsZero() && time.Now().After(state.expiresAt) {
+		wm.clearTriggerSkippedLocked(policyName, triggerUID)
+		return false, true
+	}
+	return true, false
+}
+
 func (wm *WatchManager) isTriggerSkippedLocked(policyName string, triggerUID types.UID) bool {
-	_, skipped := wm.skippedTriggers[policyName][triggerUID]
-	return skipped
+	stillSkipped, _ := wm.checkTriggerSkippedLocked(policyName, triggerUID)
+	return stillSkipped
 }
 
 // RequeuePolicyTriggers schedules background re-evaluation for all known triggers of policyName
@@ -909,6 +1029,9 @@ func (wm *WatchManager) RequeuePolicyTriggers(policyName string) int {
 
 func (wm *WatchManager) clearTriggerSkippedLocked(policyName string, triggerUID types.UID) {
 	if byTrigger, ok := wm.skippedTriggers[policyName]; ok {
+		if prev, exists := byTrigger[triggerUID]; exists && prev.cancel != nil {
+			prev.cancel()
+		}
 		delete(byTrigger, triggerUID)
 		if len(byTrigger) == 0 {
 			delete(wm.skippedTriggers, policyName)
@@ -1702,6 +1825,11 @@ func (wm *WatchManager) removeWatchersForPolicyLocked(policyName string, deleteD
 		logger.V(4).Info("no watchers found for policy")
 	}
 	wm.removeTriggerSourcesLocked(policyName, nil)
+	for _, st := range wm.skippedTriggers[policyName] {
+		if st.cancel != nil {
+			st.cancel()
+		}
+	}
 	delete(wm.skippedTriggers, policyName)
 	delete(wm.pendingSourceRequeues, policyName)
 	for k := range wm.pendingCloneDeletes {
@@ -2220,13 +2348,20 @@ func (wm *WatchManager) handledByDownstreamFastPathLocked(
 }
 
 func (wm *WatchManager) handleSourceUpdate(sw *sourceWatcher, key sourceWatchKey, obj *unstructured.Unstructured) {
-	if obj == nil || obj.GetLabels()[kyverno.LabelAppManagedBy] == kyverno.ValueKyvernoApp {
+	if obj == nil {
 		return
 	}
 	uid := obj.GetUID()
+	isManaged := obj.GetLabels()[kyverno.LabelAppManagedBy] == kyverno.ValueKyvernoApp
 	sw.mu.Lock()
 	prevObj, hadPrev := sw.lastObjects[uid]
-	if uid != "" {
+	if isManaged {
+		if !hadPrev {
+			sw.mu.Unlock()
+			return
+		}
+		delete(sw.lastObjects, uid)
+	} else if uid != "" {
 		sw.lastObjects[uid] = snapshotSourceObj(obj)
 	}
 	sw.mu.Unlock()
@@ -2625,10 +2760,11 @@ func (wm *WatchManager) startCloneDeleteRetryWorkerLocked() {
 }
 
 func (wm *WatchManager) handleSourceDelete(sw *sourceWatcher, key sourceWatchKey, obj *unstructured.Unstructured) {
-	if obj == nil || obj.GetLabels()[kyverno.LabelAppManagedBy] == kyverno.ValueKyvernoApp {
+	if obj == nil {
 		return
 	}
 	uid := obj.GetUID()
+	isManaged := obj.GetLabels()[kyverno.LabelAppManagedBy] == kyverno.ValueKyvernoApp
 	var (
 		prevObj sourceObjState
 		hadPrev bool
@@ -2638,6 +2774,9 @@ func (wm *WatchManager) handleSourceDelete(sw *sourceWatcher, key sourceWatchKey
 		prevObj, hadPrev = sw.lastObjects[uid]
 		delete(sw.lastObjects, uid)
 		sw.mu.Unlock()
+	}
+	if isManaged && !hadPrev && uid == "" {
+		return
 	}
 
 	type matchedTarget struct {
@@ -2914,7 +3053,11 @@ func (wm *WatchManager) authorizeDirectCloneUpdateLocked(
 	gvr schema.GroupVersionResource,
 	obj *unstructured.Unstructured,
 ) (allow bool, needsRequeue bool) {
-	if !entry.complete || !entry.allowDirectClone || (wm.policyHasExceptions != nil && wm.policyHasExceptions(policyKey)) {
+	hasEx, exErr := wm.checkPolicyExceptionsLocked(policyKey)
+	if exErr != nil {
+		return false, true
+	}
+	if !entry.complete || !entry.allowDirectClone || hasEx {
 		// Do not authorize a direct copy when evaluation was incomplete, PolicyExceptions apply,
 		// or policy matching/expressions can depend on source content beyond pure cloning.
 		return false, !wm.hasLiveSourceWatchLocked(gvr, obj.GetNamespace())
@@ -2931,7 +3074,7 @@ func (wm *WatchManager) authorizeDirectCloneUpdateLocked(
 	}
 	if len(observed) == 1 {
 		if !matchesWatchedSource(observed[0], gvr, obj) {
-			return false, false
+			return false, !wm.hasLiveSourceWatchLocked(gvr, obj.GetNamespace())
 		}
 		if observed[0].Name != "" {
 			for _, src := range entry.sources {
@@ -3062,23 +3205,43 @@ func (wm *WatchManager) handleUpdateFromWatcher(expectedWatcher *watcher, obj *u
 					dPolicyKey = cached.Labels[common.GeneratePolicyLabel]
 				}
 				dTriggerUID := types.UID(cached.Labels[common.GenerateTriggerUIDLabel])
-				if obj.GetLabels()[kyverno.LabelAppManagedBy] != kyverno.ValueKyvernoApp {
-					if wm.isTriggerSkippedLocked(dPolicyKey, dTriggerUID) || (wm.policyHasExceptions != nil && wm.policyHasExceptions(dPolicyKey)) {
-						if entry, tracked := wm.watchedSources[dPolicyKey][dTriggerUID]; tracked && !wm.hasLiveSourceWatchLocked(gvr, obj.GetNamespace()) {
+				stillSkipped, justExpired := wm.checkTriggerSkippedLocked(dPolicyKey, dTriggerUID)
+				if justExpired {
+					requeueCachedTarget(cached)
+					continue
+				}
+				if stillSkipped {
+					if entry, tracked := wm.watchedSources[dPolicyKey][dTriggerUID]; tracked && !wm.hasLiveSourceWatchLocked(gvr, obj.GetNamespace()) {
+						requeueFn = wm.requeueTriggers
+						appendUniqueTrigger(&fallbackRequeue, dPolicyKey, entry.trigger)
+					}
+					continue
+				}
+				hasEx, exErr := wm.checkPolicyExceptionsLocked(dPolicyKey)
+				if exErr != nil {
+					requeueCachedTarget(cached)
+					continue
+				}
+				if hasEx {
+					if entry, tracked := wm.watchedSources[dPolicyKey][dTriggerUID]; tracked {
+						if !wm.hasLiveSourceWatchLocked(gvr, obj.GetNamespace()) {
+							requeueFn = wm.requeueTriggers
+							appendUniqueTrigger(&fallbackRequeue, dPolicyKey, entry.trigger)
+						}
+					} else {
+						requeueCachedTarget(cached)
+					}
+					continue
+				}
+				if entry, tracked := wm.watchedSources[dPolicyKey][dTriggerUID]; tracked &&
+					(obj.GetLabels()[kyverno.LabelAppManagedBy] != kyverno.ValueKyvernoApp || entryObservedSourceUID(entry, gvr, uid)) {
+					allow, needsRequeue := wm.authorizeDirectCloneUpdateLocked(dPolicyKey, entry, gvr, obj)
+					if !allow {
+						if needsRequeue {
 							requeueFn = wm.requeueTriggers
 							appendUniqueTrigger(&fallbackRequeue, dPolicyKey, entry.trigger)
 						}
 						continue
-					}
-					if entry, tracked := wm.watchedSources[dPolicyKey][dTriggerUID]; tracked {
-						allow, needsRequeue := wm.authorizeDirectCloneUpdateLocked(dPolicyKey, entry, gvr, obj)
-						if !allow {
-							if needsRequeue {
-								requeueFn = wm.requeueTriggers
-								appendUniqueTrigger(&fallbackRequeue, dPolicyKey, entry.trigger)
-							}
-							continue
-						}
 					}
 				}
 				// update the downstream resources with the source information. Copy the source for

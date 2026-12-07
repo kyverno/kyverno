@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/go-logr/logr"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
@@ -107,15 +108,20 @@ func (c *CELGenerateController) bindWatchManagerCallbacks() {
 		return
 	}
 	if checker, ok := c.provider.(exceptionPresenceProvider); ok {
-		c.watchManager.ensurePolicyHasExceptionsFunc(func(policyKey string) bool {
-			has, err := checker.HasExceptions(policyKey)
-			return err != nil || has
-		})
+		c.watchManager.ensurePolicyExceptionsCheckFunc(checker.HasExceptions)
 		return
 	}
-	c.watchManager.ensurePolicyHasExceptionsFunc(func(policyKey string) bool {
+	c.watchManager.ensurePolicyExceptionsCheckFunc(func(policyKey string) (bool, error) {
 		p, err := c.provider.Get(context.Background(), policyKey)
-		return err != nil || len(p.Exceptions) > 0
+		if err != nil {
+			return false, err
+		}
+		for _, ex := range p.Exceptions {
+			if ex != nil && !ex.IsExpired() {
+				return true, nil
+			}
+		}
+		return false, nil
 	})
 }
 
@@ -203,7 +209,6 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 		var (
 			preferredOp             admissionv1.Operation
 			op                      admissionv1.Operation
-			syntheticLacksOldObject bool
 			syntheticAmbiguousMatch bool
 		)
 		exRefOldObject, exRefRequest := exceptionsRefOldObjectOrRequest(policy.Exceptions)
@@ -217,11 +222,12 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 		if admissionRequest == nil {
 			preferredOp = ur.Spec.Context.AdmissionRequestInfo.Operation
 			var opAllowed bool
-			op, opAllowed = selectBackgroundOperation(matchConstraints, triggerGVR, trigger.GetName(), preferredOp)
-			canMatchUpdate := matchConstraints == nil || matchAllowsOperation(matchConstraints, triggerGVR, trigger.GetName(), admissionv1.Update)
+			op, opAllowed = selectBackgroundOperation(matchConstraints, triggerGVR, trigger.GetNamespace(), trigger.GetName(), preferredOp)
+			canMatchUpdate := matchConstraints == nil || matchAllowsOperation(matchConstraints, triggerGVR, trigger.GetNamespace(), trigger.GetName(), admissionv1.Update)
+			canMatchConnect := matchConstraints == nil || matchAllowsOperation(matchConstraints, triggerGVR, trigger.GetNamespace(), trigger.GetName(), admissionv1.Connect)
+			canMatchNonCreate := canMatchUpdate || canMatchConnect
 			syncActive := ur.Spec.RuleContext[i].Synchronize || isSync
-			syntheticLacksOldObject = op == admissionv1.Update || (canMatchUpdate && preferredOp == "" && syncActive)
-			syntheticAmbiguousMatch = (syntheticLacksOldObject && matchCondsRefOldObject) ||
+			syntheticAmbiguousMatch = ((syntheticOpLacksOldObject(op) || (canMatchNonCreate && syncActive)) && matchCondsRefOldObject) ||
 				(syncActive && matchCondsRefRequest)
 			needsOldObjectSkip := (op == admissionv1.Update && (genNeedsOldObject || auditNeedsOldObject)) ||
 				(canMatchUpdate && preferredOp == "" && ur.Spec.RuleContext[i].Synchronize && genNeedsOldObject)
@@ -285,7 +291,7 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 		skippedIdx, hasSkipped := skippedMatchCond()
 		for _, res := range gpolResponse.Policies {
 			if res.Result == nil {
-				if syntheticAmbiguousMatch && !c.isSyntheticNonMatchAuthoritative(ctx, evalPolicy, triggerGVR, trigger, preferredOp, op, syntheticLacksOldObject, matchCondsRefRequest, skippedIdx, hasSkipped, request) {
+				if syntheticAmbiguousMatch && !c.isSyntheticNonMatchAuthoritative(ctx, evalPolicy, triggerGVR, trigger, preferredOp, op, matchCondsRefOldObject, matchCondsRefRequest, skippedIdx, hasSkipped, request) {
 					if isSync {
 						if syncErr := c.watchManager.AddSourceWatchersWithToken(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger, trackedSources, sourceToken); syncErr != nil {
 							logger.Error(syncErr, "failed to sync source watchers after non-authoritative synthetic non-match", "gpol", ur.Spec.GetPolicyKey())
@@ -326,7 +332,8 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 			engineResponse = engineResponse.WithPolicy(engineapi.NewGeneratingPolicyFromLike(res.Policy))
 			if res.Result.Status() == engineapi.RuleStatusSkip || len(res.Result.Exceptions()) > 0 {
 				if isSync {
-					c.watchManager.MarkTriggerSkippedWithToken(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger, sourceToken)
+					expiresAt, requeueAt := matchedExceptionsExpiryWindow(res.Result.Exceptions())
+					c.watchManager.MarkTriggerSkippedWithTokenAndExpiry(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger, sourceToken, expiresAt, requeueAt)
 				}
 				generatedResources = append(generatedResources, verifiedSpecs...)
 				c.eventGen.Add(event.NewPolicyExceptionEvents(engineResponse, *res.Result, event.GeneratePolicyController)...)
@@ -1692,19 +1699,50 @@ func celTokensNeedOldObject(toks []celToken, rejectFalseFallback bool) bool {
 	return true
 }
 
+func matchedExceptionsExpiryWindow(exceptions []engineapi.GenericException) (expiresAt, requeueAt time.Time) {
+	if len(exceptions) == 0 {
+		return time.Time{}, time.Time{}
+	}
+	allHaveExpiry := true
+	var minExpiry, maxExpiry time.Time
+	for _, gex := range exceptions {
+		if gex == nil {
+			continue
+		}
+		celEx := gex.AsCELException()
+		if celEx == nil || celEx.Spec.ExpiresAt == nil {
+			allHaveExpiry = false
+			continue
+		}
+		t := celEx.Spec.ExpiresAt.Time
+		if minExpiry.IsZero() || t.Before(minExpiry) {
+			minExpiry = t
+		}
+		if maxExpiry.IsZero() || t.After(maxExpiry) {
+			maxExpiry = t
+		}
+	}
+	if allHaveExpiry {
+		expiresAt = maxExpiry
+	}
+	return expiresAt, minExpiry
+}
+
 func backgroundOperationForTrigger(
 	match *admissionregistrationv1.MatchResources,
 	gvr schema.GroupVersionResource,
+	resourceNamespace string,
 	resourceName string,
 	preferred admissionv1.Operation,
 ) admissionv1.Operation {
-	op, _ := selectBackgroundOperation(match, gvr, resourceName, preferred)
+	op, _ := selectBackgroundOperation(match, gvr, resourceNamespace, resourceName, preferred)
 	return op
 }
 
 func selectBackgroundOperation(
 	match *admissionregistrationv1.MatchResources,
 	gvr schema.GroupVersionResource,
+	resourceNamespace string,
 	resourceName string,
 	preferred admissionv1.Operation,
 ) (admissionv1.Operation, bool) {
@@ -1725,7 +1763,7 @@ func selectBackgroundOperation(
 		candidates = ordered
 	}
 	for _, cand := range candidates {
-		if matchAllowsOperation(match, gvr, resourceName, cand) {
+		if matchAllowsOperation(match, gvr, resourceNamespace, resourceName, cand) {
 			return cand, true
 		}
 	}
@@ -1735,13 +1773,14 @@ func selectBackgroundOperation(
 func matchAllowsOperation(
 	match *admissionregistrationv1.MatchResources,
 	gvr schema.GroupVersionResource,
+	resourceNamespace string,
 	resourceName string,
 	op admissionv1.Operation,
 ) bool {
 	opType := admissionregistrationv1.OperationType(op)
 	included := len(match.ResourceRules) == 0
 	for _, r := range match.ResourceRules {
-		if namedRuleMatches(r, gvr, resourceName, opType) {
+		if namedRuleMatches(r, gvr, resourceNamespace, resourceName, opType) {
 			included = true
 			break
 		}
@@ -1750,7 +1789,7 @@ func matchAllowsOperation(
 		return false
 	}
 	for _, ex := range match.ExcludeResourceRules {
-		if namedRuleMatches(ex, gvr, resourceName, opType) {
+		if namedRuleMatches(ex, gvr, resourceNamespace, resourceName, opType) {
 			return false
 		}
 	}
@@ -1760,9 +1799,13 @@ func matchAllowsOperation(
 func namedRuleMatches(
 	rule admissionregistrationv1.NamedRuleWithOperations,
 	gvr schema.GroupVersionResource,
+	resourceNamespace string,
 	resourceName string,
 	op admissionregistrationv1.OperationType,
 ) bool {
+	if !ruleMatchesScope(rule.Scope, resourceNamespace) {
+		return false
+	}
 	if len(rule.ResourceNames) > 0 && (resourceName == "" || !slices.Contains(rule.ResourceNames, resourceName)) {
 		return false
 	}
@@ -1778,6 +1821,20 @@ func namedRuleMatches(
 		}
 	}
 	return false
+}
+
+func ruleMatchesScope(scope *admissionregistrationv1.ScopeType, resourceNamespace string) bool {
+	if scope == nil || *scope == "" || *scope == admissionregistrationv1.AllScopes {
+		return true
+	}
+	switch *scope {
+	case admissionregistrationv1.NamespacedScope:
+		return resourceNamespace != ""
+	case admissionregistrationv1.ClusterScope:
+		return resourceNamespace == ""
+	default:
+		return false
+	}
 }
 
 func constraintsWithSyntheticOperations(constraints *admissionregistrationv1.MatchResources) *admissionregistrationv1.MatchResources {
@@ -1951,12 +2008,73 @@ func (n *noExternalIOContext) Clone() libs.Context {
 	return n
 }
 
+func syntheticOpLacksOldObject(op admissionv1.Operation) bool {
+	return op != admissionv1.Create
+}
+
+func isSyntheticPopulatedRequestField(field string) bool {
+	switch field {
+	case "operation", "kind", "resource", "subResource",
+		"requestKind", "requestResource", "requestSubResource",
+		"name", "namespace", "object", "dryRun", "oldObject":
+		return true
+	default:
+		return false
+	}
+}
+
+func celExprReferencesAbsentSyntheticRequestField(expr string) bool {
+	toks := scanCELTokens(expr)
+	for i, tok := range toks {
+		if !tok.isIdent || tok.val != "request" || isCELFieldSelectorIdent(toks, i) {
+			continue
+		}
+		left := i - 1
+		if left >= 0 && !toks[left].isIdent && toks[left].val == "." {
+			left--
+		}
+		right := i + 1
+		for left >= 0 && right < len(toks) &&
+			!toks[left].isIdent && toks[left].val == "(" &&
+			!toks[right].isIdent && toks[right].val == ")" {
+			if left > 0 && toks[left-1].isIdent && toks[left-1].val != "in" {
+				break
+			}
+			left--
+			right++
+		}
+		field := ""
+		if right < len(toks) && !toks[right].isIdent && toks[right].val == "." {
+			next := right + 1
+			if next < len(toks) && !toks[next].isIdent && toks[next].val == "?" {
+				next++
+			}
+			if next < len(toks) && toks[next].isIdent {
+				field = toks[next].val
+			}
+		} else if right < len(toks) && !toks[right].isIdent && toks[right].val == "[" {
+			next := right + 1
+			if next < len(toks) && !toks[next].isIdent && toks[next].val == "?" {
+				next++
+			}
+			if next+1 < len(toks) && isCELStringLiteralToken(toks[next]) && !toks[next+1].isIdent && toks[next+1].val == "]" {
+				field = strings.Trim(toks[next].val, "\"'`")
+			}
+		}
+		if !isSyntheticPopulatedRequestField(field) {
+			return true
+		}
+	}
+	return false
+}
+
 // isSyntheticNonMatchAuthoritative checks whether a trigger rejected during a synthetic
-// evaluation (without oldObject history or without an authoritative trigger admission operation)
-// would also be rejected by matchConstraints or side-effect-free, history-independent
-// matchConditions across every candidate operation the policy permits. When it returns false,
-// the non-match may be an artifact of missing history or synthetic/source-event operation
-// selection, so existing synchronized downstreams must be preserved.
+// evaluation (without oldObject history, admission userInfo, or an authoritative trigger
+// admission operation) would also be rejected by matchConstraints or side-effect-free,
+// history- and identity-independent matchConditions across every candidate operation the
+// policy permits. When it returns false, the non-match may be an artifact of missing
+// history/identity or synthetic/source-event operation selection, so existing synchronized
+// downstreams must be preserved.
 func (c *CELGenerateController) isSyntheticNonMatchAuthoritative(
 	ctx context.Context,
 	policy gpolengine.Policy,
@@ -1964,7 +2082,7 @@ func (c *CELGenerateController) isSyntheticNonMatchAuthoritative(
 	trigger *unstructured.Unstructured,
 	preferredOp admissionv1.Operation,
 	selectedOp admissionv1.Operation,
-	syntheticLacksOldObject bool,
+	matchCondsRefOldObject bool,
 	matchCondsRefRequest bool,
 	skippedIdx int,
 	hasSkipped bool,
@@ -1979,10 +2097,12 @@ func (c *CELGenerateController) isSyntheticNonMatchAuthoritative(
 		return false
 	}
 	var (
-		fullExRefsOld   bool
-		fullExRefsReq   bool
-		scopedExRefsOld bool
-		scopedExRefsReq bool
+		fullExRefsOld       bool
+		fullExRefsReq       bool
+		fullExRefsAbsentReq bool
+		scopedExRefsOld     bool
+		scopedExRefsReq     bool
+		scopedExRefsAbsent  bool
 	)
 	for _, ex := range policy.Exceptions {
 		if ex == nil {
@@ -2000,6 +2120,13 @@ func (c *CELGenerateController) isSyntheticNonMatchAuthoritative(
 					scopedExRefsOld = true
 				}
 			}
+			if celExprReferencesAbsentSyntheticRequestField(mc.Expression) {
+				if isFullEx {
+					fullExRefsAbsentReq = true
+				} else {
+					scopedExRefsAbsent = true
+				}
+			}
 			if celExprHasRootIdent(mc.Expression, "request") {
 				if isFullEx {
 					fullExRefsReq = true
@@ -2009,30 +2136,33 @@ func (c *CELGenerateController) isSyntheticNonMatchAuthoritative(
 			}
 		}
 	}
-	if syntheticLacksOldObject && fullExRefsOld {
+	if fullExRefsAbsentReq {
 		return false
 	}
+	selectedLacksOld := syntheticOpLacksOldObject(selectedOp)
 	selectedOpProvenFalse := false
-	if hasSkipped && skippedIdx >= 0 && skippedIdx < len(spec.MatchConditions) {
+	if !(selectedLacksOld && fullExRefsOld) && hasSkipped && skippedIdx >= 0 && skippedIdx < len(spec.MatchConditions) {
 		failedExpr := spec.MatchConditions[skippedIdx].Expression
 		failedReadsEx := celExprHasRootIdent(failedExpr, "exceptions")
-		failedRefsOld := syntheticLacksOldObject && (celExprReferencesOldObject(failedExpr) || (failedReadsEx && scopedExRefsOld))
-		failedRefsReq := celExprHasRootIdent(failedExpr, "request") || fullExRefsReq || (failedReadsEx && scopedExRefsReq)
-		if !failedRefsOld && !failedRefsReq {
-			return true
-		}
-		if !failedRefsOld {
+		failedRefsOld := selectedLacksOld && (celExprReferencesOldObject(failedExpr) || (failedReadsEx && scopedExRefsOld))
+		failedRefsAbsent := celExprReferencesAbsentSyntheticRequestField(failedExpr) || (failedReadsEx && scopedExRefsAbsent)
+		if !failedRefsOld && !failedRefsAbsent {
+			failedRefsReq := celExprHasRootIdent(failedExpr, "request") || fullExRefsReq || (failedReadsEx && scopedExRefsReq)
+			failedDependsOnCreateNullOld := !selectedLacksOld && (celExprReferencesOldObject(failedExpr) || fullExRefsOld || (failedReadsEx && scopedExRefsOld))
+			if !failedRefsReq && !failedDependsOnCreateNullOld {
+				return true
+			}
 			selectedOpProvenFalse = true
 		}
 	}
 	var candOps []admissionv1.Operation
-	if preferredOp == "" || matchCondsRefRequest {
+	if preferredOp == "" || matchCondsRefRequest || matchCondsRefOldObject {
 		allOps := []admissionv1.Operation{admissionv1.Create, admissionv1.Update, admissionv1.Connect}
 		if spec.MatchConstraints == nil {
 			candOps = allOps
 		} else {
 			for _, cand := range allOps {
-				if matchAllowsOperation(spec.MatchConstraints, triggerGVR, trigger.GetName(), cand) {
+				if matchAllowsOperation(spec.MatchConstraints, triggerGVR, trigger.GetNamespace(), trigger.GetName(), cand) {
 					candOps = append(candOps, cand)
 				}
 			}
@@ -2052,45 +2182,92 @@ func (c *CELGenerateController) isSyntheticNonMatchAuthoritative(
 	if len(candOps) == 0 {
 		return true
 	}
-	probeConds := make([]admissionregistrationv1.MatchCondition, 0, len(spec.MatchConditions))
-	for _, mc := range spec.MatchConditions {
-		if celExprHasUninterceptedExternalRoot(mc.Expression) {
-			continue
+	var compiledCache [2]*gpolengine.Policy
+	buildProbeForLacksOld := func(lacksOld bool) (*gpolengine.Policy, bool) {
+		cacheIdx := 0
+		if lacksOld {
+			if fullExRefsOld {
+				return nil, false
+			}
+			cacheIdx = 1
 		}
-		if syntheticLacksOldObject && (celExprReferencesOldObject(mc.Expression) || (scopedExRefsOld && celExprHasRootIdent(mc.Expression, "exceptions"))) {
-			continue
+		if cached := compiledCache[cacheIdx]; cached != nil {
+			return cached, true
 		}
-		probeConds = append(probeConds, mc)
-	}
-	probeSpec := *spec
-	probeSpec.MatchConstraints = constraintsWithSyntheticOperations(spec.MatchConstraints)
-	probeSpec.MatchConditions = probeConds
-	probeSpec.Variables = nil
-	probeSpec.Generation = nil
-	probeSpec.AuditAnnotations = nil
-	var probePol policiesv1beta1.GeneratingPolicyLike
-	if pol.GetNamespace() == "" {
-		probePol = &policiesv1beta1.GeneratingPolicy{
-			ObjectMeta: metav1.ObjectMeta{Name: pol.GetName()},
-			Spec:       probeSpec,
+		probeConds := make([]admissionregistrationv1.MatchCondition, 0, len(spec.MatchConditions))
+		for _, mc := range spec.MatchConditions {
+			if celExprHasUninterceptedExternalRoot(mc.Expression) {
+				continue
+			}
+			if celExprReferencesAbsentSyntheticRequestField(mc.Expression) {
+				continue
+			}
+			readsEx := celExprHasRootIdent(mc.Expression, "exceptions")
+			if readsEx && scopedExRefsAbsent {
+				continue
+			}
+			if lacksOld && (celExprReferencesOldObject(mc.Expression) || (readsEx && scopedExRefsOld)) {
+				continue
+			}
+			probeConds = append(probeConds, mc)
 		}
-	} else {
-		probePol = &policiesv1beta1.NamespacedGeneratingPolicy{
-			ObjectMeta: metav1.ObjectMeta{Name: pol.GetName(), Namespace: pol.GetNamespace()},
-			Spec:       probeSpec,
+		probeExceptions := make([]*policiesv1beta1.PolicyException, 0, len(policy.Exceptions))
+		for _, ex := range policy.Exceptions {
+			if ex == nil {
+				continue
+			}
+			isScoped := len(ex.Spec.Images) > 0 || len(ex.Spec.AllowedValues) > 0
+			if isScoped {
+				dropScoped := false
+				for _, mc := range ex.Spec.MatchConditions {
+					if celExprReferencesAbsentSyntheticRequestField(mc.Expression) ||
+						(lacksOld && celExprReferencesOldObject(mc.Expression)) {
+						dropScoped = true
+						break
+					}
+				}
+				if dropScoped {
+					continue
+				}
+			}
+			probeExceptions = append(probeExceptions, ex)
 		}
-	}
-	compiled, errs := gpolcompiler.NewCompiler().Compile(probePol, policy.Exceptions)
-	if len(errs) > 0 {
-		return false
-	}
-	probeEnginePol := gpolengine.Policy{
-		Policy:         probePol,
-		CompiledPolicy: compiled,
-		Exceptions:     policy.Exceptions,
+		probeSpec := *spec
+		probeSpec.MatchConstraints = constraintsWithSyntheticOperations(spec.MatchConstraints)
+		probeSpec.MatchConditions = probeConds
+		probeSpec.Variables = nil
+		probeSpec.Generation = nil
+		probeSpec.AuditAnnotations = nil
+		var probePol policiesv1beta1.GeneratingPolicyLike
+		if pol.GetNamespace() == "" {
+			probePol = &policiesv1beta1.GeneratingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: pol.GetName()},
+				Spec:       probeSpec,
+			}
+		} else {
+			probePol = &policiesv1beta1.NamespacedGeneratingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: pol.GetName(), Namespace: pol.GetNamespace()},
+				Spec:       probeSpec,
+			}
+		}
+		compiled, errs := gpolcompiler.NewCompiler().Compile(probePol, probeExceptions)
+		if len(errs) > 0 {
+			return nil, false
+		}
+		built := &gpolengine.Policy{
+			Policy:         probePol,
+			CompiledPolicy: compiled,
+			Exceptions:     probeExceptions,
+		}
+		compiledCache[cacheIdx] = built
+		return built, true
 	}
 	probeCtx := &noExternalIOContext{}
 	for _, candOp := range candOps {
+		probeEnginePol, ok := buildProbeForLacksOld(syntheticOpLacksOldObject(candOp))
+		if !ok {
+			return false
+		}
 		var probeReq celengine.EngineRequest
 		if candOp == selectedOp {
 			probeReq = request
@@ -2111,7 +2288,7 @@ func (c *CELGenerateController) isSyntheticNonMatchAuthoritative(
 				nil,
 			)
 		}
-		resp, err := c.engine.Handle(ctx, probeReq, probeEnginePol, false)
+		resp, err := c.engine.Handle(ctx, probeReq, *probeEnginePol, false)
 		if err != nil || len(resp.Policies) != 1 || resp.Policies[0].Result != nil {
 			return false
 		}

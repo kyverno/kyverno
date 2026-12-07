@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -2917,9 +2918,21 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 			releaseStartup()
 			t.Fatal("timed out waiting for watch startup LIST")
 		}
-		wmWF.lock.Lock()
-		wfEntryDuringList := wmWF.watchedSources[listFailPol.Name][revNS.GetUID()]
-		wmWF.lock.Unlock()
+		snapCh := make(chan triggerWatchedSources, 1)
+		go func() {
+			wmWF.lock.Lock()
+			entry := wmWF.watchedSources[listFailPol.Name][revNS.GetUID()]
+			wmWF.lock.Unlock()
+			snapCh <- entry
+		}()
+		var wfEntryDuringList triggerWatchedSources
+		select {
+		case wfEntryDuringList = <-snapCh:
+		case <-time.After(5 * time.Second):
+			releaseStartup()
+			<-wfDone
+			t.Fatal("timed out acquiring WatchManager.lock while watch startup LIST was paused")
+		}
 		assert.False(t, wfEntryDuringList.allowDirectClone, "allowDirectClone must already be false while watch startup LIST is paused")
 		assert.Len(t, wfEntryDuringList.sources, 1, "prior watched source dependencies must remain registered during watch startup LIST")
 		releaseStartup()
@@ -3609,11 +3622,31 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 		}
 
 		// Verify rules that omit Operations (Operations: nil) are selected and evaluated end-to-end on synthetic background URs,
-		// while still honoring ExcludeResourceRules with omitted Operations and rejecting DELETE-only rules!
+		// while honoring rule.Scope (Cluster vs Namespaced) on ExcludeResourceRules and rejecting DELETE-only rules!
 		nsGVR := schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}
+		cmTestGVR := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
+		mixedScopeMatch := &admissionregistrationv1.MatchResources{
+			ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+				RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+					Rule: admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"*"}},
+				},
+			}},
+			ExcludeResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+				RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+					Rule: admissionregistrationv1.Rule{
+						APIGroups:   []string{""},
+						APIVersions: []string{"v1"},
+						Resources:   []string{"*"},
+						Scope:       ptr.To(admissionregistrationv1.ClusterScope),
+					},
+				},
+			}},
+		}
 		for _, tc := range []struct {
 			name      string
 			match     *admissionregistrationv1.MatchResources
+			gvr       schema.GroupVersionResource
+			resNS     string
 			resName   string
 			preferred admissionv1.Operation
 			wantOp    admissionv1.Operation
@@ -3628,6 +3661,8 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 						},
 					}},
 				},
+				gvr:       nsGVR,
+				resNS:     "",
 				resName:   "included-ns",
 				preferred: "",
 				wantOp:    admissionv1.Create,
@@ -3648,10 +3683,32 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 						ResourceNames: []string{"excluded-ns"},
 					}},
 				},
+				gvr:       nsGVR,
+				resNS:     "",
 				resName:   "excluded-ns",
 				preferred: admissionv1.Update,
 				wantOp:    "",
 				wantAllow: false,
+			},
+			{
+				name:      "Cluster-scoped ExcludeResourceRule with omitted Operations excludes cluster resource",
+				match:     mixedScopeMatch,
+				gvr:       nsGVR,
+				resNS:     "",
+				resName:   "cluster-ns",
+				preferred: "",
+				wantOp:    "",
+				wantAllow: false,
+			},
+			{
+				name:      "Cluster-scoped ExcludeResourceRule with omitted Operations does NOT exclude namespaced ConfigMap",
+				match:     mixedScopeMatch,
+				gvr:       cmTestGVR,
+				resNS:     "tenant-a",
+				resName:   "app-cm",
+				preferred: "",
+				wantOp:    admissionv1.Create,
+				wantAllow: true,
 			},
 			{
 				name: "DELETE-only Operations remains disallowed for synthetic background evaluation",
@@ -3663,13 +3720,15 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 						},
 					}},
 				},
+				gvr:       nsGVR,
+				resNS:     "",
 				resName:   "included-ns",
 				preferred: "",
 				wantOp:    "",
 				wantAllow: false,
 			},
 		} {
-			gotOp, gotAllow := selectBackgroundOperation(tc.match, nsGVR, tc.resName, tc.preferred)
+			gotOp, gotAllow := selectBackgroundOperation(tc.match, tc.gvr, tc.resNS, tc.resName, tc.preferred)
 			assert.Equal(t, tc.wantAllow, gotAllow, tc.name)
 			assert.Equal(t, tc.wantOp, gotOp, tc.name)
 		}
@@ -3726,6 +3785,482 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 		require.NotNil(t, incClone)
 		_, err = clientNoOps.GetResource(context.Background(), "v1", "Secret", "no-ops-exc-ns", "no-ops-sec")
 		assert.True(t, apierrors.IsNotFound(err), "ExcludeResourceRules omitting operations must exclude trigger on synthetic evaluation")
+
+		// Verify a clone created by an identified UPDATE (request.userInfo.username == "alice") survives a source requeue
+		// (which carries no admission UserInfo) while its approval remains valid, and is deleted once approval is revoked!
+		aliceOldNS := makeUnstructured("1", "", "v1", "Namespace", "alice-id-ns", "", "uid-alice-id-ns", map[string]string{"rev": "1"})
+		aliceNewNS := makeUnstructured("2", "", "v1", "Namespace", "alice-id-ns", "", "uid-alice-id-ns", map[string]string{"rev": "2"})
+		aliceGateCM := makeUnstructured("1", "", "v1", "ConfigMap", "alice-gate-cm", "alice-gate-ns", "uid-alice-gate-cm", nil)
+		require.NoError(t, unstructured.SetNestedField(aliceGateCM.Object, "yes", "data", "approved"))
+		aliceSrc := makeUnstructured("3", "", "v1", "Secret", "alice-sec", "alice-src-ns", "uid-alice-src", nil)
+		require.NoError(t, unstructured.SetNestedField(aliceSrc.Object, "djE=", "data", "k"))
+		alicePol := &policiesv1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "userinfo-identity-sync-pol"},
+			Spec: policiesv1beta1.GeneratingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+					SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+				},
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+							Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
+						},
+					}},
+				},
+				MatchConditions: []admissionregistrationv1.MatchCondition{
+					{
+						Name:       "approval-gate",
+						Expression: `resource.Get("v1", "configmaps", "alice-gate-ns", "alice-gate-cm").data.approved == "yes"`,
+					},
+					{
+						Name:       "identified-updater",
+						Expression: `request.operation == 'UPDATE' && has(request.userInfo.username) && request.userInfo.username == "alice"`,
+					},
+				},
+				Variables: []admissionregistrationv1.Variable{
+					{Name: "nsName", Expression: "object.metadata.name"},
+					{Name: "source", Expression: `resource.Get("v1", "secrets", "alice-src-ns", "alice-sec")`},
+				},
+				Generation: []policiesv1beta1.Generation{
+					{Expression: `generator.Apply(variables.nsName, [variables.source])`},
+				},
+			},
+		}
+		ctrlAlice, wmAlice, clientAlice, _ := newHarness(t, alicePol, aliceNewNS, aliceGateCM, aliceSrc)
+		rawAliceOld, err := aliceOldNS.MarshalJSON()
+		require.NoError(t, err)
+		rawAliceNew, err := aliceNewNS.MarshalJSON()
+		require.NoError(t, err)
+		require.NoError(t, ctrlAlice.ProcessUR(&kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-alice-real-update"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELGenerate,
+				Policy: alicePol.Name,
+				Context: kyvernov2.UpdateRequestSpecContext{
+					AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+						Operation: admissionv1.Update,
+						AdmissionRequest: &admissionv1.AdmissionRequest{
+							Operation: admissionv1.Update,
+							Kind:      metav1.GroupVersionKind{Version: "v1", Kind: "Namespace"},
+							Resource:  metav1.GroupVersionResource{Version: "v1", Resource: "namespaces"},
+							Name:      aliceNewNS.GetName(),
+							UserInfo:  authenticationv1.UserInfo{Username: "alice"},
+							Object:    runtime.RawExtension{Raw: rawAliceNew},
+							OldObject: runtime.RawExtension{Raw: rawAliceOld},
+						},
+					},
+				},
+				RuleContext: []kyvernov2.RuleContext{
+					{Rule: alicePol.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*aliceNewNS)},
+				},
+			},
+		}))
+		aliceClone, err := clientAlice.GetResource(context.Background(), "v1", "Secret", "alice-id-ns", "alice-sec")
+		require.NoError(t, err)
+		require.NotNil(t, aliceClone)
+
+		// Source-event synthetic UPDATE has empty UserInfo, while approval ConfigMap remains "yes" -> clone MUST survive!
+		wmAlice.SetRequeueTriggerFunc(nil)
+		statusAliceRequeue := &recordingStatusControl{}
+		ctrlAlice.statusControl = statusAliceRequeue
+		require.NoError(t, ctrlAlice.ProcessUR(&kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-alice-source-requeue"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELGenerate,
+				Policy: alicePol.Name,
+				Context: kyvernov2.UpdateRequestSpecContext{
+					AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{Operation: admissionv1.Update},
+				},
+				RuleContext: []kyvernov2.RuleContext{
+					{Rule: alicePol.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*aliceNewNS)},
+				},
+			},
+		}))
+		assert.True(t, statusAliceRequeue.isSuccess())
+		assert.False(t, statusAliceRequeue.isFailed())
+		aliceSurvived, err := clientAlice.GetResource(context.Background(), "v1", "Secret", "alice-id-ns", "alice-sec")
+		require.NoError(t, err, "clone created by identified UPDATE must survive source requeue while approval remains valid")
+		require.NotNil(t, aliceSurvived)
+
+		// Revoke approval ConfigMap -> identity-independent approval denial MUST remove the clone on synthetic UPDATE!
+		revokedAliceGate := aliceGateCM.DeepCopy()
+		revokedAliceGate.SetResourceVersion("2")
+		require.NoError(t, unstructured.SetNestedField(revokedAliceGate.Object, "no", "data", "approved"))
+		_, err = clientAlice.UpdateResource(context.Background(), "v1", "ConfigMap", "alice-gate-ns", revokedAliceGate, false)
+		require.NoError(t, err)
+		require.NoError(t, ctrlAlice.ProcessUR(&kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-alice-revoked"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELGenerate,
+				Policy: alicePol.Name,
+				Context: kyvernov2.UpdateRequestSpecContext{
+					AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{Operation: admissionv1.Update},
+				},
+				RuleContext: []kyvernov2.RuleContext{
+					{Rule: alicePol.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*aliceNewNS)},
+				},
+			},
+		}))
+		_, err = clientAlice.GetResource(context.Background(), "v1", "Secret", "alice-id-ns", "alice-sec")
+		assert.True(t, apierrors.IsNotFound(err), "revoked identity-independent approval must still delete clone")
+
+		// Verify a source watch.Added event (which queues a synthetic CREATE UR) does NOT use missing UPDATE history
+		// to delete a clone created by a real UPDATE, while still allowing a history-independent condition to clean up!
+		addHistOldNS := makeUnstructured("1", "", "v1", "Namespace", "add-hist-ns", "", "uid-add-hist-ns", map[string]string{"phase": "init", "enabled": "true"})
+		addHistNewNS := makeUnstructured("2", "", "v1", "Namespace", "add-hist-ns", "", "uid-add-hist-ns", map[string]string{"phase": "ready", "enabled": "true"})
+		addHistSrc1 := makeUnstructured("3", "", "v1", "Secret", "hist-sec-1", "add-hist-src-ns", "uid-add-hist-src-1", nil)
+		require.NoError(t, unstructured.SetNestedField(addHistSrc1.Object, "djE=", "data", "k"))
+		addHistPol := &policiesv1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "source-added-missing-update-hist-pol"},
+			Spec: policiesv1beta1.GeneratingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+					SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+				},
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+							Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
+						},
+					}},
+				},
+				MatchConditions: []admissionregistrationv1.MatchCondition{
+					{
+						Name:       "update-only",
+						Expression: `request.operation == 'UPDATE'`,
+					},
+					{
+						Name:       "phase-changed",
+						Expression: `oldObject == null ? (1 == 2) : oldObject.metadata.labels["phase"] != object.metadata.labels["phase"]`,
+					},
+					{
+						Name:       "enabled-flag",
+						Expression: `object.metadata.labels["enabled"] == "true"`,
+					},
+				},
+				Variables: []admissionregistrationv1.Variable{
+					{Name: "nsName", Expression: "object.metadata.name"},
+					{Name: "sources", Expression: `resource.List("v1", "secrets", "add-hist-src-ns").items`},
+				},
+				Generation: []policiesv1beta1.Generation{
+					{Expression: `generator.Apply(variables.nsName, variables.sources)`},
+				},
+			},
+		}
+		ctrlAddHist, wmAddHist, clientAddHist, _ := newHarness(t, addHistPol, addHistNewNS, addHistSrc1)
+		var sawAddedCreateRequeue atomic.Int32
+		wmAddHist.SetRequeueTriggerFunc(func(reqCtx context.Context, policyKey string, triggers []kyverno.ResourceSpec) ([]kyverno.ResourceSpec, error) {
+			op := SourceEventOperationFromContext(reqCtx)
+			if op == admissionv1.Create {
+				sawAddedCreateRequeue.Add(1)
+			}
+			rc := make([]kyvernov2.RuleContext, 0, len(triggers))
+			for _, tr := range triggers {
+				rc = append(rc, kyvernov2.RuleContext{Rule: policyKey, Trigger: tr, Synchronize: true})
+			}
+			ur := &kyvernov2.UpdateRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "ur-addhist-requeue"},
+				Spec: kyvernov2.UpdateRequestSpec{
+					Type:        kyvernov2.CELGenerate,
+					Policy:      policyKey,
+					RuleContext: rc,
+				},
+			}
+			if op != "" {
+				ur.Spec.Context.AdmissionRequestInfo.Operation = op
+			}
+			return nil, ctrlAddHist.ProcessUR(ur)
+		})
+		rawAddHistOld, err := addHistOldNS.MarshalJSON()
+		require.NoError(t, err)
+		rawAddHistNew, err := addHistNewNS.MarshalJSON()
+		require.NoError(t, err)
+		require.NoError(t, ctrlAddHist.ProcessUR(&kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-addhist-seed"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELGenerate,
+				Policy: addHistPol.Name,
+				Context: kyvernov2.UpdateRequestSpecContext{
+					AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+						Operation: admissionv1.Update,
+						AdmissionRequest: &admissionv1.AdmissionRequest{
+							Operation: admissionv1.Update,
+							Kind:      metav1.GroupVersionKind{Version: "v1", Kind: "Namespace"},
+							Resource:  metav1.GroupVersionResource{Version: "v1", Resource: "namespaces"},
+							Name:      addHistNewNS.GetName(),
+							Object:    runtime.RawExtension{Raw: rawAddHistNew},
+							OldObject: runtime.RawExtension{Raw: rawAddHistOld},
+						},
+					},
+				},
+				RuleContext: []kyvernov2.RuleContext{
+					{Rule: addHistPol.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*addHistNewNS)},
+				},
+			},
+		}))
+		gotHistClone, err := clientAddHist.GetResource(context.Background(), "v1", "Secret", "add-hist-ns", "hist-sec-1")
+		require.NoError(t, err)
+		require.NotNil(t, gotHistClone)
+
+		// Create a second watched source Secret -> triggers watch.Added -> handleSourceAdd -> synthetic CREATE UR!
+		addHistSrc2 := makeUnstructured("4", "", "v1", "Secret", "hist-sec-2", "add-hist-src-ns", "uid-add-hist-src-2", nil)
+		require.NoError(t, unstructured.SetNestedField(addHistSrc2.Object, "djI=", "data", "k"))
+		_, err = clientAddHist.GetDynamicInterface().Resource(secretGVR).Namespace("add-hist-src-ns").Create(context.Background(), addHistSrc2, metav1.CreateOptions{})
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			return sawAddedCreateRequeue.Load() >= 1
+		}, 5*time.Second, 20*time.Millisecond, "source Added event must dispatch synthetic CREATE requeue")
+		gotHistSurvived, err := clientAddHist.GetResource(context.Background(), "v1", "Secret", "add-hist-ns", "hist-sec-1")
+		require.NoError(t, err, "missing UPDATE history on synthetic CREATE from source Added event must preserve existing clone")
+		require.NotNil(t, gotHistSurvived)
+
+		// Control: disable history-independent enabled label, then trigger another source Added event -> clone MUST be deleted!
+		disabledAddHistNS := addHistNewNS.DeepCopy()
+		disabledAddHistNS.SetLabels(map[string]string{"phase": "ready", "enabled": "false"})
+		_, err = clientAddHist.UpdateResource(context.Background(), "v1", "Namespace", "", disabledAddHistNS, false)
+		require.NoError(t, err)
+		addHistSrc3 := makeUnstructured("5", "", "v1", "Secret", "hist-sec-3", "add-hist-src-ns", "uid-add-hist-src-3", nil)
+		_, err = clientAddHist.GetDynamicInterface().Resource(secretGVR).Namespace("add-hist-src-ns").Create(context.Background(), addHistSrc3, metav1.CreateOptions{})
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			_, gErr := clientAddHist.GetResource(context.Background(), "v1", "Secret", "add-hist-ns", "hist-sec-1")
+			return apierrors.IsNotFound(gErr)
+		}, 5*time.Second, 20*time.Millisecond, "history-independent rejection of UPDATE must delete clone on synthetic CREATE")
+
+		// Verify updating a watched source to add app.kubernetes.io/managed-by=kyverno is handled as source departure
+		// (requeuing triggers and blocking direct-clone propagation) rather than silently keeping or copying it!
+		mgdNS := makeUnstructured("1", "", "v1", "Namespace", "mgd-transition-ns", "", "uid-mgd-transition-ns", nil)
+		mgdSrc := makeUnstructured("2", "", "v1", "Secret", "mgd-sec", "mgd-src-ns", "uid-mgd-src", nil)
+		require.NoError(t, unstructured.SetNestedField(mgdSrc.Object, "djE=", "data", "k"))
+		mgdPol := &policiesv1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "managed-label-departure-pol"},
+			Spec: policiesv1beta1.GeneratingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+					SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+				},
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+							Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
+						},
+					}},
+				},
+				Variables: []admissionregistrationv1.Variable{
+					{Name: "nsName", Expression: "object.metadata.name"},
+					{Name: "items", Expression: `dyn(resource.List("v1", "secrets", "mgd-src-ns").items).filter(s, !has(s.metadata.labels) || !("app.kubernetes.io/managed-by" in s.metadata.labels))`},
+				},
+				Generation: []policiesv1beta1.Generation{
+					{Expression: `generator.Apply(variables.nsName, variables.items)`},
+				},
+			},
+		}
+		ctrlMgd, wmMgd, clientMgd, _ := newHarness(t, mgdPol, mgdNS, mgdSrc)
+		require.NoError(t, ctrlMgd.ProcessUR(&kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-mgd-seed"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELGenerate,
+				Policy: mgdPol.Name,
+				RuleContext: []kyvernov2.RuleContext{
+					{Rule: mgdPol.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*mgdNS)},
+				},
+			},
+		}))
+		mgdClone, err := clientMgd.GetResource(context.Background(), "v1", "Secret", "mgd-transition-ns", "mgd-sec")
+		require.NoError(t, err)
+		require.NotNil(t, mgdClone)
+
+		// Transition mgdSrc to managed-by=kyverno with new payload: must NOT copy djI= into clone and must requeue to remove departed clone!
+		becameManaged := mgdSrc.DeepCopy()
+		becameManaged.SetResourceVersion("3")
+		becameManaged.SetLabels(map[string]string{kyverno.LabelAppManagedBy: kyverno.ValueKyvernoApp})
+		require.NoError(t, unstructured.SetNestedField(becameManaged.Object, "djI=", "data", "k"))
+		wmMgd.handleUpdate(becameManaged, secretGVR)
+		stillV1, err := clientMgd.GetResource(context.Background(), "v1", "Secret", "mgd-transition-ns", "mgd-sec")
+		if err == nil && stillV1 != nil {
+			gotVal, _, _ := unstructured.NestedString(stillV1.Object, "data", "k")
+			assert.Equal(t, "djE=", gotVal, "downstream watcher must not copy source content once managed-by=kyverno is added")
+		}
+		_, err = clientMgd.UpdateResource(context.Background(), "v1", "Secret", "mgd-src-ns", becameManaged, false)
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			_, gErr := clientMgd.GetResource(context.Background(), "v1", "Secret", "mgd-transition-ns", "mgd-sec")
+			return apierrors.IsNotFound(gErr)
+		}, 5*time.Second, 20*time.Millisecond, "managed-by=kyverno label addition on tracked source must requeue trigger as source departure")
+
+		// Verify transient HasExceptions lookup error forces a trigger requeue in handleUpdateFromWatcher
+		// (even when a live source watch exists) rather than consuming the source update as an exemption!
+		errExNS := makeUnstructured("1", "", "v1", "Namespace", "err-ex-ns", "", "uid-err-ex-ns", nil)
+		errExSrc := makeUnstructured("2", "", "v1", "Secret", "err-ex-sec", "err-ex-src-ns", "uid-err-ex-src", nil)
+		require.NoError(t, unstructured.SetNestedField(errExSrc.Object, "djE=", "data", "k"))
+		errExPol := &policiesv1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "transient-ex-err-pol"},
+			Spec: policiesv1beta1.GeneratingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+					SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+				},
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+							Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
+						},
+					}},
+				},
+				Variables: []admissionregistrationv1.Variable{
+					{Name: "nsName", Expression: "object.metadata.name"},
+					{Name: "source", Expression: `resource.Get("v1", "secrets", "err-ex-src-ns", "err-ex-sec")`},
+				},
+				Generation: []policiesv1beta1.Generation{
+					{Expression: `generator.Apply(variables.nsName, [variables.source])`},
+				},
+			},
+		}
+		ctrlErrEx, wmErrEx, clientErrEx, _ := newHarness(t, errExPol, errExNS, errExSrc)
+		require.NoError(t, ctrlErrEx.ProcessUR(&kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-errex-seed"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELGenerate,
+				Policy: errExPol.Name,
+				RuleContext: []kyvernov2.RuleContext{
+					{Rule: errExPol.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*errExNS)},
+				},
+			},
+		}))
+		var failExCheck atomic.Bool
+		failExCheck.Store(true)
+		wmErrEx.SetPolicyExceptionsCheckFunc(func(string) (bool, error) {
+			if failExCheck.Load() {
+				return false, errors.New("transient exception lister failure")
+			}
+			return false, nil
+		})
+		var fallbackRequeued atomic.Int32
+		wmErrEx.SetRequeueTriggerFunc(func(_ context.Context, policyKey string, triggers []kyverno.ResourceSpec) ([]kyverno.ResourceSpec, error) {
+			fallbackRequeued.Add(1)
+			failExCheck.Store(false)
+			rc := make([]kyvernov2.RuleContext, 0, len(triggers))
+			for _, tr := range triggers {
+				rc = append(rc, kyvernov2.RuleContext{Rule: policyKey, Trigger: tr, Synchronize: true})
+			}
+			return nil, ctrlErrEx.ProcessUR(&kyvernov2.UpdateRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "ur-errex-recovered"},
+				Spec: kyvernov2.UpdateRequestSpec{
+					Type:        kyvernov2.CELGenerate,
+					Policy:      policyKey,
+					RuleContext: rc,
+				},
+			})
+		})
+		updatedErrExSrc := errExSrc.DeepCopy()
+		updatedErrExSrc.SetResourceVersion("3")
+		require.NoError(t, unstructured.SetNestedField(updatedErrExSrc.Object, "djI=", "data", "k"))
+		// Update object in store without relying on sourceWatcher (invoke handleUpdate directly while live source watch exists):
+		// transient exception lookup error MUST block direct copy AND force a fallback requeue that updates the clone!
+		_, err = clientErrEx.GetDynamicInterface().Resource(secretGVR).Namespace("err-ex-src-ns").Update(context.Background(), updatedErrExSrc, metav1.UpdateOptions{})
+		require.NoError(t, err)
+		wmErrEx.handleUpdate(updatedErrExSrc, secretGVR)
+		assert.GreaterOrEqual(t, fallbackRequeued.Load(), int32(1), "transient exception lookup error must force trigger requeue even when live source watch exists")
+		require.Eventually(t, func() bool {
+			got, gErr := clientErrEx.GetResource(context.Background(), "v1", "Secret", "err-ex-ns", "err-ex-sec")
+			if gErr != nil || got == nil {
+				return false
+			}
+			v, _, _ := unstructured.NestedString(got.Object, "data", "k")
+			return v == "djI="
+		}, 5*time.Second, 20*time.Millisecond, "forced requeue after transient exception error must update clone to latest source")
+
+		// Verify an expiring PolicyException (spec.expiresAt) automatically clears skippedTriggers and re-evaluates
+		// once expiresAt passes so clones catch up and resume source synchronization!
+		expNS := makeUnstructured("1", "", "v1", "Namespace", "exp-polex-ns", "", "uid-exp-polex-ns", nil)
+		expSrc := makeUnstructured("2", "", "v1", "Secret", "exp-sec", "exp-src-ns", "uid-exp-src", nil)
+		require.NoError(t, unstructured.SetNestedField(expSrc.Object, "djE=", "data", "k"))
+		expPol := &policiesv1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "expiring-polex-sync-pol"},
+			Spec: policiesv1beta1.GeneratingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+					SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+				},
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+							Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
+						},
+					}},
+				},
+				Variables: []admissionregistrationv1.Variable{
+					{Name: "nsName", Expression: "object.metadata.name"},
+					{Name: "source", Expression: `resource.Get("v1", "secrets", "exp-src-ns", "exp-sec")`},
+				},
+				Generation: []policiesv1beta1.Generation{
+					{Expression: `generator.Apply(variables.nsName, [variables.source])`},
+				},
+			},
+		}
+		ctrlExp, wmExp, clientExp, _ := newHarness(t, expPol, expNS, expSrc)
+		require.NoError(t, ctrlExp.ProcessUR(&kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-exp-seed"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELGenerate,
+				Policy: expPol.Name,
+				RuleContext: []kyvernov2.RuleContext{
+					{Rule: expPol.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*expNS)},
+				},
+			},
+		}))
+		expDeadline := metav1.NewTime(time.Now().Add(180 * time.Millisecond))
+		expiringEx := &policiesv1beta1.PolicyException{
+			ObjectMeta: metav1.ObjectMeta{Name: "short-lived-ex", Namespace: "default"},
+			Spec: policiesv1beta1.PolicyExceptionSpec{
+				ExpiresAt:  &expDeadline,
+				PolicyRefs: []policiesv1beta1.PolicyRef{{Name: expPol.Name, Kind: "GeneratingPolicy"}},
+			},
+		}
+		compiledWithExp, errsExp := gpolcompiler.NewCompiler().Compile(expPol, []*policiesv1beta1.PolicyException{expiringEx})
+		require.Empty(t, errsExp)
+		provExp := ctrlExp.provider.(*testProvider)
+		provExp.mu.Lock()
+		provExp.policy = gpolengine.Policy{
+			Policy:         expPol,
+			CompiledPolicy: compiledWithExp,
+			Exceptions:     []*policiesv1beta1.PolicyException{expiringEx},
+		}
+		provExp.mu.Unlock()
+		require.NoError(t, ctrlExp.ProcessUR(&kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-exp-skip"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELGenerate,
+				Policy: expPol.Name,
+				RuleContext: []kyvernov2.RuleContext{
+					{Rule: expPol.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*expNS)},
+				},
+			},
+		}))
+		wmExp.lock.Lock()
+		assert.True(t, wmExp.isTriggerSkippedLocked(expPol.Name, expNS.GetUID()), "trigger must be marked skipped before exception expires")
+		wmExp.lock.Unlock()
+
+		// Update source while exception is active (before expiry): once expiresAt passes, automatic expiry requeue must catch clone up to djI=!
+		expSrcV2 := expSrc.DeepCopy()
+		expSrcV2.SetResourceVersion("3")
+		require.NoError(t, unstructured.SetNestedField(expSrcV2.Object, "djI=", "data", "k"))
+		_, err = clientExp.UpdateResource(context.Background(), "v1", "Secret", "exp-src-ns", expSrcV2, false)
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			got, gErr := clientExp.GetResource(context.Background(), "v1", "Secret", "exp-polex-ns", "exp-sec")
+			if gErr != nil || got == nil {
+				return false
+			}
+			v, _, _ := unstructured.NestedString(got.Object, "data", "k")
+			return v == "djI="
+		}, 5*time.Second, 20*time.Millisecond, "clone must automatically catch up and resume sync once PolicyException expires")
+		wmExp.lock.Lock()
+		assert.False(t, wmExp.isTriggerSkippedLocked(expPol.Name, expNS.GetUID()), "expired skip marker must be cleared")
+		_, restoredWatch := wmExp.watchedSources[expPol.Name][expNS.GetUID()]
+		wmExp.lock.Unlock()
+		assert.True(t, restoredWatch, "watchedSources must be restored after PolicyException expiry")
 	})
 }
 
@@ -3852,11 +4387,11 @@ func TestBackgroundOperationForTrigger_SubresourceRules(t *testing.T) {
 				},
 			}},
 		}
-		assert.False(t, matchAllowsOperation(match, podsGVR, "my-pod", admissionv1.Update))
-		op, ok := selectBackgroundOperation(match, podsGVR, "my-pod", "")
+		assert.False(t, matchAllowsOperation(match, podsGVR, "default", "my-pod", admissionv1.Update))
+		op, ok := selectBackgroundOperation(match, podsGVR, "default", "my-pod", "")
 		assert.False(t, ok)
 		assert.Empty(t, op)
-		assert.Empty(t, backgroundOperationForTrigger(match, podsGVR, "my-pod", ""))
+		assert.Empty(t, backgroundOperationForTrigger(match, podsGVR, "default", "my-pod", ""))
 	})
 
 	t.Run("DELETE-only rule skips synthetic background evaluation and preserves downstreams", func(t *testing.T) {
@@ -3869,7 +4404,7 @@ func TestBackgroundOperationForTrigger_SubresourceRules(t *testing.T) {
 				},
 			}},
 		}
-		op, ok := selectBackgroundOperation(match, cmGVR, "app-cm", admissionv1.Create)
+		op, ok := selectBackgroundOperation(match, cmGVR, "tenant-a", "app-cm", admissionv1.Create)
 		assert.False(t, ok)
 		assert.Empty(t, op)
 
@@ -3958,8 +4493,8 @@ func TestBackgroundOperationForTrigger_SubresourceRules(t *testing.T) {
 				},
 			}},
 		}
-		assert.True(t, matchAllowsOperation(match, cmGVR, "app-cm", admissionv1.Create))
-		assert.Equal(t, admissionv1.Create, backgroundOperationForTrigger(match, cmGVR, "app-cm", ""))
+		assert.True(t, matchAllowsOperation(match, cmGVR, "default", "app-cm", admissionv1.Create))
+		assert.Equal(t, admissionv1.Create, backgroundOperationForTrigger(match, cmGVR, "default", "app-cm", ""))
 	})
 
 	t.Run("wildcard subresource rules still match primary resource", func(t *testing.T) {
@@ -3973,7 +4508,7 @@ func TestBackgroundOperationForTrigger_SubresourceRules(t *testing.T) {
 					},
 				}},
 			}
-			assert.Equal(t, admissionv1.Update, backgroundOperationForTrigger(match, cmGVR, "app-cm", ""), "pattern %q must match primary configmaps", pattern)
+			assert.Equal(t, admissionv1.Update, backgroundOperationForTrigger(match, cmGVR, "default", "app-cm", ""), "pattern %q must match primary configmaps", pattern)
 		}
 	})
 }
