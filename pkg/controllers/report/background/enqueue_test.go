@@ -39,6 +39,8 @@ func TestHandleResourceEvent_AddedIsScannedOnce(t *testing.T) {
 		// a new policy starts watching the kind: its resources arrive as Added events while
 		// enqueueResources queues every known key for an immediate scan
 		c.handleResourceEvent(reportresource.Added, "uid-1", schema.GroupVersionKind{}, reportresource.Resource{Namespace: "ns"})
+		synctest.Wait()
+		assert.Equal(t, 1, c.queue.Len(), "an added resource is queued immediately")
 		c.queue.Add("ns/uid-1")
 		synctest.Wait()
 		assert.Equal(t, 1, c.queue.Len(), "an added resource is scanned right away")
