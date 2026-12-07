@@ -2870,32 +2870,65 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 		provWF.mu.Unlock()
 
 		dynFakeWF := clientWF.Interface.GetDynamicInterface().(*dynamicfake.FakeDynamicClient)
-		// Allow CEL's own resource.List (hit 1), then fail WatchManager's listSourceState LIST (hit 2)!
-		var listHits atomic.Int32
+		// Allow CEL's own resource.List (hit 1), then pause and fail WatchManager's listSourceState LIST (hit 2)!
+		var (
+			listHits           atomic.Int32
+			inStartupList      = make(chan struct{})
+			releaseStartupList = make(chan struct{})
+			markInStartupOnce  sync.Once
+			releaseStartupOnce sync.Once
+		)
+		releaseStartup := func() {
+			releaseStartupOnce.Do(func() { close(releaseStartupList) })
+		}
+		t.Cleanup(releaseStartup)
 		dynFakeWF.PrependReactor("list", "secrets", func(action ktesting.Action) (bool, runtime.Object, error) {
 			if la, ok := action.(ktesting.ListAction); ok && la.GetNamespace() == "unwatched-fail-ns" && listHits.Add(1) >= 2 {
+				markInStartupOnce.Do(func() { close(inStartupList) })
+				<-releaseStartupList
 				return true, nil, errors.New("simulated watch startup list failure")
 			}
 			return false, nil, nil
 		})
 		statusWF2 := &recordingStatusControl{}
 		ctrlWF.statusControl = statusWF2
-		require.NoError(t, ctrlWF.ProcessUR(&kyvernov2.UpdateRequest{
-			ObjectMeta: metav1.ObjectMeta{Name: "ur-wf-nonauth"},
-			Spec: kyvernov2.UpdateRequestSpec{
-				Type:   kyvernov2.CELGenerate,
-				Policy: listFailPol.Name,
-				Context: kyvernov2.UpdateRequestSpecContext{
-					AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{Operation: admissionv1.Update},
+		wfDone := make(chan error, 1)
+		go func() {
+			wfDone <- ctrlWF.ProcessUR(&kyvernov2.UpdateRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "ur-wf-nonauth"},
+				Spec: kyvernov2.UpdateRequestSpec{
+					Type:   kyvernov2.CELGenerate,
+					Policy: listFailPol.Name,
+					Context: kyvernov2.UpdateRequestSpecContext{
+						AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{Operation: admissionv1.Update},
+					},
+					RuleContext: []kyvernov2.RuleContext{
+						{Rule: listFailPol.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*revNS)},
+					},
 				},
-				RuleContext: []kyvernov2.RuleContext{
-					{Rule: listFailPol.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*revNS)},
+				Status: kyvernov2.UpdateRequestStatus{
+					GeneratedResources: []kyverno.ResourceSpec{common.ResourceSpecFromUnstructured(*wfClone)},
 				},
-			},
-			Status: kyvernov2.UpdateRequestStatus{
-				GeneratedResources: []kyverno.ResourceSpec{common.ResourceSpecFromUnstructured(*wfClone)},
-			},
-		}))
+			})
+		}()
+		select {
+		case <-inStartupList:
+		case <-time.After(5 * time.Second):
+			releaseStartup()
+			t.Fatal("timed out waiting for watch startup LIST")
+		}
+		wmWF.lock.Lock()
+		wfEntryDuringList := wmWF.watchedSources[listFailPol.Name][revNS.GetUID()]
+		wmWF.lock.Unlock()
+		assert.False(t, wfEntryDuringList.allowDirectClone, "allowDirectClone must already be false while watch startup LIST is paused")
+		assert.Len(t, wfEntryDuringList.sources, 1, "prior watched source dependencies must remain registered during watch startup LIST")
+		releaseStartup()
+		select {
+		case wfErr := <-wfDone:
+			require.NoError(t, wfErr)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for ProcessUR after releasing startup LIST")
+		}
 		assert.True(t, statusWF2.isFailed(), "source-watch setup failure on non-authoritative non-match must mark UR Failed for retry")
 		assert.Contains(t, statusWF2.getMessage(), "failed to sync source watchers")
 		assert.Contains(t, statusWF2.getMessage(), "simulated watch startup list failure")
@@ -2904,7 +2937,7 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 		wmWF.lock.Lock()
 		wfEntryAfter := wmWF.watchedSources[listFailPol.Name][revNS.GetUID()]
 		wmWF.lock.Unlock()
-		assert.False(t, wfEntryAfter.allowDirectClone, "allowDirectClone must be invalidated before fallible watch startup LIST")
+		assert.False(t, wfEntryAfter.allowDirectClone, "allowDirectClone must remain false after failed watch startup LIST")
 		assert.Len(t, wfEntryAfter.sources, 1, "prior watched source dependencies must remain intact for recovery")
 
 		// Verify scoped PolicyException allowedValues are preserved in isSyntheticNonMatchAuthoritative probe!
@@ -3258,8 +3291,8 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 					}},
 				},
 				MatchConditions: []admissionregistrationv1.MatchCondition{{
-					Name:       "external-post-on-create",
-					Expression: `request.operation == 'CREATE' && resource.Post("v1", "configmaps", "ext-gate-ns", {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "gate-post"}, "data": {"approved": "no"}}).data.approved == "yes"`,
+					Name:       "external-post-per-operation",
+					Expression: `(request.operation == 'CREATE' && resource.Post("v1", "configmaps", "ext-gate-ns", {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "gate-post-create"}, "data": {"approved": "no"}}).data.approved == "yes") || (request.operation == 'UPDATE' && resource.Post("v1", "configmaps", "ext-gate-ns", {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "gate-post-update"}, "data": {"approved": "yes"}}).data.approved == "yes")`,
 				}},
 				Variables: []admissionregistrationv1.Variable{
 					{Name: "nsName", Expression: "object.metadata.name"},
@@ -3270,7 +3303,7 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 				},
 			},
 		}
-		ctrlExt, _, clientExt, _ := newHarness(t, extPol, extNS, extSrc)
+		ctrlExt, _, clientExt, statusExt := newHarness(t, extPol, extNS, extSrc)
 		extSeededClone := makeUnstructured("5", "", "v1", "Secret", "ext-sec", "ext-probe-ns", "uid-ext-seeded-clone", map[string]string{
 			kyverno.LabelAppManagedBy:       kyverno.ValueKyvernoApp,
 			common.GeneratePolicyLabel:      extPol.Name,
@@ -3301,10 +3334,398 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 				},
 			},
 		}))
+		assert.True(t, statusExt.isSuccess(), "clean non-match must record Success status on UR")
+		assert.False(t, statusExt.isFailed(), "clean non-match must not record Failed status on UR")
 		assert.Equal(t, int32(1), postCalls.Load(), "cleanup probe must not repeat external POST matchCondition calls across candidate operations")
 		extSurvived, err := clientExt.GetResource(context.Background(), "v1", "Secret", "ext-probe-ns", "ext-sec")
-		require.NoError(t, err, "synchronized clone must be preserved when stripped external condition cannot establish authoritative non-match")
+		require.NoError(t, err, "synchronized clone must be preserved when unchecked candidate operation requires external I/O")
 		require.NotNil(t, extSurvived)
+
+		// Verify root-identifier vs field-selector detection and cleanup when a label named like an external root
+		// (e.g. object.metadata.labels.time) disqualifies a trigger alongside an oldObject condition!
+		for _, tc := range []struct {
+			name string
+			expr string
+			want bool
+		}{
+			{name: "field selector .time", expr: `object.metadata.labels.time == "nightly"`, want: false},
+			{name: "optional field selector .?time", expr: `object.metadata.labels.?time.orValue("") == "nightly"`, want: false},
+			{name: "parenthesized receiver .time", expr: `(object.metadata.labels).time == "nightly"`, want: false},
+			{name: "index receiver .http", expr: `items[0].http == "ok"`, want: false},
+			{name: "root time.now()", expr: `time.now() > timestamp("2020-01-01T00:00:00Z")`, want: true},
+			{name: "root random()", expr: `random("[a-z]{4}") != ""`, want: true},
+			{name: "root-qualified .http.Get", expr: `.http.Get("https://example.com") != null`, want: true},
+			{name: "macro root-qualified .globalContext", expr: `[1].all(i, .globalContext.Get("a", "") != null)`, want: true},
+		} {
+			assert.Equal(t, tc.want, celExprHasUninterceptedExternalRoot(tc.expr), tc.name)
+		}
+
+		timeOldNS := makeUnstructured("1", "", "v1", "Namespace", "time-label-ns", "", "uid-time-label-ns", map[string]string{"phase": "init", "time": "nightly"})
+		timeNewNS := makeUnstructured("2", "", "v1", "Namespace", "time-label-ns", "", "uid-time-label-ns", map[string]string{"phase": "ready", "time": "nightly"})
+		timeSrc := makeUnstructured("3", "", "v1", "Secret", "time-sec", "time-src-ns", "uid-time-src", nil)
+		require.NoError(t, unstructured.SetNestedField(timeSrc.Object, "djE=", "data", "k"))
+		timePol := &policiesv1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "field-selector-time-pol"},
+			Spec: policiesv1beta1.GeneratingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+					SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+				},
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Update},
+							Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
+						},
+					}},
+				},
+				MatchConditions: []admissionregistrationv1.MatchCondition{
+					{
+						Name:       "phase-changed-with-oldobj",
+						Expression: `oldObject == null ? (1 == 2) : oldObject.metadata.labels["phase"] != object.metadata.labels["phase"]`,
+					},
+					{
+						Name:       "field-selector-named-time",
+						Expression: `object.metadata.labels.time == "nightly"`,
+					},
+				},
+				Variables: []admissionregistrationv1.Variable{
+					{Name: "nsName", Expression: "object.metadata.name"},
+					{Name: "source", Expression: `resource.Get("v1", "secrets", "time-src-ns", "time-sec")`},
+				},
+				Generation: []policiesv1beta1.Generation{
+					{Expression: `generator.Apply(variables.nsName, [variables.source])`},
+				},
+			},
+		}
+		ctrlTime, _, clientTime, _ := newHarness(t, timePol, timeNewNS, timeSrc)
+		rawTimeOld, err := timeOldNS.MarshalJSON()
+		require.NoError(t, err)
+		rawTimeNew, err := timeNewNS.MarshalJSON()
+		require.NoError(t, err)
+		require.NoError(t, ctrlTime.ProcessUR(&kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-time-real"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELGenerate,
+				Policy: timePol.Name,
+				Context: kyvernov2.UpdateRequestSpecContext{
+					AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+						Operation: admissionv1.Update,
+						AdmissionRequest: &admissionv1.AdmissionRequest{
+							Operation: admissionv1.Update,
+							Kind:      metav1.GroupVersionKind{Version: "v1", Kind: "Namespace"},
+							Resource:  metav1.GroupVersionResource{Version: "v1", Resource: "namespaces"},
+							Name:      timeNewNS.GetName(),
+							Object:    runtime.RawExtension{Raw: rawTimeNew},
+							OldObject: runtime.RawExtension{Raw: rawTimeOld},
+						},
+					},
+				},
+				RuleContext: []kyvernov2.RuleContext{
+					{Rule: timePol.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*timeNewNS)},
+				},
+			},
+		}))
+		timeClone, err := clientTime.GetResource(context.Background(), "v1", "Secret", "time-label-ns", "time-sec")
+		require.NoError(t, err)
+		require.NotNil(t, timeClone)
+
+		// Change labels.time from "nightly" to "daily": synthetic UPDATE must retain .time field selector in probe and delete clone!
+		dailyTimeNS := timeNewNS.DeepCopy()
+		dailyTimeNS.SetLabels(map[string]string{"phase": "ready", "time": "daily"})
+		_, err = clientTime.UpdateResource(context.Background(), "v1", "Namespace", "", dailyTimeNS, false)
+		require.NoError(t, err)
+		require.NoError(t, ctrlTime.ProcessUR(&kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-time-synth-disqualified"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELGenerate,
+				Policy: timePol.Name,
+				Context: kyvernov2.UpdateRequestSpecContext{
+					AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{Operation: admissionv1.Update},
+				},
+				RuleContext: []kyvernov2.RuleContext{
+					{Rule: timePol.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*dailyTimeNS)},
+				},
+			},
+		}))
+		_, err = clientTime.GetResource(context.Background(), "v1", "Secret", "time-label-ns", "time-sec")
+		assert.True(t, apierrors.IsNotFound(err), "field selector object.metadata.labels.time must remain in probe and delete disqualified clone")
+
+		// Verify revoked watched approval ConfigMap removes synchronized clones on synthetic UPDATE without rerunning external lookups,
+		// while never reusing a stale denial for a different candidate operation whose approval gate was not checked!
+		for _, tc := range []struct {
+			name        string
+			policyName  string
+			conds       func(gateNS string) []admissionregistrationv1.MatchCondition
+			seedViaOp   admissionv1.Operation
+			wantDeleted bool
+		}{
+			{
+				name:       "separate operation and watched approval conditions",
+				policyName: "revoke-separate-approval-pol",
+				conds: func(gateNS string) []admissionregistrationv1.MatchCondition {
+					return []admissionregistrationv1.MatchCondition{
+						{Name: "op-gate", Expression: `request.operation == 'UPDATE'`},
+						{Name: "approval-cm", Expression: fmt.Sprintf(`resource.Get("v1", "configmaps", %q, "gate-cm").data.approved == "yes"`, gateNS)},
+					}
+				},
+				seedViaOp:   admissionv1.Update,
+				wantDeleted: true,
+			},
+			{
+				name:       "combined operation and watched approval condition",
+				policyName: "revoke-combined-approval-pol",
+				conds: func(gateNS string) []admissionregistrationv1.MatchCondition {
+					return []admissionregistrationv1.MatchCondition{{
+						Name:       "combined-op-and-approval",
+						Expression: fmt.Sprintf(`request.operation == 'UPDATE' && resource.Get("v1", "configmaps", %q, "gate-cm").data.approved == "yes"`, gateNS),
+					}}
+				},
+				seedViaOp:   admissionv1.Update,
+				wantDeleted: true,
+			},
+			{
+				name:       "distinct CREATE approval remains authoritative when only UPDATE approval is denied",
+				policyName: "distinct-create-vs-update-approval-pol",
+				conds: func(gateNS string) []admissionregistrationv1.MatchCondition {
+					return []admissionregistrationv1.MatchCondition{{
+						Name:       "per-op-approval-gates",
+						Expression: fmt.Sprintf(`(request.operation == 'CREATE' && resource.Get("v1", "configmaps", %q, "create-gate-cm").data.approved == "yes") || (request.operation == 'UPDATE' && resource.Get("v1", "configmaps", %q, "gate-cm").data.approved == "yes")`, gateNS, gateNS),
+					}}
+				},
+				seedViaOp:   admissionv1.Create,
+				wantDeleted: false,
+			},
+		} {
+			gateNS := tc.policyName + "-gate-ns"
+			targetNSName := tc.policyName + "-ns"
+			srcNSName := tc.policyName + "-src-ns"
+			revTrigOld := makeUnstructured("1", "", "v1", "Namespace", targetNSName, "", types.UID("uid-"+targetNSName), map[string]string{"rev": "1"})
+			revTrigNew := makeUnstructured("2", "", "v1", "Namespace", targetNSName, "", types.UID("uid-"+targetNSName), map[string]string{"rev": "2"})
+			gateCM := makeUnstructured("1", "", "v1", "ConfigMap", "gate-cm", gateNS, types.UID("uid-gate-"+tc.policyName), nil)
+			require.NoError(t, unstructured.SetNestedField(gateCM.Object, "yes", "data", "approved"))
+			createGateCM := makeUnstructured("1", "", "v1", "ConfigMap", "create-gate-cm", gateNS, types.UID("uid-cgate-"+tc.policyName), nil)
+			require.NoError(t, unstructured.SetNestedField(createGateCM.Object, "yes", "data", "approved"))
+			revApprovalSrc := makeUnstructured("3", "", "v1", "Secret", "approved-sec", srcNSName, types.UID("uid-src-"+tc.policyName), nil)
+			require.NoError(t, unstructured.SetNestedField(revApprovalSrc.Object, "djE=", "data", "k"))
+
+			approvalPol := &policiesv1beta1.GeneratingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: tc.policyName},
+				Spec: policiesv1beta1.GeneratingPolicySpec{
+					EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+						SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+					},
+					MatchConstraints: &admissionregistrationv1.MatchResources{
+						ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+							RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+								Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+								Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
+							},
+						}},
+					},
+					MatchConditions: tc.conds(gateNS),
+					Variables: []admissionregistrationv1.Variable{
+						{Name: "nsName", Expression: "object.metadata.name"},
+						{Name: "source", Expression: fmt.Sprintf(`resource.Get("v1", "secrets", %q, "approved-sec")`, srcNSName)},
+					},
+					Generation: []policiesv1beta1.Generation{
+						{Expression: `generator.Apply(variables.nsName, [variables.source])`},
+					},
+				},
+			}
+			ctrlApp, wmApp, clientApp, _ := newHarness(t, approvalPol, revTrigNew, gateCM, createGateCM, revApprovalSrc)
+			rawAppOld, mErr := revTrigOld.MarshalJSON()
+			require.NoError(t, mErr)
+			rawAppNew, mErr := revTrigNew.MarshalJSON()
+			require.NoError(t, mErr)
+			admReq := &admissionv1.AdmissionRequest{
+				Operation: tc.seedViaOp,
+				Kind:      metav1.GroupVersionKind{Version: "v1", Kind: "Namespace"},
+				Resource:  metav1.GroupVersionResource{Version: "v1", Resource: "namespaces"},
+				Name:      revTrigNew.GetName(),
+				Object:    runtime.RawExtension{Raw: rawAppNew},
+			}
+			if tc.seedViaOp == admissionv1.Update {
+				admReq.OldObject = runtime.RawExtension{Raw: rawAppOld}
+			}
+			require.NoError(t, ctrlApp.ProcessUR(&kyvernov2.UpdateRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "ur-" + tc.policyName + "-seed"},
+				Spec: kyvernov2.UpdateRequestSpec{
+					Type:   kyvernov2.CELGenerate,
+					Policy: approvalPol.Name,
+					Context: kyvernov2.UpdateRequestSpecContext{
+						AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+							Operation:        tc.seedViaOp,
+							AdmissionRequest: admReq,
+						},
+					},
+					RuleContext: []kyvernov2.RuleContext{
+						{Rule: approvalPol.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*revTrigNew)},
+					},
+				},
+			}))
+			seededClone, getErr := clientApp.GetResource(context.Background(), "v1", "Secret", targetNSName, "approved-sec")
+			require.NoError(t, getErr, tc.name)
+			require.NotNil(t, seededClone, tc.name)
+
+			// Disable automatic background watch-event requeue here so only our explicit synthetic UPDATE UR runs,
+			// and count CEL resource.Get lookups against gateNS directly.
+			wmApp.SetRequeueTriggerFunc(nil)
+			revokedGate := gateCM.DeepCopy()
+			revokedGate.SetResourceVersion("2")
+			require.NoError(t, unstructured.SetNestedField(revokedGate.Object, "no", "data", "approved"))
+			_, uErr := clientApp.UpdateResource(context.Background(), "v1", "ConfigMap", gateNS, revokedGate, false)
+			require.NoError(t, uErr)
+
+			var approvalGets atomic.Int32
+			ctrlApp.context = &countingGetContext{
+				Context:  ctrlApp.context,
+				targetNS: gateNS,
+				gets:     &approvalGets,
+			}
+			statusRevoke := &recordingStatusControl{}
+			ctrlApp.statusControl = statusRevoke
+			require.NoError(t, ctrlApp.ProcessUR(&kyvernov2.UpdateRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "ur-" + tc.policyName + "-revoke"},
+				Spec: kyvernov2.UpdateRequestSpec{
+					Type:   kyvernov2.CELGenerate,
+					Policy: approvalPol.Name,
+					Context: kyvernov2.UpdateRequestSpecContext{
+						AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{Operation: admissionv1.Update},
+					},
+					RuleContext: []kyvernov2.RuleContext{
+						{Rule: approvalPol.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*revTrigNew)},
+					},
+				},
+			}))
+			assert.True(t, statusRevoke.isSuccess(), tc.name)
+			assert.False(t, statusRevoke.isFailed(), tc.name)
+			assert.Equal(t, int32(1), approvalGets.Load(), "%s: cleanup probe must not rerun external ConfigMap GET lookups", tc.name)
+			_, getErr = clientApp.GetResource(context.Background(), "v1", "Secret", targetNSName, "approved-sec")
+			if tc.wantDeleted {
+				assert.True(t, apierrors.IsNotFound(getErr), "%s: revoked approval must remove synchronized clone on synthetic UPDATE", tc.name)
+			} else {
+				assert.NoError(t, getErr, "%s: unchecked CREATE approval gate must preserve synchronized clone", tc.name)
+			}
+		}
+
+		// Verify rules that omit Operations (Operations: nil) are selected and evaluated end-to-end on synthetic background URs,
+		// while still honoring ExcludeResourceRules with omitted Operations and rejecting DELETE-only rules!
+		nsGVR := schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}
+		for _, tc := range []struct {
+			name      string
+			match     *admissionregistrationv1.MatchResources
+			resName   string
+			preferred admissionv1.Operation
+			wantOp    admissionv1.Operation
+			wantAllow bool
+		}{
+			{
+				name: "omitted Operations in ResourceRules defaults to supported operation",
+				match: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Rule: admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
+						},
+					}},
+				},
+				resName:   "included-ns",
+				preferred: "",
+				wantOp:    admissionv1.Create,
+				wantAllow: true,
+			},
+			{
+				name: "omitted Operations in ExcludeResourceRules excludes matching resource",
+				match: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Rule: admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
+						},
+					}},
+					ExcludeResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Rule: admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
+						},
+						ResourceNames: []string{"excluded-ns"},
+					}},
+				},
+				resName:   "excluded-ns",
+				preferred: admissionv1.Update,
+				wantOp:    "",
+				wantAllow: false,
+			},
+			{
+				name: "DELETE-only Operations remains disallowed for synthetic background evaluation",
+				match: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Delete},
+							Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
+						},
+					}},
+				},
+				resName:   "included-ns",
+				preferred: "",
+				wantOp:    "",
+				wantAllow: false,
+			},
+		} {
+			gotOp, gotAllow := selectBackgroundOperation(tc.match, nsGVR, tc.resName, tc.preferred)
+			assert.Equal(t, tc.wantAllow, gotAllow, tc.name)
+			assert.Equal(t, tc.wantOp, gotOp, tc.name)
+		}
+
+		noOpsIncNS := makeUnstructured("1", "", "v1", "Namespace", "no-ops-inc-ns", "", "uid-no-ops-inc", nil)
+		noOpsExcNS := makeUnstructured("1", "", "v1", "Namespace", "no-ops-exc-ns", "", "uid-no-ops-exc", nil)
+		noOpsSrc := makeUnstructured("2", "", "v1", "Secret", "no-ops-sec", "no-ops-src-ns", "uid-no-ops-src", nil)
+		require.NoError(t, unstructured.SetNestedField(noOpsSrc.Object, "djE=", "data", "k"))
+		noOpsPol := &policiesv1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "omitted-operations-sync-pol"},
+			Spec: policiesv1beta1.GeneratingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+					GenerateExistingConfiguration: &policiesv1beta1.GenerateExistingConfiguration{Enabled: ptr.To(true)},
+					SynchronizationConfiguration:  &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+				},
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Rule: admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
+						},
+					}},
+					ExcludeResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Rule: admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
+						},
+						ResourceNames: []string{"no-ops-exc-ns"},
+					}},
+				},
+				Variables: []admissionregistrationv1.Variable{
+					{Name: "nsName", Expression: "object.metadata.name"},
+					{Name: "source", Expression: `resource.Get("v1", "secrets", "no-ops-src-ns", "no-ops-sec")`},
+				},
+				Generation: []policiesv1beta1.Generation{
+					{Expression: `generator.Apply(variables.nsName, [variables.source])`},
+				},
+			},
+		}
+		ctrlNoOps, _, clientNoOps, statusNoOps := newHarness(t, noOpsPol, noOpsIncNS, noOpsExcNS, noOpsSrc)
+		require.NoError(t, ctrlNoOps.ProcessUR(&kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-no-ops-generate-existing"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELGenerate,
+				Policy: noOpsPol.Name,
+				RuleContext: []kyvernov2.RuleContext{
+					{Rule: noOpsPol.Name, Trigger: common.ResourceSpecFromUnstructured(*noOpsIncNS)},
+					{Rule: noOpsPol.Name, Trigger: common.ResourceSpecFromUnstructured(*noOpsExcNS)},
+				},
+			},
+		}))
+		assert.True(t, statusNoOps.isSuccess(), "synthetic UR for rule omitting operations must succeed")
+		assert.False(t, statusNoOps.isFailed())
+		incClone, err := clientNoOps.GetResource(context.Background(), "v1", "Secret", "no-ops-inc-ns", "no-ops-sec")
+		require.NoError(t, err, "policy omitting operations must generate clone for included trigger on synthetic evaluation")
+		require.NotNil(t, incClone)
+		_, err = clientNoOps.GetResource(context.Background(), "v1", "Secret", "no-ops-exc-ns", "no-ops-sec")
+		assert.True(t, apierrors.IsNotFound(err), "ExcludeResourceRules omitting operations must exclude trigger on synthetic evaluation")
 	})
 }
 
@@ -3555,4 +3976,56 @@ func TestBackgroundOperationForTrigger_SubresourceRules(t *testing.T) {
 			assert.Equal(t, admissionv1.Update, backgroundOperationForTrigger(match, cmGVR, "app-cm", ""), "pattern %q must match primary configmaps", pattern)
 		}
 	})
+}
+
+type countingGetContext struct {
+	libs.Context
+	targetNS string
+	gets     *atomic.Int32
+}
+
+func (c *countingGetContext) GetResource(apiVersion, resource, namespace, name string) (*unstructured.Unstructured, error) {
+	if namespace == c.targetNS {
+		c.gets.Add(1)
+	}
+	return c.Context.GetResource(apiVersion, resource, namespace, name)
+}
+
+func (c *countingGetContext) GetResourceContext(ctx context.Context, apiVersion, resource, namespace, name string) (*unstructured.Unstructured, error) {
+	if namespace == c.targetNS {
+		c.gets.Add(1)
+	}
+	if ca, ok := c.Context.(interface {
+		GetResourceContext(context.Context, string, string, string, string) (*unstructured.Unstructured, error)
+	}); ok {
+		return ca.GetResourceContext(ctx, apiVersion, resource, namespace, name)
+	}
+	return c.Context.GetResource(apiVersion, resource, namespace, name)
+}
+
+func (c *countingGetContext) EnableSourceTracking() {
+	if st, ok := c.Context.(libs.SourceTracker); ok {
+		st.EnableSourceTracking()
+	}
+}
+
+func (c *countingGetContext) GetWatchedSources() []libs.WatchedSource {
+	if st, ok := c.Context.(libs.SourceTracker); ok {
+		return st.GetWatchedSources()
+	}
+	return nil
+}
+
+func (c *countingGetContext) ClearWatchedSources() {
+	if st, ok := c.Context.(libs.SourceTracker); ok {
+		st.ClearWatchedSources()
+	}
+}
+
+func (c *countingGetContext) Clone() libs.Context {
+	return &countingGetContext{
+		Context:  c.Context.Clone(),
+		targetNS: c.targetNS,
+		gets:     c.gets,
+	}
 }
