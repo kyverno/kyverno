@@ -741,9 +741,8 @@ spec:
 }
 
 func TestLoad_MutatingAdmissionPolicyV1UnknownField(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "map.yaml")
-	require.NoError(t, os.WriteFile(path, []byte(`
-apiVersion: admissionregistration.k8s.io/v1
+	const policy = `
+apiVersion: admissionregistration.k8s.io/%[1]s
 kind: MutatingAdmissionPolicy
 metadata:
   name: add-label
@@ -759,12 +758,28 @@ spec:
   - patchType: ApplyConfiguration
     applyConfiguration:
       expression: Object{}
-`), 0o600))
-
-	res, err := Load(nil, "", path)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "bogusField")
-	assert.Empty(t, res)
+`
+	const binding = `
+apiVersion: admissionregistration.k8s.io/%[1]s
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: add-label-binding
+spec:
+  bogusField: true
+  policyName: add-label
+`
+	for kind, manifest := range map[string]string{"policy": policy, "binding": binding} {
+		for _, version := range []string{"v1beta1", "v1"} {
+			t.Run(kind+"/"+version, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "map.yaml")
+				require.NoError(t, os.WriteFile(path, []byte(fmt.Sprintf(manifest, version)), 0o600))
+				res, err := Load(nil, "", path)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "bogusField")
+				assert.Empty(t, res)
+			})
+		}
+	}
 }
 
 // loadMAPVersion writes manifest with %[1]s replaced by version and loads it.
@@ -824,8 +839,8 @@ spec:
 }
 
 func TestLoad_MutatingAdmissionPolicyV1SchemaValidation(t *testing.T) {
-	// resources must be a list, so the schema rejects this document for both versions.
-	const manifest = `
+	// resources must be a list, so the schema rejects each document for both versions.
+	const policy = `
 apiVersion: admissionregistration.k8s.io/%[1]s
 kind: MutatingAdmissionPolicy
 metadata:
@@ -843,12 +858,29 @@ spec:
     applyConfiguration:
       expression: Object{}
 `
-	for _, version := range []string{"v1beta1", "v1"} {
-		t.Run(version, func(t *testing.T) {
-			res := loadMAPVersion(t, manifest, version)
-			assert.Empty(t, res.MAPs)
-			require.Len(t, res.NonFatalErrors, 1)
-			assert.Contains(t, res.NonFatalErrors[0].Error.Error(), "resources in body must be of type array")
-		})
+	const binding = `
+apiVersion: admissionregistration.k8s.io/%[1]s
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: add-label-binding
+spec:
+  policyName: add-label
+  matchResources:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE"]
+      resources: 5
+`
+	for kind, manifest := range map[string]string{"policy": policy, "binding": binding} {
+		for _, version := range []string{"v1beta1", "v1"} {
+			t.Run(kind+"/"+version, func(t *testing.T) {
+				res := loadMAPVersion(t, manifest, version)
+				assert.Empty(t, res.MAPs)
+				assert.Empty(t, res.MAPBindings)
+				require.Len(t, res.NonFatalErrors, 1)
+				assert.Contains(t, res.NonFatalErrors[0].Error.Error(), "resources in body must be of type array")
+			})
+		}
 	}
 }

@@ -24,7 +24,7 @@ No bundled schema defines MutatingAdmissionPolicy v1 or its binding yet. For tho
 
 The schema checks types and unknown fields. It does not reject an unknown enum value such as `failurePolicy: Sometimes`, for v1beta1 or v1.
 
-`TestLoad_MutatingAdmissionPolicyVersions`, `TestLoad_MutatingAdmissionPolicyV1UnknownField`, `TestLoad_MutatingAdmissionPolicyV1MatchesV1beta1` and `TestLoad_MutatingAdmissionPolicyV1SchemaValidation` cover this. Once the bundled kubectl-validate ships a MutatingAdmissionPolicy v1 schema, the fallback is no longer needed; re-run these tests when removing it.
+`TestLoad_MutatingAdmissionPolicyVersions`, `TestLoad_MutatingAdmissionPolicyV1UnknownField`, `TestLoad_MutatingAdmissionPolicyV1MatchesV1beta1` and `TestLoad_MutatingAdmissionPolicyV1SchemaValidation` cover this for the policy and the binding, and the CLI fixtures under `test/cli/test-mutating-admission-policy` with names ending in v1beta1 or v1 cover evaluation. Once the bundled kubectl-validate ships a MutatingAdmissionPolicy v1 schema, the fallback is no longer needed; re-run these tests when removing it.
 
 ## MutatingAdmissionPolicy versions
 
