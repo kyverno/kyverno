@@ -680,4 +680,18 @@ func Test_NegativeCache_GuardsAndScopeIsolation(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, found)
 	})
+
+	t.Run("isolates attestor name", func(t *testing.T) {
+		attestorsA := []v1beta1.Attestor{{Name: "policy-a-signer", Cosign: testAttestors[0].Cosign}}
+		attestorsB := []v1beta1.Attestor{{Name: "policy-b-signer", Cosign: testAttestors[0].Cosign}}
+		diagsA := []NegativeDiagnostic{{Attestor: "policy-a-signer", Err: "no matching signatures"}}
+
+		stored, err := c.SetNegative(testDigestA, attestorsA, nil, "ns-a:creds", 0, diagsA)
+		require.NoError(t, err)
+		require.True(t, stored)
+
+		found, _, _, err := c.GetNegative(testDigestA, attestorsB, nil, "ns-a:creds")
+		require.NoError(t, err)
+		assert.False(t, found)
+	})
 }

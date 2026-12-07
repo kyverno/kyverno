@@ -284,6 +284,9 @@ func (c *cache) negativeKey(imageRef string, attestors []v1beta1.Attestor, attes
 	var b strings.Builder
 	writeKeyPart(&b, "neg")
 	writeKeyPart(&b, credentialScope)
+	for _, a := range attestors {
+		writeKeyPart(&b, a.Name)
+	}
 	b.WriteString(base)
 	return b.String(), nil
 }
