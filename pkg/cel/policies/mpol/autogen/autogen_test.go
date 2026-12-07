@@ -1682,6 +1682,15 @@ func TestAutogenAliasedObjectFallsBackToExtraction(t *testing.T) {
 	}, {
 		name:      "direct read keeps the rewrite",
 		mutations: labelCount("object.spec.containers.size()"),
+	}, {
+		name:            "cel.bind reading only the namespace keeps the rewrite",
+		matchConditions: []admissionregistrationv1.MatchCondition{{Name: "default-namespace", Expression: `cel.bind(p, object, p.metadata.namespace == "default")`}},
+		mutations:       labelCount("object.spec.containers.size()"),
+	}, {
+		name:            "cel.bind reading the labels falls back to extraction",
+		matchConditions: []admissionregistrationv1.MatchCondition{{Name: "has-app", Expression: `cel.bind(p, object, "app" in p.metadata.labels)`}},
+		mutations:       labelCount("object.spec.containers.size()"),
+		aliased:         true,
 	}}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

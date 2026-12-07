@@ -153,7 +153,7 @@ func readsAliasedObject(spec *policiesv1beta1.MutatingPolicySpec) bool {
 	for _, a := range spec.AuditAnnotations {
 		expressions = append(expressions, a.ValueExpression)
 	}
-	return slices.ContainsFunc(expressions, autogen.ReadsAliasedObject)
+	return slices.ContainsFunc(expressions, autogen.ReadsAliasedObjectMutating)
 }
 
 // convertPodToTemplate rewrites a spec's expressions from their pod-shaped form

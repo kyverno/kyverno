@@ -21,6 +21,19 @@ var templateFields = []string{"spec", "metadata"}
 // or comprehension reuses one of those names, as the rewrite would move reads of
 // the local value too.
 func ReadsAliasedObject(expression string) bool {
+	return readsAliasedObject(expression, false)
+}
+
+// ReadsAliasedObjectMutating is ReadsAliasedObject for the MutatingPolicy rewrite,
+// which moves only spec, metadata.labels and metadata.annotations to the pod
+// template. An object bound with cel.bind is not reported when every read of the
+// binding reaches another field, such as metadata.namespace: the generated rule
+// reads that field from the workload, as it would for a direct object read.
+func ReadsAliasedObjectMutating(expression string) bool {
+	return readsAliasedObject(expression, true)
+}
+
+func readsAliasedObject(expression string, mutating bool) bool {
 	env, err := variableParserEnv()
 	if err != nil {
 		return false
@@ -47,11 +60,70 @@ func ReadsAliasedObject(expression string) bool {
 		if operand, ok := nullComparand(e); ok {
 			direct.Insert(operand.ID())
 		}
+		if mutating {
+			if init, ok := bindsObjectToWorkloadReads(e); ok {
+				direct.Insert(init.ID())
+			}
+		}
 		if bindsRootName(e) || (isObjectRoot(e) || isRequest(e)) && !direct.Has(e.ID()) {
 			aliased = true
 		}
 	}))
 	return aliased || rewritableReads([]byte(expression)) < reads.Len()
+}
+
+// bindsObjectToWorkloadReads returns the bound value of e when e is
+// cel.bind(p, object, result) and result reads p only at fields the mutating
+// rewrite leaves on the workload.
+func bindsObjectToWorkloadReads(e ast.Expr) (ast.Expr, bool) {
+	if e.Kind() != ast.ComprehensionKind {
+		return nil, false
+	}
+	c := e.AsComprehension()
+	// cel.bind expands to a comprehension over an empty list with this iteration variable
+	if c.IterVar() != "#unused" || !isObjectRoot(c.AccuInit()) {
+		return nil, false
+	}
+	name := c.AccuVar()
+	// the field access made on each operand, by operand ID
+	accesses := map[int64]ast.Expr{}
+	var uses []int64
+	shadowed := false
+	ast.PreOrderVisit(c.Result(), ast.NewExprVisitor(func(e ast.Expr) {
+		if operand, _, ok := fieldAccess(e); ok {
+			accesses[operand.ID()] = e
+		}
+		if e.Kind() == ast.IdentKind && e.AsIdent() == name {
+			uses = append(uses, e.ID())
+		}
+		if e.Kind() == ast.ComprehensionKind {
+			inner := e.AsComprehension()
+			shadowed = shadowed || slices.Contains([]string{inner.IterVar(), inner.IterVar2(), inner.AccuVar()}, name)
+		}
+	}))
+	if shadowed {
+		return nil, false
+	}
+	for _, use := range uses {
+		first, ok := accesses[use]
+		if !ok {
+			return nil, false
+		}
+		_, field, _ := fieldAccess(first)
+		if field == "spec" {
+			return nil, false
+		}
+		if field == "metadata" {
+			second, ok := accesses[first.ID()]
+			if !ok {
+				return nil, false
+			}
+			if _, sub, _ := fieldAccess(second); sub == "labels" || sub == "annotations" {
+				return nil, false
+			}
+		}
+	}
+	return c.AccuInit(), true
 }
 
 // fieldAccess splits a read of a constant field, written as a selection
