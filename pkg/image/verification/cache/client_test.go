@@ -600,3 +600,84 @@ func Test_Set_logs_an_entry_the_cache_did_not_keep(t *testing.T) {
 	require.Len(t, logs, 1)
 	assert.Contains(t, logs[0], testDigestB)
 }
+
+func Test_NegativeCache_DisabledByDefault(t *testing.T) {
+	c := newTestCache(t)
+	diags := []NegativeDiagnostic{{Attestor: "signer", Err: "no matching signatures"}}
+
+	stored, err := c.SetNegative(testDigestA, testAttestors, nil, "ns-a:creds", 0, diags)
+	require.NoError(t, err)
+	assert.False(t, stored)
+
+	found, count, gotDiags, err := c.GetNegative(testDigestA, testAttestors, nil, "ns-a:creds")
+	require.NoError(t, err)
+	assert.False(t, found)
+	assert.Zero(t, count)
+	assert.Nil(t, gotDiags)
+}
+
+func Test_NegativeCache_RejectsNegativeTTL(t *testing.T) {
+	_, err := New(WithMaxSize(0), WithTTLDuration(0), WithNegativeTTLDuration(-time.Second))
+	require.Error(t, err)
+}
+
+func Test_NegativeCache_RoundTripAndExpiration(t *testing.T) {
+	c := newTestCache(t, WithNegativeTTLDuration(150*time.Millisecond))
+	diags := []NegativeDiagnostic{{Attestor: "signer", Err: "signature mismatch"}}
+
+	stored, err := c.SetNegative(testDigestA, testAttestors, nil, "ns-a:creds", 1, diags)
+	require.NoError(t, err)
+	assert.True(t, stored)
+
+	// Positive Get must not return negative entries.
+	posFound, _, err := c.Get(testDigestA, testAttestors, nil)
+	require.NoError(t, err)
+	assert.False(t, posFound)
+
+	found, count, gotDiags, err := c.GetNegative(testDigestA, testAttestors, nil, "ns-a:creds")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, 1, count)
+	assert.Equal(t, diags, gotDiags)
+
+	time.Sleep(250 * time.Millisecond)
+
+	found, _, _, err = c.GetNegative(testDigestA, testAttestors, nil, "ns-a:creds")
+	require.NoError(t, err)
+	assert.False(t, found)
+}
+
+func Test_NegativeCache_GuardsAndScopeIsolation(t *testing.T) {
+	c := newTestCache(t, WithNegativeTTLDuration(time.Minute))
+	diags := []NegativeDiagnostic{{Attestor: "signer", Err: "unsigned"}}
+
+	t.Run("refuses mutable tag", func(t *testing.T) {
+		stored, err := c.SetNegative(testTagRef, testAttestors, nil, "scope", 0, diags)
+		require.NoError(t, err)
+		assert.False(t, stored)
+
+		found, _, _, err := c.GetNegative(testTagRef, testAttestors, nil, "scope")
+		require.NoError(t, err)
+		assert.False(t, found)
+	})
+
+	t.Run("refuses KMS attestor", func(t *testing.T) {
+		kmsAttestors := []v1beta1.Attestor{{
+			Name:   "kms",
+			Cosign: &v1beta1.Cosign{Key: &v1beta1.Key{KMS: "awskms:///key-id"}},
+		}}
+		stored, err := c.SetNegative(testDigestA, kmsAttestors, nil, "scope", 0, diags)
+		require.NoError(t, err)
+		assert.False(t, stored)
+	})
+
+	t.Run("isolates credential scope", func(t *testing.T) {
+		stored, err := c.SetNegative(testDigestA, testAttestors, nil, "ns-a:hash1", 0, diags)
+		require.NoError(t, err)
+		require.True(t, stored)
+
+		found, _, _, err := c.GetNegative(testDigestA, testAttestors, nil, "ns-b:hash2")
+		require.NoError(t, err)
+		assert.False(t, found)
+	})
+}
