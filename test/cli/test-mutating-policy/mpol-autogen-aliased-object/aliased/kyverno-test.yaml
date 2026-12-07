@@ -15,14 +15,14 @@ results:
   - default/web-pod
   result: pass
 - isMutatingPolicy: true
-  kind: Deployment
-  policy: label-container-count-aliased
-  resources:
-  - default/web
-  result: skip
-- isMutatingPolicy: true
   kind: CronJob
   policy: label-container-count-aliased
   resources:
   - default/web-cron
+  result: skip
+- isMutatingPolicy: true
+  kind: Deployment
+  policy: label-container-count-aliased
+  resources:
+  - default/web
   result: skip
