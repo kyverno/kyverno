@@ -64,6 +64,7 @@ The list of organizations that have publicly shared the usage of Kyverno:
 | [Wordfully](https://wordfully.ai) | Wordfully is an AI rephraser and grammar checker. It uses Kyverno to check Kubernetes workload configurations against its deployment policies. |
 | [Exaqube](https://exaqube.com/) | Exaqube uses Kyverno CEL policies in its production Kubernetes platform to enforce workload hygiene and service-account defaults, and to stop Argo CD from pruning stateful data. |
 | [Simafri](https://www.simafri.com/en/) | Simafri uses Kyverno CEL policies (MutatingPolicy and ValidatingPolicy) to run its monitoring workloads under gVisor and to refuse privileged containers. |
+| [Todea](https://todea.co.kr/) | Policy enforcement on the Kubernetes platforms we build and operate for clients. |
 <!-- append the line below to the table
 | [name](URL) | brief description of how you are using Kyverno | 
 -->
