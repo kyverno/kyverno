@@ -1633,3 +1633,56 @@ func TestAutogenAuditAnnotationReadsSplitVariable(t *testing.T) {
 	assert.NotContains(t, generated.Variables[0].Expression, "object.spec.containers")
 	assert.Equal(t, "string(variables.meta.labels.containers)", generated.AuditAnnotations[0].ValueExpression)
 }
+
+func TestAutogenAliasedObjectFallsBackToExtraction(t *testing.T) {
+	labelCount := func(read string) []admissionregistrationv1alpha1.Mutation {
+		return []admissionregistrationv1alpha1.Mutation{{ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{
+			Expression: `Object{metadata: Object.metadata{labels: {"containers": string(` + read + `)}}}`,
+		}}}
+	}
+	tests := []struct {
+		name      string
+		variables []admissionregistrationv1.Variable
+		mutations []admissionregistrationv1alpha1.Mutation
+		aliased   bool
+	}{{
+		name:      "variable bound to object",
+		variables: []admissionregistrationv1.Variable{{Name: "pod", Expression: "object"}},
+		mutations: labelCount("variables.pod.spec.containers.size()"),
+		aliased:   true,
+	}, {
+		name:      "cel.bind of object",
+		mutations: labelCount("cel.bind(p, object, p.spec.containers.size())"),
+		aliased:   true,
+	}, {
+		name: "aliased read in a JSONPatch",
+		mutations: []admissionregistrationv1alpha1.Mutation{{JSONPatch: &admissionregistrationv1alpha1.JSONPatch{
+			Expression: `[JSONPatch{op: "add", path: "/metadata/labels/containers", value: string(dyn(object).spec.containers.size())}]`,
+		}}},
+		aliased: true,
+	}, {
+		name:      "direct read keeps the rewrite",
+		mutations: labelCount("object.spec.containers.size()"),
+	}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			policy := newMutatingPolicyForController([]string{"deployments", "cronjobs"}, tt.mutations)
+			policy.Spec.Variables = tt.variables
+			inputCopy := policy.DeepCopy()
+			result, err := Autogen(policy)
+			require.NoError(t, err)
+			assert.Equal(t, inputCopy, policy, "input policy must be unchanged")
+			if !tt.aliased {
+				assert.Contains(t, result, autogen.AutogenDefaults)
+				assert.NotContains(t, result, ExtractionReplacementsRef)
+				return
+			}
+			require.Contains(t, result, ExtractionReplacementsRef, "got refs %v", sets.List(sets.KeySet(result)))
+			assert.NotContains(t, result, autogen.AutogenDefaults)
+			assert.NotContains(t, result, autogen.AutogenCronjobs)
+			generated := result[ExtractionReplacementsRef]
+			assert.Len(t, generated.Targets, 2)
+			assert.Equal(t, inputCopy.Spec.Mutations, generated.Spec.Mutations, "extraction mode keeps the expressions as written")
+		})
+	}
+}
