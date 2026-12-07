@@ -12,6 +12,7 @@ import (
 	"github.com/go-git/go-billy/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/api/equality"
 )
 
 func TestLoad(t *testing.T) {
@@ -764,4 +765,90 @@ spec:
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "bogusField")
 	assert.Empty(t, res)
+}
+
+// loadMAPVersion writes manifest with %[1]s replaced by version and loads it.
+func loadMAPVersion(t *testing.T, manifest, version string) *LoaderResults {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "map.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(fmt.Sprintf(manifest, version)), 0o600))
+	res, err := Load(nil, "", path)
+	require.NoError(t, err)
+	return res
+}
+
+func TestLoad_MutatingAdmissionPolicyV1MatchesV1beta1(t *testing.T) {
+	// The binding restricts matching so that its matchResources must survive the load.
+	const manifest = `
+apiVersion: admissionregistration.k8s.io/%[1]s
+kind: MutatingAdmissionPolicy
+metadata:
+  name: add-label
+spec:
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE"]
+      resources: ["configmaps"]
+  reinvocationPolicy: Never
+  mutations:
+  - patchType: ApplyConfiguration
+    applyConfiguration:
+      expression: >
+        Object{metadata: Object.metadata{labels: {"team": "a"}}}
+---
+apiVersion: admissionregistration.k8s.io/%[1]s
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: add-label-binding
+spec:
+  policyName: add-label
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        env: prod
+`
+	beta := loadMAPVersion(t, manifest, "v1beta1")
+	v1 := loadMAPVersion(t, manifest, "v1")
+	require.Len(t, beta.MAPs, 1)
+	require.Len(t, v1.MAPs, 1)
+	require.Len(t, beta.MAPBindings, 1)
+	require.Len(t, v1.MAPBindings, 1)
+	// The v1 to v1beta1 conversion turns nil lists into empty ones, so compare semantically.
+	assert.True(t, equality.Semantic.DeepEqual(beta.MAPs[0].Spec, v1.MAPs[0].Spec), "policy spec: v1beta1 %+v, v1 %+v", beta.MAPs[0].Spec, v1.MAPs[0].Spec)
+	assert.True(t, equality.Semantic.DeepEqual(beta.MAPBindings[0].Spec, v1.MAPBindings[0].Spec), "binding spec: v1beta1 %+v, v1 %+v", beta.MAPBindings[0].Spec, v1.MAPBindings[0].Spec)
+	assert.Equal(t, "add-label", v1.MAPBindings[0].Spec.PolicyName)
+	require.NotNil(t, v1.MAPBindings[0].Spec.MatchResources)
+	assert.Equal(t, map[string]string{"env": "prod"}, v1.MAPBindings[0].Spec.MatchResources.NamespaceSelector.MatchLabels)
+}
+
+func TestLoad_MutatingAdmissionPolicyV1SchemaValidation(t *testing.T) {
+	// resources must be a list, so the schema rejects this document for both versions.
+	const manifest = `
+apiVersion: admissionregistration.k8s.io/%[1]s
+kind: MutatingAdmissionPolicy
+metadata:
+  name: add-label
+spec:
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE"]
+      resources: 5
+  reinvocationPolicy: Never
+  mutations:
+  - patchType: ApplyConfiguration
+    applyConfiguration:
+      expression: Object{}
+`
+	for _, version := range []string{"v1beta1", "v1"} {
+		t.Run(version, func(t *testing.T) {
+			res := loadMAPVersion(t, manifest, version)
+			assert.Empty(t, res.MAPs)
+			require.Len(t, res.NonFatalErrors, 1)
+			assert.Contains(t, res.NonFatalErrors[0].Error.Error(), "resources in body must be of type array")
+		})
+	}
 }

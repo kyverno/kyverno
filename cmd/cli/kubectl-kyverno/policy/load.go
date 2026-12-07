@@ -232,18 +232,20 @@ func kubectlValidateLoader() loader {
 				if blockErr, ok := pkgdeprecations.BuildKindError(gvk.Group, gvk.Version, gvk.Kind); ok {
 					return nil, blockErr
 				}
-				msg := err.Error()
-				if strings.Contains(msg, "Invalid value: value provided for unknown field") {
-					if pendingErr == nil {
-						pendingErr = err
-					}
-					continue
+				// No bundled schema covers MutatingAdmissionPolicy v1 yet. Load it against the
+				// v1beta1 schema, which has the same fields, so it gets the same schema validation
+				// as a v1beta1 document.
+				if v1Untyped, ok, v1Err := loadMAPV1WithBetaSchema(factory, gvk, document, err); ok {
+					untyped, err = v1Untyped, v1Err
 				}
-				// No bundled schema covers MutatingAdmissionPolicy v1 yet. Decode it without
-				// schema validation; the typed conversion below still rejects unknown fields.
-				if untypedNoSchema, ok := decodeWithoutSchema(gvk, document, err); ok {
-					untyped = untypedNoSchema
-				} else {
+				if err != nil {
+					msg := err.Error()
+					if strings.Contains(msg, "Invalid value: value provided for unknown field") {
+						if pendingErr == nil {
+							pendingErr = err
+						}
+						continue
+					}
 					// skip non-Kubernetes YAMLs and invalid types
 					results.addError(path, err)
 					continue
@@ -269,25 +271,42 @@ func kubectlValidateLoader() loader {
 	}
 }
 
-// decodeWithoutSchema decodes a document whose kind the loader supports but for which no
-// bundled OpenAPI schema exists.
-func decodeWithoutSchema(gvk schema.GroupVersionKind, document []byte, loadErr error) (unstructured.Unstructured, bool) {
-	if gvk != mapV1 && gvk != mapBindingV1 {
-		return unstructured.Unstructured{}, false
+// loadMAPV1WithBetaSchema loads a MutatingAdmissionPolicy or MutatingAdmissionPolicyBinding
+// written as v1 against the v1beta1 schema, and returns it as v1 again. It applies only when the
+// load failed because no v1 schema exists; ok is false for every other document or error.
+func loadMAPV1WithBetaSchema(factory resourceloader.Loader, gvk schema.GroupVersionKind, document []byte, loadErr error) (unstructured.Unstructured, bool, error) {
+	var betaGVK schema.GroupVersionKind
+	switch gvk {
+	case mapV1:
+		betaGVK = mapV1beta1
+	case mapBindingV1:
+		betaGVK = mapBindingV1beta1
+	default:
+		return unstructured.Unstructured{}, false, nil
 	}
 	// Only a missing schema qualifies; a schema that exists and rejects the document must not be bypassed.
 	if !strings.Contains(loadErr.Error(), "failed to retrieve validator") {
-		return unstructured.Unstructured{}, false
+		return unstructured.Unstructured{}, false, nil
 	}
 	jsonData, err := yaml.YAMLToJSON(document)
 	if err != nil {
-		return unstructured.Unstructured{}, false
+		return unstructured.Unstructured{}, false, nil
 	}
-	var untyped unstructured.Unstructured
-	if err := untyped.UnmarshalJSON(jsonData); err != nil || untyped.GroupVersionKind() != gvk {
-		return unstructured.Unstructured{}, false
+	var asBeta unstructured.Unstructured
+	if err := asBeta.UnmarshalJSON(jsonData); err != nil {
+		return unstructured.Unstructured{}, false, nil
 	}
-	return untyped, true
+	asBeta.SetAPIVersion(betaGVK.GroupVersion().String())
+	betaDocument, err := asBeta.MarshalJSON()
+	if err != nil {
+		return unstructured.Unstructured{}, false, nil
+	}
+	_, untyped, err := factory.Load(betaDocument)
+	if err != nil {
+		return unstructured.Unstructured{}, true, fmt.Errorf("%s %s, checked against the %s schema: %w", gvk.Kind, gvk.Version, betaGVK.Version, err)
+	}
+	untyped.SetAPIVersion(gvk.GroupVersion().String())
+	return untyped, true, nil
 }
 
 // handleListItems processes a v1.List object by extracting and processing its items
