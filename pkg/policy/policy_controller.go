@@ -2,6 +2,7 @@ package policy
 
 import (
 	"context"
+	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/go-logr/logr"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/background/gpol"
+	celengine "github.com/kyverno/kyverno/pkg/cel/engine"
 	celpolicies "github.com/kyverno/kyverno/pkg/cel/policies"
 	gpolengine "github.com/kyverno/kyverno/pkg/cel/policies/gpol/engine"
 	"github.com/kyverno/kyverno/pkg/client/clientset/versioned"
@@ -50,11 +52,12 @@ type policyController struct {
 	client        dclient.Interface
 	kyvernoClient versioned.Interface
 
-	gpolInformer  policiesv1beta1informers.GeneratingPolicyInformer
-	ngpolInformer policiesv1beta1informers.NamespacedGeneratingPolicyInformer
-	mpolInformer  policiesv1beta1informers.MutatingPolicyInformer
-	nmpolInformer policiesv1beta1informers.NamespacedMutatingPolicyInformer
-	polexInformer policiesv1beta1informers.PolicyExceptionInformer
+	gpolInformer   policiesv1beta1informers.GeneratingPolicyInformer
+	ngpolInformer  policiesv1beta1informers.NamespacedGeneratingPolicyInformer
+	mpolInformer   policiesv1beta1informers.MutatingPolicyInformer
+	nmpolInformer  policiesv1beta1informers.NamespacedMutatingPolicyInformer
+	polexInformer  policiesv1beta1informers.PolicyExceptionInformer
+	exceptionScope celengine.ExceptionScope
 
 	eventGen      event.Interface
 	eventRecorder events.EventRecorder
@@ -105,6 +108,7 @@ func NewPolicyController(
 	mpolInformer policiesv1beta1informers.MutatingPolicyInformer,
 	nmpolInformer policiesv1beta1informers.NamespacedMutatingPolicyInformer,
 	polexInformer policiesv1beta1informers.PolicyExceptionInformer,
+	exceptionScope celengine.ExceptionScope,
 	urInformer kyvernov2informers.UpdateRequestInformer,
 	eventGen event.Interface,
 	log logr.Logger,
@@ -127,15 +131,16 @@ func NewPolicyController(
 	eventBroadcaster.StartRecordingToSink(stopCh)
 
 	pc := policyController{
-		client:        client,
-		kyvernoClient: kyvernoClient,
-		gpolInformer:  gpolInformer,
-		ngpolInformer: ngpolInformer,
-		mpolInformer:  mpolInformer,
-		nmpolInformer: nmpolInformer,
-		polexInformer: polexInformer,
-		eventGen:      eventGen,
-		eventRecorder: eventBroadcaster.NewRecorder(scheme.Scheme, "policy_controller"),
+		client:         client,
+		kyvernoClient:  kyvernoClient,
+		gpolInformer:   gpolInformer,
+		ngpolInformer:  ngpolInformer,
+		mpolInformer:   mpolInformer,
+		nmpolInformer:  nmpolInformer,
+		polexInformer:  polexInformer,
+		exceptionScope: exceptionScope,
+		eventGen:       eventGen,
+		eventRecorder:  eventBroadcaster.NewRecorder(scheme.Scheme, "policy_controller"),
 		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
 			workqueue.DefaultTypedControllerRateLimiter[any](),
 			workqueue.TypedRateLimitingQueueConfig[any]{Name: "policy"},
@@ -279,7 +284,7 @@ func (pc *policyController) addPolicyException(obj interface{}) {
 	if !ok || polex == nil {
 		return
 	}
-	for _, policyKey := range generatingPolicyKeysForException(polex) {
+	for _, policyKey := range generatingPolicyKeysForException(polex, pc.exceptionScope) {
 		pc.reconcileGeneratingPolicyKeyForException(policyKey, false)
 	}
 }
@@ -291,12 +296,13 @@ func (pc *policyController) updatePolicyException(old, cur interface{}) {
 		return
 	}
 	if datautils.DeepEqual(oldPolex.Spec, newPolex.Spec) &&
+		maps.Equal(oldPolex.GetLabels(), newPolex.GetLabels()) &&
 		celpolicies.IsKyvernoOwnedException(oldPolex) == celpolicies.IsKyvernoOwnedException(newPolex) {
 		return
 	}
 	seen := make(map[string]struct{})
 	for _, polex := range []*policiesv1beta1.PolicyException{oldPolex, newPolex} {
-		for _, policyKey := range generatingPolicyKeysForException(polex) {
+		for _, policyKey := range generatingPolicyKeysForException(polex, pc.exceptionScope) {
 			if _, ok := seen[policyKey]; ok {
 				continue
 			}
@@ -311,12 +317,12 @@ func (pc *policyController) deletePolicyException(obj interface{}) {
 	if !ok || polex == nil {
 		return
 	}
-	for _, policyKey := range generatingPolicyKeysForException(polex) {
+	for _, policyKey := range generatingPolicyKeysForException(polex, pc.exceptionScope) {
 		pc.reconcileGeneratingPolicyKeyForException(policyKey, true)
 	}
 }
 
-func generatingPolicyKeysForException(polex *policiesv1beta1.PolicyException) []string {
+func generatingPolicyKeysForException(polex *policiesv1beta1.PolicyException, scope celengine.ExceptionScope) []string {
 	if polex == nil {
 		return nil
 	}
@@ -338,15 +344,14 @@ func generatingPolicyKeysForException(polex *policiesv1beta1.PolicyException) []
 		}
 		switch ref.Kind {
 		case "GeneratingPolicy":
-			addKey(ref.Name)
+			if scope.Applies(polex, "GeneratingPolicy", ref.Name, "") {
+				addKey(ref.Name)
+			}
 		case "NamespacedGeneratingPolicy":
 			for _, ns := range polex.Spec.Namespaces {
-				if ns != "" {
+				if ns != "" && scope.Applies(polex, "NamespacedGeneratingPolicy", ref.Name, ns) {
 					addKey(ns + "/" + ref.Name)
 				}
-			}
-			if polex.GetNamespace() != "" {
-				addKey(polex.GetNamespace() + "/" + ref.Name)
 			}
 		}
 	}

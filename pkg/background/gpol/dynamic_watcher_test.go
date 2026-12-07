@@ -4097,6 +4097,10 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		mcCoord := &MockClient{}
 		firstStarted := make(chan struct{})
 		releaseFirst := make(chan struct{})
+		var releaseFirstOnce sync.Once
+		releaseFirstFn := func() {
+			releaseFirstOnce.Do(func() { close(releaseFirst) })
+		}
 		var (
 			coordDelMu   sync.Mutex
 			coordDeleted []string
@@ -4114,6 +4118,7 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		}
 		wmCoord := NewWatchManager(logging.WithName("test"), mcCoord)
 		t.Cleanup(wmCoord.Shutdown)
+		t.Cleanup(releaseFirstFn)
 		wmCoord.policyRefs["pol-remove-coord"] = []schema.GroupVersionResource{cmGVR}
 		wmCoord.refCount[cmGVR] = 1
 		wmCoord.dynamicWatchers[cmGVR] = &watcher{
@@ -4128,7 +4133,11 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		go func() {
 			cleanupDone <- wmCoord.deleteClonesByPolicyTriggerSourceUID(context.Background(), "pol-remove-coord", "uid-tr-1", "uid-del-src")
 		}()
-		<-firstStarted
+		select {
+		case <-firstStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for first clone DELETE to start")
+		}
 
 		var removeFinished atomic.Bool
 		removeDone := make(chan struct{})
@@ -4147,9 +4156,17 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		}, time.Second, 2*time.Millisecond)
 		assert.False(t, removeFinished.Load(), "RemoveWatchersForPolicy must wait for already-admitted clone DELETE to finish")
 
-		close(releaseFirst)
-		<-removeDone
-		<-cleanupDone
+		releaseFirstFn()
+		select {
+		case <-removeDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for RemoveWatchersForPolicy to drain admitted clone DELETE")
+		}
+		select {
+		case <-cleanupDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for deleteClonesByPolicyTriggerSourceUID to return")
+		}
 
 		coordDelMu.Lock()
 		gotCoordDeleted := append([]string(nil), coordDeleted...)
@@ -4190,6 +4207,10 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		mcStop := &MockClient{}
 		inConflictGet := make(chan struct{})
 		releaseConflictGet := make(chan struct{})
+		var releaseConflictOnce sync.Once
+		releaseConflictGetFn := func() {
+			releaseConflictOnce.Do(func() { close(releaseConflictGet) })
+		}
 		mcStop.deleteFn = func(_ context.Context, _, _, _, _ string, _ bool, _ metav1.DeleteOptions) error {
 			return apierrors.NewConflict(cmGVR.GroupResource(), "stop-409-cm", errors.New("rv conflict"))
 		}
@@ -4202,6 +4223,7 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		}
 		wmStop := NewWatchManager(logging.WithName("test"), mcStop)
 		t.Cleanup(wmStop.Shutdown)
+		t.Cleanup(releaseConflictGetFn)
 		wmStop.dynamicWatchers[cmGVR] = &watcher{
 			watcher:       watch.MockWatcher{StopFunc: func() {}},
 			metadataCache: map[types.UID]Resource{stopClone.GetUID(): stopRes},
@@ -4211,7 +4233,11 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 			defer close(del409Done)
 			_ = wmStop.deleteClonesByPolicyTriggerSourceUID(context.Background(), "pol-stop-409", "uid-tr-stop", "uid-src-stop")
 		}()
-		<-inConflictGet
+		select {
+		case <-inConflictGet:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for conflict GET to start")
+		}
 		stopDone := make(chan struct{})
 		go func() {
 			defer close(stopDone)
@@ -4224,12 +4250,130 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 			wmStop.lock.Unlock()
 			return cleared
 		}, time.Second, 2*time.Millisecond)
-		close(releaseConflictGet)
-		<-del409Done
-		<-stopDone
+		releaseConflictGetFn()
+		select {
+		case <-del409Done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for conflict DELETE attempt to finish")
+		}
+		select {
+		case <-stopDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for StopWatchers to return")
+		}
 		wmStop.lock.Lock()
 		assert.Empty(t, wmStop.pendingCloneDeletes)
 		wmStop.lock.Unlock()
+
+		// 4. Two concurrent StopWatchers calls must both wait until an in-flight clone DELETE finishes!
+		concClone, concRes := makeClone("pol-conc-stop", "conc-stop-cm", "uid-conc-stop", "uid-tr-conc", "uid-src-conc")
+		mcConc := &MockClient{}
+		inConcDel := make(chan struct{})
+		releaseConcDel := make(chan struct{})
+		var releaseConcOnce sync.Once
+		releaseConcDelFn := func() {
+			releaseConcOnce.Do(func() { close(releaseConcDel) })
+		}
+		mcConc.deleteFn = func(_ context.Context, _, _, _, _ string, _ bool, _ metav1.DeleteOptions) error {
+			close(inConcDel)
+			<-releaseConcDel
+			return nil
+		}
+		wmConc := NewWatchManager(logging.WithName("test"), mcConc)
+		t.Cleanup(wmConc.Shutdown)
+		t.Cleanup(releaseConcDelFn)
+		wmConc.dynamicWatchers[cmGVR] = &watcher{
+			watcher:       watch.MockWatcher{StopFunc: func() {}},
+			metadataCache: map[types.UID]Resource{concClone.GetUID(): concRes},
+		}
+		concDelDone := make(chan struct{})
+		go func() {
+			defer close(concDelDone)
+			_ = wmConc.deleteClonesByPolicyTriggerSourceUID(context.Background(), "pol-conc-stop", "uid-tr-conc", "uid-src-conc")
+		}()
+		select {
+		case <-inConcDel:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for blocked clone DELETE to start")
+		}
+		var stop1Finished, stop2Finished atomic.Bool
+		stop1Done := make(chan struct{})
+		stop2Done := make(chan struct{})
+		go func() {
+			wmConc.StopWatchers()
+			stop1Finished.Store(true)
+			close(stop1Done)
+		}()
+		require.Eventually(t, func() bool {
+			wmConc.lock.Lock()
+			emptyWatchers := len(wmConc.dynamicWatchers) == 0
+			wmConc.lock.Unlock()
+			return emptyWatchers
+		}, time.Second, 2*time.Millisecond)
+		go func() {
+			wmConc.StopWatchers()
+			stop2Finished.Store(true)
+			close(stop2Done)
+		}()
+		time.Sleep(20 * time.Millisecond)
+		assert.False(t, stop1Finished.Load(), "first StopWatchers must wait for in-flight clone DELETE")
+		assert.False(t, stop2Finished.Load(), "concurrent second StopWatchers must also wait for in-flight clone DELETE")
+
+		releaseConcDelFn()
+		for _, ch := range []chan struct{}{stop1Done, stop2Done, concDelDone} {
+			select {
+			case <-ch:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for concurrent StopWatchers callers to finish")
+			}
+		}
+
+		// 5. Multi-item resource.List propagation updates ONLY the clone whose GenerateSourceUIDLabel matches the updated source!
+		listClone1, listRes1 := makeClone("pol-list-iso", "list-cm-1", "uid-list-c1", "uid-tr-list", "uid-list-src-1")
+		listClone2, listRes2 := makeClone("pol-list-iso", "list-cm-2", "uid-list-c2", "uid-tr-list", "uid-list-src-2")
+		listClone3, listRes3 := makeClone("pol-list-iso", "list-cm-3", "uid-list-c3", "uid-tr-list", "uid-list-src-3")
+		var (
+			updatedNamesMu sync.Mutex
+			updatedNames   []string
+		)
+		mcListIso := &MockClient{
+			// Deliberately return all 3 clones so handleUpdateFromWatcher's own source-UID guard is exercised.
+			listItems: []unstructured.Unstructured{*listClone1.DeepCopy(), *listClone2.DeepCopy(), *listClone3.DeepCopy()},
+			updateFn: func(obj interface{}) {
+				u := obj.(*unstructured.Unstructured).DeepCopy()
+				updatedNamesMu.Lock()
+				updatedNames = append(updatedNames, u.GetName())
+				updatedNamesMu.Unlock()
+			},
+		}
+		wmListIso := NewWatchManager(logging.WithName("test"), mcListIso)
+		t.Cleanup(wmListIso.Shutdown)
+		wmListIso.dynamicWatchers[cmGVR] = &watcher{
+			watcher: watch.MockWatcher{StopFunc: func() {}},
+			metadataCache: map[types.UID]Resource{
+				listClone1.GetUID(): listRes1,
+				listClone2.GetUID(): listRes2,
+				listClone3.GetUID(): listRes3,
+			},
+		}
+		updatedSrc2 := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"metadata": map[string]interface{}{
+					"name":            "src-cm-2",
+					"namespace":       "src-ns",
+					"uid":             "uid-list-src-2",
+					"resourceVersion": "55",
+				},
+				"data": map[string]interface{}{"k": "v2"},
+			},
+		}
+		wmListIso.handleUpdate(updatedSrc2, cmGVR)
+		updatedNamesMu.Lock()
+		gotUpdatedNames := append([]string(nil), updatedNames...)
+		updatedNamesMu.Unlock()
+		assert.Equal(t, []string{"list-cm-2"}, gotUpdatedNames, "source update must propagate only to clone matching sourceUID")
 	})
 }
 

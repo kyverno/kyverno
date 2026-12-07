@@ -326,22 +326,64 @@ func TestHasExceptions_NoRecompilation(t *testing.T) {
 			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "clone-pol", Kind: "GeneratingPolicy"}},
 		},
 	}
+	polErr := errors.New("policy lister unavailable")
+	polexErr := errors.New("exception lister unavailable")
 
-	comp := &countingCompiler{Compiler: compiler.NewCompiler()}
-	fp := NewFetchProvider(
-		comp,
-		&fakeGpolLister{policy: gpol},
-		&fakeNgpolLister{policies: map[string]*policiesv1beta1.NamespacedGeneratingPolicy{"tenant-a/ns-clone-pol": ngpol}},
-		&fakePolexLister{exceptions: []*policiesv1beta1.PolicyException{polex}},
-		true,
-	)
+	tests := []struct {
+		name        string
+		key         string
+		gpolLister  *fakeGpolLister
+		ngpolLister *fakeNgpolLister
+		polexLister *fakePolexLister
+		want        bool
+		wantErr     error
+	}{
+		{
+			name:        "cluster policy with matching exception",
+			key:         "clone-pol",
+			gpolLister:  &fakeGpolLister{policy: gpol},
+			ngpolLister: &fakeNgpolLister{},
+			polexLister: &fakePolexLister{exceptions: []*policiesv1beta1.PolicyException{polex}},
+			want:        true,
+		},
+		{
+			name:        "namespaced policy without matching exception",
+			key:         "tenant-a/ns-clone-pol",
+			gpolLister:  &fakeGpolLister{policy: gpol},
+			ngpolLister: &fakeNgpolLister{policies: map[string]*policiesv1beta1.NamespacedGeneratingPolicy{"tenant-a/ns-clone-pol": ngpol}},
+			polexLister: &fakePolexLister{exceptions: []*policiesv1beta1.PolicyException{polex}},
+			want:        false,
+		},
+		{
+			name:        "policy lister lookup failure propagates error without compilation",
+			key:         "clone-pol",
+			gpolLister:  &fakeGpolLister{err: polErr},
+			ngpolLister: &fakeNgpolLister{},
+			polexLister: &fakePolexLister{exceptions: []*policiesv1beta1.PolicyException{polex}},
+			wantErr:     polErr,
+		},
+		{
+			name:        "exception lister lookup failure propagates error without compilation",
+			key:         "clone-pol",
+			gpolLister:  &fakeGpolLister{policy: gpol},
+			ngpolLister: &fakeNgpolLister{},
+			polexLister: &fakePolexLister{err: polexErr},
+			wantErr:     polexErr,
+		},
+	}
 
-	has, err := fp.HasExceptions("clone-pol")
-	require.NoError(t, err)
-	assert.True(t, has)
-
-	hasNS, err := fp.HasExceptions("tenant-a/ns-clone-pol")
-	require.NoError(t, err)
-	assert.False(t, hasNS)
-	assert.Zero(t, comp.calls, "HasExceptions must not compile CEL programs")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			comp := &countingCompiler{Compiler: compiler.NewCompiler()}
+			fp := NewFetchProvider(comp, tt.gpolLister, tt.ngpolLister, tt.polexLister, true)
+			has, err := fp.HasExceptions(tt.key)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, tt.want, has)
+			}
+			assert.Zero(t, comp.calls, "HasExceptions must not compile CEL programs")
+		})
+	}
 }

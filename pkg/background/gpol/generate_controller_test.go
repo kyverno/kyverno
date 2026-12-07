@@ -2454,6 +2454,279 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 			c, getErr := clientNSafe.GetResource(context.Background(), "v1", "Secret", "nullsafe-target-ns", "late-sec")
 			return getErr == nil && c != nil
 		}, 3*time.Second, 20*time.Millisecond, "UPDATE-only policy with null-safe oldObject fallback must watch missing source and clone it when created")
+
+		// Verify zero-source failed synchronized re-evaluation invalidates complete/allowDirectClone while retaining live source watches!
+		zeroFailNS := makeUnstructured("1", "", "v1", "Namespace", "zerofail-target-ns", "", "uid-zerofail-ns", nil)
+		zeroFailSrc := makeUnstructured("2", "", "v1", "Secret", "zerofail-sec", "zerofail-src-ns", "uid-zerofail-src", nil)
+		require.NoError(t, unstructured.SetNestedField(zeroFailSrc.Object, "djE=", "data", "k"))
+		zeroFailPol := &policiesv1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "zerofail-clone-pol"},
+			Spec: policiesv1beta1.GeneratingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+					SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+				},
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+							Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
+						},
+					}},
+				},
+				Variables: []admissionregistrationv1.Variable{
+					{Name: "nsName", Expression: "object.metadata.name"},
+					{Name: "source", Expression: `resource.Get("v1", "secrets", "zerofail-src-ns", "zerofail-sec")`},
+				},
+				Generation: []policiesv1beta1.Generation{
+					{Expression: `generator.Apply(variables.nsName, [variables.source])`},
+				},
+			},
+		}
+		ctrlZF, wmZF, _, statusZF := newHarness(t, zeroFailPol, zeroFailNS, zeroFailSrc)
+		provZF := ctrlZF.provider.(*testProvider)
+		require.NoError(t, ctrlZF.ProcessUR(&kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-zf-1"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELGenerate,
+				Policy: zeroFailPol.Name,
+				RuleContext: []kyvernov2.RuleContext{
+					{Rule: zeroFailPol.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*zeroFailNS)},
+				},
+			},
+		}))
+		wmZF.lock.Lock()
+		zfEntryBefore := wmZF.watchedSources[zeroFailPol.Name][zeroFailNS.GetUID()]
+		wmZF.lock.Unlock()
+		assert.True(t, zfEntryBefore.complete)
+		assert.True(t, zfEntryBefore.allowDirectClone)
+		assert.Len(t, zfEntryBefore.sources, 1)
+
+		// Now update the policy so evaluation fails in a matchCondition BEFORE reading any source!
+		brokenPol := zeroFailPol.DeepCopy()
+		brokenPol.Spec.MatchConditions = []admissionregistrationv1.MatchCondition{{
+			Name:       "early-div-zero",
+			Expression: `(1 / (object.metadata.name == "zerofail-target-ns" ? 0 : 1)) == 1`,
+		}}
+		compiledBroken, errsBroken := gpolcompiler.NewCompiler().Compile(brokenPol, nil)
+		require.Empty(t, errsBroken)
+		provZF.mu.Lock()
+		provZF.policy = gpolengine.Policy{Policy: brokenPol, CompiledPolicy: compiledBroken}
+		provZF.mu.Unlock()
+
+		require.NoError(t, ctrlZF.ProcessUR(&kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-zf-2"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELGenerate,
+				Policy: zeroFailPol.Name,
+				RuleContext: []kyvernov2.RuleContext{
+					{Rule: zeroFailPol.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*zeroFailNS)},
+				},
+			},
+		}))
+		assert.True(t, statusZF.isFailed(), "early matchCondition runtime error must mark UR failed")
+		wmZF.lock.Lock()
+		zfEntryAfter := wmZF.watchedSources[zeroFailPol.Name][zeroFailNS.GetUID()]
+		wmZF.lock.Unlock()
+		assert.False(t, zfEntryAfter.complete, "zero-source failed evaluation must mark watchedSources incomplete")
+		assert.False(t, zfEntryAfter.allowDirectClone, "zero-source failed evaluation must disable direct-clone fast path")
+		assert.Len(t, zfEntryAfter.sources, 1, "previously watched source dependency must remain registered for recovery")
+
+		// Verify full PolicyException with reportResult: pass preserves synchronized clones and blocks propagation!
+		passPolexNS := makeUnstructured("1", "", "v1", "Namespace", "pass-polex-ns", "", "uid-pass-polex-ns", nil)
+		passPolexSrc := makeUnstructured("2", "", "v1", "Secret", "pass-polex-sec", "pass-polex-src-ns", "uid-pass-polex-src", nil)
+		require.NoError(t, unstructured.SetNestedField(passPolexSrc.Object, "djE=", "data", "k"))
+		passPolexPol := &policiesv1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "pass-polex-clone-pol"},
+			Spec: policiesv1beta1.GeneratingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+					SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+				},
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+							Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
+						},
+					}},
+				},
+				Variables: []admissionregistrationv1.Variable{
+					{Name: "nsName", Expression: "object.metadata.name"},
+					{Name: "source", Expression: `resource.Get("v1", "secrets", "pass-polex-src-ns", "pass-polex-sec")`},
+				},
+				Generation: []policiesv1beta1.Generation{
+					{Expression: `generator.Apply(variables.nsName, [variables.source])`},
+				},
+			},
+		}
+		ctrlPassEx, wmPassEx, clientPassEx, statusPassEx := newHarness(t, passPolexPol, passPolexNS, passPolexSrc)
+		ctrlPassEx.bindWatchManagerCallbacks()
+		provPassEx := ctrlPassEx.provider.(*testProvider)
+		require.NoError(t, ctrlPassEx.ProcessUR(&kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-pass-polex-init"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELGenerate,
+				Policy: passPolexPol.Name,
+				RuleContext: []kyvernov2.RuleContext{
+					{Rule: passPolexPol.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*passPolexNS)},
+				},
+			},
+		}))
+		passCloneInit, err := clientPassEx.GetResource(context.Background(), "v1", "Secret", "pass-polex-ns", "pass-polex-sec")
+		require.NoError(t, err)
+		require.NotNil(t, passCloneInit)
+
+		passPolex := &policiesv1beta1.PolicyException{
+			ObjectMeta: metav1.ObjectMeta{Name: "exempt-pass-result", Namespace: "default"},
+			Spec: policiesv1beta1.PolicyExceptionSpec{
+				ReportResult: "pass",
+				PolicyRefs:   []policiesv1beta1.PolicyRef{{Name: passPolexPol.Name, Kind: "GeneratingPolicy"}},
+				MatchConditions: []admissionregistrationv1.MatchCondition{{
+					Name:       "match-ns",
+					Expression: `object.metadata.name == "pass-polex-ns"`,
+				}},
+			},
+		}
+		compiledWithPassPolex, errsPassPolex := gpolcompiler.NewCompiler().Compile(passPolexPol, []*policiesv1beta1.PolicyException{passPolex})
+		require.Empty(t, errsPassPolex)
+		provPassEx.mu.Lock()
+		provPassEx.policy = gpolengine.Policy{
+			Policy:         passPolexPol,
+			CompiledPolicy: compiledWithPassPolex,
+			Exceptions:     []*policiesv1beta1.PolicyException{passPolex},
+		}
+		provPassEx.mu.Unlock()
+
+		require.NoError(t, ctrlPassEx.ProcessUR(&kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-pass-polex-exempt"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELGenerate,
+				Policy: passPolexPol.Name,
+				RuleContext: []kyvernov2.RuleContext{
+					{Rule: passPolexPol.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*passPolexNS)},
+				},
+			},
+		}))
+		assert.False(t, statusPassEx.isFailed())
+		passCloneAfter, err := clientPassEx.GetResource(context.Background(), "v1", "Secret", "pass-polex-ns", "pass-polex-sec")
+		require.NoError(t, err, "full PolicyException with reportResult: pass must preserve existing synchronized clone")
+		require.NotNil(t, passCloneAfter)
+		wmPassEx.lock.Lock()
+		assert.True(t, wmPassEx.isTriggerSkippedLocked(passPolexPol.Name, passPolexNS.GetUID()), "reportResult: pass full exemption must record skippedTriggers marker")
+		wmPassEx.lock.Unlock()
+
+		// Verify UPDATE-only synchronized policy with computed-false null fallback (1 == 2) preserves clone on synthetic source UPDATE,
+		// while still deleting the clone when a history-independent matchCondition authoritatively fails!
+		compFalseOldNS := makeUnstructured("1", "", "v1", "Namespace", "compfalse-ns", "", "uid-compfalse-ns", map[string]string{"phase": "init", "enabled": "true"})
+		compFalseNewNS := makeUnstructured("2", "", "v1", "Namespace", "compfalse-ns", "", "uid-compfalse-ns", map[string]string{"phase": "ready", "enabled": "true"})
+		compFalseSrc := makeUnstructured("3", "", "v1", "Secret", "compfalse-sec", "compfalse-src-ns", "uid-compfalse-src", nil)
+		require.NoError(t, unstructured.SetNestedField(compFalseSrc.Object, "djE=", "data", "k"))
+		compFalsePol := &policiesv1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "update-computed-false-fallback-pol"},
+			Spec: policiesv1beta1.GeneratingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+					SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+				},
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Update},
+							Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
+						},
+					}},
+				},
+				MatchConditions: []admissionregistrationv1.MatchCondition{
+					{
+						Name:       "enabled-guard",
+						Expression: `object.metadata.labels["enabled"] == "true"`,
+					},
+					{
+						Name:       "phase-changed-computed-null-fallback",
+						Expression: `oldObject == null ? (1 == 2) : oldObject.metadata.labels["phase"] != object.metadata.labels["phase"]`,
+					},
+				},
+				Variables: []admissionregistrationv1.Variable{
+					{Name: "nsName", Expression: "object.metadata.name"},
+					{Name: "source", Expression: `resource.Get("v1", "secrets", "compfalse-src-ns", "compfalse-sec")`},
+				},
+				Generation: []policiesv1beta1.Generation{
+					{Expression: `generator.Apply(variables.nsName, [variables.source])`},
+				},
+			},
+		}
+		ctrlCF, _, clientCF, _ := newHarness(t, compFalsePol, compFalseNewNS, compFalseSrc)
+		rawCFOld, err := compFalseOldNS.MarshalJSON()
+		require.NoError(t, err)
+		rawCFNew, err := compFalseNewNS.MarshalJSON()
+		require.NoError(t, err)
+		require.NoError(t, ctrlCF.ProcessUR(&kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-cf-admission"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELGenerate,
+				Policy: compFalsePol.Name,
+				Context: kyvernov2.UpdateRequestSpecContext{
+					AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+						Operation: admissionv1.Update,
+						AdmissionRequest: &admissionv1.AdmissionRequest{
+							Operation: admissionv1.Update,
+							Kind:      metav1.GroupVersionKind{Version: "v1", Kind: "Namespace"},
+							Resource:  metav1.GroupVersionResource{Version: "v1", Resource: "namespaces"},
+							Name:      compFalseNewNS.GetName(),
+							Object:    runtime.RawExtension{Raw: rawCFNew},
+							OldObject: runtime.RawExtension{Raw: rawCFOld},
+						},
+					},
+				},
+				RuleContext: []kyvernov2.RuleContext{
+					{Rule: compFalsePol.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*compFalseNewNS)},
+				},
+			},
+		}))
+		cfClone, err := clientCF.GetResource(context.Background(), "v1", "Secret", "compfalse-ns", "compfalse-sec")
+		require.NoError(t, err)
+		require.NotNil(t, cfClone)
+
+		// Synthetic source-driven UPDATE has no oldObject -> (1 == 2) evaluates false -> non-authoritative -> clone MUST survive!
+		require.NoError(t, ctrlCF.ProcessUR(&kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-cf-synth-update"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELGenerate,
+				Policy: compFalsePol.Name,
+				Context: kyvernov2.UpdateRequestSpecContext{
+					AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+						Operation: admissionv1.Update,
+					},
+				},
+				RuleContext: []kyvernov2.RuleContext{
+					{Rule: compFalsePol.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*compFalseNewNS)},
+				},
+			},
+		}))
+		cfCloneSurvived, err := clientCF.GetResource(context.Background(), "v1", "Secret", "compfalse-ns", "compfalse-sec")
+		require.NoError(t, err, "clone must survive synthetic UPDATE when computed null fallback (1 == 2) evaluates false")
+		require.NotNil(t, cfCloneSurvived)
+
+		// Now flip history-independent label enabled="false" on the live trigger -> non-match IS authoritative -> clone is deleted!
+		disabledCFNS := compFalseNewNS.DeepCopy()
+		disabledCFNS.SetLabels(map[string]string{"phase": "ready", "enabled": "false"})
+		_, err = clientCF.UpdateResource(context.Background(), "v1", "Namespace", "", disabledCFNS, false)
+		require.NoError(t, err)
+		require.NoError(t, ctrlCF.ProcessUR(&kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-cf-authoritative-nonmatch"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELGenerate,
+				Policy: compFalsePol.Name,
+				Context: kyvernov2.UpdateRequestSpecContext{
+					AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+						Operation: admissionv1.Update,
+					},
+				},
+				RuleContext: []kyvernov2.RuleContext{
+					{Rule: compFalsePol.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*disabledCFNS)},
+				},
+			},
+		}))
+		_, err = clientCF.GetResource(context.Background(), "v1", "Secret", "compfalse-ns", "compfalse-sec")
+		assert.True(t, apierrors.IsNotFound(err), "authoritative history-independent non-match must delete synchronized clone")
 	})
 }
 
