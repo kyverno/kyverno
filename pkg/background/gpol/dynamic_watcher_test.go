@@ -4282,6 +4282,10 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 		wmConc := NewWatchManager(logging.WithName("test"), mcConc)
 		t.Cleanup(wmConc.Shutdown)
 		t.Cleanup(releaseConcDelFn)
+		drainCh := make(chan int, 4)
+		wmConc.onStopWatchersDrain = func(n int) {
+			drainCh <- n
+		}
 		wmConc.dynamicWatchers[cmGVR] = &watcher{
 			watcher:       watch.MockWatcher{StopFunc: func() {}},
 			metadataCache: map[types.UID]Resource{concClone.GetUID(): concRes},
@@ -4304,18 +4308,23 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 			stop1Finished.Store(true)
 			close(stop1Done)
 		}()
-		require.Eventually(t, func() bool {
-			wmConc.lock.Lock()
-			emptyWatchers := len(wmConc.dynamicWatchers) == 0
-			wmConc.lock.Unlock()
-			return emptyWatchers
-		}, time.Second, 2*time.Millisecond)
+		select {
+		case n1 := <-drainCh:
+			assert.Equal(t, 1, n1, "first StopWatchers must select the blocked clone DELETE channel")
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for first StopWatchers drain barrier")
+		}
 		go func() {
 			wmConc.StopWatchers()
 			stop2Finished.Store(true)
 			close(stop2Done)
 		}()
-		time.Sleep(20 * time.Millisecond)
+		select {
+		case n2 := <-drainCh:
+			assert.Equal(t, 1, n2, "second StopWatchers must also select the blocked clone DELETE channel")
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for second StopWatchers drain barrier")
+		}
 		assert.False(t, stop1Finished.Load(), "first StopWatchers must wait for in-flight clone DELETE")
 		assert.False(t, stop2Finished.Load(), "concurrent second StopWatchers must also wait for in-flight clone DELETE")
 
