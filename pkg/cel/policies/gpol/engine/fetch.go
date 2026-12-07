@@ -79,3 +79,35 @@ func (fp *fetchProvider) Get(ctx context.Context, name string) (Policy, error) {
 		CompiledPolicy: compiled,
 	}, nil
 }
+
+// HasExceptions reports whether any PolicyException currently applies to name using only
+// in-memory informer listers, without recompiling CEL programs.
+func (fp *fetchProvider) HasExceptions(name string) (bool, error) {
+	if fp == nil || fp.polexLister == nil {
+		return false, nil
+	}
+	var (
+		policy       policiesv1beta1.GeneratingPolicyLike
+		fallbackKind string
+		err          error
+	)
+	if parts := strings.Split(name, "/"); len(parts) == 2 {
+		fallbackKind = "NamespacedGeneratingPolicy"
+		policy, err = fp.ngpolLister.NamespacedGeneratingPolicies(parts[0]).Get(parts[1])
+	} else {
+		fallbackKind = "GeneratingPolicy"
+		policy, err = fp.gpolLister.Get(name)
+	}
+	if err != nil {
+		return false, err
+	}
+	kind := policy.GetKind()
+	if kind == "" {
+		kind = fallbackKind
+	}
+	matched, err := fp.polexLister.ListForPolicy(kind, policy.GetName(), policy.GetNamespace())
+	if err != nil {
+		return false, err
+	}
+	return len(matched) > 0, nil
+}

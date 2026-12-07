@@ -3976,6 +3976,261 @@ func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
 			{op: "", uids: []types.UID{"uid-e"}},
 		}, seen)
 	})
+
+	t.Run("MarkTriggerSkippedWithToken rejects stale skips and blocks propagation independently of live exception callback", func(t *testing.T) {
+		t.Parallel()
+		fakeClient, err := dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			secretGVR: "SecretList",
+		})
+		require.NoError(t, err)
+		fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{secretGVR}))
+
+		wm := NewWatchManager(logging.WithName("test"), fakeClient)
+		t.Cleanup(wm.Shutdown)
+
+		tr := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "ns-skip", UID: "uid-tr-skip"}
+		tokStaleSkip := wm.NextSourceEvalToken("pol-skip-order", tr.UID)
+		tokNewerPass := wm.NextSourceEvalToken("pol-skip-order", tr.UID)
+
+		// Newer passing evaluation commits watchedSources first.
+		require.NoError(t, wm.SyncSourceWatchersWithState("pol-skip-order", &tr, []libs.WatchedSource{{
+			GVR:       secretGVR,
+			Namespace: "source-ns",
+			Name:      "sec-live",
+		}}, tokNewerPass, true, true, 1))
+
+		// Older concurrent evaluation returning RuleStatusSkip must NOT remove watchedSources or set skippedTriggers!
+		wm.MarkTriggerSkippedWithToken("pol-skip-order", &tr, tokStaleSkip)
+		wm.lock.Lock()
+		_, stillTracked := wm.watchedSources["pol-skip-order"][tr.UID]
+		isSkipped := wm.isTriggerSkippedLocked("pol-skip-order", tr.UID)
+		wm.lock.Unlock()
+		assert.True(t, stillTracked, "stale skip token must not drop newer source registration")
+		assert.False(t, isSkipped, "stale skip token must not mark trigger skipped")
+
+		// Conversely, a current skip token drops watchedSources, marks skipped, and rejects a stale passing commit!
+		tokStalePass := wm.NextSourceEvalToken("pol-skip-order", tr.UID)
+		tokCurrentSkip := wm.NextSourceEvalToken("pol-skip-order", tr.UID)
+		wm.MarkTriggerSkippedWithToken("pol-skip-order", &tr, tokCurrentSkip)
+		require.NoError(t, wm.SyncSourceWatchersWithState("pol-skip-order", &tr, []libs.WatchedSource{{
+			GVR:       secretGVR,
+			Namespace: "source-ns",
+			Name:      "sec-resurrect",
+		}}, tokStalePass, true, true, 1))
+		wm.lock.Lock()
+		_, trackedAfterCurrentSkip := wm.watchedSources["pol-skip-order"][tr.UID]
+		skippedAfterCurrentSkip := wm.isTriggerSkippedLocked("pol-skip-order", tr.UID)
+		wm.lock.Unlock()
+		assert.False(t, trackedAfterCurrentSkip, "current skip must remove source registration and reject older pass")
+		assert.True(t, skippedAfterCurrentSkip, "current skip marker must remain set")
+
+		// Independent skip-marker watcher test: cached clone, NO tracked sources, and policyHasExceptions returning FALSE.
+		makeSkipMarkerFixture := func(withMarker bool) (*MockClient, *WatchManager, *watcher, *unstructured.Unstructured) {
+			cloned := makeUnstructured("2", "", "v1", "Secret", "sec-clone", "target-ns", "uid-skip-clone", map[string]string{
+				kyverno.LabelAppManagedBy:       kyverno.ValueKyvernoApp,
+				common.GeneratePolicyLabel:      "pol-marker-only",
+				common.GeneratePolicyScopeLabel: common.GeneratePolicyScopeCluster,
+				common.GenerateTriggerUIDLabel:  string(tr.UID),
+				common.GenerateSourceUIDLabel:   "uid-marker-src",
+			})
+			require.NoError(t, unstructured.SetNestedField(cloned.Object, "djE=", "data", "k"))
+			mc := &MockClient{listItems: []unstructured.Unstructured{*cloned}}
+			dw := &watcher{metadataCache: map[types.UID]Resource{
+				cloned.GetUID(): {
+					Name:      cloned.GetName(),
+					Namespace: cloned.GetNamespace(),
+					Labels:    cloned.GetLabels(),
+					Hash:      reportutils.CalculateResourceHash(*cloned),
+					Data:      cloned,
+					PolicyKey: "pol-marker-only",
+				},
+			}}
+			fixtureWM := &WatchManager{
+				log:             logging.WithName("test"),
+				client:          mc,
+				dynamicWatchers: map[schema.GroupVersionResource]*watcher{secretGVR: dw},
+				policyHasExceptions: func(string) bool {
+					return false
+				},
+			}
+			if withMarker {
+				fixtureWM.MarkTriggerSkipped("pol-marker-only", &tr)
+			}
+			updatedSrc := makeUnstructured("3", "", "v1", "Secret", "sec-src", "source-ns", "uid-marker-src", nil)
+			require.NoError(t, unstructured.SetNestedField(updatedSrc.Object, "djI=", "data", "k"))
+			return mc, fixtureWM, dw, updatedSrc
+		}
+
+		mcSkipped, wmSkipped, dwSkipped, srcSkipped := makeSkipMarkerFixture(true)
+		wmSkipped.handleUpdateFromWatcher(dwSkipped, srcSkipped, secretGVR)
+		assert.Empty(t, mcSkipped.updated, "skippedTriggers marker alone must block propagation when watchedSources is empty and policyHasExceptions is false")
+
+		mcControl, wmControl, dwControl, srcControl := makeSkipMarkerFixture(false)
+		wmControl.handleUpdateFromWatcher(dwControl, srcControl, secretGVR)
+		assert.Len(t, mcControl.updated, 1, "identical fixture without skippedTriggers marker must permit propagation")
+	})
+
+	t.Run("RemoveWatchersForPolicy drains admitted clone deletes blocks unstarted ones and 409 rechecks live ownership", func(t *testing.T) {
+		t.Parallel()
+		cmGVR := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
+		makeClone := func(policyKey, name string, cloneUID, triggerUID, sourceUID types.UID) (*unstructured.Unstructured, Resource) {
+			obj := makeUnstructured("10", "", "v1", "ConfigMap", name, "target-ns", cloneUID, map[string]string{
+				kyverno.LabelAppManagedBy:       kyverno.ValueKyvernoApp,
+				common.GeneratePolicyLabel:      policyKey,
+				common.GeneratePolicyScopeLabel: common.GeneratePolicyScopeCluster,
+				common.GenerateTriggerUIDLabel:  string(triggerUID),
+				common.GenerateSourceUIDLabel:   string(sourceUID),
+			})
+			return obj, Resource{
+				Name:      obj.GetName(),
+				Namespace: obj.GetNamespace(),
+				PolicyKey: policyKey,
+				Hash:      "h",
+				Labels:    obj.GetLabels(),
+				Data:      obj,
+			}
+		}
+
+		// 1. Policy removal drains the 1st already-admitted DELETE and cancels the 2nd unstarted candidate!
+		clone1, res1 := makeClone("pol-remove-coord", "clone-1", "uid-clone-1", "uid-tr-1", "uid-del-src")
+		clone2, res2 := makeClone("pol-remove-coord", "clone-2", "uid-clone-2", "uid-tr-1", "uid-del-src")
+		mcCoord := &MockClient{}
+		firstStarted := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var (
+			coordDelMu   sync.Mutex
+			coordDeleted []string
+		)
+		mcCoord.deleteFn = func(_ context.Context, _, _, _, name string, _ bool, _ metav1.DeleteOptions) error {
+			coordDelMu.Lock()
+			first := len(coordDeleted) == 0
+			coordDeleted = append(coordDeleted, name)
+			coordDelMu.Unlock()
+			if first {
+				close(firstStarted)
+				<-releaseFirst
+			}
+			return nil
+		}
+		wmCoord := NewWatchManager(logging.WithName("test"), mcCoord)
+		t.Cleanup(wmCoord.Shutdown)
+		wmCoord.policyRefs["pol-remove-coord"] = []schema.GroupVersionResource{cmGVR}
+		wmCoord.refCount[cmGVR] = 1
+		wmCoord.dynamicWatchers[cmGVR] = &watcher{
+			watcher: watch.MockWatcher{StopFunc: func() {}},
+			metadataCache: map[types.UID]Resource{
+				clone1.GetUID(): res1,
+				clone2.GetUID(): res2,
+			},
+		}
+
+		cleanupDone := make(chan bool, 1)
+		go func() {
+			cleanupDone <- wmCoord.deleteClonesByPolicyTriggerSourceUID(context.Background(), "pol-remove-coord", "uid-tr-1", "uid-del-src")
+		}()
+		<-firstStarted
+
+		var removeFinished atomic.Bool
+		removeDone := make(chan struct{})
+		go func() {
+			wmCoord.RemoveWatchersForPolicy("pol-remove-coord", false)
+			removeFinished.Store(true)
+			close(removeDone)
+		}()
+
+		// Give RemoveWatchersForPolicy time to clear caches and block waiting on the admitted in-flight DELETE.
+		require.Eventually(t, func() bool {
+			wmCoord.lock.Lock()
+			_, hasRefs := wmCoord.policyRefs["pol-remove-coord"]
+			wmCoord.lock.Unlock()
+			return !hasRefs
+		}, time.Second, 2*time.Millisecond)
+		assert.False(t, removeFinished.Load(), "RemoveWatchersForPolicy must wait for already-admitted clone DELETE to finish")
+
+		close(releaseFirst)
+		<-removeDone
+		<-cleanupDone
+
+		coordDelMu.Lock()
+		gotCoordDeleted := append([]string(nil), coordDeleted...)
+		coordDelMu.Unlock()
+		assert.Len(t, gotCoordDeleted, 1, "unstarted second clone DELETE must be canceled once RemoveWatchersForPolicy runs")
+
+		// 2. 409 Conflict where live object keeps UID + source-uid but changes trigger-uid (or StopWatchers clears map during GET) must discard cleanup without retrying or panicking!
+		reassignedClone, reassignedRes := makeClone("pol-reassigned", "reassigned-cm", "uid-reassigned", "uid-tr-old", "uid-src-shared")
+		mcReassign := &MockClient{}
+		var reassignDeletes atomic.Int32
+		mcReassign.deleteFn = func(_ context.Context, _, _, _, _ string, _ bool, _ metav1.DeleteOptions) error {
+			reassignDeletes.Add(1)
+			return apierrors.NewConflict(cmGVR.GroupResource(), "reassigned-cm", errors.New("rv conflict"))
+		}
+		mcReassign.getFn = func(_ context.Context, _, _, _, _ string) (*unstructured.Unstructured, error) {
+			live := reassignedClone.DeepCopy()
+			live.SetResourceVersion("11")
+			lbls := live.GetLabels()
+			lbls[common.GenerateTriggerUIDLabel] = "uid-tr-new"
+			live.SetLabels(lbls)
+			return live, nil
+		}
+		wmReassign := NewWatchManager(logging.WithName("test"), mcReassign)
+		wmReassign.sourceRetryInterval = 5 * time.Millisecond
+		t.Cleanup(wmReassign.Shutdown)
+		wmReassign.dynamicWatchers[cmGVR] = &watcher{
+			watcher:       watch.MockWatcher{StopFunc: func() {}},
+			metadataCache: map[types.UID]Resource{reassignedClone.GetUID(): reassignedRes},
+		}
+		assert.True(t, wmReassign.deleteClonesByPolicyTriggerSourceUID(context.Background(), "pol-reassigned", "uid-tr-old", "uid-src-shared"))
+		wmReassign.lock.Lock()
+		assert.Empty(t, wmReassign.pendingCloneDeletes, "live trigger ownership change on 409 must discard pending cleanup")
+		wmReassign.lock.Unlock()
+		assert.Equal(t, int32(1), reassignDeletes.Load())
+
+		// 3. StopWatchers clearing pendingCloneDeletes during an in-flight 409 Conflict GET must not nil-map panic!
+		stopClone, stopRes := makeClone("pol-stop-409", "stop-409-cm", "uid-stop-409", "uid-tr-stop", "uid-src-stop")
+		mcStop := &MockClient{}
+		inConflictGet := make(chan struct{})
+		releaseConflictGet := make(chan struct{})
+		mcStop.deleteFn = func(_ context.Context, _, _, _, _ string, _ bool, _ metav1.DeleteOptions) error {
+			return apierrors.NewConflict(cmGVR.GroupResource(), "stop-409-cm", errors.New("rv conflict"))
+		}
+		mcStop.getFn = func(_ context.Context, _, _, _, _ string) (*unstructured.Unstructured, error) {
+			close(inConflictGet)
+			<-releaseConflictGet
+			live := stopClone.DeepCopy()
+			live.SetResourceVersion("12")
+			return live, nil
+		}
+		wmStop := NewWatchManager(logging.WithName("test"), mcStop)
+		t.Cleanup(wmStop.Shutdown)
+		wmStop.dynamicWatchers[cmGVR] = &watcher{
+			watcher:       watch.MockWatcher{StopFunc: func() {}},
+			metadataCache: map[types.UID]Resource{stopClone.GetUID(): stopRes},
+		}
+		del409Done := make(chan struct{})
+		go func() {
+			defer close(del409Done)
+			_ = wmStop.deleteClonesByPolicyTriggerSourceUID(context.Background(), "pol-stop-409", "uid-tr-stop", "uid-src-stop")
+		}()
+		<-inConflictGet
+		stopDone := make(chan struct{})
+		go func() {
+			defer close(stopDone)
+			wmStop.StopWatchers()
+		}()
+		// Allow StopWatchers to clear pendingCloneDeletes and block draining inflightCloneDeletes, then release GET.
+		require.Eventually(t, func() bool {
+			wmStop.lock.Lock()
+			cleared := wmStop.pendingCloneDeletes == nil
+			wmStop.lock.Unlock()
+			return cleared
+		}, time.Second, 2*time.Millisecond)
+		close(releaseConflictGet)
+		<-del409Done
+		<-stopDone
+		wmStop.lock.Lock()
+		assert.Empty(t, wmStop.pendingCloneDeletes)
+		wmStop.lock.Unlock()
+	})
 }
 
 type listCountingClient struct {

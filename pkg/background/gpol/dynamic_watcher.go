@@ -117,6 +117,11 @@ type pendingCloneDeleteKey struct {
 	downstreamUID types.UID
 }
 
+type skippedTriggerState struct {
+	trigger kyverno.ResourceSpec
+	seq     uint64
+}
+
 func sourceObservedUID(src libs.WatchedSource, uid types.UID) bool {
 	if uid == "" {
 		return false
@@ -224,7 +229,7 @@ type WatchManager struct {
 	watchedSources map[string]map[types.UID]triggerWatchedSources
 	// skippedTriggers records triggers whose latest evaluation returned RuleStatusSkip (PolicyException)
 	// so source updates do not propagate into exempted clones after watchedSources is released.
-	skippedTriggers map[string]map[types.UID]bool
+	skippedTriggers map[string]map[types.UID]skippedTriggerState
 	// policySourceGen increments whenever RemoveWatchersForPolicy runs so an unlocked
 	// registration in flight for a deleted/disabled policy drops its pending commit.
 	policySourceGen map[string]uint64
@@ -242,8 +247,9 @@ type WatchManager struct {
 	requeueRetrying       map[string]bool
 	// pendingCloneDeletes retains failed source-driven downstream clone deletions for backoff retry,
 	// mapping each key to the latest conflict-verified live ResourceVersion (or "" to use cached RV).
-	pendingCloneDeletes map[pendingCloneDeleteKey]string
-	cloneDeleteRetrying bool
+	pendingCloneDeletes  map[pendingCloneDeleteKey]string
+	inflightCloneDeletes map[string]map[chan struct{}]struct{}
+	cloneDeleteRetrying  bool
 	// refCount tracks the number of policies watching the same downstream GVR.
 	refCount map[schema.GroupVersionResource]int
 	// unmappedAcknowledged keeps UID-qualified acknowledged writes independently
@@ -324,6 +330,16 @@ func (wm *WatchManager) ensurePolicyHasExceptionsFunc(fn func(policyKey string) 
 		wm.policyHasExceptions = fn
 	}
 	wm.lock.Unlock()
+}
+
+func (wm *WatchManager) hasPolicyExceptions(policyKey string) bool {
+	if wm == nil || policyKey == "" {
+		return false
+	}
+	wm.lock.Lock()
+	fn := wm.policyHasExceptions
+	wm.lock.Unlock()
+	return fn != nil && fn(policyKey)
 }
 
 // pendingGenerate is an open generate window for one policy/trigger pair.
@@ -505,6 +521,7 @@ func (wm *WatchManager) registerSourceWatchers(
 	if !merge && len(sources) == 0 {
 		wm.recordTriggerRemovedSeqLocked(policyName, trigger.UID, evalToken)
 		wm.deleteTriggerSourcesEntryLocked(policyName, trigger.UID)
+		wm.clearTriggerSkippedLocked(policyName, trigger.UID)
 		wm.lock.Unlock()
 		return nil
 	}
@@ -784,21 +801,95 @@ func (wm *WatchManager) RemoveTriggerSources(policyName string, trigger *kyverno
 // exempted by a PolicyException so downstream source watchers do not copy new source revisions into
 // existing clones while the exemption remains in effect.
 func (wm *WatchManager) MarkTriggerSkipped(policyName string, trigger *kyverno.ResourceSpec) {
-	if wm == nil {
+	wm.MarkTriggerSkippedWithToken(policyName, trigger, 0)
+}
+
+// MarkTriggerSkippedWithToken is MarkTriggerSkipped ordered by an evaluation token from
+// NextSourceEvalToken so an older concurrent skip cannot overwrite source watches committed
+// by a newer passing evaluation.
+func (wm *WatchManager) MarkTriggerSkippedWithToken(policyName string, trigger *kyverno.ResourceSpec, evalToken uint64) {
+	if wm == nil || policyName == "" || trigger == nil || trigger.UID == "" {
 		return
 	}
 	wm.lock.Lock()
 	defer wm.lock.Unlock()
-	wm.removeTriggerSourcesLocked(policyName, trigger)
-	if policyName != "" && trigger != nil && trigger.UID != "" {
-		if wm.skippedTriggers == nil {
-			wm.skippedTriggers = map[string]map[types.UID]bool{}
-		}
-		if wm.skippedTriggers[policyName] == nil {
-			wm.skippedTriggers[policyName] = map[types.UID]bool{}
-		}
-		wm.skippedTriggers[policyName][trigger.UID] = true
+	if wm.shuttingDown {
+		return
 	}
+	if evalToken == 0 {
+		evalToken = wm.nextSourceEvalTokenLocked(policyName, trigger.UID)
+	}
+	if evalToken <= wm.triggerRemovedSeq[policyName][trigger.UID] {
+		return
+	}
+	if curEntry := wm.watchedSources[policyName][trigger.UID]; curEntry.commitSeq > evalToken {
+		return
+	}
+	if curSkip, ok := wm.skippedTriggers[policyName][trigger.UID]; ok && curSkip.seq > evalToken {
+		return
+	}
+	wm.recordTriggerRemovedSeqLocked(policyName, trigger.UID, evalToken)
+	wm.deleteTriggerSourcesEntryLocked(policyName, trigger.UID)
+	if wm.skippedTriggers == nil {
+		wm.skippedTriggers = map[string]map[types.UID]skippedTriggerState{}
+	}
+	if wm.skippedTriggers[policyName] == nil {
+		wm.skippedTriggers[policyName] = map[types.UID]skippedTriggerState{}
+	}
+	wm.skippedTriggers[policyName][trigger.UID] = skippedTriggerState{
+		trigger: *trigger,
+		seq:     evalToken,
+	}
+}
+
+func (wm *WatchManager) isTriggerSkippedLocked(policyName string, triggerUID types.UID) bool {
+	_, skipped := wm.skippedTriggers[policyName][triggerUID]
+	return skipped
+}
+
+// RequeuePolicyTriggers schedules background re-evaluation for all known triggers of policyName
+// (skipped triggers, active source-watched triggers, and cached downstreams) when PolicyExceptions
+// referencing policyName are added, updated, or deleted.
+func (wm *WatchManager) RequeuePolicyTriggers(policyName string) int {
+	if wm == nil || policyName == "" {
+		return 0
+	}
+	var (
+		requeueFn RequeueTriggerFunc
+		toRequeue map[string][]kyverno.ResourceSpec
+	)
+	wm.lock.Lock()
+	if wm.shuttingDown || wm.requeueTriggers == nil {
+		wm.lock.Unlock()
+		return 0
+	}
+	requeueFn = wm.requeueTriggers
+	for _, state := range wm.skippedTriggers[policyName] {
+		appendUniqueTrigger(&toRequeue, policyName, state.trigger)
+	}
+	for _, entry := range wm.watchedSources[policyName] {
+		appendUniqueTrigger(&toRequeue, policyName, entry.trigger)
+	}
+	for _, dw := range wm.dynamicWatchers {
+		if dw == nil {
+			continue
+		}
+		for _, res := range dw.metadataCache {
+			if matchesResourcePolicy(res, policyName) {
+				appendUniqueTrigger(&toRequeue, policyName, common.TriggerFromLabels(res.Labels))
+			}
+		}
+	}
+	for _, res := range wm.unmappedAcknowledged[policyName] {
+		appendUniqueTrigger(&toRequeue, policyName, common.TriggerFromLabels(res.Labels))
+	}
+	wm.lock.Unlock()
+
+	count := len(toRequeue[policyName])
+	if count > 0 {
+		wm.dispatchRequeueWithOp(requeueFn, "", toRequeue)
+	}
+	return count
 }
 
 func (wm *WatchManager) clearTriggerSkippedLocked(policyName string, triggerUID types.UID) {
@@ -1051,9 +1142,6 @@ func (wm *WatchManager) registerWatchers(policyName string, trigger *kyverno.Res
 		for _, gvr := range wm.policyRefs[policyName] {
 			newGVRs[gvr] = true
 		}
-	}
-	if reconcile && trigger != nil && trigger.UID != "" {
-		wm.clearTriggerSkippedLocked(policyName, trigger.UID)
 	}
 	// start a new watcher for each generated resource
 	for _, resource := range generatedResources {
@@ -1513,6 +1601,13 @@ func (wm *WatchManager) namespaceMissing(namespace string) bool {
 
 // RemoveWatchersForPolicy removes all downstream resources and watchers for a given policy name.
 func (wm *WatchManager) RemoveWatchersForPolicy(policyName string, deleteDownstream bool) {
+	inflightDones := wm.removeWatchersForPolicyLocked(policyName, deleteDownstream)
+	for _, done := range inflightDones {
+		<-done
+	}
+}
+
+func (wm *WatchManager) removeWatchersForPolicyLocked(policyName string, deleteDownstream bool) []<-chan struct{} {
 	wm.lock.Lock()
 	defer wm.lock.Unlock()
 
@@ -1599,6 +1694,11 @@ func (wm *WatchManager) RemoveWatchersForPolicy(policyName string, deleteDownstr
 			delete(wm.pendingCloneDeletes, k)
 		}
 	}
+	inflightDones := make([]<-chan struct{}, 0, len(wm.inflightCloneDeletes[policyName]))
+	for done := range wm.inflightCloneDeletes[policyName] {
+		inflightDones = append(inflightDones, done)
+	}
+	return inflightDones
 }
 
 // Shutdown permanently stops all watchers, cancels in-flight watch/list I/O, prevents new
@@ -1632,6 +1732,11 @@ func (wm *WatchManager) StopWatchers() {
 		for done := range wm.inflightWatchers {
 			dones = append(dones, done)
 		}
+		for _, byPolicy := range wm.inflightCloneDeletes {
+			for done := range byPolicy {
+				dones = append(dones, done)
+			}
+		}
 		wm.dynamicWatchers = map[schema.GroupVersionResource]*watcher{}
 		wm.policyRefs = map[string][]schema.GroupVersionResource{}
 		wm.sourceWatchers = map[sourceWatchKey]*sourceWatcher{}
@@ -1644,6 +1749,7 @@ func (wm *WatchManager) StopWatchers() {
 		wm.pendingSourceRequeues = map[string][]pendingSourceRequeue{}
 		wm.requeueRetrying = map[string]bool{}
 		wm.pendingCloneDeletes = nil
+		wm.inflightCloneDeletes = nil
 		wm.cloneDeleteRetrying = false
 		wm.refCount = map[schema.GroupVersionResource]int{}
 		wm.unmappedAcknowledged = map[string]map[types.UID]Resource{}
@@ -1990,9 +2096,6 @@ func (wm *WatchManager) collectFastPathCandidatesLocked(
 	if sourceUID == "" || !entry.complete || !entry.allowDirectClone || entry.expectedDownstreams <= 0 {
 		return nil, false
 	}
-	if wm.policyHasExceptions != nil && wm.policyHasExceptions(policyKey) {
-		return nil, false
-	}
 	var observed []libs.WatchedSource
 	for _, src := range entry.sources {
 		if src.GVR == gvr && sourceObservedUID(src, sourceUID) {
@@ -2153,7 +2256,7 @@ func (wm *WatchManager) handleSourceUpdate(sw *sourceWatcher, key sourceWatchKey
 	wm.lock.Unlock()
 
 	for _, v := range toVerify {
-		if !wm.allDownstreamsLive(verifyCtx, v.checks) {
+		if wm.hasPolicyExceptions(v.policyKey) || !wm.allDownstreamsLive(verifyCtx, v.checks) {
 			appendUniqueTrigger(&toRequeue, v.policyKey, v.trigger)
 		}
 	}
@@ -2161,10 +2264,181 @@ func (wm *WatchManager) handleSourceUpdate(sw *sourceWatcher, key sourceWatchKey
 	wm.dispatchRequeueWithOp(requeueFn, admissionv1.Update, toRequeue)
 }
 
-type cloneDeleteCandidate struct {
-	key       pendingCloneDeleteKey
-	resCopy   Resource
-	checkedRV string
+func (wm *WatchManager) registerInflightCloneDeleteLocked(policyKey string) chan struct{} {
+	done := make(chan struct{})
+	if wm.inflightCloneDeletes == nil {
+		wm.inflightCloneDeletes = map[string]map[chan struct{}]struct{}{}
+	}
+	if wm.inflightCloneDeletes[policyKey] == nil {
+		wm.inflightCloneDeletes[policyKey] = map[chan struct{}]struct{}{}
+	}
+	wm.inflightCloneDeletes[policyKey][done] = struct{}{}
+	return done
+}
+
+func (wm *WatchManager) finishInflightCloneDelete(policyKey string, done chan struct{}) {
+	wm.lock.Lock()
+	if byPolicy, ok := wm.inflightCloneDeletes[policyKey]; ok {
+		delete(byPolicy, done)
+		if len(byPolicy) == 0 {
+			delete(wm.inflightCloneDeletes, policyKey)
+		}
+	}
+	close(done)
+	wm.lock.Unlock()
+}
+
+func liveCloneMatchesPendingKey(liveObj *unstructured.Unstructured, origLabels map[string]string, k pendingCloneDeleteKey) bool {
+	if liveObj == nil || liveObj.GetUID() != k.downstreamUID {
+		return false
+	}
+	liveLabels := liveObj.GetLabels()
+	if liveLabels[kyverno.LabelAppManagedBy] != kyverno.ValueKyvernoApp {
+		return false
+	}
+	if types.UID(liveLabels[common.GenerateSourceUIDLabel]) != k.sourceUID {
+		return false
+	}
+	if k.triggerUID != "" && types.UID(liveLabels[common.GenerateTriggerUIDLabel]) != k.triggerUID {
+		return false
+	}
+	if k.policyKey != "" {
+		if matchesPolicyKey(liveLabels, k.policyKey) {
+			return true
+		}
+		// Allow legacy unmarked objects only when neither original nor live labels carry scope
+		// and policy-name + trigger identity labels remain unchanged.
+		_, liveMarked := liveLabels[common.GeneratePolicyScopeLabel]
+		_, origMarked := origLabels[common.GeneratePolicyScopeLabel]
+		if liveMarked || origMarked {
+			return false
+		}
+		_, policyName, err := cache.SplitMetaNamespaceKey(k.policyKey)
+		if err != nil || liveLabels[common.GeneratePolicyLabel] != policyName {
+			return false
+		}
+		if liveLabels[common.GenerateTriggerNSLabel] != origLabels[common.GenerateTriggerNSLabel] ||
+			liveLabels[common.GenerateTriggerKindLabel] != origLabels[common.GenerateTriggerKindLabel] {
+			return false
+		}
+	}
+	return true
+}
+
+func (wm *WatchManager) attemptPendingCloneDelete(parentCtx context.Context, k pendingCloneDeleteKey, scheduleRetry bool) bool {
+	wm.lock.Lock()
+	if wm.shuttingDown {
+		wm.lock.Unlock()
+		return false
+	}
+	overrideRV, stillPending := wm.pendingCloneDeletes[k]
+	if !stillPending {
+		wm.lock.Unlock()
+		return true
+	}
+	if k.policyKey != "" && k.triggerUID != "" && wm.pendingGenerates[generateKey(k.policyKey, k.triggerUID)] != nil {
+		if scheduleRetry {
+			wm.startCloneDeleteRetryWorkerLocked()
+		}
+		wm.lock.Unlock()
+		return false
+	}
+	dw := wm.dynamicWatchers[k.gvr]
+	if dw == nil {
+		delete(wm.pendingCloneDeletes, k)
+		wm.lock.Unlock()
+		return true
+	}
+	res, exists := dw.metadataCache[k.downstreamUID]
+	if !exists || res.Data == nil ||
+		types.UID(res.Labels[common.GenerateSourceUIDLabel]) != k.sourceUID ||
+		(k.policyKey != "" && !matchesResourcePolicy(res, k.policyKey)) ||
+		(k.triggerUID != "" && types.UID(res.Labels[common.GenerateTriggerUIDLabel]) != k.triggerUID) {
+		delete(wm.pendingCloneDeletes, k)
+		wm.lock.Unlock()
+		return true
+	}
+	checkedRV := overrideRV
+	if checkedRV == "" {
+		checkedRV = res.Data.GetResourceVersion()
+	}
+	resCopy := res
+	resCopy.Data = res.Data.DeepCopy()
+	done := wm.registerInflightCloneDeleteLocked(k.policyKey)
+	wm.lock.Unlock()
+	defer wm.finishInflightCloneDelete(k.policyKey, done)
+
+	delCtx, cancel := context.WithTimeout(parentCtx, wm.getSourceListTimeout())
+	err := wm.deleteResourceWithUIDAndRVContext(delCtx, resCopy, k.downstreamUID, checkedRV)
+	cancel()
+	if err == nil || apierrors.IsNotFound(err) {
+		wm.lock.Lock()
+		if dw := wm.dynamicWatchers[k.gvr]; dw != nil {
+			if cur, ok := dw.metadataCache[k.downstreamUID]; ok &&
+				types.UID(cur.Labels[common.GenerateSourceUIDLabel]) == k.sourceUID &&
+				(k.policyKey == "" || matchesResourcePolicy(cur, k.policyKey)) &&
+				(k.triggerUID == "" || types.UID(cur.Labels[common.GenerateTriggerUIDLabel]) == k.triggerUID) {
+				delete(dw.metadataCache, k.downstreamUID)
+			}
+		}
+		wm.clearPendingCloneDeletesForDownstreamSourceLocked(k.gvr, k.downstreamUID, k.sourceUID)
+		wm.lock.Unlock()
+		return true
+	}
+	if apierrors.IsConflict(err) {
+		getCtx, getCancel := context.WithTimeout(parentCtx, wm.getSourceListTimeout())
+		liveObj, getErr := wm.client.GetResource(getCtx, resCopy.Data.GetAPIVersion(), resCopy.Data.GetKind(), resCopy.Namespace, resCopy.Name)
+		getCancel()
+		wm.lock.Lock()
+		defer wm.lock.Unlock()
+		if apierrors.IsNotFound(getErr) {
+			if dw := wm.dynamicWatchers[k.gvr]; dw != nil {
+				if cur, ok := dw.metadataCache[k.downstreamUID]; ok &&
+					types.UID(cur.Labels[common.GenerateSourceUIDLabel]) == k.sourceUID &&
+					(k.policyKey == "" || matchesResourcePolicy(cur, k.policyKey)) &&
+					(k.triggerUID == "" || types.UID(cur.Labels[common.GenerateTriggerUIDLabel]) == k.triggerUID) {
+					delete(dw.metadataCache, k.downstreamUID)
+				}
+			}
+			wm.clearPendingCloneDeletesForDownstreamSourceLocked(k.gvr, k.downstreamUID, k.sourceUID)
+			return true
+		}
+		if getErr == nil && liveObj != nil {
+			if !liveCloneMatchesPendingKey(liveObj, resCopy.Labels, k) {
+				delete(wm.pendingCloneDeletes, k)
+				return true
+			}
+			if _, stillPending := wm.pendingCloneDeletes[k]; stillPending && !wm.shuttingDown {
+				wm.pendingCloneDeletes[k] = liveObj.GetResourceVersion()
+				if scheduleRetry {
+					wm.startCloneDeleteRetryWorkerLocked()
+				}
+				return false
+			}
+			return !wm.shuttingDown
+		}
+		if _, stillPending := wm.pendingCloneDeletes[k]; stillPending && !wm.shuttingDown {
+			if scheduleRetry {
+				wm.startCloneDeleteRetryWorkerLocked()
+			}
+			return false
+		}
+		return !wm.shuttingDown
+	}
+	if parentCtx.Err() == nil {
+		wm.log.Error(err, "failed to delete downstream resource", "name", resCopy.Name, "namespace", resCopy.Namespace)
+	}
+	wm.lock.Lock()
+	_, stillPending = wm.pendingCloneDeletes[k]
+	if stillPending && !wm.shuttingDown && scheduleRetry {
+		wm.startCloneDeleteRetryWorkerLocked()
+	}
+	shuttingDown := wm.shuttingDown
+	wm.lock.Unlock()
+	if !stillPending {
+		return !shuttingDown
+	}
+	return false
 }
 
 func (wm *WatchManager) deleteClonesByPolicyTriggerSourceUID(
@@ -2181,7 +2455,11 @@ func (wm *WatchManager) deleteClonesByPolicyTriggerSourceUID(
 	}
 
 	wm.lock.Lock()
-	var candidates []cloneDeleteCandidate
+	if wm.shuttingDown {
+		wm.lock.Unlock()
+		return false
+	}
+	var keys []pendingCloneDeleteKey
 	for gvr, dw := range wm.dynamicWatchers {
 		if dw == nil {
 			continue
@@ -2196,9 +2474,16 @@ func (wm *WatchManager) deleteClonesByPolicyTriggerSourceUID(
 			if triggerUID != "" && types.UID(res.Labels[common.GenerateTriggerUIDLabel]) != triggerUID {
 				continue
 			}
+			resolvedPolicyKey := policyKey
+			if resolvedPolicyKey == "" {
+				resolvedPolicyKey = res.PolicyKey
+				if resolvedPolicyKey == "" {
+					resolvedPolicyKey = res.Labels[common.GeneratePolicyLabel]
+				}
+			}
 			key := pendingCloneDeleteKey{
 				gvr:           gvr,
-				policyKey:     policyKey,
+				policyKey:     resolvedPolicyKey,
 				triggerUID:    triggerUID,
 				sourceUID:     sourceUID,
 				downstreamUID: cachedUID,
@@ -2206,76 +2491,19 @@ func (wm *WatchManager) deleteClonesByPolicyTriggerSourceUID(
 			if wm.pendingCloneDeletes == nil {
 				wm.pendingCloneDeletes = map[pendingCloneDeleteKey]string{}
 			}
-			checkedRV := wm.pendingCloneDeletes[key]
-			if checkedRV == "" {
-				checkedRV = res.Data.GetResourceVersion()
-			}
 			if _, exists := wm.pendingCloneDeletes[key]; !exists {
 				wm.pendingCloneDeletes[key] = ""
 			}
-			resCopy := res
-			resCopy.Data = res.Data.DeepCopy()
-			candidates = append(candidates, cloneDeleteCandidate{
-				key:       key,
-				resCopy:   resCopy,
-				checkedRV: checkedRV,
-			})
+			keys = append(keys, key)
 		}
 	}
 	wm.lock.Unlock()
 
-	if len(candidates) == 0 {
-		return true
-	}
-
 	allDeleted := true
-	for _, cand := range candidates {
-		delCtx, cancel := context.WithTimeout(parentCtx, wm.getSourceListTimeout())
-		err := wm.deleteResourceWithUIDAndRVContext(delCtx, cand.resCopy, cand.key.downstreamUID, cand.checkedRV)
-		cancel()
-		if err == nil || apierrors.IsNotFound(err) {
-			wm.lock.Lock()
-			if dw := wm.dynamicWatchers[cand.key.gvr]; dw != nil {
-				if cur, ok := dw.metadataCache[cand.key.downstreamUID]; ok && types.UID(cur.Labels[common.GenerateSourceUIDLabel]) == cand.key.sourceUID {
-					delete(dw.metadataCache, cand.key.downstreamUID)
-				}
-			}
-			wm.clearPendingCloneDeletesForDownstreamSourceLocked(cand.key.gvr, cand.key.downstreamUID, cand.key.sourceUID)
-			wm.lock.Unlock()
-			continue
+	for _, key := range keys {
+		if !wm.attemptPendingCloneDelete(parentCtx, key, true) {
+			allDeleted = false
 		}
-		if apierrors.IsConflict(err) {
-			getCtx, getCancel := context.WithTimeout(parentCtx, wm.getSourceListTimeout())
-			liveObj, getErr := wm.client.GetResource(getCtx, cand.resCopy.Data.GetAPIVersion(), cand.resCopy.Data.GetKind(), cand.resCopy.Namespace, cand.resCopy.Name)
-			getCancel()
-			wm.lock.Lock()
-			if apierrors.IsNotFound(getErr) {
-				if dw := wm.dynamicWatchers[cand.key.gvr]; dw != nil {
-					if cur, ok := dw.metadataCache[cand.key.downstreamUID]; ok && types.UID(cur.Labels[common.GenerateSourceUIDLabel]) == cand.key.sourceUID {
-						delete(dw.metadataCache, cand.key.downstreamUID)
-					}
-				}
-				wm.clearPendingCloneDeletesForDownstreamSourceLocked(cand.key.gvr, cand.key.downstreamUID, cand.key.sourceUID)
-			} else if getErr == nil && liveObj != nil {
-				if liveObj.GetUID() != cand.key.downstreamUID || types.UID(liveObj.GetLabels()[common.GenerateSourceUIDLabel]) != cand.key.sourceUID {
-					delete(wm.pendingCloneDeletes, cand.key)
-				} else {
-					allDeleted = false
-					wm.pendingCloneDeletes[cand.key] = liveObj.GetResourceVersion()
-					wm.startCloneDeleteRetryWorkerLocked()
-				}
-			} else {
-				allDeleted = false
-				wm.startCloneDeleteRetryWorkerLocked()
-			}
-			wm.lock.Unlock()
-			continue
-		}
-		wm.log.Error(err, "failed to delete downstream resource", "name", cand.resCopy.Name, "namespace", cand.resCopy.Namespace)
-		allDeleted = false
-		wm.lock.Lock()
-		wm.startCloneDeleteRetryWorkerLocked()
-		wm.lock.Unlock()
 	}
 	return allDeleted
 }
@@ -2342,82 +2570,12 @@ func (wm *WatchManager) startCloneDeleteRetryWorkerLocked() {
 
 			for _, k := range keys {
 				wm.lock.Lock()
-				if wm.shuttingDown {
-					wm.lock.Unlock()
+				shuttingDown := wm.shuttingDown
+				wm.lock.Unlock()
+				if shuttingDown {
 					break
 				}
-				overrideRV, stillPending := wm.pendingCloneDeletes[k]
-				if !stillPending {
-					wm.lock.Unlock()
-					continue
-				}
-				if k.policyKey != "" && k.triggerUID != "" && wm.pendingGenerates[generateKey(k.policyKey, k.triggerUID)] != nil {
-					wm.lock.Unlock()
-					continue
-				}
-				dw := wm.dynamicWatchers[k.gvr]
-				if dw == nil {
-					delete(wm.pendingCloneDeletes, k)
-					wm.lock.Unlock()
-					continue
-				}
-				res, exists := dw.metadataCache[k.downstreamUID]
-				if !exists || res.Data == nil ||
-					types.UID(res.Labels[common.GenerateSourceUIDLabel]) != k.sourceUID ||
-					(k.policyKey != "" && !matchesResourcePolicy(res, k.policyKey)) ||
-					(k.triggerUID != "" && types.UID(res.Labels[common.GenerateTriggerUIDLabel]) != k.triggerUID) {
-					delete(wm.pendingCloneDeletes, k)
-					wm.lock.Unlock()
-					continue
-				}
-				checkedRV := overrideRV
-				if checkedRV == "" {
-					checkedRV = res.Data.GetResourceVersion()
-				}
-				resCopy := res
-				resCopy.Data = res.Data.DeepCopy()
-				wm.lock.Unlock()
-
-				delCtx, cancel := context.WithTimeout(retryCtx, wm.getSourceListTimeout())
-				err := wm.deleteResourceWithUIDAndRVContext(delCtx, resCopy, k.downstreamUID, checkedRV)
-				cancel()
-				if err == nil || apierrors.IsNotFound(err) {
-					wm.lock.Lock()
-					if dw := wm.dynamicWatchers[k.gvr]; dw != nil {
-						if cur, ok := dw.metadataCache[k.downstreamUID]; ok && types.UID(cur.Labels[common.GenerateSourceUIDLabel]) == k.sourceUID {
-							delete(dw.metadataCache, k.downstreamUID)
-						}
-					}
-					wm.clearPendingCloneDeletesForDownstreamSourceLocked(k.gvr, k.downstreamUID, k.sourceUID)
-					wm.lock.Unlock()
-					continue
-				}
-				if apierrors.IsConflict(err) {
-					getCtx, getCancel := context.WithTimeout(retryCtx, wm.getSourceListTimeout())
-					liveObj, getErr := wm.client.GetResource(getCtx, resCopy.Data.GetAPIVersion(), resCopy.Data.GetKind(), resCopy.Namespace, resCopy.Name)
-					getCancel()
-					wm.lock.Lock()
-					if apierrors.IsNotFound(getErr) {
-						if dw := wm.dynamicWatchers[k.gvr]; dw != nil {
-							if cur, ok := dw.metadataCache[k.downstreamUID]; ok && types.UID(cur.Labels[common.GenerateSourceUIDLabel]) == k.sourceUID {
-								delete(dw.metadataCache, k.downstreamUID)
-							}
-						}
-						wm.clearPendingCloneDeletesForDownstreamSourceLocked(k.gvr, k.downstreamUID, k.sourceUID)
-					} else if getErr == nil && liveObj != nil {
-						if liveObj.GetUID() != k.downstreamUID || types.UID(liveObj.GetLabels()[common.GenerateSourceUIDLabel]) != k.sourceUID {
-							// Downstream was refreshed in-place or replaced with a new source UID; discard stale cleanup.
-							delete(wm.pendingCloneDeletes, k)
-						} else if _, stillPending := wm.pendingCloneDeletes[k]; stillPending {
-							wm.pendingCloneDeletes[k] = liveObj.GetResourceVersion()
-						}
-					}
-					wm.lock.Unlock()
-					continue
-				}
-				if retryCtx.Err() == nil {
-					wm.log.Error(err, "retrying source-deleted clone cleanup failed", "name", resCopy.Name, "namespace", resCopy.Namespace)
-				}
+				_ = wm.attemptPendingCloneDelete(retryCtx, k, false)
 			}
 
 			wm.lock.Lock()
@@ -2497,7 +2655,7 @@ func (wm *WatchManager) handleSourceDelete(sw *sourceWatcher, key sourceWatchKey
 		if uid != "" {
 			cleanupOK = wm.deleteClonesByPolicyTriggerSourceUID(cleanupCtx, target.policyKey, target.trigger.UID, uid)
 		}
-		if !target.fastPathEligible || !cleanupOK {
+		if !target.fastPathEligible || wm.hasPolicyExceptions(target.policyKey) || !cleanupOK {
 			appendUniqueTrigger(&toRequeue, target.policyKey, target.trigger)
 		}
 	}
@@ -2873,7 +3031,7 @@ func (wm *WatchManager) handleUpdateFromWatcher(expectedWatcher *watcher, obj *u
 				}
 				dTriggerUID := types.UID(cached.Labels[common.GenerateTriggerUIDLabel])
 				if obj.GetLabels()[kyverno.LabelAppManagedBy] != kyverno.ValueKyvernoApp {
-					if wm.skippedTriggers[dPolicyKey][dTriggerUID] || (wm.policyHasExceptions != nil && wm.policyHasExceptions(dPolicyKey)) {
+					if wm.isTriggerSkippedLocked(dPolicyKey, dTriggerUID) || (wm.policyHasExceptions != nil && wm.policyHasExceptions(dPolicyKey)) {
 						if entry, tracked := wm.watchedSources[dPolicyKey][dTriggerUID]; tracked && !wm.hasLiveSourceWatchLocked(gvr, obj.GetNamespace()) {
 							requeueFn = wm.requeueTriggers
 							appendUniqueTrigger(&fallbackRequeue, dPolicyKey, entry.trigger)

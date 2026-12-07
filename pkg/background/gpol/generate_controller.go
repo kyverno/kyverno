@@ -97,8 +97,19 @@ func NewCELGenerateController(
 	return ctrl
 }
 
+type exceptionPresenceProvider interface {
+	HasExceptions(string) (bool, error)
+}
+
 func (c *CELGenerateController) bindWatchManagerCallbacks() {
 	if c == nil || c.watchManager == nil || c.provider == nil {
+		return
+	}
+	if checker, ok := c.provider.(exceptionPresenceProvider); ok {
+		c.watchManager.ensurePolicyHasExceptionsFunc(func(policyKey string) bool {
+			has, err := checker.HasExceptions(policyKey)
+			return err != nil || has
+		})
 		return
 	}
 	c.watchManager.ensurePolicyHasExceptionsFunc(func(policyKey string) bool {
@@ -186,11 +197,15 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 			isSync = policySpec.SynchronizationEnabled()
 			matchConstraints = policySpec.MatchConstraints
 		}
-		hasOldObjectDep := policyReferencesOldObject(policySpec)
+		genNeedsOldObject := policyGenerationNeedsOldObject(policySpec)
+		auditNeedsOldObject := policyAuditNeedsOldObject(policySpec)
 		if admissionRequest == nil {
 			preferredOp := ur.Spec.Context.AdmissionRequestInfo.Operation
 			op, opAllowed := selectBackgroundOperation(matchConstraints, triggerGVR, trigger.GetName(), preferredOp)
-			if !opAllowed || (hasOldObjectDep && (op == admissionv1.Update || (preferredOp == "" && ur.Spec.RuleContext[i].Synchronize))) {
+			canMatchUpdate := matchConstraints == nil || matchAllowsOperation(matchConstraints, triggerGVR, trigger.GetName(), admissionv1.Update)
+			needsOldObjectSkip := (op == admissionv1.Update && (genNeedsOldObject || auditNeedsOldObject)) ||
+				(canMatchUpdate && preferredOp == "" && ur.Spec.RuleContext[i].Synchronize && genNeedsOldObject)
+			if !opAllowed || needsOldObjectSkip {
 				if !isSync {
 					c.watchManager.RemoveTriggerSources(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger)
 				}
@@ -272,7 +287,7 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 			engineResponse = engineResponse.WithPolicy(engineapi.NewGeneratingPolicyFromLike(res.Policy))
 			if res.Result.Status() == engineapi.RuleStatusSkip {
 				if isSync {
-					c.watchManager.MarkTriggerSkipped(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger)
+					c.watchManager.MarkTriggerSkippedWithToken(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger, sourceToken)
 				}
 				c.eventGen.Add(event.NewPolicyExceptionEvents(engineResponse, *res.Result, event.GeneratePolicyController)...)
 			} else if res.Result.Status() == engineapi.RuleStatusError || res.Result.Status() == engineapi.RuleStatusFail {
@@ -770,11 +785,11 @@ func canAllowDirectCloneFastPath(
 }
 
 func isPureClonePolicySpec(spec *policiesv1beta1.GeneratingPolicySpec) bool {
-	if spec == nil || len(spec.Generation) == 0 {
+	if spec == nil || len(spec.Generation) == 0 || len(spec.AuditAnnotations) > 0 {
 		return false
 	}
 	for _, mc := range spec.MatchConditions {
-		if celTokensHaveAnyIdent(scanCELTokens(mc.Expression), "resource", "globalcontext", "http", "imagedata", "namespaceObject", "variables") {
+		if celTokensHaveAnyIdent(scanCELTokens(mc.Expression), "resource", "globalcontext", "http", "imagedata", "namespaceObject", "variables", "request", "oldObject") {
 			return false
 		}
 	}
@@ -1033,7 +1048,8 @@ func isSimpleResourceFetchTokens(toks []celToken) bool {
 	if len(rem) == 0 {
 		return true
 	}
-	return len(rem) == 2 && rem[0].val == "." && rem[1].isIdent && rem[1].val == "items"
+	isList := toks[2].val == "List" || toks[2].val == "list"
+	return isList && len(rem) == 2 && rem[0].val == "." && rem[1].isIdent && rem[1].val == "items"
 }
 
 func isCELStringLiteralToken(tok celToken) bool {
@@ -1144,8 +1160,56 @@ func policyReferencesOldObject(spec *policiesv1beta1.GeneratingPolicySpec) bool 
 	return false
 }
 
+func policyGenerationNeedsOldObject(spec *policiesv1beta1.GeneratingPolicySpec) bool {
+	if spec == nil {
+		return false
+	}
+	for _, mc := range spec.MatchConditions {
+		if celExprNeedsOldObject(mc.Expression, true) {
+			return true
+		}
+	}
+	for _, v := range spec.Variables {
+		if celExprNeedsOldObject(v.Expression, false) {
+			return true
+		}
+	}
+	for _, gen := range spec.Generation {
+		if gen.Expression != "" && celExprNeedsOldObject(gen.Expression, false) {
+			return true
+		}
+		if gen.Template != nil && gen.Template.Interpolate == policiesv1beta1.InterpolationModeCEL {
+			for _, tplExpr := range gpoltemplate.ExtractExpressions(gen.Template.Value) {
+				if celExprNeedsOldObject(tplExpr, false) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func policyAuditNeedsOldObject(spec *policiesv1beta1.GeneratingPolicySpec) bool {
+	if spec == nil {
+		return false
+	}
+	for _, aa := range spec.AuditAnnotations {
+		if celExprNeedsOldObject(aa.ValueExpression, false) {
+			return true
+		}
+	}
+	return false
+}
+
+func celExprNeedsOldObject(expr string, rejectFalseFallback bool) bool {
+	return celTokensNeedOldObject(scanCELTokens(expr), rejectFalseFallback)
+}
+
 func celExprReferencesOldObject(expr string) bool {
-	toks := scanCELTokens(expr)
+	return celTokensReferenceOldObject(scanCELTokens(expr))
+}
+
+func celTokensReferenceOldObject(toks []celToken) bool {
 	for i, tok := range toks {
 		if tok.isIdent && tok.val == "oldObject" {
 			// Top-level oldObject (including optional oldObject.?foo where toks[i-1] is not '.'):
@@ -1213,6 +1277,379 @@ func isRequestReceiverAtEnd(prefix []celToken) bool {
 		return isRequestReceiverAtEnd(inner)
 	}
 	return false
+}
+
+func unwrapOuterCELParens(toks []celToken) []celToken {
+	for len(toks) >= 2 && !toks[0].isIdent && toks[0].val == "(" && !toks[len(toks)-1].isIdent && toks[len(toks)-1].val == ")" {
+		depth := 0
+		wrapsAll := true
+		for i := 0; i < len(toks)-1; i++ {
+			if !toks[i].isIdent {
+				switch toks[i].val {
+				case "(", "[", "{":
+					depth++
+				case ")", "]", "}":
+					depth--
+					if depth == 0 {
+						wrapsAll = false
+					}
+				}
+			}
+			if !wrapsAll {
+				break
+			}
+		}
+		if !wrapsAll || depth != 1 {
+			break
+		}
+		toks = toks[1 : len(toks)-1]
+	}
+	return toks
+}
+
+func isOldObjectReceiverTokens(toks []celToken) bool {
+	toks = unwrapOuterCELParens(toks)
+	if len(toks) == 1 && toks[0].isIdent && toks[0].val == "oldObject" {
+		return true
+	}
+	if len(toks) >= 3 && toks[len(toks)-1].isIdent && toks[len(toks)-1].val == "oldObject" &&
+		toks[len(toks)-2].val == "." && isRequestReceiverAtEnd(toks[:len(toks)-2]) {
+		return true
+	}
+	if len(toks) >= 4 && toks[len(toks)-1].isIdent && toks[len(toks)-1].val == "oldObject" &&
+		toks[len(toks)-2].val == "?" && toks[len(toks)-3].val == "." && isRequestReceiverAtEnd(toks[:len(toks)-3]) {
+		return true
+	}
+	if len(toks) >= 4 && !toks[len(toks)-1].isIdent && toks[len(toks)-1].val == "]" {
+		depth := 0
+		openIdx := -1
+		for i := len(toks) - 1; i >= 0; i-- {
+			if !toks[i].isIdent {
+				switch toks[i].val {
+				case "]":
+					depth++
+				case "[":
+					depth--
+					if depth == 0 {
+						openIdx = i
+					}
+				}
+				if openIdx >= 0 {
+					break
+				}
+			}
+		}
+		if openIdx >= 1 && isRequestReceiverAtEnd(toks[:openIdx]) {
+			inner := toks[openIdx+1 : len(toks)-1]
+			if len(inner) == 2 && inner[0].val == "?" {
+				inner = inner[1:]
+			}
+			if len(inner) == 1 && isCELStringLiteralToken(inner[0]) && strings.Trim(inner[0].val, "\"'`") == "oldObject" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isCELNullLiteralTokens(toks []celToken) bool {
+	toks = unwrapOuterCELParens(toks)
+	return len(toks) == 1 && toks[0].isIdent && toks[0].val == "null"
+}
+
+// classifyOldObjectNullCond returns:
+//
+//	 1 when cond strictly tests that oldObject is null (e.g. oldObject == null, request.oldObject == null)
+//	-1 when cond strictly tests that oldObject is non-null (e.g. oldObject != null, request.oldObject != null)
+//	 0 otherwise
+func classifyOldObjectNullCond(toks []celToken) int {
+	toks = unwrapOuterCELParens(toks)
+	if len(toks) >= 2 && !toks[0].isIdent && toks[0].val == "!" && toks[1].val != "=" {
+		return -classifyOldObjectNullCond(toks[1:])
+	}
+	depth := 0
+	for i := 0; i+1 < len(toks); i++ {
+		if !toks[i].isIdent {
+			switch toks[i].val {
+			case "(", "[", "{":
+				depth++
+				continue
+			case ")", "]", "}":
+				depth--
+				continue
+			}
+		}
+		if depth != 0 || toks[i].isIdent || toks[i+1].isIdent {
+			continue
+		}
+		isEq := toks[i].val == "=" && toks[i+1].val == "="
+		isNe := toks[i].val == "!" && toks[i+1].val == "="
+		if !isEq && !isNe {
+			continue
+		}
+		lhs := toks[:i]
+		rhs := toks[i+2:]
+		if (isOldObjectReceiverTokens(lhs) && isCELNullLiteralTokens(rhs)) ||
+			(isCELNullLiteralTokens(lhs) && isOldObjectReceiverTokens(rhs)) {
+			if isEq {
+				return 1
+			}
+			return -1
+		}
+	}
+	return 0
+}
+
+func splitTopLevelCELTernary(toks []celToken) (cond, thenToks, elseToks []celToken, ok bool) {
+	depth := 0
+	qIdx := -1
+	for i, tok := range toks {
+		if !tok.isIdent {
+			switch tok.val {
+			case "(", "[", "{":
+				depth++
+			case ")", "]", "}":
+				depth--
+				if depth < 0 {
+					return nil, nil, nil, false
+				}
+			case "?":
+				if depth == 0 && !(i > 0 && (toks[i-1].val == "." || toks[i-1].val == "[")) {
+					qIdx = i
+				}
+			}
+			if qIdx >= 0 {
+				break
+			}
+		}
+	}
+	if qIdx <= 0 {
+		return nil, nil, nil, false
+	}
+	depth = 0
+	nestedTernary := 0
+	colonIdx := -1
+	for j := qIdx + 1; j < len(toks); j++ {
+		if !toks[j].isIdent {
+			switch toks[j].val {
+			case "(", "[", "{":
+				depth++
+			case ")", "]", "}":
+				depth--
+				if depth < 0 {
+					return nil, nil, nil, false
+				}
+			case "?":
+				if depth == 0 && !(toks[j-1].val == "." || toks[j-1].val == "[") {
+					nestedTernary++
+				}
+			case ":":
+				if depth == 0 {
+					if nestedTernary == 0 {
+						colonIdx = j
+					} else {
+						nestedTernary--
+					}
+				}
+			}
+			if colonIdx >= 0 {
+				break
+			}
+		}
+	}
+	if colonIdx <= qIdx+1 || colonIdx >= len(toks)-1 {
+		return nil, nil, nil, false
+	}
+	return toks[:qIdx], toks[qIdx+1 : colonIdx], toks[colonIdx+1:], true
+}
+
+func isInvalidOldObjectNullFallback(branch []celToken, rejectFalseFallback bool) bool {
+	branch = unwrapOuterCELParens(branch)
+	if len(branch) == 0 || isCELNullLiteralTokens(branch) {
+		return true
+	}
+	if rejectFalseFallback && len(branch) == 1 && branch[0].isIdent && branch[0].val == "false" {
+		return true
+	}
+	return celTokensNeedOldObject(branch, rejectFalseFallback)
+}
+
+func hasValidOptionalOldObjectOrValue(toks []celToken, rejectFalseFallback bool) bool {
+	if len(toks) < 6 || toks[len(toks)-1].isIdent || toks[len(toks)-1].val != ")" {
+		return false
+	}
+	depth := 0
+	openIdx := -1
+	for i := len(toks) - 1; i >= 0; i-- {
+		if !toks[i].isIdent {
+			switch toks[i].val {
+			case ")":
+				depth++
+			case "(":
+				depth--
+				if depth == 0 {
+					openIdx = i
+				}
+			}
+			if openIdx >= 0 {
+				break
+			}
+		}
+	}
+	if openIdx < 3 || toks[openIdx-2].val != "." || !toks[openIdx-1].isIdent || toks[openIdx-1].val != "orValue" {
+		return false
+	}
+	args, ok := splitTopLevelCELArgs(toks[openIdx+1 : len(toks)-1])
+	if !ok || len(args) != 1 || isInvalidOldObjectNullFallback(args[0], rejectFalseFallback) {
+		return false
+	}
+	chain := unwrapOuterCELParens(toks[:openIdx-2])
+	// Find the base oldObject prefix and ensure every subsequent access in chain is optional (.? or [?).
+	baseEnd := -1
+	for end := 1; end <= len(chain); end++ {
+		if isOldObjectReceiverTokens(chain[:end]) {
+			baseEnd = end
+		}
+	}
+	if baseEnd < 0 {
+		return false
+	}
+	rest := chain[baseEnd:]
+	if celTokensReferenceOldObject(rest) {
+		return false
+	}
+	depth = 0
+	for i := 0; i < len(rest); i++ {
+		if !rest[i].isIdent {
+			switch rest[i].val {
+			case "(", "{":
+				return false
+			case "[":
+				if depth == 0 && (i+1 >= len(rest) || rest[i+1].val != "?") {
+					return false
+				}
+				depth++
+			case "]":
+				depth--
+			case ".":
+				if depth == 0 && (i+1 >= len(rest) || rest[i+1].val != "?") {
+					return false
+				}
+			}
+		}
+	}
+	return depth == 0
+}
+
+func celTokensNeedOldObject(toks []celToken, rejectFalseFallback bool) bool {
+	if !celTokensReferenceOldObject(toks) {
+		return false
+	}
+	toks = unwrapOuterCELParens(toks)
+	if !celTokensReferenceOldObject(toks) {
+		return false
+	}
+	if cond, thenToks, elseToks, ok := splitTopLevelCELTernary(toks); ok {
+		if kind := classifyOldObjectNullCond(cond); kind != 0 {
+			if kind == 1 {
+				return isInvalidOldObjectNullFallback(thenToks, rejectFalseFallback)
+			}
+			return isInvalidOldObjectNullFallback(elseToks, rejectFalseFallback)
+		}
+		return celTokensNeedOldObject(cond, false) ||
+			celTokensNeedOldObject(thenToks, rejectFalseFallback) ||
+			celTokensNeedOldObject(elseToks, rejectFalseFallback)
+	}
+	// oldObject == null || <rhs> short-circuits to true when oldObject is null.
+	depth := 0
+	for i := 0; i+1 < len(toks); i++ {
+		if !toks[i].isIdent {
+			switch toks[i].val {
+			case "(", "[", "{":
+				depth++
+				continue
+			case ")", "]", "}":
+				depth--
+				continue
+			}
+		}
+		if depth == 0 && !toks[i].isIdent && toks[i].val == "|" && !toks[i+1].isIdent && toks[i+1].val == "|" {
+			if classifyOldObjectNullCond(toks[:i]) == 1 {
+				return false
+			}
+			break
+		}
+	}
+	if classifyOldObjectNullCond(toks) == 1 {
+		return false
+	}
+	if hasValidOptionalOldObjectOrValue(toks, rejectFalseFallback) {
+		return false
+	}
+	// List literal [a, b, ...] where every element has a valid null fallback.
+	if len(toks) >= 2 && toks[0].val == "[" && toks[len(toks)-1].val == "]" {
+		items, ok := splitTopLevelCELArgs(toks[1 : len(toks)-1])
+		if ok {
+			allSafe := true
+			for _, item := range items {
+				if celTokensNeedOldObject(item, false) {
+					allSafe = false
+					break
+				}
+			}
+			if allSafe {
+				return false
+			}
+		}
+	}
+	// Ordinary function or method call (excluding comprehension macros) whose receiver
+	// does not reference oldObject and whose arguments each have a valid null fallback.
+	if len(toks) >= 3 && !toks[len(toks)-1].isIdent && toks[len(toks)-1].val == ")" {
+		pDepth := 0
+		openIdx := -1
+		for i := len(toks) - 1; i >= 0; i-- {
+			if !toks[i].isIdent {
+				switch toks[i].val {
+				case ")":
+					pDepth++
+				case "(":
+					pDepth--
+					if pDepth == 0 {
+						openIdx = i
+					}
+				}
+				if openIdx >= 0 {
+					break
+				}
+			}
+		}
+		if openIdx >= 1 && toks[openIdx-1].isIdent {
+			fnName := toks[openIdx-1].val
+			switch fnName {
+			case "has", "filter", "all", "exists", "exists_one", "map":
+			default:
+				calleePrefix := toks[:openIdx-1]
+				validPrefix := len(calleePrefix) == 0 ||
+					(calleePrefix[len(calleePrefix)-1].val == "." && !celTokensReferenceOldObject(calleePrefix[:len(calleePrefix)-1]))
+				if validPrefix {
+					args, ok := splitTopLevelCELArgs(toks[openIdx+1 : len(toks)-1])
+					if ok {
+						allSafe := true
+						for _, arg := range args {
+							if celTokensNeedOldObject(arg, false) {
+								allSafe = false
+								break
+							}
+						}
+						if allSafe {
+							return false
+						}
+					}
+				}
+			}
+		}
+	}
+	return true
 }
 
 func backgroundOperationForTrigger(
