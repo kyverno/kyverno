@@ -595,7 +595,7 @@ func (c *compiledPolicy) evaluateAuditAnnotations(ctx context.Context, data map[
 		if err != nil {
 			return nil, fmt.Errorf("failed to evaluate auditAnnotation '%s': %w", key, err)
 		}
-		if outcome, err := utils.ConvertToNative[string](out); err == nil && outcome != "" {
+		if outcome, err := engine.ConvertAuditAnnotationValue(out); err == nil && outcome != "" {
 			auditAnnotations[key] = outcome
 		} else if err != nil {
 			return nil, fmt.Errorf("failed to convert auditAnnotation '%s' expression: %w", key, err)
