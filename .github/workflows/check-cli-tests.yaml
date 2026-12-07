@@ -48,6 +48,12 @@ jobs:
           $CLI_PATH test ./test/cli/test-fail/missing-policy && exit 1 || exit 0
           $CLI_PATH test ./test/cli/test-fail/missing-rule && exit 1 || exit 0
           $CLI_PATH test ./test/cli/test-fail/missing-resource && exit 1 || exit 0
+          if file_path_output=$($CLI_PATH test ./test/cli/test-fail/file-path/kyverno-test.yaml 2>&1); then
+            echo "expected kyverno test to fail for a file path" >&2
+            exit 1
+          fi
+          echo "$file_path_output"
+          grep -F "expected a directory" <<< "$file_path_output"
 
   sync-issue:
     if: always() && github.event_name == 'push'
