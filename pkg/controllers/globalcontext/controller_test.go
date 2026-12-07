@@ -380,3 +380,31 @@ func TestReportDeprecations(t *testing.T) {
 		})
 	}
 }
+
+// The deprecation Event is emitted once per entry generation, and again after jmesPath is removed and re-added.
+func TestReportDeprecations_OncePerGeneration(t *testing.T) {
+	gce := &kyvernov2beta1.GlobalContextEntry{
+		ObjectMeta: metav1.ObjectMeta{Name: "gce", UID: "u1", Generation: 1},
+		Spec: kyvernov2beta1.GlobalContextEntrySpec{Projections: []kyvernov2beta1.GlobalContextEntryProjection{
+			{Name: "count", JMESPath: "items | length(@)"},
+		}},
+	}
+	events := &recordingEvents{}
+	c := &controller{eventGen: events}
+	c.reportDeprecations(logr.Discard(), gce)
+	c.reportDeprecations(logr.Discard(), gce)
+	assert.Len(t, events.infos, 1, "same generation emits once")
+
+	gce.Generation = 2
+	c.reportDeprecations(logr.Discard(), gce)
+	assert.Len(t, events.infos, 2, "bumped generation emits again")
+
+	gce.Generation = 3
+	gce.Spec.Projections[0] = kyvernov2beta1.GlobalContextEntryProjection{Name: "count", Expression: "object.items.size()"}
+	c.reportDeprecations(logr.Discard(), gce)
+	assert.Len(t, events.infos, 2, "no jmesPath emits nothing")
+
+	gce.Spec.Projections[0] = kyvernov2beta1.GlobalContextEntryProjection{Name: "count", JMESPath: "items | length(@)"}
+	c.reportDeprecations(logr.Discard(), gce)
+	assert.Len(t, events.infos, 3, "re-added jmesPath emits again")
+}

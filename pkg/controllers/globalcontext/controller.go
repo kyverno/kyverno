@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -28,6 +29,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
@@ -59,6 +61,14 @@ type controller struct {
 	apiCallTimeout     time.Duration
 	shouldUpdateStatus bool
 	jp                 jmespath.Interface
+
+	// deprecationReported maps entry name to the last reported deprecationKey; the zero value is usable
+	deprecationReported sync.Map
+}
+
+type deprecationKey struct {
+	uid        types.UID
+	generation int64
 }
 
 func NewController(
@@ -141,6 +151,7 @@ func (c *controller) reconcile(ctx context.Context, logger logr.Logger, key, _, 
 		if apierrors.IsNotFound(err) {
 			// entry was deleted, remove it from the store
 			c.store.Delete(name)
+			c.deprecationReported.Delete(name)
 			return nil
 		}
 		return err
@@ -179,9 +190,9 @@ func (c *controller) reconcile(ctx context.Context, logger logr.Logger, key, _, 
 	return nil
 }
 
-// reportDeprecations emits a Warning Event and an L2 log for an entry that still uses jmesPath.
-// It runs on every reconcile before the entry is built, so entries nobody rewrites and entries
-// that fail to build still surface it; the event recorder aggregates repeats.
+// reportDeprecations emits a Warning Event and an L2 log for an entry that still uses jmesPath,
+// once per entry generation per process. It runs on every reconcile before the entry is built,
+// so entries that fail to build still surface it; the event generator does not aggregate repeats.
 func (c *controller) reportDeprecations(logger logr.Logger, gce *kyvernov2beta1.GlobalContextEntry) {
 	var fields []string
 	path := field.NewPath("spec", "projections")
@@ -191,8 +202,14 @@ func (c *controller) reportDeprecations(logger logr.Logger, gce *kyvernov2beta1.
 		}
 	}
 	if len(fields) == 0 {
+		c.deprecationReported.Delete(gce.Name)
 		return
 	}
+	key := deprecationKey{uid: gce.UID, generation: gce.Generation}
+	if prev, ok := c.deprecationReported.Load(gce.Name); ok && prev == key {
+		return
+	}
+	c.deprecationReported.Store(gce.Name, key)
 	msg := deprecations.BuildProjectionWarning(fields).Message
 	logger.V(2).Info("global context entry uses a deprecated field", "name", gce.Name, "fields", fields, "message", msg)
 	c.eventGen.Add(entryevent.NewDeprecationEvent(entryevent.ObjectReference(gce), msg))
