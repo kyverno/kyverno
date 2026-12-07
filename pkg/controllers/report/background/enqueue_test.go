@@ -84,3 +84,27 @@ func TestHandleResourceEvent_DeletedIsIgnored(t *testing.T) {
 		assert.Equal(t, 0, c.queue.Len())
 	})
 }
+
+func TestHandleResourceEvent_ReplayCoalescesWithPendingModified(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const forceDelay = time.Hour
+		c := newEnqueueTestController()
+		defer c.queue.ShutDown()
+
+		// a pending delayed visit, then the watcher restarts and replays the same resource
+		c.handleResourceEvent(reportresource.Modified, "uid-1", schema.GroupVersionKind{}, reportresource.Resource{Namespace: "ns"})
+		c.handleResourceEvent(reportresource.Replayed, "uid-1", schema.GroupVersionKind{}, reportresource.Resource{Namespace: "ns"})
+		synctest.Wait()
+		assert.Equal(t, 0, c.queue.Len(), "a replay does not scan right away")
+
+		time.Sleep(enqueueDelay)
+		synctest.Wait()
+		assert.Equal(t, 1, c.queue.Len(), "the two delayed visits coalesce into one scan")
+		assert.Equal(t, "ns/uid-1", processOnce(t, c, forceDelay))
+
+		time.Sleep(2 * enqueueDelay)
+		synctest.Wait()
+		assert.Equal(t, 0, c.queue.Len(), "the resource must not be scanned a second time")
+	})
+}

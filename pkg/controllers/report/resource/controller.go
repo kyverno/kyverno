@@ -62,6 +62,8 @@ type EventType string
 const (
 	Added    EventType = "ADDED"
 	Modified EventType = "MODIFIED"
+	// Replayed is a resource a restarted watcher hands out again; it is not new
+	Replayed EventType = "REPLAYED"
 	Deleted  EventType = "DELETED"
 	Stopped  EventType = "STOPPED"
 )
@@ -342,8 +344,12 @@ func (c *controller) startWatcher(ctx context.Context, logger logr.Logger, gvr s
 		resourceVersion = metadata.GetResourceVersion()
 		hashes = w.hashes
 	}
+	eventType := Added
+	if ok {
+		eventType = Replayed
+	}
 	for uid := range hashes {
-		c.notify(Added, uid, gvk, hashes[uid])
+		c.notify(eventType, uid, gvk, hashes[uid])
 	}
 
 	logger = logger.WithValues("resourceVersion", resourceVersion)

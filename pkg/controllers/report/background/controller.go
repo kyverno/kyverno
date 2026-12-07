@@ -265,6 +265,8 @@ func (c *controller) handleResourceEvent(eventType resource.EventType, uid types
 		// would be scanned a second time enqueueDelay later.
 		c.queue.Add(key)
 	default:
+		// Modified and Replayed: a replay after a watcher restart coalesces with a pending
+		// delayed visit instead of adding a second, immediate scan.
 		c.queue.AddAfter(key, enqueueDelay)
 	}
 }
