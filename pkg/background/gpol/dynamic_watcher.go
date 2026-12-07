@@ -526,6 +526,17 @@ func (wm *WatchManager) registerSourceWatchers(
 		return nil
 	}
 	if merge && len(sources) == 0 {
+		if byTrigger, exists := wm.watchedSources[policyName]; exists {
+			if existing, hasExisting := byTrigger[trigger.UID]; hasExisting {
+				existing.complete = false
+				existing.allowDirectClone = false
+				existing.expectedDownstreams = 0
+				if evalToken > existing.commitSeq {
+					existing.commitSeq = evalToken
+				}
+				byTrigger[trigger.UID] = existing
+			}
+		}
 		wm.lock.Unlock()
 		return nil
 	}
@@ -1749,7 +1760,6 @@ func (wm *WatchManager) StopWatchers() {
 		wm.pendingSourceRequeues = map[string][]pendingSourceRequeue{}
 		wm.requeueRetrying = map[string]bool{}
 		wm.pendingCloneDeletes = nil
-		wm.inflightCloneDeletes = nil
 		wm.cloneDeleteRetrying = false
 		wm.refCount = map[schema.GroupVersionResource]int{}
 		wm.unmappedAcknowledged = map[string]map[types.UID]Resource{}
@@ -2084,9 +2094,14 @@ type cachedDownstreamCheck struct {
 	namespace  string
 	name       string
 	uid        types.UID
+	sourceUID  types.UID
 }
 
-func (wm *WatchManager) collectFastPathCandidatesLocked(
+// collectFastPathLivenessChecksLocked separates full-set downstream validation (livenessChecks)
+// from propagation targeting: livenessChecks ensures no generated clone for the trigger was deleted
+// or relabeled out-of-band, while actual propagation in handleUpdateFromWatcher updates only clones
+// whose GenerateSourceUIDLabel matches sourceUID.
+func (wm *WatchManager) collectFastPathLivenessChecksLocked(
 	policyKey string,
 	entry triggerWatchedSources,
 	gvr schema.GroupVersionResource,
@@ -2124,8 +2139,8 @@ func (wm *WatchManager) collectFastPathCandidatesLocked(
 	if !exists || dw == nil || dw.watcher == nil {
 		return nil, false
 	}
-	checks := make([]cachedDownstreamCheck, 0, entry.expectedDownstreams)
-	hasMatchingSourceClone := false
+	livenessChecks := make([]cachedDownstreamCheck, 0, entry.expectedDownstreams)
+	matchingSourceTargets := 0
 	for _, refGVR := range wm.policyRefs[policyKey] {
 		w := wm.dynamicWatchers[refGVR]
 		if w == nil || w.watcher == nil {
@@ -2138,28 +2153,30 @@ func (wm *WatchManager) collectFastPathCandidatesLocked(
 			if types.UID(res.Labels[common.GenerateTriggerUIDLabel]) != entry.trigger.UID {
 				continue
 			}
-			if res.Hash == "" || res.Labels[common.GenerateSourceUIDLabel] == "" || res.Data == nil {
+			resSourceUID := types.UID(res.Labels[common.GenerateSourceUIDLabel])
+			if res.Hash == "" || resSourceUID == "" || res.Data == nil {
 				return nil, false
 			}
-			if types.UID(res.Labels[common.GenerateSourceUIDLabel]) == sourceUID && refGVR != gvr {
+			if resSourceUID == sourceUID && refGVR != gvr {
 				return nil, false
 			}
-			checks = append(checks, cachedDownstreamCheck{
+			livenessChecks = append(livenessChecks, cachedDownstreamCheck{
 				apiVersion: res.Data.GetAPIVersion(),
 				kind:       res.Data.GetKind(),
 				namespace:  res.Namespace,
 				name:       res.Name,
 				uid:        cachedUID,
+				sourceUID:  resSourceUID,
 			})
-			if refGVR == gvr && types.UID(res.Labels[common.GenerateSourceUIDLabel]) == sourceUID {
-				hasMatchingSourceClone = true
+			if refGVR == gvr && resSourceUID == sourceUID {
+				matchingSourceTargets++
 			}
 		}
 	}
-	if !hasMatchingSourceClone || len(checks) != entry.expectedDownstreams {
+	if matchingSourceTargets == 0 || len(livenessChecks) != entry.expectedDownstreams {
 		return nil, false
 	}
-	return checks, true
+	return livenessChecks, true
 }
 
 func (wm *WatchManager) allDownstreamsLive(parentCtx context.Context, checks []cachedDownstreamCheck) bool {
@@ -2169,11 +2186,14 @@ func (wm *WatchManager) allDownstreamsLive(parentCtx context.Context, checks []c
 	ctx, cancel := context.WithTimeout(parentCtx, wm.getSourceListTimeout())
 	defer cancel()
 	for _, d := range checks {
-		if d.apiVersion == "" || d.kind == "" || d.name == "" || d.uid == "" {
+		if d.apiVersion == "" || d.kind == "" || d.name == "" || d.uid == "" || d.sourceUID == "" {
 			return false
 		}
 		live, err := wm.client.GetResource(ctx, d.apiVersion, d.kind, d.namespace, d.name)
 		if err != nil || live == nil || live.GetUID() != d.uid {
+			return false
+		}
+		if types.UID(live.GetLabels()[common.GenerateSourceUIDLabel]) != d.sourceUID {
 			return false
 		}
 	}
@@ -2187,7 +2207,7 @@ func (wm *WatchManager) handledByDownstreamFastPathLocked(
 	sourceUID types.UID,
 	updatedObj *unstructured.Unstructured,
 ) bool {
-	_, ok := wm.collectFastPathCandidatesLocked(policyKey, entry, gvr, sourceUID, updatedObj)
+	_, ok := wm.collectFastPathLivenessChecksLocked(policyKey, entry, gvr, sourceUID, updatedObj)
 	return ok
 }
 
@@ -2233,7 +2253,7 @@ func (wm *WatchManager) handleSourceUpdate(sw *sourceWatcher, key sourceWatchKey
 						break
 					}
 					if matchesNow && prevObj.resourceVersion != obj.GetResourceVersion() {
-						checks, ok := wm.collectFastPathCandidatesLocked(policyKey, entry, key.GVR, uid, obj)
+						checks, ok := wm.collectFastPathLivenessChecksLocked(policyKey, entry, key.GVR, uid, obj)
 						if !ok {
 							needsRequeue = true
 							break
@@ -3023,6 +3043,10 @@ func (wm *WatchManager) handleUpdateFromWatcher(expectedWatcher *watcher, obj *u
 				// if the downstream doesn't exist in the metadata cache, it means sync is disabled.
 				cached, exists := watcher.metadataCache[downstream.GetUID()]
 				if !exists {
+					continue
+				}
+				if types.UID(downstream.GetLabels()[common.GenerateSourceUIDLabel]) != uid ||
+					types.UID(cached.Labels[common.GenerateSourceUIDLabel]) != uid {
 					continue
 				}
 				dPolicyKey := cached.PolicyKey

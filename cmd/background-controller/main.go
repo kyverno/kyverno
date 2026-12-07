@@ -76,9 +76,13 @@ func createrLeaderControllers(
 	reportsConfig reportutils.ReportingConfiguration,
 ) ([]internal.Controller, *gpol.WatchManager, error) {
 	watchManager := gpol.NewWatchManager(logging.WithName("WatchManager"), dynamicClient)
-	var polexInformer policiesv1beta1informers.PolicyExceptionInformer
+	var (
+		polexInformer  policiesv1beta1informers.PolicyExceptionInformer
+		exceptionScope celengine.ExceptionScope
+	)
 	if internal.PolicyExceptionEnabled() {
 		polexInformer = kyvernoInformer.Policies().V1beta1().PolicyExceptions()
+		exceptionScope = celengine.ExceptionScope(internal.ExceptionNamespace())
 	}
 	policyCtrl, err := policy.NewPolicyController(
 		kyvernoClient,
@@ -88,6 +92,7 @@ func createrLeaderControllers(
 		kyvernoInformer.Policies().V1beta1().MutatingPolicies(),
 		kyvernoInformer.Policies().V1beta1().NamespacedMutatingPolicies(),
 		polexInformer,
+		exceptionScope,
 		kyvernoInformer.Kyverno().V2().UpdateRequests(),
 		eventGenerator,
 		logging.WithName("PolicyController"),

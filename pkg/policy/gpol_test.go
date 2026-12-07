@@ -14,6 +14,7 @@ import (
 	"github.com/kyverno/kyverno/api/kyverno"
 	kyvernov2 "github.com/kyverno/kyverno/api/kyverno/v2"
 	"github.com/kyverno/kyverno/pkg/background/gpol"
+	celengine "github.com/kyverno/kyverno/pkg/cel/engine"
 	kyvernoclient "github.com/kyverno/kyverno/pkg/client/clientset/versioned"
 	kyvernofake "github.com/kyverno/kyverno/pkg/client/clientset/versioned/fake"
 	policiesv1beta1listers "github.com/kyverno/kyverno/pkg/client/listers/policies.kyverno.io/v1beta1"
@@ -1356,11 +1357,12 @@ func TestRequeueGeneratingPolicyTriggers_SubmitsSynchronizedUR(t *testing.T) {
 		t.Cleanup(wm.Shutdown)
 
 		pc := &policyController{
-			gpolLister:   policiesv1beta1listers.NewGeneratingPolicyLister(gpolIdx),
-			ngpolLister:  policiesv1beta1listers.NewNamespacedGeneratingPolicyLister(ngpolIdx),
-			urGenerator:  gen,
-			watchManager: wm,
-			log:          logr.Discard(),
+			gpolLister:     policiesv1beta1listers.NewGeneratingPolicyLister(gpolIdx),
+			ngpolLister:    policiesv1beta1listers.NewNamespacedGeneratingPolicyLister(ngpolIdx),
+			exceptionScope: celengine.ExceptionScopeAll,
+			urGenerator:    gen,
+			watchManager:   wm,
+			log:            logr.Discard(),
 		}
 		wm.SetRequeueTriggerFunc(pc.requeueGeneratingPolicyTriggers)
 
@@ -1392,18 +1394,118 @@ func TestRequeueGeneratingPolicyTriggers_SubmitsSynchronizedUR(t *testing.T) {
 			gotAfterDelete[1].Spec.Policy,
 		})
 
-		// Updating the PolicyException spec must also requeue affected policies; identical spec update is a no-op.
+		// Updating the PolicyException spec must also requeue affected policies; identical spec+labels update is a no-op.
 		pc.updatePolicyException(polex, polex.DeepCopy())
 		submittedMu.Lock()
-		assert.Empty(t, submitted, "unchanged PolicyException spec must not requeue triggers")
+		assert.Empty(t, submitted, "unchanged PolicyException spec and labels must not requeue triggers")
 		submittedMu.Unlock()
+
+		// Updating polex.kyverno.io/priority label must requeue affected policies even when Spec is unchanged.
+		priorityUpdated := polex.DeepCopy()
+		priorityUpdated.SetLabels(map[string]string{"polex.kyverno.io/priority": "10"})
+		pc.updatePolicyException(polex, priorityUpdated)
+		submittedMu.Lock()
+		gotAfterPriority := append([]*kyvernov2.UpdateRequest(nil), submitted...)
+		submitted = nil
+		submittedMu.Unlock()
+		require.Len(t, gotAfterPriority, 2, "priority label change must requeue affected generating policies")
 
 		updatedPolex := polex.DeepCopy()
 		updatedPolex.Spec.PolicyRefs = []policiesv1beta1.PolicyRef{{Name: "polex-sync-pol", Kind: "GeneratingPolicy"}}
 		pc.updatePolicyException(polex, updatedPolex)
 		submittedMu.Lock()
 		gotAfterUpdate := append([]*kyvernov2.UpdateRequest(nil), submitted...)
+		submitted = nil
 		submittedMu.Unlock()
 		require.Len(t, gotAfterUpdate, 2, "both removed and retained PolicyRef policies must re-evaluate triggers")
+
+		// Out-of-scope PolicyException (namespace tenant-a when exceptionScope is "kyverno") must not requeue triggers.
+		pcScoped := &policyController{
+			gpolLister:     policiesv1beta1listers.NewGeneratingPolicyLister(gpolIdx),
+			ngpolLister:    policiesv1beta1listers.NewNamespacedGeneratingPolicyLister(ngpolIdx),
+			exceptionScope: celengine.ExceptionScope("kyverno"),
+			urGenerator:    gen,
+			watchManager:   wm,
+			log:            logr.Discard(),
+		}
+		pcScoped.deletePolicyException(polex)
+		pcScoped.updatePolicyException(polex, updatedPolex)
+		submittedMu.Lock()
+		assert.Empty(t, submitted, "out-of-scope PolicyException must not requeue generating policy triggers")
+		submittedMu.Unlock()
+
+		// Table-driven fallback enqueue recovery when WatchManager remembers no triggers.
+		require.NoError(t, gpolIdx.Add(&policiesv1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "disabled-gpol"},
+			Spec:       policiesv1beta1.GeneratingPolicySpec{},
+		}))
+		fallbackCases := []struct {
+			name         string
+			ref          policiesv1beta1.PolicyRef
+			namespaces   []string
+			wantEnqueued []string
+		}{
+			{
+				name:         "eligible cluster GeneratingPolicy enqueued on delete and ref removal",
+				ref:          policiesv1beta1.PolicyRef{Name: "polex-sync-pol", Kind: "GeneratingPolicy"},
+				wantEnqueued: []string{"gpol/polex-sync-pol"},
+			},
+			{
+				name:         "eligible NamespacedGeneratingPolicy enqueued on delete and ref removal",
+				ref:          policiesv1beta1.PolicyRef{Name: "ns-polex-pol", Kind: "NamespacedGeneratingPolicy"},
+				namespaces:   []string{"tenant-a"},
+				wantEnqueued: []string{"ngpol/tenant-a/ns-polex-pol"},
+			},
+			{
+				name: "disabled GeneratingPolicy is not enqueued",
+				ref:  policiesv1beta1.PolicyRef{Name: "disabled-gpol", Kind: "GeneratingPolicy"},
+			},
+			{
+				name: "missing GeneratingPolicy is not enqueued",
+				ref:  policiesv1beta1.PolicyRef{Name: "nonexistent-gpol", Kind: "GeneratingPolicy"},
+			},
+		}
+		for _, fc := range fallbackCases {
+			t.Run(fc.name, func(t *testing.T) {
+				emptyWM := gpol.NewWatchManager(logr.Discard(), dclient.NewEmptyFakeClient())
+				t.Cleanup(emptyWM.Shutdown)
+
+				for _, mode := range []string{"delete", "remove-ref"} {
+					q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[any]())
+					t.Cleanup(q.ShutDown)
+					pcFallback := &policyController{
+						gpolLister:     policiesv1beta1listers.NewGeneratingPolicyLister(gpolIdx),
+						ngpolLister:    policiesv1beta1listers.NewNamespacedGeneratingPolicyLister(ngpolIdx),
+						exceptionScope: celengine.ExceptionScopeAll,
+						queue:          q,
+						watchManager:   emptyWM,
+						log:            logr.Discard(),
+					}
+					ex := &policiesv1beta1.PolicyException{
+						ObjectMeta: metav1.ObjectMeta{Name: "ex-fallback", Namespace: "tenant-a"},
+						Spec: policiesv1beta1.PolicyExceptionSpec{
+							Namespaces: fc.namespaces,
+							PolicyRefs: []policiesv1beta1.PolicyRef{fc.ref},
+						},
+					}
+					if mode == "delete" {
+						pcFallback.deletePolicyException(ex)
+					} else {
+						cleared := ex.DeepCopy()
+						cleared.Spec.PolicyRefs = nil
+						pcFallback.updatePolicyException(ex, cleared)
+					}
+					var got []string
+					for q.Len() > 0 {
+						item, _ := q.Get()
+						if s, ok := item.(string); ok {
+							got = append(got, s)
+						}
+						q.Done(item)
+					}
+					assert.Equal(t, fc.wantEnqueued, got, "mode=%s", mode)
+				}
+			})
+		}
 	})
 }
