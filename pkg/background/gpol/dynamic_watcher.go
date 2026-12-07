@@ -526,7 +526,7 @@ func (wm *WatchManager) registerSourceWatchers(
 		wm.lock.Unlock()
 		return nil
 	}
-	if merge && len(sources) == 0 {
+	if !allowDirectClone {
 		if byTrigger, exists := wm.watchedSources[policyName]; exists {
 			if existing, hasExisting := byTrigger[trigger.UID]; hasExisting {
 				existing.complete = false
@@ -536,8 +536,11 @@ func (wm *WatchManager) registerSourceWatchers(
 					existing.commitSeq = evalToken
 				}
 				byTrigger[trigger.UID] = existing
+				prevEntry = existing
 			}
 		}
+	}
+	if merge && len(sources) == 0 {
 		wm.lock.Unlock()
 		return nil
 	}
