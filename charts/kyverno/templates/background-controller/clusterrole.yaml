@@ -118,6 +118,13 @@ rules:
       - clusterpolicyreports
     verbs:
       {{- toYaml $aggregatedVerbs | nindent 6 }}
+  - apiGroups:
+      - openreports.io
+    resources:
+      - reports
+      - clusterreports
+    verbs:
+      {{- toYaml $aggregatedVerbs | nindent 6 }}
   {{- end }}
   - apiGroups:
       - ''

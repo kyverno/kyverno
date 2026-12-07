@@ -77,7 +77,7 @@ kyverno apply [flags]
       --output-format string               Output format: json or yaml for policy reports/exceptions, json for --explain, or table for evaluation results (default "yaml")
       --parameter-resource strings         Path to resource files that act as ValidatingAdmissionPolicy/MutatingAdmissionPolicy parameters
       --password string                    Password for connecting to git repository
-  -p, --policy-report                      Generates policy report when passed (default policyviolation)
+  -p, --policy-report                      Generates an openreports.io policy report when passed
       --registry                           If set to true, access the image registry using local docker credentials to populate external data
       --remove-color                       Remove any color from output
   -r, --resource strings                   Path to resource files

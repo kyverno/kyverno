@@ -153,6 +153,28 @@ In addition, specific keys can be used to customize the human-readable message s
 - `errorMessage`: used when result is `error`
 - `skipMessage`: used when result is `skip`
 
+## Report API groups
+
+Kyverno writes policy reports to one of two API groups:
+
+- `openreports.io` is the default. Helm sets `openreports.enabled` and `openreports.installCrds` to `true`, and the `--openreportsEnabled` flag defaults to `true`.
+- `wgpolicyk8s.io` is deprecated and planned for removal in 1.22 (see [#19013](https://github.com/kyverno/kyverno/issues/19013)). To keep using it until then, set `openreports.enabled` and `openreports.installCrds` to `false`.
+
+When OpenReports is enabled, `kyvernopre` deletes the `wgpolicyk8s.io` reports that carry the `app.kubernetes.io/managed-by: kyverno` label. It keeps reports that Kyverno doesn't manage.
+
+The short names differ between the groups:
+
+| Resource | `wgpolicyk8s.io` | `openreports.io` |
+|---|---|---|
+| Namespaced report | `polr` | `reps` |
+| Cluster-scoped report | `cpolr` | `creps` |
+
+`kubectl get polr` doesn't list OpenReports objects. Use `kubectl get reps,creps -A` instead.
+
+Dashboards, alerts, and scripts that query `wgpolicyk8s.io` stop working when you remove that group. The `kyverno apply --policy-report` command already generates `openreports.io` reports.
+
+When `reportsServer.enabled` is `true`, set `openreports.installCrds` to `false`. The chart fails to render otherwise, because reports-server serves `openreports.io` through its own APIService.
+
 ## Storage considerations
 
 The system stores everything in etcd, admission reports (aggregated and short lived ones), background scan reports, and policy reports/cluster policy reports.

@@ -201,7 +201,7 @@ func initReportingFlags() {
 
 func initOpenreportsFlagSet() *flag.FlagSet {
 	flagset := flag.NewFlagSet("openreports", flag.ExitOnError)
-	flagset.BoolVar(&openreportsEnabled, "openreportsEnabled", false, "Use openreports.io/v1alpha1 for the reporting group")
+	flagset.BoolVar(&openreportsEnabled, "openreportsEnabled", true, "Use openreports.io/v1alpha1 for the reporting group instead of the deprecated wgpolicyk8s.io/v1alpha2")
 	return flagset
 }
 
