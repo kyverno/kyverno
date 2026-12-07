@@ -4,4 +4,4 @@ metadata:
   name: label-params
   namespace: default
 data:
-  replicas: 10
+  replicas: "10"
