@@ -384,3 +384,62 @@ func TestExtractResourcesFromPolicies_AllPolicyKinds(t *testing.T) {
 		})
 	}
 }
+
+// TestListResources_InvalidSubresourceName checks that a subresource whose name
+// is not of the form <parent>/<subresource> is skipped instead of panicking
+// with an index out of range.
+func TestListResources_InvalidSubresourceName(t *testing.T) {
+	deployment := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata": map[string]interface{}{
+				"name":      "nginx",
+				"namespace": "default",
+			},
+		},
+	}
+	dClient, err := dclient.NewFakeClient(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{
+			{Group: "apps", Version: "v1", Resource: "deployments"}: "DeploymentList",
+		},
+		deployment,
+	)
+	if err != nil {
+		t.Fatalf("failed to create fake client: %v", err)
+	}
+
+	for _, name := range []string{"scale", "", "deployments/", "/scale"} {
+		t.Run(name, func(t *testing.T) {
+			rf := &ResourceFetcher{Client: dClient, Namespace: "default"}
+			info := &resourceTypeInfo{
+				gvkMap: map[schema.GroupVersionKind]bool{},
+				subresourceMap: map[schema.GroupVersionKind]v1alpha1.Subresource{
+					{Group: "autoscaling", Version: "v1", Kind: "Scale"}: {
+						Subresource: metav1.APIResource{
+							Name:    name,
+							Group:   "autoscaling",
+							Version: "v1",
+							Kind:    "Scale",
+						},
+						ParentResource: metav1.APIResource{
+							Name:    "deployments",
+							Group:   "apps",
+							Version: "v1",
+							Kind:    "Deployment",
+						},
+					},
+				},
+			}
+
+			result, err := rf.listResources(info)
+			if err != nil {
+				t.Fatalf("listResources() error = %v", err)
+			}
+			if len(result) != 0 {
+				t.Errorf("expected invalid subresource to be skipped, got %d resources", len(result))
+			}
+		})
+	}
+}

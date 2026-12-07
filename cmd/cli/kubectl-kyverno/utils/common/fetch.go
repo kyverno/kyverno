@@ -288,6 +288,11 @@ func (rf *ResourceFetcher) listResources(
 
 	// list subresources
 	for subGVK, subresource := range info.subresourceMap {
+		parentName, subresourceName, ok := strings.Cut(subresource.Subresource.Name, "/")
+		if !ok || parentName == "" || subresourceName == "" {
+			log.Log.V(3).Info("skipping subresource with invalid name, expected <parent>/<subresource>", "gvk", subGVK, "name", subresource.Subresource.Name)
+			continue
+		}
 		parentGV := schema.GroupVersion{
 			Group:   subresource.ParentResource.Group,
 			Version: subresource.ParentResource.Version,
@@ -305,7 +310,6 @@ func (rf *ResourceFetcher) listResources(
 		}
 
 		for _, parent := range resourceList.Items {
-			subresourceName := strings.Split(subresource.Subresource.Name, "/")[1]
 			resource, err := rf.Client.GetResource(
 				context.TODO(),
 				parentGV.String(),
