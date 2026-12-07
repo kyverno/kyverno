@@ -1534,6 +1534,7 @@ func TestAutogenUnconvertibleMutationStaysInExtractionMode(t *testing.T) {
 	})
 	t.Run("unconvertible mutation on bare built-in falls back to extraction", func(t *testing.T) {
 		policy := newMutatingPolicyForController([]string{"deployments"}, []admissionregistrationv1alpha1.Mutation{{ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `variables.podPatch`}}})
+		policy.Spec.AuditAnnotations = []admissionregistrationv1.AuditAnnotation{{Key: "containers", ValueExpression: "string(object.spec.containers.size())"}}
 		inputCopy := policy.DeepCopy()
 		result, err := Autogen(policy)
 		require.NoError(t, err)
@@ -1542,6 +1543,9 @@ func TestAutogenUnconvertibleMutationStaysInExtractionMode(t *testing.T) {
 		generated := result[ExtractionReplacementsRef]
 		require.Len(t, generated.Spec.Mutations, 1)
 		assert.Equal(t, `variables.podPatch`, generated.Spec.Mutations[0].ApplyConfiguration.Expression)
+		// the rewritten copy is discarded, so the audit annotation keeps its Pod-shaped expression
+		require.Len(t, generated.Spec.AuditAnnotations, 1)
+		assert.Equal(t, "string(object.spec.containers.size())", generated.Spec.AuditAnnotations[0].ValueExpression)
 		assert.Equal(t, inputCopy, policy, "input policy must be unchanged")
 	})
 	t.Run("unconvertible mutation on remapped explicit form falls back to extraction", func(t *testing.T) {
@@ -1592,4 +1596,40 @@ func TestConvertPodToTemplateExpression_StringLiteralsWithBraces(t *testing.T) {
 			assert.Equal(t, tt.expectedOk, ok, "unexpected conversion flag for %s", tt.name)
 		})
 	}
+}
+
+func TestAutogenRewritesAuditAnnotations(t *testing.T) {
+	policy := newMutatingPolicyForController([]string{"deployments", "cronjobs"}, []admissionregistrationv1alpha1.Mutation{{ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{
+		Expression: `Object{metadata: Object.metadata{labels: {"checked": "true"}}}`,
+	}}})
+	policy.Spec.AuditAnnotations = []admissionregistrationv1.AuditAnnotation{{Key: "containers", ValueExpression: "string(object.spec.containers.size())"}}
+	inputCopy := policy.DeepCopy()
+	result, err := Autogen(policy)
+	require.NoError(t, err)
+	assert.Equal(t, inputCopy, policy, "input policy must be unchanged")
+	require.Contains(t, result, autogen.AutogenDefaults)
+	require.Contains(t, result, autogen.AutogenCronjobs)
+	assert.Equal(t, "string(object.spec.template.spec.containers.size())", result[autogen.AutogenDefaults].Spec.AuditAnnotations[0].ValueExpression)
+	assert.Equal(t, "string(object.spec.jobTemplate.spec.template.spec.containers.size())", result[autogen.AutogenCronjobs].Spec.AuditAnnotations[0].ValueExpression)
+}
+
+func TestAutogenAuditAnnotationReadsSplitVariable(t *testing.T) {
+	// meta is read by both an ApplyConfiguration and a JSONPatch, so it is split into a
+	// template-qualified copy. The audit annotation keeps reading the original, whose
+	// selectors are rewritten too: only the constructor type names differ between them.
+	policy := newMutatingPolicyForController([]string{"deployments"}, []admissionregistrationv1alpha1.Mutation{
+		{ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `Object{metadata: variables.meta}`}},
+		{JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: `[JSONPatch{op: "add", path: "/metadata/annotations", value: {"from-variable": variables.meta.labels.containers}}]`}},
+	})
+	policy.Spec.Variables = []admissionregistrationv1.Variable{{Name: "meta", Expression: `Object.metadata{labels: {'containers': string(object.spec.containers.size())}}`}}
+	policy.Spec.AuditAnnotations = []admissionregistrationv1.AuditAnnotation{{Key: "containers", ValueExpression: "string(variables.meta.labels.containers)"}}
+	result, err := Autogen(policy)
+	require.NoError(t, err)
+	require.Contains(t, result, autogen.AutogenDefaults, "got refs %v", sets.List(sets.KeySet(result)))
+	generated := result[autogen.AutogenDefaults].Spec
+	require.Len(t, generated.Variables, 2, "meta is split into a template-qualified copy")
+	assert.Equal(t, "meta", generated.Variables[0].Name)
+	assert.Contains(t, generated.Variables[0].Expression, "object.spec.template.spec.containers")
+	assert.NotContains(t, generated.Variables[0].Expression, "object.spec.containers")
+	assert.Equal(t, "string(variables.meta.labels.containers)", generated.AuditAnnotations[0].ValueExpression)
 }

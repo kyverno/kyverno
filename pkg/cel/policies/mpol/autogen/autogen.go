@@ -144,6 +144,12 @@ func convertPodToTemplate(spec *policiesv1beta1.MutatingPolicySpec, config strin
 			spec.MatchConditions[i].Expression = string(autogen.ApplyMutatingCEL([]byte(spec.MatchConditions[i].Expression), config))
 		}
 	}
+	// Audit annotations are evaluated against the workload too, and only read it.
+	for i := range spec.AuditAnnotations {
+		if spec.AuditAnnotations[i].ValueExpression != "" {
+			spec.AuditAnnotations[i].ValueExpression = string(autogen.ApplyMutatingCEL([]byte(spec.AuditAnnotations[i].ValueExpression), config))
+		}
+	}
 
 	// A JSONPatch keeps patching the workload itself, so its value keeps the
 	// constructor types its author wrote. Only a converted ApplyConfiguration
