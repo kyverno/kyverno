@@ -306,3 +306,42 @@ func TestGet_SkipsExceptionsOwnedByOtherControllers(t *testing.T) {
 		})
 	}
 }
+
+type countingCompiler struct {
+	compiler.Compiler
+	calls int
+}
+
+func (c *countingCompiler) Compile(policy policiesv1beta1.GeneratingPolicyLike, exceptions []*policiesv1beta1.PolicyException) (*compiler.Policy, field.ErrorList) {
+	c.calls++
+	return c.Compiler.Compile(policy, exceptions)
+}
+
+func TestHasExceptions_NoRecompilation(t *testing.T) {
+	gpol := &policiesv1beta1.GeneratingPolicy{ObjectMeta: v1.ObjectMeta{Name: "clone-pol"}}
+	ngpol := &policiesv1beta1.NamespacedGeneratingPolicy{ObjectMeta: v1.ObjectMeta{Name: "ns-clone-pol", Namespace: "tenant-a"}}
+	polex := &policiesv1beta1.PolicyException{
+		ObjectMeta: v1.ObjectMeta{Name: "exempt-clone", Namespace: "tenant-a"},
+		Spec: policiesv1beta1.PolicyExceptionSpec{
+			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "clone-pol", Kind: "GeneratingPolicy"}},
+		},
+	}
+
+	comp := &countingCompiler{Compiler: compiler.NewCompiler()}
+	fp := NewFetchProvider(
+		comp,
+		&fakeGpolLister{policy: gpol},
+		&fakeNgpolLister{policies: map[string]*policiesv1beta1.NamespacedGeneratingPolicy{"tenant-a/ns-clone-pol": ngpol}},
+		&fakePolexLister{exceptions: []*policiesv1beta1.PolicyException{polex}},
+		true,
+	)
+
+	has, err := fp.HasExceptions("clone-pol")
+	require.NoError(t, err)
+	assert.True(t, has)
+
+	hasNS, err := fp.HasExceptions("tenant-a/ns-clone-pol")
+	require.NoError(t, err)
+	assert.False(t, hasNS)
+	assert.Zero(t, comp.calls, "HasExceptions must not compile CEL programs")
+}

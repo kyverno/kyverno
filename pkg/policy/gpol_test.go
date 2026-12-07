@@ -1318,4 +1318,92 @@ func TestRequeueGeneratingPolicyTriggers_SubmitsSynchronizedUR(t *testing.T) {
 		assert.Equal(t, int32(maxRetries+1), failingPolCalls.Load(), "ordinary policy key must execute 1 initial + maxRetries retries and stop")
 		assert.Zero(t, q.NumRequeues("gpol/failing-pol"), "ordinary policy key must be forgotten after maxRetries")
 	})
+
+	t.Run("PolicyException delete and update requeue skipped generating policy triggers", func(t *testing.T) {
+		t.Parallel()
+		gpolIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+		require.NoError(t, gpolIdx.Add(&policiesv1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "polex-sync-pol"},
+			Spec: policiesv1beta1.GeneratingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+					SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+				},
+			},
+		}))
+		ngpolIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+		require.NoError(t, ngpolIdx.Add(&policiesv1beta1.NamespacedGeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "ns-polex-pol", Namespace: "tenant-a"},
+			Spec: policiesv1beta1.GeneratingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+					SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+				},
+			},
+		}))
+
+		var (
+			submittedMu sync.Mutex
+			submitted   []*kyvernov2.UpdateRequest
+		)
+		gen := &scriptedURGenerator{
+			fn: func(_ int, ur *kyvernov2.UpdateRequest) (*kyvernov2.UpdateRequest, error) {
+				submittedMu.Lock()
+				submitted = append(submitted, ur.DeepCopy())
+				submittedMu.Unlock()
+				return ur, nil
+			},
+		}
+		wm := gpol.NewWatchManager(logr.Discard(), dclient.NewEmptyFakeClient())
+		t.Cleanup(wm.Shutdown)
+
+		pc := &policyController{
+			gpolLister:   policiesv1beta1listers.NewGeneratingPolicyLister(gpolIdx),
+			ngpolLister:  policiesv1beta1listers.NewNamespacedGeneratingPolicyLister(ngpolIdx),
+			urGenerator:  gen,
+			watchManager: wm,
+			log:          logr.Discard(),
+		}
+		wm.SetRequeueTriggerFunc(pc.requeueGeneratingPolicyTriggers)
+
+		trCluster := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "ns-1", UID: "uid-polex-tr-1"}
+		trNamespaced := kyverno.ResourceSpec{APIVersion: "v1", Kind: "ConfigMap", Namespace: "tenant-a", Name: "cm-1", UID: "uid-polex-tr-2"}
+		wm.MarkTriggerSkipped("polex-sync-pol", &trCluster)
+		wm.MarkTriggerSkipped("tenant-a/ns-polex-pol", &trNamespaced)
+
+		polex := &policiesv1beta1.PolicyException{
+			ObjectMeta: metav1.ObjectMeta{Name: "exempt-both", Namespace: "tenant-a"},
+			Spec: policiesv1beta1.PolicyExceptionSpec{
+				Namespaces: []string{"tenant-a"},
+				PolicyRefs: []policiesv1beta1.PolicyRef{
+					{Name: "polex-sync-pol", Kind: "GeneratingPolicy"},
+					{Name: "ns-polex-pol", Kind: "NamespacedGeneratingPolicy"},
+				},
+			},
+		}
+
+		// Deleting the PolicyException must requeue skipped triggers for both cluster and namespaced GeneratingPolicies.
+		pc.deletePolicyException(polex)
+		submittedMu.Lock()
+		gotAfterDelete := append([]*kyvernov2.UpdateRequest(nil), submitted...)
+		submitted = nil
+		submittedMu.Unlock()
+		require.Len(t, gotAfterDelete, 2)
+		assert.ElementsMatch(t, []string{"polex-sync-pol", "tenant-a/ns-polex-pol"}, []string{
+			gotAfterDelete[0].Spec.Policy,
+			gotAfterDelete[1].Spec.Policy,
+		})
+
+		// Updating the PolicyException spec must also requeue affected policies; identical spec update is a no-op.
+		pc.updatePolicyException(polex, polex.DeepCopy())
+		submittedMu.Lock()
+		assert.Empty(t, submitted, "unchanged PolicyException spec must not requeue triggers")
+		submittedMu.Unlock()
+
+		updatedPolex := polex.DeepCopy()
+		updatedPolex.Spec.PolicyRefs = []policiesv1beta1.PolicyRef{{Name: "polex-sync-pol", Kind: "GeneratingPolicy"}}
+		pc.updatePolicyException(polex, updatedPolex)
+		submittedMu.Lock()
+		gotAfterUpdate := append([]*kyvernov2.UpdateRequest(nil), submitted...)
+		submittedMu.Unlock()
+		require.Len(t, gotAfterUpdate, 2, "both removed and retained PolicyRef policies must re-evaluate triggers")
+	})
 }

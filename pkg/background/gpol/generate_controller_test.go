@@ -89,14 +89,22 @@ func (e *capturingEngine) Handle(_ context.Context, req celengine.EngineRequest,
 }
 
 type testProvider struct {
-	mu     sync.Mutex
-	policy gpolengine.Policy
+	mu       sync.Mutex
+	policy   gpolengine.Policy
+	getCalls int
 }
 
 func (p *testProvider) Get(context.Context, string) (gpolengine.Policy, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.getCalls++
 	return p.policy, nil
+}
+
+func (p *testProvider) HasExceptions(string) (bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.policy.Exceptions) > 0, nil
 }
 
 type testStatusControl struct{}
@@ -1770,6 +1778,55 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 				{Expression: `generator.Apply("ns-a", [variables.source])`},
 			},
 		}), "literal inline target namespace must remain eligible for direct clone fast path")
+		assert.False(t, isPureClonePolicySpec(&policiesv1beta1.GeneratingPolicySpec{
+			MatchConditions: []admissionregistrationv1.MatchCondition{
+				{Name: "op-mc", Expression: `request.operation == "CREATE"`},
+			},
+			Variables: []admissionregistrationv1.Variable{
+				{Name: "source", Expression: `resource.Get("v1", "secrets", "mc-src-ns", "s1")`},
+			},
+			Generation: []policiesv1beta1.Generation{
+				{Expression: `generator.Apply("ns-a", [variables.source])`},
+			},
+		}), "matchCondition referencing request must disable direct clone fast path")
+		assert.False(t, isPureClonePolicySpec(&policiesv1beta1.GeneratingPolicySpec{
+			MatchConditions: []admissionregistrationv1.MatchCondition{
+				{Name: "old-mc", Expression: `oldObject == null`},
+			},
+			Variables: []admissionregistrationv1.Variable{
+				{Name: "source", Expression: `resource.Get("v1", "secrets", "mc-src-ns", "s1")`},
+			},
+			Generation: []policiesv1beta1.Generation{
+				{Expression: `generator.Apply("ns-a", [variables.source])`},
+			},
+		}), "matchCondition referencing oldObject must disable direct clone fast path")
+		assert.False(t, isPureClonePolicySpec(&policiesv1beta1.GeneratingPolicySpec{
+			AuditAnnotations: []admissionregistrationv1.AuditAnnotation{
+				{Key: "src-rev", ValueExpression: `variables.source.metadata.resourceVersion`},
+			},
+			Variables: []admissionregistrationv1.Variable{
+				{Name: "source", Expression: `resource.Get("v1", "secrets", "mc-src-ns", "s1")`},
+			},
+			Generation: []policiesv1beta1.Generation{
+				{Expression: `generator.Apply("ns-a", [variables.source])`},
+			},
+		}), "auditAnnotations must disable direct clone fast path")
+		assert.False(t, isPureClonePolicySpec(&policiesv1beta1.GeneratingPolicySpec{
+			Variables: []admissionregistrationv1.Variable{
+				{Name: "source", Expression: `resource.Get("v1", "secrets", "mc-src-ns", "s1").items`},
+			},
+			Generation: []policiesv1beta1.Generation{
+				{Expression: `generator.Apply("ns-a", variables.source)`},
+			},
+		}), "resource.Get(...).items must disable direct clone fast path")
+		assert.True(t, isPureClonePolicySpec(&policiesv1beta1.GeneratingPolicySpec{
+			Variables: []admissionregistrationv1.Variable{
+				{Name: "sources", Expression: `resource.List("v1", "secrets", "mc-src-ns", {"sync": "true"}).items`},
+			},
+			Generation: []policiesv1beta1.Generation{
+				{Expression: `generator.Apply("ns-a", variables.sources)`},
+			},
+		}), "resource.List(...).items must remain eligible for direct clone fast path")
 		for _, tc := range []struct {
 			name string
 			expr string
@@ -2194,6 +2251,44 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 		gotVal, _, _ := unstructured.NestedString(afterPolexClone.Object, "data", "k")
 		assert.Equal(t, "djE=", gotVal, "exempted trigger must not receive updated source data via fast path")
 
+		// Removing the PolicyException and triggering RequeuePolicyTriggers must clear the skip marker,
+		// catch the clone up to djM=, restore watchedSources, and propagate subsequent djQ= updates!
+		compiledWithoutPolex, errs := gpolcompiler.NewCompiler().Compile(purePolicy, nil)
+		require.Empty(t, errs)
+		prov.mu.Lock()
+		prov.policy = gpolengine.Policy{
+			Policy:         purePolicy,
+			CompiledPolicy: compiledWithoutPolex,
+		}
+		prov.mu.Unlock()
+		assert.Equal(t, 1, wmP.RequeuePolicyTriggers(purePolicy.Name))
+		require.Eventually(t, func() bool {
+			c, getErr := clientP.GetResource(context.Background(), "v1", "Secret", "polex-target-ns", "polex-sec")
+			if getErr != nil || c == nil {
+				return false
+			}
+			v, _, _ := unstructured.NestedString(c.Object, "data", "k")
+			return v == "djM="
+		}, 3*time.Second, 20*time.Millisecond, "removing PolicyException must re-evaluate skipped trigger and catch clone up")
+
+		prov.mu.Lock()
+		getCallsBeforeFastUpdate := prov.getCalls
+		prov.mu.Unlock()
+		polexSrcV4 := polexSrcV3.DeepCopy()
+		polexSrcV4.SetResourceVersion("11")
+		require.NoError(t, unstructured.SetNestedField(polexSrcV4.Object, "djQ=", "data", "k"))
+		_, err = clientP.GetDynamicInterface().Resource(secretGVR).Namespace("polex-src-ns").Update(context.Background(), polexSrcV4, metav1.UpdateOptions{})
+		require.NoError(t, err)
+		wmP.handleUpdate(polexSrcV4, secretGVR)
+		resumedClone, err := clientP.GetResource(context.Background(), "v1", "Secret", "polex-target-ns", "polex-sec")
+		require.NoError(t, err)
+		resumedVal, _, _ := unstructured.NestedString(resumedClone.Object, "data", "k")
+		assert.Equal(t, "djQ=", resumedVal, "cleared skip marker must allow subsequent source updates to propagate again")
+		prov.mu.Lock()
+		getCallsAfterFastUpdate := prov.getCalls
+		prov.mu.Unlock()
+		assert.Equal(t, getCallsBeforeFastUpdate, getCallsAfterFastUpdate, "HasExceptions fast check must not invoke provider.Get CEL recompilation on watch events")
+
 		// Also verify policyReferencesOldObject covers Variables and Generation expressions, and canAllowDirectCloneFastPath rejects cross-GVR clones!
 		assert.True(t, policyReferencesOldObject(&policiesv1beta1.GeneratingPolicySpec{
 			Variables: []admissionregistrationv1.Variable{{Name: "prev", Expression: "oldObject.metadata.name"}},
@@ -2201,6 +2296,51 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 		assert.True(t, policyReferencesOldObject(&policiesv1beta1.GeneratingPolicySpec{
 			Generation: []policiesv1beta1.Generation{{Expression: `generator.Apply(request.oldObject.metadata.name, [])`}},
 		}))
+		for _, tc := range []struct {
+			name        string
+			expr        string
+			rejectFalse bool
+			wantNeeds   bool
+		}{
+			{
+				name:      "null-safe eq ternary variable",
+				expr:      `oldObject == null ? object.metadata.name : oldObject.metadata.name`,
+				wantNeeds: false,
+			},
+			{
+				name:      "null-safe neq ternary variable",
+				expr:      `request.oldObject != null ? request.oldObject.metadata.name : object.metadata.name`,
+				wantNeeds: false,
+			},
+			{
+				name:      "optional orValue fallback",
+				expr:      `request.?oldObject.?metadata.?name.orValue(object.metadata.name)`,
+				wantNeeds: false,
+			},
+			{
+				name:        "matchCondition with false null fallback still needs history",
+				expr:        `oldObject == null ? false : oldObject.metadata.labels["phase"] != object.metadata.labels["phase"]`,
+				rejectFalse: true,
+				wantNeeds:   true,
+			},
+			{
+				name:      "null literal fallback still needs history",
+				expr:      `oldObject == null ? null : oldObject.metadata.name`,
+				wantNeeds: true,
+			},
+			{
+				name:      "unguarded field access needs history",
+				expr:      `oldObject.metadata.name`,
+				wantNeeds: true,
+			},
+			{
+				name:      "has(request.oldObject) is true even when oldObject is null in BuildRawRequestMap",
+				expr:      `has(request.oldObject) ? request.oldObject.metadata.name : object.metadata.name`,
+				wantNeeds: true,
+			},
+		} {
+			assert.Equal(t, tc.wantNeeds, celExprNeedsOldObject(tc.expr, tc.rejectFalse), tc.name)
+		}
 		cmFromSec := makeUnstructured("1", "", "v1", "ConfigMap", "derived-cm", "polex-target-ns", "uid-cm-from-sec", map[string]string{
 			common.GenerateSourceUIDLabel: "uid-polex-src",
 		})
@@ -2211,6 +2351,109 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 			[]libs.WatchedSource{{GVR: secretGVR, Namespace: "polex-src-ns", Name: "polex-sec", Found: true, UID: "uid-polex-src"}},
 			[]*unstructured.Unstructured{cmFromSec},
 		), "cross-GVR generated resource must disable direct-clone fast path")
+
+		// Verify CREATE-only synchronized generateExisting policy with oldObject referenced ONLY in auditAnnotations
+		// still generates the missing clone on an empty-operation synthetic UpdateRequest!
+		auditNS := makeUnstructured("1", "", "v1", "Namespace", "audit-create-ns", "", "uid-audit-create-ns", nil)
+		auditSrc := makeUnstructured("2", "", "v1", "Secret", "audit-create-sec", "audit-src-ns", "uid-audit-create-src", nil)
+		require.NoError(t, unstructured.SetNestedField(auditSrc.Object, "Y3JlYXRlZA==", "data", "k"))
+		createOnlyAuditPolicy := &policiesv1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "create-only-audit-oldobj-policy"},
+			Spec: policiesv1beta1.GeneratingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+					SynchronizationConfiguration:  &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+					GenerateExistingConfiguration: &policiesv1beta1.GenerateExistingConfiguration{Enabled: ptr.To(true)},
+				},
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+							Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
+						},
+					}},
+				},
+				AuditAnnotations: []admissionregistrationv1.AuditAnnotation{{
+					Key:             "prev-rv",
+					ValueExpression: `request.operation == 'UPDATE' ? string(oldObject.metadata.resourceVersion) : 'created'`,
+				}},
+				Variables: []admissionregistrationv1.Variable{
+					{Name: "nsName", Expression: "object.metadata.name"},
+					{Name: "source", Expression: `resource.Get("v1", "secrets", "audit-src-ns", "audit-create-sec")`},
+				},
+				Generation: []policiesv1beta1.Generation{
+					{Expression: `generator.Apply(variables.nsName, [variables.source])`},
+				},
+			},
+		}
+		ctrlAudit, _, clientAudit, statusAudit := newHarness(t, createOnlyAuditPolicy, auditNS, auditSrc)
+		require.NoError(t, ctrlAudit.ProcessUR(&kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-create-only-audit-empty-op"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELGenerate,
+				Policy: createOnlyAuditPolicy.Name,
+				RuleContext: []kyvernov2.RuleContext{
+					{Rule: createOnlyAuditPolicy.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*auditNS)},
+				},
+			},
+		}))
+		assert.False(t, statusAudit.isFailed())
+		auditClone, err := clientAudit.GetResource(context.Background(), "v1", "Secret", "audit-create-ns", "audit-create-sec")
+		require.NoError(t, err, "CREATE-only synchronized policy referencing oldObject only in auditAnnotations must generate clone on empty-op UR")
+		require.NotNil(t, auditClone)
+
+		// Verify UPDATE-only synchronized policy with explicit null-safe oldObject fallback variable
+		// reaches source tracking for a not-yet-created source and clones it once created!
+		nullSafeNS := makeUnstructured("1", "", "v1", "Namespace", "nullsafe-target-ns", "", "uid-nullsafe-ns", nil)
+		nullSafeUpdatePolicy := &policiesv1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "update-only-nullsafe-oldobj-policy"},
+			Spec: policiesv1beta1.GeneratingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+					SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+				},
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Update},
+							Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
+						},
+					}},
+				},
+				Variables: []admissionregistrationv1.Variable{
+					{Name: "targetNS", Expression: `oldObject == null ? object.metadata.name : oldObject.metadata.name`},
+					{Name: "source", Expression: `resource.Get("v1", "secrets", "nullsafe-src-ns", "late-sec")`},
+				},
+				Generation: []policiesv1beta1.Generation{
+					{Expression: `generator.Apply(variables.targetNS, [variables.source])`},
+				},
+			},
+		}
+		ctrlNSafe, _, clientNSafe, _ := newHarness(t, nullSafeUpdatePolicy, nullSafeNS)
+		// Initial evaluation runs before "late-sec" exists; resource.Get errors, but null-safe oldObject variable must NOT be pre-skipped so source watcher is registered!
+		require.NoError(t, ctrlNSafe.ProcessUR(&kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-nullsafe-missing-src"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELGenerate,
+				Policy: nullSafeUpdatePolicy.Name,
+				Context: kyvernov2.UpdateRequestSpecContext{
+					AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+						Operation: admissionv1.Update,
+					},
+				},
+				RuleContext: []kyvernov2.RuleContext{
+					{Rule: nullSafeUpdatePolicy.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*nullSafeNS)},
+				},
+			},
+		}))
+
+		lateNullSafeSrc := makeUnstructured("3", "", "v1", "Secret", "late-sec", "nullsafe-src-ns", "uid-late-nullsafe-sec", nil)
+		require.NoError(t, unstructured.SetNestedField(lateNullSafeSrc.Object, "bGF0ZQ==", "data", "k"))
+		_, err = clientNSafe.GetDynamicInterface().Resource(secretGVR).Namespace("nullsafe-src-ns").Create(context.Background(), lateNullSafeSrc, metav1.CreateOptions{})
+		require.NoError(t, err)
+
+		require.Eventually(t, func() bool {
+			c, getErr := clientNSafe.GetResource(context.Background(), "v1", "Secret", "nullsafe-target-ns", "late-sec")
+			return getErr == nil && c != nil
+		}, 3*time.Second, 20*time.Millisecond, "UPDATE-only policy with null-safe oldObject fallback must watch missing source and clone it when created")
 	})
 }
 

@@ -24,6 +24,7 @@ import (
 	mpolengine "github.com/kyverno/kyverno/pkg/cel/policies/mpol/engine"
 	"github.com/kyverno/kyverno/pkg/client/clientset/versioned"
 	kyvernoinformer "github.com/kyverno/kyverno/pkg/client/informers/externalversions"
+	policiesv1beta1informers "github.com/kyverno/kyverno/pkg/client/informers/externalversions/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/kyverno/kyverno/pkg/config"
 	globalcontextcontroller "github.com/kyverno/kyverno/pkg/controllers/globalcontext"
@@ -75,6 +76,10 @@ func createrLeaderControllers(
 	reportsConfig reportutils.ReportingConfiguration,
 ) ([]internal.Controller, *gpol.WatchManager, error) {
 	watchManager := gpol.NewWatchManager(logging.WithName("WatchManager"), dynamicClient)
+	var polexInformer policiesv1beta1informers.PolicyExceptionInformer
+	if internal.PolicyExceptionEnabled() {
+		polexInformer = kyvernoInformer.Policies().V1beta1().PolicyExceptions()
+	}
 	policyCtrl, err := policy.NewPolicyController(
 		kyvernoClient,
 		dynamicClient,
@@ -82,6 +87,7 @@ func createrLeaderControllers(
 		kyvernoInformer.Policies().V1beta1().NamespacedGeneratingPolicies(),
 		kyvernoInformer.Policies().V1beta1().MutatingPolicies(),
 		kyvernoInformer.Policies().V1beta1().NamespacedMutatingPolicies(),
+		polexInformer,
 		kyvernoInformer.Kyverno().V2().UpdateRequests(),
 		eventGenerator,
 		logging.WithName("PolicyController"),
