@@ -72,35 +72,121 @@ func TestVirtualSigstore_TrustedRootAndSigning(t *testing.T) {
 		assert.NotEmpty(t, tsaOnlyTR.TimestampingAuthorities())
 	})
 
+	type decodedStatement struct {
+		Type          string `json:"_type"`
+		PredicateType string `json:"predicateType"`
+		Subject       []struct {
+			Digest map[string]string `json:"digest"`
+		} `json:"subject"`
+		Predicate map[string]any `json:"predicate"`
+	}
+	decodeBundleStatement := func(t *testing.T, raw []byte, wantDigestHex string) decodedStatement {
+		t.Helper()
+		var parsed struct {
+			MediaType            string `json:"mediaType"`
+			VerificationMaterial struct {
+				Certificate struct {
+					RawBytes string `json:"rawBytes"`
+				} `json:"certificate"`
+				TimestampVerificationData struct {
+					RFC3161Timestamps []struct {
+						SignedTimestamp string `json:"signedTimestamp"`
+					} `json:"rfc3161Timestamps"`
+				} `json:"timestampVerificationData"`
+			} `json:"verificationMaterial"`
+			DSSEEnvelope struct {
+				Payload     string `json:"payload"`
+				PayloadType string `json:"payloadType"`
+				Signatures  []struct {
+					Sig string `json:"sig"`
+				} `json:"signatures"`
+			} `json:"dsseEnvelope"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &parsed))
+		assert.Equal(t, BundleMediaType, parsed.MediaType)
+		assert.NotEmpty(t, parsed.VerificationMaterial.Certificate.RawBytes)
+		require.NotEmpty(t, parsed.VerificationMaterial.TimestampVerificationData.RFC3161Timestamps)
+		assert.NotEmpty(t, parsed.VerificationMaterial.TimestampVerificationData.RFC3161Timestamps[0].SignedTimestamp)
+		assert.Equal(t, "application/vnd.in-toto+json", parsed.DSSEEnvelope.PayloadType)
+		require.NotEmpty(t, parsed.DSSEEnvelope.Signatures)
+		assert.NotEmpty(t, parsed.DSSEEnvelope.Signatures[0].Sig)
+
+		payloadBytes, err := base64.StdEncoding.DecodeString(parsed.DSSEEnvelope.Payload)
+		require.NoError(t, err)
+		var stmt decodedStatement
+		require.NoError(t, json.Unmarshal(payloadBytes, &stmt))
+		assert.Equal(t, "https://in-toto.io/Statement/v1", stmt.Type)
+		require.Len(t, stmt.Subject, 1)
+		assert.Equal(t, wantDigestHex, stmt.Subject[0].Digest["sha256"])
+		return stmt
+	}
+
+	bundleSubject := reg.PushSubject(t, "bundle")
+
 	t.Run("sign keyless v0.3 bundle with default and custom predicate", func(t *testing.T) {
-		subject := reg.PushSubject(t, "bundle")
 		tests := []struct {
+			name  string
 			input string
 			want  string
 		}{
-			{input: "", want: DefaultPredicateType},
-			{input: "https://example.com/custom/v1", want: "https://example.com/custom/v1"},
+			{name: "default predicateType", input: "", want: DefaultPredicateType},
+			{name: "custom predicateType", input: "https://example.com/custom/v1", want: "https://example.com/custom/v1"},
 		}
 		for _, tt := range tests {
-			raw := vs.SignKeylessBundle(t, subject.Digest.Hex, DefaultSubject, DefaultIssuer, tt.input)
-			var parsed struct {
-				MediaType            string `json:"mediaType"`
-				VerificationMaterial any    `json:"verificationMaterial"`
-				DSSEEnvelope         struct {
-					Payload string `json:"payload"`
-				} `json:"dsseEnvelope"`
-			}
-			require.NoError(t, json.Unmarshal(raw, &parsed))
-			assert.Equal(t, BundleMediaType, parsed.MediaType)
-			assert.NotNil(t, parsed.VerificationMaterial)
+			t.Run(tt.name, func(t *testing.T) {
+				raw := vs.SignKeylessBundle(t, bundleSubject.Digest.Hex, DefaultSubject, DefaultIssuer, tt.input)
+				stmt := decodeBundleStatement(t, raw, bundleSubject.Digest.Hex)
+				assert.Equal(t, tt.want, stmt.PredicateType)
+				assert.Equal(t, map[string]any{}, stmt.Predicate)
+			})
+		}
+	})
 
-			payloadBytes, err := base64.StdEncoding.DecodeString(parsed.DSSEEnvelope.Payload)
-			require.NoError(t, err)
-			var stmt struct {
-				PredicateType string `json:"predicateType"`
-			}
-			require.NoError(t, json.Unmarshal(payloadBytes, &stmt))
-			assert.Equal(t, tt.want, stmt.PredicateType)
+	t.Run("sign keyless attestation bundle with custom and nil predicate", func(t *testing.T) {
+		var typedNilMap map[string]any
+		tests := []struct {
+			name          string
+			predicateType string
+			predicate     any
+			wantType      string
+			wantPredicate map[string]any
+		}{
+			{
+				name:          "custom predicate",
+				predicateType: "https://example.com/custom/v1",
+				predicate:     map[string]any{"buildType": "https://example.com/build"},
+				wantType:      "https://example.com/custom/v1",
+				wantPredicate: map[string]any{"buildType": "https://example.com/build"},
+			},
+			{
+				name:          "untyped nil predicate falls back to empty object",
+				predicateType: "",
+				predicate:     nil,
+				wantType:      DefaultPredicateType,
+				wantPredicate: map[string]any{},
+			},
+			{
+				name:          "typed nil predicate falls back to empty object",
+				predicateType: "",
+				predicate:     typedNilMap,
+				wantType:      DefaultPredicateType,
+				wantPredicate: map[string]any{},
+			},
+			{
+				name:          "struct predicate",
+				predicateType: "https://example.com/struct/v1",
+				predicate:     struct{ Builder string `json:"builder"` }{Builder: "kyverno"},
+				wantType:      "https://example.com/struct/v1",
+				wantPredicate: map[string]any{"builder": "kyverno"},
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				raw := vs.SignKeylessAttestationBundle(t, bundleSubject.Digest.Hex, DefaultSubject, DefaultIssuer, tt.predicateType, tt.predicate)
+				stmt := decodeBundleStatement(t, raw, bundleSubject.Digest.Hex)
+				assert.Equal(t, tt.wantType, stmt.PredicateType)
+				assert.Equal(t, tt.wantPredicate, stmt.Predicate)
+			})
 		}
 	})
 

@@ -5,6 +5,7 @@ import (
 	"crypto"
 	"encoding/base64"
 	"encoding/json"
+	"reflect"
 	"testing"
 
 	"github.com/google/go-containerregistry/pkg/name"
@@ -73,11 +74,37 @@ func ComposeTrustedRootJSON(t *testing.T, casFrom, tsasFrom *VirtualSigstore) st
 }
 
 // SignKeylessBundle builds a Sigstore v0.3 bundle containing a Fulcio leaf certificate and an
-// RFC 3161 timestamp (no transparency log entry) over an in-toto statement for subjectDigestHex.
+// RFC 3161 timestamp (no transparency log entry) over an in-toto v1 statement with an empty
+// predicate for subjectDigestHex. An empty predicateType defaults to DefaultPredicateType.
 func (vs *VirtualSigstore) SignKeylessBundle(t *testing.T, subjectDigestHex, subject, issuer, predicateType string) []byte {
+	t.Helper()
+	return vs.SignKeylessAttestationBundle(t, subjectDigestHex, subject, issuer, predicateType, map[string]any{})
+}
+
+func isNilPredicate(predicate any) bool {
+	if predicate == nil {
+		return true
+	}
+	v := reflect.ValueOf(predicate)
+	switch v.Kind() {
+	case reflect.Map, reflect.Pointer, reflect.Slice:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
+
+// SignKeylessAttestationBundle builds a Sigstore v0.3 bundle containing a Fulcio leaf certificate
+// and an RFC 3161 timestamp (no transparency log entry) over an in-toto v1 statement with the given
+// predicateType and predicate payload for subjectDigestHex. An empty predicateType defaults to
+// DefaultPredicateType, and a nil (including typed-nil) predicate defaults to an empty JSON object.
+func (vs *VirtualSigstore) SignKeylessAttestationBundle(t *testing.T, subjectDigestHex, subject, issuer, predicateType string, predicate any) []byte {
 	t.Helper()
 	if predicateType == "" {
 		predicateType = DefaultPredicateType
+	}
+	if isNilPredicate(predicate) {
+		predicate = map[string]any{}
 	}
 	statement, err := json.Marshal(map[string]any{
 		"_type":         "https://in-toto.io/Statement/v1",
@@ -86,7 +113,7 @@ func (vs *VirtualSigstore) SignKeylessBundle(t *testing.T, subjectDigestHex, sub
 			"name":   "subject",
 			"digest": map[string]string{"sha256": subjectDigestHex},
 		}},
-		"predicate": map[string]any{},
+		"predicate": predicate,
 	})
 	require.NoError(t, err)
 	entity, err := vs.Attest(subject, issuer, statement)
@@ -106,6 +133,7 @@ func (vs *VirtualSigstore) SignKeylessBundle(t *testing.T, subjectDigestHex, sub
 	require.NoError(t, err)
 	require.NotEmpty(t, timestamps)
 
+	require.NotEmpty(t, envelope.Signatures)
 	sigs := make([]*protodsse.Signature, 0, len(envelope.Signatures))
 	for _, s := range envelope.Signatures {
 		raw, err := base64.StdEncoding.DecodeString(s.Sig)
