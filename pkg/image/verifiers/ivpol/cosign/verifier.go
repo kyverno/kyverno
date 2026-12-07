@@ -85,6 +85,36 @@ func (s *CandidateStore) Delete(image *imagedataloader.ImageData) {
 	delete(s.candidates, image)
 }
 
+// RecordCandidate atomically merges chosen with any previously verified candidate
+// for (image, pType) under the store lock and records the resulting payload on image.
+func (s *CandidateStore) RecordCandidate(image *imagedataloader.ImageData, pType string, chosen verifiedCandidate) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.candidates == nil {
+		s.candidates = make(map[*imagedataloader.ImageData]map[string]verifiedCandidate)
+	}
+	if s.candidates[image] == nil {
+		s.candidates[image] = make(map[string]verifiedCandidate)
+	}
+	if prev, ok := s.candidates[image][pType]; ok {
+		if bytes.Equal(prev.payload, chosen.payload) {
+			if (!prev.hasBundle && chosen.hasBundle) || (!prev.hasStatement && chosen.hasStatement) {
+				s.candidates[image][pType] = chosen
+			}
+			image.AddVerifiedIntotoPayloads(chosen.predicateType, chosen.payload)
+			return nil
+		}
+		merged, err := selectNewestAttestation([]verifiedCandidate{prev, chosen}, pType)
+		if err != nil {
+			return err
+		}
+		chosen = merged
+	}
+	s.candidates[image][pType] = chosen
+	image.AddVerifiedIntotoPayloads(chosen.predicateType, chosen.payload)
+	return nil
+}
+
 // WithCandidateStore injects a CandidateStore into the context to scope candidate
 // state to the request lifecycle.
 func WithCandidateStore(ctx context.Context) context.Context {
@@ -93,6 +123,16 @@ func WithCandidateStore(ctx context.Context) context.Context {
 	}
 	if CandidateStoreFromContext(ctx) != nil {
 		return ctx
+	}
+	return context.WithValue(ctx, candidateStoreKey{}, NewCandidateStore())
+}
+
+// WithFreshCandidateStore injects a brand-new CandidateStore into ctx even if
+// ctx already carries one, isolating shared singleflight executions from the
+// leader request's prior candidate history.
+func WithFreshCandidateStore(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	return context.WithValue(ctx, candidateStoreKey{}, NewCandidateStore())
 }
@@ -487,26 +527,10 @@ func (v *Verifier) VerifyAttestationSignature(ctx context.Context, image *imaged
 		}
 
 		store := v.candidateStore(ctx, image)
-		if prev, ok := store.Get(image, pType); ok {
-			if bytes.Equal(prev.payload, chosen.payload) {
-				// Byte-identical payload already stored across attestors/evaluations;
-				// preserve whichever candidate has verified timestamps.
-				if (!prev.hasBundle && chosen.hasBundle) || (!prev.hasStatement && chosen.hasStatement) {
-					store.Set(image, pType, chosen)
-				}
-				image.AddVerifiedIntotoPayloads(chosen.predicateType, chosen.payload)
-				continue
-			}
-			merged, err := selectNewestAttestation([]verifiedCandidate{prev, chosen}, pType)
-			if err != nil {
-				logger.Error(err, "image verification failed to merge newest attestation across attestors")
-				return err
-			}
-			chosen = merged
+		if err := store.RecordCandidate(image, pType, chosen); err != nil {
+			logger.Error(err, "image verification failed to merge newest attestation across attestors")
+			return err
 		}
-		store.Set(image, pType, chosen)
-
-		image.AddVerifiedIntotoPayloads(chosen.predicateType, chosen.payload)
 	}
 
 	return nil

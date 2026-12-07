@@ -23,7 +23,8 @@ func NewVerifier(logger logr.Logger) *Verifier {
 }
 
 type Verifier struct {
-	log logr.Logger
+	log        logr.Logger
+	referrerMu sync.Mutex
 }
 
 func (v *Verifier) VerifyImageSignature(ctx context.Context, image *imagedataloader.ImageData, certsData, tsaCertsData string) error {
@@ -87,7 +88,7 @@ func (v *Verifier) VerifyAttestationSignature(
 	})
 	if found >= 0 {
 		r := referrers[found]
-		image.AddVerifiedReferrer(r)
+		v.addVerifiedReferrer(image, r)
 		return []gcrv1.Descriptor{r}, nil
 	}
 
@@ -97,6 +98,12 @@ func (v *Verifier) VerifyAttestationSignature(
 	err = multierr.Combine(errs...)
 	logger.Error(err, "attestation verification failed")
 	return nil, err
+}
+
+func (v *Verifier) addVerifiedReferrer(image *imagedataloader.ImageData, r gcrv1.Descriptor) {
+	v.referrerMu.Lock()
+	defer v.referrerMu.Unlock()
+	image.AddVerifiedReferrer(r)
 }
 
 // verifyReferrer verifies one referrer's signature. It runs concurrently with

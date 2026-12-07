@@ -3,9 +3,12 @@ package cosign
 import (
 	"encoding/base64"
 	"encoding/json"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	"github.com/kyverno/sdk/extensions/imagedataloader"
 	"github.com/sigstore/cosign/v3/pkg/cosign"
 	cosignbundle "github.com/sigstore/cosign/v3/pkg/cosign/bundle"
 	"github.com/sigstore/cosign/v3/pkg/oci/static"
@@ -708,5 +711,94 @@ func TestExtractAttestationTimestamps(t *testing.T) {
 		bTS, hasB, _, _ := extractAttestationTimestamps(nil, nil, nil, nil, vRes)
 		assert.True(t, hasB)
 		assert.True(t, tVerified.Equal(bTS))
+	})
+}
+
+func TestCandidateStore_RecordCandidate_Concurrent(t *testing.T) {
+	tOld := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+	tMid := time.Date(2026, 3, 2, 10, 0, 0, 0, time.UTC)
+	tNew := time.Date(2026, 3, 3, 10, 0, 0, 0, time.UTC)
+	const pType = "https://example.com/vuln"
+	attest := v1beta1.Attestation{Name: "vuln", InToto: &v1beta1.InToto{Type: pType}}
+
+	t.Run("three candidates with mixed timestamp sources", func(t *testing.T) {
+		store := NewCandidateStore()
+		img := &imagedataloader.ImageData{}
+		cands := []verifiedCandidate{
+			{
+				payload:       []byte(`{"predicate":{"version":"old"}}`),
+				predicateType: pType,
+				bundleTS:      tOld,
+				hasBundle:     true,
+			},
+			{
+				payload:       []byte(`{"predicate":{"version":"mid"}}`),
+				predicateType: pType,
+				statementTS:   tMid,
+				hasStatement:  true,
+			},
+			{
+				payload:       []byte(`{"predicate":{"version":"new"}}`),
+				predicateType: pType,
+				bundleTS:      tNew,
+				hasBundle:     true,
+				statementTS:   tNew,
+				hasStatement:  true,
+			},
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errs := make(chan error, len(cands))
+		for _, c := range cands {
+			wg.Add(1)
+			go func(cand verifiedCandidate) {
+				defer wg.Done()
+				<-start
+				errs <- store.RecordCandidate(img, pType, cand)
+			}(c)
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+
+		for err := range errs {
+			require.NoError(t, err)
+		}
+		got, ok := store.Get(img, pType)
+		require.True(t, ok)
+		assert.Equal(t, cands[2].payload, got.payload)
+
+		payload, err := img.GetPayload(attest)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]any{"predicate": map[string]any{"version": "new"}}, payload)
+	})
+
+	t.Run("merge error preserves prior candidate and payload", func(t *testing.T) {
+		store := NewCandidateStore()
+		img := &imagedataloader.ImageData{}
+		prior := verifiedCandidate{
+			payload:       []byte(`{"predicate":{"version":"prior"}}`),
+			predicateType: pType,
+			statementTS:   tNew,
+			hasStatement:  true,
+		}
+		require.NoError(t, store.RecordCandidate(img, pType, prior))
+
+		noTS := verifiedCandidate{
+			payload:       []byte(`{"predicate":{"version":"no-ts"}}`),
+			predicateType: pType,
+		}
+		err := store.RecordCandidate(img, pType, noTS)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "no common timestamp source")
+
+		got, ok := store.Get(img, pType)
+		require.True(t, ok)
+		assert.Equal(t, prior.payload, got.payload)
+
+		payload, err := img.GetPayload(attest)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]any{"predicate": map[string]any{"version": "prior"}}, payload)
 	})
 }
