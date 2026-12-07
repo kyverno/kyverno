@@ -8,11 +8,11 @@ resources:
 - resource.yaml
 results:
 - isMutatingPolicy: true
-  kind: Pod
+  kind: CronJob
   patchedResources: patchedResource.yaml
   policy: label-with-audit-annotation
   resources:
-  - default/web-pod
+  - default/web-cron
   result: pass
 - isMutatingPolicy: true
   kind: Deployment
@@ -22,9 +22,9 @@ results:
   - default/web
   result: pass
 - isMutatingPolicy: true
-  kind: CronJob
+  kind: Pod
   patchedResources: patchedResource.yaml
   policy: label-with-audit-annotation
   resources:
-  - default/web-cron
+  - default/web-pod
   result: pass
