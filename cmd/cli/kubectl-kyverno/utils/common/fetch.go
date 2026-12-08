@@ -38,7 +38,16 @@ type subresourceKey struct {
 	parent schema.GroupVersionResource
 	name   string
 }
+
+// ResourceRequestInfo identifies a discovered subresource endpoint independently of its response object.
+type ResourceRequestInfo struct {
+	ParentKind     schema.GroupVersionKind
+	ParentResource schema.GroupVersionResource
+	Subresource    string
+}
+
 type ResourceFetcher struct {
+	RequestInfo          map[*unstructured.Unstructured]ResourceRequestInfo
 	Out                  io.Writer
 	Policies             []engineapi.GenericPolicy
 	ResourcePaths        []string
@@ -106,7 +115,9 @@ func (rf *ResourceFetcher) getFromCluster() ([]*unstructured.Unstructured, error
 		subresourceMap: make(map[subresourceKey]v1alpha1.Subresource),
 	}
 	// extract the matched resources from the policies.
-	rf.extractResourcesFromPolicies(info)
+	if err := rf.extractResourcesFromPolicies(info); err != nil {
+		return nil, err
+	}
 	resourceMap := make(map[string]*unstructured.Unstructured)
 	// Load ordinary resources concurrently even when subresources also match.
 	// The concurrent loader accepts GVKs only and cannot address subresource endpoints.
@@ -133,9 +144,7 @@ func (rf *ResourceFetcher) getFromCluster() ([]*unstructured.Unstructured, error
 	if len(info.gvkMap) > 0 || len(info.subresourceMap) > 0 {
 		start := time.Now()
 		log.Log.V(3).Info("Loading resources sequentially...")
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
-		sequentialResources, err := rf.listResources(ctx, info)
+		sequentialResources, err := rf.listResources(context.Background(), info)
 		if err != nil {
 			return nil, err
 		}
@@ -173,7 +182,7 @@ func (rf *ResourceFetcher) getFromCluster() ([]*unstructured.Unstructured, error
 	return resources, nil
 }
 
-func (rf *ResourceFetcher) extractResourcesFromPolicies(info *resourceTypeInfo) {
+func (rf *ResourceFetcher) extractResourcesFromPolicies(info *resourceTypeInfo) error {
 	for _, policy := range rf.Policies {
 		var matchResources *admissionregistrationv1.MatchResources
 		if vap := policy.AsValidatingAdmissionPolicy(); vap != nil {
@@ -200,8 +209,11 @@ func (rf *ResourceFetcher) extractResourcesFromPolicies(info *resourceTypeInfo) 
 		} else if nmp := policy.AsNamespacedMutatingPolicy(); nmp != nil {
 			matchResources = nmp.Spec.MatchConstraints
 		}
-		rf.getKindsFromPolicy(matchResources, info)
+		if err := rf.getKindsFromPolicy(matchResources, info); err != nil {
+			return fmt.Errorf("extract resource types for policy %s: %w", policy.GetName(), err)
+		}
 	}
+	return nil
 }
 
 // getKindsFromPolicy will return the kinds from the following policies match block:
@@ -211,27 +223,34 @@ func (rf *ResourceFetcher) extractResourcesFromPolicies(info *resourceTypeInfo) 
 func (rf *ResourceFetcher) getKindsFromPolicy(
 	matchResources *admissionregistrationv1.MatchResources,
 	info *resourceTypeInfo,
-) {
+) error {
+	if matchResources == nil {
+		return nil
+	}
 	restMapper, err := utils.GetRESTMapper(rf.Client)
 	if err != nil {
-		log.Log.V(3).Info("failed to get rest mapper", "error", err)
-		return
+		return fmt.Errorf("get resource mapper: %w", err)
 	}
-	kinds := admissionpolicy.GetKinds(matchResources, restMapper)
+	kinds, err := admissionpolicy.GetKindsWithError(matchResources, restMapper)
+	if err != nil {
+		return err
+	}
 	for _, kind := range kinds {
-		rf.addToresourceTypeInfo(kind, info)
+		if err := rf.addToresourceTypeInfo(kind, info); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 func (rf *ResourceFetcher) addToresourceTypeInfo(
 	kind string,
 	info *resourceTypeInfo,
-) {
+) error {
 	group, version, kind, subresource := kubeutils.ParseKindSelector(kind)
 	resourceDefs, err := rf.Client.Discovery().FindResources(group, version, kind, subresource)
 	if err != nil {
-		log.Log.V(2).Info("Failed to find resource", "kind", kind, "error", err)
-		return
+		return fmt.Errorf("discover resource %s: %w", kind, err)
 	}
 
 	for parent, child := range resourceDefs {
@@ -270,6 +289,7 @@ func (rf *ResourceFetcher) addToresourceTypeInfo(
 			}
 		}
 	}
+	return nil
 }
 
 // listResources fetches matched resources sequentially, preserving API groups and subresource identities.
@@ -281,16 +301,21 @@ func (rf *ResourceFetcher) listResources(
 
 	// list standard resources
 	for gvk := range info.gvkMap {
+		requestCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		resourceList, err := rf.Client.ListResource(
-			ctx,
+			requestCtx,
 			gvk.GroupVersion().String(),
 			gvk.Kind,
 			rf.Namespace,
 			nil,
 		)
+		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				return nil, err
 			}
 			log.Log.V(3).Info("failed to list resource", "gvk", gvk, "error", err)
 			continue
@@ -309,16 +334,21 @@ func (rf *ResourceFetcher) listResources(
 			Group:   subresource.ParentResource.Group,
 			Version: subresource.ParentResource.Version,
 		}
+		requestCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		resourceList, err := rf.Client.ListResource(
-			ctx,
+			requestCtx,
 			parentGV.String(),
 			subresource.ParentResource.Kind,
 			rf.Namespace,
 			nil,
 		)
+		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				return nil, err
 			}
 			log.Log.V(3).Info("failed to list parent resource", "gv", parentGV, "kind", subresource.ParentResource.Kind, "error", err)
 			continue
@@ -326,17 +356,22 @@ func (rf *ResourceFetcher) listResources(
 
 		for _, parent := range resourceList.Items {
 			subresourceName := strings.Split(subresource.Subresource.Name, "/")[1]
+			requestCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 			resource, err := rf.Client.GetResource(
-				ctx,
+				requestCtx,
 				parentGV.String(),
 				subresource.ParentResource.Kind,
-				rf.Namespace,
+				parent.GetNamespace(),
 				parent.GetName(),
 				subresourceName,
 			)
+			cancel()
 			if err != nil {
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
+				}
+				if errors.Is(err, context.DeadlineExceeded) {
+					return nil, err
 				}
 				log.Log.V(3).Info("failed to get subresource", "parent", parent.GetName(), "subresource", subresourceName, "error", err)
 				continue
@@ -344,7 +379,15 @@ func (rf *ResourceFetcher) listResources(
 
 			resourceKey := fmt.Sprintf("%s::%s::%s::%s::%s", subGVK.String(), key.parent.String(), subresourceName, resource.GetNamespace(), resource.GetName())
 			resource.SetGroupVersionKind(subGVK)
-			result[resourceKey] = resource.DeepCopy()
+			loaded := resource.DeepCopy()
+			result[resourceKey] = loaded
+			if rf.RequestInfo != nil {
+				rf.RequestInfo[loaded] = ResourceRequestInfo{
+					ParentKind:     parentGV.WithKind(subresource.ParentResource.Kind),
+					ParentResource: key.parent,
+					Subresource:    subresourceName,
+				}
+			}
 		}
 	}
 	return result, ctx.Err()

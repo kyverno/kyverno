@@ -8,8 +8,11 @@ ordinary resources still use `loader.LoadResourcesConcurrent`, including when th
 same policy also matches subresources. That loader accepts GVKs only: fetch
 subresources through `listResources` and merge the results without replacing
 ordinary resources. Subresource-only matches must not invoke the concurrent
-loader with an empty list of resource types. Sequential requests share a five-minute
-deadline; pass that context to every list and get request and propagate cancellation.
+loader with an empty list of resource types. Propagate discovery and mapping errors
+from policy extraction; failed discovery must never become an empty successful scan.
+Each sequential list and get request has its own five-minute timeout. Release each
+request context immediately; there is no shared total deadline for a large scan.
+Propagate cancellation and deadline failures.
 Individual API errors still skip the failed endpoint and retain successful results.
 
 ## Identity rules
@@ -26,6 +29,12 @@ Individual API errors still skip the failed endpoint and retain successful resul
   namespace and object name. A parent and its subresources can share a GVK and
   object name and must all survive. Keep the object name as the last `::` component
   because resource-path filtering reads it there.
+
+Subresource GETs use the listed parent object's namespace, including when the scan
+has no namespace filter. Carry `ResourceRequestInfo` separately from the object
+through policy evaluation: the admission GVR identifies the parent endpoint, the
+subresource name remains explicit, and the response object retains its actual GVK.
+Do not encode this bookkeeping into user resource annotations or spec fields.
 
 ## Regression checks
 

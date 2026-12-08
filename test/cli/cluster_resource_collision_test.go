@@ -68,8 +68,8 @@ func TestApplyClusterResourceCollisions(t *testing.T) {
 				map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "default", "resourceVersion": "1"}},
 			}})
 			return
-		case "/api/v1/namespaces/default":
-			write(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "default", "resourceVersion": "1"}})
+		case "/api/v1/namespaces/default", "/api/v1/namespaces/other":
+			write(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": filepath.Base(r.URL.Path), "resourceVersion": "1"}})
 			return
 		}
 		for i, group := range []string{"alpha.example.com", "beta.example.com"} {
@@ -79,22 +79,44 @@ func TestApplyClusterResourceCollisions(t *testing.T) {
 					{Name: "widgets", Kind: "Widget", Namespaced: true, Verbs: []string{"get", "list"}},
 					{Name: "widgets/status", Kind: "Widget", Namespaced: true, Verbs: []string{"get"}},
 					{Name: "widgets/resize", Kind: "Widget", Namespaced: true, Verbs: []string{"get"}},
+					{Name: "widgets/scale", Kind: "Scale", Group: "autoscaling", Version: "v1", Namespaced: true, Verbs: []string{"get"}},
 				}})
 				return
 			}
 			listPath := base + "/namespaces/default/widgets"
 			if r.URL.Path == listPath || r.URL.Path == base+"/widgets" {
-				write(map[string]any{"apiVersion": group + "/v1", "kind": "WidgetList", "items": []json.RawMessage{resources.Items[i]}})
+				items := []json.RawMessage{resources.Items[i]}
+				if r.URL.Path == base+"/widgets" {
+					var other map[string]any
+					if err := json.Unmarshal(resources.Items[i], &other); err != nil {
+						t.Error(err)
+						return
+					}
+					other["metadata"].(map[string]any)["namespace"] = "other"
+					otherJSON, err := json.Marshal(other)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					items = append(items, otherJSON)
+				}
+				write(map[string]any{"apiVersion": group + "/v1", "kind": "WidgetList", "items": items})
 				return
 			}
-			if r.URL.Path == listPath+"/shared/status" || r.URL.Path == listPath+"/shared/resize" {
+			parts := strings.Split(strings.TrimPrefix(r.URL.Path, base+"/namespaces/"), "/")
+			if len(parts) == 4 && (parts[0] == "default" || parts[0] == "other") && parts[1] == "widgets" && parts[2] == "shared" && (parts[3] == "status" || parts[3] == "resize" || parts[3] == "scale") {
 				var resource map[string]any
 				if err := json.Unmarshal(resources.Items[i], &resource); err != nil {
 					t.Error(err)
 					w.WriteHeader(http.StatusInternalServerError)
 					return
 				}
-				resource["spec"] = map[string]any{"allowed": strings.HasSuffix(r.URL.Path, "/resize")}
+				resource["metadata"].(map[string]any)["namespace"] = parts[0]
+				resource["spec"] = map[string]any{"allowed": parts[3] == "resize"}
+				if parts[3] == "scale" {
+					resource["apiVersion"] = "autoscaling/v1"
+					resource["kind"] = "Scale"
+				}
 				write(resource)
 				return
 			}
@@ -109,35 +131,54 @@ func TestApplyClusterResourceCollisions(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, scenario := range []struct {
-		name   string
-		policy string
-		count  int
-		passes int
+		name     string
+		policy   string
+		count    int
+		passes   int
+		failures int
+		rules    int
 	}{
-		{name: "cross-group", policy: "policy.yaml", count: 2, passes: 1},
-		{name: "parent-and-subresources", policy: "subresources-policy.yaml", count: 3, passes: 2},
+		{name: "cross-group", policy: "policy.yaml", count: 2, passes: 1, failures: 1, rules: 1},
+		{name: "parent-and-subresources", policy: "subresources-policy.yaml", count: 3, passes: 2, failures: 1, rules: 1},
+		{name: "subresource-only", policy: "subresource-only-policy.yaml", count: 1, failures: 1, rules: 1},
+		{name: "parent-and-status-policies", policy: "parent-and-status-policies.yaml", count: 2, passes: 1, failures: 1, rules: 2},
+		{name: "scale-request-identity", policy: "scale-policy.yaml", count: 1, passes: 1, rules: 1},
+		{name: "deleting-scale-endpoint", policy: "deleting-scale-policy.yaml", count: 1, passes: 1, rules: 1},
 	} {
-		for _, concurrency := range []int{1, 2, 4} {
-			t.Run(fmt.Sprintf("%s/concurrency=%d", scenario.name, concurrency), func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-				defer cancel()
-				// The executable is supplied by the Makefile target, never by API responses or fixtures.
-				cmd := exec.CommandContext(ctx, binary, "apply", filepath.Join(fixtureDir, scenario.policy), "--cluster", "--kubeconfig", kubeconfig, "--namespace", "default", "--concurrent", fmt.Sprint(concurrency), "--remove-color") // #nosec G204
-				output, err := cmd.CombinedOutput()
-				var exitErr *exec.ExitError
-				if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
-					t.Fatalf("expected policy violation exit status 1, got %v\n%s", err, output)
-				}
-				for _, expected := range []string{
-					fmt.Sprintf("Applying 1 policy rule(s) to %d resource(s)", scenario.count),
-					fmt.Sprintf("pass: %d, fail: 1, warn: 0, error: 0, skip: 0", scenario.passes),
-					"widget must be allowed",
-				} {
-					if !strings.Contains(string(output), expected) {
-						t.Errorf("missing %q in CLI output:\n%s", expected, output)
+		for _, namespace := range []string{"default", ""} {
+			for _, concurrency := range []int{1, 2, 4} {
+				t.Run(fmt.Sprintf("%s/namespace=%s/concurrency=%d", scenario.name, namespace, concurrency), func(t *testing.T) {
+					ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+					defer cancel()
+					// The executable is supplied by the Makefile target, never by API responses or fixtures.
+					args := []string{"apply", filepath.Join(fixtureDir, scenario.policy), "--cluster", "--kubeconfig", kubeconfig, "--concurrent", fmt.Sprint(concurrency), "--remove-color"}
+					if namespace != "" {
+						args = append(args, "--namespace", namespace)
 					}
-				}
-			})
+					cmd := exec.CommandContext(ctx, binary, args...) // #nosec G204
+					output, err := cmd.CombinedOutput()
+					var exitErr *exec.ExitError
+					if scenario.failures == 0 {
+						if err != nil {
+							t.Fatalf("expected success, got %v\n%s", err, output)
+						}
+					} else if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+						t.Fatalf("expected policy violation exit status 1, got %v\n%s", err, output)
+					}
+					multiplier := 1
+					if namespace == "" {
+						multiplier = 2
+					}
+					for _, expected := range []string{
+						fmt.Sprintf("Applying %d policy rule(s) to %d resource(s)", scenario.rules, scenario.count*multiplier),
+						fmt.Sprintf("pass: %d, fail: %d, warn: 0, error: 0, skip: 0", scenario.passes*multiplier, scenario.failures*multiplier),
+					} {
+						if !strings.Contains(string(output), expected) {
+							t.Errorf("missing %q in CLI output:\n%s", expected, output)
+						}
+					}
+				})
+			}
 		}
 	}
 }

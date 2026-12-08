@@ -68,6 +68,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/apiserver/pkg/admission"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
@@ -86,6 +87,7 @@ type PolicyDiagnostic struct {
 }
 
 type ApplyCommandConfig struct {
+	resourceRequestInfo       map[*unstructured.Unstructured]common.ResourceRequestInfo
 	KubeConfig                string
 	Context                   string
 	Namespace                 string
@@ -696,6 +698,7 @@ func (c *ApplyCommandConfig) applyPolicies(
 			MutatingAdmissionPolicies:         maps,
 			MutatingAdmissionPolicyBindings:   mapBindings,
 			Resource:                          *resource,
+			ResourceRequestInfo:               c.resourceRequestInfo[resource],
 			CELExceptions:                     celExceptions,
 			MutateLogPath:                     c.MutateLogPath,
 			MutateLogPathIsDir:                mutateLogPathIsDir,
@@ -856,7 +859,12 @@ func (c *ApplyCommandConfig) applyImageValidatingPolicies(
 	responses := make([]engineapi.EngineResponse, 0)
 	for _, resource := range resources {
 		gvk := resource.GroupVersionKind()
-		mapping, err := restMapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+		requestInfo := c.resourceRequestInfo[resource]
+		mappingGVK := gvk
+		if requestInfo.Subresource != "" {
+			mappingGVK = requestInfo.ParentKind
+		}
+		mapping, err := restMapper.RESTMapping(mappingGVK.GroupKind(), mappingGVK.Version)
 		if err != nil {
 			log.Log.Error(err, "failed to map gvk to gvr", "gkv", gvk)
 			if c.ContinueOnFail {
@@ -865,6 +873,9 @@ func (c *ApplyCommandConfig) applyImageValidatingPolicies(
 			return responses, fmt.Errorf("failed to map gvk to gvr %s (%v)\n", gvk, err)
 		}
 		gvr := mapping.Resource
+		if requestInfo.Subresource != "" {
+			gvr = requestInfo.ParentResource
+		}
 		var user authenticationv1.UserInfo
 		if userInfo != nil {
 			user = userInfo.AdmissionUserInfo
@@ -874,7 +885,7 @@ func (c *ApplyCommandConfig) applyImageValidatingPolicies(
 			contextProvider,
 			resource.GroupVersionKind(),
 			gvr,
-			"",
+			requestInfo.Subresource,
 			resource.GetName(),
 			resource.GetNamespace(),
 			op,
@@ -1029,7 +1040,11 @@ func (c *ApplyCommandConfig) applyDeletingPolicies(
 				return nil, fmt.Errorf("unsupported deleting policy type %T", dpol.Policy)
 			}
 			policyName := dpol.Policy.GetName()
-			resp, err := engine.Handle(context.TODO(), dpol, *resource)
+			var attributes admission.Attributes
+			if requestInfo := c.resourceRequestInfo[resource]; requestInfo.Subresource != "" {
+				attributes = admission.NewAttributesRecord(resource, nil, resource.GroupVersionKind(), resource.GetNamespace(), resource.GetName(), requestInfo.ParentResource, requestInfo.Subresource, admission.Create, nil, false, nil)
+			}
+			resp, err := engine.HandleWithAttributes(context.TODO(), dpol, *resource, attributes)
 			// before the error and not-matched branches below, so their traces are printed too;
 			// Trace is only ever set when the policy was compiled with --explain
 			if resp.Trace != nil {
@@ -1088,7 +1103,10 @@ func (c *ApplyCommandConfig) loadResources(out io.Writer, paths []string, polici
 		ContinueOnError: c.ContinueOnError,
 		Timeout:         5 * time.Minute,
 	}
-	resources, err := common.GetResourceAccordingToResourcePath(out, nil, paths, c.Cluster, policies, dClient, c.Namespace, c.PolicyReport, c.ClusterWideResources, "", resourceOptions, c.ShowPerformance)
+	if c.resourceRequestInfo == nil {
+		c.resourceRequestInfo = make(map[*unstructured.Unstructured]common.ResourceRequestInfo)
+	}
+	resources, err := common.GetResourceAccordingToResourcePath(out, nil, paths, c.Cluster, policies, dClient, c.Namespace, c.PolicyReport, c.ClusterWideResources, "", resourceOptions, c.ShowPerformance, c.resourceRequestInfo)
 	if err != nil {
 		return resources, nil, fmt.Errorf("failed to load resources (%w)", err)
 	}

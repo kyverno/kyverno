@@ -31,11 +31,21 @@ import (
 )
 
 func GetKinds(matchResources *admissionregistrationv1.MatchResources, mapper meta.RESTMapper) []string {
+	kinds, err := GetKindsWithError(matchResources, mapper)
+	if err != nil {
+		vapLogger.Error(err, "failed to resolve policy resource kinds")
+	}
+	return kinds
+}
+
+// GetKindsWithError resolves policy resource kinds without hiding mapping failures.
+func GetKindsWithError(matchResources *admissionregistrationv1.MatchResources, mapper meta.RESTMapper) ([]string, error) {
 	if matchResources == nil {
-		return nil
+		return nil, nil
 	}
 
 	var kindList []string
+	var resolutionErrors []error
 	for _, rule := range matchResources.ResourceRules {
 		if len(rule.APIGroups) == 0 || len(rule.APIVersions) == 0 {
 			continue
@@ -46,7 +56,7 @@ func GetKinds(matchResources *admissionregistrationv1.MatchResources, mapper met
 				for _, resource := range rule.Resources {
 					kinds, err := resolveKinds(group, version, resource, mapper)
 					if err != nil {
-						vapLogger.Error(err, fmt.Sprintf("failed to resolve kind for group %s, version %s, resource %s", group, version, resource))
+						resolutionErrors = append(resolutionErrors, fmt.Errorf("failed to resolve kind for group %s, version %s, resource %s: %w", group, version, resource, err))
 						continue
 					}
 					kindList = append(kindList, kinds...)
@@ -54,7 +64,7 @@ func GetKinds(matchResources *admissionregistrationv1.MatchResources, mapper met
 			}
 		}
 	}
-	return kindList
+	return kindList, errors.Join(resolutionErrors...)
 }
 
 func GetGVRs(matchResources *admissionregistrationv1.MatchResources, mapper meta.RESTMapper) []schema.GroupVersionResource {
@@ -157,6 +167,7 @@ func Validate(
 	client dclient.Interface,
 	userInfo *authenticationv1.UserInfo,
 	isFake bool,
+	subresources ...string,
 ) (engineapi.EngineResponse, error) {
 	var (
 		resPath       = fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName())
@@ -178,8 +189,12 @@ func Validate(
 			},
 		}
 	}
+	subresource := ""
+	if len(subresources) > 0 {
+		subresource = subresources[0]
+	}
 	user := ResolveUser(userInfo)
-	a := admission.NewAttributesRecord(resource.DeepCopyObject(), nil, gvk, resource.GetNamespace(), resource.GetName(), gvr, "", admission.Create, nil, false, user)
+	a := admission.NewAttributesRecord(resource.DeepCopyObject(), nil, gvk, resource.GetNamespace(), resource.GetName(), gvr, subresource, admission.Create, nil, false, user)
 
 	if len(bindings) == 0 {
 		return processVAPNoBindings(policy, resource, namespace, a, resPath)

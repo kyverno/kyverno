@@ -261,3 +261,37 @@ func TestListResourcesCancellation(t *testing.T) {
 		})
 	}
 }
+
+// TestListResourcesUsesIndependentRequestDeadlines checks that large scans have no shared total deadline.
+func TestListResourcesUsesIndependentRequestDeadlines(t *testing.T) {
+	gvk := schema.GroupVersionKind{Group: "alpha.example.com", Version: "v1", Kind: "Widget"}
+	var previous context.Context
+	calls := 0
+	fetcher := &ResourceFetcher{Namespace: "default", Client: subresourceLoadingClient{
+		checkContext: func(ctx context.Context) {
+			calls++
+			deadline, ok := ctx.Deadline()
+			if !ok || time.Until(deadline) > 5*time.Minute || ctx.Err() != nil {
+				t.Error("request must have its own active five-minute deadline")
+			}
+			if previous != nil && !errors.Is(previous.Err(), context.Canceled) {
+				t.Error("previous request's context was not released before the next request")
+			}
+			previous = ctx
+		},
+	}}
+	info := &resourceTypeInfo{subresourceMap: map[subresourceKey]v1alpha1.Subresource{}}
+	for _, name := range []string{"status", "resize"} {
+		info.subresourceMap[subresourceKey{GroupVersionKind: gvk, name: name}] = v1alpha1.Subresource{
+			ParentResource: metav1.APIResource{Group: gvk.Group, Version: gvk.Version, Kind: gvk.Kind, Name: "widgets"},
+			Subresource:    metav1.APIResource{Name: "widgets/" + name, Kind: gvk.Kind},
+		}
+	}
+	resources, err := fetcher.listResources(t.Context(), info)
+	if err != nil || len(resources) != 2 || calls != 4 {
+		t.Fatalf("got %d resources, %d calls, error %v", len(resources), calls, err)
+	}
+	if !errors.Is(previous.Err(), context.Canceled) {
+		t.Error("last request context was not released")
+	}
+}

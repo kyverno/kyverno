@@ -41,6 +41,7 @@ func Mutate(
 	userInfo *authenticationv1.UserInfo,
 	isFake bool,
 	backgroundScan bool,
+	subresources ...string,
 ) (engineapi.EngineResponse, error) {
 	var (
 		resPath       = fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName())
@@ -62,8 +63,12 @@ func Mutate(
 			},
 		}
 	}
+	subresource := ""
+	if len(subresources) > 0 {
+		subresource = subresources[0]
+	}
 	user := ResolveUser(userInfo)
-	a := admission.NewAttributesRecord(resource.DeepCopyObject(), nil, gvk, resource.GetNamespace(), resource.GetName(), gvr, "", admission.Create, nil, false, user)
+	a := admission.NewAttributesRecord(resource.DeepCopyObject(), nil, gvk, resource.GetNamespace(), resource.GetName(), gvr, subresource, admission.Create, nil, false, user)
 
 	if len(bindings) == 0 {
 		return processMAPNoBindings(policy, resource, namespace, gvr, a, resPath, backgroundScan)
