@@ -20,7 +20,7 @@ The admission controller exports an inventory of `policies.kyverno.io` PolicyExc
 - Expired exceptions stay in `kyverno_policy_exception_info` until you delete them. Use `kyverno_policy_exception_expires_at` to detect expiry.
 - Kyverno skips exceptions in namespaces that `metricsConfig.namespaces` excludes.
 - Kyverno registers the metrics only when `--enablePolicyException` is on and metrics export is enabled. When the feature is off, no `kyverno_policy_exception_` series exist.
-- The metrics export by default. You can change them with `metricsExposure` in the Helm chart.
+- The metrics are exported by default. You can change them with `metricsExposure` in the Helm chart.
 
 ## Example queries
 
@@ -44,4 +44,4 @@ max by (exception_namespace, exception_name) (kyverno_policy_exception_info{poli
 
 ## Limitations
 
-The admission controller checks once at startup whether the cluster serves the `policies.kyverno.io` PolicyException API. If the API is missing or discovery fails, the metric stays disabled until you restart the pod. Check the admission controller log for the discovery message.
+The admission controller checks once at startup whether the cluster serves the `policies.kyverno.io` PolicyException API. If the API is missing, discovery fails, or discovery takes longer than 10 seconds, the metric stays disabled until you restart the pod. Check the admission controller log for the discovery message.

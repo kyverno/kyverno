@@ -2,7 +2,9 @@ package policyexception
 
 import (
 	"context"
+	"fmt"
 	"slices"
+	"time"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	policiesv1beta1informers "github.com/kyverno/kyverno/pkg/client/informers/externalversions/policies.kyverno.io/v1beta1"
@@ -25,7 +27,7 @@ type controller struct {
 // It skips registration when the PolicyException API is not discoverable, so an
 // absent CRD never leaves an informer that blocks the cache sync.
 func NewController(discoveryClient discovery.ServerResourcesInterface, informer policiesv1beta1informers.PolicyExceptionInformer, checkNamespace func(string) bool) {
-	if !hasPolicyExceptions(discoveryClient) {
+	if !hasPolicyExceptions(discoveryClient, discoveryTimeout) {
 		return
 	}
 	c := controller{
@@ -40,9 +42,29 @@ func NewController(discoveryClient discovery.ServerResourcesInterface, informer 
 	}
 }
 
-func hasPolicyExceptions(client discovery.ServerResourcesInterface) bool {
+// discoveryTimeout bounds the startup discovery call so a silent API server cannot hang startup.
+const discoveryTimeout = 10 * time.Second
+
+func hasPolicyExceptions(client discovery.ServerResourcesInterface, timeout time.Duration) bool {
 	gv := policiesv1beta1.SchemeGroupVersion.String()
-	resources, err := client.ServerResourcesForGroupVersion(gv)
+	type result struct {
+		resources *metav1.APIResourceList
+		err       error
+	}
+	// Buffered so the call can finish after the timeout without leaking the goroutine.
+	ch := make(chan result, 1)
+	go func() {
+		r, err := client.ServerResourcesForGroupVersion(gv)
+		ch <- result{r, err}
+	}()
+	var resources *metav1.APIResourceList
+	var err error
+	select {
+	case res := <-ch:
+		resources, err = res.resources, res.err
+	case <-time.After(timeout):
+		err = fmt.Errorf("discovery timed out after %s", timeout)
+	}
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
 			logger.Error(err, "failed to discover PolicyException API, skipping metrics", "groupVersion", gv)
