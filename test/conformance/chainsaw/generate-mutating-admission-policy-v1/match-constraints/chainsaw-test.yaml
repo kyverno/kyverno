@@ -20,6 +20,10 @@ spec:
         file: mutatingadmissionpolicy.yaml
     - assert:
         file: mutatingadmissionpolicybinding.yaml
+  - name: wait for Kyverno webhook removal
+    try:
+    - assert:
+        file: mutatingwebhookconfiguration.yaml
   - name: wait for native admission mutation
     try:
     - script:
