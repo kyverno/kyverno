@@ -1,0 +1,4 @@
+Source commit: 92394890848ebccb9badeacc415047bee17ff391
+Conflicted paths:
+pkg/controllers/globalcontext/controller_test.go
+pkg/metrics/metrics.go

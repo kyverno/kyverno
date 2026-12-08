@@ -71,6 +71,12 @@ func (f *fakeMetricsManager) MPOLMetrics() metrics.MutatingMetrics              
 func (f *fakeMetricsManager) GPOLMetrics() metrics.GeneratingMetrics             { return nil }
 func (f *fakeMetricsManager) GlobalContextMetrics() metrics.GlobalContextMetrics { return f.gctx }
 
+<<<<<<< HEAD
+=======
+func (f *fakeMetricsManager) PolicyExceptionMetrics() metrics.PolicyExceptionMetrics { return nil }
+func (f *fakeMetricsManager) ImageDataCacheMetrics() metrics.ImageDataCacheMetrics   { return nil }
+
+>>>>>>> 923948908 (feat(metrics): add PolicyException inventory metrics (#19120))
 // fakeGCELister is a minimal GlobalContextEntryLister test double backed by a fixed slice,
 // so reportProjectionMetrics can be exercised without an informer.
 type fakeGCELister struct {
