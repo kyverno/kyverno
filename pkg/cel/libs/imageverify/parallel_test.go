@@ -355,28 +355,50 @@ func Test_VerifyCacheMetrics_CELEntrypoints(t *testing.T) {
 	imgCtx, err := imagedataloader.NewImageContext(nil, nil, nil)
 	require.NoError(t, err)
 
-	runSig := func(cache imageverifycache.Client, atts []v1beta1.Attestor) {
+	runSig := func(cache imageverifycache.Client, atts []v1beta1.Attestor) (any, string) {
 		r := NewRuntimeForPolicy(context.Background(), f, imgCtx, cache, NewImageVerificationResults())
-		_ = r.functions.verify_image_signature_string_stringarray(types.String(rt.image), r.functions.NativeToValue(atts))
+		out := r.functions.verify_image_signature_string_stringarray(types.String(rt.image), r.functions.NativeToValue(atts))
+		return out.Value(), r.VerificationDiagnostics()
 	}
-	runAtt := func(cache imageverifycache.Client, atts []v1beta1.Attestor) {
+	runAtt := func(cache imageverifycache.Client, atts []v1beta1.Attestor) (any, string) {
 		r := NewRuntimeForPolicy(context.Background(), f, imgCtx, cache, NewImageVerificationResults())
-		_ = r.functions.verify_image_attestations_string_string_stringarray(types.String(rt.image), types.String("sbom"), r.functions.NativeToValue(atts))
+		out := r.functions.verify_image_attestations_string_string_stringarray(types.String(rt.image), types.String("sbom"), r.functions.NativeToValue(atts))
+		return out.Value(), r.VerificationDiagnostics()
 	}
 
-	// Signature: miss -> hit; fail -> negative_hit; GetNegative error -> error only
-	runSig(ivCache, goodAttestors)
-	runSig(ivCache, goodAttestors)
-	runSig(ivCache, badAttestors)
-	runSig(ivCache, badAttestors)
-	runSig(&errorImageVerifyCache{Client: ivCache, getNegativeErr: errors.New("neg boom")}, badAttestors)
+	// Signature: miss -> hit; fail -> negative_hit; GetNegative error -> error only (continues to verification)
+	sigCount, sigDiag := runSig(ivCache, goodAttestors)
+	assert.Equal(t, int64(1), sigCount)
+	assert.Empty(t, sigDiag)
+	sigCount, sigDiag = runSig(ivCache, goodAttestors)
+	assert.Equal(t, int64(1), sigCount)
+	assert.Empty(t, sigDiag)
+	sigCount, sigDiag = runSig(ivCache, badAttestors)
+	assert.Equal(t, int64(0), sigCount)
+	assert.Contains(t, sigDiag, "notary-fail")
+	sigCount, sigDiag = runSig(ivCache, badAttestors)
+	assert.Equal(t, int64(0), sigCount)
+	assert.Contains(t, sigDiag, "notary-fail")
+	sigCount, sigDiag = runSig(&errorImageVerifyCache{Client: ivCache, getNegativeErr: errors.New("neg boom")}, badAttestors)
+	assert.Equal(t, int64(0), sigCount)
+	assert.Contains(t, sigDiag, "notary-fail")
 
-	// Attestation: miss -> hit; fail -> negative_hit; Get error -> error only
-	runAtt(ivCache, goodAttestors)
-	runAtt(ivCache, goodAttestors)
-	runAtt(ivCache, badAttestors)
-	runAtt(ivCache, badAttestors)
-	runAtt(&errorImageVerifyCache{Client: ivCache, getErr: errors.New("get boom")}, goodAttestors)
+	// Attestation: miss -> hit; fail -> negative_hit; Get error -> error only (continues to verification)
+	attCount, attDiag := runAtt(ivCache, goodAttestors)
+	assert.Equal(t, int64(1), attCount)
+	assert.Empty(t, attDiag)
+	attCount, attDiag = runAtt(ivCache, goodAttestors)
+	assert.Equal(t, int64(1), attCount)
+	assert.Empty(t, attDiag)
+	attCount, attDiag = runAtt(ivCache, badAttestors)
+	assert.Equal(t, int64(0), attCount)
+	assert.Contains(t, attDiag, "notary-fail")
+	attCount, attDiag = runAtt(ivCache, badAttestors)
+	assert.Equal(t, int64(0), attCount)
+	assert.Contains(t, attDiag, "notary-fail")
+	attCount, attDiag = runAtt(&errorImageVerifyCache{Client: ivCache, getErr: errors.New("get boom")}, goodAttestors)
+	assert.Equal(t, int64(1), attCount)
+	assert.Empty(t, attDiag)
 
 	var rm metricdata.ResourceMetrics
 	require.NoError(t, reader.Collect(context.Background(), &rm))
