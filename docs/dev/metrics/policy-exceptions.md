@@ -41,3 +41,7 @@ Exceptions that cover a policy:
 ```promql
 max by (exception_namespace, exception_name) (kyverno_policy_exception_info{policy_kind="ValidatingPolicy", policy_name="require-labels"})
 ```
+
+## Limitations
+
+The admission controller checks once at startup whether the cluster serves the `policies.kyverno.io` PolicyException API. If the API is missing or discovery fails, the metric stays disabled until you restart the pod. Check the admission controller log for the discovery message.
