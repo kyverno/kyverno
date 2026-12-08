@@ -97,6 +97,9 @@ type LoaderResults struct {
 	PolicyCelExceptions     []*policiesv1beta1.PolicyException
 	NonFatalErrors          []LoaderError
 	Warnings                []LoaderWarning
+	// Skipped lists the policies left out because Kyverno does not own their evaluation mode.
+	// Each one is also recorded in Warnings.
+	Skipped []LoaderWarning
 }
 
 func (l *LoaderResults) Merge(results *LoaderResults) {
@@ -114,6 +117,7 @@ func (l *LoaderResults) Merge(results *LoaderResults) {
 	l.GeneratingPolicies = append(l.GeneratingPolicies, results.GeneratingPolicies...)
 	l.NonFatalErrors = append(l.NonFatalErrors, results.NonFatalErrors...)
 	l.Warnings = append(l.Warnings, results.Warnings...)
+	l.Skipped = append(l.Skipped, results.Skipped...)
 	l.DeletingPolicies = append(l.DeletingPolicies, results.DeletingPolicies...)
 	l.PolicyCelExceptions = append(l.PolicyCelExceptions, results.PolicyCelExceptions...)
 	l.MutatingPolicies = append(l.MutatingPolicies, results.MutatingPolicies...)
@@ -139,7 +143,9 @@ func (l *LoaderResults) skipUnowned(path, kind, name string, spec celpolicies.Ev
 	if celpolicies.IsKyvernoOwned(spec) {
 		return false
 	}
-	l.addWarning(path, fmt.Sprintf("skipping %s %s: evaluation mode %q is not supported by Kyverno", kind, name, spec.EvaluationMode()))
+	warning := fmt.Sprintf("skipping %s %s: evaluation mode %q is not supported by Kyverno", kind, name, spec.EvaluationMode())
+	l.addWarning(path, warning)
+	l.Skipped = append(l.Skipped, LoaderWarning{Path: path, Warning: warning})
 	return true
 }
 
@@ -533,4 +539,10 @@ func stdinLoad(loader loader) (*LoaderResults, error) {
 		policyStr = policyStr + scanner.Text() + "\n"
 	}
 	return loader("-", []byte(policyStr))
+}
+
+// LoadBytes loads policies from in-memory YAML/JSON content, with the same rules as Load (legacy
+// kyverno.io kinds are rejected). name is only used to label errors and warnings.
+func LoadBytes(name string, content []byte) (*LoaderResults, error) {
+	return kubectlValidateLoader()(name, content)
 }

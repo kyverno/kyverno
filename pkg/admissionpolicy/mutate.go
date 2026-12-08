@@ -42,6 +42,27 @@ func Mutate(
 	isFake bool,
 	backgroundScan bool,
 ) (engineapi.EngineResponse, error) {
+	return MutateWithOperation(data, resource, gvk, gvr, namespaceSelectorMap, client, userInfo, isFake, backgroundScan, admission.Create, nil)
+}
+
+// MutateWithOperation is Mutate for a request with the given operation and old object, instead
+// of a CREATE. A DELETE has no object to mutate, so it returns an empty response.
+func MutateWithOperation(
+	data *engineapi.MutatingAdmissionPolicyData,
+	resource unstructured.Unstructured,
+	gvk schema.GroupVersionKind,
+	gvr schema.GroupVersionResource,
+	namespaceSelectorMap map[string]map[string]string,
+	client dclient.Interface,
+	userInfo *authenticationv1.UserInfo,
+	isFake bool,
+	backgroundScan bool,
+	operation admission.Operation,
+	oldObject runtime.Object,
+) (engineapi.EngineResponse, error) {
+	if operation == admission.Delete {
+		return engineapi.NewEngineResponse(resource, engineapi.NewMutatingAdmissionPolicy(data.GetDefinition()), nil), nil
+	}
 	var (
 		resPath       = fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName())
 		policy        = data.GetDefinition()
@@ -63,7 +84,7 @@ func Mutate(
 		}
 	}
 	user := ResolveUser(userInfo)
-	a := admission.NewAttributesRecord(resource.DeepCopyObject(), nil, gvk, resource.GetNamespace(), resource.GetName(), gvr, "", admission.Create, nil, false, user)
+	a := admission.NewAttributesRecord(resource.DeepCopyObject(), oldObject, gvk, resource.GetNamespace(), resource.GetName(), gvr, "", operation, nil, false, user)
 
 	if len(bindings) == 0 {
 		return processMAPNoBindings(policy, resource, namespace, gvr, a, resPath, backgroundScan)
@@ -331,6 +352,7 @@ func mutateResource(
 		// if match conditions are met, we can proceed with the mutations
 		compiler.WithMutations(policy.Spec.Mutations)
 		patchers := compiler.CompileMutations(optionalVars)
+		var patchErr error
 		for _, patcher := range patchers {
 			patchRequest := patch.Request{
 				MatchedResource:     gvr,
@@ -343,17 +365,27 @@ func mutateResource(
 			newVersionedObject, err := patcher.Patch(context.TODO(), patchRequest, celconfig.RuntimeCELCostBudget)
 			if err != nil {
 				mapLogger.Error(err, "failed to apply patch for mutatingadmissionpolicy", "policy", policy.GetName(), "resource", fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName()))
-				return engineResponse, nil
+				patchErr = err
+				break
 			}
 			versionedAttributes.UpdateObject(newVersionedObject)
 		}
-		patchedResource, err = celutils.ConvertObjectToUnstructured(versionedAttributes.VersionedObject.Object())
-		if err != nil {
-			mapLogger.Error(err, "failed to convert patched object to unstructured for mutatingadmissionpolicy", "policy", policy.GetName(), "resource", fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName()))
-			return engineResponse, err
+		if patchErr == nil {
+			patchedResource, err = celutils.ConvertObjectToUnstructured(versionedAttributes.VersionedObject.Object())
+			if err != nil {
+				mapLogger.Error(err, "failed to convert patched object to unstructured for mutatingadmissionpolicy", "policy", policy.GetName(), "resource", fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName()))
+				return engineResponse, err
+			}
 		}
-		// in case of background scan and the existing resource is not already mutated, we should return a fail response
-		if backgroundScan && !equality.Semantic.DeepEqual(resource.DeepCopyObject(), patchedResource.DeepCopyObject()) {
+		// a failed patch (for example an expression that does not compile) is reported, rather
+		// than returned as an empty response that callers cannot tell apart from a non-match:
+		// as a skip when failurePolicy is Ignore (the API server carries on), else as an error
+		if patchErr != nil && failPolicy == admissionregistrationv1.Ignore {
+			ruleResp = engineapi.RuleSkip(policy.GetName(), engineapi.Mutation, "mutation failed and failurePolicy is Ignore: "+patchErr.Error(), nil)
+		} else if patchErr != nil {
+			ruleResp = engineapi.RuleError(policy.GetName(), engineapi.Mutation, "failed to apply mutation", patchErr, nil)
+		} else if backgroundScan && !equality.Semantic.DeepEqual(resource.DeepCopyObject(), patchedResource.DeepCopyObject()) {
+			// in case of background scan and the existing resource is not already mutated, we should return a fail response
 			mapLogger.V(2).Info("mutation not applied during background scan for mutatingadmissionpolicy", "policy", policy.GetName(), "resource", fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName()))
 			ruleResp = engineapi.RuleFail(policy.GetName(), engineapi.Mutation, "mutation is not applied", nil)
 		} else {

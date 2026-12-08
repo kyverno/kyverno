@@ -158,6 +158,23 @@ func Validate(
 	userInfo *authenticationv1.UserInfo,
 	isFake bool,
 ) (engineapi.EngineResponse, error) {
+	return ValidateWithOperation(policyData, resource, gvk, gvr, namespaceSelectorMap, client, userInfo, isFake, admission.Create, resource.DeepCopyObject(), nil)
+}
+
+// ValidateWithOperation is Validate for a request with the given operation, object and old
+// object (for DELETE, object is nil and oldObject is the resource), instead of a CREATE.
+func ValidateWithOperation(
+	policyData *engineapi.ValidatingAdmissionPolicyData,
+	resource unstructured.Unstructured,
+	gvk schema.GroupVersionKind,
+	gvr schema.GroupVersionResource,
+	namespaceSelectorMap map[string]map[string]string,
+	client dclient.Interface,
+	userInfo *authenticationv1.UserInfo,
+	isFake bool,
+	operation admission.Operation,
+	object, oldObject runtime.Object,
+) (engineapi.EngineResponse, error) {
 	var (
 		resPath       = fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName())
 		policy        = policyData.GetDefinition()
@@ -179,7 +196,7 @@ func Validate(
 		}
 	}
 	user := ResolveUser(userInfo)
-	a := admission.NewAttributesRecord(resource.DeepCopyObject(), nil, gvk, resource.GetNamespace(), resource.GetName(), gvr, "", admission.Create, nil, false, user)
+	a := admission.NewAttributesRecord(object, oldObject, gvk, resource.GetNamespace(), resource.GetName(), gvr, "", operation, nil, false, user)
 
 	if len(bindings) == 0 {
 		return processVAPNoBindings(policy, resource, namespace, a, resPath)
