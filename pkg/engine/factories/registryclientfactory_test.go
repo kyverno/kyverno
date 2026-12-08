@@ -15,6 +15,7 @@ import (
 	"github.com/kyverno/sdk/extensions/registryclient"
 	"gotest.tools/v3/assert"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 	corev1listers "k8s.io/client-go/listers/core/v1"
@@ -433,4 +434,76 @@ func (m *mockRegistryClient) NameOptions() []name.Option {
 
 func (m *mockRegistryClient) RawAbsPath(ctx context.Context, path string, method string, dataReader io.Reader) ([]byte, error) {
 	return nil, nil
+}
+
+// registryKeychain answers for one registry and is anonymous elsewhere, like a
+// credential helper or IRSA that only knows its own registry.
+type registryKeychain struct {
+	registry string
+	auth     authn.Authenticator
+}
+
+func (k registryKeychain) Resolve(r authn.Resource) (authn.Authenticator, error) {
+	if r.RegistryStr() == k.registry {
+		return k.auth, nil
+	}
+	return authn.Anonymous, nil
+}
+
+// TestGetClient_NilCredsWithListerBackedPullSecretsKeepsGlobalKeychain covers the
+// creds == nil branch with a real secret lister: the resource's imagePullSecrets
+// resolve through the lister, and the global keychain is retained alongside them
+// rather than replaced. Before #18796 this path built a secrets-only client, so
+// the global credentials were lost (#19115).
+func TestGetClient_NilCredsWithListerBackedPullSecretsKeepsGlobalKeychain(t *testing.T) {
+	pullSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "prod-pull-secret", Namespace: "production"},
+		Type:       corev1.SecretTypeDockerConfigJson,
+		Data: map[string][]byte{
+			corev1.DockerConfigJsonKey: []byte(`{"auths":{"secret.example.com":{"username":"secret-user","password":"secret-pass"}}}`),
+		},
+	}
+	clientset := fake.NewSimpleClientset(pullSecret)
+	informerFactory := informers.NewSharedInformerFactory(clientset, 0)
+	secretLister := informerFactory.Core().V1().Secrets().Lister()
+
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+	informerFactory.Start(stopCh)
+	informerFactory.WaitForCacheSync(stopCh)
+
+	trackingLister := &trackingSecretLister{
+		SecretLister: secretLister,
+		accessed:     make(map[string]bool),
+	}
+
+	globalAuth := &authn.Basic{Username: "global-user", Password: "global-pass"}
+	global := &mockGlobalClient{keychain: registryKeychain{registry: "global.example.com", auth: globalAuth}}
+	factory := DefaultRegistryClientFactory(global, trackingLister)
+
+	client, err := factory.GetClient(context.Background(), nil, "production", []string{"prod-pull-secret"})
+	assert.NilError(t, err)
+	assert.Assert(t, client != nil)
+
+	_, isGlobal := client.(*mockGlobalClient)
+	assert.Assert(t, !isGlobal, "should build a derived client, not return the global instance")
+
+	kc, ok := client.(keychainSource)
+	assert.Assert(t, ok, "derived client should expose a composed keychain")
+	assert.Assert(t, kc.Keychain() != nil, "derived client should expose a composed keychain")
+
+	// The global keychain is still consulted for the registry it knows.
+	resolved, err := kc.Keychain().Resolve(testResource("global.example.com"))
+	assert.NilError(t, err)
+	assert.Equal(t, resolved, authn.Authenticator(globalAuth), "global keychain should be retained alongside resource imagePullSecrets")
+
+	// The pull secret is read through the lister, under the resource namespace, and
+	// answers for the registry the global keychain does not know.
+	resolved, err = kc.Keychain().Resolve(testResource("secret.example.com"))
+	assert.NilError(t, err)
+	assert.Assert(t, trackingLister.accessed["production/prod-pull-secret"],
+		"imagePullSecret should be resolved via the secret lister, accessed: %v", trackingLister.accessed)
+	cfg, err := resolved.Authorization()
+	assert.NilError(t, err)
+	assert.Equal(t, cfg.Username, "secret-user", "imagePullSecret credentials should be used for its registry")
 }
