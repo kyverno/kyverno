@@ -303,6 +303,7 @@ jobs:
           kyverno-configs: standard
           token: ${{ secrets.GITHUB_TOKEN }}
           tests-path: metrics/policy-exception
+          explicit-install-settings: --set admissionController.replicas=2
 
   image-validating-policies:
     needs: kubernetes-matrix

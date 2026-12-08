@@ -7,6 +7,8 @@ phase="$1"
 check() {
   pods=$(kubectl get pods -n kyverno -l app.kubernetes.io/component=admission-controller -o jsonpath='{.items[*].metadata.name}') || return 1
   [ -n "$pods" ] || { echo "no admission controller pods"; return 1; }
+  # Two replicas catch a registration that only works on the leader.
+  [ "$(wc -w <<<"$pods")" -ge 2 ] || { echo "expected at least 2 admission controller pods, got: $pods"; return 1; }
 
   info='kyverno_policy_exception_info'
   exp='kyverno_policy_exception_expires_at'

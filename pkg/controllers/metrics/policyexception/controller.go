@@ -26,11 +26,15 @@ type controller struct {
 // It skips registration when the PolicyException API is not discoverable, so an
 // absent CRD never leaves an informer that blocks the cache sync.
 func NewController(discoveryClient discovery.ServerResourcesInterfaceWithContext, informer policiesv1beta1informers.PolicyExceptionInformer, checkNamespace func(string) bool) {
+	newController(discoveryClient, informer, metrics.GetPolicyExceptionMetrics(), checkNamespace)
+}
+
+func newController(discoveryClient discovery.ServerResourcesInterfaceWithContext, informer policiesv1beta1informers.PolicyExceptionInformer, m metrics.PolicyExceptionMetrics, checkNamespace func(string) bool) {
 	if !hasPolicyExceptions(discoveryClient, discoveryTimeout) {
 		return
 	}
 	c := controller{
-		metrics:        metrics.GetPolicyExceptionMetrics(),
+		metrics:        m,
 		lister:         informer.Lister(),
 		checkNamespace: checkNamespace,
 	}
