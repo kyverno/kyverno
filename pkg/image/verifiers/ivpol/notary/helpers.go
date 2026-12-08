@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
+	"sync"
 
 	"github.com/kyverno/sdk/extensions/imagedataloader"
 	"github.com/notaryproject/notation-go"
@@ -79,6 +80,10 @@ type verificationInfo struct {
 }
 
 func getVerificationInfo(image *imagedataloader.ImageData, certsData, tsaCertsData string) (*verificationInfo, error) {
+	return getVerificationInfoWithLock(image, certsData, tsaCertsData, nil)
+}
+
+func getVerificationInfoWithLock(image *imagedataloader.ImageData, certsData, tsaCertsData string, mu *sync.Mutex) (*verificationInfo, error) {
 	certs, err := cryptoutils.LoadCertificatesFromPEM(bytes.NewReader([]byte(certsData)))
 	if err != nil {
 		return nil, err
@@ -93,6 +98,6 @@ func getVerificationInfo(image *imagedataloader.ImageData, certsData, tsaCertsDa
 	}
 	return &verificationInfo{
 		Verifier: notationVerifier,
-		Repo:     NewRepository(image),
+		Repo:     newRepositoryWithMutex(image, mu),
 	}, nil
 }

@@ -354,6 +354,11 @@ func (f *IvFuncs) verify_image_attestations_string_string_stringarray(args ...re
 			return types.NewErr("failed to get imagedata: %v", err)
 		}
 
+		candidateStore := cosign.CandidateStoreFromContext(ctx)
+		if candidateStore != nil && attest.IsInToto() {
+			candidateStore.BeginCollect(img)
+		}
+
 		var diags []attestorDiag
 		var perAttestorReferrers [][]gcrv1.Descriptor
 		count, diags, perAttestorReferrers = verifyAttestorsConcurrently(attestors, func(attestor v1beta1.Attestor) (bool, []gcrv1.Descriptor, error) {
@@ -383,6 +388,14 @@ func (f *IvFuncs) verify_image_attestations_string_string_stringarray(args ...re
 		for _, d := range diags {
 			f.diagnostics.record(image, d.attestor, attestation, d.err)
 			negDiags = append(negDiags, negDiag{attestor: d.attestor, err: d.err})
+		}
+		if candidateStore != nil && attest.IsInToto() {
+			if err := candidateStore.Finalize(img); err != nil {
+				f.logger.Error(err, "failed to select newest attestation across attestors", "image", image, "attestation", attestation)
+				f.diagnostics.record(image, "", attestation, err)
+				negDiags = append(negDiags, negDiag{err: err})
+				count = 0
+			}
 		}
 		var verifiedReferrers []gcrv1.Descriptor
 		for _, refs := range perAttestorReferrers {

@@ -3,6 +3,7 @@ package notary
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"github.com/kyverno/sdk/extensions/imagedataloader"
 	notationregistry "github.com/notaryproject/notation-go/registry"
@@ -11,11 +12,20 @@ import (
 
 type repositoryClient struct {
 	image *imagedataloader.ImageData
+	mu    *sync.Mutex
 }
 
 func NewRepository(image *imagedataloader.ImageData) notationregistry.Repository {
+	return newRepositoryWithMutex(image, nil)
+}
+
+func newRepositoryWithMutex(image *imagedataloader.ImageData, mu *sync.Mutex) notationregistry.Repository {
+	if mu == nil {
+		mu = &sync.Mutex{}
+	}
 	return &repositoryClient{
 		image: image,
+		mu:    mu,
 	}
 }
 
@@ -27,6 +37,8 @@ func (c *repositoryClient) Resolve(ctx context.Context, img string) (ocispec.Des
 	if err := ctx.Err(); err != nil {
 		return ocispec.Descriptor{}, err
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return c.image.FetchReference(img)
 }
 
@@ -34,7 +46,9 @@ func (c *repositoryClient) ListSignatures(ctx context.Context, desc ocispec.Desc
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	c.mu.Lock()
 	gcrDesc, err := c.image.FetchReferrersForDigest(desc.Digest.String(), notationregistry.ArtifactTypeNotation)
+	c.mu.Unlock()
 	if err != nil {
 		return err
 	}
@@ -56,7 +70,9 @@ func (c *repositoryClient) FetchSignatureBlob(ctx context.Context, desc ocispec.
 		return nil, ocispec.Descriptor{}, err
 	}
 
+	c.mu.Lock()
 	data, layerDesc, err := c.image.FetchReferrerData(*gcrDesc)
+	c.mu.Unlock()
 	if err != nil {
 		return nil, ocispec.Descriptor{}, err
 	}

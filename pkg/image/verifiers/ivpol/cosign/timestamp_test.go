@@ -721,7 +721,7 @@ func TestCandidateStore_RecordCandidate_Concurrent(t *testing.T) {
 	const pType = "https://example.com/vuln"
 	attest := v1beta1.Attestation{Name: "vuln", InToto: &v1beta1.InToto{Type: pType}}
 
-	t.Run("three candidates with mixed timestamp sources", func(t *testing.T) {
+	t.Run("concurrent collect and finalize selects newest deterministically", func(t *testing.T) {
 		store := NewCandidateStore()
 		img := &imagedataloader.ImageData{}
 		cands := []verifiedCandidate{
@@ -734,6 +734,8 @@ func TestCandidateStore_RecordCandidate_Concurrent(t *testing.T) {
 			{
 				payload:       []byte(`{"predicate":{"version":"mid"}}`),
 				predicateType: pType,
+				bundleTS:      tMid,
+				hasBundle:     true,
 				statementTS:   tMid,
 				hasStatement:  true,
 			},
@@ -747,24 +749,21 @@ func TestCandidateStore_RecordCandidate_Concurrent(t *testing.T) {
 			},
 		}
 
+		store.BeginCollect(img)
 		start := make(chan struct{})
 		var wg sync.WaitGroup
-		errs := make(chan error, len(cands))
 		for _, c := range cands {
 			wg.Add(1)
 			go func(cand verifiedCandidate) {
 				defer wg.Done()
 				<-start
-				errs <- store.RecordCandidate(img, pType, cand)
+				store.CollectCandidates(img, pType, cand)
 			}(c)
 		}
 		close(start)
 		wg.Wait()
-		close(errs)
 
-		for err := range errs {
-			require.NoError(t, err)
-		}
+		require.NoError(t, store.Finalize(img))
 		got, ok := store.Get(img, pType)
 		require.True(t, ok)
 		assert.Equal(t, cands[2].payload, got.payload)
@@ -772,6 +771,51 @@ func TestCandidateStore_RecordCandidate_Concurrent(t *testing.T) {
 		payload, err := img.GetPayload(attest)
 		require.NoError(t, err)
 		assert.Equal(t, map[string]any{"predicate": map[string]any{"version": "new"}}, payload)
+	})
+
+	t.Run("mixed timestamp sources fail closed regardless of arrival order", func(t *testing.T) {
+		both := verifiedCandidate{
+			payload:       []byte(`{"predicate":{"version":"new"}}`),
+			predicateType: pType,
+			bundleTS:      tNew,
+			hasBundle:     true,
+			statementTS:   tNew,
+			hasStatement:  true,
+		}
+		bundleOnly := verifiedCandidate{
+			payload:       []byte(`{"predicate":{"version":"old"}}`),
+			predicateType: pType,
+			bundleTS:      tOld,
+			hasBundle:     true,
+		}
+		stmtOnly := verifiedCandidate{
+			payload:       []byte(`{"predicate":{"version":"mid"}}`),
+			predicateType: pType,
+			statementTS:   tMid,
+			hasStatement:  true,
+		}
+
+		orders := [][]verifiedCandidate{
+			{both, bundleOnly, stmtOnly},
+			{bundleOnly, stmtOnly, both},
+			{stmtOnly, both, bundleOnly},
+		}
+		for _, order := range orders {
+			store := NewCandidateStore()
+			img := &imagedataloader.ImageData{}
+			store.BeginCollect(img)
+			for _, c := range order {
+				store.CollectCandidates(img, pType, c)
+			}
+			err := store.Finalize(img)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "no common timestamp source")
+
+			_, ok := store.Get(img, pType)
+			assert.False(t, ok)
+			_, err = img.GetPayload(attest)
+			assert.Error(t, err)
+		}
 	})
 
 	t.Run("merge error preserves prior candidate and payload", func(t *testing.T) {
