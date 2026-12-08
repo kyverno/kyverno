@@ -5,7 +5,7 @@ metadata:
 spec:
   autogen:
     mutatingAdmissionPolicy:
-      enabled: true
+      enabled: false
   matchConstraints:
     matchPolicy: Exact
     namespaceSelector:
@@ -28,6 +28,8 @@ spec:
   matchConditions:
   - name: create-only
     expression: request.operation == "CREATE"
+  - name: test-namespaces
+    expression: request.namespace in ['map-scope-dev', 'map-scope-prod']
   mutations:
   - patchType: JSONPatch
     jsonPatch:

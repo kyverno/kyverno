@@ -1,0 +1,5 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: kyverno-resource-mutating-webhook-cfg
+(length(webhooks[?clientConfig.service.path == '/mpol/map-scope-repro' || ends_with(clientConfig.url || '', '/mpol/map-scope-repro')] || `[]`) > `0`): true

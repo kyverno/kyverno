@@ -10,10 +10,24 @@ spec:
     try:
     - create:
         file: namespaces.yaml
-  - name: wait for native policy and binding
+  - name: wait for Kyverno webhook registration before native generation
     try:
     - create:
         file: policy.yaml
+    - assert:
+        file: mutatingwebhookconfiguration-present.yaml
+  - name: enable native generation and wait for policy and binding
+    try:
+    - patch:
+        resource:
+          apiVersion: policies.kyverno.io/v1beta1
+          kind: MutatingPolicy
+          metadata:
+            name: map-scope-repro
+          spec:
+            autogen:
+              mutatingAdmissionPolicy:
+                enabled: true
     - assert:
         file: policy-assert.yaml
     - assert:
