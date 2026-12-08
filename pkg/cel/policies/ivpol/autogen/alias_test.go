@@ -34,6 +34,11 @@ func TestAutogenAliasedObjectUsesExtractionForEveryExpressionField(t *testing.T)
 		"imageExtractors":      {ImageExtractors: []policiesv1beta1.ImageExtractor{{Name: "a", Expression: list}}},
 		"cosignKey":            {Attestors: []policiesv1beta1.Attestor{{Name: "a", Cosign: &policiesv1beta1.Cosign{Key: &policiesv1beta1.Key{Expression: alias}}}}},
 		"notaryCerts":          {Attestors: []policiesv1beta1.Attestor{{Name: "a", Notary: &policiesv1beta1.Notary{Certs: &policiesv1beta1.StringOrExpression{Expression: alias}}}}},
+		"notaryTSACerts":       {Attestors: []policiesv1beta1.Attestor{{Name: "a", Notary: &policiesv1beta1.Notary{TSACerts: &policiesv1beta1.StringOrExpression{Expression: alias}}}}},
+		"keylessSubject":       {Attestors: []policiesv1beta1.Attestor{{Name: "a", Cosign: &policiesv1beta1.Cosign{Keyless: &policiesv1beta1.Keyless{Identities: []policiesv1beta1.Identity{{SubjectExpression: alias}}}}}}},
+		"certificate":          {Attestors: []policiesv1beta1.Attestor{{Name: "a", Cosign: &policiesv1beta1.Cosign{Certificate: &policiesv1beta1.Certificate{Certificate: &policiesv1beta1.StringOrExpression{Expression: alias}}}}}},
+		"certificateChain":     {Attestors: []policiesv1beta1.Attestor{{Name: "a", Cosign: &policiesv1beta1.Cosign{Certificate: &policiesv1beta1.Certificate{CertificateChain: &policiesv1beta1.StringOrExpression{Expression: alias}}}}}},
+		"trustedRoot":          {Attestors: []policiesv1beta1.Attestor{{Name: "a", Cosign: &policiesv1beta1.Cosign{TrustedRoot: &policiesv1beta1.StringOrExpression{Expression: alias}}}}},
 	}
 	for name, spec := range specs {
 		t.Run(name, func(t *testing.T) {

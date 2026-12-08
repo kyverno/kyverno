@@ -8,22 +8,26 @@ resources:
 - resources.yaml
 results:
 - isImageValidatingPolicy: true
-  kind: Pod
-  policy: require-trusted-registry-aliased
-  resources: [bad-pod]
-  result: fail
-- isImageValidatingPolicy: true
-  kind: Deployment
-  policy: require-trusted-registry-aliased
-  resources: [bad-deployment]
-  result: fail
-- isImageValidatingPolicy: true
   kind: CronJob
   policy: require-trusted-registry-aliased
-  resources: [bad-cronjob]
+  resources:
+  - bad-cronjob
   result: fail
 - isImageValidatingPolicy: true
   kind: Deployment
   policy: require-trusted-registry-aliased
-  resources: [good-deployment]
+  resources:
+  - bad-deployment
+  result: fail
+- isImageValidatingPolicy: true
+  kind: Pod
+  policy: require-trusted-registry-aliased
+  resources:
+  - bad-pod
+  result: fail
+- isImageValidatingPolicy: true
+  kind: Deployment
+  policy: require-trusted-registry-aliased
+  resources:
+  - good-deployment
   result: pass
