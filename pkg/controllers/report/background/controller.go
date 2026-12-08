@@ -247,18 +247,28 @@ func NewController(
 			logger.Error(err, "failed to register event handlers")
 		}
 	}
-	c.metadataCache.AddEventHandler(func(eventType resource.EventType, uid types.UID, _ schema.GroupVersionKind, res resource.Resource) {
-		// if it's a deletion, nothing to do
-		if eventType == resource.Deleted {
-			return
-		}
-		if res.Namespace == "" {
-			c.queue.AddAfter(string(uid), enqueueDelay)
-		} else {
-			c.queue.AddAfter(res.Namespace+"/"+string(uid), enqueueDelay)
-		}
-	})
+	c.metadataCache.AddEventHandler(c.handleResourceEvent)
 	return &c
+}
+
+func (c *controller) handleResourceEvent(eventType resource.EventType, uid types.UID, _ schema.GroupVersionKind, res resource.Resource) {
+	key := string(uid)
+	if res.Namespace != "" {
+		key = res.Namespace + "/" + key
+	}
+	switch eventType {
+	case resource.Deleted:
+		// nothing to do
+	case resource.Added:
+		// Scan right away. A delayed add would stay pending after the scan: reconcile re-arms
+		// the key with forceDelay, but the queue keeps the earlier deadline, so the resource
+		// would be scanned a second time enqueueDelay later.
+		c.queue.Add(key)
+	default:
+		// Modified and Replayed: a replay after a watcher restart coalesces with a pending
+		// delayed visit instead of adding a second, immediate scan.
+		c.queue.AddAfter(key, enqueueDelay)
+	}
 }
 
 func (c *controller) Run(ctx context.Context, workers int) {
