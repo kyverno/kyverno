@@ -34,14 +34,14 @@ import (
 func Mutate(
 	data *engineapi.MutatingAdmissionPolicyData,
 	resource unstructured.Unstructured,
-	gvk schema.GroupVersionKind,
 	gvr schema.GroupVersionResource,
 	namespaceSelectorMap map[string]map[string]string,
 	client dclient.Interface,
 	userInfo *authenticationv1.UserInfo,
 	isFake bool,
 	backgroundScan bool,
-	subresources ...string,
+	subresource string,
+	operation admission.Operation,
 ) (engineapi.EngineResponse, error) {
 	var (
 		resPath       = fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName())
@@ -51,6 +51,7 @@ func Mutate(
 		namespaceName = resource.GetNamespace()
 	)
 
+	gvk := resource.GroupVersionKind()
 	if gvk.Kind == "Namespace" && gvk.Version == "v1" && gvk.Group == "" {
 		namespaceName = ""
 	}
@@ -63,12 +64,7 @@ func Mutate(
 			},
 		}
 	}
-	subresource := ""
-	if len(subresources) > 0 {
-		subresource = subresources[0]
-	}
-	user := ResolveUser(userInfo)
-	a := admission.NewAttributesRecord(resource.DeepCopyObject(), nil, gvk, resource.GetNamespace(), resource.GetName(), gvr, subresource, admission.Create, nil, false, user)
+	a := newAdmissionAttributes(resource, gvr, subresource, operation, userInfo)
 
 	if len(bindings) == 0 {
 		return processMAPNoBindings(policy, resource, namespace, gvr, a, resPath, backgroundScan)
@@ -320,7 +316,10 @@ func mutateResource(
 	} else {
 		failPolicy = admissionregistrationv1.FailurePolicyType(*policy.Spec.FailurePolicy)
 	}
-	versionedAttributes, _ := admission.NewVersionedAttributes(a, a.GetKind(), nil)
+	versionedAttributes, err := admission.NewVersionedAttributes(a, a.GetKind(), nil)
+	if err != nil {
+		return engineResponse, err
+	}
 	o := admission.NewObjectInterfacesFromScheme(runtime.NewScheme())
 
 	// compile match conditions and check if the incoming resource matches them

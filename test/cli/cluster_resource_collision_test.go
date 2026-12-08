@@ -116,6 +116,7 @@ func TestApplyClusterResourceCollisions(t *testing.T) {
 				if parts[3] == "scale" {
 					resource["apiVersion"] = "autoscaling/v1"
 					resource["kind"] = "Scale"
+					resource["spec"] = map[string]any{"replicas": 1}
 				}
 				write(resource)
 				return
@@ -137,6 +138,8 @@ func TestApplyClusterResourceCollisions(t *testing.T) {
 		passes   int
 		failures int
 		rules    int
+		output   string
+		values   string
 	}{
 		{name: "cross-group", policy: "policy.yaml", count: 2, passes: 1, failures: 1, rules: 1},
 		{name: "parent-and-subresources", policy: "subresources-policy.yaml", count: 3, passes: 2, failures: 1, rules: 1},
@@ -144,6 +147,8 @@ func TestApplyClusterResourceCollisions(t *testing.T) {
 		{name: "parent-and-status-policies", policy: "parent-and-status-policies.yaml", count: 2, passes: 1, failures: 1, rules: 2},
 		{name: "scale-request-identity", policy: "scale-policy.yaml", count: 1, passes: 1, rules: 1},
 		{name: "deleting-scale-endpoint", policy: "deleting-scale-policy.yaml", count: 1, passes: 1, rules: 1},
+		{name: "native-validation-update", policy: "native-validating-scale-policy.yaml", values: "update-values.yaml", count: 1, failures: 1, rules: 1, output: "scale replicas must increase"},
+		{name: "native-mutation-update", policy: "native-mutating-scale-policy.yaml", values: "update-values.yaml", count: 1, passes: 1, rules: 1, output: "replicas: 2"},
 	} {
 		for _, namespace := range []string{"default", ""} {
 			for _, concurrency := range []int{1, 2, 4} {
@@ -152,6 +157,9 @@ func TestApplyClusterResourceCollisions(t *testing.T) {
 					defer cancel()
 					// The executable is supplied by the Makefile target, never by API responses or fixtures.
 					args := []string{"apply", filepath.Join(fixtureDir, scenario.policy), "--cluster", "--kubeconfig", kubeconfig, "--concurrent", fmt.Sprint(concurrency), "--remove-color"}
+					if scenario.values != "" {
+						args = append(args, "--values-file", filepath.Join(fixtureDir, scenario.values))
+					}
 					if namespace != "" {
 						args = append(args, "--namespace", namespace)
 					}
@@ -164,6 +172,9 @@ func TestApplyClusterResourceCollisions(t *testing.T) {
 						}
 					} else if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
 						t.Fatalf("expected policy violation exit status 1, got %v\n%s", err, output)
+					}
+					if scenario.output != "" && !strings.Contains(string(output), scenario.output) {
+						t.Errorf("missing %q in CLI output:\n%s", scenario.output, output)
 					}
 					multiplier := 1
 					if namespace == "" {

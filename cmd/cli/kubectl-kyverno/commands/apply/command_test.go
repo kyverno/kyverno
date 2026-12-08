@@ -14,9 +14,11 @@ import (
 
 	fatihcolor "github.com/fatih/color"
 	"github.com/go-logr/logr"
+	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/output/color"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/processor"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/report"
+	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/utils/common"
 	"github.com/kyverno/kyverno/pkg/cel/trace"
 	pkgdeprecations "github.com/kyverno/kyverno/pkg/deprecations"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
@@ -24,6 +26,9 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/yaml"
 )
@@ -2917,4 +2922,139 @@ spec:
 		assert.Contains(t, output, "fail: 1")
 		assert.Contains(t, output, "warn: 0")
 	})
+}
+
+// TestImagePolicySubresourceRequest evaluates the real image policy path without registry calls.
+// The extractors override Deployment templates because the Scale response has no pod template.
+func TestImagePolicySubresourceRequest(t *testing.T) {
+	const policy = `apiVersion: policies.kyverno.io/v1beta1
+kind: ImageValidatingPolicy
+metadata:
+  name: check-request
+spec:
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [apps]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [deployments, deployments/scale]
+  matchImageReferences:
+  - glob: "registry.example.com/*"
+  validationConfigurations:
+    verifyDigest: false
+    required: false
+  images:
+  - name: containers
+    expression: "[]"
+  - name: initContainers
+    expression: "[]"
+  - name: ephemeralContainers
+    expression: "[]"
+  attestors:
+  - name: unused
+    cosign:
+      key:
+        data: unused
+  validations:
+  - expression: >-
+      request.resource.group == 'apps' &&
+      request.resource.version == 'v1' &&
+      request.resource.resource == 'deployments' &&
+      ((request.subResource == 'scale' &&
+        request.kind.group == 'autoscaling' && request.kind.kind == 'Scale') ||
+       (!has(request.subResource) &&
+        request.kind.group == 'apps' && request.kind.kind == 'Deployment'))
+`
+	var ivp policiesv1beta1.ImageValidatingPolicy
+	require.NoError(t, yaml.Unmarshal([]byte(policy), &ivp))
+	parentGV := schema.GroupVersion{Group: "apps", Version: "v1"}
+	for _, tc := range []struct {
+		name        string
+		subresource string
+		gvk         schema.GroupVersionKind
+		passes      int
+	}{
+		{name: "scale", subresource: "scale", gvk: schema.GroupVersionKind{Group: "autoscaling", Version: "v1", Kind: "Scale"}, passes: 1},
+		{name: "ordinary resource", gvk: parentGV.WithKind("Deployment"), passes: 1},
+		{name: "nonmatching endpoint", subresource: "status", gvk: schema.GroupVersionKind{Group: "autoscaling", Version: "v1", Kind: "Scale"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resource := &unstructured.Unstructured{}
+			resource.SetGroupVersionKind(tc.gvk)
+			resource.SetName("sample")
+			resource.SetNamespace("default")
+			config := ApplyCommandConfig{}
+			if tc.subresource != "" {
+				config.resourceRequestInfo = map[*unstructured.Unstructured]common.ResourceRequestInfo{
+					resource: {ParentKind: parentGV.WithKind("Deployment"), ParentResource: parentGV.WithResource("deployments"), Subresource: tc.subresource},
+				}
+			}
+			counts := &processor.ResultCounts{}
+			responses, err := config.applyImageValidatingPolicies(io.Discard, []policiesv1beta1.ImageValidatingPolicyLike{&ivp}, nil, []*unstructured.Unstructured{resource}, nil, func(string) *corev1.Namespace { return nil }, nil, counts, nil, "")
+			require.NoError(t, err)
+			assert.Len(t, responses, tc.passes)
+			assert.Equal(t, tc.passes, counts.Pass)
+			assert.Zero(t, counts.Fail)
+			for _, response := range responses {
+				for _, rule := range response.PolicyResponse.Rules {
+					assert.Equal(t, engineapi.RuleStatusPass, rule.Status(), rule.Message())
+				}
+			}
+			assert.Zero(t, counts.Error)
+		})
+	}
+}
+
+// TestOfflineNativeScaleUpdate uses the values-file mapping to keep Deployment as
+// the parent resource while evaluating an autoscaling Scale request.
+func TestOfflineNativeScaleUpdate(t *testing.T) {
+	const fixtures = "../../../../../test/cli/cluster-resource-collision/"
+	const values = `apiVersion: cli.kyverno.io/v1alpha1
+kind: Values
+globalValues:
+  request.operation: UPDATE
+subresources:
+- parentResource: {group: apps, version: v1, kind: Deployment, name: deployments, namespaced: true}
+  subresource: {group: autoscaling, version: v1, kind: Scale, name: deployments/scale, namespaced: true}
+`
+	const scale = `apiVersion: autoscaling/v1
+kind: Scale
+metadata: {name: example, namespace: default}
+spec: {replicas: 1}
+`
+	dir := t.TempDir()
+	valuesPath := filepath.Join(dir, "values.yaml")
+	resourcePath := filepath.Join(dir, "scale.yaml")
+	require.NoError(t, os.WriteFile(valuesPath, []byte(values), 0o600))
+	require.NoError(t, os.WriteFile(resourcePath, []byte(scale), 0o600))
+	for _, tc := range []struct {
+		name       string
+		pass, fail int
+		output     string
+	}{
+		{name: "validating", fail: 1, output: "scale replicas must increase"},
+		{name: "mutating", pass: 1, output: "replicas: 2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := os.ReadFile(fixtures + "native-" + tc.name + "-scale-policy.yaml")
+			require.NoError(t, err)
+			policy := strings.NewReplacer("alpha.example.com", "apps", "widgets", "deployments").Replace(string(raw))
+			policyPath := filepath.Join(dir, tc.name+".yaml")
+			require.NoError(t, os.WriteFile(policyPath, []byte(policy), 0o600))
+			config := ApplyCommandConfig{PolicyPaths: []string{policyPath}, ResourcePaths: []string{resourcePath}, ValuesFile: valuesPath}
+			var out bytes.Buffer
+			counts, _, _, responses, err := config.applyCommandHelper(t.Context(), &out)
+			require.NoError(t, err)
+			assert.Equal(t, tc.pass, counts.Pass, out.String())
+			assert.Equal(t, tc.fail, counts.Fail, out.String())
+			assert.Zero(t, counts.Error)
+			if tc.fail > 0 {
+				require.Len(t, responses, 1)
+				require.Len(t, responses[0].PolicyResponse.Rules, 1)
+				assert.Contains(t, responses[0].PolicyResponse.Rules[0].Message(), tc.output)
+			} else {
+				assert.Contains(t, out.String(), tc.output)
+			}
+		})
+	}
 }

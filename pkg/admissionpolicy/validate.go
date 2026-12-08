@@ -55,6 +55,9 @@ func GetKindsWithError(matchResources *admissionregistrationv1.MatchResources, m
 			for _, version := range rule.APIVersions {
 				for _, resource := range rule.Resources {
 					kinds, err := resolveKinds(group, version, resource, mapper)
+					if meta.IsNoMatchError(err) {
+						continue
+					}
 					if err != nil {
 						resolutionErrors = append(resolutionErrors, fmt.Errorf("failed to resolve kind for group %s, version %s, resource %s: %w", group, version, resource, err))
 						continue
@@ -161,13 +164,13 @@ func resolveKinds(group, version, resource string, mapper meta.RESTMapper) ([]st
 func Validate(
 	policyData *engineapi.ValidatingAdmissionPolicyData,
 	resource unstructured.Unstructured,
-	gvk schema.GroupVersionKind,
 	gvr schema.GroupVersionResource,
 	namespaceSelectorMap map[string]map[string]string,
 	client dclient.Interface,
 	userInfo *authenticationv1.UserInfo,
 	isFake bool,
-	subresources ...string,
+	subresource string,
+	operation admission.Operation,
 ) (engineapi.EngineResponse, error) {
 	var (
 		resPath       = fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName())
@@ -177,6 +180,7 @@ func Validate(
 		namespaceName = resource.GetNamespace()
 	)
 
+	gvk := resource.GroupVersionKind()
 	if gvk.Kind == "Namespace" && gvk.Version == "v1" && gvk.Group == "" {
 		namespaceName = ""
 	}
@@ -189,12 +193,7 @@ func Validate(
 			},
 		}
 	}
-	subresource := ""
-	if len(subresources) > 0 {
-		subresource = subresources[0]
-	}
-	user := ResolveUser(userInfo)
-	a := admission.NewAttributesRecord(resource.DeepCopyObject(), nil, gvk, resource.GetNamespace(), resource.GetName(), gvr, subresource, admission.Create, nil, false, user)
+	a := newAdmissionAttributes(resource, gvr, subresource, operation, userInfo)
 
 	if len(bindings) == 0 {
 		return processVAPNoBindings(policy, resource, namespace, a, resPath)
@@ -417,7 +416,10 @@ func validateResource(
 		policy.Spec.FailurePolicy,
 		nil,
 	)
-	versionedAttr, _ := admission.NewVersionedAttributes(a, a.GetKind(), nil)
+	versionedAttr, err := admission.NewVersionedAttributes(a, a.GetKind(), nil)
+	if err != nil {
+		return engineResponse, err
+	}
 	validateResult := validator.Validate(context.TODO(), a.GetResource(), versionedAttr, parameterResource, namespace, celconfig.RuntimeCELCostBudget, nil)
 
 	// no validations are returned if match conditions aren't met

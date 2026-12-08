@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"testing"
 
+	"k8s.io/apiserver/pkg/admission"
+
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	kubeutils "github.com/kyverno/kyverno/pkg/utils/kube"
 	"gotest.tools/v3/assert"
@@ -26,9 +28,9 @@ func TestAdmissionPoliciesPreserveSubresource(t *testing.T) {
 	assert.NilError(t, json.Unmarshal([]byte(`{"metadata":{"name":"mutate-scale"},"spec":{`+constraints+`,"failurePolicy":"Fail","mutations":[{"patchType":"JSONPatch","jsonPatch":{"expression":"`+identity+` ? [JSONPatch{op: 'replace', path: '/spec/replicas', value: 2}] : []"}}]}}`), &mutating))
 	for _, subresource := range []string{"", "scale"} {
 		t.Run("subresource="+subresource, func(t *testing.T) {
-			validation, err := Validate(engineapi.NewValidatingAdmissionPolicyData(&validating), *resource, resource.GroupVersionKind(), gvr, nil, nil, nil, true, subresource)
+			validation, err := Validate(engineapi.NewValidatingAdmissionPolicyData(&validating), *resource, gvr, nil, nil, nil, true, subresource, admission.Create)
 			assert.NilError(t, err)
-			mutation, err := Mutate(engineapi.NewMutatingAdmissionPolicyData(&mutating), *resource, resource.GroupVersionKind(), gvr, nil, nil, nil, true, false, subresource)
+			mutation, err := Mutate(engineapi.NewMutatingAdmissionPolicyData(&mutating), *resource, gvr, nil, nil, nil, true, false, subresource, admission.Create)
 			assert.NilError(t, err)
 			if subresource == "" {
 				assert.Equal(t, len(validation.PolicyResponse.Rules), 0)

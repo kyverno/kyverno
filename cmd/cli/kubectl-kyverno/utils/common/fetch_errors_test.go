@@ -7,11 +7,16 @@ import (
 	"strings"
 	"testing"
 
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/apis/v1alpha1"
 	"github.com/kyverno/kyverno/pkg/cli/loader"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/discovery"
 	fakediscovery "k8s.io/client-go/discovery/fake"
 	clienttesting "k8s.io/client-go/testing"
 )
@@ -26,6 +31,25 @@ func (d failedResourceDiscovery) FindResources(group, version, kind, subresource
 	return nil, d.err
 }
 
+type failingResourceMapper struct {
+	meta.RESTMapper
+	err error
+}
+
+func (m failingResourceMapper) KindFor(gvr schema.GroupVersionResource) (schema.GroupVersionKind, error) {
+	if gvr.Resource == "unavailable" {
+		return schema.GroupVersionKind{}, m.err
+	}
+	return m.RESTMapper.KindFor(gvr)
+}
+
+type discoveryWithMapper struct {
+	dclient.IDiscovery
+	mapper meta.RESTMapper
+}
+
+func (d discoveryWithMapper) RESTMapper() meta.RESTMapper { return d.mapper }
+
 // TestGetFromClusterReturnsExtractionErrors prevents failed or partial discovery from becoming empty successful scans.
 func TestGetFromClusterReturnsExtractionErrors(t *testing.T) {
 	discoveryErr := errors.New("discovery unavailable")
@@ -36,9 +60,10 @@ func TestGetFromClusterReturnsExtractionErrors(t *testing.T) {
 					GroupVersion: "alpha.example.com/v1", APIResources: []metav1.APIResource{{Name: "widgets", Kind: "Widget", Namespaced: true}},
 				}}}}
 				var discovery dclient.IDiscovery = dclient.NewServerResourcesDiscovery(delegate)
-				constraints := makeMatchResources("alpha.example.com", "missing")
+				constraints := makeMatchResources("alpha.example.com", "unavailable")
+				discovery = discoveryWithMapper{IDiscovery: discovery, mapper: failingResourceMapper{RESTMapper: discovery.RESTMapper(), err: discoveryErr}}
 				if failure == "partial mapping" {
-					constraints.ResourceRules[0].Resources = []string{"widgets", "missing"}
+					constraints.ResourceRules[0].Resources = []string{"widgets", "unavailable"}
 				}
 				if failure == "discovery" {
 					discovery = failedResourceDiscovery{IDiscovery: discovery, err: discoveryErr}
@@ -57,7 +82,7 @@ func TestGetFromClusterReturnsExtractionErrors(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), "require-allowed") {
 					t.Fatalf("expected contextual extraction error, got resources %v, error %v", resources, err)
 				}
-				if failure == "discovery" && !errors.Is(err, discoveryErr) {
+				if !errors.Is(err, discoveryErr) {
 					t.Errorf("discovery error was lost: %v", err)
 				}
 				if len(resources) != 0 {
@@ -65,5 +90,75 @@ func TestGetFromClusterReturnsExtractionErrors(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestClusterResourceSelectionSkipsUnservedAlternatives covers absent group/resource combinations,
+// unserved versions, and absent subresources alongside served endpoints.
+func TestClusterResourceSelectionSkipsUnservedAlternatives(t *testing.T) {
+	delegate := &fakediscovery.FakeDiscovery{Fake: &clienttesting.Fake{Resources: []*metav1.APIResourceList{
+		{GroupVersion: "alpha.example.com/v1", APIResources: []metav1.APIResource{{Name: "widgets", Kind: "Widget"}}},
+		{GroupVersion: "beta.example.com/v1", APIResources: []metav1.APIResource{
+			{Name: "gadgets", Kind: "Gadget"}, {Name: "gadgets/status", Kind: "Gadget"},
+		}},
+	}}}
+	fetcher := &ResourceFetcher{Client: discoveryGroupCollisionClient{discovery: dclient.NewServerResourcesDiscovery(delegate)}}
+	constraints := makeMatchResources("alpha.example.com", "widgets")
+	rule := &constraints.ResourceRules[0]
+	rule.APIGroups = []string{"alpha.example.com", "beta.example.com"}
+	rule.APIVersions = []string{"v1", "v2"}
+	rule.Resources = []string{"widgets", "gadgets", "widgets/status", "gadgets/status"}
+	info := &resourceTypeInfo{gvkMap: map[schema.GroupVersionKind]bool{}, subresourceMap: map[subresourceKey]v1alpha1.Subresource{}}
+	if err := fetcher.getKindsFromPolicy(constraints, info); err != nil {
+		t.Fatal(err)
+	}
+	widget := schema.GroupVersionKind{Group: "alpha.example.com", Version: "v1", Kind: "Widget"}
+	gadget := schema.GroupVersionKind{Group: "beta.example.com", Version: "v1", Kind: "Gadget"}
+	status := subresourceKey{GroupVersionKind: gadget, parent: gadget.GroupVersion().WithResource("gadgets"), name: "status"}
+	if len(info.gvkMap) != 2 || !info.gvkMap[widget] || !info.gvkMap[gadget] || len(info.subresourceMap) != 1 || info.subresourceMap[status].Subresource.Name != "gadgets/status" {
+		t.Fatalf("unexpected endpoints: parents %v, subresources %v", info.gvkMap, info.subresourceMap)
+	}
+}
+
+type discoveryWithCachedClient struct {
+	dclient.IDiscovery
+	cached discovery.CachedDiscoveryInterface
+}
+
+func (d discoveryWithCachedClient) CachedDiscoveryInterface() discovery.CachedDiscoveryInterface {
+	return d.cached
+}
+
+type partialDiscoveryClient struct {
+	discovery.CachedDiscoveryInterface
+	err error
+}
+
+func (d partialDiscoveryClient) ServerGroupsAndResources() ([]*metav1.APIGroup, []*metav1.APIResourceList, error) {
+	groups, resources, _ := d.CachedDiscoveryInterface.ServerGroupsAndResources()
+	return groups, resources, d.err
+}
+
+// TestClusterResourceSelectionPropagatesSelectedDiscoveryFailure distinguishes
+// unavailable discovery from a resource the cluster genuinely does not serve.
+func TestClusterResourceSelectionPropagatesSelectedDiscoveryFailure(t *testing.T) {
+	gv := schema.GroupVersion{Group: "beta.example.com", Version: "v1"}
+	failure := errors.New("discovery request failed")
+	delegate := &fakediscovery.FakeDiscovery{Fake: &clienttesting.Fake{Resources: []*metav1.APIResourceList{
+		{GroupVersion: "alpha.example.com/v1", APIResources: []metav1.APIResource{{Name: "widgets", Kind: "Widget"}}},
+	}}}
+	disco := dclient.NewServerResourcesDiscovery(delegate)
+	fetcher := ResourceFetcher{Client: discoveryGroupCollisionClient{discovery: discoveryWithCachedClient{
+		IDiscovery: disco, cached: partialDiscoveryClient{
+			CachedDiscoveryInterface: disco.CachedDiscoveryInterface(),
+			err:                      &discovery.ErrGroupDiscoveryFailed{Groups: map[schema.GroupVersion]error{gv: failure}},
+		},
+	}}}
+	info := &resourceTypeInfo{gvkMap: map[schema.GroupVersionKind]bool{}}
+	if err := fetcher.getKindsFromPolicy(makeMatchResources(gv.Group, "widgets"), info); !errors.Is(err, failure) {
+		t.Fatalf("expected selected discovery failure, got %v", err)
+	}
+	if err := fetcher.getKindsFromPolicy(makeMatchResources("alpha.example.com", "widgets"), info); err != nil || len(info.gvkMap) != 1 {
+		t.Fatalf("expected one served kind despite unrelated discovery failure, got %v, %v", info.gvkMap, err)
 	}
 }

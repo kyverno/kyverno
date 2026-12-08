@@ -13,6 +13,7 @@ import (
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/apis/v1alpha1"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/log"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/resource"
+	"github.com/kyverno/kyverno/ext/wildcard"
 	"github.com/kyverno/kyverno/pkg/admissionpolicy"
 	"github.com/kyverno/kyverno/pkg/cli/loader"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
@@ -23,6 +24,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/discovery"
 )
 
 var errOpenResourceFile = errors.New("open resource file")
@@ -227,6 +229,27 @@ func (rf *ResourceFetcher) getKindsFromPolicy(
 	if matchResources == nil {
 		return nil
 	}
+	// The deferred REST mapper can discard partial discovery errors and report
+	// a missing kind instead. Check discovery for the policy's selected versions.
+	if disco := rf.Client.Discovery(); disco != nil && disco.CachedDiscoveryInterface() != nil {
+		if _, _, err := disco.CachedDiscoveryInterface().ServerGroupsAndResources(); err != nil {
+			failed, partial := discovery.GroupDiscoveryFailedErrorGroups(err)
+			if !partial {
+				return fmt.Errorf("discover API resources: %w", err)
+			}
+			for gv, cause := range failed {
+				for _, rule := range matchResources.ResourceRules {
+					for _, group := range rule.APIGroups {
+						for _, version := range rule.APIVersions {
+							if wildcard.Match(group, gv.Group) && wildcard.Match(version, gv.Version) {
+								return fmt.Errorf("discover API resources for %s: %w", gv, cause)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 	restMapper, err := utils.GetRESTMapper(rf.Client)
 	if err != nil {
 		return fmt.Errorf("get resource mapper: %w", err)
@@ -249,6 +272,9 @@ func (rf *ResourceFetcher) addToresourceTypeInfo(
 ) error {
 	group, version, kind, subresource := kubeutils.ParseKindSelector(kind)
 	resourceDefs, err := rf.Client.Discovery().FindResources(group, version, kind, subresource)
+	if errors.Is(err, dclient.ErrResourceNotFound) {
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("discover resource %s: %w", kind, err)
 	}

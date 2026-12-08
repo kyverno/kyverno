@@ -9,12 +9,14 @@ import (
 	"github.com/kyverno/kyverno/pkg/cel/matching"
 	"github.com/kyverno/kyverno/pkg/cel/policies/dpol/compiler"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apiserver/pkg/admission"
 )
 
 var (
@@ -445,4 +447,28 @@ func TestHandleError(t *testing.T) {
 	assert.Error(t, err)
 	assert.False(t, resp.Match)
 	assert.False(t, resp.PolicyMatched)
+}
+
+// TestHandleWithSubresourceAttributes matches the parent endpoint without a Scale REST mapping.
+func TestHandleWithSubresourceAttributes(t *testing.T) {
+	policy := dpol.DeepCopy()
+	policy.Spec.MatchConstraints.ResourceRules[0].Resources = []string{"deployments/scale"}
+	compiled, errs := compiler.NewCompiler().Compile(policy, nil)
+	require.Empty(t, errs)
+	pol := Policy{Policy: policy, CompiledPolicy: compiled}
+
+	scale := unstructured.Unstructured{}
+	scale.SetGroupVersionKind(schema.GroupVersionKind{Group: "autoscaling", Version: "v1", Kind: "Scale"})
+	scale.SetName("nginx")
+	scale.SetNamespace("default")
+	gvr := schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
+	attrs := admission.NewAttributesRecord(&scale, nil, scale.GroupVersionKind(), scale.GetNamespace(), scale.GetName(), gvr, "scale", admission.Create, nil, false, nil)
+	e := NewEngine(nsResolver, invalidMapper, &libs.FakeContextProvider{}, matcher)
+	got, err := e.HandleWithAttributes(t.Context(), pol, scale, attrs)
+	require.NoError(t, err)
+	assert.True(t, got.PolicyMatched)
+	assert.True(t, got.Match)
+
+	_, err = e.HandleWithAttributes(t.Context(), pol, scale, nil)
+	assert.True(t, meta.IsNoMatchError(err), "without attributes the mapper should be consulted: %v", err)
 }

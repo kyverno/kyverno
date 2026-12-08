@@ -10,6 +10,8 @@ subresources through `listResources` and merge the results without replacing
 ordinary resources. Subresource-only matches must not invoke the concurrent
 loader with an empty list of resource types. Propagate discovery and mapping errors
 from policy extraction; failed discovery must never become an empty successful scan.
+Unserved group/version/resource combinations and absent subresources are
+nonmatches. Keep scanning the served endpoints in the same policy.
 Each sequential list and get request has its own five-minute timeout. Release each
 request context immediately; there is no shared total deadline for a large scan.
 Propagate cancellation and deadline failures.

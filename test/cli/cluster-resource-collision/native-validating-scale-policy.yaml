@@ -1,0 +1,25 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: native-validating-scale
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [alpha.example.com]
+      apiVersions: [v1]
+      operations: [UPDATE]
+      resources: [widgets/scale]
+  matchConditions:
+  - name: scale-request
+    expression: >-
+      request.resource.group == 'alpha.example.com' &&
+      request.resource.resource == 'widgets' &&
+      request.subResource == 'scale' &&
+      request.kind.group == 'autoscaling' &&
+      request.kind.kind == 'Scale' &&
+      request.operation == 'UPDATE' &&
+      oldObject.spec.replicas == 1
+  validations:
+  - expression: object.spec.replicas > oldObject.spec.replicas
+    message: scale replicas must increase

@@ -29,6 +29,7 @@ type subresourceLoadingClient struct {
 	dynamicClient dynamic.Interface
 	failListKind  string
 	failGetName   string
+	requestError  error
 	checkContext  func(context.Context)
 }
 
@@ -46,6 +47,9 @@ func (c subresourceLoadingClient) ListResource(ctx context.Context, apiVersion, 
 		return nil, err
 	}
 	if kind == c.failListKind {
+		if c.requestError != nil {
+			return nil, c.requestError
+		}
 		return nil, errors.New("parent list failed")
 	}
 	return c.groupCollisionClient.ListResource(ctx, apiVersion, kind, namespace, selector)
@@ -60,6 +64,9 @@ func (c subresourceLoadingClient) GetResource(ctx context.Context, apiVersion, k
 		return nil, err
 	}
 	if strings.Join(subresources, "/") == c.failGetName {
+		if c.requestError != nil {
+			return nil, c.requestError
+		}
 		return nil, errors.New("subresource get failed")
 	}
 	return c.groupCollisionClient.GetResource(ctx, apiVersion, kind, namespace, name, subresources...)
@@ -293,5 +300,41 @@ func TestListResourcesUsesIndependentRequestDeadlines(t *testing.T) {
 	}
 	if !errors.Is(previous.Err(), context.Canceled) {
 		t.Error("last request context was not released")
+	}
+}
+
+// TestListResourcesPropagatesRequestTimeouts checks all three sequential request paths.
+func TestListResourcesPropagatesRequestTimeouts(t *testing.T) {
+	gv := schema.GroupVersion{Group: "alpha.example.com", Version: "v1"}
+	ordinary, parent := gv.WithKind("Gadget"), gv.WithKind("Widget")
+	for _, tc := range []struct{ name, failList, failGet string }{
+		{name: "ordinary list", failList: ordinary.Kind},
+		{name: "parent list", failList: parent.Kind},
+		{name: "subresource get", failGet: "status"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &resourceTypeInfo{
+				gvkMap: map[schema.GroupVersionKind]bool{ordinary: true},
+				subresourceMap: map[subresourceKey]v1alpha1.Subresource{
+					{GroupVersionKind: parent, parent: gv.WithResource("widgets"), name: "status"}: {
+						ParentResource: metav1.APIResource{Group: gv.Group, Version: gv.Version, Kind: parent.Kind, Name: "widgets"},
+						Subresource:    metav1.APIResource{Name: "widgets/status", Kind: parent.Kind},
+					},
+				},
+			}
+			for _, requestErr := range []error{fmt.Errorf("request timed out: %w", context.DeadlineExceeded), errors.New("API request failed")} {
+				fetcher := &ResourceFetcher{Client: subresourceLoadingClient{
+					failListKind: tc.failList, failGetName: tc.failGet, requestError: requestErr,
+				}}
+				result, err := fetcher.listResources(t.Context(), info)
+				if errors.Is(requestErr, context.DeadlineExceeded) {
+					if !errors.Is(err, requestErr) || len(result) != 0 {
+						t.Fatalf("expected deadline error with no partial results, got %v, %v", err, result)
+					}
+				} else if err != nil || len(result) != 1 {
+					t.Fatalf("expected one surviving endpoint, got %v, %v", err, result)
+				}
+			}
+		})
 	}
 }

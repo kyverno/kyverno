@@ -180,8 +180,12 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 		}
 		return restMapper.RESTMapping(gvk.GroupKind(), gvk.Version)
 	}
+	nativeOperation := admission.Operation(p.resolveOperation())
+	if nativeOperation == "" {
+		nativeOperation = admission.Create
+	}
 	// Mutate Admission Policies
-	if len(p.MutatingAdmissionPolicies) != 0 {
+	if len(p.MutatingAdmissionPolicies) != 0 && nativeOperation != admission.Delete {
 		mapping, err := resourceMapping()
 		if err != nil {
 			return nil, fmt.Errorf("failed to map gvk to gvr %s: %w", gvk, err)
@@ -201,7 +205,7 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 				for _, param := range p.ParameterResources {
 					data.AddParam(param)
 				}
-				mutateResponse, err := admissionpolicy.Mutate(data, resource, gvk, gvr, p.NamespaceSelectorMap, p.Client, &user, !p.Cluster, false, subresource)
+				mutateResponse, err := admissionpolicy.Mutate(data, resource, gvr, p.NamespaceSelectorMap, p.Client, &user, !p.Cluster, false, subresource, nativeOperation)
 				if err != nil {
 					log.Log.Error(err, "failed to apply MAP", "policy", mapPolicy.Name)
 					continue
@@ -484,7 +488,7 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 			for _, param := range p.ParameterResources {
 				policyData.AddParam(param)
 			}
-			validateResponse, _ := admissionpolicy.Validate(policyData, resource, gvk, gvr, p.NamespaceSelectorMap, p.Client, &user, !p.Cluster, subresource)
+			validateResponse, _ := admissionpolicy.Validate(policyData, resource, gvr, p.NamespaceSelectorMap, p.Client, &user, !p.Cluster, subresource, nativeOperation)
 			vapResponses = append(vapResponses, validateResponse)
 			p.Rc.addValidatingAdmissionResponse(validateResponse)
 		}
