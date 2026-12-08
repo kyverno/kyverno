@@ -5,6 +5,7 @@ import (
 	"maps"
 	"slices"
 
+	policieskyvernoio "github.com/kyverno/api/api/policies.kyverno.io"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/cel/autogen"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -44,12 +45,17 @@ func Autogen(policy policiesv1beta1.ImageValidatingPolicyLike) (map[string]polic
 }
 
 func autogenIvPols(spec policiesv1beta1.ImageValidatingPolicySpec, configs sets.Set[string]) (map[string]policiesv1beta1.ImageValidatingPolicyAutogen, error) {
+	// The rewrite cannot follow an aliased object to the pod template. Extraction mode evaluates
+	// the policy as written against the workload's pod template instead.
+	aliased := Aliased(spec)
 	mapping := map[string][]policiesv1beta1.Target{}
 	for config := range configs {
 		if config := autogen.ResolveConfig(config); config != nil {
-			targets := mapping[config.ReplacementsRef]
-			targets = append(targets, config.Target)
-			mapping[config.ReplacementsRef] = targets
+			ref := config.ReplacementsRef
+			if aliased {
+				ref = ExtractionReplacementsRef
+			}
+			mapping[ref] = append(mapping[ref], config.Target)
 		}
 	}
 	rules := map[string]policiesv1beta1.ImageValidatingPolicyAutogen{}
@@ -138,4 +144,69 @@ func autogenIvPols(spec policiesv1beta1.ImageValidatingPolicySpec, configs sets.
 		}
 	}
 	return rules, nil
+}
+
+// Aliased reports whether spec reads object in a way that makes autogen use extraction mode for
+// every controller, including the built-in ones it would otherwise rewrite. A JSON payload has no
+// admission request to extract from, so JSON mode policies keep the rewrite.
+func Aliased(spec policiesv1beta1.ImageValidatingPolicySpec) bool {
+	if spec.EvaluationMode() == policieskyvernoio.EvaluationModeJSON {
+		return false
+	}
+	return slices.ContainsFunc(expressions(spec), autogen.ReadsAliasedObject)
+}
+
+// expressions returns the CEL expressions of spec that autogen rewrites.
+func expressions(spec policiesv1beta1.ImageValidatingPolicySpec) []string {
+	var out []string
+	for _, c := range spec.MatchConditions {
+		out = append(out, c.Expression)
+	}
+	for _, v := range spec.Variables {
+		out = append(out, v.Expression)
+	}
+	for _, v := range spec.Validations {
+		out = append(out, v.Expression, v.MessageExpression)
+	}
+	for _, a := range spec.AuditAnnotations {
+		out = append(out, a.ValueExpression)
+	}
+	for _, m := range spec.MatchImageReferences {
+		out = append(out, m.Expression)
+	}
+	for _, e := range spec.ImageExtractors {
+		out = append(out, e.Expression)
+	}
+	for _, a := range spec.Attestors {
+		if cosign := a.Cosign; cosign != nil {
+			if cosign.Key != nil {
+				out = append(out, cosign.Key.Expression)
+			}
+			if cosign.Keyless != nil {
+				for _, id := range cosign.Keyless.Identities {
+					out = append(out, id.SubjectExpression)
+				}
+			}
+			if cosign.Certificate != nil {
+				if cosign.Certificate.Certificate != nil {
+					out = append(out, cosign.Certificate.Certificate.Expression)
+				}
+				if cosign.Certificate.CertificateChain != nil {
+					out = append(out, cosign.Certificate.CertificateChain.Expression)
+				}
+			}
+			if cosign.TrustedRoot != nil {
+				out = append(out, cosign.TrustedRoot.Expression)
+			}
+		}
+		if notary := a.Notary; notary != nil {
+			if notary.Certs != nil {
+				out = append(out, notary.Certs.Expression)
+			}
+			if notary.TSACerts != nil {
+				out = append(out, notary.TSACerts.Expression)
+			}
+		}
+	}
+	return out
 }

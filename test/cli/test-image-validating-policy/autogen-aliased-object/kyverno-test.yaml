@@ -1,0 +1,29 @@
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: autogen-aliased-object
+policies:
+- policy.yaml
+resources:
+- resources.yaml
+results:
+- isImageValidatingPolicy: true
+  kind: Pod
+  policy: require-trusted-registry-aliased
+  resources: [bad-pod]
+  result: fail
+- isImageValidatingPolicy: true
+  kind: Deployment
+  policy: require-trusted-registry-aliased
+  resources: [bad-deployment]
+  result: fail
+- isImageValidatingPolicy: true
+  kind: CronJob
+  policy: require-trusted-registry-aliased
+  resources: [bad-cronjob]
+  result: fail
+- isImageValidatingPolicy: true
+  kind: Deployment
+  policy: require-trusted-registry-aliased
+  resources: [good-deployment]
+  result: pass
