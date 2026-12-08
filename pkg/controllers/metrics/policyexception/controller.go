@@ -2,7 +2,6 @@ package policyexception
 
 import (
 	"context"
-	"fmt"
 	"slices"
 	"time"
 
@@ -26,7 +25,7 @@ type controller struct {
 // NewController registers a scrape-time callback; call it before the informers start.
 // It skips registration when the PolicyException API is not discoverable, so an
 // absent CRD never leaves an informer that blocks the cache sync.
-func NewController(discoveryClient discovery.ServerResourcesInterface, informer policiesv1beta1informers.PolicyExceptionInformer, checkNamespace func(string) bool) {
+func NewController(discoveryClient discovery.ServerResourcesInterfaceWithContext, informer policiesv1beta1informers.PolicyExceptionInformer, checkNamespace func(string) bool) {
 	if !hasPolicyExceptions(discoveryClient, discoveryTimeout) {
 		return
 	}
@@ -45,26 +44,12 @@ func NewController(discoveryClient discovery.ServerResourcesInterface, informer 
 // discoveryTimeout bounds the startup discovery call so a silent API server cannot hang startup.
 const discoveryTimeout = 10 * time.Second
 
-func hasPolicyExceptions(client discovery.ServerResourcesInterface, timeout time.Duration) bool {
+func hasPolicyExceptions(client discovery.ServerResourcesInterfaceWithContext, timeout time.Duration) bool {
 	gv := policiesv1beta1.SchemeGroupVersion.String()
-	type result struct {
-		resources *metav1.APIResourceList
-		err       error
-	}
-	// Buffered so the call can finish after the timeout without leaking the goroutine.
-	ch := make(chan result, 1)
-	go func() {
-		r, err := client.ServerResourcesForGroupVersion(gv)
-		ch <- result{r, err}
-	}()
-	var resources *metav1.APIResourceList
-	var err error
-	select {
-	case res := <-ch:
-		resources, err = res.resources, res.err
-	case <-time.After(timeout):
-		err = fmt.Errorf("discovery timed out after %s", timeout)
-	}
+	// The deadline cancels the in-flight request, so a hung transport is not leaked.
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	resources, err := client.ServerResourcesForGroupVersionWithContext(ctx, gv)
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
 			logger.Error(err, "failed to discover PolicyException API, skipping metrics", "groupVersion", gv)

@@ -127,20 +127,23 @@ func TestHasPolicyExceptions(t *testing.T) {
 }
 
 type blockingDiscovery struct {
-	discovery.ServerResourcesInterface
-	release chan struct{}
+	discovery.ServerResourcesInterfaceWithContext
+	cancelled chan struct{}
 }
 
-func (b *blockingDiscovery) ServerResourcesForGroupVersion(string) (*metav1.APIResourceList, error) {
-	<-b.release
-	return nil, nil
+func (b *blockingDiscovery) ServerResourcesForGroupVersionWithContext(ctx context.Context, _ string) (*metav1.APIResourceList, error) {
+	<-ctx.Done()
+	close(b.cancelled)
+	return nil, ctx.Err()
 }
 
 func TestHasPolicyExceptions_Timeout(t *testing.T) {
 	t.Parallel()
-	b := &blockingDiscovery{release: make(chan struct{})}
-	defer close(b.release)
-	start := time.Now()
+	b := &blockingDiscovery{cancelled: make(chan struct{})}
 	assert.False(t, hasPolicyExceptions(b, 50*time.Millisecond))
-	assert.Less(t, time.Since(start), 5*time.Second)
+	select {
+	case <-b.cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("discovery request was not cancelled")
+	}
 }
