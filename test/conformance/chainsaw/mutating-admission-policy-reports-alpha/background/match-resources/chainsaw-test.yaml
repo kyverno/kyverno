@@ -1,0 +1,27 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: alpha-background-match-resources
+spec:
+  concurrent: false
+  steps:
+  - name: create resources before native admission policies
+    try:
+    - create:
+        file: namespaces.yaml
+    - create:
+        file: resources.yaml
+  - name: create alpha policy and binding with independent selectors
+    try:
+    - create:
+        file: policy.yaml
+  - name: verify background reports respect policy and binding selectors
+    try:
+    # Each excluded resource must have a control-policy background result. This
+    # proves it was scanned before checking that the scoped policy is absent.
+    - assert:
+        file: reports-assert.yaml
+        timeout: 3m
+    - assert:
+        file: resources.yaml

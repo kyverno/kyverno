@@ -308,6 +308,10 @@ func (s *scanner) ScanResource(
 		}
 	}
 
+	namespaceSelectorMap := map[string]map[string]string{}
+	if ns != nil {
+		namespaceSelectorMap[ns.Name] = ns.Labels
+	}
 	for i, policy := range maps {
 		if policyData := policy.AsMutatingAdmissionPolicy(); policyData != nil {
 			for _, binding := range mapBindings {
@@ -315,7 +319,7 @@ func (s *scanner) ScanResource(
 					policyData.AddBinding(binding)
 				}
 			}
-			res, err := admissionpolicy.Mutate(policyData, resource, resource.GroupVersionKind(), gvr, map[string]map[string]string{}, s.client, &authenticationv1.UserInfo{}, false, true)
+			res, err := admissionpolicy.Mutate(policyData, resource, resource.GroupVersionKind(), gvr, namespaceSelectorMap, s.client, &authenticationv1.UserInfo{}, false, true)
 			results[&maps[i]] = ScanResult{&res, err}
 		}
 	}

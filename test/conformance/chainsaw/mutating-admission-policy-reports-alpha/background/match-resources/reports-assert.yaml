@@ -1,0 +1,118 @@
+apiVersion: wgpolicyk8s.io/v1alpha2
+kind: PolicyReport
+metadata:
+  namespace: alpha-report-matched
+scope:
+  apiVersion: v1
+  kind: ConfigMap
+  name: matching
+  namespace: alpha-report-matched
+results:
+- policy: alpha-match-resources
+  rule: alpha-match-resources
+  result: fail
+  message: mutation is not applied
+  source: MutatingAdmissionPolicy
+  properties:
+    mapBinding: alpha-match-resources
+    process: background scan
+- policy: alpha-match-resources-unbound
+  rule: alpha-match-resources-unbound
+  result: fail
+  message: mutation is not applied
+  source: MutatingAdmissionPolicy
+  properties:
+    process: background scan
+- policy: alpha-match-resources-control
+  result: pass
+  properties:
+    mapBinding: alpha-match-resources-control
+    process: background scan
+(length(results[?policy == 'alpha-match-resources'])): 1
+(length(results[?policy == 'alpha-match-resources-unbound'])): 1
+---
+apiVersion: wgpolicyk8s.io/v1alpha2
+kind: PolicyReport
+metadata:
+  namespace: alpha-report-matched
+scope:
+  apiVersion: v1
+  kind: ConfigMap
+  name: policy-object-excluded
+  namespace: alpha-report-matched
+results:
+- policy: alpha-match-resources-control
+  result: pass
+  properties:
+    mapBinding: alpha-match-resources-control
+    process: background scan
+(length(results[?policy == 'alpha-match-resources'])): 0
+(length(results[?policy == 'alpha-match-resources-unbound'])): 0
+---
+apiVersion: wgpolicyk8s.io/v1alpha2
+kind: PolicyReport
+metadata:
+  namespace: alpha-report-matched
+scope:
+  apiVersion: v1
+  kind: ConfigMap
+  name: binding-object-excluded
+  namespace: alpha-report-matched
+results:
+- policy: alpha-match-resources-unbound
+  rule: alpha-match-resources-unbound
+  result: fail
+  message: mutation is not applied
+  source: MutatingAdmissionPolicy
+  properties:
+    process: background scan
+- policy: alpha-match-resources-control
+  result: pass
+  properties:
+    mapBinding: alpha-match-resources-control
+    process: background scan
+(length(results[?policy == 'alpha-match-resources'])): 0
+(length(results[?policy == 'alpha-match-resources-unbound'])): 1
+---
+apiVersion: wgpolicyk8s.io/v1alpha2
+kind: PolicyReport
+metadata:
+  namespace: alpha-report-policy-excluded
+scope:
+  apiVersion: v1
+  kind: ConfigMap
+  name: matching
+  namespace: alpha-report-policy-excluded
+results:
+- policy: alpha-match-resources-control
+  result: pass
+  properties:
+    mapBinding: alpha-match-resources-control
+    process: background scan
+(length(results[?policy == 'alpha-match-resources'])): 0
+(length(results[?policy == 'alpha-match-resources-unbound'])): 0
+---
+apiVersion: wgpolicyk8s.io/v1alpha2
+kind: PolicyReport
+metadata:
+  namespace: alpha-report-binding-excluded
+scope:
+  apiVersion: v1
+  kind: ConfigMap
+  name: matching
+  namespace: alpha-report-binding-excluded
+results:
+- policy: alpha-match-resources-unbound
+  rule: alpha-match-resources-unbound
+  result: fail
+  message: mutation is not applied
+  source: MutatingAdmissionPolicy
+  properties:
+    process: background scan
+- policy: alpha-match-resources-control
+  result: pass
+  properties:
+    mapBinding: alpha-match-resources-control
+    process: background scan
+(length(results[?policy == 'alpha-match-resources'])): 0
+(length(results[?policy == 'alpha-match-resources-unbound'])): 1
