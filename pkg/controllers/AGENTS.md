@@ -16,7 +16,7 @@ controller in this package. This is not a universal pattern, though — several 
 fire-and-forget event logger wired directly to informer callbacks. #17710 PR 4 deleted its last caller
 (`cmd/cleanup-controller/main.go`'s CleanupPolicy/ClusterCleanupPolicy change logging); nothing in the tree
 constructs it any more, so treat it as dead code pending removal, not a live pattern to copy.
-`pkg/controllers/metrics/updaterequest` is the same shape: a callback-only constructor
+`pkg/controllers/metrics/updaterequest` and `pkg/controllers/metrics/policyexception` are the same shape: a callback-only constructor
 subscribed to an OTel scrape callback and backed by an informer lister, with no `Controller.Run`, no queue, and
 no `controllerutils.Run` call. `pkg/controllers/metrics/legacypolicy` is a third shape, not either of the above:
 it does implement `Controller.Run`, wired through `internal.NewController` like a queue-backed controller, but
@@ -39,6 +39,7 @@ leader-elected = created before/outside that block, so it runs on every replica.
 | `globalcontext` | `GlobalContextEntry`/`ClusterGlobalContextEntry` → in-memory cache store for CEL/JMESPath external lookups | **No** — created/run before/outside the leader-election block in all four binaries that use it (`kyverno`, background, cleanup, reports controllers; in `cmd/kyverno/main.go` it's explicitly under the "start non leader controllers" comment) |
 | `metrics/legacypolicy` | Reports the `kyverno_legacy_policies_total` gauge at scrape time, from counts refreshed every 30s via metadata-only `list` calls for the legacy kinds the admission and cleanup controllers each cover | **No** — created/run before/outside the leader-election block, same as `globalcontext` above |
 | `metrics/updaterequest` | Updates `UpdateRequest` count/status metrics from an informer lister, read at scrape time | No (scrape-time callback, no queue) |
+| `metrics/policyexception` | Reports `kyverno_policy_exception_info` and `kyverno_policy_exception_expires_at` from the `policies.kyverno.io` PolicyException informer lister at scrape time; built only when `--enablePolicyException` is on and metrics export is enabled | No (scrape-time callback, no queue) |
 | `policystatus` | Aggregates and writes `.status` for CEL policy kinds | Yes |
 | `report/aggregate` | Aggregates intermediary Admission/BackgroundScan reports into final `PolicyReport`/`ClusterPolicyReport`, dropping results whose policy no longer exists and every legacy `source: kyverno` result; uses two separate queues (front/back) and, while legacy `ClusterPolicy`/`Policy` are still present, runs a one-time startup sweep over every existing report | Yes |
 | `report/background` | Periodic background policy scans producing `BackgroundScanReport`/`ClusterBackgroundScanReport` | Yes |
