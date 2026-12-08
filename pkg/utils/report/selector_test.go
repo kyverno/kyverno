@@ -107,3 +107,38 @@ func Test_SelectorPolicyNotEquals_does_not_match(t *testing.T) {
 	assert.NoError(t, err)
 	assert.False(t, selector.Matches(labels.Set{PolicyLabel(policy): "42"}))
 }
+
+func Test_SelectorResourceUidEquals_invalid_uid(t *testing.T) {
+	t.Parallel()
+
+	_, err := SelectorResourceUidEquals(types.UID("invalid uid!"))
+
+	assert.Error(t, err)
+}
+
+func Test_SelectorPolicyDoesNotExist_invalid_policy_name(t *testing.T) {
+	t.Parallel()
+	policy := newTestPolicy("invalid name!", "1")
+
+	_, err := SelectorPolicyDoesNotExist(policy)
+
+	assert.Error(t, err)
+}
+
+func Test_SelectorPolicyExists_invalid_policy_name(t *testing.T) {
+	t.Parallel()
+	policy := newTestPolicy("invalid name!", "1")
+
+	_, err := SelectorPolicyExists(policy)
+
+	assert.Error(t, err)
+}
+
+func Test_SelectorPolicyNotEquals_invalid_resource_version(t *testing.T) {
+	t.Parallel()
+	policy := newTestPolicy("require-labels", "invalid rv!")
+
+	_, err := SelectorPolicyNotEquals(policy)
+
+	assert.Error(t, err)
+}
