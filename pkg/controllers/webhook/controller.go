@@ -8,8 +8,10 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/api/kyverno"
 	"github.com/kyverno/kyverno/ext/wildcard"
+	celpolicies "github.com/kyverno/kyverno/pkg/cel/policies"
 	"github.com/kyverno/kyverno/pkg/client/clientset/versioned"
 	policiesv1beta1informers "github.com/kyverno/kyverno/pkg/client/informers/externalversions/policies.kyverno.io/v1beta1"
 	policiesv1beta1listers "github.com/kyverno/kyverno/pkg/client/listers/policies.kyverno.io/v1beta1"
@@ -317,35 +319,57 @@ func NewController(
 	return &c
 }
 
-func (c *controller) handlePolicyCreate(obj interface{}) {
+// kyvernoMatchConditions returns the match conditions of a policy that Kyverno owns. Policies owned by
+// another controller, such as Kyverno Authz, never reach Kyverno's webhooks, so their expressions must not
+// be marked as preexisting in the expression cache.
+func kyvernoMatchConditions(obj interface{}) []admissionregistrationv1.MatchCondition {
+	switch policy := obj.(type) {
+	case *policiesv1beta1.ValidatingPolicy:
+		if !celpolicies.IsKyvernoOwned(policy.Spec) {
+			return nil
+		}
+	case *policiesv1beta1.NamespacedValidatingPolicy:
+		if !celpolicies.IsKyvernoOwned(policy.Spec) {
+			return nil
+		}
+	case *policiesv1beta1.ImageValidatingPolicy:
+		if !celpolicies.IsKyvernoOwned(policy.Spec) {
+			return nil
+		}
+	case *policiesv1beta1.NamespacedImageValidatingPolicy:
+		if !celpolicies.IsKyvernoOwned(policy.Spec) {
+			return nil
+		}
+	case *policiesv1beta1.MutatingPolicy:
+		if !celpolicies.IsKyvernoOwned(policy.Spec) {
+			return nil
+		}
+	case *policiesv1beta1.NamespacedMutatingPolicy:
+		if !celpolicies.IsKyvernoOwned(policy.Spec) {
+			return nil
+		}
+	}
 	if policy, ok := obj.(interface {
 		GetMatchConditions() []admissionregistrationv1.MatchCondition
 	}); ok {
-		c.celExpressionCache.AddPolicyExpressions(policy.GetMatchConditions())
+		return policy.GetMatchConditions()
 	}
+	return nil
+}
+
+func (c *controller) handlePolicyCreate(obj interface{}) {
+	c.celExpressionCache.AddPolicyExpressions(kyvernoMatchConditions(obj))
 	c.enqueueResourceWebhooks(0)
 }
 
 func (c *controller) handlePolicyUpdate(oldObj, newObj interface{}) {
-	if oldPolicy, ok := oldObj.(interface {
-		GetMatchConditions() []admissionregistrationv1.MatchCondition
-	}); ok {
-		c.celExpressionCache.RemovePolicyExpressions(oldPolicy.GetMatchConditions())
-	}
-	if newPolicy, ok := newObj.(interface {
-		GetMatchConditions() []admissionregistrationv1.MatchCondition
-	}); ok {
-		c.celExpressionCache.AddPolicyExpressions(newPolicy.GetMatchConditions())
-	}
+	c.celExpressionCache.RemovePolicyExpressions(kyvernoMatchConditions(oldObj))
+	c.celExpressionCache.AddPolicyExpressions(kyvernoMatchConditions(newObj))
 	c.enqueueResourceWebhooks(0)
 }
 
 func (c *controller) handlePolicyDelete(obj interface{}) {
-	if policy, ok := obj.(interface {
-		GetMatchConditions() []admissionregistrationv1.MatchCondition
-	}); ok {
-		c.celExpressionCache.RemovePolicyExpressions(policy.GetMatchConditions())
-	}
+	c.celExpressionCache.RemovePolicyExpressions(kyvernoMatchConditions(obj))
 	c.enqueueResourceWebhooks(0)
 }
 
@@ -472,20 +496,44 @@ func (c *controller) recordPolicyState(policies ...engineapi.GenericPolicy) {
 	}
 }
 
+// reconcileResourceValidatingWebhookConfiguration records the policies the configuration
+// covers only after the API server has stored it. The policy status controller turns a
+// recorded policy into WebhookConfigured=True, so recording earlier would report a policy
+// as ready before its webhook exists, or even when the write fails.
 func (c *controller) reconcileResourceValidatingWebhookConfiguration(ctx context.Context) error {
-	if c.autoUpdateWebhooks {
-		return c.reconcileValidatingWebhookConfiguration(ctx, c.autoUpdateWebhooks, c.buildResourceValidatingWebhookConfiguration)
-	} else {
+	if !c.autoUpdateWebhooks {
 		return c.reconcileValidatingWebhookConfiguration(ctx, c.autoUpdateWebhooks, c.buildDefaultResourceValidatingWebhookConfiguration)
 	}
+	var policies []engineapi.GenericPolicy
+	build := func(ctx context.Context, cfg config.Configuration, caBundle []byte) (*admissionregistrationv1.ValidatingWebhookConfiguration, error) {
+		webhookConfig, built, err := c.buildResourceValidatingWebhookConfigurationWithPolicies(ctx, cfg, caBundle)
+		policies = built
+		return webhookConfig, err
+	}
+	if err := c.reconcileValidatingWebhookConfiguration(ctx, c.autoUpdateWebhooks, build); err != nil {
+		return err
+	}
+	c.recordPolicyState(policies...)
+	return nil
 }
 
+// reconcileResourceMutatingWebhookConfiguration records policies after the write, for the
+// same reason as reconcileResourceValidatingWebhookConfiguration.
 func (c *controller) reconcileResourceMutatingWebhookConfiguration(ctx context.Context) error {
-	if c.autoUpdateWebhooks {
-		return c.reconcileMutatingWebhookConfiguration(ctx, c.autoUpdateWebhooks, c.buildResourceMutatingWebhookConfiguration)
-	} else {
+	if !c.autoUpdateWebhooks {
 		return c.reconcileMutatingWebhookConfiguration(ctx, c.autoUpdateWebhooks, c.buildDefaultResourceMutatingWebhookConfiguration)
 	}
+	var policies []engineapi.GenericPolicy
+	build := func(ctx context.Context, cfg config.Configuration, caBundle []byte) (*admissionregistrationv1.MutatingWebhookConfiguration, error) {
+		webhookConfig, built, err := c.buildResourceMutatingWebhookConfigurationWithPolicies(ctx, cfg, caBundle)
+		policies = built
+		return webhookConfig, err
+	}
+	if err := c.reconcileMutatingWebhookConfiguration(ctx, c.autoUpdateWebhooks, build); err != nil {
+		return err
+	}
+	c.recordPolicyState(policies...)
+	return nil
 }
 
 func (c *controller) reconcilePolicyValidatingWebhookConfiguration(ctx context.Context) error {
@@ -500,6 +548,8 @@ func (c *controller) reconcileVerifyMutatingWebhookConfiguration(ctx context.Con
 	return c.reconcileMutatingWebhookConfiguration(ctx, true, c.buildVerifyMutatingWebhookConfiguration)
 }
 
+// reconcileValidatingWebhookConfiguration creates or updates a validating
+// configuration only when its desired content differs from the stored copy.
 func (c *controller) reconcileValidatingWebhookConfiguration(ctx context.Context, autoUpdateWebhooks bool, build func(context.Context, config.Configuration, []byte) (*admissionregistrationv1.ValidatingWebhookConfiguration, error)) error {
 	caData, err := tls.ReadRootCASecret(c.caSecretName, config.KyvernoNamespace(), c.secretLister.Secrets(config.KyvernoNamespace()))
 	if err != nil {
@@ -508,6 +558,11 @@ func (c *controller) reconcileValidatingWebhookConfiguration(ctx context.Context
 	desired, err := build(ctx, c.configuration, caData)
 	if err != nil {
 		return err
+	}
+	defaultValidatingWebhooks(desired.Webhooks)
+	if len(desired.Webhooks) == 0 {
+		// the API server omits an empty list, so the stored configuration holds nil
+		desired.Webhooks = nil
 	}
 	observed, err := c.vwcLister.Get(desired.Name)
 	if err != nil {
@@ -519,10 +574,12 @@ func (c *controller) reconcileValidatingWebhookConfiguration(ctx context.Context
 	}
 	if !autoUpdateWebhooks {
 		if desired.Name == config.ValidatingWebhookConfigurationName {
+			protection := []admissionregistrationv1.ValidatingWebhook{c.buildGenerationLabelProtectionWebhook(ctx, caData)}
+			defaultValidatingWebhooks(protection)
 			_, err := controllerutils.Update(ctx, observed, c.vwcClient, func(w *admissionregistrationv1.ValidatingWebhookConfiguration) error {
 				w.Webhooks = pruneLegacyWebhooks(w.Webhooks, config.ValidatingWebhookServicePath)
 				if toggle.FromContext(ctx).ProtectGenerationLabels() {
-					setGenerationLabelProtectionWebhook(w, c.buildGenerationLabelProtectionWebhook(ctx, caData))
+					setGenerationLabelProtectionWebhook(w, protection[0])
 				} else {
 					w.Webhooks = removeGenerationLabelProtectionWebhook(w.Webhooks)
 				}
@@ -542,6 +599,8 @@ func (c *controller) reconcileValidatingWebhookConfiguration(ctx context.Context
 	return err
 }
 
+// reconcileMutatingWebhookConfiguration creates or updates a mutating
+// configuration only when its desired content differs from the stored copy.
 func (c *controller) reconcileMutatingWebhookConfiguration(ctx context.Context, autoUpdateWebhooks bool, build func(context.Context, config.Configuration, []byte) (*admissionregistrationv1.MutatingWebhookConfiguration, error)) error {
 	caData, err := tls.ReadRootCASecret(c.caSecretName, config.KyvernoNamespace(), c.secretLister.Secrets(config.KyvernoNamespace()))
 	if err != nil {
@@ -550,6 +609,11 @@ func (c *controller) reconcileMutatingWebhookConfiguration(ctx context.Context, 
 	desired, err := build(ctx, c.configuration, caData)
 	if err != nil {
 		return err
+	}
+	defaultMutatingWebhooks(desired.Webhooks)
+	if len(desired.Webhooks) == 0 {
+		// the API server omits an empty list, so the stored configuration holds nil
+		desired.Webhooks = nil
 	}
 	observed, err := c.mwcLister.Get(desired.Name)
 	if err != nil {
@@ -802,6 +866,9 @@ func (c *controller) buildPolicyValidatingWebhookConfiguration(_ context.Context
 					Rule:       deprecations.LegacyPolicyStatusRule,
 					Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Update},
 				}},
+				// policies owned by another controller, such as Kyverno Authz, must not be
+				// validated, or blocked, by Kyverno
+				MatchConditions:         []admissionregistrationv1.MatchCondition{celpolicies.PolicyEvaluationModeMatchCondition()},
 				FailurePolicy:           &fail,
 				TimeoutSeconds:          &c.defaultTimeout,
 				SideEffects:             &none,
@@ -825,14 +892,18 @@ func (c *controller) buildDefaultResourceMutatingWebhookConfiguration(_ context.
 		nil
 }
 
-func (c *controller) buildResourceMutatingWebhookConfiguration(ctx context.Context, cfg config.Configuration, caBundle []byte) (*admissionregistrationv1.MutatingWebhookConfiguration, error) {
+// buildResourceMutatingWebhookConfigurationWithPolicies builds the resource mutating
+// configuration and returns the policies it covers, so the caller can record them once
+// the configuration is stored.
+func (c *controller) buildResourceMutatingWebhookConfigurationWithPolicies(_ context.Context, cfg config.Configuration, caBundle []byte) (*admissionregistrationv1.MutatingWebhookConfiguration, []engineapi.GenericPolicy, error) {
 	result := &admissionregistrationv1.MutatingWebhookConfiguration{
 		ObjectMeta: objectMeta(config.MutatingWebhookConfigurationName, cfg.GetWebhookAnnotations(), cfg.GetWebhookLabels(), c.buildOwner()...),
 		Webhooks:   []admissionregistrationv1.MutatingWebhook{},
 	}
 
 	var errs []error
-	if err := c.buildForJSONPoliciesMutation(cfg, caBundle, result); err != nil {
+	policies, err := c.buildForJSONPoliciesMutation(cfg, caBundle, result)
+	if err != nil {
 		errs = append(errs, fmt.Errorf("failed to build webhook rules for imageverificationpolicies: %v", err))
 	}
 
@@ -842,17 +913,17 @@ func (c *controller) buildResourceMutatingWebhookConfiguration(ctx context.Conte
 
 	excludeBootstrapResourcesFromMutatingWebhooks(result.Webhooks, c.excludeBootstrapResources)
 
-	return result, multierr.Combine(errs...)
+	return result, policies, multierr.Combine(errs...)
 }
 
-func (c *controller) buildForJSONPoliciesMutation(cfg config.Configuration, caBundle []byte, result *admissionregistrationv1.MutatingWebhookConfiguration) error {
+func (c *controller) buildForJSONPoliciesMutation(cfg config.Configuration, caBundle []byte, result *admissionregistrationv1.MutatingWebhookConfiguration) ([]engineapi.GenericPolicy, error) {
 	if !c.watchdogCheck() {
-		return nil
+		return nil, nil
 	}
 
 	mpols, err := c.getMutatingPolicies()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	validate := buildWebhookRules(cfg,
@@ -866,7 +937,7 @@ func (c *controller) buildForJSONPoliciesMutation(cfg config.Configuration, caBu
 
 	nmpols, err := c.getNamespacedMutatingPolicies()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	validate = append(validate, buildWebhookRules(cfg,
@@ -883,7 +954,7 @@ func (c *controller) buildForJSONPoliciesMutation(cfg config.Configuration, caBu
 
 	ivpols, err := c.getImageValidatingPolicies()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	validate = append(validate, buildWebhookRules(cfg,
@@ -897,7 +968,7 @@ func (c *controller) buildForJSONPoliciesMutation(cfg config.Configuration, caBu
 
 	nivpols, err := c.getNamespacedImageValidatingPolicies()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	validate = append(validate, buildWebhookRules(cfg,
@@ -931,8 +1002,7 @@ func (c *controller) buildForJSONPoliciesMutation(cfg config.Configuration, caBu
 		})
 	}
 	result.Webhooks = append(result.Webhooks, mutate...)
-	c.recordPolicyState(append(mpols, nmpols...)...)
-	return nil
+	return append(mpols, nmpols...), nil
 }
 
 // buildDefaultResourceValidatingWebhookConfiguration is the static configuration used
@@ -952,13 +1022,21 @@ func (c *controller) buildDefaultResourceValidatingWebhookConfiguration(ctx cont
 }
 
 func (c *controller) buildResourceValidatingWebhookConfiguration(ctx context.Context, cfg config.Configuration, caBundle []byte) (*admissionregistrationv1.ValidatingWebhookConfiguration, error) {
+	webhookConfig, _, err := c.buildResourceValidatingWebhookConfigurationWithPolicies(ctx, cfg, caBundle)
+	return webhookConfig, err
+}
+
+// buildResourceValidatingWebhookConfigurationWithPolicies also returns the policies the
+// configuration covers, so the caller can record them once the configuration is stored.
+func (c *controller) buildResourceValidatingWebhookConfigurationWithPolicies(ctx context.Context, cfg config.Configuration, caBundle []byte) (*admissionregistrationv1.ValidatingWebhookConfiguration, []engineapi.GenericPolicy, error) {
 	webhookConfig := &admissionregistrationv1.ValidatingWebhookConfiguration{
 		ObjectMeta: objectMeta(config.ValidatingWebhookConfigurationName, cfg.GetWebhookAnnotations(), cfg.GetWebhookLabels(), c.buildOwner()...),
 		Webhooks:   []admissionregistrationv1.ValidatingWebhook{},
 	}
 
 	var errs []error
-	if err := c.buildForJSONPoliciesValidation(cfg, caBundle, webhookConfig); err != nil {
+	policies, err := c.buildForJSONPoliciesValidation(cfg, caBundle, webhookConfig)
+	if err != nil {
 		errs = append(errs, fmt.Errorf("failed to build webhook rules for validatingpolicies: %v", err))
 	}
 
@@ -973,17 +1051,17 @@ func (c *controller) buildResourceValidatingWebhookConfiguration(ctx context.Con
 		return strings.Compare(a.Name, b.Name)
 	})
 
-	return webhookConfig, multierr.Combine(errs...)
+	return webhookConfig, policies, multierr.Combine(errs...)
 }
 
-func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, caBundle []byte, result *admissionregistrationv1.ValidatingWebhookConfiguration) error {
+func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, caBundle []byte, result *admissionregistrationv1.ValidatingWebhookConfiguration) ([]engineapi.GenericPolicy, error) {
 	if !c.watchdogCheck() {
-		return nil
+		return nil, nil
 	}
 
 	pols, err := c.getValidatingPolicies()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	vpolWebhooks := buildWebhookRules(cfg,
 		c.server,
@@ -1001,7 +1079,7 @@ func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, ca
 
 	nvpols, err := c.getNamespacedValidatingPolicies()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	nvpolWebhooks := buildWebhookRules(cfg,
 		c.server,
@@ -1019,7 +1097,7 @@ func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, ca
 
 	gpols, err := c.getGeneratingPolicies()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	gpolWebhooks := buildWebhookRules(cfg,
 		c.server,
@@ -1037,7 +1115,7 @@ func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, ca
 
 	ngpols, err := c.getNamespacedGeneratingPolicies()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	ngpolWebhooks := buildWebhookRules(cfg,
 		c.server,
@@ -1055,7 +1133,7 @@ func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, ca
 
 	ivpols, err := c.getImageValidatingPolicies()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	ivpolWebhooks := buildWebhookRules(cfg,
 		c.server,
@@ -1073,7 +1151,7 @@ func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, ca
 
 	nivpols, err := c.getNamespacedImageValidatingPolicies()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	nivpolWebhooks := buildWebhookRules(cfg,
 		c.server,
@@ -1093,8 +1171,7 @@ func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, ca
 	policies = append(policies, ngpols...)
 	policies = append(policies, ivpols...)
 	policies = append(policies, nivpols...)
-	c.recordPolicyState(policies...)
-	return nil
+	return policies, nil
 }
 
 func (c *controller) getValidatingPolicies() ([]engineapi.GenericPolicy, error) {
@@ -1104,7 +1181,7 @@ func (c *controller) getValidatingPolicies() ([]engineapi.GenericPolicy, error) 
 	}
 	vpols := make([]engineapi.GenericPolicy, 0)
 	for _, vpol := range validatingpolicies {
-		if vpol.Spec.AdmissionEnabled() && !vpol.GetStatus().Generated {
+		if vpol.Spec.AdmissionEnabled() && !vpol.GetStatus().Generated && celpolicies.IsKyvernoOwned(vpol.Spec) {
 			vpols = append(vpols, engineapi.NewValidatingPolicy(vpol))
 		}
 	}
@@ -1118,7 +1195,7 @@ func (c *controller) getNamespacedValidatingPolicies() ([]engineapi.GenericPolic
 	}
 	nvpols := make([]engineapi.GenericPolicy, 0)
 	for _, nvpol := range namespacedvalidatingpolicies {
-		if nvpol.Spec.AdmissionEnabled() && !nvpol.GetStatus().Generated {
+		if nvpol.Spec.AdmissionEnabled() && !nvpol.GetStatus().Generated && celpolicies.IsKyvernoOwned(nvpol.Spec) {
 			nvpols = append(nvpols, engineapi.NewNamespacedValidatingPolicy(nvpol))
 		}
 	}
@@ -1160,7 +1237,7 @@ func (c *controller) getImageValidatingPolicies() ([]engineapi.GenericPolicy, er
 	}
 	ivpols := make([]engineapi.GenericPolicy, 0)
 	for _, ivpol := range policies {
-		if ivpol.Spec.AdmissionEnabled() {
+		if ivpol.Spec.AdmissionEnabled() && celpolicies.IsKyvernoOwned(ivpol.Spec) {
 			ivpols = append(ivpols, engineapi.NewImageValidatingPolicy(ivpol))
 		}
 	}
@@ -1174,7 +1251,7 @@ func (c *controller) getNamespacedImageValidatingPolicies() ([]engineapi.Generic
 	}
 	nivpols := make([]engineapi.GenericPolicy, 0)
 	for _, nivpol := range policies {
-		if nivpol.Spec.AdmissionEnabled() {
+		if nivpol.Spec.AdmissionEnabled() && celpolicies.IsKyvernoOwned(nivpol.Spec) {
 			nivpols = append(nivpols, engineapi.NewNamespacedImageValidatingPolicy(nivpol))
 		}
 	}
@@ -1213,7 +1290,7 @@ func (c *controller) getMutatingPolicies() ([]engineapi.GenericPolicy, error) {
 	}
 	mpols := make([]engineapi.GenericPolicy, 0)
 	for _, mpol := range policies {
-		if mpol.Spec.AdmissionEnabled() && !mpol.GetStatus().Generated {
+		if mpol.Spec.AdmissionEnabled() && !mpol.GetStatus().Generated && celpolicies.IsKyvernoOwned(mpol.Spec) {
 			mpols = append(mpols, engineapi.NewMutatingPolicy(mpol))
 		}
 	}
@@ -1227,7 +1304,7 @@ func (c *controller) getNamespacedMutatingPolicies() ([]engineapi.GenericPolicy,
 	}
 	nmpols := make([]engineapi.GenericPolicy, 0)
 	for _, nmpol := range policies {
-		if nmpol.Spec.AdmissionEnabled() && !nmpol.GetStatus().Generated {
+		if nmpol.Spec.AdmissionEnabled() && !nmpol.GetStatus().Generated && celpolicies.IsKyvernoOwned(nmpol.Spec) {
 			nmpols = append(nmpols, engineapi.NewNamespacedMutatingPolicy(nmpol))
 		}
 	}

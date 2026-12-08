@@ -119,7 +119,8 @@ func TestBuildForJSONPoliciesValidationSortsAndDeduplicatesNamespacedImagePolicy
 	}
 
 	result := &admissionregistrationv1.ValidatingWebhookConfiguration{}
-	require.NoError(t, c.buildForJSONPoliciesValidation(config.NewDefaultConfiguration(false), nil, result))
+	_, err := c.buildForJSONPoliciesValidation(config.NewDefaultConfiguration(false), nil, result)
+	require.NoError(t, err)
 
 	var rules []admissionregistrationv1.RuleWithOperations
 	for _, w := range result.Webhooks {

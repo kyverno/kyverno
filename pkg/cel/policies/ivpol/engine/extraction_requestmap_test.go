@@ -120,7 +120,7 @@ func buildExtractionModeRequestPolicy() *policiesv1beta1.ImageValidatingPolicy {
 // pkg/image/verification/evaluator.
 func TestHandleValidating_ExtractionMode_RequestObjectMatchesSynthesizedPod(t *testing.T) {
 	policy := buildExtractionModeRequestPolicy()
-	provider, err := NewProvider(iveval.NewCompiler(nil), []policiesv1beta1.ImageValidatingPolicyLike{policy}, nil)
+	provider, err := NewProvider(iveval.NewCompiler(nil), []policiesv1beta1.ImageValidatingPolicyLike{policy}, nil, engine.ExceptionScopeAll)
 	require.NoError(t, err)
 	eng := NewEngine(provider, nsResolver, matching.NewMatcher(), nil, nil, config.NewDefaultConfiguration(false)).(*engineImpl)
 	// The validation only reads request.object, but the default built-in image
@@ -177,7 +177,7 @@ func TestHandleValidating_ExtractionMode_TemplateNamespaceDoesNotEscapeMatchCond
 			policy.Spec.MatchConditions = []admissionregistrationv1.MatchCondition{
 				{Name: "skip-system-namespaces", Expression: expression},
 			}
-			provider, err := NewProvider(iveval.NewCompiler(nil), []policiesv1beta1.ImageValidatingPolicyLike{policy}, nil)
+			provider, err := NewProvider(iveval.NewCompiler(nil), []policiesv1beta1.ImageValidatingPolicyLike{policy}, nil, engine.ExceptionScopeAll)
 			require.NoError(t, err)
 			eng := NewEngine(provider, nsResolver, matching.NewMatcher(), nil, nil, config.NewDefaultConfiguration(false)).(*engineImpl)
 			eng.newImageContext = func() (imagedataloader.ImageContext, error) {
@@ -208,6 +208,162 @@ func TestHandleValidating_ExtractionMode_TemplateNamespaceDoesNotEscapeMatchCond
 			require.Len(t, resp.Policies, 1)
 			rule := resp.Policies[0].Result
 			assert.Equal(t, engineapi.RuleStatusFail, rule.Status(), "message: %s", rule.Message())
+		})
+	}
+}
+
+// Exceptions match the workload, not the Pod synthesized from its template, so they behave the
+// way they do for a built-in pod controller: object.metadata and request are the workload's,
+// and the template's metadata cannot claim an exemption the workload does not have.
+func TestHandleValidating_ExtractionMode_ExceptionsMatchTheWorkload(t *testing.T) {
+	const byName = "object.metadata.name == 'legacy-app'"
+	exempt := map[string]any{"exempt": "true"}
+	tests := []struct {
+		name             string
+		exception        string
+		workloadName     string
+		labels           map[string]any
+		templateMetadata map[string]any
+		want             engineapi.RuleStatus
+	}{{
+		name:             "a template cannot claim the name of an exempt workload",
+		exception:        byName,
+		workloadName:     "attacker",
+		templateMetadata: map[string]any{"name": "legacy-app"},
+		want:             engineapi.RuleStatusFail,
+	}, {
+		name:             "the workload's own name is matched, whatever its template claims",
+		exception:        byName,
+		workloadName:     "legacy-app",
+		templateMetadata: map[string]any{"name": "something-else"},
+		want:             engineapi.RuleStatusSkip,
+	}, {
+		name:         "the workload's labels are matched",
+		exception:    "object.metadata.?labels.?exempt.orValue('') == 'true'",
+		workloadName: "app",
+		labels:       exempt,
+		want:         engineapi.RuleStatusSkip,
+	}, {
+		name:             "the template's labels alone are not matched",
+		exception:        "object.metadata.?labels.?exempt.orValue('') == 'true'",
+		workloadName:     "app",
+		templateMetadata: map[string]any{"labels": exempt},
+		want:             engineapi.RuleStatusFail,
+	}, {
+		name:         "request is the workload's",
+		exception:    "request.kind.kind == 'JobSet' && request.name == 'legacy-app'",
+		workloadName: "legacy-app",
+		want:         engineapi.RuleStatusSkip,
+	}, {
+		name:         "object.spec is still the pod spec",
+		exception:    "object.spec.containers.exists(c, c.name == 'worker')",
+		workloadName: "app",
+		want:         engineapi.RuleStatusSkip,
+	}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			policy := buildExtractionModeRequestPolicy()
+			polex := &policiesv1beta1.PolicyException{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "polex"},
+				Spec: policiesv1beta1.PolicyExceptionSpec{
+					PolicyRefs:      []policiesv1beta1.PolicyRef{{Name: policy.GetName(), Kind: "ImageValidatingPolicy"}},
+					MatchConditions: []admissionregistrationv1.MatchCondition{{Name: "exempt", Expression: tt.exception}},
+				},
+			}
+			provider, err := NewProvider(iveval.NewCompiler(nil), []policiesv1beta1.ImageValidatingPolicyLike{policy}, []*policiesv1beta1.PolicyException{polex}, engine.ExceptionScopeAll)
+			require.NoError(t, err)
+			eng := NewEngine(provider, nsResolver, matching.NewMatcher(), nil, nil, config.NewDefaultConfiguration(false)).(*engineImpl)
+			eng.newImageContext = func() (imagedataloader.ImageContext, error) {
+				return fakeImageContext{}, nil
+			}
+
+			obj := jobSetWithImage("bash:latest")
+			metadata := map[string]any{"name": tt.workloadName, "namespace": "default"}
+			if tt.labels != nil {
+				metadata["labels"] = tt.labels
+			}
+			obj.Object["metadata"] = metadata
+			if tt.templateMetadata != nil {
+				replicatedJob := obj.Object["spec"].(map[string]any)["replicatedJobs"].([]any)[0].(map[string]any)
+				podTemplate := replicatedJob["template"].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)
+				podTemplate["metadata"] = tt.templateMetadata
+			}
+			raw, err := obj.MarshalJSON()
+			require.NoError(t, err)
+			req := engine.EngineRequest{
+				Request: v1.AdmissionRequest{
+					Operation:       v1.Create,
+					Kind:            metav1.GroupVersionKind{Group: "jobset.x-k8s.io", Version: "v1alpha2", Kind: "JobSet"},
+					Resource:        metav1.GroupVersionResource{Group: "jobset.x-k8s.io", Version: "v1alpha2", Resource: "jobsets"},
+					RequestResource: &metav1.GroupVersionResource{Group: "jobset.x-k8s.io", Version: "v1alpha2", Resource: "jobsets"},
+					Namespace:       "default",
+					Name:            tt.workloadName,
+					Object:          apiruntime.RawExtension{Raw: raw},
+				},
+			}
+			resp, err := eng.HandleValidating(context.Background(), req, nil)
+			require.NoError(t, err)
+			require.Len(t, resp.Policies, 1)
+			rule := resp.Policies[0].Result
+			assert.Equal(t, tt.want, rule.Status(), "message: %s", rule.Message())
+		})
+	}
+}
+
+// On a DELETE the workload only exists as oldObject, so that is what its exceptions see, and
+// request is the workload's DELETE request.
+func TestHandleValidating_ExtractionMode_ExceptionsMatchTheDeletedWorkload(t *testing.T) {
+	policy := buildExtractionModeRequestPolicy()
+	policy.Spec.MatchConstraints.ResourceRules[0].Operations = []admissionregistrationv1.OperationType{admissionregistrationv1.Delete}
+	policy.Spec.Validations = []admissionregistrationv1.Validation{
+		{Expression: "oldObject.spec.containers.all(c, !c.image.endsWith(':latest'))"},
+	}
+	polex := &policiesv1beta1.PolicyException{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "polex"},
+		Spec: policiesv1beta1.PolicyExceptionSpec{
+			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: policy.GetName(), Kind: "ImageValidatingPolicy"}},
+			MatchConditions: []admissionregistrationv1.MatchCondition{{
+				Name:       "exempt",
+				Expression: "object == null && oldObject.metadata.name == 'legacy-app' && request.operation == 'DELETE'",
+			}},
+		},
+	}
+	provider, err := NewProvider(iveval.NewCompiler(nil), []policiesv1beta1.ImageValidatingPolicyLike{policy}, []*policiesv1beta1.PolicyException{polex}, engine.ExceptionScopeAll)
+	require.NoError(t, err)
+	eng := NewEngine(provider, nsResolver, matching.NewMatcher(), nil, nil, config.NewDefaultConfiguration(false)).(*engineImpl)
+	eng.newImageContext = func() (imagedataloader.ImageContext, error) {
+		return fakeImageContext{}, nil
+	}
+
+	for name, want := range map[string]engineapi.RuleStatus{
+		"legacy-app": engineapi.RuleStatusSkip,
+		// only the deleted template claims the exempt name
+		"attacker": engineapi.RuleStatusFail,
+	} {
+		t.Run(name, func(t *testing.T) {
+			obj := jobSetWithImage("bash:latest")
+			obj.Object["metadata"] = map[string]any{"name": name, "namespace": "default"}
+			replicatedJob := obj.Object["spec"].(map[string]any)["replicatedJobs"].([]any)[0].(map[string]any)
+			podTemplate := replicatedJob["template"].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)
+			podTemplate["metadata"] = map[string]any{"name": "legacy-app"}
+			raw, err := obj.MarshalJSON()
+			require.NoError(t, err)
+			req := engine.EngineRequest{
+				Request: v1.AdmissionRequest{
+					Operation:       v1.Delete,
+					Kind:            metav1.GroupVersionKind{Group: "jobset.x-k8s.io", Version: "v1alpha2", Kind: "JobSet"},
+					Resource:        metav1.GroupVersionResource{Group: "jobset.x-k8s.io", Version: "v1alpha2", Resource: "jobsets"},
+					RequestResource: &metav1.GroupVersionResource{Group: "jobset.x-k8s.io", Version: "v1alpha2", Resource: "jobsets"},
+					Namespace:       "default",
+					Name:            name,
+					OldObject:       apiruntime.RawExtension{Raw: raw},
+				},
+			}
+			resp, err := eng.HandleValidating(context.Background(), req, nil)
+			require.NoError(t, err)
+			require.Len(t, resp.Policies, 1)
+			rule := resp.Policies[0].Result
+			assert.Equal(t, want, rule.Status(), "message: %s", rule.Message())
 		})
 	}
 }
