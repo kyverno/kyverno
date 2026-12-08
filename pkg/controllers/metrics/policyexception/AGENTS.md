@@ -8,4 +8,4 @@
 - Labels are object identifiers only; never add match conditions, images, or expression text.
 - Namespace filtering goes through the injected `checkNamespace` predicate (`Config().CheckNamespace`), so tests don't need the global manager.
 - Metric contract: [docs/dev/metrics/policy-exceptions.md](../../../../docs/dev/metrics/policy-exceptions.md).
-- The discovery result is sticky: a transient discovery error or a discovery timeout (`discoveryTimeout`, 10s) or a CRD installed later disables the metric until the pod restarts.
+- The discovery result is sticky: a transient discovery error or a discovery timeout (`discoveryTimeout`, 10s; it cancels the request through `ServerResourcesForGroupVersionWithContext`) or a CRD installed later disables the metric until the pod restarts.
