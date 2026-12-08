@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web-pod
+  namespace: autogen-aliased
+  labels:
+    containers: "1"
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web-pod
+  namespace: autogen-aliased-audit
+  labels:
+    containers: "1"
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web-pod
+  namespace: autogen-direct
+  labels:
+    containers: "1"

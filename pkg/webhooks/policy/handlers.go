@@ -1,0 +1,99 @@
+package policy
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/go-logr/logr"
+	celpolicies "github.com/kyverno/kyverno/pkg/cel/policies"
+	dpolvalidation "github.com/kyverno/kyverno/pkg/cel/policies/dpol"
+	gpolvalidation "github.com/kyverno/kyverno/pkg/cel/policies/gpol"
+	mpolvalidation "github.com/kyverno/kyverno/pkg/cel/policies/mpol"
+	vpolvalidation "github.com/kyverno/kyverno/pkg/cel/policies/vpol"
+	"github.com/kyverno/kyverno/pkg/clients/dclient"
+	eval "github.com/kyverno/kyverno/pkg/image/verification/evaluator"
+	admissionutils "github.com/kyverno/kyverno/pkg/utils/admission"
+	"github.com/kyverno/kyverno/pkg/webhooks/handlers"
+	corev1listers "k8s.io/client-go/listers/core/v1"
+)
+
+type policyHandlers struct {
+	client                       dclient.Interface
+	secretLister                 corev1listers.SecretLister
+	backgroundServiceAccountName string
+	reportsServiceAccountName    string
+}
+
+func NewHandlers(client dclient.Interface, secretLister corev1listers.SecretLister, backgroundSA, reportsSA string) *policyHandlers {
+	return &policyHandlers{
+		secretLister:                 secretLister,
+		client:                       client,
+		backgroundServiceAccountName: backgroundSA,
+		reportsServiceAccountName:    reportsSA,
+	}
+}
+
+func (h *policyHandlers) Validate(ctx context.Context, logger logr.Logger, request handlers.AdmissionRequest, _ string, _ time.Time) handlers.AdmissionResponse {
+	policy, _, err := admissionutils.GetPolicies(request.AdmissionRequest)
+	if err != nil {
+		logger.Error(err, "failed to unmarshal policies from admission request")
+		return admissionutils.Response(request.UID, err)
+	}
+
+	if vpol := policy.AsValidatingPolicyLike(); vpol != nil {
+		// policies owned by another controller, such as Kyverno Authz, are validated by that controller
+		if !celpolicies.IsKyvernoOwned(vpol.GetValidatingPolicySpec()) {
+			return admissionutils.ResponseSuccess(request.UID)
+		}
+		warnings, err := vpolvalidation.Validate(vpol)
+		if err != nil {
+			logger.Error(err, "ValidatingPolicy validation errors")
+		}
+		return admissionutils.Response(request.UID, err, warnings...)
+	}
+
+	if ivpol := policy.AsImageValidatingPolicyLike(); ivpol != nil {
+		if !celpolicies.IsKyvernoOwned(ivpol.GetSpec()) {
+			return admissionutils.ResponseSuccess(request.UID)
+		}
+		warnings, err := eval.Validate(ivpol, h.secretLister)
+		if err != nil {
+			logger.Error(err, "ImageValidatingPolicy validation errors")
+		}
+		return admissionutils.Response(request.UID, err, warnings...)
+	}
+
+	if mpol := policy.AsMutatingPolicyLike(); mpol != nil {
+		if !celpolicies.IsKyvernoOwned(mpol.GetSpec()) {
+			return admissionutils.ResponseSuccess(request.UID)
+		}
+		warnings, err := mpolvalidation.Validate(mpol)
+		if err != nil {
+			logger.Error(err, "MutatingPolicy validation errors")
+		}
+		return admissionutils.Response(request.UID, err, warnings...)
+	}
+
+	if gpol := policy.AsGeneratingPolicyLike(); gpol != nil {
+		warnings, err := gpolvalidation.Validate(gpol)
+		if err != nil {
+			logger.Error(err, "GeneratingPolicy validation errors")
+		}
+		return admissionutils.Response(request.UID, err, warnings...)
+	}
+
+	if dpol := policy.AsDeletingPolicy(); dpol != nil {
+		warnings, err := dpolvalidation.Validate(dpol)
+		if err != nil {
+			logger.Error(err, "DeletingPolicy validation errors")
+		}
+		return admissionutils.Response(request.UID, err, warnings...)
+	}
+
+	return admissionutils.Response(request.UID, errors.New("failed to convert policy"))
+}
+
+func (h *policyHandlers) Mutate(_ context.Context, _ logr.Logger, request handlers.AdmissionRequest, _ string, _ time.Time) handlers.AdmissionResponse {
+	return admissionutils.ResponseSuccess(request.UID)
+}

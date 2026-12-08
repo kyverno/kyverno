@@ -1,0 +1,152 @@
+# -- Pod Security Standard profile (`baseline`, `restricted`, `privileged`, `custom`).
+# For more info https://kyverno.io/policies/pod-security.
+podSecurityStandard: baseline
+
+# -- Pod Security Standard severity (`low`, `medium`, `high`).
+podSecuritySeverity: medium
+
+# -- Define podSecuritySeverity overrides for specific policies.
+# Override the global `podSecuritySeverity` with an individual severity for individual policies.
+# An empty string per-policy entry suppresses the annotation entirely.
+podSecuritySeverityByPolicy: {}
+#  disallow-host-path: high
+#  disallow-privileged-containers: high
+
+# -- Policies to include when `podSecurityStandard` is `custom`.
+podSecurityPolicies: []
+
+# -- Enable the Kubernetes Pod Security Admission relaxation for user namespace pods.
+# When `true`, the `disallow-proc-mount` (Baseline), `require-run-as-nonroot` and
+# `require-run-as-non-root-user` (Restricted) ValidatingPolicies skip Pods that explicitly
+# set `spec.hostUsers` to `false`. A Pod that omits `hostUsers` or sets it to `true` is
+# always checked. The Restricted `disallow-proc-mount-strict` ValidatingPolicy never
+# relaxes, and neither does `disallow-proc-mount` when the Restricted profile is installed.
+# When `podSecurityVersion` is pinned below `v1.35`, the relaxation does not apply,
+# because Kubernetes Pod Security Admission added it in `v1.35`.
+# From `v1.35`, Pod Security Admission always applies the relaxation, so with this set to `false`
+# a pinned `v1.35` or later denies some `hostUsers: false` Pods that Pod Security Admission allows.
+podSecurityUserNamespaces: false
+
+# -- Kubernetes Pod Security Admission version that the Pod Security Standards policies match,
+# the same as the `pod-security.kubernetes.io/enforce-version` namespace label.
+# Use `latest` or a version from `v1.25` to `v1.37`, for example `v1.34`.
+# A version newer than `v1.37` uses `v1.37`.
+# `latest` uses the cluster's Kubernetes minor version when you install or upgrade the chart,
+# and keeps the allow-lists of earlier chart releases, so Pods that pass today keep passing.
+# Because of that, `latest` can allow more than Pod Security Admission does for that version.
+# Each version-aware policy shows the version in its `kyverno.io/pod-security-version` annotation,
+# for example `v1.34` for a pinned version or `latest (v1.30)` for `latest` on Kubernetes 1.30.
+podSecurityVersion: latest
+
+# -- Additional policies to include from `other`.
+includeOtherPolicies: []
+# - require-non-root-groups
+
+# -- Additional policies to include from `restricted`.
+includeRestrictedPolicies: []
+# - require-run-as-non-root-user
+
+# -- Additional custom policies to include.
+customPolicies: []
+# - apiVersion: policies.kyverno.io/v1beta1
+#   kind: ValidatingPolicy
+#   metadata: # metadata
+#   spec: # spec
+
+# -- API server behavior if the webhook fails to respond ('Ignore', 'Fail')
+# For more info: https://kyverno.io/docs/policy-types/cluster-policy/policy-settings/
+failurePolicy: Fail
+
+# -- Validation failure action (`Audit`, `Enforce`).
+# For more info https://kyverno.io/docs/policy-types/cluster-policy/validate.
+validationFailureAction: Audit
+
+# -- Define validationFailureActionByPolicy for specific policies.
+# Override the defined `validationFailureAction` with a individual validationFailureAction for individual Policies.
+validationFailureActionByPolicy: {}
+#  disallow-capabilities-strict: Enforce
+#  disallow-host-path: Enforce
+#  disallow-host-ports: Enforce
+
+# -- Default audit annotations applied to all ValidatingPolicy policies.
+# Map of annotation key to CEL valueExpression. Audit annotations are recorded in the API server audit log.
+# For more info https://kyverno.io/docs/policy-types/validating-policy/#using-auditannotations-to-add-custom-data
+auditAnnotations: {}
+  # policy-evaluated-by: "'kyverno-policies-helm'"
+
+# -- Define audit annotations for specific ValidatingPolicy policies.
+# Per-policy entries override defaults when they share the same key.
+auditAnnotationsByPolicy: {}
+  # disallow-host-path:
+  #   violation-details: >-
+  #     has(object.spec.volumes) ? 'hostPath volumes found: ' + object.spec.volumes.filter(v, has(v.hostPath)).map(v, v.name).join(', ') : 'no volumes'
+
+# -- Default excludes applied to ALL ValidatingPolicy policies.
+# Supports the following optional keys:
+#   excludeResourceRules: list of Kubernetes NamedRuleWithOperations (native VAP excludes)
+#   excludeNamespaces:    list of namespace names to exclude (generates CEL matchCondition)
+#   excludeSubjects:      list of subjects to exclude (generates CEL matchCondition)
+#   matchConditions:      list of CEL matchConditions for advanced filtering (passthrough of custom condition)
+# Per-policy overrides via vpolExcludeByPolicy replace these defaults entirely for that policy.
+vpolExclude: {}
+  # excludeNamespaces:
+  #   - kube-system
+  # excludeSubjects:
+  #   - kind: Group
+  #     name: system:masters
+
+# -- Per-policy excludes for individual ValidatingPolicy policies.
+# When set for a policy, it completely replaces the global vpolExclude defaults for that policy.
+# Each policy name maps to an object with the same keys as vpolExclude.
+vpolExcludeByPolicy: {}
+  # disallow-host-path:
+  #   excludeResourceRules:
+  #     - apiGroups:
+  #         - ""
+  #       apiVersions:
+  #         - v1
+  #       operations:
+  #         - CREATE
+  #         - UPDATE
+  #       resources:
+  #         - pods
+  #       # optional - exact resource names to exclude
+  #       resourceNames:
+  #         - specific-pod-name
+  #   excludeNamespaces:
+  #     - kube-system
+  #     - monitoring
+  #   excludeSubjects:
+  #     - kind: Group
+  #       name: system:masters
+  #     - kind: User
+  #       name: admin@example.com
+  #     - kind: ServiceAccount
+  #       namespace: kube-system
+  #       name: default
+  #   matchConditions:
+  #     - name: exclude-custom
+  #       expression: "!object.metadata.name.startsWith('temp-')"
+
+# -- Name override.
+nameOverride:
+
+# -- Additional Annotations.
+customAnnotations: {}
+
+# -- Define custom annotations for specific policies.
+# Per-policy entries override defaults when they share the same key.
+customAnnotationsByPolicy: {}
+#  disallow-host-path:
+#    my-custom-annotation: "some-value"
+
+# -- Additional labels.
+customLabels: {}
+
+# -- Kyverno version
+# The default of "autodetect" will try to determine the currently installed version from the deployment
+kyvernoVersion: autodetect
+
+# -- Kubernetes version override
+# Override default value of kubeVersion set by release team taken from Chart.yaml with custom value. Ideally range of versions no more than two prior (ex., 1.28-1.31), must be enclosed in quotes.
+kubeVersionOverride:

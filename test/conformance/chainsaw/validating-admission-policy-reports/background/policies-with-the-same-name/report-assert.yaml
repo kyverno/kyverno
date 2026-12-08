@@ -1,0 +1,46 @@
+apiVersion: wgpolicyk8s.io/v1alpha2
+kind: PolicyReport
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kyverno
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: Deployment
+    name: test-deployment-vpol-background
+# Results are sorted by policy, rule and source, and each engine names its rule
+# differently, so select each result by source instead of by position.
+(length(results)): 3
+(results[?source == 'KyvernoValidatingPolicy']):
+- message: success
+  policy: report-background-sample
+  result: pass
+  properties:
+    process: background scan
+  scored: true
+(results[?source == 'KyvernoImageValidatingPolicy']):
+# the policy's message, then why Notary rejected the image
+- "(starts_with(message, 'failed to verify image with notary cert; verification details: '))": true
+  policy: report-background-sample
+  result: fail
+  properties:
+    process: background scan
+  rule: report-background-sample
+  scored: true
+(results[?source == 'ValidatingAdmissionPolicy']):
+- policy: report-background-sample
+  properties:
+    process: background scan
+    binding: report-background-sample-binding
+  result: pass
+  rule: report-background-sample
+  scored: true
+scope:
+  apiVersion: apps/v1
+  kind: Deployment
+  name: test-deployment-vpol-background
+summary:
+  error: 0
+  fail: 1
+  pass: 2
+  skip: 0
+  warn: 0

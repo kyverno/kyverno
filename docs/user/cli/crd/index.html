@@ -1,0 +1,2318 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no">
+<link rel="stylesheet" href="https://stackpath.bootstrapcdn.com/bootstrap/4.3.1/css/bootstrap.min.css" integrity="sha384-ggOyR0iXCbMQv3Xipma34MD+dH/1fQ784/j6cY/iJTQUOhcWr7x9JvoRxT2MZw1T" crossorigin="anonymous">
+<title>Kyverno API</title>
+<style>
+.bg-blue {
+color: #ffffff;
+background-color: #1589dd;
+}
+</style>
+</head>
+<body>
+<div class="container">
+<nav class="navbar navbar-expand-lg navbar-dark bg-dark">
+<a class="navbar-brand" href="#"><p><b>Packages : </b></p></a>
+<ul style="list-style:none">
+<li>
+<a href="#cli.kyverno.io%2fv1alpha1"><b style="color: white">cli.kyverno.io/v1alpha1</b></a>
+</li>
+</ul>
+</nav>
+<h2 id="cli.kyverno.io/v1alpha1">cli.kyverno.io/v1alpha1</h2>
+Resource Types:
+<ul><li>
+<a href="#cli.kyverno.io/v1alpha1.ClusterResource">ClusterResource</a>
+</li><li>
+<a href="#cli.kyverno.io/v1alpha1.Context">Context</a>
+</li><li>
+<a href="#cli.kyverno.io/v1alpha1.PolicyBundle">PolicyBundle</a>
+</li><li>
+<a href="#cli.kyverno.io/v1alpha1.Test">Test</a>
+</li><li>
+<a href="#cli.kyverno.io/v1alpha1.UserInfo">UserInfo</a>
+</li><li>
+<a href="#cli.kyverno.io/v1alpha1.Values">Values</a>
+</li></ul>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.ClusterResource">ClusterResource
+</h3>
+<p>
+<p>ClusterResource declares Kubernetes specific resources to be loaded by the Kyverno CLI</p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>apiVersion</code><br/>
+string</td>
+<td>
+<code>
+cli.kyverno.io/v1alpha1
+</code>
+</td>
+</tr>
+<tr>
+<td>
+<code>kind</code><br/>
+string
+</td>
+<td><code>ClusterResource</code></td>
+</tr>
+<tr>
+<td>
+<code>metadata</code><br/>
+<em>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.23/#objectmeta-v1-meta">
+Kubernetes meta/v1.ObjectMeta
+</a>
+</em>
+</td>
+<td>
+Refer to the Kubernetes API documentation for the fields of the
+<code>metadata</code> field.
+</td>
+</tr>
+<tr>
+<td>
+<code>spec</code><br/>
+<em>
+<a href="#cli.kyverno.io/v1alpha1.ClusterResourceSpec">
+ClusterResourceSpec
+</a>
+</em>
+</td>
+<td>
+<br/>
+<br/>
+<table class="table table-striped">
+<tr>
+<td>
+<code>crds</code><br/>
+<em>
+[]string
+</em>
+</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>
+<code>resources</code><br/>
+<em>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.23/#unstructured-unstructured-v1">
+[]Kubernetes meta/v1/unstructured.Unstructured
+</a>
+</em>
+</td>
+<td>
+</td>
+</tr>
+</table>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.Context">Context
+</h3>
+<p>
+<p>Values declares values to be loaded by the Kyverno CLI</p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>apiVersion</code><br/>
+string</td>
+<td>
+<code>
+cli.kyverno.io/v1alpha1
+</code>
+</td>
+</tr>
+<tr>
+<td>
+<code>kind</code><br/>
+string
+</td>
+<td><code>Context</code></td>
+</tr>
+<tr>
+<td>
+<code>metadata</code><br/>
+<em>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.23/#objectmeta-v1-meta">
+Kubernetes meta/v1.ObjectMeta
+</a>
+</em>
+</td>
+<td>
+Refer to the Kubernetes API documentation for the fields of the
+<code>metadata</code> field.
+</td>
+</tr>
+<tr>
+<td>
+<code>spec</code><br/>
+<em>
+<a href="#cli.kyverno.io/v1alpha1.ContextSpec">
+ContextSpec
+</a>
+</em>
+</td>
+<td>
+<br/>
+<br/>
+<table class="table table-striped">
+<tr>
+<td>
+<code>resources</code><br/>
+<em>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.23/#unstructured-unstructured-v1">
+[]Kubernetes meta/v1/unstructured.Unstructured
+</a>
+</em>
+</td>
+<td>
+<p>deprecate, use ClusterResource to define Kubernetes specific resources</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>images</code><br/>
+<em>
+<a href="#cli.kyverno.io/v1alpha1.ImageData">
+[]ImageData
+</a>
+</em>
+</td>
+<td>
+</td>
+</tr>
+</table>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.PolicyBundle">PolicyBundle
+</h3>
+<p>
+<p>PolicyBundle is the optional kyverno-bundle.yaml descriptor at the root of a <code>kyverno oci push</code>
+input tree. See docs/dev/oci/bundle-spec.md section 7 for the normative shape.</p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>apiVersion</code><br/>
+string</td>
+<td>
+<code>
+cli.kyverno.io/v1alpha1
+</code>
+</td>
+</tr>
+<tr>
+<td>
+<code>kind</code><br/>
+string
+</td>
+<td><code>PolicyBundle</code></td>
+</tr>
+<tr>
+<td>
+<code>metadata</code><br/>
+<em>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.23/#objectmeta-v1-meta">
+Kubernetes meta/v1.ObjectMeta
+</a>
+</em>
+</td>
+<td>
+Refer to the Kubernetes API documentation for the fields of the
+<code>metadata</code> field.
+</td>
+</tr>
+<tr>
+<td>
+<code>spec</code><br/>
+<em>
+<a href="#cli.kyverno.io/v1alpha1.PolicyBundleSpec">
+PolicyBundleSpec
+</a>
+</em>
+</td>
+<td>
+<p>Spec declares the bundle&rsquo;s metadata and named set membership.</p>
+<br/>
+<br/>
+<table class="table table-striped">
+<tr>
+<td>
+<code>version</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Version is the bundle&rsquo;s own version string, passed through to the config blob verbatim.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>description</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Description is a human-readable summary of the bundle, passed through to the config blob.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>formatVersion</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>FormatVersion pins the bundle format version this descriptor was written against. It must
+exactly match the format version this CLI writes, or push fails before writing anything.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>kyvernoVersion</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>KyvernoVersion is a semver constraint string (for example &ldquo;&gt;=1.20&rdquo;) naming the Kyverno
+versions this bundle targets. Push rejects a malformed one before writing anything; push and
+<code>kyverno oci validate</code> warn when the CLI&rsquo;s own version does not satisfy it.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>source</code><br/>
+<em>
+<a href="#cli.kyverno.io/v1alpha1.PolicyBundleSource">
+PolicyBundleSource
+</a>
+</em>
+</td>
+<td>
+<p>Source records where the bundle&rsquo;s content comes from.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>created</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Created is an RFC 3339 timestamp passed through to the config blob and manifest
+annotations verbatim.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>sets</code><br/>
+<em>
+<a href="#cli.kyverno.io/v1alpha1.PolicyBundleSet">
+[]PolicyBundleSet
+</a>
+</em>
+</td>
+<td>
+<p>Sets declares named sets and the path globs that assign resources to them. A resource not
+claimed by any set here falls back to the by-kind default set (policies or exceptions).</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>annotations</code><br/>
+<em>
+map[string]string
+</em>
+</td>
+<td>
+<p>Annotations are extra manifest annotations. A key under the reserved io.kyverno.bundle. or
+org.opencontainers.image. prefix here is discarded — the whole prefix is reserved, not only
+the specific keys a writer currently computes — and the writer-computed value for any key it
+does compute always wins. Quote a key or value that could otherwise be read as a YAML number
+or boolean; push rejects either.</p>
+</td>
+</tr>
+</table>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.Test">Test
+</h3>
+<p>
+<p>Test declares a test</p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>apiVersion</code><br/>
+string</td>
+<td>
+<code>
+cli.kyverno.io/v1alpha1
+</code>
+</td>
+</tr>
+<tr>
+<td>
+<code>kind</code><br/>
+string
+</td>
+<td><code>Test</code></td>
+</tr>
+<tr>
+<td>
+<code>metadata</code><br/>
+<em>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.23/#objectmeta-v1-meta">
+Kubernetes meta/v1.ObjectMeta
+</a>
+</em>
+</td>
+<td>
+Refer to the Kubernetes API documentation for the fields of the
+<code>metadata</code> field.
+</td>
+</tr>
+<tr>
+<td>
+<code>name</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Name is the name of the test.
+This field is deprecated, use <code>metadata.name</code> instead</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>policies</code><br/>
+<em>
+[]string
+</em>
+</td>
+<td>
+<p>Policies are the policies to be used in the test</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>resources</code><br/>
+<em>
+[]string
+</em>
+</td>
+<td>
+<p>Resources are the resource to be used in the test</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>jsonPayload</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>JSONPayload is the JSON payload to be used in the test
+Deprecated: Use JSONPayloads instead.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>jsonPayloads</code><br/>
+<em>
+[]string
+</em>
+</td>
+<td>
+<p>JSONPayloads are the JSON payloads to be used in the test</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>httpPayloads</code><br/>
+<em>
+[]string
+</em>
+</td>
+<td>
+<p>HTTPPayloads is the HTTP payloads to be used in the test</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>envoyPayloads</code><br/>
+<em>
+[]string
+</em>
+</td>
+<td>
+<p>EnvoyPayloads is the Envoy payloads to be used in the test</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>targetResources</code><br/>
+<em>
+[]string
+</em>
+</td>
+<td>
+<p>Target Resources are for policies that have mutate existing</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>variables</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Variables is the values to be used in the test</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>paramResources</code><br/>
+<em>
+[]string
+</em>
+</td>
+<td>
+<p>Resources that act as parameters for validating/mutating admission policies</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>userinfo</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>UserInfo is the user info to be used in the test</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>results</code><br/>
+<em>
+<a href="#cli.kyverno.io/v1alpha1.TestResult">
+[]TestResult
+</a>
+</em>
+</td>
+<td>
+<p>Results are the results to be checked in the test</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>checks</code><br/>
+<em>
+<a href="#cli.kyverno.io/v1alpha1.CheckResult">
+[]CheckResult
+</a>
+</em>
+</td>
+<td>
+<p>Checks are the verifications to be checked in the test</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>values</code><br/>
+<em>
+<a href="#cli.kyverno.io/v1alpha1.ValuesSpec">
+ValuesSpec
+</a>
+</em>
+</td>
+<td>
+<p>Values are the values to be used in the test</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>exceptions</code><br/>
+<em>
+[]string
+</em>
+</td>
+<td>
+<p>PolicyExceptions are the policy exceptions to be used in the test</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>context</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Context file containing context data for CEL policies</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>clusterResources</code><br/>
+<em>
+[]string
+</em>
+</td>
+<td>
+<p>ClusterResources are the cluster resources to be used in the test</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>apiCallResponses</code><br/>
+<em>
+<a href="#cli.kyverno.io/v1alpha1.APICallResponseEntry">
+[]APICallResponseEntry
+</a>
+</em>
+</td>
+<td>
+<p>APICallResponses mocks HTTP for offline tests (CEL http.* and v1 context.apiCall).</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>globalContextEntries</code><br/>
+<em>
+<a href="#cli.kyverno.io/v1alpha1.GlobalContextEntryValue">
+[]GlobalContextEntryValue
+</a>
+</em>
+</td>
+<td>
+<p>GlobalContextEntries mocks GlobalContextEntry data for offline tests (v1 and CEL).</p>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.UserInfo">UserInfo
+</h3>
+<p>
+<p>UserInfo declares user infos to be loaded by the Kyverno CLI</p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>apiVersion</code><br/>
+string</td>
+<td>
+<code>
+cli.kyverno.io/v1alpha1
+</code>
+</td>
+</tr>
+<tr>
+<td>
+<code>kind</code><br/>
+string
+</td>
+<td><code>UserInfo</code></td>
+</tr>
+<tr>
+<td>
+<code>metadata</code><br/>
+<em>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.23/#objectmeta-v1-meta">
+Kubernetes meta/v1.ObjectMeta
+</a>
+</em>
+</td>
+<td>
+Refer to the Kubernetes API documentation for the fields of the
+<code>metadata</code> field.
+</td>
+</tr>
+<tr>
+<td>
+<code>RequestInfo</code><br/>
+<em>
+github.com/kyverno/kyverno/api/kyverno/v2.RequestInfo
+</em>
+</td>
+<td>
+<p>
+(Members of <code>RequestInfo</code> are embedded into this type.)
+</p>
+<p>RequestInfo declares user infos</p>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.Values">Values
+</h3>
+<p>
+<p>Values declares values to be loaded by the Kyverno CLI</p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>apiVersion</code><br/>
+string</td>
+<td>
+<code>
+cli.kyverno.io/v1alpha1
+</code>
+</td>
+</tr>
+<tr>
+<td>
+<code>kind</code><br/>
+string
+</td>
+<td><code>Values</code></td>
+</tr>
+<tr>
+<td>
+<code>metadata</code><br/>
+<em>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.23/#objectmeta-v1-meta">
+Kubernetes meta/v1.ObjectMeta
+</a>
+</em>
+</td>
+<td>
+Refer to the Kubernetes API documentation for the fields of the
+<code>metadata</code> field.
+</td>
+</tr>
+<tr>
+<td>
+<code>ValuesSpec</code><br/>
+<em>
+<a href="#cli.kyverno.io/v1alpha1.ValuesSpec">
+ValuesSpec
+</a>
+</em>
+</td>
+<td>
+<p>
+(Members of <code>ValuesSpec</code> are embedded into this type.)
+</p>
+<p>ValuesSpec declares values</p>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.APICallResponse">APICallResponse
+</h3>
+<p>
+(<em>Appears on:</em>
+<a href="#cli.kyverno.io/v1alpha1.APICallResponseEntry">APICallResponseEntry</a>)
+</p>
+<p>
+<p>APICallResponse represents a static HTTP response.</p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>statusCode</code><br/>
+<em>
+int
+</em>
+</td>
+<td>
+<p>StatusCode is the HTTP status code to inject (defaults to 200).</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>body</code><br/>
+<em>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.23/#rawextension-runtime-pkg">
+k8s.io/apimachinery/pkg/runtime.RawExtension
+</a>
+</em>
+</td>
+<td>
+<p>Body is the response body as arbitrary JSON (Kubernetes object shape: string keys, JSON values).</p>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.APICallResponseEntry">APICallResponseEntry
+</h3>
+<p>
+(<em>Appears on:</em>
+<a href="#cli.kyverno.io/v1alpha1.Test">Test</a>)
+</p>
+<p>
+<p>APICallResponseEntry maps a URL or URL path (optional method) to a static response body.</p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>url</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>URL is an absolute https or http URL for matching (CEL http.* and v1 context.apiCall service.url).</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>urlPath</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>URLPath is an absolute path (e.g. /api/v1/namespaces) for matching v1 context.apiCall urlPath.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>method</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Method is the HTTP method to match (GET or POST).
+If empty, the entry matches any method via plain URL lookup.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>response</code><br/>
+<em>
+<a href="#cli.kyverno.io/v1alpha1.APICallResponse">
+APICallResponse
+</a>
+</em>
+</td>
+<td>
+<p>Response is the static HTTP response to return.</p>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.CheckMatch">CheckMatch
+</h3>
+<p>
+(<em>Appears on:</em>
+<a href="#cli.kyverno.io/v1alpha1.CheckResult">CheckResult</a>)
+</p>
+<p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>resource</code><br/>
+<em>
+<a href="https://pkg.go.dev/github.com/kyverno/kyverno/api/kyverno#Any">
+github.com/kyverno/kyverno/api/kyverno.Any
+</a>
+</em>
+</td>
+<td>
+<p>Resource filters engine responses</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>policy</code><br/>
+<em>
+<a href="https://pkg.go.dev/github.com/kyverno/kyverno/api/kyverno#Any">
+github.com/kyverno/kyverno/api/kyverno.Any
+</a>
+</em>
+</td>
+<td>
+<p>Policy filters engine responses</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>rule</code><br/>
+<em>
+<a href="https://pkg.go.dev/github.com/kyverno/kyverno/api/kyverno#Any">
+github.com/kyverno/kyverno/api/kyverno.Any
+</a>
+</em>
+</td>
+<td>
+<p>Rule filters rule responses</p>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.CheckResult">CheckResult
+</h3>
+<p>
+(<em>Appears on:</em>
+<a href="#cli.kyverno.io/v1alpha1.Test">Test</a>)
+</p>
+<p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>match</code><br/>
+<em>
+<a href="#cli.kyverno.io/v1alpha1.CheckMatch">
+CheckMatch
+</a>
+</em>
+</td>
+<td>
+<p>Match tells how to match relevant rule responses</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>assert</code><br/>
+<em>
+<a href="https://pkg.go.dev/github.com/kyverno/kyverno/api/kyverno#Any">
+github.com/kyverno/kyverno/api/kyverno.Any
+</a>
+</em>
+</td>
+<td>
+<p>Assert contains assertion to be performed on the relevant rule responses</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>error</code><br/>
+<em>
+<a href="https://pkg.go.dev/github.com/kyverno/kyverno/api/kyverno#Any">
+github.com/kyverno/kyverno/api/kyverno.Any
+</a>
+</em>
+</td>
+<td>
+<p>Error contains negative assertion to be performed on the relevant rule responses</p>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.ClusterResourceSpec">ClusterResourceSpec
+</h3>
+<p>
+(<em>Appears on:</em>
+<a href="#cli.kyverno.io/v1alpha1.ClusterResource">ClusterResource</a>)
+</p>
+<p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>crds</code><br/>
+<em>
+[]string
+</em>
+</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>
+<code>resources</code><br/>
+<em>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.23/#unstructured-unstructured-v1">
+[]Kubernetes meta/v1/unstructured.Unstructured
+</a>
+</em>
+</td>
+<td>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.ContextSpec">ContextSpec
+</h3>
+<p>
+(<em>Appears on:</em>
+<a href="#cli.kyverno.io/v1alpha1.Context">Context</a>)
+</p>
+<p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>resources</code><br/>
+<em>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.23/#unstructured-unstructured-v1">
+[]Kubernetes meta/v1/unstructured.Unstructured
+</a>
+</em>
+</td>
+<td>
+<p>deprecate, use ClusterResource to define Kubernetes specific resources</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>images</code><br/>
+<em>
+<a href="#cli.kyverno.io/v1alpha1.ImageData">
+[]ImageData
+</a>
+</em>
+</td>
+<td>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.GlobalContextEntryValue">GlobalContextEntryValue
+</h3>
+<p>
+(<em>Appears on:</em>
+<a href="#cli.kyverno.io/v1alpha1.Test">Test</a>)
+</p>
+<p>
+<p>GlobalContextEntryValue provides static data for a named GlobalContextEntry.</p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>name</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Name is the name of the GlobalContextEntry resource.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>data</code><br/>
+<em>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.23/#rawextension-runtime-pkg">
+k8s.io/apimachinery/pkg/runtime.RawExtension
+</a>
+</em>
+</td>
+<td>
+<p>Data is the static JSON root for this mock entry (arbitrary object).
+Mutually exclusive with Resources and ResourceFiles.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>resources</code><br/>
+<em>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.23/#rawextension-runtime-pkg">
+[]k8s.io/apimachinery/pkg/runtime.RawExtension
+</a>
+</em>
+</td>
+<td>
+<p>Resources is a list of inline Kubernetes resource manifests.
+Mutually exclusive with Data and ResourceFiles.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>resourceFiles</code><br/>
+<em>
+[]string
+</em>
+</td>
+<td>
+<p>ResourceFiles is a list of YAML file paths (relative to the test directory)
+containing Kubernetes resource manifests. Supports multi-document YAML.
+Mutually exclusive with Data and Resources.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>fieldPath</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>FieldPath is an optional JMESPath applied to decoded Data (or the resources list) to produce the root before projections.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>projections</code><br/>
+<em>
+<a href="#cli.kyverno.io/v1alpha1.GlobalContextProjection">
+[]GlobalContextProjection
+</a>
+</em>
+</td>
+<td>
+<p>Projections are optional named extracts, each written in either JMESPath or CEL
+(see GlobalContextProjection).</p>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.GlobalContextProjection">GlobalContextProjection
+</h3>
+<p>
+(<em>Appears on:</em>
+<a href="#cli.kyverno.io/v1alpha1.GlobalContextEntryValue">GlobalContextEntryValue</a>)
+</p>
+<p>
+<p>GlobalContextProjection pairs a policy-visible name with a JMESPath or CEL expression over
+the mock root. Mirrors GlobalContextEntryProjection&rsquo;s exactly-one-of jmesPath/expression
+contract (api/kyverno/v2beta1), so a test fixture can mock either kind of projection.</p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>name</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Name is the key policies see on the mocked global context object.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>path</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Path is a JMESPath expression evaluated against the root after FieldPath (if any) is applied.
+Mutually exclusive with Expression.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>expression</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Expression is a CEL expression evaluated against the root after FieldPath (if any) is
+applied, bound to the <code>object</code> variable, matching the real GlobalContextEntry projection&rsquo;s
+expression field. Mutually exclusive with Path.</p>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.ImageData">ImageData
+</h3>
+<p>
+(<em>Appears on:</em>
+<a href="#cli.kyverno.io/v1alpha1.ContextSpec">ContextSpec</a>)
+</p>
+<p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>image</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>
+<code>resolvedImage</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>
+<code>registry</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>
+<code>repository</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>
+<code>tag</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>
+<code>digest</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>
+<code>imageIndex</code><br/>
+<em>
+<a href="https://pkg.go.dev/github.com/kyverno/kyverno/api/kyverno#Any">
+github.com/kyverno/kyverno/api/kyverno.Any
+</a>
+</em>
+</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>
+<code>manifest</code><br/>
+<em>
+<a href="https://pkg.go.dev/github.com/kyverno/kyverno/api/kyverno#Any">
+github.com/kyverno/kyverno/api/kyverno.Any
+</a>
+</em>
+</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>
+<code>config</code><br/>
+<em>
+<a href="https://pkg.go.dev/github.com/kyverno/kyverno/api/kyverno#Any">
+github.com/kyverno/kyverno/api/kyverno.Any
+</a>
+</em>
+</td>
+<td>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.NamespaceSelector">NamespaceSelector
+</h3>
+<p>
+(<em>Appears on:</em>
+<a href="#cli.kyverno.io/v1alpha1.ValuesSpec">ValuesSpec</a>)
+</p>
+<p>
+<p>NamespaceSelector declares labels for a given namespace</p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>name</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Name is the namespace name</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>labels</code><br/>
+<em>
+map[string]string
+</em>
+</td>
+<td>
+<p>Labels are the labels for the given namespace</p>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.Policy">Policy
+</h3>
+<p>
+(<em>Appears on:</em>
+<a href="#cli.kyverno.io/v1alpha1.ValuesSpec">ValuesSpec</a>)
+</p>
+<p>
+<p>Policy declares values for a given policy</p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>name</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Name is the policy name</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>resources</code><br/>
+<em>
+<a href="#cli.kyverno.io/v1alpha1.Resource">
+[]Resource
+</a>
+</em>
+</td>
+<td>
+<p>Resources are values for specific resources</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>rules</code><br/>
+<em>
+<a href="#cli.kyverno.io/v1alpha1.Rule">
+[]Rule
+</a>
+</em>
+</td>
+<td>
+<p>Rules are values for specific policy rules</p>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.PolicyBundleSet">PolicyBundleSet
+</h3>
+<p>
+(<em>Appears on:</em>
+<a href="#cli.kyverno.io/v1alpha1.PolicyBundleSpec">PolicyBundleSpec</a>)
+</p>
+<p>
+<p>PolicyBundleSet declares one named set and the path globs that assign resources to it.</p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>name</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Name is the set&rsquo;s name. The reserved names &ldquo;policies&rdquo; and &ldquo;exceptions&rdquo; must carry the
+matching type.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>type</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Type is the set&rsquo;s type, &ldquo;policies&rdquo; or &ldquo;exceptions&rdquo;. It filters which matched documents the
+set claims: a &ldquo;policies&rdquo; set claims every matched document except PolicyException, and an
+&ldquo;exceptions&rdquo; set claims only matched PolicyException documents.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>paths</code><br/>
+<em>
+[]string
+</em>
+</td>
+<td>
+<p>Paths are glob patterns, relative to the bundle root, matched against each archived
+document&rsquo;s path. &ldquo;*&rdquo; and &ldquo;?&rdquo; do not cross a &ldquo;/&rdquo;; &ldquo;**&rdquo; does.</p>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.PolicyBundleSource">PolicyBundleSource
+</h3>
+<p>
+(<em>Appears on:</em>
+<a href="#cli.kyverno.io/v1alpha1.PolicyBundleSpec">PolicyBundleSpec</a>)
+</p>
+<p>
+<p>PolicyBundleSource records where a bundle&rsquo;s source lives.</p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>url</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>URL is the bundle&rsquo;s source location, for example a Git repository URL.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>revision</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Revision is the source revision the bundle was built from, for example a Git commit SHA.</p>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.PolicyBundleSpec">PolicyBundleSpec
+</h3>
+<p>
+(<em>Appears on:</em>
+<a href="#cli.kyverno.io/v1alpha1.PolicyBundle">PolicyBundle</a>)
+</p>
+<p>
+<p>PolicyBundleSpec is the descriptor&rsquo;s spec. Version, Description, FormatVersion, KyvernoVersion,
+and Created are scalar strings; Annotations is a map of strings; Source is a nested object and
+Sets is a list of nested objects, but every leaf scalar inside either of those, and
+metadata.name and metadata.annotations above, is still a string. Quote a value that could
+otherwise be read as a YAML number or boolean (for example &ldquo;1.20&rdquo;, &ldquo;yes&rdquo;, &ldquo;0123456&rdquo;). Push
+rejects an unquoted one anywhere in this scope instead of letting YAML silently reformat it.</p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>version</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Version is the bundle&rsquo;s own version string, passed through to the config blob verbatim.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>description</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Description is a human-readable summary of the bundle, passed through to the config blob.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>formatVersion</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>FormatVersion pins the bundle format version this descriptor was written against. It must
+exactly match the format version this CLI writes, or push fails before writing anything.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>kyvernoVersion</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>KyvernoVersion is a semver constraint string (for example &ldquo;&gt;=1.20&rdquo;) naming the Kyverno
+versions this bundle targets. Push rejects a malformed one before writing anything; push and
+<code>kyverno oci validate</code> warn when the CLI&rsquo;s own version does not satisfy it.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>source</code><br/>
+<em>
+<a href="#cli.kyverno.io/v1alpha1.PolicyBundleSource">
+PolicyBundleSource
+</a>
+</em>
+</td>
+<td>
+<p>Source records where the bundle&rsquo;s content comes from.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>created</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Created is an RFC 3339 timestamp passed through to the config blob and manifest
+annotations verbatim.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>sets</code><br/>
+<em>
+<a href="#cli.kyverno.io/v1alpha1.PolicyBundleSet">
+[]PolicyBundleSet
+</a>
+</em>
+</td>
+<td>
+<p>Sets declares named sets and the path globs that assign resources to them. A resource not
+claimed by any set here falls back to the by-kind default set (policies or exceptions).</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>annotations</code><br/>
+<em>
+map[string]string
+</em>
+</td>
+<td>
+<p>Annotations are extra manifest annotations. A key under the reserved io.kyverno.bundle. or
+org.opencontainers.image. prefix here is discarded — the whole prefix is reserved, not only
+the specific keys a writer currently computes — and the writer-computed value for any key it
+does compute always wins. Quote a key or value that could otherwise be read as a YAML number
+or boolean; push rejects either.</p>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.Resource">Resource
+</h3>
+<p>
+(<em>Appears on:</em>
+<a href="#cli.kyverno.io/v1alpha1.Policy">Policy</a>)
+</p>
+<p>
+<p>Resource declares values for a given resource</p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>name</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Name is the name of the resource</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>values</code><br/>
+<em>
+map[string]interface{}
+</em>
+</td>
+<td>
+<p>Values are the values for the given resource</p>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.Rule">Rule
+</h3>
+<p>
+(<em>Appears on:</em>
+<a href="#cli.kyverno.io/v1alpha1.Policy">Policy</a>)
+</p>
+<p>
+<p>Rule declares values for a given policy rule</p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>name</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Name is the name of the ppolicy rule</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>values</code><br/>
+<em>
+map[string]interface{}
+</em>
+</td>
+<td>
+<p>Values are the values for the given policy rule</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>foreachValues</code><br/>
+<em>
+map[string][]interface{}
+</em>
+</td>
+<td>
+<p>ForeachValues are the foreach values for the given policy rule</p>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.Subresource">Subresource
+</h3>
+<p>
+(<em>Appears on:</em>
+<a href="#cli.kyverno.io/v1alpha1.ValuesSpec">ValuesSpec</a>)
+</p>
+<p>
+<p>Subresource declares subresource/parent resource mapping</p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>subresource</code><br/>
+<em>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.23/#apiresource-v1-meta">
+Kubernetes meta/v1.APIResource
+</a>
+</em>
+</td>
+<td>
+<p>Subresource declares the subresource api</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>parentResource</code><br/>
+<em>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.23/#apiresource-v1-meta">
+Kubernetes meta/v1.APIResource
+</a>
+</em>
+</td>
+<td>
+<p>ParentResource declares the parent resource api</p>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.TestResourceSpec">TestResourceSpec
+</h3>
+<p>
+(<em>Appears on:</em>
+<a href="#cli.kyverno.io/v1alpha1.TestResultData">TestResultData</a>)
+</p>
+<p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>group</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>
+<code>version</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>
+<code>kind</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>
+<code>namespace</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>
+<code>subresource</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>
+<code>name</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.TestResult">TestResult
+</h3>
+<p>
+(<em>Appears on:</em>
+<a href="#cli.kyverno.io/v1alpha1.Test">Test</a>)
+</p>
+<p>
+<p>TestResult declares a test result</p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>TestResultBase</code><br/>
+<em>
+<a href="#cli.kyverno.io/v1alpha1.TestResultBase">
+TestResultBase
+</a>
+</em>
+</td>
+<td>
+<p>
+(Members of <code>TestResultBase</code> are embedded into this type.)
+</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>TestResultData</code><br/>
+<em>
+<a href="#cli.kyverno.io/v1alpha1.TestResultData">
+TestResultData
+</a>
+</em>
+</td>
+<td>
+<p>
+(Members of <code>TestResultData</code> are embedded into this type.)
+</p>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.TestResultBase">TestResultBase
+</h3>
+<p>
+(<em>Appears on:</em>
+<a href="#cli.kyverno.io/v1alpha1.TestResult">TestResult</a>)
+</p>
+<p>
+<p>TestResultBase declares a test result base fields</p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>policy</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Policy mentions the name of the policy.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>rule</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Rule mentions the name of the rule in the policy.
+It&rsquo;s required in case policy is a kyverno policy.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>isValidatingAdmissionPolicy</code><br/>
+<em>
+bool
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>IsValidatingAdmissionPolicy indicates if the policy is a validating admission policy.
+It&rsquo;s required in case the policy is a validating admission policy.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>isMutatingAdmissionPolicy</code><br/>
+<em>
+bool
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>IsMutatingAdmissionPolicy indicates if the policy is a mutating admission policy.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>isValidatingPolicy</code><br/>
+<em>
+bool
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>IsValidatingPolicy indicates if the policy is a validating policy.
+It&rsquo;s required in case the policy is a validating policy.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>isDeletingPolicy</code><br/>
+<em>
+bool
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>IsDeletingPolicy indicates if the policy is a deleting policy.
+It&rsquo;s required in case the policy is a deleting policy.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>isImageValidatingPolicy</code><br/>
+<em>
+bool
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>IsImageValidatingPolicy indicates if the policy is an image validating policy.
+It&rsquo;s required in case the policy is an image validating policy.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>isGeneratingPolicy</code><br/>
+<em>
+bool
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>IsGeneratingPolicy indicates if the policy is a generating policy.
+It&rsquo;s required in case the policy is a generating policy.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>isMutatingPolicy</code><br/>
+<em>
+bool
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>IsMutatingPolicy indicates if the policy is a mutating policy.
+It&rsquo;s required in case the policy is a mutating policy.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>result</code><br/>
+<em>
+github.com/openreports/reports-api/apis/openreports.io/v1alpha1.Result
+</em>
+</td>
+<td>
+<p>Result mentions the result that the user is expecting.
+Possible values are pass, fail and skip.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>kind</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Kind mentions the kind of the resource on which the policy is to be applied.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>operation</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Operation mentions the admission operation to simulate when applying policies
+on the resources of this test result. Possible values are CREATE, UPDATE and
+DELETE. If unset, the operation defaults to CREATE, or to the operation
+declared via the <code>request.operation</code> global value in the values file.
+For UPDATE, both object and oldObject are set to the resource. For DELETE,
+object is null and oldObject is set to the resource, mirroring the API server.
+It is not supported for deleting policies and JSON payloads.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>patchedResources</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>PatchedResource takes a resource configuration file in yaml format from
+the user to compare it against the Kyverno mutated resource configuration.
+Multiple resources can be passed in the same file</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>generatedResource</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>GeneratedResource takes a resource configuration file in yaml format from
+the user to compare it against the Kyverno generated resource configuration.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>cloneSourceResource</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>CloneSourceResource takes the resource configuration file in yaml format
+from the user which is meant to be cloned by the generate rule.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>failOnMissingResources</code><br/>
+<em>
+bool
+</em>
+</td>
+<td>
+<p>FailOnMissingResources indicates if the test should fail if the patched/generated resources are missing.</p>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.TestResultData">TestResultData
+</h3>
+<p>
+(<em>Appears on:</em>
+<a href="#cli.kyverno.io/v1alpha1.TestResult">TestResult</a>)
+</p>
+<p>
+<p>TestResultData declares a test result data</p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>resources</code><br/>
+<em>
+[]string
+</em>
+</td>
+<td>
+<p>Resources gives us the list of resources on which the policy is going to be applied.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>resourceSpecs</code><br/>
+<em>
+<a href="#cli.kyverno.io/v1alpha1.TestResourceSpec">
+[]TestResourceSpec
+</a>
+</em>
+</td>
+<td>
+<p>Resources gives us the list of resources on which the policy is going to be applied.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>generatedResources</code><br/>
+<em>
+[]string
+</em>
+</td>
+<td>
+<p>GeneratedResources takes a list of resource configuration files in yaml format from
+the user to compare them against the Kyverno generated resource configurations.</p>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.ValuesSpec">ValuesSpec
+</h3>
+<p>
+(<em>Appears on:</em>
+<a href="#cli.kyverno.io/v1alpha1.Test">Test</a>, 
+<a href="#cli.kyverno.io/v1alpha1.Values">Values</a>)
+</p>
+<p>
+<p>ValuesSpec declares values to be loaded by the Kyverno CLI</p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>globalValues</code><br/>
+<em>
+map[string]interface{}
+</em>
+</td>
+<td>
+<p>GlobalValues are the global values</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>policies</code><br/>
+<em>
+<a href="#cli.kyverno.io/v1alpha1.Policy">
+[]Policy
+</a>
+</em>
+</td>
+<td>
+<p>Policies are the policy values</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>namespaceSelector</code><br/>
+<em>
+<a href="#cli.kyverno.io/v1alpha1.NamespaceSelector">
+[]NamespaceSelector
+</a>
+</em>
+</td>
+<td>
+<p>NamespaceSelectors are the namespace labels</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>namespaces</code><br/>
+<em>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.23/#namespace-v1-core">
+[]Kubernetes core/v1.Namespace
+</a>
+</em>
+</td>
+<td>
+<p>Namespaces are the namespaces</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>subresources</code><br/>
+<em>
+<a href="#cli.kyverno.io/v1alpha1.Subresource">
+[]Subresource
+</a>
+</em>
+</td>
+<td>
+<p>Subresources are the subresource/parent resource mappings</p>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+</div>
+<script src="https://code.jquery.com/jquery-3.3.1.slim.min.js" integrity="sha384-q8i/X+965DzO0rT7abK41JStQIAqVgRVzpbzo5smXKp4YfRvH+8abtTE1Pi6jizo" crossorigin="anonymous"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/popper.js/1.14.7/umd/popper.min.js" integrity="sha384-UO2eT0CpHqdSJQ6hJty5KVphtPhzWj9WO1clHTMGa3JDZwrnQq4sF86dIHNDz0W1" crossorigin="anonymous"></script>
+<script src="https://stackpath.bootstrapcdn.com/bootstrap/4.3.1/js/bootstrap.min.js" integrity="sha384-JjSmVgyd0p3pXB1rRibZUAYoIIy6OrQ6VrjIEaFf/nJGzIxFDsf4x0xIM+B07jRM" crossorigin="anonymous"></script>
+</body>
+</html>

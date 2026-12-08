@@ -1,0 +1,29 @@
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directories:
+      - /
+      - /hack/controller-gen/
+      - /hack/api-group-resources/
+    schedule:
+      interval: daily
+    rebase-strategy: disabled
+    groups:
+      kubernetes:
+        patterns:
+          - k8s.io/*
+      sigstore:
+        patterns:
+          - github.com/sigstore/sigstore/*
+      otel:
+        patterns:
+          - go.opentelemetry.io/*
+  - package-ecosystem: github-actions
+    directories:
+      - /
+      - /.github/actions/*/
+      - /.github/actions/*/*/
+      - /.github/actions/*/*/*/
+    schedule:
+      interval: daily
+    rebase-strategy: disabled
