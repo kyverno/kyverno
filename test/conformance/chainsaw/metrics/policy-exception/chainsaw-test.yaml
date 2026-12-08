@@ -1,0 +1,54 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: policy-exception-metrics
+spec:
+  concurrent: false
+  steps:
+  - name: create exceptions
+    try:
+    - apply:
+        file: exceptions.yaml
+    - sleep:
+        duration: 10s
+    - script:
+        timeout: 2m
+        content: ./check.sh created
+  - name: patch policyRefs
+    try:
+    - patch:
+        resource:
+          apiVersion: policies.kyverno.io/v1beta1
+          kind: PolicyException
+          metadata:
+            name: metric-with-expiry
+            namespace: default
+          spec:
+            policyRefs:
+            - name: metric-policy-c
+              kind: ValidatingPolicy
+    - sleep:
+        duration: 10s
+    - script:
+        timeout: 2m
+        content: ./check.sh patched
+  - name: delete exceptions
+    try:
+    - delete:
+        ref:
+          apiVersion: policies.kyverno.io/v1beta1
+          kind: PolicyException
+          name: metric-with-expiry
+          namespace: default
+    - delete:
+        ref:
+          apiVersion: policies.kyverno.io/v1beta1
+          kind: PolicyException
+          name: metric-no-expiry
+          namespace: default
+    - sleep:
+        duration: 10s
+    - script:
+        timeout: 2m
+        content: ./check.sh deleted
