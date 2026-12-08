@@ -212,16 +212,16 @@ func writeFlightKeyPart(b *strings.Builder, part string) {
 }
 
 func credentialScopeKey(creds *v1beta1.Credentials, policy v1beta1.ImageValidatingPolicyLike) (string, error) {
+	var ns string
+	if policy != nil {
+		ns = policy.GetNamespace()
+	}
 	if creds == nil {
-		return "", nil
+		return ns + ":", nil
 	}
 	credsHash, err := hashFlightJSON(creds)
 	if err != nil {
 		return "", err
-	}
-	var ns string
-	if policy != nil {
-		ns = policy.GetNamespace()
 	}
 	return ns + ":" + credsHash, nil
 }

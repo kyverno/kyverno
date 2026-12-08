@@ -373,6 +373,13 @@ func TestSingleflight_VerifyImageSignatures_IsolatesCredentialScope(t *testing.T
 			credsA: &v1beta1.Credentials{AllowInsecureRegistry: false},
 			credsB: &v1beta1.Credentials{AllowInsecureRegistry: true},
 		},
+		{
+			name:   "nil credentials, different namespaces",
+			nsA:    "ns-a",
+			nsB:    "ns-b",
+			credsA: nil,
+			credsB: nil,
+		},
 	}
 
 	for _, tc := range tests {
