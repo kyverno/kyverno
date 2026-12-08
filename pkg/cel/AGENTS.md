@@ -32,9 +32,13 @@ extra care and check both the CEL and legacy image-verification paths.
 
 `mpol/compiler.Compile` dispatches on evaluation mode, like `vpol`. JSON-mode
 mutation uses the existing provider/engine with `EngineRequest.JsonPayload` and
-object-root `unstructured.Unstructured` inputs and outputs. Policies use the
-normal in-cluster lifecycle, including policy validation and resource matching;
-there is no mutation-specific JSON isolation layer.
+object-root `unstructured.Unstructured` inputs and outputs. Only the CLI
+evaluates JSON-mode policies. In the cluster, the policy validation webhook
+still validates them, but every in-cluster controller gates on
+`celpolicies.IsKubernetesMode` and skips them (caches, webhook rules, admission
+policy generation, mutate-existing, reports, and status). Ownership checks that
+the CLI shares, such as `IsKyvernoOwned` and `ExceptionScope.Applies`, still
+accept JSON mode.
 See [the JSON mutation proposal](../../docs/designs/json-mutation.md) for the contract.
 
 Four of the five kinds have their own `compiler` package building a dedicated CEL `cel.Env` (`ivpol` is the outlier

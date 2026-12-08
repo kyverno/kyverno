@@ -258,7 +258,9 @@ func TestReconcile_NamespacedPolicyOnlyAcceptsOwnNamespaceExceptions(t *testing.
 	assert.Equal(t, "own", rule.Exceptions()[0].GetName())
 }
 
-func TestReconcile_JSONModeDoesNotGenerateAutogenPolicies(t *testing.T) {
+// TestReconcile_JSONModeIsNotCached verifies that the in-cluster reconciler skips JSON-mode policies,
+// which only the CLI evaluates, even when they match Pods.
+func TestReconcile_JSONModeIsNotCached(t *testing.T) {
 	ctx := context.Background()
 	policy := jsonMutationPolicy("json-pod", `[JSONPatch{op:"add",path:"/metadata/labels/mutated",value:"yes"}]`)
 	policy.Spec.MatchConstraints = &admissionregistrationv1.MatchResources{
@@ -273,7 +275,7 @@ func TestReconcile_JSONModeDoesNotGenerateAutogenPolicies(t *testing.T) {
 
 	_, err := rec.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: policy.Name}})
 	require.NoError(t, err)
-	require.Len(t, rec.Fetch(ctx, false), 1)
+	require.Empty(t, rec.Fetch(ctx, false))
 }
 
 func TestFetch(t *testing.T) {

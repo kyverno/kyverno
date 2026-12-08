@@ -170,7 +170,7 @@ func FetchValidatingPolicies(vpolLister policiesv1beta1listers.ValidatingPolicyL
 		return nil, err
 	} else {
 		for _, pol := range pols {
-			if celpolicies.IsKyvernoOwned(pol.Spec) {
+			if celpolicies.IsKubernetesMode(pol.Spec) {
 				policies = append(policies, *pol)
 			}
 		}
@@ -194,7 +194,7 @@ func FetchNamespacedValidatingPolicies(nvpolLister policiesv1beta1listers.Namesp
 	}
 	policies := make([]policiesv1beta1.NamespacedValidatingPolicy, 0, len(pols))
 	for _, pol := range pols {
-		if celpolicies.IsKyvernoOwned(pol.Spec) {
+		if celpolicies.IsKubernetesMode(pol.Spec) {
 			policies = append(policies, *pol)
 		}
 	}
@@ -211,7 +211,7 @@ func FetchMutatingPolicies(mpolLister policiesv1beta1listers.MutatingPolicyListe
 		return nil, err
 	} else {
 		for _, pol := range pols {
-			if celpolicies.IsKyvernoOwned(pol.Spec) {
+			if celpolicies.IsKubernetesMode(pol.Spec) {
 				policies = append(policies, *pol)
 			}
 		}
@@ -235,7 +235,7 @@ func FetchNamespacedMutatingPolicies(nmpolLister policiesv1beta1listers.Namespac
 	}
 	policies := make([]policiesv1beta1.NamespacedMutatingPolicy, 0, len(pols))
 	for _, pol := range pols {
-		if celpolicies.IsKyvernoOwned(pol.Spec) {
+		if celpolicies.IsKubernetesMode(pol.Spec) {
 			policies = append(policies, *pol)
 		}
 	}
@@ -252,7 +252,7 @@ func FetchImageVerificationPolicies(ivpolLister policiesv1beta1listers.ImageVali
 		return nil, err
 	} else {
 		for _, pol := range pols {
-			if celpolicies.IsKyvernoOwned(pol.Spec) {
+			if celpolicies.IsKubernetesMode(pol.Spec) {
 				policies = append(policies, *pol)
 			}
 		}
@@ -276,7 +276,7 @@ func FetchNamespacedImageVerificationPolicies(nivpolLister policiesv1beta1lister
 	}
 	policies := make([]policiesv1beta1.NamespacedImageValidatingPolicy, 0, len(pols))
 	for _, pol := range pols {
-		if celpolicies.IsKyvernoOwned(pol.Spec) {
+		if celpolicies.IsKubernetesMode(pol.Spec) {
 			policies = append(policies, *pol)
 		}
 	}

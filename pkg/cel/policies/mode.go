@@ -50,6 +50,14 @@ func IsKyvernoOwned(spec EvaluationModeAware) bool {
 	return IsKyvernoEvaluationMode(spec.EvaluationMode())
 }
 
+// IsKubernetesMode reports whether the in-cluster Kyverno controllers evaluate a policy with the
+// given spec. They evaluate only Kubernetes resources, so they skip JSON-mode policies, which only
+// the CLI evaluates, as well as policies that another controller owns. The policy validation
+// webhooks still validate JSON-mode policies, so authors see their errors at admission time.
+func IsKubernetesMode(spec EvaluationModeAware) bool {
+	return spec.EvaluationMode() == policieskyvernoio.EvaluationModeKubernetes
+}
+
 // IsKyvernoOwnedException reports whether Kyverno owns the given policy exception.
 func IsKyvernoOwnedException(polex *policiesv1beta1.PolicyException) bool {
 	return IsKyvernoEvaluationMode(polex.Spec.EvaluationMode)

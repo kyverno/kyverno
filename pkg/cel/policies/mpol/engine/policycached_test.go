@@ -167,35 +167,37 @@ func TestReconcile_PolicyCachedCondition(t *testing.T) {
 // PolicyCached condition while it owned the policy.
 func TestReconcile_PolicyCachedCondition_OtherController(t *testing.T) {
 	for _, kind := range mpolKinds {
-		t.Run(kind.name, func(t *testing.T) {
-			ctx := context.Background()
-			policy := kind.newPolicy()
-			policy.GetSpec().Mutations[0].ApplyConfiguration.Expression = "Object{"
-			writes := 0
-			cl := policyCachedTestClient(t, &interceptor.Funcs{
-				SubResourceUpdate: func(ctx context.Context, c client.Client, subResource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
-					writes++
-					return c.SubResource(subResource).Update(ctx, obj, opts...)
-				},
-			}, policy)
-			rec := newPolicyCachedReconciler(compiler.NewCompiler(), cl)
-			key := client.ObjectKeyFromObject(policy)
+		for _, mode := range []policiesv1beta1.EvaluationMode{"Envoy", "JSON"} {
+			t.Run(kind.name+"/"+string(mode), func(t *testing.T) {
+				ctx := context.Background()
+				policy := kind.newPolicy()
+				policy.GetSpec().Mutations[0].ApplyConfiguration.Expression = "Object{"
+				writes := 0
+				cl := policyCachedTestClient(t, &interceptor.Funcs{
+					SubResourceUpdate: func(ctx context.Context, c client.Client, subResource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+						writes++
+						return c.SubResource(subResource).Update(ctx, obj, opts...)
+					},
+				}, policy)
+				rec := newPolicyCachedReconciler(compiler.NewCompiler(), cl)
+				key := client.ObjectKeyFromObject(policy)
 
-			_, err := rec.Reconcile(ctx, reconcile.Request{NamespacedName: key})
-			require.Error(t, err)
-			require.Equal(t, 1, writes)
-			got := getMpol(t, cl, key, kind.empty())
-			got.GetSpec().EvaluationConfiguration = &policiesv1beta1.MutatingPolicyEvaluationConfiguration{Mode: "Envoy"}
-			require.NoError(t, cl.Update(ctx, got))
+				_, err := rec.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+				require.Error(t, err)
+				require.Equal(t, 1, writes)
+				got := getMpol(t, cl, key, kind.empty())
+				got.GetSpec().EvaluationConfiguration = &policiesv1beta1.MutatingPolicyEvaluationConfiguration{Mode: mode}
+				require.NoError(t, cl.Update(ctx, got))
 
-			_, err = rec.Reconcile(ctx, reconcile.Request{NamespacedName: key})
-			require.NoError(t, err)
-			assert.Equal(t, 1, writes)
-			cond := mpolPolicyCachedCondition(getMpol(t, cl, key, kind.empty()))
-			require.NotNil(t, cond)
-			assert.Equal(t, metav1.ConditionFalse, cond.Status)
-			assert.Empty(t, rec.Fetch(ctx, false))
-		})
+				_, err = rec.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+				require.NoError(t, err)
+				assert.Equal(t, 1, writes)
+				cond := mpolPolicyCachedCondition(getMpol(t, cl, key, kind.empty()))
+				require.NotNil(t, cond)
+				assert.Equal(t, metav1.ConditionFalse, cond.Status)
+				assert.Empty(t, rec.Fetch(ctx, false))
+			})
+		}
 	}
 }
 

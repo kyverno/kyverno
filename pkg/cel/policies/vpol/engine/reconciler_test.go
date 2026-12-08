@@ -8,11 +8,15 @@ import (
 	policieskyvernoio "github.com/kyverno/api/api/policies.kyverno.io"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	celengine "github.com/kyverno/kyverno/pkg/cel/engine"
+	"github.com/kyverno/kyverno/pkg/cel/matching"
 	"github.com/kyverno/kyverno/pkg/cel/policies/vpol/compiler"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	admissionv1 "k8s.io/api/admission/v1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	authenticationv1 "k8s.io/api/authentication/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -87,20 +91,77 @@ func (staleExceptionLister) ListForPolicy(kind, name, namespace string) ([]*poli
 	return nil, nil
 }
 
-// denyMissingTeamLabelPolicy is a JSON-mode ValidatingPolicy that fails any payload
-// without a "team" field.
+// denyMissingTeamLabelPolicy is a ValidatingPolicy that fails any ConfigMap without a "team"
+// label. ConfigMaps have no autogen variants, so the policy compiles to a single cache entry.
 func denyMissingTeamLabelPolicy(name string) *policiesv1beta1.ValidatingPolicy {
 	return &policiesv1beta1.ValidatingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
 		Spec: policiesv1beta1.ValidatingPolicySpec{
-			EvaluationConfiguration: &policiesv1beta1.EvaluationConfiguration{
-				Mode: policieskyvernoio.EvaluationModeJSON,
+			MatchConstraints: &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+					RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+						Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+						Rule: admissionregistrationv1.Rule{
+							APIGroups:   []string{""},
+							APIVersions: []string{"v1"},
+							Resources:   []string{"configmaps"},
+						},
+					},
+				}},
 			},
 			Validations: []admissionregistrationv1.Validation{
-				{Expression: "has(object.team)", Message: "object must carry a team field"},
+				{Expression: "has(object.metadata.labels) && 'team' in object.metadata.labels", Message: "object must carry a team label"},
 			},
 		},
 	}
+}
+
+// newTestEngine returns an engine over provider that matches admission requests like the admission
+// controller does.
+func newTestEngine(provider Provider) Engine {
+	return NewEngine(provider, func(string) *corev1.Namespace { return nil }, matching.NewMatcher())
+}
+
+// configMapRequest is an admission request that creates a ConfigMap without a "team" label in the
+// given namespace.
+func configMapRequest(namespace string) celengine.EngineRequest {
+	object := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata":   map[string]any{"name": "no-team-label", "namespace": namespace},
+	}}
+	return celengine.Request(
+		nil,
+		schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"},
+		schema.GroupVersionResource{Version: "v1", Resource: "configmaps"},
+		"",
+		object.GetName(),
+		namespace,
+		admissionv1.Create,
+		authenticationv1.UserInfo{},
+		object,
+		nil,
+		false,
+		nil,
+	)
+}
+
+// deploymentRequest is an admission request that creates the given Deployment.
+func deploymentRequest(object *unstructured.Unstructured) celengine.EngineRequest {
+	return celengine.Request(
+		nil,
+		schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "Deployment"},
+		schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"},
+		"",
+		object.GetName(),
+		object.GetNamespace(),
+		admissionv1.Create,
+		authenticationv1.UserInfo{},
+		object,
+		nil,
+		false,
+		nil,
+	)
 }
 
 // disallowLatestTagPolicy matches Pods and autogens onto both a built-in kind (deployments) and a
@@ -168,9 +229,8 @@ func TestReconcile_ExceptionLister_StaleCacheMissesException(t *testing.T) {
 	_, err := rec.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: policy.Name}})
 	require.NoError(t, err)
 
-	eng := NewEngine(rec, nil, nil)
-	payload := &unstructured.Unstructured{Object: map[string]any{"name": "no-team-field"}}
-	resp, err := eng.Handle(ctx, celengine.RequestFromJSON(nil, payload), nil)
+	eng := newTestEngine(rec)
+	resp, err := eng.Handle(ctx, configMapRequest("default"), nil)
 	require.NoError(t, err)
 	require.Len(t, resp.Policies, 1)
 	require.Len(t, resp.Policies[0].Rules, 1)
@@ -199,9 +259,8 @@ func TestReconcile_ManagerCacheExceptionLister_SeesException(t *testing.T) {
 	_, err := rec.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: policy.Name}})
 	require.NoError(t, err)
 
-	eng := NewEngine(rec, nil, nil)
-	payload := &unstructured.Unstructured{Object: map[string]any{"name": "no-team-field"}}
-	resp, err := eng.Handle(ctx, celengine.RequestFromJSON(nil, payload), nil)
+	eng := newTestEngine(rec)
+	resp, err := eng.Handle(ctx, configMapRequest("default"), nil)
 	require.NoError(t, err)
 	require.Len(t, resp.Policies, 1)
 	require.Len(t, resp.Policies[0].Rules, 1)
@@ -258,10 +317,6 @@ func TestReconcile_ExtractionMode(t *testing.T) {
 func TestReconcile_AutogeneratedExceptionRewriting(t *testing.T) {
 	ctx := context.Background()
 	policy := disallowLatestTagPolicy() // targets Pods, autogens Deployments
-	// Ensure we can evaluate a raw Unstructured payload without Kubernetes admission attributes.
-	policy.Spec.EvaluationConfiguration = &policiesv1beta1.EvaluationConfiguration{
-		Mode: policieskyvernoio.EvaluationModeJSON,
-	}
 
 	// Create a PolicyException with a path-based MatchCondition (object.spec...).
 	// This exception should exempt Deployments only if the rewrite successfully updates it to
@@ -293,7 +348,7 @@ func TestReconcile_AutogeneratedExceptionRewriting(t *testing.T) {
 	_, err := rec.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: policy.Name}})
 	require.NoError(t, err)
 
-	eng := NewEngine(rec, nil, nil)
+	eng := newTestEngine(rec)
 
 	// Construct a payload for a Deployment whose container is named nginx.
 	payload := &unstructured.Unstructured{
@@ -313,7 +368,7 @@ func TestReconcile_AutogeneratedExceptionRewriting(t *testing.T) {
 		},
 	}
 
-	req := celengine.RequestFromJSON(nil, payload)
+	req := deploymentRequest(payload)
 	resp, err := eng.Handle(ctx, req, nil)
 	require.NoError(t, err)
 
@@ -354,7 +409,7 @@ func TestReconcile_AutogeneratedExceptionRewriting(t *testing.T) {
 		},
 	}
 
-	reqNegative := celengine.RequestFromJSON(nil, payloadNegative)
+	reqNegative := deploymentRequest(payloadNegative)
 	respNegative, err := eng.Handle(ctx, reqNegative, nil)
 	require.NoError(t, err)
 
@@ -414,9 +469,8 @@ func TestReconcile_NamespacedPolicyOnlyAcceptsOwnNamespaceExceptions(t *testing.
 	_, err := rec.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "tenant-a", Name: "require-team"}})
 	require.NoError(t, err)
 
-	eng := NewEngine(rec, nil, nil)
-	payload := &unstructured.Unstructured{Object: map[string]any{"name": "no-team-field"}}
-	resp, err := eng.Handle(ctx, celengine.RequestFromJSON(nil, payload), nil)
+	eng := newTestEngine(rec)
+	resp, err := eng.Handle(ctx, configMapRequest("tenant-a"), nil)
 	require.NoError(t, err)
 	require.Len(t, resp.Policies, 1)
 	require.Len(t, resp.Policies[0].Rules, 1)
@@ -429,7 +483,7 @@ func TestReconcile_NamespacedPolicyOnlyAcceptsOwnNamespaceExceptions(t *testing.
 // TestReconcile_SkipsPoliciesOwnedByOtherControllers verifies that the reconciler drops a policy from
 // its cache when its evaluation mode belongs to another controller, such as Kyverno Authz.
 func TestReconcile_SkipsPoliciesOwnedByOtherControllers(t *testing.T) {
-	for _, mode := range []policiesv1beta1.EvaluationMode{"Envoy", "HTTP"} {
+	for _, mode := range []policiesv1beta1.EvaluationMode{"Envoy", "HTTP", "JSON"} {
 		t.Run(string(mode), func(t *testing.T) {
 			ctx := context.Background()
 			policy := disallowLatestTagPolicy()

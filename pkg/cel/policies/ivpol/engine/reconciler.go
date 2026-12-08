@@ -93,8 +93,8 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 		policy = &nivp
 	}
-	// skip policies owned by another controller, such as Kyverno Authz
-	if !celpolicies.IsKyvernoOwned(policy.GetSpec()) {
+	// skip JSON-mode policies and policies owned by another controller, such as Kyverno Authz
+	if !celpolicies.IsKubernetesMode(policy.GetSpec()) {
 		r.lock.Lock()
 		defer r.lock.Unlock()
 		delete(r.policies, req.NamespacedName.String())

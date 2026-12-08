@@ -41,6 +41,30 @@ func TestIsKyvernoOwned(t *testing.T) {
 	assert.False(t, IsKyvernoOwned(vpol("HTTP")))
 }
 
+func TestIsKubernetesMode(t *testing.T) {
+	vpol := func(mode string) policiesv1beta1.ValidatingPolicySpec {
+		return policiesv1beta1.ValidatingPolicySpec{
+			EvaluationConfiguration: &policiesv1beta1.EvaluationConfiguration{Mode: mode},
+		}
+	}
+	mpol := func(mode string) policiesv1beta1.MutatingPolicySpec {
+		return policiesv1beta1.MutatingPolicySpec{
+			EvaluationConfiguration: &policiesv1beta1.MutatingPolicyEvaluationConfiguration{Mode: mode},
+		}
+	}
+	assert.True(t, IsKubernetesMode(policiesv1beta1.ValidatingPolicySpec{}))
+	assert.True(t, IsKubernetesMode(vpol("")))
+	assert.True(t, IsKubernetesMode(vpol("Kubernetes")))
+	assert.False(t, IsKubernetesMode(vpol("JSON")))
+	assert.False(t, IsKubernetesMode(vpol("Envoy")))
+	assert.True(t, IsKubernetesMode(policiesv1beta1.MutatingPolicySpec{}))
+	assert.False(t, IsKubernetesMode(mpol("JSON")))
+	assert.True(t, IsKubernetesMode(policiesv1beta1.ImageValidatingPolicySpec{}))
+	assert.False(t, IsKubernetesMode(policiesv1beta1.ImageValidatingPolicySpec{
+		EvaluationConfiguration: &policiesv1beta1.EvaluationConfiguration{Mode: "JSON"},
+	}))
+}
+
 func evalMatchCondition(t *testing.T, expression string, object map[string]any) bool {
 	t.Helper()
 	env, err := cel.NewEnv(cel.Variable("object", cel.DynType))

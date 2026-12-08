@@ -54,19 +54,28 @@ kyverno test test/cli/test-mutating-policy/json-document-mutation
 ## In-cluster behavior
 
 JSON-mode MutatingPolicies follow the same lifecycle as JSON-mode
-ValidatingPolicies. JSON mode is not itself a reason to reject policy storage,
-remove the policy from providers, disable webhooks, bypass normal matching, or
-add special controller cleanup logic.
+ValidatingPolicies: you can store them in a cluster, but the in-cluster Kyverno
+controllers don't evaluate them. Only the CLI evaluates JSON-mode policies.
 
-Policy admission retains the existing requirements, including `matchConstraints`
-with resource rules. The CLI's JSON path does not require these constraints.
-When a policy is evaluated through admission, normal resource matching still
-applies and the compiler evaluates its JSON expressions against the object.
-Kubernetes-only mutation features unsupported by the JSON compiler produce
-validation/compilation errors rather than being silently reinterpreted.
+When you create or update a JSON-mode policy, the Kyverno policy validation
+webhook still validates it, with the existing requirements, including
+`matchConstraints` with resource rules. The CLI's JSON path doesn't require
+these constraints. Kubernetes-only mutation features that the JSON compiler
+doesn't support produce validation errors rather than being silently
+reinterpreted.
 
-This change does not add a different cluster-storage contract for mutation or
-change the existing validation-policy lifecycle.
+The in-cluster controllers evaluate only Kubernetes-mode policies (an omitted
+mode means `Kubernetes`). For a JSON-mode policy, they don't:
+
+- compile it into the admission, background, or reports policy caches,
+- register resource webhook rules for it,
+- generate a native admission policy from it,
+- create mutate-existing requests for it, or
+- write its status.
+
+If you switch a stored policy to JSON mode, the controllers remove it from
+their caches and webhook configurations, and delete any native admission
+policy that Kyverno generated from it.
 
 ## Expression and patch contract
 
