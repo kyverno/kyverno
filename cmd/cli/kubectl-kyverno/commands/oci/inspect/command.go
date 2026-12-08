@@ -1,7 +1,9 @@
 package inspect
 
 import (
+	"fmt"
 	"log"
+	"strings"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/command"
@@ -25,11 +27,7 @@ func Command(keychain authn.Keychain) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVarP(&options.imageRef, "image", "i", "", "image reference (tag or digest) of a pushed bundle to inspect")
-	cmd.Flags().StringVarP(&options.output, "output", "o", "", "output format (json, yaml); omit for human-readable text")
-	outputFormats := command.OutputFormats[struct{}]{
-		{Name: "json"},
-		{Name: "yaml"},
-	}
+	cmd.Flags().StringVarP(&options.output, "output", "o", "", fmt.Sprintf("output format (%s); omit for human-readable text", strings.Join(outputFormats.Names(""), ", ")))
 	if err := cmd.RegisterFlagCompletionFunc("output", func(_ *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		return outputFormats.Names(toComplete), cobra.ShellCompDirectiveNoFileComp
 	}); err != nil {
