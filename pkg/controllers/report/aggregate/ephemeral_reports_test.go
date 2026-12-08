@@ -59,7 +59,15 @@ func TestFindOwnedEphemeralReports(t *testing.T) {
 			newUID.UID = "new-uid"
 			unowned := newMeta("unowned", "resource")
 			unowned.OwnerReferences = nil
-			client := versionedfake.NewSimpleClientset(newReport(match), newReport(newMeta("changed", "other")), newReport(newUID))
+			cachedWithOwner := newMeta("owner-removed", "resource")
+			fetchedWithoutOwner := *cachedWithOwner.DeepCopy()
+			fetchedWithoutOwner.OwnerReferences = nil
+			client := versionedfake.NewSimpleClientset(
+				newReport(match),
+				newReport(newMeta("changed", "other")),
+				newReport(newUID),
+				newReport(fetchedWithoutOwner),
+			)
 			metadata := metadatainformers.NewSharedInformerFactory(metafake.NewSimpleMetadataClient(metafake.NewTestScheme()), 0)
 			c := NewController(client, nil, nil, metadata, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil).(*controller)
 			defer c.frontQueue.ShutDown()
@@ -70,7 +78,7 @@ func TestFindOwnedEphemeralReports(t *testing.T) {
 			}
 			indexer := metadata.ForResource(reportsv1.SchemeGroupVersion.WithResource(resource)).Informer().GetIndexer()
 			require.Contains(t, indexer.GetIndexers(), resourceUIDIndex)
-			for _, meta := range []metav1.ObjectMeta{match, stale, changed, recreated, unowned, newMeta("other", "other")} {
+			for _, meta := range []metav1.ObjectMeta{match, stale, changed, recreated, unowned, cachedWithOwner, newMeta("other", "other")} {
 				require.NoError(t, indexer.Add(&metav1.PartialObjectMetadata{ObjectMeta: meta}))
 			}
 			if namespace != "" {
@@ -93,7 +101,7 @@ func TestFindOwnedEphemeralReports(t *testing.T) {
 				require.True(t, ok, "expected only GET requests")
 				gets = append(gets, get.GetName())
 			}
-			require.ElementsMatch(t, []string{"match", "stale", "changed", "recreated"}, gets)
+			require.ElementsMatch(t, []string{"match", "stale", "changed", "recreated", "owner-removed"}, gets)
 		})
 	}
 }
