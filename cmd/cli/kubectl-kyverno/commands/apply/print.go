@@ -1,6 +1,8 @@
 package apply
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -20,6 +22,7 @@ import (
 	"github.com/pkg/errors"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/yaml"
 )
 
@@ -166,6 +169,63 @@ func buildExceptionMatchExpressionWithEndpoint(kinds, names []string, namespace 
 	return strings.Join(parts, " && ")
 }
 
+func sanitizeDNSNameSegment(s string) string {
+	var b strings.Builder
+	lastHyphen := false
+	for _, r := range strings.ToLower(s) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+			lastHyphen = false
+		case !lastHyphen && b.Len() > 0:
+			b.WriteByte('-')
+			lastHyphen = true
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+// exceptionName builds a deterministic PolicyException metadata.name. When endpoint identifies
+// a Kubernetes resource, it appends a DNS-safe, length-bounded endpoint segment and short SHA-256
+// digest over (group, version, resource, subresource) so cross-group and subresource exceptions
+// do not collide.
+func exceptionName(policy, rule, namespace, resourceName string, endpoint engineapi.RequestEndpoint) string {
+	base := strings.Join([]string{policy, rule, namespace, resourceName}, "-")
+	if endpoint.Resource.Resource == "" {
+		return base
+	}
+
+	sum := sha256.Sum256([]byte(strings.Join([]string{
+		endpoint.Resource.Group,
+		endpoint.Resource.Version,
+		endpoint.Resource.Resource,
+		endpoint.Subresource,
+	}, "\x00")))
+	digest := hex.EncodeToString(sum[:4])
+
+	prefixParts := make([]string, 0, 5)
+	for _, raw := range []string{
+		base,
+		endpoint.Resource.Group,
+		endpoint.Resource.Version,
+		endpoint.Resource.Resource,
+		endpoint.Subresource,
+	} {
+		if seg := sanitizeDNSNameSegment(raw); seg != "" {
+			prefixParts = append(prefixParts, seg)
+		}
+	}
+	prefix := strings.Join(prefixParts, "-")
+	maxPrefixLen := validation.DNS1123SubdomainMaxLength - len(digest) - 1
+	if len(prefix) > maxPrefixLen {
+		prefix = strings.TrimRight(prefix[:maxPrefixLen], "-")
+	}
+	if prefix == "" {
+		return digest
+	}
+	return prefix + "-" + digest
+}
+
 func printException(out io.Writer, result openreportsv1alpha1.ReportResult, ttl time.Duration, outputFormat string) error {
 	return printExceptionWithEndpoint(out, result, engineapi.RequestEndpoint{}, ttl, outputFormat)
 }
@@ -178,11 +238,6 @@ func printExceptionWithEndpoint(out io.Writer, result openreportsv1alpha1.Report
 		return nil
 	}
 	for _, r := range result.Subjects {
-		name := strings.Join([]string{result.Policy, result.Rule, r.Namespace, r.Name}, "-")
-		if endpoint.Subresource != "" {
-			name += "-" + strings.ReplaceAll(endpoint.Subresource, "/", "-")
-		}
-
 		kinds := []string{r.Kind}
 		names := []string{r.Name}
 		matchEndpoint := endpoint
@@ -195,6 +250,8 @@ func printExceptionWithEndpoint(out io.Writer, result openreportsv1alpha1.Report
 			names = append(names, r.Name+"-*")
 			matchEndpoint = engineapi.RequestEndpoint{}
 		}
+
+		name := exceptionName(result.Policy, result.Rule, r.Namespace, r.Name, matchEndpoint)
 
 		exception := policiesv1beta1.PolicyException{
 			TypeMeta: metav1.TypeMeta{

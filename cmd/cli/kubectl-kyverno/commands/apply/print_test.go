@@ -3,6 +3,7 @@ package apply
 import (
 	"bytes"
 	"context"
+	"strings"
 	"testing"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
@@ -23,6 +24,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/yaml"
 )
 
@@ -279,7 +281,9 @@ func Test_printExceptions_EndpointIsolation(t *testing.T) {
 
 	var exception policiesv1beta1.PolicyException
 	require.NoError(t, yaml.Unmarshal(bytes.TrimPrefix(buf.Bytes(), []byte("---\n")), &exception))
-	assert.Equal(t, "require-allowed-require-allowed-default-demo-status", exception.Name)
+	assert.Empty(t, validation.IsDNS1123Subdomain(exception.Name))
+	assert.LessOrEqual(t, len(exception.Name), validation.DNS1123SubdomainMaxLength)
+	assert.Contains(t, exception.Name, "alpha-example-com-v1-widgets-status-")
 	require.Len(t, exception.Spec.MatchConditions, 1)
 	compileMatchExpression(t, exception.Spec.MatchConditions[0].Expression)
 
@@ -353,4 +357,93 @@ func Test_printExceptions_EndpointIsolation(t *testing.T) {
 			assert.Equal(t, tc.wantStatus, evalResp.Policies[0].Rules[0].Status())
 		})
 	}
+}
+
+func Test_printExceptions_CrossGroupDistinctNames(t *testing.T) {
+	policy := &policiesv1beta1.ValidatingPolicy{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: policiesv1beta1.SchemeGroupVersion.String(),
+			Kind:       "ValidatingPolicy",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "require-allowed",
+		},
+	}
+
+	makeWidget := func(group string) unstructured.Unstructured {
+		return unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": group + "/v1",
+				"kind":       "Widget",
+				"metadata": map[string]any{
+					"name":      "shared",
+					"namespace": "default",
+				},
+			},
+		}
+	}
+
+	alphaGVR := schema.GroupVersionResource{Group: "alpha.example.com", Version: "v1", Resource: "widgets"}
+	betaGVR := schema.GroupVersionResource{Group: "beta.example.com", Version: "v1", Resource: "widgets"}
+	wrapped := engineapi.NewValidatingPolicyFromLike(policy)
+
+	responses := []engineapi.EngineResponse{
+		engineapi.EngineResponse{
+			Resource: makeWidget("alpha.example.com"),
+			PolicyResponse: engineapi.PolicyResponse{
+				Rules: []engineapi.RuleResponse{
+					*engineapi.RuleFail("require-allowed", engineapi.Validation, "widget must be allowed", nil),
+				},
+			},
+		}.WithPolicy(wrapped).WithRequestEndpoint(alphaGVR, ""),
+		engineapi.EngineResponse{
+			Resource: makeWidget("beta.example.com"),
+			PolicyResponse: engineapi.PolicyResponse{
+				Rules: []engineapi.RuleResponse{
+					*engineapi.RuleFail("require-allowed", engineapi.Validation, "widget must be allowed", nil),
+				},
+			},
+		}.WithPolicy(wrapped).WithRequestEndpoint(betaGVR, ""),
+	}
+
+	var buf bytes.Buffer
+	printExceptions(&buf, responses, false, "yaml", 0)
+
+	docs := strings.Split(strings.TrimSpace(buf.String()), "\n---")
+	require.Len(t, docs, 2)
+
+	exceptions := make([]policiesv1beta1.PolicyException, 0, 2)
+	for _, doc := range docs {
+		trimmed := strings.TrimPrefix(strings.TrimSpace(doc), "---\n")
+		if trimmed == "" {
+			continue
+		}
+		var exc policiesv1beta1.PolicyException
+		require.NoError(t, yaml.Unmarshal([]byte(trimmed), &exc))
+		assert.Empty(t, validation.IsDNS1123Subdomain(exc.Name), "invalid DNS name %q", exc.Name)
+		assert.LessOrEqual(t, len(exc.Name), validation.DNS1123SubdomainMaxLength)
+		compileMatchExpression(t, exc.Spec.MatchConditions[0].Expression)
+		exceptions = append(exceptions, exc)
+	}
+	require.Len(t, exceptions, 2)
+	assert.NotEqual(t, exceptions[0].Name, exceptions[1].Name)
+	assert.Contains(t, exceptions[0].Spec.MatchConditions[0].Expression, `request.resource.group == "alpha.example.com"`)
+	assert.Contains(t, exceptions[1].Spec.MatchConditions[0].Expression, `request.resource.group == "beta.example.com"`)
+
+	t.Run("long names remain DNS-safe, bounded, and distinct across groups", func(t *testing.T) {
+		longPolicy := strings.Repeat("p", 180)
+		longGroupA := strings.Repeat("a", 80) + ".example.com"
+		longGroupB := strings.Repeat("b", 80) + ".example.com"
+		nameA := exceptionName(longPolicy, "rule", "default", "shared", engineapi.RequestEndpoint{
+			Resource: schema.GroupVersionResource{Group: longGroupA, Version: "v1", Resource: "widgets"},
+		})
+		nameB := exceptionName(longPolicy, "rule", "default", "shared", engineapi.RequestEndpoint{
+			Resource: schema.GroupVersionResource{Group: longGroupB, Version: "v1", Resource: "widgets"},
+		})
+		assert.Empty(t, validation.IsDNS1123Subdomain(nameA))
+		assert.Empty(t, validation.IsDNS1123Subdomain(nameB))
+		assert.LessOrEqual(t, len(nameA), validation.DNS1123SubdomainMaxLength)
+		assert.LessOrEqual(t, len(nameB), validation.DNS1123SubdomainMaxLength)
+		assert.NotEqual(t, nameA, nameB)
+	})
 }
