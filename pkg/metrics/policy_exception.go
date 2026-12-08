@@ -18,7 +18,7 @@ func GetPolicyExceptionMetrics() PolicyExceptionMetrics {
 
 // PolicyExceptionMetrics reports an inventory of policies.kyverno.io PolicyExceptions.
 // Both instruments are gauges recomputed from informer state at scrape time, so every
-// replica reports the same series and deleted exceptions disappear on the next scrape.
+// replica reports the same series and deleted exceptions disappear from the first scrape after the informer observes the delete.
 // Labels are object identifiers only; never label with match conditions or images.
 type PolicyExceptionMetrics interface {
 	// ObserveInfo reports one series (value 1) per exception and referenced policy.

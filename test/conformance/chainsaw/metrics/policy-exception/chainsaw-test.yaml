@@ -10,10 +10,8 @@ spec:
     try:
     - apply:
         file: exceptions.yaml
-    - sleep:
-        duration: 10s
     - script:
-        timeout: 2m
+        timeout: 3m
         content: ./check.sh created
   - name: patch policyRefs
     try:
@@ -28,10 +26,8 @@ spec:
             policyRefs:
             - name: metric-policy-c
               kind: ValidatingPolicy
-    - sleep:
-        duration: 10s
     - script:
-        timeout: 2m
+        timeout: 3m
         content: ./check.sh patched
   - name: delete exceptions
     try:
@@ -47,8 +43,6 @@ spec:
           kind: PolicyException
           name: metric-no-expiry
           namespace: default
-    - sleep:
-        duration: 10s
     - script:
-        timeout: 2m
+        timeout: 3m
         content: ./check.sh deleted

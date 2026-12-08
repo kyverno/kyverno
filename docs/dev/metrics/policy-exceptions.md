@@ -1,6 +1,6 @@
 # PolicyException metrics
 
-The admission controller exports an inventory of `policies.kyverno.io` PolicyExceptions. Kyverno computes both metrics from the informer cache at scrape time, so a deleted exception disappears from the next scrape.
+The admission controller exports an inventory of `policies.kyverno.io` PolicyExceptions. Kyverno computes both metrics from the informer cache at scrape time, so a deleted exception disappears from the first scrape after the informer observes the delete.
 
 ## Metrics
 
