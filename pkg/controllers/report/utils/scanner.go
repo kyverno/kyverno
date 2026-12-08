@@ -304,7 +304,7 @@ func (s *scanner) ScanResource(
 					policyData.AddBinding(binding)
 				}
 			}
-			res, err := admissionpolicy.Validate(policyData, resource, gvr, map[string]map[string]string{}, s.client, &authenticationv1.UserInfo{}, false, "", admission.Create)
+			res, err := admissionpolicy.Validate(policyData, resource, nil, gvr, map[string]map[string]string{}, s.client, &authenticationv1.UserInfo{}, false, "", admission.Create)
 			results[&vaps[i]] = ScanResult{&res, err}
 		}
 	}
@@ -316,7 +316,7 @@ func (s *scanner) ScanResource(
 					policyData.AddBinding(binding)
 				}
 			}
-			res, err := admissionpolicy.Mutate(policyData, resource, gvr, map[string]map[string]string{}, s.client, &authenticationv1.UserInfo{}, false, true, "", admission.Create)
+			res, err := admissionpolicy.Mutate(policyData, resource, nil, gvr, map[string]map[string]string{}, s.client, &authenticationv1.UserInfo{}, false, true, "", admission.Create)
 			results[&maps[i]] = ScanResult{&res, err}
 		}
 	}

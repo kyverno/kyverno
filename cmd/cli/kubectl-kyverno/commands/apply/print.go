@@ -78,13 +78,11 @@ func printReports(out io.Writer, engineResponses []engineapi.EngineResponse, aud
 }
 
 func printExceptions(out io.Writer, engineResponses []engineapi.EngineResponse, auditWarn bool, outputFormat string, ttl time.Duration) {
-	clustered, _ := report.ComputePolicyReports(auditWarn, engineResponses...)
-	for _, report := range clustered {
-		for _, result := range report.Results {
-			if result.Result == "fail" {
-				if err := printException(out, result, ttl, outputFormat); err != nil {
-					log.Error(err)
-				}
+	results := report.ComputePolicyReportResultsForExceptions(auditWarn, engineResponses...)
+	for _, item := range results {
+		if item.Result.Result == "fail" {
+			if err := printExceptionWithEndpoint(out, item.Result, item.RequestEndpoint, ttl, outputFormat); err != nil {
+				log.Error(err)
 			}
 		}
 	}
@@ -121,11 +119,35 @@ func celStringLiteral(s string) string {
 // for a trailing "*", start with the prefix of) one of names, and object.metadata.namespace must equal
 // namespace when set.
 func buildExceptionMatchExpression(kinds, names []string, namespace string) string {
+	return buildExceptionMatchExpressionWithEndpoint(kinds, names, namespace, engineapi.RequestEndpoint{})
+}
+
+// buildExceptionMatchExpressionWithEndpoint builds a CEL matchCondition expression for the given
+// kind/name/namespace filter and, when endpoint.Resource.Resource is set, narrows the match to
+// that parent API group/version/resource and subresource (or absence of a subresource).
+func buildExceptionMatchExpressionWithEndpoint(kinds, names []string, namespace string, endpoint engineapi.RequestEndpoint) string {
 	kindLiterals := make([]string, len(kinds))
 	for i, k := range kinds {
 		kindLiterals[i] = celStringLiteral(k)
 	}
 	parts := []string{fmt.Sprintf("object.kind in [%s]", strings.Join(kindLiterals, ", "))}
+
+	if endpoint.Resource.Resource != "" {
+		if endpoint.Resource.Group == "" {
+			parts = append(parts, `(!has(request.resource.group) || request.resource.group == "")`)
+		} else {
+			parts = append(parts, fmt.Sprintf("request.resource.group == %s", celStringLiteral(endpoint.Resource.Group)))
+		}
+		if endpoint.Resource.Version != "" {
+			parts = append(parts, fmt.Sprintf("request.resource.version == %s", celStringLiteral(endpoint.Resource.Version)))
+		}
+		parts = append(parts, fmt.Sprintf("request.resource.resource == %s", celStringLiteral(endpoint.Resource.Resource)))
+		if endpoint.Subresource != "" {
+			parts = append(parts, fmt.Sprintf("has(request.subResource) && request.subResource == %s", celStringLiteral(endpoint.Subresource)))
+		} else {
+			parts = append(parts, `(!has(request.subResource) || request.subResource == "")`)
+		}
+	}
 
 	nameConds := make([]string, 0, len(names))
 	for _, n := range names {
@@ -145,6 +167,10 @@ func buildExceptionMatchExpression(kinds, names []string, namespace string) stri
 }
 
 func printException(out io.Writer, result openreportsv1alpha1.ReportResult, ttl time.Duration, outputFormat string) error {
+	return printExceptionWithEndpoint(out, result, engineapi.RequestEndpoint{}, ttl, outputFormat)
+}
+
+func printExceptionWithEndpoint(out io.Writer, result openreportsv1alpha1.ReportResult, endpoint engineapi.RequestEndpoint, ttl time.Duration, outputFormat string) error {
 	kind := policyKindForSource(result.Source)
 	if kind == "" {
 		// Native Kubernetes ValidatingAdmissionPolicy/MutatingAdmissionPolicy results aren't
@@ -153,9 +179,13 @@ func printException(out io.Writer, result openreportsv1alpha1.ReportResult, ttl 
 	}
 	for _, r := range result.Subjects {
 		name := strings.Join([]string{result.Policy, result.Rule, r.Namespace, r.Name}, "-")
+		if endpoint.Subresource != "" {
+			name += "-" + strings.ReplaceAll(endpoint.Subresource, "/", "-")
+		}
 
 		kinds := []string{r.Kind}
 		names := []string{r.Name}
+		matchEndpoint := endpoint
 		if strings.HasPrefix(result.Rule, "autogen-") {
 			if r.Kind == "CronJob" {
 				kinds = append(kinds, "Job", "Pod")
@@ -163,6 +193,7 @@ func printException(out io.Writer, result openreportsv1alpha1.ReportResult, ttl 
 				kinds = append(kinds, "Pod")
 			}
 			names = append(names, r.Name+"-*")
+			matchEndpoint = engineapi.RequestEndpoint{}
 		}
 
 		exception := policiesv1beta1.PolicyException{
@@ -183,7 +214,7 @@ func printException(out io.Writer, result openreportsv1alpha1.ReportResult, ttl 
 				MatchConditions: []admissionregistrationv1.MatchCondition{
 					{
 						Name:       "match-resource",
-						Expression: buildExceptionMatchExpression(kinds, names, r.Namespace),
+						Expression: buildExceptionMatchExpressionWithEndpoint(kinds, names, r.Namespace, matchEndpoint),
 					},
 				},
 			},

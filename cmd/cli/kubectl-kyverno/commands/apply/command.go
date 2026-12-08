@@ -913,7 +913,7 @@ func (c *ApplyCommandConfig) applyImageValidatingPolicies(
 		resp := engineapi.EngineResponse{
 			Resource:       *resource,
 			PolicyResponse: engineapi.PolicyResponse{},
-		}
+		}.WithRequestEndpoint(gvr, requestInfo.Subresource)
 
 		for _, r := range engineResponse.Policies {
 			c.printTrace(out, r.Trace)

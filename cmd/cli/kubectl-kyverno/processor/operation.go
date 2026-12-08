@@ -39,13 +39,24 @@ func NormalizeValuesOperation(operation string) (string, error) {
 //   - UPDATE: object and oldObject are both the resource
 //   - DELETE: object is null, oldObject is the resource
 func AdmissionRequestShape(operation string, resource *unstructured.Unstructured) (admissionv1.Operation, runtime.Object, runtime.Object) {
+	return AdmissionRequestShapeWithOld(operation, resource, nil)
+}
+
+// AdmissionRequestShapeWithOld maps a CLI-declared operation to the admission operation
+// and the (object, oldObject) pair, using oldResource for oldObject when provided (for
+// example, to preserve the pre-mutation resource across earlier mutations on UPDATE).
+func AdmissionRequestShapeWithOld(operation string, resource, oldResource *unstructured.Unstructured) (admissionv1.Operation, runtime.Object, runtime.Object) {
+	oldSrc := resource
+	if oldResource != nil {
+		oldSrc = oldResource
+	}
 	switch operation {
 	case "UPDATE":
-		return admissionv1.Update, resource, resource.DeepCopy()
+		return admissionv1.Update, resource, oldSrc.DeepCopy()
 	case "DELETE":
 		// deep copy so downstream mutations of the old state cannot leak into
 		// the shared resource object
-		return admissionv1.Delete, nil, resource.DeepCopy()
+		return admissionv1.Delete, nil, oldSrc.DeepCopy()
 	default:
 		return admissionv1.Create, resource, nil
 	}

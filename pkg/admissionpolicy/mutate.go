@@ -34,6 +34,7 @@ import (
 func Mutate(
 	data *engineapi.MutatingAdmissionPolicyData,
 	resource unstructured.Unstructured,
+	oldResource *unstructured.Unstructured,
 	gvr schema.GroupVersionResource,
 	namespaceSelectorMap map[string]map[string]string,
 	client dclient.Interface,
@@ -64,7 +65,7 @@ func Mutate(
 			},
 		}
 	}
-	a := newAdmissionAttributes(resource, gvr, subresource, operation, userInfo)
+	a := newAdmissionAttributes(resource, oldResource, gvr, subresource, operation, userInfo)
 
 	if len(bindings) == 0 {
 		return processMAPNoBindings(policy, resource, namespace, gvr, a, resPath, backgroundScan)

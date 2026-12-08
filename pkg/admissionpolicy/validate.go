@@ -164,6 +164,7 @@ func resolveKinds(group, version, resource string, mapper meta.RESTMapper) ([]st
 func Validate(
 	policyData *engineapi.ValidatingAdmissionPolicyData,
 	resource unstructured.Unstructured,
+	oldResource *unstructured.Unstructured,
 	gvr schema.GroupVersionResource,
 	namespaceSelectorMap map[string]map[string]string,
 	client dclient.Interface,
@@ -193,7 +194,7 @@ func Validate(
 			},
 		}
 	}
-	a := newAdmissionAttributes(resource, gvr, subresource, operation, userInfo)
+	a := newAdmissionAttributes(resource, oldResource, gvr, subresource, operation, userInfo)
 
 	if len(bindings) == 0 {
 		return processVAPNoBindings(policy, resource, namespace, a, resPath)

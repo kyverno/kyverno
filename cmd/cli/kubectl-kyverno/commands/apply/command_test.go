@@ -3058,3 +3058,140 @@ spec: {replicas: 1}
 		})
 	}
 }
+
+func TestSimulatedUpdatePreservesPreMutationOldObject(t *testing.T) {
+	const values = `apiVersion: cli.kyverno.io/v1alpha1
+kind: Values
+globalValues:
+  request.operation: UPDATE
+`
+	t.Run("MAP followed by VAP sees pre-mutation oldObject", func(t *testing.T) {
+		const policies = `apiVersion: admissionregistration.k8s.io/v1alpha1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: bump-replicas
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["apps"]
+      apiVersions: ["v1"]
+      operations: ["UPDATE"]
+      resources: ["deployments"]
+  mutations:
+  - patchType: JSONPatch
+    jsonPatch:
+      expression: '[JSONPatch{op: "replace", path: "/spec/replicas", value: 2}]'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: disallow-replica-change
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["apps"]
+      apiVersions: ["v1"]
+      operations: ["UPDATE"]
+      resources: ["deployments"]
+  validations:
+  - expression: object.spec.replicas == oldObject.spec.replicas
+    message: replicas cannot change on update
+`
+		const resource = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: default
+spec:
+  replicas: 1
+`
+		dir := t.TempDir()
+		policyPath := filepath.Join(dir, "policies.yaml")
+		resourcePath := filepath.Join(dir, "deploy.yaml")
+		valuesPath := filepath.Join(dir, "values.yaml")
+		require.NoError(t, os.WriteFile(policyPath, []byte(policies), 0o600))
+		require.NoError(t, os.WriteFile(resourcePath, []byte(resource), 0o600))
+		require.NoError(t, os.WriteFile(valuesPath, []byte(values), 0o600))
+
+		config := ApplyCommandConfig{
+			PolicyPaths:   []string{policyPath},
+			ResourcePaths: []string{resourcePath},
+			ValuesFile:    valuesPath,
+		}
+		var out bytes.Buffer
+		counts, _, _, responses, err := config.applyCommandHelper(t.Context(), &out)
+		require.NoError(t, err)
+		assert.Equal(t, 1, counts.Pass, out.String())
+		assert.Equal(t, 1, counts.Fail, out.String())
+		require.Len(t, responses, 2)
+		require.Len(t, responses[1].PolicyResponse.Rules, 1)
+		assert.Contains(t, responses[1].PolicyResponse.Rules[0].Message(), "replicas cannot change on update")
+	})
+
+	t.Run("MutatingPolicy followed by ValidatingPolicy sees pre-mutation oldObject", func(t *testing.T) {
+		const policies = `apiVersion: policies.kyverno.io/v1beta1
+kind: MutatingPolicy
+metadata:
+  name: promote-env-label
+spec:
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["UPDATE"]
+      resources: ["configmaps"]
+  mutations:
+  - patchType: JSONPatch
+    jsonPatch:
+      expression: '[JSONPatch{op: "replace", path: "/metadata/labels/env", value: "prod"}]'
+---
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: disallow-env-change
+spec:
+  validationActions: [Deny]
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["UPDATE"]
+      resources: ["configmaps"]
+  validations:
+  - expression: object.metadata.labels['env'] == oldObject.metadata.labels['env']
+    message: env label cannot change on update
+`
+		const resource = `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-cfg
+  namespace: default
+  labels:
+    env: dev
+`
+		dir := t.TempDir()
+		policyPath := filepath.Join(dir, "policies.yaml")
+		resourcePath := filepath.Join(dir, "cm.yaml")
+		valuesPath := filepath.Join(dir, "values.yaml")
+		require.NoError(t, os.WriteFile(policyPath, []byte(policies), 0o600))
+		require.NoError(t, os.WriteFile(resourcePath, []byte(resource), 0o600))
+		require.NoError(t, os.WriteFile(valuesPath, []byte(values), 0o600))
+
+		config := ApplyCommandConfig{
+			PolicyPaths:   []string{policyPath},
+			ResourcePaths: []string{resourcePath},
+			ValuesFile:    valuesPath,
+		}
+		var out bytes.Buffer
+		counts, _, _, responses, err := config.applyCommandHelper(t.Context(), &out)
+		require.NoError(t, err)
+		assert.Equal(t, 1, counts.Pass, out.String())
+		assert.Equal(t, 1, counts.Fail, out.String())
+		require.Len(t, responses, 2)
+		require.Len(t, responses[1].PolicyResponse.Rules, 1)
+		assert.Contains(t, responses[1].PolicyResponse.Rules[0].Message(), "env label cannot change on update")
+	})
+}

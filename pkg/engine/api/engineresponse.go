@@ -6,7 +6,15 @@ import (
 	datautils "github.com/kyverno/kyverno/pkg/utils/data"
 	"gomodules.xyz/jsonpatch/v2"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
+
+// RequestEndpoint identifies the parent resource GVR and optional subresource
+// targeted by an admission or CLI evaluation request.
+type RequestEndpoint struct {
+	Resource    schema.GroupVersionResource
+	Subresource string
+}
 
 // EngineResponse engine response to the action
 type EngineResponse struct {
@@ -22,6 +30,8 @@ type EngineResponse struct {
 	PolicyResponse PolicyResponse
 	// stats contains engine statistics
 	stats ExecutionStats
+	// requestEndpoint captures the parent GVR and subresource when evaluated against a Kubernetes request
+	requestEndpoint RequestEndpoint
 }
 
 func NewEngineResponse(
@@ -67,12 +77,24 @@ func (er EngineResponse) WithWarning() EngineResponse {
 	return er
 }
 
+func (er EngineResponse) WithRequestEndpoint(resource schema.GroupVersionResource, subresource string) EngineResponse {
+	er.requestEndpoint = RequestEndpoint{
+		Resource:    resource,
+		Subresource: subresource,
+	}
+	return er
+}
+
 func (er *EngineResponse) NamespaceLabels() map[string]string {
 	return er.namespaceLabels
 }
 
 func (er *EngineResponse) Policy() GenericPolicy {
 	return er.policy
+}
+
+func (er EngineResponse) RequestEndpoint() RequestEndpoint {
+	return er.requestEndpoint
 }
 
 // IsOneOf checks if any rule has status in a given list

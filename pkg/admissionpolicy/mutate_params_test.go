@@ -129,7 +129,7 @@ func Test_Mutate_ClusterScopedResourceWithParamRef(t *testing.T) {
 			client := dclient.NewFakeClientWithDisco(dyn, kube, namespacedDisco{dclient.NewFakeDiscoveryClient(nil)})
 
 			data := engineapi.NewMutatingAdmissionPolicyData(&policy, binding)
-			er, err := Mutate(data, *resource, gvr, nil, client, nil, false, true, "", admission.Create)
+			er, err := Mutate(data, *resource, nil, gvr, nil, client, nil, false, true, "", admission.Create)
 
 			if tc.wantErr != "" {
 				assert.ErrorContains(t, err, tc.wantErr)

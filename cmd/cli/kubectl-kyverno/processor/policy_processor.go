@@ -129,7 +129,8 @@ type PolicyProcessor struct {
 }
 
 func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse, error) {
-	resource := p.Resource
+	originalResource := p.Resource.DeepCopy()
+	resource := *p.Resource.DeepCopy()
 	if !p.CrdPreloaded && len(p.CrdPaths) > 0 {
 		if err := p.loadCrds(); err != nil {
 			return nil, err
@@ -205,7 +206,7 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 				for _, param := range p.ParameterResources {
 					data.AddParam(param)
 				}
-				mutateResponse, err := admissionpolicy.Mutate(data, resource, gvr, p.NamespaceSelectorMap, p.Client, &user, !p.Cluster, false, subresource, nativeOperation)
+				mutateResponse, err := admissionpolicy.Mutate(data, resource, originalResource, gvr, p.NamespaceSelectorMap, p.Client, &user, !p.Cluster, false, subresource, nativeOperation)
 				if err != nil {
 					log.Log.Error(err, "failed to apply MAP", "policy", mapPolicy.Name)
 					continue
@@ -213,6 +214,7 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 				if mutateResponse.IsEmpty() {
 					continue
 				}
+				mutateResponse = mutateResponse.WithRequestEndpoint(gvr, subresource)
 				// its fine to just error here because this function just logs the error
 				if err := p.processMutateEngineResponse(mutateResponse, resPath); err != nil {
 					log.Log.Error(err, "failed to log MAP mutation")
@@ -324,7 +326,7 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 				user = p.UserInfo.AdmissionUserInfo
 			}
 			// create engine request
-			operation, object, oldObject := AdmissionRequestShape(p.resolveOperation(), &resource)
+			operation, object, oldObject := AdmissionRequestShapeWithOld(p.resolveOperation(), &resource, originalResource)
 			request := celengine.Request(
 				contextProvider,
 				gvk,
@@ -364,7 +366,7 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 						Rules: r.Rules,
 					},
 				}
-				response = response.WithPolicy(engineapi.NewMutatingPolicyFromLike(r.Policy))
+				response = response.WithPolicy(engineapi.NewMutatingPolicyFromLike(r.Policy)).WithRequestEndpoint(gvr, subresource)
 
 				// processMutateEngineResponse counts the response, so it is not counted here as well.
 				// A response with no rules, such as the autogen copy of a Pod policy evaluated against a
@@ -458,7 +460,7 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 								Rules: rules,
 							},
 						}
-						resp = resp.WithPolicy(engineapi.NewMutatingPolicyFromLike(r.Policy))
+						resp = resp.WithPolicy(engineapi.NewMutatingPolicyFromLike(r.Policy)).WithRequestEndpoint(targetGVR, "")
 						responses = append(responses, resp)
 					}
 				}
@@ -488,7 +490,8 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 			for _, param := range p.ParameterResources {
 				policyData.AddParam(param)
 			}
-			validateResponse, _ := admissionpolicy.Validate(policyData, resource, gvr, p.NamespaceSelectorMap, p.Client, &user, !p.Cluster, subresource, nativeOperation)
+			validateResponse, _ := admissionpolicy.Validate(policyData, resource, originalResource, gvr, p.NamespaceSelectorMap, p.Client, &user, !p.Cluster, subresource, nativeOperation)
+			validateResponse = validateResponse.WithRequestEndpoint(gvr, subresource)
 			vapResponses = append(vapResponses, validateResponse)
 			p.Rc.addValidatingAdmissionResponse(validateResponse)
 		}
@@ -570,7 +573,7 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 					user = p.UserInfo.AdmissionUserInfo
 				}
 				// create engine request
-				operation, object, oldObject := AdmissionRequestShape(p.resolveOperation(), &resource)
+				operation, object, oldObject := AdmissionRequestShapeWithOld(p.resolveOperation(), &resource, originalResource)
 				request := celengine.Request(
 					contextProvider,
 					gvk,
@@ -600,7 +603,7 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 							Rules: r.Rules,
 						},
 					}
-					response = response.WithPolicy(engineapi.NewValidatingPolicyFromLike(r.Policy))
+					response = response.WithPolicy(engineapi.NewValidatingPolicyFromLike(r.Policy)).WithRequestEndpoint(gvr, subresource)
 					p.Rc.AddValidatingPolicyResponse(p.AuditWarn, response)
 					responses = append(responses, response)
 				}
@@ -754,7 +757,7 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 				user = p.UserInfo.AdmissionUserInfo
 			}
 			// create engine request
-			operation, object, oldObject := AdmissionRequestShape(p.resolveOperation(), &resource)
+			operation, object, oldObject := AdmissionRequestShapeWithOld(p.resolveOperation(), &resource, originalResource)
 			request := celengine.Request(
 				contextProvider,
 				gvk,
@@ -783,7 +786,7 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 						generateResponse := engineapi.EngineResponse{
 							Resource: *engineResponse.Trigger,
 						}
-						generateResponse = generateResponse.WithPolicy(engineapi.NewGeneratingPolicyFromLike(res.Policy))
+						generateResponse = generateResponse.WithPolicy(engineapi.NewGeneratingPolicyFromLike(res.Policy)).WithRequestEndpoint(gvr, subresource)
 						p.Rc.addGenerateResponse(generateResponse)
 						responses = append(responses, generateResponse)
 						continue
@@ -794,7 +797,7 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 							Rules: []engineapi.RuleResponse{*res.Result},
 						},
 					}
-					generateResponse = generateResponse.WithPolicy(engineapi.NewGeneratingPolicyFromLike(res.Policy))
+					generateResponse = generateResponse.WithPolicy(engineapi.NewGeneratingPolicyFromLike(res.Policy)).WithRequestEndpoint(gvr, subresource)
 					if err := p.processGenerateResponse(generateResponse, resPath); err != nil {
 						return responses, err
 					}

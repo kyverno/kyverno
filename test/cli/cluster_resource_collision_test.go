@@ -192,4 +192,35 @@ func TestApplyClusterResourceCollisions(t *testing.T) {
 			}
 		}
 	}
+
+	t.Run("generate-exceptions-subresource-endpoint", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		args := []string{
+			"apply",
+			filepath.Join(fixtureDir, "subresource-only-policy.yaml"),
+			"--cluster",
+			"--kubeconfig", kubeconfig,
+			"--namespace", "default",
+			"--generate-exceptions",
+			"--remove-color",
+		}
+		cmd := exec.CommandContext(ctx, binary, args...) // #nosec G204
+		output, err := cmd.CombinedOutput()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			t.Fatalf("expected policy violation exit status 1, got %v\n%s", err, output)
+		}
+		for _, expected := range []string{
+			"kind: PolicyException",
+			`request.resource.group == "alpha.example.com"`,
+			`request.resource.version == "v1"`,
+			`request.resource.resource == "widgets"`,
+			`has(request.subResource) && request.subResource == "status"`,
+		} {
+			if !strings.Contains(string(output), expected) {
+				t.Errorf("missing %q in generated exceptions output:\n%s", expected, output)
+			}
+		}
+	})
 }

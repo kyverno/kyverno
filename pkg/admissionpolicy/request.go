@@ -8,13 +8,17 @@ import (
 	"k8s.io/apiserver/pkg/admission"
 )
 
-func newAdmissionAttributes(resource unstructured.Unstructured, gvr schema.GroupVersionResource, subresource string, operation admission.Operation, user *authenticationv1.UserInfo) admission.Attributes {
+func newAdmissionAttributes(resource unstructured.Unstructured, oldResource *unstructured.Unstructured, gvr schema.GroupVersionResource, subresource string, operation admission.Operation, user *authenticationv1.UserInfo) admission.Attributes {
 	var object, oldObject runtime.Object
+	oldSrc := &resource
+	if oldResource != nil {
+		oldSrc = oldResource
+	}
 	switch operation {
 	case admission.Update:
-		object, oldObject = resource.DeepCopyObject(), resource.DeepCopyObject()
+		object, oldObject = resource.DeepCopyObject(), oldSrc.DeepCopyObject()
 	case admission.Delete:
-		oldObject = resource.DeepCopyObject()
+		oldObject = oldSrc.DeepCopyObject()
 	default:
 		object = resource.DeepCopyObject()
 	}
