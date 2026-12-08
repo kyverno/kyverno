@@ -667,6 +667,26 @@ func TestHandle_NegativeObjectSelector(t *testing.T) {
 			},
 			wantMatched: false,
 		},
+		{
+			name: "NotIn matches unlabeled resource on DELETE",
+			requirement: metav1.LabelSelectorRequirement{
+				Key:      "skip",
+				Operator: metav1.LabelSelectorOpNotIn,
+				Values:   []string{"true"},
+			},
+			operation: admissionv1.Delete,
+			oldObj: &unstructured.Unstructured{
+				Object: map[string]interface{}{
+					"apiVersion": "v1",
+					"kind":       "ConfigMap",
+					"metadata": map[string]interface{}{
+						"name":      "selected",
+						"namespace": "default",
+					},
+				},
+			},
+			wantMatched: true,
+		},
 	}
 
 	comp := compiler.NewCompiler()

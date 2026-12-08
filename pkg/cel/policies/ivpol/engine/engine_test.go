@@ -1745,6 +1745,18 @@ func TestHandle_NegativeObjectSelector(t *testing.T) {
 			wantValCount:   0,
 			wantMutPatched: false,
 		},
+		{
+			name: "NotIn matches unlabeled pod on DELETE",
+			requirement: metav1.LabelSelectorRequirement{
+				Key:      "skip",
+				Operator: metav1.LabelSelectorOpNotIn,
+				Values:   []string{"true"},
+			},
+			operation:      v1.Delete,
+			rawOldObj:      []byte(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"selected","namespace":"default"},"spec":{"containers":[{"name":"main","image":"ghcr.io/kyverno/test-verify-image:signed"}]}}`),
+			wantValCount:   1,
+			wantMutPatched: false,
+		},
 	}
 
 	for _, tc := range cases {

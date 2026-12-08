@@ -1371,4 +1371,3 @@ func TestHandle_NegativeObjectSelectorOnCreate(t *testing.T) {
 		})
 	}
 }
-
