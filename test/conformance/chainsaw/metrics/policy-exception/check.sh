@@ -13,12 +13,12 @@ series() { printf '%s{exception_name="%s",exception_namespace="%s",policy_kind="
 for pod in $pods; do
   out=$(kubectl get --raw "/api/v1/namespaces/kyverno/pods/${pod}:8000/proxy/metrics")
   # Guard against an empty or partial scrape passing vacuously.
-  echo "$out" | grep -q '^kyverno_' || { echo "$pod: no kyverno_ metrics in scrape"; exit 1; }
+  grep -q '^kyverno_' <<<"$out" || { echo "$pod: no kyverno_ metrics in scrape"; exit 1; }
 
   # Drop otel_scope_* labels the exporter may add; label names are sorted, so order is stable.
   strip() { sed -E 's/,?otel_scope_[a-z_]+="[^"]*"//g'; }
-  got_info=$(echo "$out" | grep "^${info}{" | strip | sort || true)
-  got_exp=$(echo "$out" | grep "^${exp}{" | strip | sort || true)
+  got_info=$(grep "^${info}{" <<<"$out" | strip | sort || true)
+  got_exp=$(grep "^${exp}{" <<<"$out" | strip | sort || true)
 
   case "$phase" in
     created)
