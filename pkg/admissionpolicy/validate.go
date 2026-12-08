@@ -341,6 +341,15 @@ func processVAPWithoutClient(policy *admissionregistrationv1.ValidatingAdmission
 				matchedParams = paramList
 			}
 
+			if matchedParams == nil && policy.Spec.ParamKind != nil {
+				ruleResp := parameterNotFoundResponse(policy.Name, engineapi.Validation, binding.Spec.ParamRef, policy.Spec.FailurePolicy).WithVAPBinding(&bindings[i])
+				er.PolicyResponse.Add(engineapi.ExecutionStats{}, *ruleResp)
+				if ruleResp.Status() == engineapi.RuleStatusError {
+					return er, nil
+				}
+				continue
+			}
+
 			engineResponse, err := validateResource(policy, &bindings[i], resource, matchedParams, namespace, a)
 			if err != nil {
 				vapLogger.Error(err, "failed to validate resource with params for validatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)

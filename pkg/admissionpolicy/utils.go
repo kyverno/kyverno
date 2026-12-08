@@ -151,6 +151,16 @@ func IsValidatingAdmissionPolicyRegistered(kubeClient kubernetes.Interface) (boo
 	return false, nil
 }
 
+func parameterNotFoundResponse(policyName string, ruleType engineapi.RuleType, paramRef *admissionregistrationv1.ParamRef, failurePolicy *admissionregistrationv1.FailurePolicyType) *engineapi.RuleResponse {
+	if paramRef.ParameterNotFoundAction == nil || *paramRef.ParameterNotFoundAction == admissionregistrationv1.AllowAction {
+		return engineapi.RulePass(policyName, ruleType, "no parameters matched; parameterNotFoundAction is Allow", nil)
+	}
+	if failurePolicy != nil && *failurePolicy == admissionregistrationv1.Ignore {
+		return engineapi.RuleSkip(policyName, ruleType, "no parameters matched; failurePolicy is Ignore", nil)
+	}
+	return engineapi.RuleError(policyName, ruleType, "no parameters matched for policy binding with Deny parameterNotFoundAction", nil, nil)
+}
+
 // Collect params collects parameter resources from a live cluster
 func CollectParams(ctx context.Context, client engineapi.Client, paramKind *admissionregistrationv1.ParamKind, paramRef *admissionregistrationv1.ParamRef, namespace string) ([]runtime.Object, error) {
 	var params []runtime.Object

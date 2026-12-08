@@ -232,6 +232,15 @@ func processMAPWithoutClient(policy *admissionregistrationv1beta1.MutatingAdmiss
 				matchedParams = paramList
 			}
 
+			if matchedParams == nil && policy.Spec.ParamKind != nil {
+				ruleResp := parameterNotFoundResponse(policy.Name, engineapi.Mutation, convertParamRef(binding.Spec.ParamRef), (*admissionregistrationv1.FailurePolicyType)(policy.Spec.FailurePolicy)).WithMAPBinding(&bindings[i])
+				er.PolicyResponse.Add(engineapi.ExecutionStats{}, *ruleResp)
+				if ruleResp.Status() == engineapi.RuleStatusError {
+					return er, nil
+				}
+				continue
+			}
+
 			newEr, err := mutateResource(policy, &bindings[i], resource, matchedParams, gvr, namespace, a, backgroundScan)
 			if err != nil {
 				mapLogger.Error(err, "failed to mutate resource for mutatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)

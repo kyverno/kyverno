@@ -28,3 +28,33 @@ spec:
     name: replica-limits
     namespace: trusted
     parameterNotFoundAction: Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: missing-parameter-allowed
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [apps]
+      apiVersions: [v1]
+      operations: [CREATE, UPDATE]
+      resources: [deployments]
+  validations:
+  - expression: params != null
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: missing-parameter-allowed
+spec:
+  policyName: missing-parameter-allowed
+  validationActions: [Deny]
+  paramRef:
+    name: replica-limits
+    namespace: missing
+    parameterNotFoundAction: Allow
