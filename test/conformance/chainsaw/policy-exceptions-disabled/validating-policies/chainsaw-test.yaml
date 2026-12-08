@@ -47,8 +47,8 @@ spec:
           for pod in $(kubectl get pods -n kyverno -l app.kubernetes.io/component=admission-controller -o jsonpath='{.items[*].metadata.name}'); do
             out=$(kubectl get --raw "/api/v1/namespaces/kyverno/pods/${pod}:8000/proxy/metrics")
             # Guard against an empty scrape passing vacuously.
-            echo "$out" | grep -q '^kyverno_'
-            if echo "$out" | grep -q '^kyverno_policy_exception_'; then
+            grep -q '^kyverno_' <<<"$out"
+            if grep -q '^kyverno_policy_exception_' <<<"$out"; then
               echo "$pod: unexpected kyverno_policy_exception_ series"; exit 1
             fi
           done
