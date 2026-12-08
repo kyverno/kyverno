@@ -6,11 +6,14 @@ import (
 	"testing"
 	"time"
 
-	policiesv1alpha1 "github.com/kyverno/api/api/policies.kyverno.io/v1alpha1"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/stretchr/testify/assert"
 	"go.opentelemetry.io/otel/metric"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	fakediscovery "k8s.io/client-go/discovery/fake"
+	clienttesting "k8s.io/client-go/testing"
 )
 
 type fakeMetrics struct {
@@ -40,7 +43,7 @@ func polex(ns, name string, expires *time.Time, refs ...policiesv1beta1.PolicyRe
 }
 
 func ref(kind, name string) policiesv1beta1.PolicyRef {
-	return policiesv1alpha1.PolicyRef{Kind: kind, Name: name}
+	return policiesv1beta1.PolicyRef{Kind: kind, Name: name}
 }
 
 func TestCollect(t *testing.T) {
@@ -90,6 +93,34 @@ func TestCollect(t *testing.T) {
 			sort.Strings(f.info)
 			assert.Equal(t, tt.wantInfo, f.info)
 			assert.Equal(t, tt.wantExpire, f.expires)
+		})
+	}
+}
+
+func TestHasPolicyExceptions(t *testing.T) {
+	t.Parallel()
+	gv := policiesv1beta1.SchemeGroupVersion.String()
+	tests := []struct {
+		name      string
+		resources []*metav1.APIResourceList
+		reactErr  error
+		want      bool
+	}{
+		{"served", []*metav1.APIResourceList{{GroupVersion: gv, APIResources: []metav1.APIResource{{Name: "policyexceptions"}}}}, nil, true},
+		{"group version without the resource", []*metav1.APIResourceList{{GroupVersion: gv, APIResources: []metav1.APIResource{{Name: "validatingpolicies"}}}}, nil, false},
+		{"crd absent", nil, nil, false},
+		{"discovery error", nil, apierrors.NewServiceUnavailable("down"), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			fd := &fakediscovery.FakeDiscovery{Fake: &clienttesting.Fake{Resources: tt.resources}}
+			if tt.reactErr != nil {
+				fd.AddReactor("get", "resource", func(clienttesting.Action) (bool, runtime.Object, error) {
+					return true, nil, tt.reactErr
+				})
+			}
+			assert.Equal(t, tt.want, hasPolicyExceptions(fd))
 		})
 	}
 }

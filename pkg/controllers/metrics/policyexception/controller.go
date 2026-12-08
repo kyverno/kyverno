@@ -2,13 +2,17 @@ package policyexception
 
 import (
 	"context"
+	"slices"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	policiesv1beta1informers "github.com/kyverno/kyverno/pkg/client/informers/externalversions/policies.kyverno.io/v1beta1"
 	policiesv1beta1listers "github.com/kyverno/kyverno/pkg/client/listers/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/metrics"
 	"go.opentelemetry.io/otel/metric"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/client-go/discovery"
 )
 
 type controller struct {
@@ -18,7 +22,12 @@ type controller struct {
 }
 
 // NewController registers a scrape-time callback; call it before the informers start.
-func NewController(informer policiesv1beta1informers.PolicyExceptionInformer, checkNamespace func(string) bool) {
+// It skips registration when the PolicyException API is not discoverable, so an
+// absent CRD never leaves an informer that blocks the cache sync.
+func NewController(discoveryClient discovery.ServerResourcesInterface, informer policiesv1beta1informers.PolicyExceptionInformer, checkNamespace func(string) bool) {
+	if !hasPolicyExceptions(discoveryClient) {
+		return
+	}
 	c := controller{
 		metrics:        metrics.GetPolicyExceptionMetrics(),
 		lister:         informer.Lister(),
@@ -29,6 +38,20 @@ func NewController(informer policiesv1beta1informers.PolicyExceptionInformer, ch
 			logger.Error(err, "Failed to register callback")
 		}
 	}
+}
+
+func hasPolicyExceptions(client discovery.ServerResourcesInterface) bool {
+	gv := policiesv1beta1.SchemeGroupVersion.String()
+	resources, err := client.ServerResourcesForGroupVersion(gv)
+	if err != nil {
+		if !apierrors.IsNotFound(err) {
+			logger.Error(err, "failed to discover PolicyException API, skipping metrics", "groupVersion", gv)
+		} else {
+			logger.Info("PolicyException API not installed, skipping metrics", "groupVersion", gv)
+		}
+		return false
+	}
+	return slices.ContainsFunc(resources.APIResources, func(r metav1.APIResource) bool { return r.Name == "policyexceptions" })
 }
 
 func (c *controller) report(ctx context.Context, observer metric.Observer) error {

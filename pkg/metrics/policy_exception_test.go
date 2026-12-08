@@ -63,3 +63,25 @@ func TestPolicyExceptionMetrics_InfoAndExpiresAt(t *testing.T) {
 	name, _ := attrValue(info[0], "exception_name")
 	assert.Equal(t, "b", name)
 }
+
+func TestPolicyExceptionMetrics_ReinitReregistersCallback(t *testing.T) {
+	t.Parallel()
+	newMeter := func() (sdkmetric.Reader, metric.Meter) {
+		reader := sdkmetric.NewManualReader()
+		return reader, sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)).Meter("test")
+	}
+	m := &policyExceptionMetrics{logger: logr.Discard()}
+	_, meter1 := newMeter()
+	m.init(meter1)
+	// The controller registers after the first init, as in production.
+	_, err := m.RegisterCallback(func(ctx context.Context, observer metric.Observer) error {
+		m.ObserveInfo(ctx, observer, "ns", "a", "ValidatingPolicy", "pol")
+		return nil
+	})
+	assert.NoError(t, err)
+
+	// A meter-provider re-init must carry the stored callback to the new meter.
+	reader2, meter2 := newMeter()
+	m.init(meter2)
+	assert.Len(t, gaugePoints(t, reader2, "kyverno_policy_exception_info"), 1)
+}

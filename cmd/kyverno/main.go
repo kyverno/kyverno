@@ -536,9 +536,10 @@ func main() {
 		updaterequestmetricscontroller.NewController(
 			kyvernoInformer.Kyverno().V2().UpdateRequests(),
 		)
-		// Registers the PolicyException lister before the informer start below.
+		// Registers the PolicyException lister before the informer start below; skipped if the CRD is absent.
 		if internal.PolicyExceptionEnabled() && !internal.MetricsExportDisabled() {
 			policyexceptionmetricscontroller.NewController(
+				setup.KubeClient.Discovery(),
 				kyvernoInformer.Policies().V1beta1().PolicyExceptions(),
 				func(ns string) bool { return metrics.GetManager().Config().CheckNamespace(ns) },
 			)
