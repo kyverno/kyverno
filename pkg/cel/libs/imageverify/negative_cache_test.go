@@ -1,0 +1,242 @@
+package imageverify
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/go-logr/logr"
+	"github.com/google/cel-go/common/types"
+	"github.com/google/go-containerregistry/pkg/name"
+	gcrv1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
+	"github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	imageverifycache "github.com/kyverno/kyverno/pkg/image/verification/cache"
+	"github.com/kyverno/sdk/extensions/imagedataloader"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+func Test_isTransientVerifyError(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{name: "deterministic unsigned", err: errors.New("no matching signatures"), want: false},
+		{name: "deterministic identity mismatch", err: errors.New("subject mismatch"), want: false},
+		{name: "404 not found", err: &transport.Error{StatusCode: http.StatusNotFound}, want: false},
+		{name: "context canceled", err: fmt.Errorf("wrapped: %w", context.Canceled), want: true},
+		{name: "context deadline exceeded", err: fmt.Errorf("wrapped: %w", context.DeadlineExceeded), want: true},
+		{name: "net error", err: &net.OpError{Op: "dial", Err: errors.New("connection refused")}, want: true},
+		{name: "url error", err: &url.Error{Op: "Get", URL: "https://rekor.sigstore.dev", Err: errors.New("timeout")}, want: true},
+		{name: "401 unauthorized", err: &transport.Error{StatusCode: http.StatusUnauthorized}, want: true},
+		{name: "403 forbidden", err: &transport.Error{StatusCode: http.StatusForbidden}, want: true},
+		{name: "408 request timeout", err: &transport.Error{StatusCode: http.StatusRequestTimeout}, want: true},
+		{name: "429 too many requests", err: &transport.Error{StatusCode: http.StatusTooManyRequests}, want: true},
+		{name: "503 service unavailable", err: &transport.Error{StatusCode: http.StatusServiceUnavailable}, want: true},
+		{name: "tuf metadata error", err: errors.New("failed to update TUF root"), want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, isTransientVerifyError(tt.err))
+		})
+	}
+}
+
+func Test_VerifyImageSignature_NegativeCache(t *testing.T) {
+	digestImg := "example.com/repo@sha256:0000000000000000000000000000000000000000000000000000000000000001"
+	tagImg := "example.com/repo:latest"
+	attestor := v1beta1.Attestor{
+		Name:   "signer",
+		Cosign: &v1beta1.Cosign{Key: &v1beta1.Key{Data: "KEY-A"}},
+	}
+
+	newPolicy := func(ns, secret string) *v1beta1.ImageValidatingPolicy {
+		var creds *v1beta1.Credentials
+		if secret != "" {
+			creds = &v1beta1.Credentials{Secrets: []string{secret}}
+		}
+		return &v1beta1.ImageValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-ivpol", Namespace: ns},
+			Spec:       v1beta1.ImageValidatingPolicySpec{Credentials: creds},
+		}
+	}
+
+	newIvFuncs := func(t *testing.T, pol *v1beta1.ImageValidatingPolicy, imgCtx imagedataloader.ImageContext, ivCache imageverifycache.Client, verifier cosignImageVerifier) Runtime {
+		t.Helper()
+		f := &IvFuncs{
+			Adapter:        types.DefaultTypeAdapter,
+			logger:         logr.Discard(),
+			policy:         pol,
+			creds:          pol.GetSpec().Credentials,
+			cosignVerifier: verifier,
+			notaryVerifier: &negTestNotaryVerifier{},
+		}
+		return NewRuntimeForPolicy(context.Background(), f, imgCtx, ivCache, &ImageVerificationResults{})
+	}
+
+	newNegativeTestCache := func(t *testing.T) imageverifycache.Client {
+		t.Helper()
+		ivCache, err := imageverifycache.New(
+			imageverifycache.WithMaxSize(0),
+			imageverifycache.WithTTLDuration(0),
+			imageverifycache.WithNegativeTTLDuration(time.Minute),
+		)
+		require.NoError(t, err)
+		return ivCache
+	}
+
+	t.Run("caches deterministic failure on digest and replays diagnostics", func(t *testing.T) {
+		ivCache := newNegativeTestCache(t)
+
+		verifier := &negTestCosignVerifier{err: errors.New("no matching signatures")}
+		imgCtx := &countingImageContext{}
+		pol := newPolicy("ns-a", "")
+
+		rt1 := newIvFuncs(t, pol, imgCtx, ivCache, verifier)
+		out1 := rt1.functions.verify_image_signature_string_stringarray(types.String(digestImg), rt1.functions.NativeToValue([]v1beta1.Attestor{attestor}))
+		assert.Equal(t, int64(0), out1.Value())
+		assert.Equal(t, int32(1), verifier.calls.Load())
+		assert.Equal(t, int32(1), imgCtx.calls.Load())
+
+		rt2 := newIvFuncs(t, pol, imgCtx, ivCache, verifier)
+		out2 := rt2.functions.verify_image_signature_string_stringarray(types.String(digestImg), rt2.functions.NativeToValue([]v1beta1.Attestor{attestor}))
+		assert.Equal(t, int64(0), out2.Value())
+		assert.Equal(t, int32(1), verifier.calls.Load(), "negative cache hit must skip verifier")
+		assert.Equal(t, int32(1), imgCtx.calls.Load(), "negative cache hit must skip imgCtx.Get")
+		assert.Contains(t, rt2.VerificationDiagnostics(), "no matching signatures", "negative cache hit must replay diagnostics")
+	})
+
+	t.Run("never caches transient errors", func(t *testing.T) {
+		ivCache := newNegativeTestCache(t)
+
+		verifier := &negTestCosignVerifier{err: context.DeadlineExceeded}
+		imgCtx := &countingImageContext{}
+		pol := newPolicy("ns-a", "")
+
+		rt1 := newIvFuncs(t, pol, imgCtx, ivCache, verifier)
+		_ = rt1.functions.verify_image_signature_string_stringarray(types.String(digestImg), rt1.functions.NativeToValue([]v1beta1.Attestor{attestor}))
+		rt2 := newIvFuncs(t, pol, imgCtx, ivCache, verifier)
+		_ = rt2.functions.verify_image_signature_string_stringarray(types.String(digestImg), rt2.functions.NativeToValue([]v1beta1.Attestor{attestor}))
+
+		assert.Equal(t, int32(2), verifier.calls.Load(), "transient error must not be negatively cached")
+	})
+
+	t.Run("never caches mutable tag references", func(t *testing.T) {
+		ivCache := newNegativeTestCache(t)
+
+		verifier := &negTestCosignVerifier{err: errors.New("no matching signatures")}
+		imgCtx := &countingImageContext{}
+		pol := newPolicy("ns-a", "")
+
+		rt1 := newIvFuncs(t, pol, imgCtx, ivCache, verifier)
+		_ = rt1.functions.verify_image_signature_string_stringarray(types.String(tagImg), rt1.functions.NativeToValue([]v1beta1.Attestor{attestor}))
+		rt2 := newIvFuncs(t, pol, imgCtx, ivCache, verifier)
+		_ = rt2.functions.verify_image_signature_string_stringarray(types.String(tagImg), rt2.functions.NativeToValue([]v1beta1.Attestor{attestor}))
+
+		assert.Equal(t, int32(2), verifier.calls.Load(), "mutable tag must not be negatively cached")
+	})
+
+	t.Run("isolates negative cache by credential scope", func(t *testing.T) {
+		ivCache := newNegativeTestCache(t)
+
+		verifier := &negTestCosignVerifier{err: errors.New("no matching signatures")}
+		imgCtx := &countingImageContext{}
+
+		rtA := newIvFuncs(t, newPolicy("ns-a", "secret-a"), imgCtx, ivCache, verifier)
+		_ = rtA.functions.verify_image_signature_string_stringarray(types.String(digestImg), rtA.functions.NativeToValue([]v1beta1.Attestor{attestor}))
+
+		rtB := newIvFuncs(t, newPolicy("ns-b", "secret-b"), imgCtx, ivCache, verifier)
+		_ = rtB.functions.verify_image_signature_string_stringarray(types.String(digestImg), rtB.functions.NativeToValue([]v1beta1.Attestor{attestor}))
+
+		assert.Equal(t, int32(2), verifier.calls.Load(), "different credential scopes must not share negative cache")
+	})
+
+	t.Run("caches deterministic attestation failure on digest", func(t *testing.T) {
+		ivCache := newNegativeTestCache(t)
+		attest := v1beta1.Attestation{
+			Name:   "provenance",
+			InToto: &v1beta1.InToto{Type: "https://slsa.dev/provenance/v1"},
+		}
+		verifier := &negTestCosignVerifier{}
+		imgCtx := &countingImageContext{}
+		pol := newPolicy("ns-a", "")
+
+		newAttFuncs := func() Runtime {
+			f := &IvFuncs{
+				Adapter:         types.DefaultTypeAdapter,
+				logger:          logr.Discard(),
+				policy:          pol,
+				attestationList: map[string]v1beta1.Attestation{"provenance": attest},
+				cosignVerifier:  verifier,
+				notaryVerifier:  &negTestNotaryVerifier{},
+			}
+			return NewRuntimeForPolicy(context.Background(), f, imgCtx, ivCache, &ImageVerificationResults{})
+		}
+
+		rt1 := newAttFuncs()
+		out1 := rt1.functions.verify_image_attestations_string_string_stringarray(
+			types.String(digestImg),
+			types.String("provenance"),
+			rt1.functions.NativeToValue([]v1beta1.Attestor{attestor}),
+		)
+		assert.Equal(t, int64(0), out1.Value())
+		assert.Equal(t, int32(1), verifier.attCalls.Load())
+
+		rt2 := newAttFuncs()
+		out2 := rt2.functions.verify_image_attestations_string_string_stringarray(
+			types.String(digestImg),
+			types.String("provenance"),
+			rt2.functions.NativeToValue([]v1beta1.Attestor{attestor}),
+		)
+		assert.Equal(t, int64(0), out2.Value())
+		assert.Equal(t, int32(1), verifier.attCalls.Load(), "attestation negative cache hit must skip verifier")
+		assert.Contains(t, rt2.VerificationDiagnostics(), "not implemented")
+	})
+}
+
+type countingImageContext struct {
+	imagedataloader.ImageContext
+	calls atomic.Int32
+}
+
+func (c *countingImageContext) Get(context.Context, string, []remote.Option, []name.Option) (*imagedataloader.ImageData, error) {
+	c.calls.Add(1)
+	return &imagedataloader.ImageData{}, nil
+}
+
+type negTestCosignVerifier struct {
+	calls    atomic.Int32
+	attCalls atomic.Int32
+	err      error
+}
+
+func (v *negTestCosignVerifier) VerifyImageSignature(context.Context, *imagedataloader.ImageData, *v1beta1.Attestor) error {
+	v.calls.Add(1)
+	return v.err
+}
+
+func (v *negTestCosignVerifier) VerifyAttestationSignature(context.Context, *imagedataloader.ImageData, *v1beta1.Attestation, *v1beta1.Attestor) error {
+	v.attCalls.Add(1)
+	return errors.New("not implemented")
+}
+
+type negTestNotaryVerifier struct{}
+
+func (v *negTestNotaryVerifier) VerifyImageSignature(context.Context, *imagedataloader.ImageData, string, string) error {
+	return nil
+}
+
+func (v *negTestNotaryVerifier) VerifyAttestationSignature(context.Context, *imagedataloader.ImageData, string, string, string) ([]gcrv1.Descriptor, error) {
+	return nil, nil
+}
