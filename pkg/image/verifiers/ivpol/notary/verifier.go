@@ -114,9 +114,12 @@ func (v *Verifier) VerifyAttestationSignature(
 		logger.Error(err, "image verification failed")
 		return nil, err
 	}
-	imageMu.Lock()
-	referrers, err := image.FetchReferrers(referrerType)
-	imageMu.Unlock()
+	var referrers []gcrv1.Descriptor
+	func() {
+		imageMu.Lock()
+		defer imageMu.Unlock()
+		referrers, err = image.FetchReferrers(referrerType)
+	}()
 	if err != nil {
 		err := errors.Wrapf(err, "failed to fetch referrers")
 		logger.Error(err, "image attestation verification failed")
@@ -130,9 +133,11 @@ func (v *Verifier) VerifyAttestationSignature(
 	})
 	if found >= 0 {
 		r := referrers[found]
-		imageMu.Lock()
-		image.AddVerifiedReferrer(r)
-		imageMu.Unlock()
+		func() {
+			imageMu.Lock()
+			defer imageMu.Unlock()
+			image.AddVerifiedReferrer(r)
+		}()
 		return []gcrv1.Descriptor{r}, nil
 	}
 
