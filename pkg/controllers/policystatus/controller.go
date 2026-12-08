@@ -9,6 +9,7 @@ import (
 	"github.com/go-logr/logr"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	auth "github.com/kyverno/kyverno/pkg/auth/checker"
+	celpolicies "github.com/kyverno/kyverno/pkg/cel/policies"
 	ivpolautogen "github.com/kyverno/kyverno/pkg/cel/policies/ivpol/autogen"
 	mpolautogen "github.com/kyverno/kyverno/pkg/cel/policies/mpol/autogen"
 	vpolautogen "github.com/kyverno/kyverno/pkg/cel/policies/vpol/autogen"
@@ -208,6 +209,25 @@ func NewController(
 	if err != nil {
 		logger.Error(err, "failed to register event handlers for NamespacedGeneratingPolicy")
 	}
+	// status.autogen depends on API discovery: a custom pod controller whose CRD is registered after
+	// the policy has to be listed without anyone editing the policy
+	for _, source := range []struct {
+		policyType string
+		informer   cache.SharedInformer
+	}{
+		{webhook.ValidatingPolicyType, vpolInformer.Informer()},
+		{webhook.NamespacedValidatingPolicyType, nvpolInformer.Informer()},
+		{webhook.ImageValidatingPolicyType, ivpolInformer.Informer()},
+		{webhook.NamespacedImageValidatingPolicyType, nivpolInformer.Informer()},
+		{webhook.MutatingPolicyType, mpolInformer.Informer()},
+		{webhook.NamespacedMutatingPolicyType, nmpolInformer.Informer()},
+	} {
+		if err := controllerutils.AddResyncHandler(source.informer, func(policy metav1.Object) {
+			c.queue.Add(webhook.BuildRecorderKey(source.policyType, policy.GetName(), policy.GetNamespace()))
+		}); err != nil {
+			logger.Error(err, "failed to register resync handler", "policyKind", source.policyType)
+		}
+	}
 	return c
 }
 
@@ -248,6 +268,9 @@ func (c controller) reconcile(ctx context.Context, logger logr.Logger, key strin
 			if err != nil {
 				return err
 			}
+			if !celpolicies.IsKyvernoOwned(vpol.Spec) {
+				return nil
+			}
 			return c.updateVpolStatus(ctx, vpol)
 		})
 	case webhook.NamespacedValidatingPolicyType:
@@ -255,6 +278,9 @@ func (c controller) reconcile(ctx context.Context, logger logr.Logger, key strin
 			nvpol, err := c.client.PoliciesV1beta1().NamespacedValidatingPolicies(namespace).Get(ctx, name, metav1.GetOptions{})
 			if err != nil {
 				return err
+			}
+			if !celpolicies.IsKyvernoOwned(nvpol.Spec) {
+				return nil
 			}
 			return c.updateNVpolStatus(ctx, nvpol)
 		})
@@ -264,6 +290,9 @@ func (c controller) reconcile(ctx context.Context, logger logr.Logger, key strin
 			if err != nil {
 				return err
 			}
+			if !celpolicies.IsKyvernoOwned(ivpol.Spec) {
+				return nil
+			}
 			return c.updateIvpolStatus(ctx, ivpol)
 		})
 	case webhook.NamespacedImageValidatingPolicyType:
@@ -271,6 +300,9 @@ func (c controller) reconcile(ctx context.Context, logger logr.Logger, key strin
 			nivpol, err := c.client.PoliciesV1beta1().NamespacedImageValidatingPolicies(namespace).Get(ctx, name, metav1.GetOptions{})
 			if err != nil {
 				return err
+			}
+			if !celpolicies.IsKyvernoOwned(nivpol.Spec) {
+				return nil
 			}
 			return c.updateNivpolStatus(ctx, nivpol)
 		})
@@ -280,6 +312,9 @@ func (c controller) reconcile(ctx context.Context, logger logr.Logger, key strin
 			if err != nil {
 				return err
 			}
+			if !celpolicies.IsKyvernoOwned(mpol.Spec) {
+				return nil
+			}
 			return c.updateMpolStatus(ctx, mpol)
 		})
 	case webhook.NamespacedMutatingPolicyType:
@@ -287,6 +322,9 @@ func (c controller) reconcile(ctx context.Context, logger logr.Logger, key strin
 			nmpol, err := c.client.PoliciesV1beta1().NamespacedMutatingPolicies(namespace).Get(ctx, name, metav1.GetOptions{})
 			if err != nil {
 				return err
+			}
+			if !celpolicies.IsKyvernoOwned(nmpol.Spec) {
+				return nil
 			}
 			return c.updateNMpolStatus(ctx, nmpol)
 		})
@@ -487,6 +525,11 @@ func (c controller) reconcileBeta1Conditions(ctx context.Context, policy enginea
 	var autogenMatchConstraints []*admissionregistrationv1.MatchResources
 	status := &policiesv1beta1.ConditionStatus{}
 	backgroundOnly := false
+	// vapGenerated is true once a ValidatingAdmissionPolicy has been generated for
+	// this policy. Admission is then enforced by the generated VAP rather than
+	// Kyverno's own webhook, and the policy is deliberately no longer registered
+	// there, so Kyverno's webhook state must not gate its readiness.
+	vapGenerated := false
 	// backgroundEnabled gates the reports-controller RBAC permission check below:
 	// get/list/watch on the matched resources is only needed for background
 	// scanning, so an admission-only policy must not be marked not-ready for
@@ -512,6 +555,7 @@ func (c controller) reconcileBeta1Conditions(ctx context.Context, policy enginea
 		matchConstraints = policy.AsValidatingPolicy().GetMatchConstraints()
 		backgroundEnabled = policy.AsValidatingPolicy().GetSpec().BackgroundEnabled()
 		backgroundOnly = (!policy.AsValidatingPolicy().GetSpec().AdmissionEnabled() && backgroundEnabled)
+		vapGenerated = policy.AsValidatingPolicy().GetStatus().Generated
 		status = &policy.AsValidatingPolicy().GetStatus().ConditionStatus
 		autogenMatchConstraints = c.resolveVpolAutogenMatchConstraints(policy.AsValidatingPolicy())
 	case webhook.NamespacedValidatingPolicyType:
@@ -519,11 +563,18 @@ func (c controller) reconcileBeta1Conditions(ctx context.Context, policy enginea
 		matchConstraints = policy.AsNamespacedValidatingPolicy().GetMatchConstraints()
 		backgroundEnabled = policy.AsNamespacedValidatingPolicy().GetSpec().BackgroundEnabled()
 		backgroundOnly = (!policy.AsNamespacedValidatingPolicy().GetSpec().AdmissionEnabled() && backgroundEnabled)
+		vapGenerated = policy.AsNamespacedValidatingPolicy().GetStatus().Generated
 		status = &policy.AsNamespacedValidatingPolicy().GetStatus().ConditionStatus
 		autogenMatchConstraints = c.resolveVpolAutogenMatchConstraints(policy.AsNamespacedValidatingPolicy())
 	}
 
-	if !backgroundOnly {
+	if vapGenerated {
+		// explicitly mark the condition satisfied (rather than merely skipping the
+		// check) so a condition left over as False from before the VAP was
+		// generated - or before this recorder key was last recorded - gets
+		// corrected instead of sticking around stale.
+		status.SetReadyByCondition(policiesv1beta1.PolicyConditionTypeWebhookConfigured, metav1.ConditionTrue, "Admission is enforced by the generated ValidatingAdmissionPolicy.")
+	} else if !backgroundOnly {
 		if ready, ok := c.polStateRecorder.Ready(key); ready {
 			status.SetReadyByCondition(policiesv1beta1.PolicyConditionTypeWebhookConfigured, metav1.ConditionTrue, "Webhook configured.")
 		} else if ok {

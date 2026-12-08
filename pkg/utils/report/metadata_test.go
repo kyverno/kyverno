@@ -4,10 +4,10 @@ import (
 	"testing"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
-	kyvernov2 "github.com/kyverno/kyverno/api/kyverno/v2"
 	reportsv1 "github.com/kyverno/kyverno/api/reports/v1"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	"github.com/stretchr/testify/assert"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -279,6 +279,27 @@ func TestIsPolicyLabel_AllPrefixes(t *testing.T) {
 }
 
 func TestPolicyLabelPrefix_MutatingAndDeletingPolicies(t *testing.T) {
+	vpol := &policiesv1beta1.ValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-vpol"},
+	}
+	nsVpol := &policiesv1beta1.NamespacedValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-vpol", Namespace: "default"},
+	}
+	ivpol := &policiesv1beta1.ImageValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-ivpol"},
+	}
+	nsIvpol := &policiesv1beta1.NamespacedImageValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-ivpol", Namespace: "default"},
+	}
+	vap := &admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-vap"},
+	}
+	gpol := &policiesv1beta1.GeneratingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-gpol"},
+	}
+	nsGpol := &policiesv1beta1.NamespacedGeneratingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-gpol", Namespace: "default"},
+	}
 	mpol := &policiesv1beta1.MutatingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "my-mpol"},
 	}
@@ -291,24 +312,22 @@ func TestPolicyLabelPrefix_MutatingAndDeletingPolicies(t *testing.T) {
 	nsDpol := &policiesv1beta1.NamespacedDeletingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "my-dpol", Namespace: "default"},
 	}
-	cleanup := &kyvernov2.CleanupPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "my-cleanuppol"},
-	}
-	clusterCleanup := &kyvernov2.ClusterCleanupPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "my-cleanuppol"},
-	}
-
 	tests := []struct {
 		name   string
 		policy engineapi.GenericPolicy
 		prefix string
 	}{
+		{"validating policy", engineapi.NewValidatingPolicy(vpol), LabelPrefixValidatingPolicy},
+		{"validating admission policy", engineapi.NewValidatingAdmissionPolicy(vap), LabelPrefixValidatingAdmissionPolicy},
+		{"namespaced validating policy", engineapi.NewNamespacedValidatingPolicy(nsVpol), LabelPrefixValidatingPolicy},
+		{"image validating policy", engineapi.NewImageValidatingPolicy(ivpol), LabelPrefixImageValidatingPolicy},
+		{"namespaced image validating policy", engineapi.NewNamespacedImageValidatingPolicy(nsIvpol), LabelPrefixImageValidatingPolicy},
+		{"generating policy", engineapi.NewGeneratingPolicy(gpol), LabelPrefixGeneratingPolicy},
+		{"namespaced generating policy", engineapi.NewNamespacedGeneratingPolicy(nsGpol), LabelPrefixGeneratingPolicy},
 		{"mutating policy", engineapi.NewMutatingPolicy(mpol), LabelPrefixMutatingPolicy},
 		{"namespaced mutating policy", engineapi.NewNamespacedMutatingPolicy(nsMpol), LabelPrefixMutatingPolicy},
 		{"deleting policy", engineapi.NewDeletingPolicyFromLike(dpol), LabelPrefixDeletingPolicy},
 		{"namespaced deleting policy", engineapi.NewDeletingPolicyFromLike(nsDpol), LabelPrefixDeletingPolicy},
-		{"cleanup policy", engineapi.NewCleanupPolicyFromInterface(cleanup), LabelPrefixDeletingPolicy},
-		{"cluster cleanup policy", engineapi.NewCleanupPolicyFromInterface(clusterCleanup), LabelPrefixDeletingPolicy},
 	}
 
 	for _, tt := range tests {

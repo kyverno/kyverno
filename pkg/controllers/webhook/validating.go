@@ -10,6 +10,7 @@ import (
 	"maps"
 	"path"
 	"slices"
+	"strings"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/cel/autogen"
@@ -21,6 +22,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/toggle"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/ptr"
 )
 
@@ -48,12 +50,14 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 	// process fine grained policies
 	if len(fineGrained) != 0 {
 		var fineGrainedIgnoreList, fineGrainedFailList []admissionregistrationv1.ValidatingWebhook
+		usedWebhookNames := sets.New[string]()
 		for _, policy := range fineGrained {
 			p := extractGenericPolicy(policy)
 			webhook := admissionregistrationv1.ValidatingWebhook{
 				SideEffects:             &noneOnDryRun,
 				AdmissionReviewVersions: []string{"v1"},
 			}
+			usedConditionNames := sets.New[string]()
 			matchConditions := webhookMatchConditions(validConditions(expressionCache, p.GetMatchConditions()))
 			if spec := generatingPolicySpec(policy); spec != nil && spec.SynchronizationEnabled() {
 				// For synchronize-enabled generating policies, match conditions must only
@@ -74,9 +78,13 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 							Kind:     "Pod",
 						}},
 						matchConditions,
+						usedConditionNames,
 					)...,
 				)
 			} else {
+				for _, mc := range matchConditions {
+					usedConditionNames.Insert(mc.Name)
+				}
 				webhook.MatchConditions = append(webhook.MatchConditions, matchConditions...)
 			}
 
@@ -106,14 +114,14 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 					policy := policies[config]
 					webhook.MatchConditions = append(
 						webhook.MatchConditions,
-						autogen.CreateMatchConditions(config, policy.Targets, webhookMatchConditions(validConditions(expressionCache, policy.Spec.MatchConditions)))...,
+						autogen.CreateMatchConditions(config, policy.Targets, webhookMatchConditions(validConditions(expressionCache, policy.Spec.MatchConditions)), usedConditionNames)...,
 					)
 					for _, match := range policy.Spec.MatchConstraints.ResourceRules {
 						webhook.Rules = append(webhook.Rules, match.RuleWithOperations)
 					}
 				}
 			}
-			if ivpol, ok := p.(*policiesv1beta1.ImageValidatingPolicy); ok {
+			if ivpol := policy.AsImageValidatingPolicyLike(); ivpol != nil {
 				policies, err := ivpolautogen.Autogen(ivpol)
 				if err != nil {
 					continue
@@ -122,7 +130,7 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 					policy := policies[config]
 					webhook.MatchConditions = append(
 						webhook.MatchConditions,
-						autogen.CreateMatchConditions(config, policy.Targets, webhookMatchConditions(validConditions(expressionCache, policy.Spec.MatchConditions)))...,
+						autogen.CreateMatchConditions(config, policy.Targets, webhookMatchConditions(validConditions(expressionCache, policy.Spec.MatchConditions)), usedConditionNames)...,
 					)
 					for _, match := range policy.Spec.MatchConstraints.ResourceRules {
 						webhook.Rules = append(webhook.Rules, match.RuleWithOperations)
@@ -140,7 +148,7 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 					autogenPolicy := policies[config]
 					webhook.MatchConditions = append(
 						webhook.MatchConditions,
-						autogen.CreateMatchConditions(config, autogenPolicy.Targets, webhookMatchConditions(validConditions(expressionCache, autogenPolicy.Spec.MatchConditions)))...,
+						autogen.CreateMatchConditions(config, autogenPolicy.Targets, webhookMatchConditions(validConditions(expressionCache, autogenPolicy.Spec.MatchConditions)), usedConditionNames)...,
 					)
 					for _, match := range autogenPolicy.Spec.MatchConstraints.ResourceRules {
 						webhook.Rules = append(webhook.Rules, match.RuleWithOperations)
@@ -156,7 +164,7 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 			}
 			if p.GetFailurePolicy(toggle.FromContext(context.TODO()).ForceFailurePolicyIgnore()) == admissionregistrationv1.Ignore {
 				webhook.FailurePolicy = ptr.To(admissionregistrationv1.Ignore)
-				webhook.Name = generateName(name+"-ignore-finegrained", p)
+				webhook.Name = uniqueName(generateName(name+"-ignore-finegrained", p), usedWebhookNames)
 				webhook.ClientConfig = newClientConfig(server, servicePort, caBundle, path.Join(queryPath, p.GetName()))
 				webhook.NamespaceSelector = resolveNamespaceSelector(p, cfg)
 				webhook.ObjectSelector = mergeLabelSelectors(
@@ -166,7 +174,7 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 				fineGrainedIgnoreList = append(fineGrainedIgnoreList, webhook)
 			} else {
 				webhook.FailurePolicy = ptr.To(admissionregistrationv1.Fail)
-				webhook.Name = generateName(name+"-fail-finegrained", p)
+				webhook.Name = uniqueName(generateName(name+"-fail-finegrained", p), usedWebhookNames)
 				webhook.ClientConfig = newClientConfig(server, servicePort, caBundle, path.Join(queryPath, p.GetName()))
 				webhook.NamespaceSelector = resolveNamespaceSelector(p, cfg)
 				webhook.ObjectSelector = mergeLabelSelectors(
@@ -470,18 +478,56 @@ func restrictMatchConditionsToCreate(conditions []admissionregistrationv1.MatchC
 	}
 	wrapped := make([]admissionregistrationv1.MatchCondition, 0, len(conditions))
 	for _, condition := range conditions {
+		expr := condition.Expression
+		if strings.Contains(expr, "//") && !strings.HasSuffix(expr, "\n") {
+			expr += "\n"
+		}
 		wrapped = append(wrapped, admissionregistrationv1.MatchCondition{
 			Name:       condition.Name,
-			Expression: "request.operation != 'CREATE' || (" + condition.Expression + ")",
+			Expression: "request.operation != 'CREATE' || (" + expr + ")",
 		})
 	}
 	return wrapped
 }
 
-func generateName(name string, policy policiesv1beta1.GenericPolicy) string {
-	if ns := policy.GetNamespace(); ns != "" {
-		return name + "-" + ns + "-" + policy.GetName()
-	}
+// maxWebhookNameLength is the longest webhook name the API server accepts: it validates every
+// webhook name with IsFullyQualifiedName, a DNS-1123 subdomain.
+const maxWebhookNameLength = 253
 
-	return name + "-" + policy.GetName()
+func generateName(name string, policy policiesv1beta1.GenericPolicy) string {
+	full := name + "-" + policy.GetName()
+	if ns := policy.GetNamespace(); ns != "" {
+		// A namespace is a DNS label and cannot contain ".", so "." separates it from the policy
+		// name unambiguously. Joining with "-" made namespace "a" + policy "b-c" and namespace
+		// "a-b" + policy "c" produce the same webhook name, which the API server rejects.
+		full = name + "-" + ns + "." + policy.GetName()
+	}
+	if len(full) <= maxWebhookNameLength {
+		return full
+	}
+	// Too long for the API server: truncate and append a hash of the full name, so the result
+	// stays unique and deterministic.
+	sum := sha256.Sum256([]byte(full))
+	suffix := hex.EncodeToString(sum[:])[:16]
+	base := strings.TrimRight(full[:maxWebhookNameLength-len(suffix)-1], "-.")
+	return base + "-" + suffix
+}
+
+// uniqueName returns name, or a deterministic variant of it, that is not in used, and records the
+// result. A shortened name is a valid policy name too, so a policy can be named to equal another
+// policy's shortened webhook name; the policies are processed in sorted order, so the policy that
+// comes second always gets the variant.
+func uniqueName(name string, used sets.Set[string]) string {
+	candidate := name
+	for i := 1; used.Has(candidate); i++ {
+		sum := sha256.Sum256([]byte(fmt.Sprintf("%s#%d", name, i)))
+		suffix := hex.EncodeToString(sum[:])[:16]
+		stem := name
+		if len(stem) > maxWebhookNameLength-len(suffix)-1 {
+			stem = stem[:maxWebhookNameLength-len(suffix)-1]
+		}
+		candidate = strings.TrimRight(stem, "-.") + "-" + suffix
+	}
+	used.Insert(candidate)
+	return candidate
 }
