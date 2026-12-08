@@ -12,6 +12,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/discovery"
 	fakediscovery "k8s.io/client-go/discovery/fake"
 	clienttesting "k8s.io/client-go/testing"
 )
@@ -120,7 +121,26 @@ func TestHasPolicyExceptions(t *testing.T) {
 					return true, nil, tt.reactErr
 				})
 			}
-			assert.Equal(t, tt.want, hasPolicyExceptions(fd))
+			assert.Equal(t, tt.want, hasPolicyExceptions(fd, time.Second))
 		})
 	}
+}
+
+type blockingDiscovery struct {
+	discovery.ServerResourcesInterface
+	release chan struct{}
+}
+
+func (b *blockingDiscovery) ServerResourcesForGroupVersion(string) (*metav1.APIResourceList, error) {
+	<-b.release
+	return nil, nil
+}
+
+func TestHasPolicyExceptions_Timeout(t *testing.T) {
+	t.Parallel()
+	b := &blockingDiscovery{release: make(chan struct{})}
+	defer close(b.release)
+	start := time.Now()
+	assert.False(t, hasPolicyExceptions(b, 50*time.Millisecond))
+	assert.Less(t, time.Since(start), 5*time.Second)
 }
