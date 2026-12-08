@@ -42,9 +42,12 @@ spec:
     try:
     - script:
         timeout: 2m
+        shell: bash
         content: |
           set -euo pipefail
-          for pod in $(kubectl get pods -n kyverno -l app.kubernetes.io/component=admission-controller -o jsonpath='{.items[*].metadata.name}'); do
+          pods=$(kubectl get pods -n kyverno -l app.kubernetes.io/component=admission-controller -o jsonpath='{.items[*].metadata.name}')
+          [ -n "$pods" ] || { echo "no admission controller pods"; exit 1; }
+          for pod in $pods; do
             out=$(kubectl get --raw "/api/v1/namespaces/kyverno/pods/${pod}:8000/proxy/metrics")
             # Guard against an empty scrape passing vacuously.
             grep -q '^kyverno_' <<<"$out"

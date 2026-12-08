@@ -7,19 +7,23 @@ import (
 	"time"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	policiesv1beta1informers "github.com/kyverno/kyverno/pkg/client/informers/externalversions/policies.kyverno.io/v1beta1"
+	policiesv1beta1listers "github.com/kyverno/kyverno/pkg/client/listers/policies.kyverno.io/v1beta1"
 	"github.com/stretchr/testify/assert"
 	"go.opentelemetry.io/otel/metric"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/discovery"
 	fakediscovery "k8s.io/client-go/discovery/fake"
 	clienttesting "k8s.io/client-go/testing"
 )
 
 type fakeMetrics struct {
-	info    []string
-	expires map[string]int64
+	registered int
+	info       []string
+	expires    map[string]int64
 }
 
 func (f *fakeMetrics) ObserveInfo(_ context.Context, _ metric.Observer, ns, name, kind, policy string) {
@@ -31,6 +35,7 @@ func (f *fakeMetrics) ObserveExpiresAt(_ context.Context, _ metric.Observer, ns,
 }
 
 func (f *fakeMetrics) RegisterCallback(metric.Callback) (metric.Registration, error) {
+	f.registered++
 	return nil, nil
 }
 
@@ -145,5 +150,50 @@ func TestHasPolicyExceptions_Timeout(t *testing.T) {
 	case <-b.cancelled:
 	case <-time.After(5 * time.Second):
 		t.Fatal("discovery request was not cancelled")
+	}
+}
+
+type fakeInformer struct {
+	policiesv1beta1informers.PolicyExceptionInformer
+	listerCalls int
+}
+
+func (f *fakeInformer) Lister() policiesv1beta1listers.PolicyExceptionLister {
+	f.listerCalls++
+	return nil
+}
+
+type errDiscovery struct {
+	discovery.ServerResourcesInterfaceWithContext
+	list *metav1.APIResourceList
+	err  error
+}
+
+func (d *errDiscovery) ServerResourcesForGroupVersionWithContext(context.Context, string) (*metav1.APIResourceList, error) {
+	return d.list, d.err
+}
+
+func TestNewController(t *testing.T) {
+	t.Parallel()
+	gv := policiesv1beta1.SchemeGroupVersion.String()
+	tests := []struct {
+		name string
+		d    *errDiscovery
+		want int
+	}{
+		{"served", &errDiscovery{list: &metav1.APIResourceList{GroupVersion: gv, APIResources: []metav1.APIResource{{Name: "policyexceptions"}}}}, 1},
+		{"resource absent in served group version", &errDiscovery{list: &metav1.APIResourceList{GroupVersion: gv, APIResources: []metav1.APIResource{{Name: "validatingpolicies"}}}}, 0},
+		{"discovery not found", &errDiscovery{err: apierrors.NewNotFound(schema.GroupResource{Resource: "policyexceptions"}, "")}, 0},
+		{"discovery error", &errDiscovery{err: apierrors.NewServiceUnavailable("down")}, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			inf := &fakeInformer{}
+			m := &fakeMetrics{}
+			newController(tt.d, inf, m, nil)
+			assert.Equal(t, tt.want, inf.listerCalls)
+			assert.Equal(t, tt.want, m.registered)
+		})
 	}
 }
