@@ -986,6 +986,8 @@ func TestProcessUR_UpdateStopsMatchingObjectSelectorDeletesDownstream(t *testing
 			require.NoError(t, controller.ProcessUR(ur))
 			require.False(t, statusControl.failed, "UR must not fail: %s", statusControl.message)
 
+			assert.Empty(t, wm.pendingGenerates, "the update no-match path must release its generate handle")
+
 			_, err := fake.GetResource(context.Background(), "v1", "ConfigMap", updateStopsMatchingNSName, "standard-quota")
 			if tt.wantDownstreamPreserved {
 				assert.NoError(t, err, "downstream should be kept in the cluster when synchronization is disabled")
