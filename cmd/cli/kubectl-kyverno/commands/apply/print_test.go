@@ -446,4 +446,24 @@ func Test_printExceptions_CrossGroupDistinctNames(t *testing.T) {
 		assert.LessOrEqual(t, len(nameB), validation.DNS1123SubdomainMaxLength)
 		assert.NotEqual(t, nameA, nameB)
 	})
+
+	t.Run("sanitization and prefix truncation preserve uniqueness", func(t *testing.T) {
+		cmEndpoint := engineapi.RequestEndpoint{
+			Resource: schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"},
+		}
+		nameDot := exceptionName("check-cm", "check-cm", "default", "a.b", cmEndpoint)
+		nameDash := exceptionName("check-cm", "check-cm", "default", "a-b", cmEndpoint)
+		assert.Empty(t, validation.IsDNS1123Subdomain(nameDot))
+		assert.Empty(t, validation.IsDNS1123Subdomain(nameDash))
+		assert.NotEqual(t, nameDot, nameDash)
+
+		longPrefix := strings.Repeat("x", 240)
+		longOne := exceptionName("check-cm", "check-cm", "default", longPrefix+"-one", cmEndpoint)
+		longTwo := exceptionName("check-cm", "check-cm", "default", longPrefix+"-two", cmEndpoint)
+		assert.Empty(t, validation.IsDNS1123Subdomain(longOne))
+		assert.Empty(t, validation.IsDNS1123Subdomain(longTwo))
+		assert.LessOrEqual(t, len(longOne), validation.DNS1123SubdomainMaxLength)
+		assert.LessOrEqual(t, len(longTwo), validation.DNS1123SubdomainMaxLength)
+		assert.NotEqual(t, longOne, longTwo)
+	})
 }

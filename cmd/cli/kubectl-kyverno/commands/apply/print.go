@@ -187,8 +187,9 @@ func sanitizeDNSNameSegment(s string) string {
 
 // exceptionName builds a deterministic PolicyException metadata.name. When endpoint identifies
 // a Kubernetes resource, it appends a DNS-safe, length-bounded endpoint segment and short SHA-256
-// digest over (group, version, resource, subresource) so cross-group and subresource exceptions
-// do not collide.
+// digest over the unsanitized identifiers and endpoint tuple (policy, rule, namespace,
+// resourceName, group, version, resource, subresource) so sanitization, truncation, cross-group,
+// and subresource exceptions do not collide.
 func exceptionName(policy, rule, namespace, resourceName string, endpoint engineapi.RequestEndpoint) string {
 	base := strings.Join([]string{policy, rule, namespace, resourceName}, "-")
 	if endpoint.Resource.Resource == "" {
@@ -196,6 +197,10 @@ func exceptionName(policy, rule, namespace, resourceName string, endpoint engine
 	}
 
 	sum := sha256.Sum256([]byte(strings.Join([]string{
+		policy,
+		rule,
+		namespace,
+		resourceName,
 		endpoint.Resource.Group,
 		endpoint.Resource.Version,
 		endpoint.Resource.Resource,
