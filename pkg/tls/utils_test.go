@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -293,6 +294,8 @@ func getKeyTypeName(key crypto.PrivateKey) string {
 		return "*ecdsa.PrivateKey"
 	case ed25519.PrivateKey:
 		return "ed25519.PrivateKey"
+	case *mldsa.PrivateKey:
+		return "*mldsa.PrivateKey"
 	default:
 		return "unknown"
 	}
