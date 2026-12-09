@@ -101,6 +101,12 @@ func (e *engineImpl) Evaluate(ctx context.Context, attr admission.Attributes, re
 		Resource: object,
 	}
 
+	// Use the target's namespace: the trigger request can be in a different one.
+	var namespace *corev1.Namespace
+	if ns := attr.GetNamespace(); ns != "" && e.nsResolver != nil {
+		namespace = e.nsResolver(ns)
+	}
+
 	// The request here is loop-invariant (attr is rebuilt per policy below,
 	// but the underlying admission request is not), so the `request` CEL
 	// activation value is built at most once for the whole loop instead of
@@ -120,7 +126,7 @@ func (e *engineImpl) Evaluate(ctx context.Context, attr admission.Attributes, re
 		if predicate != nil && !predicate(mpol.Policy) {
 			continue
 		}
-		r, patched := e.handlePolicy(ctx, mpol, attr, request, nil, requestMapFn, true, nil)
+		r, patched := e.handlePolicy(ctx, mpol, attr, request, namespace, requestMapFn, true, nil)
 		response.Policies = append(response.Policies, r)
 		if patched != nil {
 			response.PatchedResource = patched
@@ -316,14 +322,17 @@ func (e *engineImpl) handlePolicy(ctx context.Context, mpol Policy, attr admissi
 		scope = trace.ScopeTrace{Applied: true, Reason: reason}
 	}
 	if mpol.ExtractionMode {
-		// Mutating a custom workload CRD correctly requires writing the
-		// patch back into the parent object at the extracted template's
-		// path, not the top level - not implemented yet. Skip rather than
-		// apply the policy's Pod-shaped ApplyConfiguration to the literal
-		// admitted object, which would produce a meaningless or broken
-		// patch. ValidatingPolicy/ImageValidatingPolicy extraction-mode
-		// targets are unaffected - this only concerns mutation.
-		const msg = "extraction mode: mutation for custom workload CRDs is not yet supported"
+		// A target is in extraction mode when autogen cannot place the
+		// policy's mutations at the workload's pod template: a custom workload
+		// CRD, or a built-in controller whose expressions the pod template
+		// rewrite cannot convert (an unconvertible mutation, or object read
+		// through an alias). Writing the patch back into the parent object at
+		// the extracted template's path is not implemented yet. Skip rather
+		// than apply the policy's Pod-shaped mutation to the literal admitted
+		// object, which would produce a meaningless or broken patch.
+		// ValidatingPolicy/ImageValidatingPolicy extraction-mode targets are
+		// unaffected - this only concerns mutation.
+		const msg = "extraction mode: the policy's mutations cannot be applied at this workload's pod template, so the workload is not mutated"
 		ruleResponse.Rules = append(ruleResponse.Rules, engineapi.RuleSkip("", engineapi.Mutation, msg, nil).WithStats(engineapi.NewExecutionStats(startTime, time.Now())))
 		if tracing {
 			ruleResponse.Trace = &trace.Decision{Scope: scope, Verdict: trace.VerdictTrace{Status: trace.VerdictSkip, Message: msg}}
