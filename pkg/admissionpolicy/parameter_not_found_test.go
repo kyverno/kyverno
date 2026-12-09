@@ -120,3 +120,103 @@ func TestOfflineParameterNotFound(t *testing.T) {
 		})
 	}
 }
+
+func TestOfflineParameterNotFoundAcrossBindings(t *testing.T) {
+	resource := unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "apps/v1", "kind": "Deployment",
+		"metadata": map[string]interface{}{"name": "workload", "namespace": "default"},
+		"spec":     map[string]interface{}{"replicas": int64(10)},
+	}}
+	gvr := schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
+	param := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "v1", "kind": "ConfigMap",
+		"metadata": map[string]interface{}{"name": "limits", "namespace": "trusted"},
+		"data":     map[string]interface{}{"maxReplicas": "5"},
+	}}
+
+	for _, tc := range []struct {
+		name           string
+		action         admissionregistrationv1.ParameterNotFoundActionType
+		failurePolicy  admissionregistrationv1.FailurePolicyType
+		wantValidation engineapi.RuleStatus
+		wantMutation   engineapi.RuleStatus
+		wantReplicas   int64
+	}{
+		{"allow_continues", admissionregistrationv1.AllowAction, admissionregistrationv1.Fail, engineapi.RuleStatusFail, engineapi.RuleStatusPass, 5},
+		{"deny_ignore_continues", admissionregistrationv1.DenyAction, admissionregistrationv1.Ignore, engineapi.RuleStatusFail, engineapi.RuleStatusPass, 5},
+		{"deny_fail_stops", admissionregistrationv1.DenyAction, admissionregistrationv1.Fail, engineapi.RuleStatusError, engineapi.RuleStatusError, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			missingRef := &admissionregistrationv1.ParamRef{
+				Name: "limits", Namespace: "missing", ParameterNotFoundAction: ptr.To(tc.action),
+			}
+			matchingRef := &admissionregistrationv1.ParamRef{
+				Name: "limits", Namespace: "trusted", ParameterNotFoundAction: ptr.To(admissionregistrationv1.DenyAction),
+			}
+
+			t.Run("validation", func(t *testing.T) {
+				policy := &admissionregistrationv1.ValidatingAdmissionPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: "replica-limit"},
+					Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
+						ParamKind:     &admissionregistrationv1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"},
+						FailurePolicy: ptr.To(tc.failurePolicy),
+						Validations: []admissionregistrationv1.Validation{{
+							Expression: "object.spec.replicas <= int(params.data.maxReplicas)",
+						}},
+					},
+				}
+				missing := admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+					ObjectMeta: metav1.ObjectMeta{Name: "missing"},
+					Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+						PolicyName: policy.Name, ParamRef: missingRef,
+						ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
+					},
+				}
+				matching := *missing.DeepCopy()
+				matching.Name = "matching"
+				matching.Spec.ParamRef = matchingRef
+
+				data := engineapi.NewValidatingAdmissionPolicyData(policy, missing, matching)
+				data.AddParam(param.DeepCopy())
+				response, err := Validate(data, *resource.DeepCopy(), resource.GroupVersionKind(), gvr, nil, nil, nil, true)
+				require.NoError(t, err)
+				require.Len(t, response.PolicyResponse.Rules, 1)
+				require.Equal(t, tc.wantValidation, response.PolicyResponse.Rules[0].Status())
+			})
+
+			t.Run("mutation", func(t *testing.T) {
+				policy := &admissionregistrationv1beta1.MutatingAdmissionPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: "replica-limit"},
+					Spec: admissionregistrationv1beta1.MutatingAdmissionPolicySpec{
+						ParamKind:     &admissionregistrationv1beta1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"},
+						FailurePolicy: ptr.To(admissionregistrationv1beta1.FailurePolicyType(tc.failurePolicy)),
+						Mutations: []admissionregistrationv1beta1.Mutation{{
+							PatchType:          admissionregistrationv1beta1.PatchTypeApplyConfiguration,
+							ApplyConfiguration: &admissionregistrationv1beta1.ApplyConfiguration{Expression: "Object{spec: Object.spec{replicas: int(params.data.maxReplicas)}}"},
+						}},
+					},
+				}
+				missing := admissionregistrationv1beta1.MutatingAdmissionPolicyBinding{
+					ObjectMeta: metav1.ObjectMeta{Name: "missing"},
+					Spec: admissionregistrationv1beta1.MutatingAdmissionPolicyBindingSpec{
+						PolicyName: policy.Name, ParamRef: convertParamRefToBeta(missingRef),
+					},
+				}
+				matching := *missing.DeepCopy()
+				matching.Name = "matching"
+				matching.Spec.ParamRef = convertParamRefToBeta(matchingRef)
+
+				data := engineapi.NewMutatingAdmissionPolicyData(policy, missing, matching)
+				data.AddParam(param.DeepCopy())
+				response, err := Mutate(data, *resource.DeepCopy(), resource.GroupVersionKind(), gvr, nil, nil, nil, true, false)
+				require.NoError(t, err)
+				require.Len(t, response.PolicyResponse.Rules, 1)
+				require.Equal(t, tc.wantMutation, response.PolicyResponse.Rules[0].Status())
+				replicas, found, err := unstructured.NestedInt64(response.PatchedResource.Object, "spec", "replicas")
+				require.NoError(t, err)
+				require.True(t, found)
+				require.Equal(t, tc.wantReplicas, replicas)
+			})
+		})
+	}
+}
