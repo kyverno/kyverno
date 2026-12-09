@@ -419,15 +419,15 @@ jobs:
              * kubernetes-matrix.yaml lists the versions oldest first, and a
              * reduced run keeps the first and the last one of that list. That
              * holds for each list a job may read: versions, beta-versions,
-             * stable-versions, smoke-versions, and mldsa-versions, each of
-             * which contains its latest supported version in both matrices.
-             * So a reduced run has a job of this run exactly
-             * when the job's version is the oldest or the latest one here.
-             * The versions come from the job names, so they aren't listed a
-             * second time. A job without a version runs in both matrices.
+             * stable-versions, smoke-versions, and mldsa-versions. The ML-DSA
+             * job uses a separate list and runs in both matrices; exclude it
+             * from the shared version range so it cannot move the upper bound
+             * for regular conformance jobs. A job without a version runs in
+             * both matrices.
              */
             function failedOnlyOutsideReduced(jobs) {
-              const inMatrix = job => job.name.startsWith(`${MATRIX_JOB} / `);
+              const inMatrix = job => job.name.startsWith(`${MATRIX_JOB} / `) &&
+                !job.name.endsWith(' - self-signed ML-DSA-65');
               const versions = [...new Set(jobs.filter(inMatrix).map(job => versionOf(job.name)).filter(Boolean))]
                 .sort(byVersion);
               const reduced = new Set([versions[0], versions[versions.length - 1]]);

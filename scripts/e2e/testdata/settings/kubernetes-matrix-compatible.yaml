@@ -1,0 +1,17 @@
+# Matrix containing versions below and above the ML-DSA TLS minimum.
+jobs:
+  matrix:
+    steps:
+      - name: Export matrix
+        id: matrix
+        env:
+          KIND_VERSION: v0.99.0
+          NODES: |
+            [
+              {"version": "v1.36.3", "image": "kindest/node:v1.36.3@sha256:cccc", "mutatingAdmissionPolicy": "v1"},
+              {"version": "v1.37.0", "image": "kindest/node:v1.37.0@sha256:dddd", "mutatingAdmissionPolicy": "v1"},
+              {"version": "v1.38.0", "image": "kindest/node:v1.38.0@sha256:eeee", "mutatingAdmissionPolicy": "v1"},
+              {"version": "v1.39.0", "image": "kindest/node:v1.39.0@sha256:ffff", "mutatingAdmissionPolicy": "v1"}
+            ]
+        run: |
+          echo "mldsa-versions=$(jq -c '[.[] | select((.version | capture("^v1\\.(?<minor>[0-9]+)") | .minor | tonumber) >= 38) | .version] | if length > 0 then [last] else [] end' <<< "$NODES")" >> "$GITHUB_OUTPUT"

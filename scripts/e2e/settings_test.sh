@@ -19,6 +19,11 @@ fixture() {
     E2E_MATRIX="$fixtures/kubernetes-matrix.yaml" "$settings" "$@"
 }
 
+fixture_mldsa_matrix() {
+  E2E_WORKFLOW="$fixtures/tests-conformance-mldsa-matrix.yaml" E2E_ACTION="$fixtures/action.yaml" \
+    E2E_MATRIX="$fixtures/kubernetes-matrix-$1.yaml" "$settings" tls-certificates/mldsa65-self-signed "${2:-}" "${3:-}"
+}
+
 # expect <description> <expected> <actual>
 expect() {
   if [ "$2" == "$3" ]; then
@@ -37,6 +42,17 @@ expect_error() {
   local description="$1" part="$2" output
   shift 2
   if output="$(fixture "$@" 2>&1)"; then
+    expect "$description fails" "exit status 1" "exit status 0"
+  elif [[ "$output" == *"$part"* ]]; then
+    echo "ok: $description"
+  else
+    expect "$description" "message with '$part'" "$output"
+  fi
+}
+
+expect_mldsa_matrix_error() {
+  local description="$1" part="$2" output
+  if output="$(fixture_mldsa_matrix incompatible 2>&1)"; then
     expect "$description fails" "exit status 1" "exit status 0"
   elif [[ "$output" == *"$part"* ]]; then
     echo "ok: $description"
@@ -85,6 +101,12 @@ expect "ML-DSA suite selects a compatible API server" "v1.38.0" \
 expect "ML-DSA suite warns outside its pinned version" \
   "settings.sh: CI doesn't run tls-certificates/mldsa65-self-signed on v1.36.3; running it anyway." \
   "$(fixture tls-certificates/mldsa65-self-signed 1.36 2>&1 > /dev/null)"
+expect "ML-DSA output selects the newest compatible version" "v1.39.0" \
+  "$(fixture_mldsa_matrix compatible '' k8s-version)"
+expect "ML-DSA output warns for a version below its selector" \
+  "settings.sh: CI doesn't run tls-certificates/mldsa65-self-signed on v1.37.0; running it anyway." \
+  "$(fixture_mldsa_matrix compatible 1.37 2>&1 > /dev/null)"
+expect_mldsa_matrix_error "ML-DSA selector with no compatible image" "no Kubernetes v1.38+ node image"
 expect "ML-DSA suite settings" \
   "--set admissionController.tlsKeyAlgorithm=MLDSA65 --set cleanupController.tlsKeyAlgorithm=MLDSA65" \
   "$(fixture tls-certificates/mldsa65-self-signed '' explicit-install-settings)"
@@ -114,14 +136,6 @@ for entry in "${suites[@]}" rbac:default rbac:force-failure-policy-ignore; do
   suite="${entry%%:*}"
   variant=""
   if [[ "$entry" == *:* ]]; then variant="${entry#*:}"; fi
-  if [[ "$suite" == "tls-certificates/mldsa65-self-signed" ]] && ! output="$(VARIANT="$variant" "$settings" "$suite" 2>&1)"; then
-    if [[ "$output" == *"no Kubernetes v1.38+ node image is available"* ]]; then
-      echo "ok: real ML-DSA settings wait for a Kubernetes 1.38+ node image"
-      continue
-    fi
-    unresolved+="$entry: $output; "
-    continue
-  fi
   checked=$((checked + 1))
   # shellcheck disable=SC2016 # Match a literal GitHub expression.
   if ! output="$(VARIANT="$variant" "$settings" "$suite" 2>&1)" || [[ "$output" == *'${{'* ]]; then
@@ -131,6 +145,8 @@ done
 expect "real workflows resolve every setting (more than 30 suites and variants)" "true" \
   "$([ "$checked" -gt 30 ] && echo true || echo "false, only $checked")"
 expect "real workflows have no unresolved expression" "" "$unresolved"
+expect "real ML-DSA suite selects its source-built node image" "kindest/node:v1.38.0-alpha.0" \
+  "$("$settings" tls-certificates/mldsa65-self-signed '' kind-image)"
 
 if [ "$failures" -gt 0 ]; then
   echo "$failures settings.sh checks failed."

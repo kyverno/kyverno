@@ -1,0 +1,14 @@
+# Minimal output-based matrix fixture. The standard local suite fixture below
+# separately exercises literal version pins.
+jobs:
+  kubernetes-matrix:
+    uses: ./.github/workflows/kubernetes-matrix.yaml
+  mldsa-certs:
+    strategy:
+      matrix:
+        k8s-version: ${{ fromJSON(needs.kubernetes-matrix.outputs.mldsa-versions) }}
+    steps:
+      - uses: ./.github/actions/tests/conformance/run
+        with:
+          k8s-version: ${{ matrix.k8s-version }}
+          tests-path: tls-certificates/mldsa65-self-signed

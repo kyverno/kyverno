@@ -525,13 +525,20 @@ test('the label matches what a reduced run really runs', { skip: hasJq ? false :
   const full = exportMatrix('full');
   const reduced = exportMatrix('reduced');
   const versions = JSON.parse(full.versions);
-  const all = list => versions.map(v => job(`Conformance tests / ${list} (${v})`));
+  const all = list => JSON.parse(full[list] || full.versions).map(v => job(list === 'mldsa-versions'
+    ? `Conformance tests / ${v} - self-signed ML-DSA-65`
+    : `Conformance tests / ${list} (${v})`));
   let labelled = 0;
   for (const list of LISTS) {
     for (const version of JSON.parse(full[list])) {
       // A full run in which only this job failed.
-      const jobs = LISTS.flatMap(l => JSON.parse(full[l]).map(v => job(`Conformance tests / ${l}-job (${v})`)));
-      jobs.find(j => j.name === `Conformance tests / ${list}-job (${version})`).conclusion = 'failure';
+      const jobs = LISTS.flatMap(l => JSON.parse(full[l]).map(v => job(l === 'mldsa-versions'
+        ? `Conformance tests / ${v} - self-signed ML-DSA-65`
+        : `Conformance tests / ${l}-job (${v})`)));
+      const failedJobName = list === 'mldsa-versions'
+        ? `Conformance tests / ${version} - self-signed ML-DSA-65`
+        : `Conformance tests / ${list}-job (${version})`;
+      jobs.find(j => j.name === failedJobName).conclusion = 'failure';
       const r = await plan({ failed: true, jobs: [...all('assert'), ...jobs] });
       const inReducedRun = JSON.parse(reduced[list]).includes(version);
       assert.equal(r.fullMatrix, !inReducedRun, `${list} ${version}`);
