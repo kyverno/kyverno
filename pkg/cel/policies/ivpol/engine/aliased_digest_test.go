@@ -62,8 +62,10 @@ func TestAliasedPolicyPinsDigestOfBuiltInController(t *testing.T) {
 				Name:   "cosign",
 				Cosign: &policiesv1beta1.Cosign{Key: &policiesv1beta1.Key{Data: "unused"}},
 			}},
-			Variables:   []admissionregistrationv1.Variable{{Name: "pod", Expression: "object"}},
-			Validations: []admissionregistrationv1.Validation{{Expression: "variables.pod.spec.containers.all(c, c.image.startsWith('docker.io/'))"}},
+			// an alias in a match condition cannot be evaluated on the workload when pinning
+			MatchConditions: []admissionregistrationv1.MatchCondition{{Name: "has-containers", Expression: "cel.bind(p, object, p.spec.containers.size() > 0)"}},
+			Variables:       []admissionregistrationv1.Variable{{Name: "pod", Expression: "object"}},
+			Validations:     []admissionregistrationv1.Validation{{Expression: "variables.pod.spec.containers.all(c, c.image.startsWith('docker.io/'))"}},
 		},
 	}
 	provider, err := NewProvider(iveval.NewCompiler(nil), []policiesv1beta1.ImageValidatingPolicyLike{policy}, nil, engine.ExceptionScopeAll)

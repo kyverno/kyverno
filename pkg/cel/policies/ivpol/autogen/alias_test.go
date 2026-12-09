@@ -99,14 +99,22 @@ func TestAutogenDigest(t *testing.T) {
 	t.Parallel()
 	aliased := &policiesv1beta1.ImageValidatingPolicy{Spec: policiesv1beta1.ImageValidatingPolicySpec{
 		MatchConstraints: podMatchConstraints(),
-		Variables:        []admissionregistrationv1.Variable{{Name: "pod", Expression: "object"}},
-		Validations:      []admissionregistrationv1.Validation{{Expression: "variables.pod.spec.hostNetwork"}},
+		MatchConditions: []admissionregistrationv1.MatchCondition{
+			{Name: "alias", Expression: "cel.bind(p, object, p.spec.containers.size() > 0)"},
+			{Name: "variable", Expression: "variables.pod.spec.containers.size() > 0"},
+			{Name: "direct", Expression: "object.metadata.name != 'skip'"},
+		},
+		Variables:   []admissionregistrationv1.Variable{{Name: "pod", Expression: "object"}},
+		Validations: []admissionregistrationv1.Validation{{Expression: "variables.pod.spec.hostNetwork"}},
 	}}
 	rules, err := AutogenDigest(aliased)
 	require.NoError(t, err)
 	assert.NotContains(t, rules, ExtractionReplacementsRef)
 	require.Contains(t, rules, "defaults")
 	assert.Equal(t, "object", rules["defaults"].Spec.Variables[0].Expression)
+	// conditions that cannot be evaluated on the workload are dropped, direct reads are kept
+	require.Len(t, rules["defaults"].Spec.MatchConditions, 1)
+	assert.Equal(t, "direct", rules["defaults"].Spec.MatchConditions[0].Name)
 
 	direct := &policiesv1beta1.ImageValidatingPolicy{Spec: policiesv1beta1.ImageValidatingPolicySpec{
 		MatchConstraints: podMatchConstraints(),

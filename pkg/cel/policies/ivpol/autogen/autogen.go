@@ -4,10 +4,12 @@ import (
 	"cmp"
 	"maps"
 	"slices"
+	"strings"
 
 	policieskyvernoio "github.com/kyverno/api/api/policies.kyverno.io"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/cel/autogen"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 )
 
@@ -30,12 +32,22 @@ func Autogen(policy policiesv1beta1.ImageValidatingPolicyLike) (map[string]polic
 // AutogenDigest returns, for a policy that reads object through an alias, the rewritten rules of
 // its built-in controllers. They are only good for digest pinning, which resolves images from the
 // workload itself and cannot run in extraction mode. Other policies have none.
+//
+// Pinning evaluates matchConditions against the workload, where an alias, or a variable that may
+// hold one, reads the wrong object. Those conditions are dropped, so a workload the policy
+// validates is never left unpinned by a condition that cannot be evaluated here. The cost is that
+// images may be pinned for a workload such a condition would have excluded.
 func AutogenDigest(policy policiesv1beta1.ImageValidatingPolicyLike) (map[string]policiesv1beta1.ImageValidatingPolicyAutogen, error) {
 	if policy == nil || !Aliased(*policy.GetSpec()) {
 		return nil, nil
 	}
 	rules, err := autogenPolicy(policy, true)
 	delete(rules, ExtractionReplacementsRef)
+	for _, rule := range rules {
+		rule.Spec.MatchConditions = slices.DeleteFunc(rule.Spec.MatchConditions, func(c admissionregistrationv1.MatchCondition) bool {
+			return autogen.ReadsAliasedObject(c.Expression) || strings.Contains(c.Expression, "variables")
+		})
+	}
 	return rules, err
 }
 
