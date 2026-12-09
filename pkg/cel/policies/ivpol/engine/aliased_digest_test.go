@@ -44,11 +44,12 @@ func (digestImageContext) Get(context.Context, string, []remote.Option, []name.O
 func TestAliasedPolicyPinsDigestOfBuiltInController(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		// an alias in a match condition cannot be evaluated on the workload when pinning
+		// conditions are evaluated on the workload when pinning, but on the synthesized Pod when validating
 		condition string
 		validated bool
 	}{
 		{name: "condition holds", condition: "cel.bind(p, object, p.spec.containers.size() > 0)", validated: true},
+		{name: "pod identity holds on the synthesized Pod only", condition: "object.kind == 'Pod'", validated: true},
 		{name: "condition does not hold", condition: "cel.bind(p, object, p.spec.containers.size() == 0)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

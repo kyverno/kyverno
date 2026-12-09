@@ -102,12 +102,7 @@ func TestAutogenDigest(t *testing.T) {
 		MatchConditions: []admissionregistrationv1.MatchCondition{
 			{Name: "alias", Expression: "cel.bind(p, object, p.spec.containers.size() > 0)"},
 			{Name: "variable", Expression: "variables.pod.spec.containers.size() > 0"},
-			{Name: "chained", Expression: "variables.copy.spec.containers.size() > 0"},
-			{Name: "direct", Expression: "object.metadata.name != 'skip'"},
-			{Name: "literal", Expression: "object.metadata.name != 'variables'"},
-			{Name: "plain", Expression: "variables.plain"},
-			{Name: "opaque", Expression: "size(variables) > 0"},
-			{Name: "bound", Expression: "cel.bind(variables, 'x', variables == 'x')"},
+			{Name: "kind", Expression: "object.kind == 'Pod'"},
 		},
 		Variables: []admissionregistrationv1.Variable{
 			{Name: "pod", Expression: "object"},
@@ -121,13 +116,8 @@ func TestAutogenDigest(t *testing.T) {
 	assert.NotContains(t, rules, ExtractionReplacementsRef)
 	require.Contains(t, rules, "defaults")
 	assert.Equal(t, "object", rules["defaults"].Spec.Variables[0].Expression)
-	// conditions that cannot be evaluated on the workload are dropped, direct reads are kept
-	var kept []string
-	for _, c := range rules["defaults"].Spec.MatchConditions {
-		kept = append(kept, c.Name)
-	}
-	// pinning sets up no policy variables, and a locally bound name is not the namespace
-	assert.Equal(t, []string{"direct", "literal", "bound"}, kept)
+	// a condition can differ between the workload and its synthesized Pod, so none is kept
+	assert.Empty(t, rules["defaults"].Spec.MatchConditions)
 
 	direct := &policiesv1beta1.ImageValidatingPolicy{Spec: policiesv1beta1.ImageValidatingPolicySpec{
 		MatchConstraints: podMatchConstraints(),

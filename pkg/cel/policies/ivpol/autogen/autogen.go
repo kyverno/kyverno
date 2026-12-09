@@ -8,7 +8,6 @@ import (
 	policieskyvernoio "github.com/kyverno/api/api/policies.kyverno.io"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/cel/autogen"
-	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 )
 
@@ -32,37 +31,21 @@ func Autogen(policy policiesv1beta1.ImageValidatingPolicyLike) (map[string]polic
 // its built-in controllers. They are only good for digest pinning, which resolves images from the
 // workload itself and cannot run in extraction mode. Other policies have none.
 //
-// Pinning evaluates matchConditions against the workload, where an alias reads the wrong object,
-// and without the policy variables. Those conditions are dropped, so a workload the policy
-// validates is never left unpinned by a condition that cannot be evaluated here. The cost is that
-// images may be pinned for a workload such a condition would have excluded.
+// Pinning evaluates matchConditions against the workload, while validation evaluates them against
+// the synthesized Pod, and the two differ for more than aliases: object.kind, the name or the
+// variables are not the same on both. The rules therefore carry no matchConditions, so a workload
+// the policy validates is never left unpinned by one. The cost is that images may be pinned for a
+// workload that a condition would have excluded.
 func AutogenDigest(policy policiesv1beta1.ImageValidatingPolicyLike) (map[string]policiesv1beta1.ImageValidatingPolicyAutogen, error) {
 	if policy == nil || !Aliased(*policy.GetSpec()) {
 		return nil, nil
 	}
 	rules, err := autogenPolicy(policy, true)
 	delete(rules, ExtractionReplacementsRef)
-	unevaluable := unevaluableConditions(*policy.GetSpec())
 	for _, rule := range rules {
-		rule.Spec.MatchConditions = slices.DeleteFunc(rule.Spec.MatchConditions, func(c admissionregistrationv1.MatchCondition) bool {
-			return unevaluable.Has(c.Name)
-		})
+		rule.Spec.MatchConditions = nil
 	}
 	return rules, err
-}
-
-// unevaluableConditions returns the names of the match conditions of spec that cannot be evaluated
-// on the workload when pinning: those that read object through an alias, and those that use the
-// policy variables, which digest pinning does not set up.
-func unevaluableConditions(spec policiesv1beta1.ImageValidatingPolicySpec) sets.Set[string] {
-	out := sets.New[string]()
-	for _, c := range spec.MatchConditions {
-		names, opaque := autogen.AnalyzeVariableSelectors([]byte(c.Expression))
-		if autogen.ReadsAliasedObject(c.Expression) || opaque || len(names) > 0 {
-			out.Insert(c.Name)
-		}
-	}
-	return out
 }
 
 func autogenPolicy(policy policiesv1beta1.ImageValidatingPolicyLike, rewrite bool) (map[string]policiesv1beta1.ImageValidatingPolicyAutogen, error) {
