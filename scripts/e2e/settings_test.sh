@@ -80,6 +80,11 @@ expect "smoke suite warns on a version outside smoke-versions" \
 expect "smoke suite has no warning on the smoke version" "" "$(fixture tls/rsa-cert-manager 1.36 2>&1 > /dev/null)"
 expect "certificate install" "true certs" \
   "$(fixture tls/rsa-cert-manager '' install-cert-manager) $(fixture tls/rsa-cert-manager '' job)"
+expect "ML-DSA suite defaults to the smoke version" "v1.36.3" \
+  "$(fixture tls-certificates/mldsa65-self-signed '' k8s-version)"
+expect "ML-DSA suite settings" \
+  "--set admissionController.tlsKeyAlgorithm=MLDSA65 --set cleanupController.tlsKeyAlgorithm=MLDSA65" \
+  "$(fixture tls-certificates/mldsa65-self-signed '' explicit-install-settings)"
 
 # Suites with several variants.
 expect "rbac defaults to the first variant" "standard standard" \
@@ -88,7 +93,7 @@ expect "rbac VARIANT selection" "default default" \
   "$(VARIANT=default fixture rbac '' kyverno-configs) $(VARIANT=default fixture rbac '' variant)"
 
 # Invalid arguments.
-expect_error "missing suite" "set SUITE to one of: beta plain rbac stable tls/ecdsa-cert-manager tls/rsa-cert-manager" ""
+expect_error "missing suite" "set SUITE to one of: beta plain rbac stable tls-certificates/mldsa65-self-signed tls/ecdsa-cert-manager tls/rsa-cert-manager" ""
 expect_error "unknown suite" "no conformance job runs 'nope'" nope
 expect_error "unknown version" "no node image for Kubernetes 1.30. Use one of: v1.34.1 v1.35.2 v1.36.3" plain 1.30
 expect_error "unknown key" "unknown key nope" plain '' nope

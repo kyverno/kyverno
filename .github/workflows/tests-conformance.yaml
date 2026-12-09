@@ -1163,3 +1163,29 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           tests-path: tls-certificates/${{ matrix.key-algorithm.test-dir }}
           explicit-install-settings: ${{ matrix.key-algorithm.helm-settings }}
+
+  mldsa-self-signed-certificates:
+    needs: kubernetes-matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # ML-DSA TLS requires a Go 1.27+ API server; the matrix's smoke version
+        # is the newest supported Kubernetes release.
+        k8s-version: ${{ fromJSON(needs.kubernetes-matrix.outputs.smoke-versions) }}
+    name: ${{ matrix.k8s-version }} - self-signed ML-DSA-65
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release-sha || github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/tests/conformance/run
+        with:
+          k8s-version: ${{ matrix.k8s-version }}
+          node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
+          kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
+          kyverno-configs: standard
+          token: ${{ secrets.GITHUB_TOKEN }}
+          tests-path: tls-certificates/mldsa65-self-signed
+          explicit-install-settings: --set admissionController.tlsKeyAlgorithm=MLDSA65 --set cleanupController.tlsKeyAlgorithm=MLDSA65

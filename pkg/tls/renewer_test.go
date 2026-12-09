@@ -123,7 +123,7 @@ func assertMovedOver(t *testing.T, after certState, algorithm KeyAlgorithm) {
 
 func TestCertRenewerKeyAlgorithmChange(t *testing.T) {
 	t.Parallel()
-	algorithms := []KeyAlgorithm{RSA, ECDSA, Ed25519}
+	algorithms := []KeyAlgorithm{RSA, ECDSA, Ed25519, MLDSA65}
 	for _, from := range algorithms {
 		for _, to := range algorithms {
 			if from == to {

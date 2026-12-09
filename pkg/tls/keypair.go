@@ -8,6 +8,7 @@ import (
 	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
+	cryptotls "crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
@@ -61,6 +62,15 @@ func generatePrivateKey(algorithm KeyAlgorithm) (crypto.PrivateKey, error) {
 	}
 }
 
+// MinTLSVersion returns the minimum TLS version required by certificates generated
+// with algorithm. ML-DSA signatures are supported only in TLS 1.3.
+func MinTLSVersion(algorithm KeyAlgorithm) uint16 {
+	if algorithm == MLDSA65 {
+		return cryptotls.VersionTLS13
+	}
+	return cryptotls.VersionTLS12
+}
+
 // getPublicKey extracts the public key from a private key
 func getPublicKey(key crypto.PrivateKey) (crypto.PublicKey, error) {
 	signer, ok := key.(crypto.Signer)
@@ -72,7 +82,7 @@ func getPublicKey(key crypto.PrivateKey) (crypto.PublicKey, error) {
 
 // getKeyAlgorithm returns the algorithm of an existing key
 func getKeyAlgorithm(key crypto.PrivateKey) KeyAlgorithm {
-	switch key.(type) {
+	switch key := key.(type) {
 	case *rsa.PrivateKey:
 		return RSA
 	case *ecdsa.PrivateKey:
@@ -80,7 +90,10 @@ func getKeyAlgorithm(key crypto.PrivateKey) KeyAlgorithm {
 	case ed25519.PrivateKey:
 		return Ed25519
 	case *mldsa.PrivateKey:
-		return MLDSA65
+		if key.PublicKey().Parameters() == mldsa.MLDSA65() {
+			return MLDSA65
+		}
+		return ""
 	default:
 		return ""
 	}

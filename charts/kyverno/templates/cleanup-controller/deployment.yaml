@@ -1,3 +1,6 @@
+{{- if and .Values.cleanupController.enabled (eq (upper .Values.cleanupController.tlsKeyAlgorithm) "MLDSA65") (not .Values.cleanupController.certManager.enabled) (not .Values.cleanupController.createSelfSignedCert) (semverCompare "<1.37.0-0" .Capabilities.KubeVersion.Version) -}}
+{{- fail "cleanupController.tlsKeyAlgorithm=MLDSA65 requires Kubernetes v1.37+ with a Go 1.27+ kube-apiserver that supports ML-DSA and TLS 1.3" -}}
+{{- end -}}
 {{- if .Values.cleanupController.enabled -}}
 {{- if not .Values.global.templating.debug -}}
 {{- $automountSAToken := .Values.cleanupController.rbac.serviceAccount.automountServiceAccountToken -}}
