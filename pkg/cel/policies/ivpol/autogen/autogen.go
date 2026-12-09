@@ -32,10 +32,10 @@ func Autogen(policy policiesv1beta1.ImageValidatingPolicyLike) (map[string]polic
 // its built-in controllers. They are only good for digest pinning, which resolves images from the
 // workload itself and cannot run in extraction mode. Other policies have none.
 //
-// Pinning evaluates matchConditions against the workload, where an alias, or a variable that holds
-// one, reads the wrong object. Those conditions are dropped, so a workload the policy validates is
-// never left unpinned by a condition that cannot be evaluated here. The cost is that images may be
-// pinned for a workload such a condition would have excluded.
+// Pinning evaluates matchConditions against the workload, where an alias reads the wrong object,
+// and without the policy variables. Those conditions are dropped, so a workload the policy
+// validates is never left unpinned by a condition that cannot be evaluated here. The cost is that
+// images may be pinned for a workload such a condition would have excluded.
 func AutogenDigest(policy policiesv1beta1.ImageValidatingPolicyLike) (map[string]policiesv1beta1.ImageValidatingPolicyAutogen, error) {
 	if policy == nil || !Aliased(*policy.GetSpec()) {
 		return nil, nil
@@ -51,37 +51,18 @@ func AutogenDigest(policy policiesv1beta1.ImageValidatingPolicyLike) (map[string
 	return rules, err
 }
 
-// unevaluableConditions returns the names of the match conditions of spec that read object through
-// an alias, directly or through a variable that does.
+// unevaluableConditions returns the names of the match conditions of spec that cannot be evaluated
+// on the workload when pinning: those that read object through an alias, and those that use the
+// policy variables, which digest pinning does not set up.
 func unevaluableConditions(spec policiesv1beta1.ImageValidatingPolicySpec) sets.Set[string] {
-	aliasedVariables := sets.New[string]()
-	// a variable can also hold an alias through another variable, so repeat until none is added
-	for changed := true; changed; {
-		changed = false
-		for _, v := range spec.Variables {
-			if !aliasedVariables.Has(v.Name) && readsAlias(v.Expression, aliasedVariables) {
-				aliasedVariables.Insert(v.Name)
-				changed = true
-			}
-		}
-	}
 	out := sets.New[string]()
 	for _, c := range spec.MatchConditions {
-		if readsAlias(c.Expression, aliasedVariables) {
+		names, opaque := autogen.AnalyzeVariableSelectors([]byte(c.Expression))
+		if autogen.ReadsAliasedObject(c.Expression) || opaque || len(names) > 0 {
 			out.Insert(c.Name)
 		}
 	}
 	return out
-}
-
-// readsAlias reports whether expression reads object through an alias, or uses an aliased variable.
-// A use of the variables namespace that cannot be resolved statically counts as aliased.
-func readsAlias(expression string, aliasedVariables sets.Set[string]) bool {
-	if autogen.ReadsAliasedObject(expression) {
-		return true
-	}
-	names, opaque := autogen.AnalyzeVariableSelectors([]byte(expression))
-	return opaque || aliasedVariables.HasAny(names...)
 }
 
 func autogenPolicy(policy policiesv1beta1.ImageValidatingPolicyLike, rewrite bool) (map[string]policiesv1beta1.ImageValidatingPolicyAutogen, error) {
@@ -102,20 +83,24 @@ func autogenPolicy(policy policiesv1beta1.ImageValidatingPolicyLike, rewrite boo
 			actualControllers = sets.New(pc.Controllers...)
 		}
 	}
-	return generate(*spec, actualControllers, !rewrite && Aliased(*spec))
+	if rewrite {
+		// an explicit "deployments.v1.apps" names a built-in controller, which pins digests too
+		return generate(*spec, actualControllers, false, autogen.ResolveMutatingConfig)
+	}
+	return generate(*spec, actualControllers, Aliased(*spec), autogen.ResolveConfig)
 }
 
 func autogenIvPols(spec policiesv1beta1.ImageValidatingPolicySpec, configs sets.Set[string]) (map[string]policiesv1beta1.ImageValidatingPolicyAutogen, error) {
-	return generate(spec, configs, Aliased(spec))
+	return generate(spec, configs, Aliased(spec), autogen.ResolveConfig)
 }
 
 // generate builds the rule of each controller. The rewrite cannot follow an aliased object to the
 // pod template, so an aliased spec is evaluated in extraction mode against the workload's pod
 // template instead.
-func generate(spec policiesv1beta1.ImageValidatingPolicySpec, configs sets.Set[string], aliased bool) (map[string]policiesv1beta1.ImageValidatingPolicyAutogen, error) {
+func generate(spec policiesv1beta1.ImageValidatingPolicySpec, configs sets.Set[string], aliased bool, resolve func(string) *autogen.Config) (map[string]policiesv1beta1.ImageValidatingPolicyAutogen, error) {
 	mapping := map[string][]policiesv1beta1.Target{}
 	for config := range configs {
-		if config := autogen.ResolveConfig(config); config != nil {
+		if config := resolve(config); config != nil {
 			ref := config.ReplacementsRef
 			if aliased {
 				ref = ExtractionReplacementsRef

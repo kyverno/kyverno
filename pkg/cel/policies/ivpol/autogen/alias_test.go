@@ -106,6 +106,8 @@ func TestAutogenDigest(t *testing.T) {
 			{Name: "direct", Expression: "object.metadata.name != 'skip'"},
 			{Name: "literal", Expression: "object.metadata.name != 'variables'"},
 			{Name: "plain", Expression: "variables.plain"},
+			{Name: "opaque", Expression: "size(variables) > 0"},
+			{Name: "bound", Expression: "cel.bind(variables, 'x', variables == 'x')"},
 		},
 		Variables: []admissionregistrationv1.Variable{
 			{Name: "pod", Expression: "object"},
@@ -124,7 +126,8 @@ func TestAutogenDigest(t *testing.T) {
 	for _, c := range rules["defaults"].Spec.MatchConditions {
 		kept = append(kept, c.Name)
 	}
-	assert.Equal(t, []string{"direct", "literal", "plain"}, kept)
+	// pinning sets up no policy variables, and a locally bound name is not the namespace
+	assert.Equal(t, []string{"direct", "literal", "bound"}, kept)
 
 	direct := &policiesv1beta1.ImageValidatingPolicy{Spec: policiesv1beta1.ImageValidatingPolicySpec{
 		MatchConstraints: podMatchConstraints(),
@@ -133,4 +136,24 @@ func TestAutogenDigest(t *testing.T) {
 	rules, err = AutogenDigest(direct)
 	require.NoError(t, err)
 	assert.Empty(t, rules)
+}
+
+// An explicit "<resource>.<version>.<group>" name of a built-in controller still pins digests.
+func TestAutogenDigestQualifiedBuiltInController(t *testing.T) {
+	t.Parallel()
+	policy := &policiesv1beta1.ImageValidatingPolicy{Spec: policiesv1beta1.ImageValidatingPolicySpec{
+		AutogenConfiguration: &policiesv1beta1.ImageValidatingPolicyAutogenConfiguration{
+			PodControllers: &policiesv1beta1.PodControllersGenerationConfiguration{Controllers: []string{"deployments.v1.apps"}},
+		},
+		MatchConstraints: podMatchConstraints(),
+		Variables:        []admissionregistrationv1.Variable{{Name: "pod", Expression: "object"}},
+	}}
+	rules, err := Autogen(policy)
+	require.NoError(t, err)
+	require.Contains(t, rules, ExtractionReplacementsRef, "validation of the controller is in extraction mode")
+	rules, err = AutogenDigest(policy)
+	require.NoError(t, err)
+	require.Contains(t, rules, "defaults")
+	require.Len(t, rules["defaults"].Targets, 1)
+	assert.Equal(t, "deployments", rules["defaults"].Targets[0].Resource)
 }
