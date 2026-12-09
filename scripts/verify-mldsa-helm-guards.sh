@@ -35,7 +35,19 @@ expect_success() {
   log "  OK   ${description}"
 }
 
+expect_template_contains() {
+  local description="$1" template="$2" expected="$3"
+  if ! grep -Fq "$expected" "${CHART_DIR}/templates/${template}"; then
+    fail "${description}: expected '${expected}' in ${template}"
+  fi
+  log "  OK   ${description}"
+}
+
 log "checking managed ML-DSA Kubernetes version guards"
+expect_template_contains "admission downgrade guard checks the active CA bundle" \
+  admission-controller/deployment.yaml 'kyverno.io/tls-ca-bundle-algorithm'
+expect_template_contains "cleanup downgrade guard checks the active CA bundle" \
+  cleanup-controller/deployment.yaml 'kyverno.io/tls-ca-bundle-algorithm'
 expect_failure "admission rejects Kubernetes 1.37" v1.37.0 \
   'admissionController MLDSA65 serving certificates require Kubernetes v1.38+' \
   --set admissionController.tlsKeyAlgorithm=MLDSA65

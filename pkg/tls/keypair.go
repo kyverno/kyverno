@@ -33,6 +33,8 @@ const (
 	MLDSA65 KeyAlgorithm = "MLDSA65"
 	// KeyAlgorithmAnnotation records the algorithm of a Kyverno-managed serving certificate.
 	KeyAlgorithmAnnotation = "kyverno.io/tls-key-algorithm"
+	// CABundleAlgorithmAnnotation records the algorithm of certificates in a Kyverno-managed CA bundle.
+	CABundleAlgorithmAnnotation = "kyverno.io/tls-ca-bundle-algorithm"
 )
 
 // KeyAlgorithms maps string representations to KeyAlgorithm values
@@ -69,12 +71,18 @@ func generatePrivateKey(algorithm KeyAlgorithm) (crypto.PrivateKey, error) {
 // than the requested key algorithm: during an algorithm migration, the old
 // serving certificate remains live until its replacement is ready.
 func MinTLSVersionForCertificate(cert *x509.Certificate) uint16 {
-	if cert != nil {
-		if _, ok := cert.PublicKey.(*mldsa.PublicKey); ok {
-			return cryptotls.VersionTLS13
-		}
+	if isMLDSACertificate(cert) {
+		return cryptotls.VersionTLS13
 	}
 	return cryptotls.VersionTLS12
+}
+
+func isMLDSACertificate(cert *x509.Certificate) bool {
+	if cert == nil {
+		return false
+	}
+	_, ok := cert.PublicKey.(*mldsa.PublicKey)
+	return ok
 }
 
 // NewServerTLSConfig loads the active serving certificate for each ClientHello
