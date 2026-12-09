@@ -40,6 +40,7 @@ func TestWatcherRestartReplaysKnownResources(t *testing.T) {
 
 	first := cluster.nextWatch(t)
 	assert.DeepEqual(t, snapshot(), []notified{{Added, "a"}})
+	old := currentWatcher(c, configMapsGVR)
 
 	// b is created while nothing is watching, and the first list of the restart fails
 	cluster.setList("200", "a", "b")
@@ -47,6 +48,7 @@ func TestWatcherRestartReplaysKnownResources(t *testing.T) {
 	expireWatch(first)
 
 	cluster.nextWatch(t)
+	awaitReplaced(t, c, configMapsGVR, old)
 	assertCached(t, c, "a", true)
 	got := snapshot()
 	assert.Equal(t, len(got), 3, "a failed restart notifies nothing: %v", got)

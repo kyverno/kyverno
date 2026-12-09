@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -89,6 +90,15 @@ type watcher struct {
 	watcher watch.Interface
 	gvk     schema.GroupVersionKind
 	hashes  map[types.UID]Resource
+	// set once the watcher stopped on its own and was queued for a restart
+	expired atomic.Bool
+}
+
+// openedWatch is a fresh list and a watch opened from its resource version, ready to become a watcher
+type openedWatch struct {
+	hashes          map[types.UID]Resource
+	resourceVersion string
+	first           watch.Interface
 }
 
 type controller struct {
@@ -112,6 +122,8 @@ type controller struct {
 	// watchers that stopped on their own and need a fresh list
 	restartQueue workqueue.TypedRateLimitingInterface[schema.GroupVersionResource]
 
+	// serializes updateDynamicWatchers, which opens new watches without holding lock
+	reconcileLock   sync.Mutex
 	lock            sync.RWMutex
 	dynamicWatchers map[schema.GroupVersionResource]*watcher
 	eventHandlers   []EventHandler
@@ -252,16 +264,14 @@ func (c *controller) restartWatcher(ctx context.Context, gvr schema.GroupVersion
 	c.lock.RLock()
 	old, ok := c.dynamicWatchers[gvr]
 	c.lock.RUnlock()
-	if !ok {
+	// the item is keyed by gvr only: the watcher that expired may have been removed and the
+	// gvr watched again since, a healthy watcher must not be restarted
+	if !ok || !old.expired.Load() {
 		return nil
 	}
 	logger := logger.WithValues("gvr", gvr, "gvk", old.gvk)
 	// list and open the watch without holding the lock, a slow apiserver must not block cache readers
-	hashes, resourceVersion, err := c.listResources(ctx, logger, gvr)
-	if err != nil {
-		return err
-	}
-	first, err := c.openWatch(ctx, logger, gvr, resourceVersion)
+	opened, err := c.openWatcher(ctx, logger, gvr)
 	if err != nil {
 		return err
 	}
@@ -269,10 +279,10 @@ func (c *controller) restartWatcher(ctx context.Context, gvr schema.GroupVersion
 	defer c.lock.Unlock()
 	if c.dynamicWatchers[gvr] != old {
 		// removed or replaced while we were listing
-		first.Stop()
+		opened.first.Stop()
 		return nil
 	}
-	w, err := c.watchResources(ctx, logger, gvr, old.gvk, hashes, resourceVersion, first)
+	w, err := c.watchResources(ctx, logger, gvr, old.gvk, opened.hashes, opened.resourceVersion, opened.first)
 	if err != nil {
 		return err
 	}
@@ -344,7 +354,8 @@ func (c *controller) AddEventHandler(eventHandler EventHandler) {
 	}
 }
 
-func (c *controller) startWatcher(ctx context.Context, logger logr.Logger, gvr schema.GroupVersionResource, gvk schema.GroupVersionKind) (*watcher, error) {
+// openWatcher lists gvr and opens a watch from the list. It does network I/O, call it without the lock.
+func (c *controller) openWatcher(ctx context.Context, logger logr.Logger, gvr schema.GroupVersionResource) (*openedWatch, error) {
 	hashes, resourceVersion, err := c.listResources(ctx, logger, gvr)
 	if err != nil {
 		return nil, err
@@ -353,11 +364,16 @@ func (c *controller) startWatcher(ctx context.Context, logger logr.Logger, gvr s
 	if err != nil {
 		return nil, err
 	}
-	w, err := c.watchResources(ctx, logger, gvr, gvk, hashes, resourceVersion, first)
+	return &openedWatch{hashes: hashes, resourceVersion: resourceVersion, first: first}, nil
+}
+
+// startWatcher turns an opened watch into a watcher and notifies its resources, the caller must hold the lock.
+func (c *controller) startWatcher(ctx context.Context, logger logr.Logger, gvr schema.GroupVersionResource, gvk schema.GroupVersionKind, opened *openedWatch) (*watcher, error) {
+	w, err := c.watchResources(ctx, logger, gvr, gvk, opened.hashes, opened.resourceVersion, opened.first)
 	if err != nil {
 		return nil, err
 	}
-	for uid, resource := range hashes {
+	for uid, resource := range opened.hashes {
 		c.notify(Added, uid, gvk, resource)
 	}
 	return w, nil
@@ -444,6 +460,7 @@ func (c *controller) watchResources(ctx context.Context, logger logr.Logger, gvr
 			if c.dynamicWatchers[gvr] != w {
 				return
 			}
+			w.expired.Store(true)
 			// keep backing off watchers that die right after a restart,
 			// one that ran fine for a while starts over with a short delay
 			if time.Since(started) > maxRestartDelay {
@@ -493,8 +510,8 @@ func kindsFromPolicyAndAutogen(matchConstraints *admissionregistrationv1.MatchRe
 }
 
 func (c *controller) updateDynamicWatchers(ctx context.Context) error {
-	c.lock.Lock()
-	defer c.lock.Unlock()
+	c.reconcileLock.Lock()
+	defer c.reconcileLock.Unlock()
 	gvkToGvr := map[schema.GroupVersionKind]schema.GroupVersionResource{}
 	restMapper, err := restmapper.GetRESTMapper(c.client)
 	if err != nil {
@@ -672,6 +689,30 @@ func (c *controller) updateDynamicWatchers(ctx context.Context) error {
 			}
 		}
 	}
+	// list and open the new kinds without the lock, a slow apiserver must not block cache readers;
+	// only this function adds kinds and it runs once at a time, so none is added meanwhile
+	c.lock.RLock()
+	missing := map[schema.GroupVersionKind]schema.GroupVersionResource{}
+	for gvk, gvr := range gvkToGvr {
+		if c.dynamicWatchers[gvr] == nil {
+			missing[gvk] = gvr
+		}
+	}
+	c.lock.RUnlock()
+	opened := map[schema.GroupVersionResource]*openedWatch{}
+	for gvk, gvr := range missing {
+		if opened[gvr] != nil {
+			continue
+		}
+		logger := logger.WithValues("gvr", gvr, "gvk", gvk)
+		if o, err := c.openWatcher(ctx, logger, gvr); err != nil {
+			logger.Error(err, "failed to start watcher")
+		} else {
+			opened[gvr] = o
+		}
+	}
+	c.lock.Lock()
+	defer c.lock.Unlock()
 	dynamicWatchers := map[schema.GroupVersionResource]*watcher{}
 	for gvk, gvr := range gvkToGvr {
 		logger := logger.WithValues("gvr", gvr, "gvk", gvk)
@@ -679,13 +720,17 @@ func (c *controller) updateDynamicWatchers(ctx context.Context) error {
 		if c.dynamicWatchers[gvr] != nil {
 			dynamicWatchers[gvr] = c.dynamicWatchers[gvr]
 			delete(c.dynamicWatchers, gvr)
-		} else {
-			if w, err := c.startWatcher(ctx, logger, gvr, gvk); err != nil {
+		} else if o := opened[gvr]; o != nil {
+			delete(opened, gvr)
+			if w, err := c.startWatcher(ctx, logger, gvr, gvk, o); err != nil {
 				logger.Error(err, "failed to start watcher")
 			} else {
 				dynamicWatchers[gvr] = w
 			}
 		}
+	}
+	for _, o := range opened {
+		o.first.Stop()
 	}
 	oldDynamicWatcher := c.dynamicWatchers
 	c.dynamicWatchers = dynamicWatchers
