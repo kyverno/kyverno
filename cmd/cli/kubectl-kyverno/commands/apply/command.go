@@ -68,6 +68,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
@@ -819,7 +820,7 @@ func (c *ApplyCommandConfig) applyImageValidatingPolicies(
 		informerFactory := informers.NewSharedInformerFactory(kubeClient, 0)
 
 		stopCh := make(chan struct{})
-		// This informer will automatically die at the end of this function and thats ok,
+		// This informer will automatically die at the end of this function and that's ok,
 		// we don't care about it past applying image validating policies anyways
 		defer close(stopCh)
 		secretsInformer := informerFactory.Core().V1().Secrets()
@@ -1337,6 +1338,13 @@ func (c *ApplyCommandConfig) initStoreAndClusterClient(store *store.Store, targe
 		restConfig, err := config.CreateClientConfigWithContext(c.KubeConfig, c.Context)
 		if err != nil {
 			return nil, err
+		}
+		discoveryClient, err := discovery.NewDiscoveryClientForConfig(restConfig)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create discovery client: %w", err)
+		}
+		if _, err := discoveryClient.ServerGroups(); err != nil {
+			return nil, fmt.Errorf("failed to connect to cluster: %w", err)
 		}
 		kubeClient, err := kubernetes.NewForConfig(restConfig)
 		if err != nil {
