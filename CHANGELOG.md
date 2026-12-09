@@ -30,7 +30,7 @@
 
 - `kubectl apply` and `kyverno apply`: an admission or CLI warning on stderr that names the planned removal release.
 - Helm: the Kubernetes client warning appears in the Helm log.
-- Argo CD, Flux, and entries nobody rewrites: a `DeprecatedFieldPresent` Warning Event on the `GlobalContextEntry` on every reconcile (`kubectl describe gctxentry`). Argo CD shows it in its UI and `flux events` lists it.
+- Argo CD, Flux, and entries nobody rewrites: a `DeprecatedFieldPresent` Warning Event on the `GlobalContextEntry`, once per entry generation per controller start (`kubectl describe gctxentry`). Argo CD shows it in its UI and `flux events` lists it.
 - Dashboards: `kyverno_globalcontextentry_projection_language{language="jmespath"}`.
 - Schema: `kubectl explain gctxentry.spec.projections.jmesPath` and the API reference show the deprecation.
 
