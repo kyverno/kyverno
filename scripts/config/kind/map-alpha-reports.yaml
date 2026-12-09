@@ -10,12 +10,10 @@ nodes:
   - role: control-plane
     kubeadmConfigPatchesJSON6902:
       - group: kubeadm.k8s.io
-        version: v1beta4
+        version: v1beta3
         kind: ClusterConfiguration
         # The Kubernetes 1.34 admission plugin watches the beta API.
         patch: |
           - op: add
-            path: /apiServer/extraArgs/-
-            value:
-              name: disable-admission-plugins
-              value: MutatingAdmissionPolicy
+            path: /apiServer/extraArgs/disable-admission-plugins
+            value: MutatingAdmissionPolicy

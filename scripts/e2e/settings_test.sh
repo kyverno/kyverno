@@ -70,6 +70,9 @@ expect "boolean input" "true" "$(fixture stable '' install-kubectl-evict)"
 expect "untested version runs with a warning" \
   "settings.sh: CI doesn't run beta on v1.36.3; running it anyway." "$(fixture beta 1.36 2>&1 > /dev/null)"
 
+expect "alpha reporting selects the same Kubernetes minor locally as CI" "v1.34" \
+  "$("$settings" mutating-admission-policy-reports-alpha '' k8s-version | cut -d. -f1,2)"
+
 # Certificate jobs: one suite per key-algorithm entry.
 expect "certificate matrix expansion" "--set certManager.algorithm=ECDSA --set certManager.size=256" \
   "$(fixture tls/ecdsa-cert-manager '' explicit-install-settings)"

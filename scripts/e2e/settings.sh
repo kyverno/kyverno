@@ -77,7 +77,7 @@ kind_version="$(yq '.jobs.matrix.steps[] | select(.id == "matrix") | .env.KIND_V
 # uses smoke-versions outside release-candidate runs.
 expression="$(jq -r '.versions // ""' <<< "$job")"
 output=versions
-for name in smoke-versions beta-versions stable-versions; do
+for name in smoke-versions beta-versions stable-versions alpha-map-versions; do
   if [[ "$expression" == *"outputs.$name"* ]]; then
     output="$name"
     break
