@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -27,6 +28,8 @@ const (
 	ECDSA KeyAlgorithm = "ECDSA"
 	// Ed25519 uses Ed25519 keys
 	Ed25519 KeyAlgorithm = "Ed25519"
+	// MLDSA65 uses ML-DSA-65 keys (FIPS 204). Peers must support ML-DSA and TLS 1.3.
+	MLDSA65 KeyAlgorithm = "MLDSA65"
 )
 
 // KeyAlgorithms maps string representations to KeyAlgorithm values
@@ -35,6 +38,7 @@ var KeyAlgorithms = map[string]KeyAlgorithm{
 	"":        RSA, // default
 	"ECDSA":   ECDSA,
 	"ED25519": Ed25519,
+	"MLDSA65": MLDSA65,
 }
 
 // certBackdate is how far a new CA's NotBefore is set in the past, to tolerate clock skew
@@ -48,6 +52,8 @@ func generatePrivateKey(algorithm KeyAlgorithm) (crypto.PrivateKey, error) {
 	case Ed25519:
 		_, privateKey, err := ed25519.GenerateKey(rand.Reader)
 		return privateKey, err
+	case MLDSA65:
+		return mldsa.GenerateKey(mldsa.MLDSA65())
 	case RSA, "":
 		return rsa.GenerateKey(rand.Reader, 2048)
 	default:
@@ -73,6 +79,8 @@ func getKeyAlgorithm(key crypto.PrivateKey) KeyAlgorithm {
 		return ECDSA
 	case ed25519.PrivateKey:
 		return Ed25519
+	case *mldsa.PrivateKey:
+		return MLDSA65
 	default:
 		return ""
 	}

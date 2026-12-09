@@ -3,8 +3,11 @@ package tls
 import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rsa"
+	cryptotls "crypto/tls"
 	"crypto/x509"
+	"net"
 	"testing"
 	"time"
 
@@ -35,6 +38,12 @@ func TestKeyAlgorithms(t *testing.T) {
 			name:     "Ed25519 uppercase",
 			input:    "ED25519",
 			expected: Ed25519,
+			exists:   true,
+		},
+		{
+			name:     "MLDSA65 uppercase",
+			input:    "MLDSA65",
+			expected: MLDSA65,
 			exists:   true,
 		},
 		{
@@ -93,6 +102,11 @@ func TestGeneratePrivateKey(t *testing.T) {
 			keyType:   "ed25519.PrivateKey",
 		},
 		{
+			name:      "MLDSA65",
+			algorithm: MLDSA65,
+			keyType:   "*mldsa.PrivateKey",
+		},
+		{
 			name:      "Empty defaults to RSA",
 			algorithm: "",
 			keyType:   "*rsa.PrivateKey",
@@ -128,6 +142,11 @@ func TestGenerateCA(t *testing.T) {
 			name:      "Ed25519 CA",
 			algorithm: Ed25519,
 			keyType:   "ed25519.PrivateKey",
+		},
+		{
+			name:      "MLDSA65 CA",
+			algorithm: MLDSA65,
+			keyType:   "*mldsa.PrivateKey",
 		},
 	}
 
@@ -177,6 +196,10 @@ func TestGenerateCA_WithExistingKey(t *testing.T) {
 		{
 			name:      "Ed25519 with existing key",
 			algorithm: Ed25519,
+		},
+		{
+			name:      "MLDSA65 with existing key",
+			algorithm: MLDSA65,
 		},
 	}
 
@@ -233,6 +256,11 @@ func TestGenerateTLS(t *testing.T) {
 			algorithm: Ed25519,
 			keyType:   "ed25519.PrivateKey",
 		},
+		{
+			name:      "MLDSA65 TLS",
+			algorithm: MLDSA65,
+			keyType:   "*mldsa.PrivateKey",
+		},
 	}
 
 	for _, tt := range tests {
@@ -267,6 +295,28 @@ func TestGenerateTLS(t *testing.T) {
 			assert.True(t, tlsCert.KeyUsage&x509.KeyUsageDigitalSignature != 0)
 			if tt.algorithm == RSA {
 				assert.True(t, tlsCert.KeyUsage&x509.KeyUsageKeyEncipherment != 0)
+			}
+			if tt.algorithm == MLDSA65 {
+				assert.Zero(t, tlsCert.KeyUsage&x509.KeyUsageKeyEncipherment, "ML-DSA certificates must not use KeyEncipherment")
+				handshakeRoots := x509.NewCertPool()
+				handshakeRoots.AddCert(caCert)
+				serverConn, clientConn := net.Pipe()
+				defer serverConn.Close()
+				defer clientConn.Close()
+				server := cryptotls.Server(serverConn, &cryptotls.Config{
+					Certificates: []cryptotls.Certificate{{Certificate: [][]byte{tlsCert.Raw}, PrivateKey: tlsKey}},
+					MinVersion:   cryptotls.VersionTLS13,
+				})
+				client := cryptotls.Client(clientConn, &cryptotls.Config{
+					RootCAs:    handshakeRoots,
+					ServerName: dnsNames[2],
+					MinVersion: cryptotls.VersionTLS13,
+				})
+				serverErr := make(chan error, 1)
+				go func() { serverErr <- server.Handshake() }()
+				require.NoError(t, client.Handshake())
+				require.NoError(t, <-serverErr)
+				assert.Equal(t, uint16(cryptotls.VersionTLS13), client.ConnectionState().Version)
 			}
 
 			// Check extended key usage
@@ -347,6 +397,11 @@ func TestGetKeyAlgorithm(t *testing.T) {
 			algorithm: Ed25519,
 			expected:  Ed25519,
 		},
+		{
+			name:      "MLDSA65",
+			algorithm: MLDSA65,
+			expected:  MLDSA65,
+		},
 	}
 
 	for _, tt := range tests {
@@ -377,6 +432,10 @@ func TestGetPublicKey(t *testing.T) {
 			name:      "Ed25519",
 			algorithm: Ed25519,
 		},
+		{
+			name:      "MLDSA65",
+			algorithm: MLDSA65,
+		},
 	}
 
 	for _, tt := range tests {
@@ -399,6 +458,9 @@ func TestGetPublicKey(t *testing.T) {
 			case Ed25519:
 				_, ok := publicKey.(ed25519.PublicKey)
 				assert.True(t, ok, "expected ed25519.PublicKey")
+			case MLDSA65:
+				_, ok := publicKey.(*mldsa.PublicKey)
+				assert.True(t, ok, "expected *mldsa.PublicKey")
 			}
 		})
 	}
@@ -422,6 +484,10 @@ func TestRoundTrip_KeyGeneration(t *testing.T) {
 		{
 			name:      "Ed25519 round trip",
 			algorithm: Ed25519,
+		},
+		{
+			name:      "MLDSA65 round trip",
+			algorithm: MLDSA65,
 		},
 	}
 

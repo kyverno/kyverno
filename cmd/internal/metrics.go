@@ -50,7 +50,7 @@ func SetupMetrics(ctx context.Context, logger logr.Logger, metricsConfiguration 
 		}
 		keyAlgorithm, ok = kyvernotls.KeyAlgorithms[strings.ToUpper(metricsKeyAlgorithm)]
 		if !ok {
-			checkError(logger, fmt.Errorf("unsupported key algorithm: %s (supported: RSA, ECDSA, Ed25519)", metricsKeyAlgorithm), "invalid tlsKeyAlgorithm flag")
+			checkError(logger, fmt.Errorf("unsupported key algorithm: %s (supported: RSA, ECDSA, Ed25519, MLDSA65)", metricsKeyAlgorithm), "invalid tlsKeyAlgorithm flag")
 		}
 		// Create certificate renewer for metrics TLS.
 		renewer := kyvernotls.NewCertRenewer(
