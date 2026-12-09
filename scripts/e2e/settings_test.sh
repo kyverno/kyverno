@@ -46,8 +46,8 @@ expect_error() {
 }
 
 # Input defaults come from the action, the latest version from the matrix.
-expect "defaults" "k8s-version=v1.36.3
-kind-image=kindest/node:v1.36.3@sha256:cccc
+expect "defaults" "k8s-version=v1.37.0
+kind-image=kindest/node:v1.37.0@sha256:dddd
 kind-version=v0.99.0
 kind-config=default
 kyverno-configs=standard
@@ -65,7 +65,7 @@ expect "full version" "v1.35.2" "$(fixture plain v1.35.2 k8s-version)"
 expect "beta suite defaults to the latest beta version" "v1.35.2" "$(fixture beta '' k8s-version)"
 expect "beta suite settings" "vap-v1beta1 standard,beta" \
   "$(fixture beta '' kind-config) $(fixture beta '' kyverno-configs)"
-expect "stable suite defaults to the latest stable version" "v1.36.3" "$(fixture stable '' k8s-version)"
+expect "stable suite defaults to the latest stable version" "v1.37.0" "$(fixture stable '' k8s-version)"
 expect "boolean input" "true" "$(fixture stable '' install-kubectl-evict)"
 expect "untested version runs with a warning" \
   "settings.sh: CI doesn't run beta on v1.36.3; running it anyway." "$(fixture beta 1.36 2>&1 > /dev/null)"
@@ -73,14 +73,14 @@ expect "untested version runs with a warning" \
 # Certificate jobs: one suite per key-algorithm entry.
 expect "certificate matrix expansion" "--set certManager.algorithm=ECDSA --set certManager.size=256" \
   "$(fixture tls/ecdsa-cert-manager '' explicit-install-settings)"
-expect "smoke suite defaults to the smoke version" "v1.36.3" "$(fixture tls/rsa-cert-manager '' k8s-version)"
+expect "smoke suite defaults to the smoke version" "v1.37.0" "$(fixture tls/rsa-cert-manager '' k8s-version)"
 expect "smoke suite warns on a version outside smoke-versions" \
   "settings.sh: CI doesn't run tls/rsa-cert-manager on v1.34.1; running it anyway." \
   "$(fixture tls/rsa-cert-manager 1.34 2>&1 > /dev/null)"
-expect "smoke suite has no warning on the smoke version" "" "$(fixture tls/rsa-cert-manager 1.36 2>&1 > /dev/null)"
+expect "smoke suite has no warning on the smoke version" "" "$(fixture tls/rsa-cert-manager 1.37 2>&1 > /dev/null)"
 expect "certificate install" "true certs" \
   "$(fixture tls/rsa-cert-manager '' install-cert-manager) $(fixture tls/rsa-cert-manager '' job)"
-expect "ML-DSA suite defaults to the smoke version" "v1.36.3" \
+expect "ML-DSA suite pins the compatible version" "v1.37.0" \
   "$(fixture tls-certificates/mldsa65-self-signed '' k8s-version)"
 expect "ML-DSA suite settings" \
   "--set admissionController.tlsKeyAlgorithm=MLDSA65 --set cleanupController.tlsKeyAlgorithm=MLDSA65" \
@@ -95,7 +95,7 @@ expect "rbac VARIANT selection" "default default" \
 # Invalid arguments.
 expect_error "missing suite" "set SUITE to one of: beta plain rbac stable tls-certificates/mldsa65-self-signed tls/ecdsa-cert-manager tls/rsa-cert-manager" ""
 expect_error "unknown suite" "no conformance job runs 'nope'" nope
-expect_error "unknown version" "no node image for Kubernetes 1.30. Use one of: v1.34.1 v1.35.2 v1.36.3" plain 1.30
+expect_error "unknown version" "no node image for Kubernetes 1.30. Use one of: v1.34.1 v1.35.2 v1.36.3 v1.37.0" plain 1.30
 expect_error "unknown key" "unknown key nope" plain '' nope
 VARIANT=nope expect_error "unknown variant" "CI doesn't run 'rbac' with variant 'nope'. Use one of: standard default" rbac
 

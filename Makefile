@@ -1025,6 +1025,10 @@ verify-policyexceptions-namespace-guard: helm-setup-dependency-charts ## Verify 
 	@echo Verify policyExceptions namespace guard... >&2
 	@HELM=$(HELM) KUBE_VERSION=$(KUBE_VERSION) ./scripts/verify-policyexceptions-namespace-guard.sh
 
+.PHONY: verify-mldsa-helm-guards
+verify-mldsa-helm-guards: helm-setup-dependency-charts ## Verify ML-DSA certificate Kubernetes version guards and exceptions (no cluster needed)
+	@HELM=$(HELM) ./scripts/verify-mldsa-helm-guards.sh
+
 .PHONY: verify-policies-psa-version
 verify-policies-psa-version: $(HELM) ## Verify the policies chart renders the PSA behavior for each podSecurityVersion and the pss-psa-version CLI test policies are up to date (no cluster needed)
 	@echo Verify podSecurityVersion rendering... >&2

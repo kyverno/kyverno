@@ -5,6 +5,32 @@ metadata:
   name: mldsa65-self-signed
 spec:
   steps:
+  - name: verify-ml-dsa-certificates
+    try:
+    - script:
+        timeout: 60s
+        content: |
+          #!/bin/bash
+          set -euo pipefail
+
+          assert_mldsa65() {
+            secret="$1"
+            description="$2"
+            cert="$(kubectl get secret "$secret" -n kyverno -o jsonpath='{.data.tls\.crt}' | base64 -d)"
+            public_key_algorithm="$(printf '%s' "$cert" | openssl x509 -noout -text | sed -n 's/.*Public Key Algorithm: //p' | head -1)"
+            # OpenSSL releases that predate the ML-DSA display-name mapping
+            # print the standardized ML-DSA-65 SubjectPublicKeyInfo OID.
+            if ! grep -Eqi 'ML[- ]?DSA[- ]?65|2\.16\.840\.1\.101\.3\.4\.3\.18' <<< "$public_key_algorithm"; then
+              echo "$description must use ML-DSA-65, got: $public_key_algorithm"
+              exit 1
+            fi
+            echo "$description uses ML-DSA-65"
+          }
+
+          assert_mldsa65 kyverno-svc.kyverno.svc.kyverno-tls-ca "Admission CA certificate"
+          assert_mldsa65 kyverno-svc.kyverno.svc.kyverno-tls-pair "Admission serving certificate"
+          assert_mldsa65 kyverno-cleanup-controller.kyverno.svc.kyverno-tls-ca "Cleanup CA certificate"
+          assert_mldsa65 kyverno-cleanup-controller.kyverno.svc.kyverno-tls-pair "Cleanup serving certificate"
   - name: install-policy
     try:
     - apply:
