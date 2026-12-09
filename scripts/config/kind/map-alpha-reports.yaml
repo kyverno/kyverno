@@ -1,0 +1,21 @@
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+featureGates:
+  MutatingAdmissionPolicy: true
+runtimeConfig:
+  admissionregistration.k8s.io/v1alpha1: true
+  admissionregistration.k8s.io/v1beta1/mutatingadmissionpolicies: false
+  admissionregistration.k8s.io/v1beta1/mutatingadmissionpolicybindings: false
+nodes:
+  - role: control-plane
+    kubeadmConfigPatchesJSON6902:
+      - group: kubeadm.k8s.io
+        version: v1beta4
+        kind: ClusterConfiguration
+        # The Kubernetes 1.34 admission plugin watches the beta API.
+        patch: |
+          - op: add
+            path: /apiServer/extraArgs/-
+            value:
+              name: disable-admission-plugins
+              value: MutatingAdmissionPolicy

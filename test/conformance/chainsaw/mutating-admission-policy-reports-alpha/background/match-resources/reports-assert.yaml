@@ -16,17 +16,17 @@ results:
   properties:
     mapBinding: alpha-match-resources
     process: background scan
+- policy: alpha-match-resources-control
+  result: pass
+  properties:
+    mapBinding: alpha-match-resources-control
+    process: background scan
 - policy: alpha-match-resources-unbound
   rule: alpha-match-resources-unbound
   result: fail
   message: mutation is not applied
   source: MutatingAdmissionPolicy
   properties:
-    process: background scan
-- policy: alpha-match-resources-control
-  result: pass
-  properties:
-    mapBinding: alpha-match-resources-control
     process: background scan
 (length(results[?policy == 'alpha-match-resources'])): 1
 (length(results[?policy == 'alpha-match-resources-unbound'])): 1
@@ -59,17 +59,17 @@ scope:
   name: binding-object-excluded
   namespace: alpha-report-matched
 results:
+- policy: alpha-match-resources-control
+  result: pass
+  properties:
+    mapBinding: alpha-match-resources-control
+    process: background scan
 - policy: alpha-match-resources-unbound
   rule: alpha-match-resources-unbound
   result: fail
   message: mutation is not applied
   source: MutatingAdmissionPolicy
   properties:
-    process: background scan
-- policy: alpha-match-resources-control
-  result: pass
-  properties:
-    mapBinding: alpha-match-resources-control
     process: background scan
 (length(results[?policy == 'alpha-match-resources'])): 0
 (length(results[?policy == 'alpha-match-resources-unbound'])): 1
@@ -102,17 +102,17 @@ scope:
   name: matching
   namespace: alpha-report-binding-excluded
 results:
+- policy: alpha-match-resources-control
+  result: pass
+  properties:
+    mapBinding: alpha-match-resources-control
+    process: background scan
 - policy: alpha-match-resources-unbound
   rule: alpha-match-resources-unbound
   result: fail
   message: mutation is not applied
   source: MutatingAdmissionPolicy
   properties:
-    process: background scan
-- policy: alpha-match-resources-control
-  result: pass
-  properties:
-    mapBinding: alpha-match-resources-control
     process: background scan
 (length(results[?policy == 'alpha-match-resources'])): 0
 (length(results[?policy == 'alpha-match-resources-unbound'])): 1

@@ -354,6 +354,29 @@ jobs:
           shard-index: ${{ matrix.shard-index }}
           shard-count: 3
 
+  mutating-admission-policy-reports-alpha:
+    needs: kubernetes-matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # The oldest beta-capable version (1.34) still serves the alpha API.
+      KUBERNETES_VERSION: ${{ fromJSON(needs.kubernetes-matrix.outputs.beta-versions)[0] }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release-sha || github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/tests/conformance/run
+        with:
+          k8s-version: ${{ env.KUBERNETES_VERSION }}
+          node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[env.KUBERNETES_VERSION] }}
+          kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
+          kind-config: ./scripts/config/kind/map-alpha-reports.yaml
+          kyverno-configs: standard,mutating-admission-policy-reports
+          token: ${{ secrets.GITHUB_TOKEN }}
+          tests-path: mutating-admission-policy-reports-alpha
+          chainsaw-tests: 'background/match-resources[[]alpha-background-match-resources[]]$'
+
   mutating-admission-policy-reports:
     needs: kubernetes-matrix
     runs-on: ubuntu-latest
