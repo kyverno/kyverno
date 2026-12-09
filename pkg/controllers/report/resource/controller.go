@@ -274,6 +274,15 @@ func (c *controller) restartWatcher(ctx context.Context, gvr schema.GroupVersion
 		return err
 	}
 	old.watcher.Stop()
+	// resources known before the restart are replayed so they stay on the delayed path,
+	// only those created while the watcher was down are new
+	for uid, resource := range w.hashes {
+		eventType := Added
+		if _, known := old.hashes[uid]; known {
+			eventType = Replayed
+		}
+		c.notify(eventType, uid, old.gvk, resource)
+	}
 	for uid, resource := range old.hashes {
 		if _, exists := w.hashes[uid]; !exists {
 			c.notify(Deleted, uid, old.gvk, resource)
@@ -337,7 +346,14 @@ func (c *controller) startWatcher(ctx context.Context, logger logr.Logger, gvr s
 	if err != nil {
 		return nil, err
 	}
-	return c.watchResources(ctx, logger, gvr, gvk, hashes, resourceVersion)
+	w, err := c.watchResources(ctx, logger, gvr, gvk, hashes, resourceVersion)
+	if err != nil {
+		return nil, err
+	}
+	for uid, resource := range hashes {
+		c.notify(Added, uid, gvk, resource)
+	}
+	return w, nil
 }
 
 func (c *controller) listResources(ctx context.Context, logger logr.Logger, gvr schema.GroupVersionResource) (map[types.UID]Resource, string, error) {
@@ -365,12 +381,9 @@ func (c *controller) listResources(ctx context.Context, logger logr.Logger, gvr 
 	return hashes, objs.GetResourceVersion(), nil
 }
 
-// watchResources starts watching gvr from resourceVersion, the caller must hold the lock.
+// watchResources starts watching gvr from resourceVersion, the caller must hold the lock
+// and notifies the listed resources once the watcher is running.
 func (c *controller) watchResources(ctx context.Context, logger logr.Logger, gvr schema.GroupVersionResource, gvk schema.GroupVersionKind, hashes map[types.UID]Resource, resourceVersion string) (*watcher, error) {
-	for uid := range hashes {
-		c.notify(Added, uid, gvk, hashes[uid])
-	}
-
 	logger = logger.WithValues("resourceVersion", resourceVersion)
 	logger.V(2).Info("start watcher ...")
 	watchFunc := func(options metav1.ListOptions) (watch.Interface, error) {
