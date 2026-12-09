@@ -48,7 +48,7 @@ func TestHandleRequestObjectFollowsPatchedObject(t *testing.T) {
 		labelPolicy("b-second", `Object{metadata: Object.metadata{labels: {"via-object": `+seen("object")+`, "via-request": `+seen("request.object")+`}}}`),
 		labelPolicy("c-third", `Object{metadata: Object.metadata{labels: {"third-request": `+seen("request.object")+`}}}`),
 	}
-	provider, err := NewProvider(compiler.NewCompiler(), pols, nil, libs.NewFakeContextProvider())
+	provider, err := NewProvider(compiler.NewCompiler(), pols, nil, libs.NewFakeContextProvider(), engine.ExceptionScopeAll)
 	require.NoError(t, err)
 	eng := NewEngine(provider, func(ns string) *corev1.Namespace {
 		return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}
