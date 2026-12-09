@@ -1133,7 +1133,7 @@ admissionController:
   createSelfSignedCert: false
 
   # -- Key algorithm for self-signed TLS certificates.
-  # Supported values: RSA, ECDSA, Ed25519, MLDSA65 (requires TLS 1.3 and Go 1.27+ peer support)
+  # Supported values: RSA, ECDSA, Ed25519, MLDSA65 (requires Kubernetes v1.37+ with Go 1.27+ and TLS 1.3)
   # Only used when createSelfSignedCert is false (Kyverno-managed certificates).
   tlsKeyAlgorithm: RSA
 
@@ -1576,7 +1576,7 @@ admissionController:
     # -- Is TLS required for endpoint
     secure: false
     # -- Key algorithm for self-signed TLS certificates.
-    # Supported values: RSA, ECDSA, Ed25519, MLDSA65 (requires TLS 1.3 and Go 1.27+ peer support)
+    # Supported values: RSA, ECDSA, Ed25519, MLDSA65 (requires TLS 1.3 and ML-DSA peer support)
     tlsKeyAlgorithm: RSA
     # -- Otel collector endpoint
     collector: ''
@@ -1949,7 +1949,7 @@ backgroundController:
     # -- Is TLS required for endpoint
     secure: false
     # -- Key algorithm for self-signed TLS certificates.
-    # Supported values: RSA, ECDSA, Ed25519, MLDSA65 (requires TLS 1.3 and Go 1.27+ peer support)
+    # Supported values: RSA, ECDSA, Ed25519, MLDSA65 (requires TLS 1.3 and ML-DSA peer support)
     tlsKeyAlgorithm: RSA
     # -- Otel collector endpoint
     collector: ''
@@ -2030,7 +2030,7 @@ cleanupController:
   createSelfSignedCert: false
 
   # -- Key algorithm for self-signed TLS certificates.
-  # Supported values: RSA, ECDSA, Ed25519, MLDSA65 (requires TLS 1.3 and Go 1.27+ peer support)
+  # Supported values: RSA, ECDSA, Ed25519, MLDSA65 (requires Kubernetes v1.37+ with Go 1.27+ and TLS 1.3)
   # Only used when createSelfSignedCert is false (Kyverno-managed certificates).
   tlsKeyAlgorithm: RSA
 
@@ -2372,7 +2372,7 @@ cleanupController:
     # -- Is TLS required for endpoint
     secure: false
     # -- Key algorithm for self-signed TLS certificates.
-    # Supported values: RSA, ECDSA, Ed25519, MLDSA65 (requires TLS 1.3 and Go 1.27+ peer support)
+    # Supported values: RSA, ECDSA, Ed25519, MLDSA65 (requires TLS 1.3 and ML-DSA peer support)
     tlsKeyAlgorithm: RSA
     # -- Otel collector endpoint
     collector: ''
@@ -2727,7 +2727,7 @@ reportsController:
     # -- Is TLS required for endpoint
     secure: false
     # -- Key algorithm for self-signed TLS certificates.
-    # Supported values: RSA, ECDSA, Ed25519, MLDSA65 (requires TLS 1.3 and Go 1.27+ peer support)
+    # Supported values: RSA, ECDSA, Ed25519, MLDSA65 (requires TLS 1.3 and ML-DSA peer support)
     tlsKeyAlgorithm: RSA
     # -- (string) Otel collector endpoint
     collector: ~

@@ -66,3 +66,13 @@ jobs:
   not-conformance:
     steps:
       - run: echo this job doesn't use the conformance action
+  mldsa-certs:
+    strategy:
+      matrix:
+        k8s-version: ${{ fromJSON(needs.kubernetes-matrix.outputs.smoke-versions) }}
+    steps:
+      - uses: ./.github/actions/tests/conformance/run
+        with:
+          k8s-version: ${{ matrix.k8s-version }}
+          tests-path: tls-certificates/mldsa65-self-signed
+          explicit-install-settings: --set admissionController.tlsKeyAlgorithm=MLDSA65 --set cleanupController.tlsKeyAlgorithm=MLDSA65

@@ -13,6 +13,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/config"
 	"github.com/kyverno/kyverno/pkg/logging"
 	"github.com/kyverno/kyverno/pkg/metrics"
+	kyvernotls "github.com/kyverno/kyverno/pkg/tls"
 	"github.com/kyverno/kyverno/pkg/webhooks"
 	"github.com/kyverno/kyverno/pkg/webhooks/handlers"
 )
@@ -49,6 +50,7 @@ func NewServer(
 	debugModeOpts webhooks.DebugModeOptions,
 	probes Probes,
 	cfg config.Configuration,
+	keyAlgorithm kyvernotls.KeyAlgorithm,
 ) Server {
 	policyLogger := logging.WithName("cleanup-policy")
 	labelLogger := logging.WithName("ttl-label")
@@ -95,7 +97,7 @@ func NewServer(
 					}
 					return &pair, nil
 				},
-				MinVersion: tls.VersionTLS12,
+				MinVersion: kyvernotls.MinTLSVersion(keyAlgorithm),
 				CipherSuites: []uint16{
 					// AEADs w/ ECDHE
 					tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,

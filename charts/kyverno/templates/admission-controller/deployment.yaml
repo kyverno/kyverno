@@ -1,3 +1,6 @@
+{{- if and (eq (upper .Values.admissionController.tlsKeyAlgorithm) "MLDSA65") (not .Values.admissionController.certManager.enabled) (not .Values.admissionController.createSelfSignedCert) (semverCompare "<1.37.0-0" .Capabilities.KubeVersion.Version) -}}
+{{- fail "admissionController.tlsKeyAlgorithm=MLDSA65 requires Kubernetes v1.37+ with a Go 1.27+ kube-apiserver that supports ML-DSA and TLS 1.3" -}}
+{{- end -}}
 {{- if not .Values.global.templating.debug -}}
 {{- $automountSAToken := .Values.admissionController.rbac.serviceAccount.automountServiceAccountToken }}
 apiVersion: apps/v1

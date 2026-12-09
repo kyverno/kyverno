@@ -15,6 +15,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/config"
 	"github.com/kyverno/kyverno/pkg/logging"
 	"github.com/kyverno/kyverno/pkg/metrics"
+	kyvernotls "github.com/kyverno/kyverno/pkg/tls"
 	"github.com/kyverno/kyverno/pkg/toggle"
 	admissionutils "github.com/kyverno/kyverno/pkg/utils/admission"
 	controllerutils "github.com/kyverno/kyverno/pkg/utils/controller"
@@ -65,6 +66,7 @@ func NewServer(
 	webhookServerHost string,
 	webhookServerPort int32,
 	backgroundServiceAccountName string,
+	keyAlgorithm kyvernotls.KeyAlgorithm,
 ) Server {
 	controllerUsernames := []string{config.KyvernoUserName(config.KyvernoServiceAccountName()), backgroundServiceAccountName}
 	mux := httprouter.New()
@@ -308,7 +310,7 @@ func NewServer(
 					}
 					return &pair, nil
 				},
-				MinVersion: tls.VersionTLS12,
+				MinVersion: kyvernotls.MinTLSVersion(keyAlgorithm),
 				CipherSuites: []uint16{
 					// AEADs w/ ECDHE
 					tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,

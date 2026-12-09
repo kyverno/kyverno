@@ -415,6 +415,23 @@ func TestGetKeyAlgorithm(t *testing.T) {
 	}
 }
 
+func TestGetKeyAlgorithmOnlyAcceptsMLDSA65(t *testing.T) {
+	for _, params := range []mldsa.Parameters{mldsa.MLDSA44(), mldsa.MLDSA87()} {
+		t.Run(params.String(), func(t *testing.T) {
+			key, err := mldsa.GenerateKey(params)
+			require.NoError(t, err)
+			assert.Empty(t, getKeyAlgorithm(key))
+		})
+	}
+}
+
+func TestMinTLSVersion(t *testing.T) {
+	assert.Equal(t, uint16(cryptotls.VersionTLS12), MinTLSVersion(RSA))
+	assert.Equal(t, uint16(cryptotls.VersionTLS12), MinTLSVersion(ECDSA))
+	assert.Equal(t, uint16(cryptotls.VersionTLS12), MinTLSVersion(Ed25519))
+	assert.Equal(t, uint16(cryptotls.VersionTLS13), MinTLSVersion(MLDSA65))
+}
+
 func TestGetPublicKey(t *testing.T) {
 	tests := []struct {
 		name      string
