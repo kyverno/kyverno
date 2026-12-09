@@ -209,7 +209,7 @@ type Configuration interface {
 	GetDefaultRegistry() string
 	// GetEnableDefaultRegistryMutation returns true if image references should be mutated
 	GetEnableDefaultRegistryMutation() bool
-	// IsExcluded checks exlusions/inclusions to determine if the admission request should be excluded or not
+	// IsExcluded checks exclusions/inclusions to determine if the admission request should be excluded or not
 	IsExcluded(username string, groups []string, roles []string, clusterroles []string) bool
 	// ToFilter checks if the given resource is set to be filtered in the configuration
 	ToFilter(kind schema.GroupVersionKind, subresource, namespace, name string) bool
