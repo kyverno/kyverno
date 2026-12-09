@@ -30,10 +30,24 @@ var pssBaselineVAPPolicies = []string{
 
 func helmTemplate(t *testing.T, args ...string) string {
 	t.Helper()
+	return helmTemplateWithStableVAPAPI(t, true, args...)
+}
+
+func helmTemplateWithStableVAPAPI(t *testing.T, stableVAPAPI bool, args ...string) string {
+	t.Helper()
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("helm binary not on PATH, skipping chart render test")
 	}
-	cmdArgs := append([]string{"template", "kyverno-policies", ".", "--kube-version", "1.34.0"}, args...)
+	cmdArgs := []string{"template", "kyverno-policies", ".", "--kube-version", "1.34.0"}
+	if stableVAPAPI {
+		// `helm template` does not discover cluster APIs, so advertise the
+		// stable VAP resources explicitly to simulate a supported cluster.
+		cmdArgs = append(cmdArgs,
+			"--api-versions", "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy",
+			"--api-versions", "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicyBinding",
+		)
+	}
+	cmdArgs = append(cmdArgs, args...)
 	out, err := exec.Command("helm", cmdArgs...).CombinedOutput()
 	require.NoError(t, err, "helm template failed: %s", string(out))
 	return string(out)
@@ -41,8 +55,18 @@ func helmTemplate(t *testing.T, args ...string) string {
 
 func renderedPolicies(t *testing.T, args ...string) map[string]map[string]any {
 	t.Helper()
+	return parseRenderedPolicies(t, helmTemplate(t, args...))
+}
+
+func renderedPoliciesWithoutStableVAPAPI(t *testing.T, args ...string) map[string]map[string]any {
+	t.Helper()
+	return parseRenderedPolicies(t, helmTemplateWithStableVAPAPI(t, false, args...))
+}
+
+func parseRenderedPolicies(t *testing.T, rendered string) map[string]map[string]any {
+	t.Helper()
 	policies := map[string]map[string]any{}
-	for _, doc := range strings.Split(helmTemplate(t, args...), "\n---") {
+	for _, doc := range strings.Split(rendered, "\n---") {
 		doc = strings.TrimSpace(doc)
 		if doc == "" {
 			continue
@@ -119,6 +143,16 @@ func TestRenderPSSBaselineVAPPolicies(t *testing.T) {
 				assert.NotEqual(t, true, vap["enabled"], "%s: VAP generation must stay disabled", name)
 			}
 		}
+	}
+}
+
+func TestRenderPSSBaselinePoliciesWithoutStableVAPAPI(t *testing.T) {
+	policies := renderedPoliciesWithoutStableVAPAPI(t)
+	for _, name := range pssBaselineVAPPolicies {
+		spec := specOf(t, policies, name)
+		podControllersEnabled, vapEnabled := autogenFlags(t, spec)
+		assert.Equal(t, true, podControllersEnabled, "%s: pod-controller autogen must preserve workload coverage when stable VAP is unavailable", name)
+		assert.Equal(t, false, vapEnabled, "%s: VAP generation must stay disabled when stable VAP is unavailable", name)
 	}
 }
 
