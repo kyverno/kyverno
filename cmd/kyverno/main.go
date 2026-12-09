@@ -400,7 +400,7 @@ func main() {
 	flagset.IntVar(&maxAdmissionReports, "maxAdmissionReports", 10000, "Maximum number of admission reports before we stop creating new ones")
 	flagset.IntVar(&maxGlobalContextEntries, "maxGlobalContextEntries", 0, "Maximum number of entries in the global context store. When the limit is reached, new entries are rejected and retried. A value of 0 means unbounded.")
 	flagset.StringVar(&controllerRuntimeMetricsAddress, "controllerRuntimeMetricsAddress", "", `Bind address for controller-runtime metrics server. It will be defaulted to ":8080" if unspecified. Set this to "0" to disable the metrics server.`)
-	flagset.StringVar(&tlsKeyAlgorithm, "tlsKeyAlgorithm", "RSA", "Key algorithm for self-signed TLS certificates (RSA, ECDSA, Ed25519, MLDSA65; MLDSA65 requires a Kubernetes v1.37+ Go 1.27+ API server and TLS 1.3)")
+	flagset.StringVar(&tlsKeyAlgorithm, "tlsKeyAlgorithm", "RSA", "Key algorithm for self-signed TLS certificates (RSA, ECDSA, Ed25519, MLDSA65; MLDSA65 requires a Kubernetes v1.38+ Go 1.27+ API server and TLS 1.3)")
 	// config
 	appConfig := internal.NewConfiguration(
 		internal.WithProfiling(),
@@ -898,7 +898,6 @@ func main() {
 			webhookServerHost,
 			int32(webhookServerPort), //nolint:gosec
 			backgroundServiceAccountName,
-			keyAlgorithm,
 		)
 		// start informers and wait for cache sync
 		// we need to call start again because we potentially registered new informers

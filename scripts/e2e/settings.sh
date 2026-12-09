@@ -77,7 +77,7 @@ kind_version="$(yq '.jobs.matrix.steps[] | select(.id == "matrix") | .env.KIND_V
 # uses smoke-versions outside release-candidate runs.
 expression="$(jq -r '.versions // ""' <<< "$job")"
 output=versions
-for name in smoke-versions beta-versions stable-versions; do
+for name in smoke-versions beta-versions stable-versions mldsa-versions; do
   if [[ "$expression" == *"outputs.$name"* ]]; then
     output="$name"
     break
@@ -88,6 +88,10 @@ filter="$(sed -n "s/.*echo \"$output=\$(jq -c '\(.*\)' <<< \"\$NODES\")\".*/\1/p
 [ -n "$filter" ] || fail "can't find how $matrix computes $output"
 tested="$(jq -c --argjson versions "$(jq -c "$filter" <<< "$nodes")" \
   'map(select(.version as $v | $versions | index($v)))' <<< "$nodes")"
+
+if [[ "$(jq 'length' <<< "$tested")" == 0 ]]; then
+  fail "no Kubernetes v1.38+ node image is available for '$suite'; ML-DSA conformance runs when the Kubernetes matrix includes a compatible API server"
+fi
 
 if [ -z "$k8s" ]; then
   node="$(jq -c 'last' <<< "$tested")"

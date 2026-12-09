@@ -518,7 +518,7 @@ function exportMatrix(matrix) {
     return [l.slice(0, at), l.slice(at + 1)];
   }));
 }
-const LISTS = ['versions', 'beta-versions', 'stable-versions', 'smoke-versions'];
+const LISTS = ['versions', 'beta-versions', 'stable-versions', 'smoke-versions', 'mldsa-versions'];
 const hasJq = spawnSync('jq', ['--version']).status === 0;
 
 test('the label matches what a reduced run really runs', { skip: hasJq ? false : 'needs jq' }, async () => {

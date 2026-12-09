@@ -69,7 +69,7 @@ jobs:
   mldsa-certs:
     strategy:
       matrix:
-        k8s-version: ${{ fromJSON(needs.kubernetes-matrix.outputs.smoke-versions) }}
+        k8s-version: ${{ fromJSON(needs.kubernetes-matrix.outputs.mldsa-versions) }}
     steps:
       - uses: ./.github/actions/tests/conformance/run
         with:

@@ -1,5 +1,12 @@
-{{- if and .Values.cleanupController.enabled (eq (upper .Values.cleanupController.tlsKeyAlgorithm) "MLDSA65") (not .Values.cleanupController.certManager.enabled) (not .Values.cleanupController.createSelfSignedCert) (semverCompare "<1.37.0-0" .Capabilities.KubeVersion.Version) -}}
-{{- fail "cleanupController.tlsKeyAlgorithm=MLDSA65 requires Kubernetes v1.37+ with a Go 1.27+ kube-apiserver that supports ML-DSA and TLS 1.3" -}}
+{{- $cleanupTLSSecret := lookup "v1" "Secret" (include "kyverno.namespace" .) (printf "%s.%s.svc.kyverno-tls-pair" (include "kyverno.cleanup-controller.name" .) (include "kyverno.namespace" .)) -}}
+{{- $cleanupTLSAnnotations := dict -}}
+{{- if $cleanupTLSSecret -}}
+  {{- $cleanupTLSAnnotations = get $cleanupTLSSecret.metadata "annotations" | default dict -}}
+{{- end -}}
+{{- $cleanupServingMLDSA := eq (get $cleanupTLSAnnotations "kyverno.io/tls-key-algorithm" | default "") "MLDSA65" -}}
+{{- $cleanupRequestsMLDSA := and .Values.cleanupController.enabled (eq (upper .Values.cleanupController.tlsKeyAlgorithm) "MLDSA65") (not .Values.cleanupController.certManager.enabled) (not .Values.cleanupController.createSelfSignedCert) -}}
+{{- if and .Values.cleanupController.enabled (or $cleanupServingMLDSA $cleanupRequestsMLDSA) (semverCompare "<1.38.0-0" .Capabilities.KubeVersion.Version) -}}
+{{- fail "cleanupController MLDSA65 serving certificates require Kubernetes v1.38+ with Go 1.27+ and TLS 1.3 support; rotate the serving certificate before downgrading Kubernetes" -}}
 {{- end -}}
 {{- if .Values.cleanupController.enabled -}}
 {{- if not .Values.global.templating.debug -}}

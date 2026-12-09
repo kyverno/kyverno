@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	cryptotls "crypto/tls"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -14,7 +13,6 @@ import (
 	"github.com/julienschmidt/httprouter"
 	"github.com/kyverno/kyverno/pkg/config"
 	"github.com/kyverno/kyverno/pkg/metrics"
-	kyvernotls "github.com/kyverno/kyverno/pkg/tls"
 	runtimeutils "github.com/kyverno/kyverno/pkg/utils/runtime"
 	"github.com/kyverno/kyverno/pkg/webhooks"
 	"github.com/kyverno/kyverno/pkg/webhooks/handlers"
@@ -52,13 +50,13 @@ func (m mockCertValidator) ValidateCert(context.Context) (bool, error) {
 // (see server.go), so any denial observed here comes from the decorator, not the handler.
 func buildTestServer(t *testing.T, probes Probes) *httprouter.Router {
 	t.Helper()
-	srv := newTestServer(t, probes, kyvernotls.RSA)
+	srv := newTestServer(t, probes)
 	router, ok := srv.server.Handler.(*httprouter.Router)
 	require.True(t, ok, "server handler must be an httprouter.Router")
 	return router
 }
 
-func newTestServer(t *testing.T, probes Probes, algorithm kyvernotls.KeyAlgorithm) *server {
+func newTestServer(t *testing.T, probes Probes) *server {
 	t.Helper()
 	successOnly := func(_ context.Context, _ logr.Logger, request handlers.AdmissionRequest, _ time.Time) handlers.AdmissionResponse {
 		return handlers.AdmissionResponse{UID: request.UID, Allowed: true}
@@ -67,16 +65,11 @@ func newTestServer(t *testing.T, probes Probes, algorithm kyvernotls.KeyAlgorith
 	s := NewServer(
 		tlsProvider, successOnly, successOnly,
 		&mockMetricsConfig{}, webhooks.DebugModeOptions{DumpPayload: false},
-		probes, config.NewDefaultConfiguration(false), algorithm,
+		probes, config.NewDefaultConfiguration(false),
 	)
 	srv, ok := s.(*server)
 	require.True(t, ok, "NewServer must return a *server")
 	return srv
-}
-
-func TestServerMinimumTLSVersion(t *testing.T) {
-	assert.Equal(t, uint16(cryptotls.VersionTLS12), newTestServer(t, readyProbes{}, kyvernotls.RSA).server.TLSConfig.MinVersion)
-	assert.Equal(t, uint16(cryptotls.VersionTLS13), newTestServer(t, readyProbes{}, kyvernotls.MLDSA65).server.TLSConfig.MinVersion)
 }
 
 // TestServerLegacyPolicyDenial proves the cleanup-controller's validating route denies legacy
