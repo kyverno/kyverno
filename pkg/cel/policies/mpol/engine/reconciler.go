@@ -9,6 +9,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/cel/engine"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
 	"github.com/kyverno/kyverno/pkg/cel/matching"
+	celpolicies "github.com/kyverno/kyverno/pkg/cel/policies"
 	"github.com/kyverno/kyverno/pkg/cel/policies/mpol/autogen"
 	"github.com/kyverno/kyverno/pkg/cel/policies/mpol/compiler"
 	admissionv1 "k8s.io/api/admission/v1"
@@ -92,6 +93,14 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 	}
 
+	// skip policies owned by another controller, such as Kyverno Authz, and never write their status
+	if !celpolicies.IsKyvernoOwned(policy.GetSpec()) {
+		r.lock.Lock()
+		delete(r.policies, req.NamespacedName.String())
+		r.lock.Unlock()
+		return ctrl.Result{}, nil
+	}
+	// skip generated policies
 	if policy.GetStatus().Generated {
 		r.lock.Lock()
 		delete(r.policies, req.NamespacedName.String())

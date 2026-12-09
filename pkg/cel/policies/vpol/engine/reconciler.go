@@ -6,6 +6,7 @@ import (
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/cel/engine"
+	celpolicies "github.com/kyverno/kyverno/pkg/cel/policies"
 	"github.com/kyverno/kyverno/pkg/cel/policies/vpol/autogen"
 	"github.com/kyverno/kyverno/pkg/cel/policies/vpol/compiler"
 	"github.com/kyverno/kyverno/pkg/logging"
@@ -78,6 +79,14 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 		policy = &nvp
 	}
+	// skip policies owned by another controller, such as Kyverno Authz, and never write their status
+	if !celpolicies.IsKyvernoOwned(policy.GetValidatingPolicySpec()) {
+		r.lock.Lock()
+		delete(r.policies, req.NamespacedName.String())
+		r.lock.Unlock()
+		return ctrl.Result{}, nil
+	}
+	// skip generated policies
 	if policy.GetStatus().Generated {
 		r.lock.Lock()
 		delete(r.policies, req.NamespacedName.String())
@@ -111,6 +120,7 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	aliased := autogen.Aliased(*policy.GetValidatingPolicySpec())
 	for config, generatedPolicy := range generated {
 		autogenPolicy := policy.DeepCopyObject().(policiesv1beta1.ValidatingPolicyLike)
 		*autogenPolicy.GetValidatingPolicySpec() = *generatedPolicy.Spec
@@ -129,6 +139,7 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			Policy:         autogenPolicy,
 			CompiledPolicy: compiled,
 			ExtractionMode: config == autogen.ExtractionReplacementsRef,
+			Aliased:        aliased,
 		})
 	}
 	r.lock.Lock()
