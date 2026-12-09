@@ -258,8 +258,12 @@ func (c *controller) restartWatcher(ctx context.Context, gvr schema.GroupVersion
 		return nil
 	}
 	logger := logger.WithValues("gvr", gvr, "gvk", old.gvk)
-	// list without holding the lock, a slow apiserver must not block cache readers
+	// list and open the watch without holding the lock, a slow apiserver must not block cache readers
 	hashes, resourceVersion, err := c.listResources(ctx, logger, gvr)
+	if err != nil {
+		return err
+	}
+	first, err := c.openWatch(ctx, logger, gvr, resourceVersion)
 	if err != nil {
 		return err
 	}
@@ -267,9 +271,10 @@ func (c *controller) restartWatcher(ctx context.Context, gvr schema.GroupVersion
 	defer c.lock.Unlock()
 	if c.dynamicWatchers[gvr] != old {
 		// removed or replaced while we were listing
+		first.Stop()
 		return nil
 	}
-	w, err := c.watchResources(ctx, logger, gvr, old.gvk, hashes, resourceVersion)
+	w, err := c.watchResources(ctx, logger, gvr, old.gvk, hashes, resourceVersion, first)
 	if err != nil {
 		return err
 	}
@@ -346,7 +351,11 @@ func (c *controller) startWatcher(ctx context.Context, logger logr.Logger, gvr s
 	if err != nil {
 		return nil, err
 	}
-	w, err := c.watchResources(ctx, logger, gvr, gvk, hashes, resourceVersion)
+	first, err := c.openWatch(ctx, logger, gvr, resourceVersion)
+	if err != nil {
+		return nil, err
+	}
+	w, err := c.watchResources(ctx, logger, gvr, gvk, hashes, resourceVersion, first)
 	if err != nil {
 		return nil, err
 	}
@@ -381,21 +390,40 @@ func (c *controller) listResources(ctx context.Context, logger logr.Logger, gvr 
 	return hashes, objs.GetResourceVersion(), nil
 }
 
-// watchResources starts watching gvr from resourceVersion, the caller must hold the lock
-// and notifies the listed resources once the watcher is running.
-func (c *controller) watchResources(ctx context.Context, logger logr.Logger, gvr schema.GroupVersionResource, gvk schema.GroupVersionKind, hashes map[types.UID]Resource, resourceVersion string) (*watcher, error) {
+// openWatch opens a watch on gvr from resourceVersion with the options the retry watcher uses.
+// The retry watcher opens its first watch in the background and reports a rejection only by
+// closing, so callers establish it up front: a watcher that cannot watch is never swapped in.
+func (c *controller) openWatch(ctx context.Context, logger logr.Logger, gvr schema.GroupVersionResource, resourceVersion string) (watch.Interface, error) {
+	return c.watchWithOptions(ctx, logger, gvr, metav1.ListOptions{ResourceVersion: resourceVersion, AllowWatchBookmarks: true})
+}
+
+func (c *controller) watchWithOptions(ctx context.Context, logger logr.Logger, gvr schema.GroupVersionResource, options metav1.ListOptions) (watch.Interface, error) {
+	logger.V(3).Info("creating watcher...", "resourceVersion", options.ResourceVersion)
+	w, err := c.client.GetDynamicInterface().Resource(gvr).Watch(ctx, options)
+	if err != nil {
+		logger.Error(err, "failed to watch", "gvr", gvr)
+	}
+	return w, err
+}
+
+// watchResources starts watching gvr from resourceVersion, handing out first, a watch already
+// opened from it, before any new one. It does no network I/O, the caller must hold the lock and
+// notifies the listed resources once the watcher is running.
+func (c *controller) watchResources(ctx context.Context, logger logr.Logger, gvr schema.GroupVersionResource, gvk schema.GroupVersionKind, hashes map[types.UID]Resource, resourceVersion string, first watch.Interface) (*watcher, error) {
 	logger = logger.WithValues("resourceVersion", resourceVersion)
 	logger.V(2).Info("start watcher ...")
-	watchFunc := func(options metav1.ListOptions) (watch.Interface, error) {
-		logger.V(3).Info("creating watcher...")
-		watch, err := c.client.GetDynamicInterface().Resource(gvr).Watch(ctx, options)
-		if err != nil {
-			logger.Error(err, "failed to watch")
-		}
-		return watch, err
-	}
-	watchInterface, err := watchTools.NewRetryWatcherWithContext(ctx, resourceVersion, &cache.ListWatch{WatchFunc: watchFunc})
+	watchInterface, err := watchTools.NewRetryWatcherWithContext(ctx, resourceVersion, &cache.ListWatch{
+		WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
+			// the retry watcher calls this from a single goroutine
+			if opened := first; opened != nil {
+				first = nil
+				return opened, nil
+			}
+			return c.watchWithOptions(ctx, logger, gvr, options)
+		},
+	})
 	if err != nil {
+		first.Stop()
 		logger.Error(err, "failed to create watcher")
 		return nil, err
 	}
@@ -424,6 +452,13 @@ func (c *controller) watchResources(ctx context.Context, logger logr.Logger, gvr
 				c.restartQueue.Forget(gvr)
 			}
 			c.restartQueue.AddRateLimited(gvr)
+		}()
+		defer func() {
+			// a retry watcher stopped before its first receive never took the opened watch;
+			// the result channel is closed after its last receive, so first is no longer shared
+			if first != nil {
+				first.Stop()
+			}
 		}()
 		for event := range watchInterface.ResultChan() {
 			switch event.Type {

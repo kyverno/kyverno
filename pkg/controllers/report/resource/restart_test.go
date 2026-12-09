@@ -270,13 +270,65 @@ func TestWatcherRestartIsRetriedUntilListSucceeds(t *testing.T) {
 func TestWatcherRestartBacksOffWhenWatchIsRejected(t *testing.T) {
 	cluster := newFakeCluster()
 	cluster.setList("100", "a")
-	// listing works but watching does not, every restart dies right away
-	cluster.rejectNextWatches(3)
 	c := newTestController(t, cluster)
 
-	w := cluster.nextWatch(t)
-	assert.Equal(t, w.resourceVersion, "100")
-	assert.Equal(t, c.restartQueue.NumRequeues(configMapsGVR), 3)
+	first := cluster.nextWatch(t)
+	cluster.setList("200", "a")
+	// listing works but watching does not, every restart attempt fails
+	cluster.rejectNextWatches(3)
+	expireWatch(first)
+
+	second := cluster.nextWatch(t)
+	assert.Equal(t, second.resourceVersion, "200")
+	// one requeue for the expired watcher, then one per rejected restart
+	assert.Equal(t, c.restartQueue.NumRequeues(configMapsGVR), 4)
+}
+
+func TestWatcherRestartWithRejectedWatchKeepsOldWatcher(t *testing.T) {
+	cluster := newFakeCluster()
+	cluster.setList("100", "a")
+	c := newTestController(t, cluster)
+	c.lock.RLock()
+	old := c.dynamicWatchers[configMapsGVR]
+	c.lock.RUnlock()
+
+	var mu sync.Mutex
+	var notified []EventType
+	c.AddEventHandler(func(eventType EventType, _ types.UID, _ schema.GroupVersionKind, _ Resource) {
+		mu.Lock()
+		defer mu.Unlock()
+		notified = append(notified, eventType)
+	})
+	mu.Lock()
+	notified = nil
+	mu.Unlock()
+
+	first := cluster.nextWatch(t)
+	cluster.setList("200", "b")
+	cluster.rejectNextWatches(2)
+	expireWatch(first)
+	// one requeue for the expired watcher and one for the first rejected restart, the
+	// second rejection is still pending so the state below is the one a failure leaves
+	deadline := time.Now().Add(10 * time.Second)
+	for c.restartQueue.NumRequeues(configMapsGVR) < 2 {
+		assert.Assert(t, time.Now().Before(deadline), "timed out waiting for a rejected restart")
+		time.Sleep(time.Millisecond)
+	}
+
+	c.lock.RLock()
+	current := c.dynamicWatchers[configMapsGVR]
+	c.lock.RUnlock()
+	assert.Assert(t, current == old, "a rejected restart keeps the old watcher")
+	assertCached(t, c, "a", true)
+	assertCached(t, c, "b", false)
+	mu.Lock()
+	assert.Equal(t, len(notified), 0, "a rejected restart notifies nothing: %v", notified)
+	mu.Unlock()
+
+	second := cluster.nextWatch(t)
+	assert.Equal(t, second.resourceVersion, "200")
+	assertCached(t, c, "a", false)
+	assertCached(t, c, "b", true)
 }
 
 func TestWatcherRestartDoesNotBlockCacheWhileListing(t *testing.T) {
