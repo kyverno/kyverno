@@ -24,6 +24,22 @@ func RewriteExceptions(exceptions []*policiesv1beta1.PolicyException, config str
 }
 
 func Autogen(policy policiesv1beta1.ImageValidatingPolicyLike) (map[string]policiesv1beta1.ImageValidatingPolicyAutogen, error) {
+	return autogenPolicy(policy, false)
+}
+
+// AutogenDigest returns, for a policy that reads object through an alias, the rewritten rules of
+// its built-in controllers. They are only good for digest pinning, which resolves images from the
+// workload itself and cannot run in extraction mode. Other policies have none.
+func AutogenDigest(policy policiesv1beta1.ImageValidatingPolicyLike) (map[string]policiesv1beta1.ImageValidatingPolicyAutogen, error) {
+	if policy == nil || !Aliased(*policy.GetSpec()) {
+		return nil, nil
+	}
+	rules, err := autogenPolicy(policy, true)
+	delete(rules, ExtractionReplacementsRef)
+	return rules, err
+}
+
+func autogenPolicy(policy policiesv1beta1.ImageValidatingPolicyLike, rewrite bool) (map[string]policiesv1beta1.ImageValidatingPolicyAutogen, error) {
 	if policy == nil {
 		return nil, nil
 	}
@@ -41,13 +57,17 @@ func Autogen(policy policiesv1beta1.ImageValidatingPolicyLike) (map[string]polic
 			actualControllers = sets.New(pc.Controllers...)
 		}
 	}
-	return autogenIvPols(*spec, actualControllers)
+	return generate(*spec, actualControllers, !rewrite && Aliased(*spec))
 }
 
 func autogenIvPols(spec policiesv1beta1.ImageValidatingPolicySpec, configs sets.Set[string]) (map[string]policiesv1beta1.ImageValidatingPolicyAutogen, error) {
-	// The rewrite cannot follow an aliased object to the pod template. Extraction mode evaluates
-	// the policy as written against the workload's pod template instead.
-	aliased := Aliased(spec)
+	return generate(spec, configs, Aliased(spec))
+}
+
+// generate builds the rule of each controller. The rewrite cannot follow an aliased object to the
+// pod template, so an aliased spec is evaluated in extraction mode against the workload's pod
+// template instead.
+func generate(spec policiesv1beta1.ImageValidatingPolicySpec, configs sets.Set[string], aliased bool) (map[string]policiesv1beta1.ImageValidatingPolicyAutogen, error) {
 	mapping := map[string][]policiesv1beta1.Target{}
 	for config := range configs {
 		if config := autogen.ResolveConfig(config); config != nil {

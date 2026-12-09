@@ -22,6 +22,10 @@ type Policy struct {
 	// admitted object directly. Digest-pinning mutation is not supported
 	// for these targets yet - see HandleMutating.
 	ExtractionMode bool
+	// MutateOnly is true for the rewritten rule of a built-in controller whose policy reads object
+	// through an alias. Validation of the controller runs in ExtractionMode, but digest pinning
+	// is not supported there, so this rule pins the digests and is skipped by validation.
+	MutateOnly bool
 }
 
 func (p Policy) compilationError() error {

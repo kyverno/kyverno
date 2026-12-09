@@ -92,3 +92,27 @@ func TestAutogenDirectObjectReadsKeepRewrite(t *testing.T) {
 	assert.NotContains(t, rules, ExtractionReplacementsRef)
 	assert.Equal(t, "!object.spec.template.spec.hostNetwork", rules["defaults"].Spec.Validations[0].Expression)
 }
+
+// An aliased policy keeps the rewritten rules of its built-in controllers for digest pinning, and
+// no others: a policy that is not aliased already has them from Autogen.
+func TestAutogenDigest(t *testing.T) {
+	t.Parallel()
+	aliased := &policiesv1beta1.ImageValidatingPolicy{Spec: policiesv1beta1.ImageValidatingPolicySpec{
+		MatchConstraints: podMatchConstraints(),
+		Variables:        []admissionregistrationv1.Variable{{Name: "pod", Expression: "object"}},
+		Validations:      []admissionregistrationv1.Validation{{Expression: "variables.pod.spec.hostNetwork"}},
+	}}
+	rules, err := AutogenDigest(aliased)
+	require.NoError(t, err)
+	assert.NotContains(t, rules, ExtractionReplacementsRef)
+	require.Contains(t, rules, "defaults")
+	assert.Equal(t, "object", rules["defaults"].Spec.Variables[0].Expression)
+
+	direct := &policiesv1beta1.ImageValidatingPolicy{Spec: policiesv1beta1.ImageValidatingPolicySpec{
+		MatchConstraints: podMatchConstraints(),
+		Validations:      []admissionregistrationv1.Validation{{Expression: "!object.spec.hostNetwork"}},
+	}}
+	rules, err = AutogenDigest(direct)
+	require.NoError(t, err)
+	assert.Empty(t, rules)
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -97,6 +98,8 @@ func (e *engineImpl) HandleValidating(ctx context.Context, request EngineRequest
 	if err != nil {
 		return response, err
 	}
+	// the rewritten rules of aliased policies only pin digests
+	policies = slices.DeleteFunc(slices.Clone(policies), func(p Policy) bool { return p.MutateOnly })
 	// load objects
 	object, oldObject, err := admissionutils.ExtractResources(nil, request.Request)
 	if err != nil {
