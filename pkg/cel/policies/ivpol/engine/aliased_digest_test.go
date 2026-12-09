@@ -42,6 +42,27 @@ func (digestImageContext) Get(context.Context, string, []remote.Option, []name.O
 // defaults, a Deployment with a tag-only image must still get its digest pinned, or validation
 // would reject it before the controller can create any Pod.
 func TestAliasedPolicyPinsDigestOfBuiltInController(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// an alias in a match condition cannot be evaluated on the workload when pinning
+		condition string
+		validated bool
+	}{
+		{name: "condition holds", condition: "cel.bind(p, object, p.spec.containers.size() > 0)", validated: true},
+		{name: "condition does not hold", condition: "cel.bind(p, object, p.spec.containers.size() == 0)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			testAliasedDigest(t, tc.condition, tc.validated)
+		})
+	}
+}
+
+// validated is whether the match condition holds for the Deployment. When it does not, validation
+// must not apply the policy at all, whereas digests are still pinned, which is the cost of
+// dropping a condition that cannot be evaluated on the workload.
+func testAliasedDigest(t *testing.T, condition string, validated bool) {
+	t.Helper()
 	policy := &policiesv1beta1.ImageValidatingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "aliased"},
 		Spec: policiesv1beta1.ImageValidatingPolicySpec{
@@ -62,8 +83,7 @@ func TestAliasedPolicyPinsDigestOfBuiltInController(t *testing.T) {
 				Name:   "cosign",
 				Cosign: &policiesv1beta1.Cosign{Key: &policiesv1beta1.Key{Data: "unused"}},
 			}},
-			// an alias in a match condition cannot be evaluated on the workload when pinning
-			MatchConditions: []admissionregistrationv1.MatchCondition{{Name: "has-containers", Expression: "cel.bind(p, object, p.spec.containers.size() > 0)"}},
+			MatchConditions: []admissionregistrationv1.MatchCondition{{Name: "has-containers", Expression: condition}},
 			Variables:       []admissionregistrationv1.Variable{{Name: "pod", Expression: "object"}},
 			Validations:     []admissionregistrationv1.Validation{{Expression: "variables.pod.spec.containers.all(c, c.image.startsWith('docker.io/'))"}},
 		},
@@ -101,11 +121,18 @@ func TestAliasedPolicyPinsDigestOfBuiltInController(t *testing.T) {
 			Context: libs.NewFakeContextProvider(),
 		}
 	}
-	validate := func(image string) engineapi.RuleStatus {
+	validate := func(image string) *engineapi.RuleStatus {
 		resp, err := eng.HandleValidating(context.Background(), deployment(image), nil)
 		require.NoError(t, err)
+		if !validated {
+			for _, r := range resp.Policies {
+				assert.Equal(t, engineapi.RuleStatusSkip, r.Result.Status(), "the policy does not apply to the Deployment")
+			}
+			return nil
+		}
 		require.Len(t, resp.Policies, 1, "the rewritten rule only pins digests and must not be validated")
-		return resp.Policies[0].Result.Status()
+		status := resp.Policies[0].Result.Status()
+		return &status
 	}
 
 	const tagged = "docker.io/library/nginx:1.27"
@@ -115,6 +142,10 @@ func TestAliasedPolicyPinsDigestOfBuiltInController(t *testing.T) {
 	assert.Equal(t, "/spec/template/spec/containers/0/image", patches[0].Path)
 	assert.Equal(t, tagged+"@"+aliasedDigest, patches[0].Value)
 
-	assert.Equal(t, engineapi.RuleStatusPass, validate(tagged+"@"+aliasedDigest), "the pinned Deployment is admitted")
-	assert.Equal(t, engineapi.RuleStatusFail, validate(tagged), "without the pin, verifyDigest rejects the Deployment")
+	if validated {
+		assert.Equal(t, engineapi.RuleStatusPass, *validate(tagged + "@" + aliasedDigest), "the pinned Deployment is admitted")
+		assert.Equal(t, engineapi.RuleStatusFail, *validate(tagged), "without the pin, verifyDigest rejects the Deployment")
+	} else {
+		validate(tagged)
+	}
 }

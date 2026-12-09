@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"maps"
 	"slices"
-	"strings"
 
 	policieskyvernoio "github.com/kyverno/api/api/policies.kyverno.io"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
@@ -33,22 +32,56 @@ func Autogen(policy policiesv1beta1.ImageValidatingPolicyLike) (map[string]polic
 // its built-in controllers. They are only good for digest pinning, which resolves images from the
 // workload itself and cannot run in extraction mode. Other policies have none.
 //
-// Pinning evaluates matchConditions against the workload, where an alias, or a variable that may
-// hold one, reads the wrong object. Those conditions are dropped, so a workload the policy
-// validates is never left unpinned by a condition that cannot be evaluated here. The cost is that
-// images may be pinned for a workload such a condition would have excluded.
+// Pinning evaluates matchConditions against the workload, where an alias, or a variable that holds
+// one, reads the wrong object. Those conditions are dropped, so a workload the policy validates is
+// never left unpinned by a condition that cannot be evaluated here. The cost is that images may be
+// pinned for a workload such a condition would have excluded.
 func AutogenDigest(policy policiesv1beta1.ImageValidatingPolicyLike) (map[string]policiesv1beta1.ImageValidatingPolicyAutogen, error) {
 	if policy == nil || !Aliased(*policy.GetSpec()) {
 		return nil, nil
 	}
 	rules, err := autogenPolicy(policy, true)
 	delete(rules, ExtractionReplacementsRef)
+	unevaluable := unevaluableConditions(*policy.GetSpec())
 	for _, rule := range rules {
 		rule.Spec.MatchConditions = slices.DeleteFunc(rule.Spec.MatchConditions, func(c admissionregistrationv1.MatchCondition) bool {
-			return autogen.ReadsAliasedObject(c.Expression) || strings.Contains(c.Expression, "variables")
+			return unevaluable.Has(c.Name)
 		})
 	}
 	return rules, err
+}
+
+// unevaluableConditions returns the names of the match conditions of spec that read object through
+// an alias, directly or through a variable that does.
+func unevaluableConditions(spec policiesv1beta1.ImageValidatingPolicySpec) sets.Set[string] {
+	aliasedVariables := sets.New[string]()
+	// a variable can also hold an alias through another variable, so repeat until none is added
+	for changed := true; changed; {
+		changed = false
+		for _, v := range spec.Variables {
+			if !aliasedVariables.Has(v.Name) && readsAlias(v.Expression, aliasedVariables) {
+				aliasedVariables.Insert(v.Name)
+				changed = true
+			}
+		}
+	}
+	out := sets.New[string]()
+	for _, c := range spec.MatchConditions {
+		if readsAlias(c.Expression, aliasedVariables) {
+			out.Insert(c.Name)
+		}
+	}
+	return out
+}
+
+// readsAlias reports whether expression reads object through an alias, or uses an aliased variable.
+// A use of the variables namespace that cannot be resolved statically counts as aliased.
+func readsAlias(expression string, aliasedVariables sets.Set[string]) bool {
+	if autogen.ReadsAliasedObject(expression) {
+		return true
+	}
+	names, opaque := autogen.AnalyzeVariableSelectors([]byte(expression))
+	return opaque || aliasedVariables.HasAny(names...)
 }
 
 func autogenPolicy(policy policiesv1beta1.ImageValidatingPolicyLike, rewrite bool) (map[string]policiesv1beta1.ImageValidatingPolicyAutogen, error) {

@@ -102,9 +102,16 @@ func TestAutogenDigest(t *testing.T) {
 		MatchConditions: []admissionregistrationv1.MatchCondition{
 			{Name: "alias", Expression: "cel.bind(p, object, p.spec.containers.size() > 0)"},
 			{Name: "variable", Expression: "variables.pod.spec.containers.size() > 0"},
+			{Name: "chained", Expression: "variables.copy.spec.containers.size() > 0"},
 			{Name: "direct", Expression: "object.metadata.name != 'skip'"},
+			{Name: "literal", Expression: "object.metadata.name != 'variables'"},
+			{Name: "plain", Expression: "variables.plain"},
 		},
-		Variables:   []admissionregistrationv1.Variable{{Name: "pod", Expression: "object"}},
+		Variables: []admissionregistrationv1.Variable{
+			{Name: "pod", Expression: "object"},
+			{Name: "copy", Expression: "variables.pod"},
+			{Name: "plain", Expression: "object.metadata.name == 'x'"},
+		},
 		Validations: []admissionregistrationv1.Validation{{Expression: "variables.pod.spec.hostNetwork"}},
 	}}
 	rules, err := AutogenDigest(aliased)
@@ -113,8 +120,11 @@ func TestAutogenDigest(t *testing.T) {
 	require.Contains(t, rules, "defaults")
 	assert.Equal(t, "object", rules["defaults"].Spec.Variables[0].Expression)
 	// conditions that cannot be evaluated on the workload are dropped, direct reads are kept
-	require.Len(t, rules["defaults"].Spec.MatchConditions, 1)
-	assert.Equal(t, "direct", rules["defaults"].Spec.MatchConditions[0].Name)
+	var kept []string
+	for _, c := range rules["defaults"].Spec.MatchConditions {
+		kept = append(kept, c.Name)
+	}
+	assert.Equal(t, []string{"direct", "literal", "plain"}, kept)
 
 	direct := &policiesv1beta1.ImageValidatingPolicy{Spec: policiesv1beta1.ImageValidatingPolicySpec{
 		MatchConstraints: podMatchConstraints(),
