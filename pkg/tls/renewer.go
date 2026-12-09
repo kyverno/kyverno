@@ -471,6 +471,22 @@ func (c *certRenewer) writeSecret(ctx context.Context, name string, key crypto.P
 		} else {
 			secret.Annotations = annotations
 		}
+	} else if name == c.caSecret {
+		annotations := secret.GetAnnotations()
+		if annotations == nil {
+			annotations = make(map[string]string)
+		}
+		containsMLDSA := slices.ContainsFunc(certs, isMLDSACertificate)
+		if containsMLDSA {
+			annotations[CABundleAlgorithmAnnotation] = string(MLDSA65)
+		} else {
+			delete(annotations, CABundleAlgorithmAnnotation)
+		}
+		if len(annotations) == 0 {
+			secret.Annotations = nil
+		} else {
+			secret.Annotations = annotations
+		}
 	}
 	if secret.ResourceVersion == "" {
 		if _, err := c.client.Create(ctx, secret, metav1.CreateOptions{}); err != nil {

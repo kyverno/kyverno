@@ -67,8 +67,17 @@ func existingInstall(t *testing.T, algorithm KeyAlgorithm, caValidity, tlsValidi
 func readState(t *testing.T, r *certRenewer) certState {
 	t.Helper()
 	ctx := context.Background()
-	_, caKey, bundle, err := r.decodeCASecret(ctx)
+	caSecret, caKey, bundle, err := r.decodeCASecret(ctx)
 	require.NoError(t, err)
+	hasMLDSACert := false
+	for _, cert := range bundle {
+		hasMLDSACert = hasMLDSACert || isMLDSACertificate(cert)
+	}
+	if hasMLDSACert {
+		assert.Equal(t, string(MLDSA65), caSecret.Annotations[CABundleAlgorithmAnnotation])
+	} else {
+		assert.Empty(t, caSecret.Annotations[CABundleAlgorithmAnnotation])
+	}
 	secret, key, leaf, err := r.decodeTLSSecret(ctx)
 	require.NoError(t, err)
 	require.NotNil(t, secret)
@@ -199,6 +208,22 @@ func TestCertRenewerKeyAlgorithmChangeServingCertificateInsideRenewBefore(t *tes
 
 	_, after = renew(t, renewer(ECDSA, 15*day, elapsed))
 	assertMovedOver(t, after, ECDSA)
+}
+
+func TestCertRenewerMLDSACABundleStaysAnnotatedUntilOldCAIsRemoved(t *testing.T) {
+	t.Parallel()
+	_, renewer := existingInstall(t, MLDSA65, 365*day, 10*day)
+	changed := renewer(RSA, 15*day, CertRenewalInterval)
+
+	// The replacement leaf is RSA, but its signer stays ML-DSA while the new CA propagates.
+	_, after := renew(t, changed)
+	assert.Equal(t, RSA, after.leafAlgorithm)
+	assert.Equal(t, RSA, after.caAlgorithm)
+	require.Len(t, after.bundle, 2)
+	assert.True(t, isMLDSACertificate(after.bundle[0]))
+	caSecret, err := changed.client.Get(context.Background(), changed.caSecret, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, string(MLDSA65), caSecret.Annotations[CABundleAlgorithmAnnotation])
 }
 
 func TestCertRenewerKeyAlgorithmChangeServingCertificateAboutToExpire(t *testing.T) {
