@@ -249,17 +249,8 @@ func TestReconcile_InvalidSpecEvictsCachedEntry(t *testing.T) {
 			KubernetesResource: &kyvernov2beta1.KubernetesResource{Group: "apps", Version: "v1", Resource: "deployments"},
 			APICall:            &kyvernov2beta1.ExternalAPICall{RefreshInterval: &metav1.Duration{Duration: time.Minute}},
 		}},
-		{name: "service and urlPath", spec: kyvernov2beta1.GlobalContextEntrySpec{
-			APICall: &kyvernov2beta1.ExternalAPICall{
-				RefreshInterval: &metav1.Duration{Duration: time.Minute},
-				APICall:         kyverno.APICall{Service: &kyverno.ServiceCall{URL: "http://x"}, URLPath: "/api"},
-			},
-		}},
-		{name: "data with non-POST method", spec: kyvernov2beta1.GlobalContextEntrySpec{
-			APICall: &kyvernov2beta1.ExternalAPICall{
-				RefreshInterval: &metav1.Duration{Duration: time.Minute},
-				APICall:         kyverno.APICall{URLPath: "/api", Method: "GET", Data: []kyverno.RequestData{{Key: "k"}}},
-			},
+		{name: "apiCall without service or urlPath", spec: kyvernov2beta1.GlobalContextEntrySpec{
+			APICall: &kyvernov2beta1.ExternalAPICall{RefreshInterval: &metav1.Duration{Duration: time.Minute}},
 		}},
 		{name: "resource without version", spec: kyvernov2beta1.GlobalContextEntrySpec{
 			KubernetesResource: &kyvernov2beta1.KubernetesResource{Group: "apps", Resource: "deployments"},
@@ -293,7 +284,7 @@ func TestReconcile_InvalidProjectionNameEvictsCachedEntry(t *testing.T) {
 		projection kyvernov2beta1.GlobalContextEntryProjection
 	}{
 		{name: "empty name", projection: kyvernov2beta1.GlobalContextEntryProjection{Expression: "object.size()"}},
-		{name: "name equals entry name", projection: kyvernov2beta1.GlobalContextEntryProjection{Name: "cached", Expression: "object.size()"}},
+		{name: "neither jmesPath nor expression", projection: kyvernov2beta1.GlobalContextEntryProjection{Name: "count"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			gce := &kyvernov2beta1.GlobalContextEntry{
@@ -408,4 +399,55 @@ func TestReportDeprecations_OncePerGeneration(t *testing.T) {
 	gce.Spec.Projections[0] = kyvernov2beta1.GlobalContextEntryProjection{Name: "count", JMESPath: "items | length(@)"}
 	c.reportDeprecations(logr.Discard(), gce)
 	assert.Len(t, events.infos, 3, "re-added jmesPath emits again")
+}
+
+// Rules that stay admission warnings must not make the controller refuse an entry that runs fine.
+func TestValidateRunnable_AdmissionOnlyRulesNotRefused(t *testing.T) {
+	apiCall := func(c kyverno.APICall) *kyvernov2beta1.ExternalAPICall {
+		return &kyvernov2beta1.ExternalAPICall{APICall: c, RefreshInterval: &metav1.Duration{Duration: time.Minute}}
+	}
+	for _, tc := range []struct {
+		name string
+		spec kyvernov2beta1.GlobalContextEntrySpec
+	}{
+		{name: "projection named like the entry", spec: kyvernov2beta1.GlobalContextEntrySpec{
+			APICall:     apiCall(kyverno.APICall{URLPath: "/api"}),
+			Projections: []kyvernov2beta1.GlobalContextEntryProjection{{Name: "cached", Expression: "object.size()"}},
+		}},
+		{name: "data with GET", spec: kyvernov2beta1.GlobalContextEntrySpec{
+			APICall: apiCall(kyverno.APICall{URLPath: "/api", Method: "GET", Data: []kyverno.RequestData{{Key: "k"}}}),
+		}},
+		{name: "service and urlPath", spec: kyvernov2beta1.GlobalContextEntrySpec{
+			APICall: apiCall(kyverno.APICall{Service: &kyverno.ServiceCall{URL: "http://x"}, URLPath: "/api"}),
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gce := &kyvernov2beta1.GlobalContextEntry{ObjectMeta: metav1.ObjectMeta{Name: "cached"}, Spec: tc.spec}
+			assert.NoError(t, validateRunnable(gce))
+		})
+	}
+}
+
+// A refused entry emits one GlobalContextEntryInvalid Event per generation, and again after it becomes valid and invalid again.
+func TestReconcile_RefusedEntryEmitsOncePerGeneration(t *testing.T) {
+	gce := &kyvernov2beta1.GlobalContextEntry{ObjectMeta: metav1.ObjectMeta{Name: "bad", UID: "u1", Generation: 1}}
+	events := &recordingEvents{}
+	c := &controller{
+		gceLister: &fakeGCELister{entries: []*kyvernov2beta1.GlobalContextEntry{gce}},
+		store:     gctxstore.New(0),
+		eventGen:  events,
+	}
+	reconcile := func() {
+		assert.ErrorIs(t, c.reconcile(context.Background(), logr.Discard(), "bad", "", "bad"), gctxstore.ErrInvalidEntry)
+	}
+	reconcile()
+	reconcile()
+	assert.Len(t, events.infos, 1)
+	assert.Equal(t, event.GlobalContextEntryInvalid, events.infos[0].Reason)
+	assert.Equal(t, "Warning", events.infos[0].Type)
+	assert.Contains(t, events.infos[0].Message, "kubernetesResource or apiCall")
+
+	gce.Generation = 2
+	reconcile()
+	assert.Len(t, events.infos, 2)
 }

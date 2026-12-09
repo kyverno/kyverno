@@ -64,6 +64,8 @@ type controller struct {
 
 	// deprecationReported maps entry name to the last reported deprecationKey; the zero value is usable
 	deprecationReported sync.Map
+	// invalidReported maps entry name to the last reported deprecationKey for a refused entry
+	invalidReported sync.Map
 }
 
 type deprecationKey struct {
@@ -152,6 +154,7 @@ func (c *controller) reconcile(ctx context.Context, logger logr.Logger, key, _, 
 			// entry was deleted, remove it from the store
 			c.store.Delete(name)
 			c.deprecationReported.Delete(name)
+			c.invalidReported.Delete(name)
 			return nil
 		}
 		return err
@@ -160,8 +163,10 @@ func (c *controller) reconcile(ctx context.Context, logger logr.Logger, key, _, 
 	if err := validateRunnable(gce); err != nil {
 		// the webhook only warns for v2beta1 and v2, so the controller must refuse what it cannot run safely
 		c.store.Delete(name)
+		c.reportInvalid(logger, gce, err)
 		return err
 	}
+	c.invalidReported.Delete(name)
 	if err := c.store.CheckCapacity(name); err != nil {
 		if errors.Is(err, store.ErrStoreFull) {
 			c.requeueStoreFull(logger, key)
@@ -264,6 +269,8 @@ func (c *controller) requeueStoreFull(logger logr.Logger, key any) {
 	c.queue.AddAfter(key, storeFullRequeueDelay)
 }
 
+// validateRunnable refuses only entries the controller cannot run; admission-only rules
+// (projection named like its entry, apiCall data with a non-POST method, service with urlPath) stay warnings.
 func validateRunnable(gce *kyvernov2beta1.GlobalContextEntry) error {
 	spec := gce.Spec
 	path := field.NewPath("spec")
@@ -278,18 +285,30 @@ func validateRunnable(gce *kyvernov2beta1.GlobalContextEntry) error {
 		return fmt.Errorf("%w: entry needs kubernetesResource or apiCall", store.ErrInvalidEntry)
 	case spec.APICall.RefreshInterval == nil || spec.APICall.RefreshInterval.Duration <= 0:
 		return fmt.Errorf("%w: apiCall.refreshInterval must be greater than 0", store.ErrInvalidEntry)
-	default:
-		if errs := spec.APICall.Validate(path.Child("apiCall")); len(errs) > 0 {
-			return fmt.Errorf("%w: %w", store.ErrInvalidEntry, errs.ToAggregate())
-		}
+	case spec.APICall.Service == nil && spec.APICall.URLPath == "":
+		return fmt.Errorf("%w: apiCall needs a service or urlPath", store.ErrInvalidEntry)
 	}
-	// the webhook only warns on bad projection names; CEL compile errors are handled at build
+	// uncompilable CEL or JMESPath is handled at build
 	for i, p := range spec.Projections {
-		if errs := p.Validate(path.Child("projections").Index(i), gce.Name); len(errs) > 0 {
-			return fmt.Errorf("%w: %w", store.ErrInvalidProjection, errs.ToAggregate())
+		switch {
+		case p.Name == "":
+			return fmt.Errorf("%w: %s requires a name", store.ErrInvalidProjection, path.Child("projections").Index(i).Child("name"))
+		case p.JMESPath == "" && p.Expression == "":
+			return fmt.Errorf("%w: %s requires one of jmesPath or expression", store.ErrInvalidProjection, path.Child("projections").Index(i))
 		}
 	}
 	return nil
+}
+
+// reportInvalid emits a Warning Event and an L2 log for a refused entry, once per entry generation per process.
+func (c *controller) reportInvalid(logger logr.Logger, gce *kyvernov2beta1.GlobalContextEntry, err error) {
+	key := deprecationKey{uid: gce.UID, generation: gce.Generation}
+	if prev, ok := c.invalidReported.Load(gce.Name); ok && prev == key {
+		return
+	}
+	c.invalidReported.Store(gce.Name, key)
+	logger.V(2).Info("global context entry cannot run and is not served", "name", gce.Name, "error", err.Error())
+	c.eventGen.Add(entryevent.NewInvalidEntryEvent(entryevent.ObjectReference(gce), err))
 }
 
 func (c *controller) getEntry(name string) (*kyvernov2beta1.GlobalContextEntry, error) {

@@ -11,6 +11,7 @@ const (
 	action = "Retrying"
 
 	deprecationAction = "Deprecated"
+	invalidAction     = "NotServed"
 )
 
 func NewErrorEvent(regarding corev1.ObjectReference, err error) event.Info {
@@ -44,6 +45,18 @@ func NewDeprecationEvent(regarding corev1.ObjectReference, message string) event
 		Reason:    event.DeprecatedFieldPresent,
 		Message:   message,
 		Action:    deprecationAction,
+		Type:      corev1.EventTypeWarning,
+	}
+}
+
+// NewInvalidEntryEvent returns a Warning Event reporting that the controller refused to serve the entry.
+func NewInvalidEntryEvent(regarding corev1.ObjectReference, err error) event.Info {
+	return event.Info{
+		Regarding: regarding,
+		Source:    source,
+		Reason:    event.GlobalContextEntryInvalid,
+		Message:   err.Error(),
+		Action:    invalidAction,
 		Type:      corev1.EventTypeWarning,
 	}
 }

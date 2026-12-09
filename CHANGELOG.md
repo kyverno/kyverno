@@ -23,6 +23,7 @@
 
 - The `GlobalContextEntry` validating webhook now matches `v2alpha1`, `v2beta1`, and `v2`, with `failurePolicy: Ignore` (it was `Fail` on `v2alpha1`). Validation errors deny `v2alpha1` requests only. For `v2beta1` and `v2` they are returned as warnings and the write is allowed. The webhook rule converges once a 1.21 admission controller holds leadership; during a rolling upgrade a 1.20 leader can briefly restore the old rule. No action is needed.
 - A `GlobalContextEntry` projection that cannot be compiled (an invalid CEL expression or JMESPath query, or neither field set) now removes the previously cached entry on update instead of leaving stale data readable.
+- The `GlobalContextEntry` controller stops serving, and emits a `GlobalContextEntryInvalid` Warning Event once per entry generation for, an entry it cannot run: no source or both sources, a missing or zero `refreshInterval`, an `apiCall` with neither `service` nor `urlPath`, an incomplete `kubernetesResource`, or a projection without a name or without `jmesPath` or `expression`.
 - Events regarding a `GlobalContextEntry` now carry its kind and apiVersion, so `kubectl describe gctxentry` shows them.
 
 ### How you are notified about `jmesPath`
