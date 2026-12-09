@@ -75,19 +75,25 @@ kind_version="$(yq '.jobs.matrix.steps[] | select(.id == "matrix") | .env.KIND_V
 # computed with the same jq filter as kubernetes-matrix.yaml. A job that
 # picks between versions and smoke-versions, such as the certificate jobs,
 # uses smoke-versions outside release-candidate runs.
-expression="$(jq -r '.versions // ""' <<< "$job")"
+expression="$(jq -c '.versions // null' <<< "$job")"
 output=versions
-for name in smoke-versions beta-versions stable-versions mldsa-versions; do
-  if [[ "$expression" == *"outputs.$name"* ]]; then
-    output="$name"
-    break
-  fi
-done
-script="$(yq '.jobs.matrix.steps[] | select(.id == "matrix") | .run' "$matrix")"
-filter="$(sed -n "s/.*echo \"$output=\$(jq -c '\(.*\)' <<< \"\$NODES\")\".*/\1/p" <<< "$script")"
-[ -n "$filter" ] || fail "can't find how $matrix computes $output"
-tested="$(jq -c --argjson versions "$(jq -c "$filter" <<< "$nodes")" \
-  'map(select(.version as $v | $versions | index($v)))' <<< "$nodes")"
+if jq -e 'type == "array"' <<< "$expression" > /dev/null; then
+  # A literal matrix list already defines the exact versions this job tests.
+  tested="$(jq -c --argjson versions "$expression" \
+    'map(select(.version as $v | $versions | index($v)))' <<< "$nodes")"
+else
+  for name in smoke-versions beta-versions stable-versions mldsa-versions; do
+    if [[ "$expression" == *"outputs.$name"* ]]; then
+      output="$name"
+      break
+    fi
+  done
+  script="$(yq '.jobs.matrix.steps[] | select(.id == "matrix") | .run' "$matrix")"
+  filter="$(sed -n "s/.*echo \"$output=\$(jq -c '\(.*\)' <<< \"\$NODES\")\".*/\1/p" <<< "$script")"
+  [ -n "$filter" ] || fail "can't find how $matrix computes $output"
+  tested="$(jq -c --argjson versions "$(jq -c "$filter" <<< "$nodes")" \
+    'map(select(.version as $v | $versions | index($v)))' <<< "$nodes")"
+fi
 
 if [[ "$(jq 'length' <<< "$tested")" == 0 ]]; then
   fail "no Kubernetes v1.38+ node image is available for '$suite'; ML-DSA conformance runs when the Kubernetes matrix includes a compatible API server"

@@ -82,6 +82,9 @@ expect "certificate install" "true certs" \
   "$(fixture tls/rsa-cert-manager '' install-cert-manager) $(fixture tls/rsa-cert-manager '' job)"
 expect "ML-DSA suite selects a compatible API server" "v1.38.0" \
   "$(fixture tls-certificates/mldsa65-self-signed '' k8s-version)"
+expect "ML-DSA suite warns outside its pinned version" \
+  "settings.sh: CI doesn't run tls-certificates/mldsa65-self-signed on v1.36.3; running it anyway." \
+  "$(fixture tls-certificates/mldsa65-self-signed 1.36 2>&1 > /dev/null)"
 expect "ML-DSA suite settings" \
   "--set admissionController.tlsKeyAlgorithm=MLDSA65 --set cleanupController.tlsKeyAlgorithm=MLDSA65" \
   "$(fixture tls-certificates/mldsa65-self-signed '' explicit-install-settings)"

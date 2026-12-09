@@ -57,6 +57,12 @@ expect_success "cert-manager managed admission certificate is not guarded" v1.37
 expect_success "cert-manager managed cleanup certificate is not guarded" v1.37.0 \
   --set cleanupController.tlsKeyAlgorithm=MLDSA65 \
   --set cleanupController.certManager.enabled=true
+expect_success "self-signed admission certificate is not guarded" v1.36.0 \
+  --set admissionController.tlsKeyAlgorithm=MLDSA65 \
+  --set admissionController.createSelfSignedCert=true
+expect_success "self-signed cleanup certificate is not guarded" v1.36.0 \
+  --set cleanupController.tlsKeyAlgorithm=MLDSA65 \
+  --set cleanupController.createSelfSignedCert=true
 expect_success "disabled cleanup controller is not guarded" v1.37.0 \
   --set cleanupController.enabled=false \
   --set cleanupController.tlsKeyAlgorithm=MLDSA65
