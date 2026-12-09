@@ -11,6 +11,28 @@ on:
       - edited
 
 jobs:
+  resolve-pr:
+    name: Resolve PR head SHA
+    runs-on: ubuntu-latest
+    if: |
+      github.event.issue.pull_request &&
+      startsWith(github.event.comment.body, '/conformance')
+    permissions:
+      pull-requests: read
+    outputs:
+      head-sha: ${{ steps.pr.outputs.head-sha }}
+    steps:
+      - name: Resolve pull request head
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          head_sha="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.head.sha')"
+          [[ "$head_sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "head-sha=$head_sha" >> "$GITHUB_OUTPUT"
+
   # Only the reaction needs write access; build and test jobs remain read-only.
   acknowledge:
     name: Acknowledge conformance request
@@ -29,6 +51,7 @@ jobs:
 
   images:
     name: Build test images
+    needs: resolve-pr
     runs-on: ubuntu-latest
     if: |
       github.event.issue.pull_request &&
@@ -38,6 +61,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve-pr.outputs.head-sha }}
+          persist-credentials: false
       - name: Setup Go
         uses: ./.github/actions/go/setup
       - name: Install Ko
@@ -56,6 +82,7 @@ jobs:
 
   cli:
     name: Build test CLI
+    needs: resolve-pr
     runs-on: ubuntu-latest
     if: |
       github.event.issue.pull_request &&
@@ -65,6 +92,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve-pr.outputs.head-sha }}
+          persist-credentials: false
       - name: Setup Go
         uses: ./.github/actions/go/setup
       - name: Build
@@ -84,6 +114,7 @@ jobs:
     needs:
       - images
       - cli
+      - resolve-pr
     if: |
       github.event.issue.pull_request &&
       startsWith(github.event.comment.body, '/conformance')
@@ -91,3 +122,5 @@ jobs:
       contents: read
       packages: read
     uses: ./.github/workflows/tests-conformance.yaml
+    with:
+      release-sha: ${{ needs.resolve-pr.outputs.head-sha }}
