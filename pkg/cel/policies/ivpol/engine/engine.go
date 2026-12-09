@@ -399,28 +399,35 @@ func (e *engineImpl) evaluateExtractedIv(
 		// evaluated
 		lastSkipped, lastExempt *eval.EvaluationResult
 	)
+	originalRequest, _ := request.(*admissionv1.AdmissionRequest)
+	// exceptions match the workload's own admission request, not the synthesized Pod's; built
+	// at most once, and only if an exception is evaluated
+	workloadRequest := sync.OnceValues(func() (map[string]any, error) {
+		return celcompiler.BuildRawRequestMap(originalRequest)
+	})
 	for _, tpl := range templates {
 		var otherTpl *extract.Extracted
 		if o, ok := otherByPath[tpl.Path]; ok {
 			otherTpl = &o
 		}
-		var synthAttr admission.Attributes
+		newTpl, oldTpl := &tpl, otherTpl
 		if usingOld {
 			// The template found belongs to oldObject; keep it there so the
 			// synthesized Pod mirrors a real DELETE (object nil, oldObject set).
-			synthAttr = extract.SynthesizePodAttributes(otherTpl, &tpl, attr)
-		} else {
-			synthAttr = extract.SynthesizePodAttributes(&tpl, otherTpl, attr)
+			newTpl, oldTpl = otherTpl, &tpl
 		}
-		originalRequest, _ := request.(*admissionv1.AdmissionRequest)
+		synthAttr := extract.SynthesizePodAttributes(newTpl, oldTpl, attr)
 		synthRequest := extract.SynthesizePodAdmissionRequest(originalRequest, synthAttr)
+		// The policy evaluates the synthesized Pod, but its exceptions keep
+		// matching the workload, as they do for the built-in pod controllers.
+		tplCtx := celcompiler.WithExceptionTarget(ctx, extract.ExceptionTarget(newTpl, oldTpl, newObj, oldObj, workloadRequest))
 		// nil requestMapFn: the synthesized request embeds a different
 		// object/oldObject than the outer hoisted map, so it must be rebuilt from
 		// scratch for each synthetic Pod (see prepareK8sData's nil-fallback). This
 		// is still exactly one build per template -- Evaluate calls prepareK8sData
 		// once per call -- not one per (matchConditions + exceptions) as it would
 		// be if match still assembled its own data.
-		result, err := compiled.Evaluate(ctx, imgCtx, cache, results, synthAttr, synthRequest, namespace, true, nil, libctx)
+		result, err := compiled.Evaluate(tplCtx, imgCtx, cache, results, synthAttr, synthRequest, namespace, true, nil, libctx)
 		if err != nil {
 			err = fmt.Errorf("pod template at %s: %w", tpl.Path, err)
 			// result is nil here unless tracing is on, in which case it carries what was traced
