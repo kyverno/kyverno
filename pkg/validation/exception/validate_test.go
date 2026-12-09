@@ -3,7 +3,6 @@ package exception
 import (
 	"context"
 	"encoding/json"
-	"strings"
 	"testing"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
@@ -79,16 +78,17 @@ func Test_Validate(t *testing.T) {
 	}
 }
 
-func Test_ValidateScopeReach_Namespaces(t *testing.T) {
-	polex := func(ns string, namespaces ...string) *policiesv1beta1.PolicyException {
+func Test_ValidateScopeReachNamespaces(t *testing.T) {
+	polex := func(ns, kind string, namespaces ...string) *policiesv1beta1.PolicyException {
 		return &policiesv1beta1.PolicyException{
 			ObjectMeta: metav1.ObjectMeta{Name: "polex", Namespace: ns},
 			Spec: policiesv1beta1.PolicyExceptionSpec{
-				PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "vpol-1", Kind: "NamespacedValidatingPolicy"}},
+				PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "vpol-1", Kind: kind}},
 				Namespaces: namespaces,
 			},
 		}
 	}
+	const nvpol = "NamespacedValidatingPolicy"
 	all := ValidationOptions{Enabled: true, Namespace: "*"}
 	testCases := []struct {
 		name  string
@@ -96,47 +96,50 @@ func Test_ValidateScopeReach_Namespaces(t *testing.T) {
 		opts  ValidationOptions
 		want  []string
 	}{{
-		name:  "no namespaces means no warning",
-		polex: polex("a"),
+		name:  "no namespaces is admitted",
+		polex: polex("a", nvpol),
 		opts:  all,
 	}, {
-		name:  "own namespace only means no warning",
-		polex: polex("a", "a"),
+		name:  "own namespace is admitted",
+		polex: polex("a", nvpol, "a"),
 		opts:  all,
 	}, {
-		name:  "foreign entry warns under wildcard",
-		polex: polex("a", "a", "b", "c"),
+		name:  "foreign entry is rejected",
+		polex: polex("a", nvpol, "b"),
 		opts:  all,
 		want: []string{
-			"exceptionNamespace is \"*\": spec.namespaces entry b has no effect, this exception only applies to namespaced policies in namespace a.",
-			"exceptionNamespace is \"*\": spec.namespaces entry c has no effect, this exception only applies to namespaced policies in namespace a.",
+			`spec.namespaces[0]: Invalid value: "b": exceptionNamespace is "*": a namespaced policy only accepts exceptions from its own namespace, so this entry must equal the exception namespace "a"`,
 		},
 	}, {
-		name: "foreign entry does not warn when every ref is cluster-scoped",
-		polex: &policiesv1beta1.PolicyException{
-			ObjectMeta: metav1.ObjectMeta{Namespace: "a"},
-			Spec: policiesv1beta1.PolicyExceptionSpec{
-				PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "vpol-1", Kind: "ValidatingPolicy"}},
-				Namespaces: []string{"b"},
-			},
+		name:  "own plus foreign entry rejects only the foreign one",
+		polex: polex("a", nvpol, "a", "b", "c"),
+		opts:  all,
+		want: []string{
+			`spec.namespaces[1]: Invalid value: "b": exceptionNamespace is "*": a namespaced policy only accepts exceptions from its own namespace, so this entry must equal the exception namespace "a"`,
+			`spec.namespaces[2]: Invalid value: "c": exceptionNamespace is "*": a namespaced policy only accepts exceptions from its own namespace, so this entry must equal the exception namespace "a"`,
 		},
-		opts: all,
 	}, {
-		name:  "foreign entry does not warn under a central namespace",
-		polex: polex("central", "b"),
+		name:  "cluster-scoped ref is admitted",
+		polex: polex("a", "ValidatingPolicy", "b"),
+		opts:  all,
+	}, {
+		name:  "concrete namespace is unchanged",
+		polex: polex("central", nvpol, "b"),
 		opts:  ValidationOptions{Enabled: true, Namespace: "central"},
 	}, {
-		name:  "disabled does not warn",
-		polex: polex("a", "b"),
+		name:  "unset namespace is unchanged",
+		polex: polex("a", nvpol, "b"),
+		opts:  ValidationOptions{Enabled: true},
+	}, {
+		name:  "disabled is unchanged",
+		polex: polex("a", nvpol, "b"),
 		opts:  ValidationOptions{Enabled: false, Namespace: "*"},
 	}}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			var got []string
-			for _, w := range ValidateScopeReach(tc.polex, tc.opts) {
-				if strings.Contains(w, "spec.namespaces") {
-					got = append(got, w)
-				}
+			for _, e := range ValidateScopeReachNamespaces(tc.polex, tc.opts) {
+				got = append(got, e.Error())
 			}
 			assert.DeepEqual(t, tc.want, got)
 		})

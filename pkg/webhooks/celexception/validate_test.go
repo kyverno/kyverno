@@ -227,6 +227,7 @@ func TestValidateNamespace(t *testing.T) {
 		allowed     bool
 		hasWarnings bool
 		warningMsg  string
+		message     string
 	}{
 		{
 			name: "namespaced policy ref without spec.namespaces is rejected",
@@ -238,15 +239,35 @@ func TestValidateNamespace(t *testing.T) {
 			allowed: false,
 		},
 		{
-			name: "wildcard namespace warns about a spec.namespaces entry other than the exception namespace",
+			name: "wildcard namespace rejects a spec.namespaces entry other than the exception namespace",
 			options: validation.ValidationOptions{
 				Enabled:   true,
 				Namespace: "*",
 			},
 			request:     newAdmissionRequest(t, admissionv1.Create, foreignListedException, nil),
-			allowed:     true,
+			allowed:     false,
 			hasWarnings: true,
-			warningMsg:  "exceptionNamespace is \"*\": spec.namespaces entry other has no effect, this exception only applies to namespaced policies in namespace default.",
+			message:     `spec.namespaces[1]: Invalid value: "other"`,
+		},
+		{
+			name: "wildcard namespace rejects a foreign entry on update",
+			options: validation.ValidationOptions{
+				Enabled:   true,
+				Namespace: "*",
+			},
+			request:     newAdmissionRequest(t, admissionv1.Update, foreignListedException, namespacedRefException),
+			allowed:     false,
+			hasWarnings: true,
+			message:     `must equal the exception namespace "default"`,
+		},
+		{
+			name: "concrete namespace still admits a foreign entry",
+			options: validation.ValidationOptions{
+				Enabled:   true,
+				Namespace: "default",
+			},
+			request: newAdmissionRequest(t, admissionv1.Create, foreignListedException, nil),
+			allowed: true,
 		},
 		{
 			name: "valid exception with matching namespace",
@@ -333,6 +354,10 @@ func TestValidateNamespace(t *testing.T) {
 			)
 
 			assert.Equal(t, tt.allowed, response.Allowed)
+			if tt.message != "" {
+				require.NotNil(t, response.Result)
+				assert.Contains(t, response.Result.Message, tt.message)
+			}
 			if tt.hasWarnings {
 				assert.NotEmpty(t, response.Warnings)
 				if tt.warningMsg != "" {
