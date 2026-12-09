@@ -1294,8 +1294,17 @@ class RetryAndGates(unittest.TestCase):
             for job in workflow["jobs"].values():
                 for step in job.get("steps", []):
                     if step.get("uses", "").startswith("actions/checkout@") and \
-                            step.get("with", {}).get("repository", "") != "kyverno/policies":
+                            step.get("with", {}).get("repository", "") in ("", "kyverno/kyverno"):
                         self.assertEqual(step["with"]["ref"], "${{ inputs.release-sha || github.sha }}", name)
+        mldsa_checkouts = [
+            step["with"]
+            for step in self.workflow("tests-conformance.yaml")["jobs"]["mldsa-self-signed-certificates"]["steps"]
+            if step.get("uses", "").startswith("actions/checkout@")
+            and step.get("with", {}).get("repository") == "kubernetes/kubernetes"
+        ]
+        self.assertEqual(len(mldsa_checkouts), 1)
+        self.assertEqual(mldsa_checkouts[0]["ref"], "6e35dc20ce6d3cf5de0e8cb53e9af16e6955b0f6")
+        self.assertEqual(mldsa_checkouts[0]["persist-credentials"], "false")
     def test_prerelease_never_submits_krew(self):
         metadata = release.plan("v1.20.2-rc.3", SHA, MAPPING)
         with patch.object(krew, "check_seal"), patch.object(krew.Path, "read_text",
