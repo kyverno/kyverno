@@ -36,28 +36,28 @@ expect_success() {
 }
 
 log "checking managed ML-DSA Kubernetes version guards"
-expect_failure "admission requires Kubernetes 1.37" v1.36.0 \
-  'admissionController.tlsKeyAlgorithm=MLDSA65 requires Kubernetes v1.37+' \
+expect_failure "admission rejects Kubernetes 1.37" v1.37.0 \
+  'admissionController MLDSA65 serving certificates require Kubernetes v1.38+' \
   --set admissionController.tlsKeyAlgorithm=MLDSA65
-expect_failure "cleanup requires Kubernetes 1.37" v1.36.0 \
-  'cleanupController.tlsKeyAlgorithm=MLDSA65 requires Kubernetes v1.37+' \
+expect_failure "cleanup rejects Kubernetes 1.37" v1.37.0 \
+  'cleanupController MLDSA65 serving certificates require Kubernetes v1.38+' \
   --set cleanupController.tlsKeyAlgorithm=MLDSA65
-expect_success "admission accepts Kubernetes 1.37" v1.37.0 \
+expect_success "admission accepts Kubernetes 1.38" v1.38.0 \
   --set admissionController.tlsKeyAlgorithm=MLDSA65
-expect_success "cleanup accepts Kubernetes 1.37" v1.37.0 \
+expect_success "cleanup accepts Kubernetes 1.38" v1.38.0 \
   --set cleanupController.tlsKeyAlgorithm=MLDSA65
 
 log "checking supported algorithm and certificate-management exceptions"
-expect_success "RSA remains supported on Kubernetes 1.36" v1.36.0 \
+expect_success "RSA remains supported on Kubernetes 1.37" v1.37.0 \
   --set admissionController.tlsKeyAlgorithm=RSA \
   --set cleanupController.tlsKeyAlgorithm=RSA
-expect_success "cert-manager managed admission certificate is not guarded" v1.36.0 \
+expect_success "cert-manager managed admission certificate is not guarded" v1.37.0 \
   --set admissionController.tlsKeyAlgorithm=MLDSA65 \
   --set admissionController.certManager.enabled=true
-expect_success "cert-manager managed cleanup certificate is not guarded" v1.36.0 \
+expect_success "cert-manager managed cleanup certificate is not guarded" v1.37.0 \
   --set cleanupController.tlsKeyAlgorithm=MLDSA65 \
   --set cleanupController.certManager.enabled=true
-expect_success "disabled cleanup controller is not guarded" v1.36.0 \
+expect_success "disabled cleanup controller is not guarded" v1.37.0 \
   --set cleanupController.enabled=false \
   --set cleanupController.tlsKeyAlgorithm=MLDSA65
 

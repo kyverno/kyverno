@@ -31,6 +31,8 @@ const (
 	Ed25519 KeyAlgorithm = "Ed25519"
 	// MLDSA65 uses ML-DSA-65 keys (FIPS 204). Peers must support ML-DSA and TLS 1.3.
 	MLDSA65 KeyAlgorithm = "MLDSA65"
+	// KeyAlgorithmAnnotation records the algorithm of a Kyverno-managed serving certificate.
+	KeyAlgorithmAnnotation = "kyverno.io/tls-key-algorithm"
 )
 
 // KeyAlgorithms maps string representations to KeyAlgorithm values
@@ -62,13 +64,49 @@ func generatePrivateKey(algorithm KeyAlgorithm) (crypto.PrivateKey, error) {
 	}
 }
 
-// MinTLSVersion returns the minimum TLS version required by certificates generated
-// with algorithm. ML-DSA signatures are supported only in TLS 1.3.
-func MinTLSVersion(algorithm KeyAlgorithm) uint16 {
-	if algorithm == MLDSA65 {
-		return cryptotls.VersionTLS13
+// MinTLSVersionForCertificate returns the TLS minimum required by the active
+// serving certificate. This is intentionally based on the certificate rather
+// than the requested key algorithm: during an algorithm migration, the old
+// serving certificate remains live until its replacement is ready.
+func MinTLSVersionForCertificate(cert *x509.Certificate) uint16 {
+	if cert != nil {
+		if _, ok := cert.PublicKey.(*mldsa.PublicKey); ok {
+			return cryptotls.VersionTLS13
+		}
 	}
 	return cryptotls.VersionTLS12
+}
+
+// NewServerTLSConfig loads the active serving certificate for each ClientHello
+// and sets the TLS minimum from that certificate. This keeps ML-DSA certificates
+// on TLS 1.3 while a key-algorithm migration is in progress.
+func NewServerTLSConfig(provider func() ([]byte, []byte, error), cipherSuites []uint16) *cryptotls.Config {
+	config := &cryptotls.Config{
+		MinVersion:   cryptotls.VersionTLS12,
+		CipherSuites: cipherSuites,
+		NextProtos:   []string{"h2", "http/1.1"},
+	}
+	config.GetConfigForClient = func(*cryptotls.ClientHelloInfo) (*cryptotls.Config, error) {
+		certPEM, keyPEM, err := provider()
+		if err != nil {
+			return nil, err
+		}
+		pair, err := cryptotls.X509KeyPair(certPEM, keyPEM)
+		if err != nil {
+			return nil, err
+		}
+		leaf, err := x509.ParseCertificate(pair.Certificate[0])
+		if err != nil {
+			return nil, err
+		}
+		pair.Leaf = leaf
+		activeConfig := config.Clone()
+		activeConfig.GetConfigForClient = nil
+		activeConfig.Certificates = []cryptotls.Certificate{pair}
+		activeConfig.MinVersion = MinTLSVersionForCertificate(leaf)
+		return activeConfig, nil
+	}
+	return config
 }
 
 // getPublicKey extracts the public key from a private key

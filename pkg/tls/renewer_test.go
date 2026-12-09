@@ -69,8 +69,10 @@ func readState(t *testing.T, r *certRenewer) certState {
 	ctx := context.Background()
 	_, caKey, bundle, err := r.decodeCASecret(ctx)
 	require.NoError(t, err)
-	_, key, leaf, err := r.decodeTLSSecret(ctx)
+	secret, key, leaf, err := r.decodeTLSSecret(ctx)
 	require.NoError(t, err)
+	require.NotNil(t, secret)
+	assert.Equal(t, string(getKeyAlgorithm(key)), secret.Annotations[KeyAlgorithmAnnotation])
 	return certState{getKeyAlgorithm(caKey), bundle, getKeyAlgorithm(key), leaf}
 }
 

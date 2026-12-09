@@ -1166,15 +1166,15 @@ jobs:
 
   mldsa-self-signed-certificates:
     needs: kubernetes-matrix
+    if: needs.kubernetes-matrix.outputs.mldsa-versions != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        # ML-DSA TLS requires a Go 1.27+ API server. Pin this suite to the
-        # minimum supported Kubernetes version instead of following smoke,
-        # which can move independently of this compatibility requirement.
-        k8s-version: ['v1.37.0']
+        # The dedicated matrix includes only API-server versions with ML-DSA
+        # TLS support, rather than following the general smoke version.
+        k8s-version: ${{ fromJSON(needs.kubernetes-matrix.outputs.mldsa-versions) }}
     name: ${{ matrix.k8s-version }} - self-signed ML-DSA-65
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

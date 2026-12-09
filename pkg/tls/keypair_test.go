@@ -425,11 +425,65 @@ func TestGetKeyAlgorithmOnlyAcceptsMLDSA65(t *testing.T) {
 	}
 }
 
-func TestMinTLSVersion(t *testing.T) {
-	assert.Equal(t, uint16(cryptotls.VersionTLS12), MinTLSVersion(RSA))
-	assert.Equal(t, uint16(cryptotls.VersionTLS12), MinTLSVersion(ECDSA))
-	assert.Equal(t, uint16(cryptotls.VersionTLS12), MinTLSVersion(Ed25519))
-	assert.Equal(t, uint16(cryptotls.VersionTLS13), MinTLSVersion(MLDSA65))
+func TestServerTLSConfigTracksActiveCertificateDuringAlgorithmMigration(t *testing.T) {
+	generateCertificate := func(algorithm KeyAlgorithm) ([]byte, []byte, *x509.CertPool) {
+		t.Helper()
+		caKey, caCert, err := generateCA(nil, 24*time.Hour, algorithm)
+		require.NoError(t, err)
+		tlsKey, tlsCert, err := generateTLS("", caCert, caKey, 24*time.Hour, "kyverno-svc", []string{"kyverno-svc.kyverno.svc"}, algorithm)
+		require.NoError(t, err)
+		keyPEM, err := privateKeyToPem(tlsKey)
+		require.NoError(t, err)
+		roots := x509.NewCertPool()
+		roots.AddCert(caCert)
+		return certificateToPem(tlsCert), keyPEM, roots
+	}
+
+	var config *cryptotls.Config
+	handshake := func(maxVersion uint16, roots *x509.CertPool) (uint16, error) {
+		t.Helper()
+		serverConn, clientConn := net.Pipe()
+		defer serverConn.Close()
+		defer clientConn.Close()
+		server := cryptotls.Server(serverConn, config)
+		client := cryptotls.Client(clientConn, &cryptotls.Config{
+			RootCAs:    roots,
+			ServerName: "kyverno-svc.kyverno.svc",
+			MinVersion: cryptotls.VersionTLS12,
+			MaxVersion: maxVersion,
+		})
+		serverErr := make(chan error, 1)
+		go func() { serverErr <- server.Handshake() }()
+		if err := client.Handshake(); err != nil {
+			return 0, err
+		}
+		if err := <-serverErr; err != nil {
+			return 0, err
+		}
+		return client.ConnectionState().Version, nil
+	}
+
+	certPEM, keyPEM, roots := generateCertificate(MLDSA65)
+	provider := func() ([]byte, []byte, error) { return certPEM, keyPEM, nil }
+	config = NewServerTLSConfig(provider, nil)
+
+	activeConfig, err := config.GetConfigForClient(&cryptotls.ClientHelloInfo{})
+	require.NoError(t, err)
+	assert.Equal(t, uint16(cryptotls.VersionTLS13), activeConfig.MinVersion, "keep TLS 1.3 while the active certificate is ML-DSA")
+	_, err = handshake(cryptotls.VersionTLS12, roots)
+	assert.Error(t, err, "an ML-DSA certificate must not negotiate TLS 1.2 during an algorithm migration")
+	version, err := handshake(cryptotls.VersionTLS13, roots)
+	require.NoError(t, err)
+	assert.Equal(t, uint16(cryptotls.VersionTLS13), version)
+
+	// Once the replacement RSA leaf is active, TLS 1.2 can be negotiated again.
+	certPEM, keyPEM, roots = generateCertificate(RSA)
+	activeConfig, err = config.GetConfigForClient(&cryptotls.ClientHelloInfo{})
+	require.NoError(t, err)
+	assert.Equal(t, uint16(cryptotls.VersionTLS12), activeConfig.MinVersion)
+	version, err = handshake(cryptotls.VersionTLS12, roots)
+	require.NoError(t, err)
+	assert.Equal(t, uint16(cryptotls.VersionTLS12), version)
 }
 
 func TestGetPublicKey(t *testing.T) {

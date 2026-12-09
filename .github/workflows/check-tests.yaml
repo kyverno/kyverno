@@ -419,8 +419,9 @@ jobs:
              * kubernetes-matrix.yaml lists the versions oldest first, and a
              * reduced run keeps the first and the last one of that list. That
              * holds for each list a job may read: versions, beta-versions,
-             * stable-versions, and smoke-versions, which is the last version
-             * in both matrices. So a reduced run has a job of this run exactly
+             * stable-versions, smoke-versions, and mldsa-versions, each of
+             * which contains its latest supported version in both matrices.
+             * So a reduced run has a job of this run exactly
              * when the job's version is the oldest or the latest one here.
              * The versions come from the job names, so they aren't listed a
              * second time. A job without a version runs in both matrices.

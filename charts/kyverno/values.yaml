@@ -1133,7 +1133,7 @@ admissionController:
   createSelfSignedCert: false
 
   # -- Key algorithm for self-signed TLS certificates.
-  # Supported values: RSA, ECDSA, Ed25519, MLDSA65 (requires Kubernetes v1.37+ with Go 1.27+ and TLS 1.3)
+  # Supported values: RSA, ECDSA, Ed25519, MLDSA65 (requires Kubernetes v1.38+ with Go 1.27+ and TLS 1.3)
   # Only used when createSelfSignedCert is false (Kyverno-managed certificates).
   tlsKeyAlgorithm: RSA
 
@@ -2030,7 +2030,7 @@ cleanupController:
   createSelfSignedCert: false
 
   # -- Key algorithm for self-signed TLS certificates.
-  # Supported values: RSA, ECDSA, Ed25519, MLDSA65 (requires Kubernetes v1.37+ with Go 1.27+ and TLS 1.3)
+  # Supported values: RSA, ECDSA, Ed25519, MLDSA65 (requires Kubernetes v1.38+ with Go 1.27+ and TLS 1.3)
   # Only used when createSelfSignedCert is false (Kyverno-managed certificates).
   tlsKeyAlgorithm: RSA
 

@@ -456,6 +456,22 @@ func (c *certRenewer) writeSecret(ctx context.Context, name string, key crypto.P
 		delete(data, previousCAKey)
 	}
 	secret.Data = data
+	if name == c.pairSecret {
+		annotations := secret.GetAnnotations()
+		if annotations == nil {
+			annotations = make(map[string]string)
+		}
+		if algorithm := getKeyAlgorithm(key); algorithm != "" {
+			annotations[KeyAlgorithmAnnotation] = string(algorithm)
+		} else {
+			delete(annotations, KeyAlgorithmAnnotation)
+		}
+		if len(annotations) == 0 {
+			secret.Annotations = nil
+		} else {
+			secret.Annotations = annotations
+		}
+	}
 	if secret.ResourceVersion == "" {
 		if _, err := c.client.Create(ctx, secret, metav1.CreateOptions{}); err != nil {
 			return fmt.Errorf("failed to create secret (%w)", err)

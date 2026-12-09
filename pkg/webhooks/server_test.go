@@ -3,7 +3,6 @@ package webhooks
 import (
 	"bytes"
 	"context"
-	cryptotls "crypto/tls"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -17,7 +16,6 @@ import (
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/kyverno/kyverno/pkg/config"
 	"github.com/kyverno/kyverno/pkg/metrics"
-	kyvernotls "github.com/kyverno/kyverno/pkg/tls"
 	"github.com/kyverno/kyverno/pkg/toggle"
 	"github.com/kyverno/kyverno/pkg/webhooks/handlers"
 	"github.com/stretchr/testify/assert"
@@ -162,21 +160,19 @@ func TestNewServer(t *testing.T) {
 	debugOpts := DebugModeOptions{DumpPayload: false}
 	tlsProvider := func() ([]byte, []byte, error) { return []byte("cert"), []byte("key"), nil }
 
-	newServer := func(algorithm kyvernotls.KeyAlgorithm) *server {
+	newServer := func() *server {
 		s := NewServer(
 			ctx, pHandlers, rHandlers, eHandlers, celHandlers, gcHandlers,
 			cfg, metricsMgr, debugOpts, tlsProvider,
 			mwcClient, vwcClient, leaseClient, runtimeMock,
-			rbLister, crbLister, discoveryMock, "localhost", 8080, "", algorithm,
+			rbLister, crbLister, discoveryMock, "localhost", 8080, "",
 		)
 		require.NotNil(t, s)
 		srvStruct, ok := s.(*server)
 		require.True(t, ok)
 		return srvStruct
 	}
-	assert.Equal(t, "[localhost]:8080", newServer(kyvernotls.RSA).server.Addr)
-	assert.Equal(t, uint16(cryptotls.VersionTLS12), newServer(kyvernotls.RSA).server.TLSConfig.MinVersion)
-	assert.Equal(t, uint16(cryptotls.VersionTLS13), newServer(kyvernotls.MLDSA65).server.TLSConfig.MinVersion)
+	assert.Equal(t, "[localhost]:8080", newServer().server.Addr)
 }
 
 // buildTestServer wires NewServer with mock handlers, mirroring TestNewServer, and returns the
@@ -217,7 +213,7 @@ func buildTestServerWithContext(t *testing.T, ctx context.Context, backgroundSer
 		ctx, pHandlers, rHandlers, eHandlers, celHandlers, gcHandlers,
 		cfg, metricsMgr, debugOpts, tlsProvider,
 		mwcClient, vwcClient, leaseClient, runtimeMock,
-		rbLister, crbLister, discoveryMock, "localhost", 8080, backgroundServiceAccountName, kyvernotls.RSA,
+		rbLister, crbLister, discoveryMock, "localhost", 8080, backgroundServiceAccountName,
 	)
 	srv, ok := s.(*server)
 	require.True(t, ok, "NewServer must return a *server")

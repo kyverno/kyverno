@@ -23,6 +23,9 @@ on:
       stable-versions:
         description: Versions supporting the stable MutatingAdmissionPolicy API
         value: ${{ jobs.matrix.outputs.stable-versions }}
+      mldsa-versions:
+        description: Latest supported Kubernetes version whose API server includes ML-DSA TLS support
+        value: ${{ jobs.matrix.outputs.mldsa-versions }}
       smoke-versions:
         description: Single-version matrix for version-independent tests
         value: ${{ jobs.matrix.outputs.smoke-versions }}
@@ -40,6 +43,7 @@ jobs:
       versions: ${{ steps.matrix.outputs.versions }}
       beta-versions: ${{ steps.matrix.outputs.beta-versions }}
       stable-versions: ${{ steps.matrix.outputs.stable-versions }}
+      mldsa-versions: ${{ steps.matrix.outputs.mldsa-versions }}
       smoke-versions: ${{ steps.matrix.outputs.smoke-versions }}
       images: ${{ steps.matrix.outputs.images }}
       kind-version: ${{ steps.matrix.outputs.kind-version }}
@@ -97,6 +101,7 @@ jobs:
             echo "versions=$(jq -c 'map(.version)' <<< "$NODES")"
             echo "beta-versions=$(jq -c 'map(select(.mutatingAdmissionPolicy == "v1beta1") | .version)' <<< "$NODES")"
             echo "stable-versions=$(jq -c 'map(select(.mutatingAdmissionPolicy == "v1") | .version)' <<< "$NODES")"
+            echo "mldsa-versions=$(jq -c '[.[] | select((.version | capture("^v1\\.(?<minor>[0-9]+)") | .minor | tonumber) >= 38) | .version] | if length > 0 then [last] else [] end' <<< "$NODES")"
             echo "smoke-versions=$(jq -c '[last.version]' <<< "$NODES")"
             echo "images=$(jq -c 'map({key: .version, value: .image}) | from_entries' <<< "$NODES")"
             echo "kind-version=$KIND_VERSION"
