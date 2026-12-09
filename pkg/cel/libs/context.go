@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/kyverno/kyverno/api/kyverno"
@@ -27,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	corev1listers "k8s.io/client-go/listers/core/v1"
 	"k8s.io/klog/v2"
@@ -57,6 +59,48 @@ type Context interface {
 	Clone() Context
 }
 
+// WatchedSource describes a cluster resource or collection read via resource.Get or resource.List
+// during a GeneratingPolicy evaluation so WatchManager can watch for missing, updated, or recreated sources.
+type WatchedSource struct {
+	GVR             schema.GroupVersionResource
+	Namespace       string
+	Name            string
+	Selector        map[string]string
+	Found           bool
+	UID             types.UID
+	ResourceVersion string
+	ItemRVs         map[types.UID]string
+}
+
+// Clone returns an isolated deep copy of s.
+func (s WatchedSource) Clone() WatchedSource {
+	return WatchedSource{
+		GVR:             s.GVR,
+		Namespace:       s.Namespace,
+		Name:            s.Name,
+		Selector:        maps.Clone(s.Selector),
+		Found:           s.Found,
+		UID:             s.UID,
+		ResourceVersion: s.ResourceVersion,
+		ItemRVs:         maps.Clone(s.ItemRVs),
+	}
+}
+
+// SameTarget reports whether s and other refer to the same GVR, namespace, name, and label selector.
+func (s WatchedSource) SameTarget(other WatchedSource) bool {
+	return s.GVR == other.GVR &&
+		s.Namespace == other.Namespace &&
+		s.Name == other.Name &&
+		maps.Equal(s.Selector, other.Selector)
+}
+
+// SourceTracker is implemented by Context providers that opt-in to recording resource.Get / resource.List reads.
+type SourceTracker interface {
+	EnableSourceTracking()
+	GetWatchedSources() []WatchedSource
+	ClearWatchedSources()
+}
+
 type generateContext struct {
 	policyName         string
 	policyNamespace    string
@@ -75,6 +119,8 @@ type contextProvider struct {
 	imagedata          imagedataloader.Fetcher
 	gctxStore          gctxstore.Store
 	generatedResources []*unstructured.Unstructured
+	watchedSources     []WatchedSource
+	trackSources       bool
 	// UID-qualified identities from the current UpdateRequest, isolated per
 	// evaluation. These authorize only matching legacy downstream objects.
 	acknowledgedGeneratedResources map[string]string
@@ -203,9 +249,39 @@ func (cp *contextProvider) ListResourcesContext(ctx context.Context, apiVersion,
 		labelSelector = labels.SelectorFromSet(l)
 	}
 
-	return resourceInteface.List(ctx, metav1.ListOptions{
+	list, err := resourceInteface.List(ctx, metav1.ListOptions{
 		LabelSelector: labelSelector.String(),
 	})
+	if cp.trackSources {
+		var itemRVs map[types.UID]string
+		if err == nil && list != nil {
+			for i := range list.Items {
+				item := &list.Items[i]
+				if item.GetLabels()[kyverno.LabelAppManagedBy] == kyverno.ValueKyvernoApp {
+					continue
+				}
+				if uid := item.GetUID(); uid != "" {
+					if itemRVs == nil {
+						itemRVs = make(map[types.UID]string)
+					}
+					itemRVs[uid] = item.GetResourceVersion()
+				}
+			}
+		}
+		var listRV string
+		if err == nil && list != nil {
+			listRV = list.GetResourceVersion()
+		}
+		cp.recordWatchedSource(WatchedSource{
+			GVR:             groupVersion.WithResource(resource),
+			Namespace:       namespace,
+			Selector:        maps.Clone(l),
+			Found:           len(itemRVs) > 0 || (err == nil && list != nil && len(list.Items) > 0 && itemRVs == nil && hasNonKyvernoItem(list.Items)),
+			ResourceVersion: listRV,
+			ItemRVs:         itemRVs,
+		})
+	}
+	return list, err
 }
 
 func (cp *contextProvider) GetResource(apiVersion, resource, namespace, name string) (*unstructured.Unstructured, error) {
@@ -232,7 +308,27 @@ func (cp *contextProvider) GetResourceContext(ctx context.Context, apiVersion, r
 	}
 
 	resourceInteface := cp.getResourceClient(groupVersion, resource, namespace)
-	return resourceInteface.Get(ctx, name, metav1.GetOptions{}, subresources...)
+	res, err := resourceInteface.Get(ctx, name, metav1.GetOptions{}, subresources...)
+	if len(subresources) == 0 && cp.trackSources {
+		found := err == nil && res != nil && res.GetLabels()[kyverno.LabelAppManagedBy] != kyverno.ValueKyvernoApp
+		var (
+			uid types.UID
+			rv  string
+		)
+		if found {
+			uid = res.GetUID()
+			rv = res.GetResourceVersion()
+		}
+		cp.recordWatchedSource(WatchedSource{
+			GVR:             groupVersion.WithResource(resource),
+			Namespace:       namespace,
+			Name:            name,
+			Found:           found,
+			UID:             uid,
+			ResourceVersion: rv,
+		})
+	}
+	return res, err
 }
 
 func (cp *contextProvider) PostResource(apiVersion, resource, namespace string, data map[string]any) (*unstructured.Unstructured, error) {
@@ -599,6 +695,48 @@ func (cp *contextProvider) ClearGeneratedResources() {
 	cp.generatedResources = make([]*unstructured.Unstructured, 0)
 }
 
+func hasNonKyvernoItem(items []unstructured.Unstructured) bool {
+	for i := range items {
+		if items[i].GetLabels()[kyverno.LabelAppManagedBy] != kyverno.ValueKyvernoApp {
+			return true
+		}
+	}
+	return false
+}
+
+func (cp *contextProvider) EnableSourceTracking() {
+	cp.trackSources = true
+}
+
+func (cp *contextProvider) recordWatchedSource(src WatchedSource) {
+	if !cp.trackSources {
+		return
+	}
+	for i := range cp.watchedSources {
+		existing := &cp.watchedSources[i]
+		if existing.SameTarget(src) {
+			existing.Found = src.Found
+			existing.UID = src.UID
+			existing.ResourceVersion = src.ResourceVersion
+			existing.ItemRVs = maps.Clone(src.ItemRVs)
+			return
+		}
+	}
+	cp.watchedSources = append(cp.watchedSources, src.Clone())
+}
+
+func (cp *contextProvider) GetWatchedSources() []WatchedSource {
+	out := make([]WatchedSource, len(cp.watchedSources))
+	for i := range cp.watchedSources {
+		out[i] = cp.watchedSources[i].Clone()
+	}
+	return out
+}
+
+func (cp *contextProvider) ClearWatchedSources() {
+	cp.watchedSources = nil
+}
+
 func (cp *contextProvider) getResourceClient(groupVersion schema.GroupVersion, resource string, namespace string) dynamic.ResourceInterface {
 	client := cp.client.GetDynamicInterface().Resource(groupVersion.WithResource(resource))
 	if namespace != "" {
@@ -628,8 +766,11 @@ func (cp *contextProvider) Clone() Context {
 	// Only the copied top-level struct fields and the per-worker generatedResources list are isolated here.
 	clone := *cp
 
-	// generatedResources is per-evaluation state. Ensure each worker starts with a clean slate.
+	// generatedResources and watchedSources are per-evaluation state. Ensure each worker starts with a clean slate
+	// and must explicitly opt in via EnableSourceTracking().
 	clone.generatedResources = make([]*unstructured.Unstructured, 0)
+	clone.watchedSources = nil
+	clone.trackSources = false
 
 	return &clone
 }

@@ -2,12 +2,15 @@ package policy
 
 import (
 	"context"
+	"maps"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/background/gpol"
+	celengine "github.com/kyverno/kyverno/pkg/cel/engine"
 	celpolicies "github.com/kyverno/kyverno/pkg/cel/policies"
 	gpolengine "github.com/kyverno/kyverno/pkg/cel/policies/gpol/engine"
 	"github.com/kyverno/kyverno/pkg/client/clientset/versioned"
@@ -49,10 +52,12 @@ type policyController struct {
 	client        dclient.Interface
 	kyvernoClient versioned.Interface
 
-	gpolInformer  policiesv1beta1informers.GeneratingPolicyInformer
-	ngpolInformer policiesv1beta1informers.NamespacedGeneratingPolicyInformer
-	mpolInformer  policiesv1beta1informers.MutatingPolicyInformer
-	nmpolInformer policiesv1beta1informers.NamespacedMutatingPolicyInformer
+	gpolInformer   policiesv1beta1informers.GeneratingPolicyInformer
+	ngpolInformer  policiesv1beta1informers.NamespacedGeneratingPolicyInformer
+	mpolInformer   policiesv1beta1informers.MutatingPolicyInformer
+	nmpolInformer  policiesv1beta1informers.NamespacedMutatingPolicyInformer
+	polexInformer  policiesv1beta1informers.PolicyExceptionInformer
+	exceptionScope celengine.ExceptionScope
 
 	eventGen      event.Interface
 	eventRecorder events.EventRecorder
@@ -89,6 +94,9 @@ type policyController struct {
 
 	// mapper
 	restMapper meta.RESTMapper
+
+	pendingRequeueMu       sync.Mutex
+	pendingTriggerRequeues map[string][]pendingTriggerRequeue
 }
 
 // NewPolicyController create a new PolicyController
@@ -99,6 +107,8 @@ func NewPolicyController(
 	ngpolInformer policiesv1beta1informers.NamespacedGeneratingPolicyInformer,
 	mpolInformer policiesv1beta1informers.MutatingPolicyInformer,
 	nmpolInformer policiesv1beta1informers.NamespacedMutatingPolicyInformer,
+	polexInformer policiesv1beta1informers.PolicyExceptionInformer,
+	exceptionScope celengine.ExceptionScope,
 	urInformer kyvernov2informers.UpdateRequestInformer,
 	eventGen event.Interface,
 	log logr.Logger,
@@ -121,14 +131,16 @@ func NewPolicyController(
 	eventBroadcaster.StartRecordingToSink(stopCh)
 
 	pc := policyController{
-		client:        client,
-		kyvernoClient: kyvernoClient,
-		gpolInformer:  gpolInformer,
-		ngpolInformer: ngpolInformer,
-		mpolInformer:  mpolInformer,
-		nmpolInformer: nmpolInformer,
-		eventGen:      eventGen,
-		eventRecorder: eventBroadcaster.NewRecorder(scheme.Scheme, "policy_controller"),
+		client:         client,
+		kyvernoClient:  kyvernoClient,
+		gpolInformer:   gpolInformer,
+		ngpolInformer:  ngpolInformer,
+		mpolInformer:   mpolInformer,
+		nmpolInformer:  nmpolInformer,
+		polexInformer:  polexInformer,
+		exceptionScope: exceptionScope,
+		eventGen:       eventGen,
+		eventRecorder:  eventBroadcaster.NewRecorder(scheme.Scheme, "policy_controller"),
 		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
 			workqueue.DefaultTypedControllerRateLimiter[any](),
 			workqueue.TypedRateLimitingQueueConfig[any]{Name: "policy"},
@@ -150,6 +162,12 @@ func NewPolicyController(
 	pc.nmpolLister = nmpolInformer.Lister()
 
 	pc.informersSynced = []cache.InformerSynced{gpolInformer.Informer().HasSynced, ngpolInformer.Informer().HasSynced, mpolInformer.Informer().HasSynced, nmpolInformer.Informer().HasSynced, urInformer.Informer().HasSynced}
+	if polexInformer != nil {
+		pc.informersSynced = append(pc.informersSynced, polexInformer.Informer().HasSynced)
+	}
+	if watchManager != nil {
+		watchManager.SetRequeueTriggerFunc(pc.requeueGeneratingPolicyTriggers)
+	}
 
 	return &pc, nil
 }
@@ -183,6 +201,7 @@ func (pc *policyController) updatePolicy(old, new interface{}) {
 		// If the policy is updated to disable synchronization, we need to remove the watchers.
 		if oldgpol.Spec.SynchronizationEnabled() && !newgpol.Spec.SynchronizationEnabled() {
 			logger.V(2).Info("removing watchers for generating policy", "name", oldgpol.GetName())
+			pc.clearPendingTriggerRequeue(oldgpol.GetName())
 			pc.watchManager.RemoveWatchersForPolicy(oldgpol.GetName(), false)
 		}
 	}
@@ -197,6 +216,7 @@ func (pc *policyController) updatePolicy(old, new interface{}) {
 		policyKey := oldngpol.GetNamespace() + "/" + oldngpol.GetName()
 		if oldngpol.Spec.SynchronizationEnabled() && !newngpol.Spec.SynchronizationEnabled() {
 			logger.V(2).Info("removing watchers for namespaced generating policy", "name", policyKey)
+			pc.clearPendingTriggerRequeue(policyKey)
 			pc.watchManager.RemoveWatchersForPolicy(policyKey, false)
 		}
 	}
@@ -228,6 +248,7 @@ func (pc *policyController) deletePolicy(obj interface{}) {
 	switch kubeutils.GetObjectWithTombstone(obj).(type) {
 	case *policiesv1beta1.GeneratingPolicy:
 		gpol := kubeutils.GetObjectWithTombstone(obj).(*policiesv1beta1.GeneratingPolicy)
+		pc.clearPendingTriggerRequeue(gpol.GetName())
 		if gpol.Spec.OrphanDownstreamOnPolicyDeleteEnabled() {
 			pc.watchManager.RemoveWatchersForPolicy(gpol.GetName(), false)
 		} else {
@@ -237,6 +258,7 @@ func (pc *policyController) deletePolicy(obj interface{}) {
 	case *policiesv1beta1.NamespacedGeneratingPolicy:
 		ngpol := kubeutils.GetObjectWithTombstone(obj).(*policiesv1beta1.NamespacedGeneratingPolicy)
 		policyKey := ngpol.GetNamespace() + "/" + ngpol.GetName()
+		pc.clearPendingTriggerRequeue(policyKey)
 		if ngpol.Spec.OrphanDownstreamOnPolicyDeleteEnabled() {
 			pc.watchManager.RemoveWatchersForPolicy(policyKey, false)
 		} else {
@@ -255,6 +277,112 @@ func (pc *policyController) deletePolicy(obj interface{}) {
 	}
 
 	logger.V(2).Info("policy deleted", "uid", p.GetUID(), "kind", p.GetKind(), "namespace", p.GetNamespace(), "name", p.GetName())
+}
+
+func (pc *policyController) addPolicyException(obj interface{}) {
+	polex, ok := obj.(*policiesv1beta1.PolicyException)
+	if !ok || polex == nil {
+		return
+	}
+	for _, policyKey := range generatingPolicyKeysForException(polex, pc.exceptionScope) {
+		pc.reconcileGeneratingPolicyKeyForException(policyKey, false)
+	}
+}
+
+func (pc *policyController) updatePolicyException(old, cur interface{}) {
+	oldPolex, okOld := old.(*policiesv1beta1.PolicyException)
+	newPolex, okNew := cur.(*policiesv1beta1.PolicyException)
+	if !okOld || !okNew || oldPolex == nil || newPolex == nil {
+		return
+	}
+	if datautils.DeepEqual(oldPolex.Spec, newPolex.Spec) &&
+		maps.Equal(oldPolex.GetLabels(), newPolex.GetLabels()) &&
+		celpolicies.IsKyvernoOwnedException(oldPolex) == celpolicies.IsKyvernoOwnedException(newPolex) {
+		return
+	}
+	seen := make(map[string]struct{})
+	for _, polex := range []*policiesv1beta1.PolicyException{oldPolex, newPolex} {
+		for _, policyKey := range generatingPolicyKeysForException(polex, pc.exceptionScope) {
+			if _, ok := seen[policyKey]; ok {
+				continue
+			}
+			seen[policyKey] = struct{}{}
+			pc.reconcileGeneratingPolicyKeyForException(policyKey, true)
+		}
+	}
+}
+
+func (pc *policyController) deletePolicyException(obj interface{}) {
+	polex, ok := kubeutils.GetObjectWithTombstone(obj).(*policiesv1beta1.PolicyException)
+	if !ok || polex == nil {
+		return
+	}
+	for _, policyKey := range generatingPolicyKeysForException(polex, pc.exceptionScope) {
+		pc.reconcileGeneratingPolicyKeyForException(policyKey, true)
+	}
+}
+
+func generatingPolicyKeysForException(polex *policiesv1beta1.PolicyException, scope celengine.ExceptionScope) []string {
+	if polex == nil {
+		return nil
+	}
+	var keys []string
+	seen := make(map[string]struct{})
+	addKey := func(k string) {
+		if k == "" {
+			return
+		}
+		if _, ok := seen[k]; ok {
+			return
+		}
+		seen[k] = struct{}{}
+		keys = append(keys, k)
+	}
+	for _, ref := range polex.Spec.PolicyRefs {
+		if ref.Name == "" {
+			continue
+		}
+		switch ref.Kind {
+		case "GeneratingPolicy":
+			if scope.Applies(polex, "GeneratingPolicy", ref.Name, "") {
+				addKey(ref.Name)
+			}
+		case "NamespacedGeneratingPolicy":
+			for _, ns := range polex.Spec.Namespaces {
+				if ns != "" && scope.Applies(polex, "NamespacedGeneratingPolicy", ref.Name, ns) {
+					addKey(ns + "/" + ref.Name)
+				}
+			}
+		}
+	}
+	return keys
+}
+
+func (pc *policyController) reconcileGeneratingPolicyKeyForException(policyKey string, fallbackEnqueue bool) {
+	requeued := 0
+	if pc.watchManager != nil {
+		requeued = pc.watchManager.RequeuePolicyTriggers(policyKey)
+	}
+	if requeued > 0 || !fallbackEnqueue {
+		return
+	}
+	ns, name, err := cache.SplitMetaNamespaceKey(policyKey)
+	if err != nil {
+		return
+	}
+	if ns == "" {
+		if pc.gpolLister != nil {
+			if gpol, err := pc.gpolLister.Get(name); err == nil && (gpol.Spec.SynchronizationEnabled() || gpol.Spec.GenerateExistingEnabled()) {
+				pc.enqueuePolicy(engineapi.NewGeneratingPolicy(gpol))
+			}
+		}
+		return
+	}
+	if pc.ngpolLister != nil {
+		if ngpol, err := pc.ngpolLister.NamespacedGeneratingPolicies(ns).Get(name); err == nil && (ngpol.Spec.SynchronizationEnabled() || ngpol.Spec.GenerateExistingEnabled()) {
+			pc.enqueuePolicy(engineapi.NewNamespacedGeneratingPolicy(ngpol))
+		}
+	}
 }
 
 func (pc *policyController) enqueuePolicy(policy engineapi.GenericPolicy) {
@@ -325,6 +453,17 @@ func (pc *policyController) Run(ctx context.Context, workers int) {
 		return
 	}
 
+	if pc.polexInformer != nil {
+		if _, err := pc.polexInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+			AddFunc:    pc.addPolicyException,
+			UpdateFunc: pc.updatePolicyException,
+			DeleteFunc: pc.deletePolicyException,
+		}); err != nil {
+			logger.Error(err, "failed to register policyexception event handler")
+			return
+		}
+	}
+
 	for i := 0; i < workers; i++ {
 		go wait.UntilWithContext(ctx, pc.worker, time.Second)
 	}
@@ -360,7 +499,8 @@ func (pc *policyController) handleErr(err error, key interface{}) {
 		return
 	}
 
-	if pc.queue.NumRequeues(key) < maxRetries {
+	keyStr, _ := key.(string)
+	if strings.HasPrefix(keyStr, "requeue/") || pc.queue.NumRequeues(key) < maxRetries {
 		logger.Error(err, "failed to sync policy", "key", key)
 		pc.queue.AddRateLimited(key)
 		return
@@ -384,6 +524,8 @@ func (pc *policyController) syncPolicy(key string) error {
 	polName := parts[1]
 	var errs []error
 	switch polType {
+	case "requeue":
+		return pc.flushPendingTriggerRequeue(context.TODO(), polName)
 	case "gpol":
 		gpol, err := pc.gpolLister.Get(polName)
 		if err != nil {

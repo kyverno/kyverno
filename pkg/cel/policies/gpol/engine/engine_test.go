@@ -573,4 +573,52 @@ func TestHandle(t *testing.T) {
 			assert.Nil(t, resp.Policies[0].Result)
 		})
 	})
+
+	t.Run("oldObject binds to CEL null when AdmissionRequest OldObject is absent", func(t *testing.T) {
+		gpol := &v1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "null-oldobject-gpol"},
+			Spec: v1beta1.GeneratingPolicySpec{
+				MatchConditions: []admissionregistrationv1.MatchCondition{{
+					Name:       "old-is-null",
+					Expression: "oldObject == null && request.oldObject == null",
+				}},
+			},
+		}
+		compiled, errs := compiler.NewCompiler().Compile(gpol, nil)
+		assert.Empty(t, errs)
+
+		cm := unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"metadata": map[string]interface{}{
+					"name":      "cm-1",
+					"namespace": "default",
+					"uid":       "uid-cm-1",
+				},
+			},
+		}
+		synthReq := engine.Request(
+			ctx1,
+			schema.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"},
+			schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"},
+			"",
+			"cm-1",
+			"default",
+			admissionv1.Update,
+			v1.UserInfo{},
+			&cm,
+			nil,
+			false,
+			nil,
+		)
+		resp, err := NewEngine(nsResolver, nil).Handle(context.Background(), synthReq, Policy{
+			Policy:         gpol,
+			CompiledPolicy: compiled,
+		}, false)
+		assert.NoError(t, err)
+		if assert.Len(t, resp.Policies, 1) && assert.NotNil(t, resp.Policies[0].Result) {
+			assert.Equal(t, engineapi.RuleStatusPass, resp.Policies[0].Result.Status())
+		}
+	})
 }

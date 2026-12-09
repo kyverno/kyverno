@@ -2,6 +2,7 @@ package common
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"reflect"
 
@@ -15,6 +16,16 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
+
+// ErrTriggerNotFound indicates the recorded trigger resource (or its recorded UID) no longer exists in the cluster.
+var ErrTriggerNotFound = stderrors.New("trigger resource not found in cluster")
+
+type triggerNotFoundError struct {
+	msg string
+}
+
+func (e triggerNotFoundError) Error() string        { return e.msg }
+func (e triggerNotFoundError) Is(target error) bool { return target == ErrTriggerNotFound }
 
 func GetTrigger(client dclient.Interface, spec kyvernov2.UpdateRequestSpec, i int, logger logr.Logger) (*unstructured.Unstructured, error) {
 	resourceSpec := spec.RuleContext[i].Trigger
@@ -126,8 +137,10 @@ func GetResource(client dclient.Interface, resourceSpec kyverno.ResourceSpec, ur
 		// payload: it may carry mutated state that never got persisted and must not
 		// drive policy evaluation. See https://github.com/kyverno/kyverno/issues/16566.
 		notFound := func() error {
-			return fmt.Errorf("trigger resource %s/%s %s/%s with uid %s not found in the cluster, the corresponding admission request may have been rejected by the API server",
-				resourceSpec.GetAPIVersion(), resourceSpec.GetKind(), obj.GetNamespace(), obj.GetName(), obj.GetUID())
+			return triggerNotFoundError{
+				msg: fmt.Sprintf("trigger resource %s/%s %s/%s with uid %s not found in the cluster, the corresponding admission request may have been rejected by the API server",
+					resourceSpec.GetAPIVersion(), resourceSpec.GetKind(), obj.GetNamespace(), obj.GetName(), obj.GetUID()),
+			}
 		}
 
 		if obj.GetName() != "" {

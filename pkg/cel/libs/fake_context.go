@@ -2,12 +2,16 @@ package libs
 
 import (
 	"fmt"
+	"maps"
 
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/kyverno/kyverno/api/kyverno"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 type FakeContextProvider struct {
@@ -16,6 +20,8 @@ type FakeContextProvider struct {
 	globalReferences   map[string]any
 	httpMocks          map[string]interface{}
 	generatedResources []*unstructured.Unstructured
+	watchedSources     []WatchedSource
+	trackSources       bool
 	policyName         string
 	policyNamespace    string
 	triggerName        string
@@ -109,7 +115,7 @@ func (cp *FakeContextProvider) ToGVR(apiVersion, kind string) (*schema.GroupVers
 	panic("not implemented")
 }
 
-func (cp *FakeContextProvider) ListResources(apiVersion, resource, namespace string, labels map[string]string) (*unstructured.UnstructuredList, error) {
+func (cp *FakeContextProvider) ListResources(apiVersion, resource, namespace string, l map[string]string) (*unstructured.UnstructuredList, error) {
 	gv, err := schema.ParseGroupVersion(apiVersion)
 	if err != nil {
 		return nil, err
@@ -117,12 +123,35 @@ func (cp *FakeContextProvider) ListResources(apiVersion, resource, namespace str
 	gvr := gv.WithResource(resource)
 	resources := cp.resources[gvr.String()]
 	if resources == nil {
+		cp.recordWatchedSource(WatchedSource{GVR: gvr, Namespace: namespace, Selector: maps.Clone(l), Found: false})
 		return nil, kerrors.NewBadRequest(fmt.Sprintf("%s resource not found", gvr.GroupResource()))
 	}
-	var out unstructured.UnstructuredList
-	for _, obj := range resources[namespace] {
-		out.Items = append(out.Items, *obj)
+	sel := labels.Everything()
+	if len(l) > 0 {
+		sel = labels.SelectorFromSet(l)
 	}
+	var out unstructured.UnstructuredList
+	var itemRVs map[types.UID]string
+	for _, obj := range resources[namespace] {
+		if sel.Matches(labels.Set(obj.GetLabels())) {
+			out.Items = append(out.Items, *obj)
+			if obj.GetLabels()[kyverno.LabelAppManagedBy] != kyverno.ValueKyvernoApp {
+				if uid := obj.GetUID(); uid != "" {
+					if itemRVs == nil {
+						itemRVs = make(map[types.UID]string)
+					}
+					itemRVs[uid] = obj.GetResourceVersion()
+				}
+			}
+		}
+	}
+	cp.recordWatchedSource(WatchedSource{
+		GVR:       gvr,
+		Namespace: namespace,
+		Selector:  maps.Clone(l),
+		Found:     len(itemRVs) > 0 || hasNonKyvernoItem(out.Items),
+		ItemRVs:   itemRVs,
+	})
 	return &out, nil
 }
 
@@ -134,16 +163,36 @@ func (cp *FakeContextProvider) GetResource(apiVersion, resource, namespace, name
 	gvr := gv.WithResource(resource)
 	resources := cp.resources[gvr.String()]
 	if resources == nil {
+		cp.recordWatchedSource(WatchedSource{GVR: gvr, Namespace: namespace, Name: name, Found: false})
 		return nil, kerrors.NewNotFound(gvr.GroupResource(), name)
 	}
 	namespaced := resources[namespace]
 	if namespaced == nil {
+		cp.recordWatchedSource(WatchedSource{GVR: gvr, Namespace: namespace, Name: name, Found: false})
 		return nil, kerrors.NewNotFound(gvr.GroupResource(), name)
 	}
 	resourced := namespaced[name]
 	if resourced == nil {
+		cp.recordWatchedSource(WatchedSource{GVR: gvr, Namespace: namespace, Name: name, Found: false})
 		return nil, kerrors.NewNotFound(gvr.GroupResource(), name)
 	}
+	found := resourced.GetLabels()[kyverno.LabelAppManagedBy] != kyverno.ValueKyvernoApp
+	var (
+		uid types.UID
+		rv  string
+	)
+	if found {
+		uid = resourced.GetUID()
+		rv = resourced.GetResourceVersion()
+	}
+	cp.recordWatchedSource(WatchedSource{
+		GVR:             gvr,
+		Namespace:       namespace,
+		Name:            name,
+		Found:           found,
+		UID:             uid,
+		ResourceVersion: rv,
+	})
 	return resourced, nil
 }
 
@@ -180,6 +229,39 @@ func (cp *FakeContextProvider) ClearGeneratedResources() {
 	cp.generatedResources = make([]*unstructured.Unstructured, 0)
 }
 
+func (cp *FakeContextProvider) EnableSourceTracking() {
+	cp.trackSources = true
+}
+
+func (cp *FakeContextProvider) recordWatchedSource(src WatchedSource) {
+	if !cp.trackSources {
+		return
+	}
+	for i := range cp.watchedSources {
+		existing := &cp.watchedSources[i]
+		if existing.SameTarget(src) {
+			existing.Found = src.Found
+			existing.UID = src.UID
+			existing.ResourceVersion = src.ResourceVersion
+			existing.ItemRVs = maps.Clone(src.ItemRVs)
+			return
+		}
+	}
+	cp.watchedSources = append(cp.watchedSources, src.Clone())
+}
+
+func (cp *FakeContextProvider) GetWatchedSources() []WatchedSource {
+	out := make([]WatchedSource, len(cp.watchedSources))
+	for i := range cp.watchedSources {
+		out[i] = cp.watchedSources[i].Clone()
+	}
+	return out
+}
+
+func (cp *FakeContextProvider) ClearWatchedSources() {
+	cp.watchedSources = nil
+}
+
 func (cp *FakeContextProvider) SetGenerateContext(polName, policyNamespace, triggerName, triggerNamespace, triggerAPIVersion, triggerGroup, triggerKind, triggerUID string, restoreCache, useServerSideApply bool) {
 	cp.policyName = polName
 	cp.policyNamespace = policyNamespace
@@ -198,8 +280,10 @@ func (f *FakeContextProvider) Clone() Context {
 	// Only the copied top-level struct fields and the per-worker generatedResources list are isolated here.
 	clone := *f
 
-	// generatedResources is per-evaluation state. Ensure each worker starts with a clean slate.
+	// generatedResources and watchedSources are per-evaluation state. Ensure each worker starts with a clean slate.
 	clone.generatedResources = make([]*unstructured.Unstructured, 0)
+	clone.watchedSources = nil
+	clone.trackSources = false
 
 	return &clone
 }

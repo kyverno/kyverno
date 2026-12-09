@@ -2,20 +2,39 @@ package policy
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	"github.com/kyverno/kyverno/api/kyverno"
+	kyvernov2 "github.com/kyverno/kyverno/api/kyverno/v2"
+	"github.com/kyverno/kyverno/pkg/background/gpol"
+	celengine "github.com/kyverno/kyverno/pkg/cel/engine"
+	kyvernoclient "github.com/kyverno/kyverno/pkg/client/clientset/versioned"
+	kyvernofake "github.com/kyverno/kyverno/pkg/client/clientset/versioned/fake"
+	policiesv1beta1listers "github.com/kyverno/kyverno/pkg/client/listers/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	admissionv1 "k8s.io/api/admission/v1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/restmapper"
+	ktesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/workqueue"
+	"k8s.io/utils/ptr"
 )
 
 // newFakeRESTMapper builds APIGroupResources by hand instead of hitting a
@@ -886,4 +905,607 @@ func TestGetGpolTriggers_WildcardAPIGroups(t *testing.T) {
 		}, versionsBySubresource)
 	})
 
+}
+
+type scriptedURGenerator struct {
+	mu       sync.Mutex
+	calls    int
+	captured []*kyvernov2.UpdateRequest
+	fn       func(call int, ur *kyvernov2.UpdateRequest) (*kyvernov2.UpdateRequest, error)
+}
+
+func (g *scriptedURGenerator) Generate(_ context.Context, _ kyvernoclient.Interface, resource *kyvernov2.UpdateRequest, _ logr.Logger) (*kyvernov2.UpdateRequest, error) {
+	g.mu.Lock()
+	g.calls++
+	call := g.calls
+	cp := resource.DeepCopy()
+	g.captured = append(g.captured, cp)
+	g.mu.Unlock()
+	return g.fn(call, cp)
+}
+
+type failingKeyGpolLister struct {
+	policiesv1beta1listers.GeneratingPolicyLister
+	failName string
+	calls    *atomic.Int32
+}
+
+func (l *failingKeyGpolLister) Get(name string) (*policiesv1beta1.GeneratingPolicy, error) {
+	if name == l.failName {
+		l.calls.Add(1)
+		return nil, errors.New("simulated lister failure")
+	}
+	return l.GeneratingPolicyLister.Get(name)
+}
+
+func (l *failingKeyGpolLister) List(selector labels.Selector) ([]*policiesv1beta1.GeneratingPolicy, error) {
+	return l.GeneratingPolicyLister.List(selector)
+}
+
+func TestRequeueGeneratingPolicyTriggers_SubmitsSynchronizedUR(t *testing.T) {
+	t.Parallel()
+
+	makeTriggers := func(n int) []kyverno.ResourceSpec {
+		out := make([]kyverno.ResourceSpec, n)
+		for i := range out {
+			out[i] = kyverno.ResourceSpec{
+				APIVersion: "v1",
+				Kind:       "Namespace",
+				Name:       fmt.Sprintf("target-ns-%d", i+1),
+				UID:        types.UID(fmt.Sprintf("uid-%d", i+1)),
+			}
+		}
+		return out
+	}
+
+	tests := []struct {
+		name               string
+		triggers           []kyverno.ResourceSpec
+		withQueue          bool
+		failStatusUpdate   bool
+		genFn              func(call int, ur *kyvernov2.UpdateRequest) (*kyvernov2.UpdateRequest, error)
+		wantErr            bool
+		wantCalls          int
+		wantUnsubmittedLen int
+		wantQueuedPending  int
+	}{
+		{
+			name:      "single batch succeeds with Synchronize true",
+			triggers:  makeTriggers(2),
+			genFn:     func(_ int, ur *kyvernov2.UpdateRequest) (*kyvernov2.UpdateRequest, error) { return ur, nil },
+			wantCalls: 1,
+		},
+		{
+			name:     "101 triggers first batch fails and second batch still submits",
+			triggers: makeTriggers(generateBatchSize + 1),
+			genFn: func(call int, ur *kyvernov2.UpdateRequest) (*kyvernov2.UpdateRequest, error) {
+				if call == 1 {
+					return nil, errors.New("apiserver create failed")
+				}
+				return ur, nil
+			},
+			wantErr:            true,
+			wantCalls:          2,
+			wantUnsubmittedLen: generateBatchSize,
+		},
+		{
+			name:      "threshold skip queues unsubmitted batch onto controller rate-limited queue",
+			triggers:  makeTriggers(generateBatchSize + 1),
+			withQueue: true,
+			genFn: func(call int, ur *kyvernov2.UpdateRequest) (*kyvernov2.UpdateRequest, error) {
+				if call == 1 {
+					return nil, nil // updateRequestThreshold reached
+				}
+				return ur, nil
+			},
+			wantErr:            true,
+			wantCalls:          2,
+			wantUnsubmittedLen: 0, // owned by pc.queue
+			wantQueuedPending:  generateBatchSize,
+		},
+		{
+			name:             "post-create UpdateStatus failure is not retried because empty-state recovery handles it",
+			triggers:         makeTriggers(2),
+			withQueue:        true,
+			failStatusUpdate: true,
+			genFn: func(_ int, ur *kyvernov2.UpdateRequest) (*kyvernov2.UpdateRequest, error) {
+				ur.Name = "ur-created-1"
+				return ur, nil
+			},
+			wantErr:            false,
+			wantCalls:          1,
+			wantUnsubmittedLen: 0,
+			wantQueuedPending:  0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			gen := &scriptedURGenerator{fn: tc.genFn}
+			pc := &policyController{
+				urGenerator: gen,
+				log:         logr.Discard(),
+			}
+			if tc.withQueue {
+				pc.queue = workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[any]())
+				t.Cleanup(pc.queue.ShutDown)
+			}
+			if tc.failStatusUpdate {
+				fakeKyverno := kyvernofake.NewSimpleClientset()
+				fakeKyverno.PrependReactor("update", "updaterequests", func(ktesting.Action) (bool, runtime.Object, error) {
+					return true, nil, errors.New("status conflict")
+				})
+				pc.kyvernoClient = fakeKyverno
+			}
+
+			unsubmitted, err := pc.requeueGeneratingPolicyTriggers(context.Background(), "clone-secret-pol", tc.triggers)
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tc.wantCalls, gen.calls)
+			assert.Len(t, unsubmitted, tc.wantUnsubmittedLen)
+			assert.Len(t, pc.pendingTriggerRequeues["clone-secret-pol"], tc.wantQueuedPending)
+
+			for _, ur := range gen.captured {
+				assert.Equal(t, kyvernov2.CELGenerate, ur.Spec.Type)
+				assert.Equal(t, "clone-secret-pol", ur.Spec.Policy)
+				for _, rc := range ur.Spec.RuleContext {
+					assert.True(t, rc.Synchronize)
+					assert.False(t, rc.CacheRestore)
+					assert.False(t, rc.DeleteDownstream)
+				}
+			}
+		})
+	}
+
+	t.Run("populated gpolLister and ngpolLister allow active policies and discard deleted or sync-disabled policies", func(t *testing.T) {
+		t.Parallel()
+		listerCases := []struct {
+			name        string
+			policyKey   string
+			gpolObjs    []*policiesv1beta1.GeneratingPolicy
+			ngpolObjs   []*policiesv1beta1.NamespacedGeneratingPolicy
+			wantSubmits int
+		}{
+			{
+				name:      "active cluster policy submits",
+				policyKey: "active-gpol",
+				gpolObjs: []*policiesv1beta1.GeneratingPolicy{{
+					ObjectMeta: metav1.ObjectMeta{Name: "active-gpol"},
+					Spec: policiesv1beta1.GeneratingPolicySpec{
+						EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+							SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+						},
+					},
+				}},
+				wantSubmits: 1,
+			},
+			{
+				name:        "deleted cluster policy discards pending work",
+				policyKey:   "deleted-gpol",
+				wantSubmits: 0,
+			},
+			{
+				name:      "sync-disabled cluster policy discards pending work",
+				policyKey: "nosync-gpol",
+				gpolObjs: []*policiesv1beta1.GeneratingPolicy{{
+					ObjectMeta: metav1.ObjectMeta{Name: "nosync-gpol"},
+					Spec: policiesv1beta1.GeneratingPolicySpec{
+						EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+							SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(false)},
+						},
+					},
+				}},
+				wantSubmits: 0,
+			},
+			{
+				name:      "active namespaced policy submits",
+				policyKey: "team-a/active-ngpol",
+				ngpolObjs: []*policiesv1beta1.NamespacedGeneratingPolicy{{
+					ObjectMeta: metav1.ObjectMeta{Name: "active-ngpol", Namespace: "team-a"},
+					Spec: policiesv1beta1.GeneratingPolicySpec{
+						EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+							SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+						},
+					},
+				}},
+				wantSubmits: 1,
+			},
+			{
+				name:        "deleted namespaced policy discards pending work",
+				policyKey:   "team-a/deleted-ngpol",
+				wantSubmits: 0,
+			},
+			{
+				name:      "sync-disabled namespaced policy discards pending work",
+				policyKey: "team-a/nosync-ngpol",
+				ngpolObjs: []*policiesv1beta1.NamespacedGeneratingPolicy{{
+					ObjectMeta: metav1.ObjectMeta{Name: "nosync-ngpol", Namespace: "team-a"},
+					Spec: policiesv1beta1.GeneratingPolicySpec{
+						EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+							SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(false)},
+						},
+					},
+				}},
+				wantSubmits: 0,
+			},
+		}
+
+		for _, lc := range listerCases {
+			t.Run(lc.name, func(t *testing.T) {
+				t.Parallel()
+				gpolIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+				for _, obj := range lc.gpolObjs {
+					require.NoError(t, gpolIdx.Add(obj))
+				}
+				ngpolIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+				for _, obj := range lc.ngpolObjs {
+					require.NoError(t, ngpolIdx.Add(obj))
+				}
+				gen := &captureURGenerator{}
+				pc := &policyController{
+					gpolLister:  policiesv1beta1listers.NewGeneratingPolicyLister(gpolIdx),
+					ngpolLister: policiesv1beta1listers.NewNamespacedGeneratingPolicyLister(ngpolIdx),
+					urGenerator: gen,
+					log:         logr.Discard(),
+				}
+				rawTriggers := makeTriggers(2)
+				pc.pendingTriggerRequeues = map[string][]pendingTriggerRequeue{
+					lc.policyKey: {
+						{trigger: rawTriggers[0], op: admissionv1.Create},
+						{trigger: rawTriggers[1], op: admissionv1.Create},
+					},
+				}
+				require.NoError(t, pc.flushPendingTriggerRequeue(context.Background(), lc.policyKey))
+				assert.Len(t, gen.captured, lc.wantSubmits)
+				assert.Empty(t, pc.pendingTriggerRequeues[lc.policyKey])
+			})
+		}
+	})
+
+	t.Run("pending retries preserve distinct CREATE UPDATE and empty operations in separate batches", func(t *testing.T) {
+		t.Parallel()
+		block := true
+		failCreate := false
+		var captured []*kyvernov2.UpdateRequest
+		gen := &scriptedURGenerator{
+			fn: func(_ int, ur *kyvernov2.UpdateRequest) (*kyvernov2.UpdateRequest, error) {
+				if block {
+					return nil, nil
+				}
+				if failCreate && ur.Spec.Context.AdmissionRequestInfo.Operation == admissionv1.Create {
+					return nil, errors.New("simulated CREATE batch failure")
+				}
+				captured = append(captured, ur)
+				return ur, nil
+			},
+		}
+		q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[any]())
+		t.Cleanup(q.ShutDown)
+		pc := &policyController{
+			urGenerator: gen,
+			queue:       q,
+			log:         logr.Discard(),
+		}
+
+		// Queue the SAME trigger UID under CREATE (twice, testing deduplication), UPDATE, and empty operation!
+		sameTrigger := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "ns-same", UID: "uid-same"}
+
+		_, err := pc.requeueGeneratingPolicyTriggers(gpol.WithSourceEventOperation(context.Background(), admissionv1.Create), "mixed-op-pol", []kyverno.ResourceSpec{sameTrigger})
+		require.Error(t, err)
+		// Duplicate (uid-same, CREATE) must deduplicate rather than append a second entry.
+		_, err = pc.requeueGeneratingPolicyTriggers(gpol.WithSourceEventOperation(context.Background(), admissionv1.Create), "mixed-op-pol", []kyverno.ResourceSpec{sameTrigger})
+		require.Error(t, err)
+		_, err = pc.requeueGeneratingPolicyTriggers(gpol.WithSourceEventOperation(context.Background(), admissionv1.Update), "mixed-op-pol", []kyverno.ResourceSpec{sameTrigger})
+		require.Error(t, err)
+		_, err = pc.requeueGeneratingPolicyTriggers(context.Background(), "mixed-op-pol", []kyverno.ResourceSpec{sameTrigger})
+		require.Error(t, err)
+
+		// Partial flush failure: CREATE fails while UPDATE and empty operation succeed!
+		block = false
+		failCreate = true
+		err = pc.flushPendingTriggerRequeue(context.Background(), "mixed-op-pol")
+		require.Error(t, err)
+		require.Len(t, captured, 2, "UPDATE and empty-operation batches must succeed even when CREATE fails")
+		assert.Equal(t, admissionv1.Update, captured[0].Spec.Context.AdmissionRequestInfo.Operation)
+		require.Len(t, captured[0].Spec.RuleContext, 1)
+		assert.Equal(t, types.UID("uid-same"), captured[0].Spec.RuleContext[0].Trigger.UID)
+
+		assert.Empty(t, captured[1].Spec.Context.AdmissionRequestInfo.Operation)
+		require.Len(t, captured[1].Spec.RuleContext, 1)
+		assert.Equal(t, types.UID("uid-same"), captured[1].Spec.RuleContext[0].Trigger.UID)
+
+		// Only the failed (uid-same, CREATE) item must remain pending!
+		require.Len(t, pc.pendingTriggerRequeues["mixed-op-pol"], 1)
+		assert.Equal(t, admissionv1.Create, pc.pendingTriggerRequeues["mixed-op-pol"][0].op)
+		assert.Equal(t, types.UID("uid-same"), pc.pendingTriggerRequeues["mixed-op-pol"][0].trigger.UID)
+
+		// Restore CREATE capacity: only CREATE is submitted with its original operation!
+		captured = nil
+		failCreate = false
+		require.NoError(t, pc.flushPendingTriggerRequeue(context.Background(), "mixed-op-pol"))
+		require.Len(t, captured, 1)
+		assert.Equal(t, admissionv1.Create, captured[0].Spec.Context.AdmissionRequestInfo.Operation)
+		require.Len(t, captured[0].Spec.RuleContext, 1)
+		assert.Equal(t, types.UID("uid-same"), captured[0].Spec.RuleContext[0].Trigger.UID)
+		assert.Empty(t, pc.pendingTriggerRequeues["mixed-op-pol"])
+	})
+
+	t.Run("worker retries pending requeue past maxRetries until capacity returns while normal policy obeys maxRetries", func(t *testing.T) {
+		t.Parallel()
+		var (
+			blockRequeue    atomic.Bool
+			requeueTries    atomic.Int32
+			failingPolCalls atomic.Int32
+			submittedMu     sync.Mutex
+			submittedUIDs   []types.UID
+		)
+		blockRequeue.Store(true)
+
+		gen := &scriptedURGenerator{
+			fn: func(_ int, ur *kyvernov2.UpdateRequest) (*kyvernov2.UpdateRequest, error) {
+				requeueTries.Add(1)
+				if blockRequeue.Load() {
+					return nil, nil // threshold blocked
+				}
+				submittedMu.Lock()
+				for _, rc := range ur.Spec.RuleContext {
+					submittedUIDs = append(submittedUIDs, rc.Trigger.UID)
+				}
+				submittedMu.Unlock()
+				return ur, nil
+			},
+		}
+		fastLimiter := workqueue.NewTypedItemExponentialFailureRateLimiter[any](100*time.Microsecond, 500*time.Microsecond)
+		q := workqueue.NewTypedRateLimitingQueue(fastLimiter)
+		t.Cleanup(q.ShutDown)
+
+		gpolIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+		require.NoError(t, gpolIdx.Add(&policiesv1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "clone-secret-pol"},
+			Spec: policiesv1beta1.GeneratingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+					SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+				},
+			},
+		}))
+		pc := &policyController{
+			gpolLister: &failingKeyGpolLister{
+				GeneratingPolicyLister: policiesv1beta1listers.NewGeneratingPolicyLister(gpolIdx),
+				failName:               "failing-pol",
+				calls:                  &failingPolCalls,
+			},
+			urGenerator: gen,
+			queue:       q,
+			log:         logr.Discard(),
+		}
+
+		// Control ordinary policy key: "gpol/failing-pol" fails in syncPolicy and must stop at maxRetries + 1 attempts.
+		q.Add("gpol/failing-pol")
+
+		// Source requeue key: blocked past maxRetries, then unblocked without a new source event!
+		expectedTriggers := makeTriggers(3)
+		_, err := pc.requeueGeneratingPolicyTriggers(context.Background(), "clone-secret-pol", expectedTriggers)
+		require.Error(t, err)
+
+		workerCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go pc.worker(workerCtx)
+
+		require.Eventually(t, func() bool {
+			return requeueTries.Load() >= int32(maxRetries+4) && failingPolCalls.Load() >= int32(maxRetries+1)
+		}, 3*time.Second, 2*time.Millisecond, "requeue item must keep retrying past maxRetries while ordinary key reaches maxRetries")
+
+		// Restore capacity: worker must automatically submit the exact same 3 trigger UIDs with no new source event!
+		blockRequeue.Store(false)
+		require.Eventually(t, func() bool {
+			submittedMu.Lock()
+			defer submittedMu.Unlock()
+			return len(submittedUIDs) == 3
+		}, 3*time.Second, 2*time.Millisecond, "worker must submit pending triggers once capacity returns")
+
+		submittedMu.Lock()
+		gotUIDs := append([]types.UID(nil), submittedUIDs...)
+		submittedMu.Unlock()
+		assert.ElementsMatch(t, []types.UID{"uid-1", "uid-2", "uid-3"}, gotUIDs)
+
+		pc.pendingRequeueMu.Lock()
+		finalPending := len(pc.pendingTriggerRequeues["clone-secret-pol"])
+		pc.pendingRequeueMu.Unlock()
+		assert.Zero(t, finalPending)
+		assert.Equal(t, int32(maxRetries+1), failingPolCalls.Load(), "ordinary policy key must execute 1 initial + maxRetries retries and stop")
+		assert.Zero(t, q.NumRequeues("gpol/failing-pol"), "ordinary policy key must be forgotten after maxRetries")
+	})
+
+	t.Run("PolicyException delete and update requeue skipped generating policy triggers", func(t *testing.T) {
+		t.Parallel()
+		gpolIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+		require.NoError(t, gpolIdx.Add(&policiesv1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "polex-sync-pol"},
+			Spec: policiesv1beta1.GeneratingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+					SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+				},
+			},
+		}))
+		ngpolIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+		require.NoError(t, ngpolIdx.Add(&policiesv1beta1.NamespacedGeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "ns-polex-pol", Namespace: "tenant-a"},
+			Spec: policiesv1beta1.GeneratingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+					SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{Enabled: ptr.To(true)},
+				},
+			},
+		}))
+
+		var (
+			submittedMu sync.Mutex
+			submitted   []*kyvernov2.UpdateRequest
+		)
+		gen := &scriptedURGenerator{
+			fn: func(_ int, ur *kyvernov2.UpdateRequest) (*kyvernov2.UpdateRequest, error) {
+				submittedMu.Lock()
+				submitted = append(submitted, ur.DeepCopy())
+				submittedMu.Unlock()
+				return ur, nil
+			},
+		}
+		wm := gpol.NewWatchManager(logr.Discard(), dclient.NewEmptyFakeClient())
+		t.Cleanup(wm.Shutdown)
+
+		pc := &policyController{
+			gpolLister:     policiesv1beta1listers.NewGeneratingPolicyLister(gpolIdx),
+			ngpolLister:    policiesv1beta1listers.NewNamespacedGeneratingPolicyLister(ngpolIdx),
+			exceptionScope: celengine.ExceptionScopeAll,
+			urGenerator:    gen,
+			watchManager:   wm,
+			log:            logr.Discard(),
+		}
+		wm.SetRequeueTriggerFunc(pc.requeueGeneratingPolicyTriggers)
+
+		trCluster := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "ns-1", UID: "uid-polex-tr-1"}
+		trNamespaced := kyverno.ResourceSpec{APIVersion: "v1", Kind: "ConfigMap", Namespace: "tenant-a", Name: "cm-1", UID: "uid-polex-tr-2"}
+		wm.MarkTriggerSkipped("polex-sync-pol", &trCluster)
+		wm.MarkTriggerSkipped("tenant-a/ns-polex-pol", &trNamespaced)
+
+		polex := &policiesv1beta1.PolicyException{
+			ObjectMeta: metav1.ObjectMeta{Name: "exempt-both", Namespace: "tenant-a"},
+			Spec: policiesv1beta1.PolicyExceptionSpec{
+				Namespaces: []string{"tenant-a"},
+				PolicyRefs: []policiesv1beta1.PolicyRef{
+					{Name: "polex-sync-pol", Kind: "GeneratingPolicy"},
+					{Name: "ns-polex-pol", Kind: "NamespacedGeneratingPolicy"},
+				},
+			},
+		}
+
+		// Deleting the PolicyException must requeue skipped triggers for both cluster and namespaced GeneratingPolicies.
+		pc.deletePolicyException(polex)
+		submittedMu.Lock()
+		gotAfterDelete := append([]*kyvernov2.UpdateRequest(nil), submitted...)
+		submitted = nil
+		submittedMu.Unlock()
+		require.Len(t, gotAfterDelete, 2)
+		assert.ElementsMatch(t, []string{"polex-sync-pol", "tenant-a/ns-polex-pol"}, []string{
+			gotAfterDelete[0].Spec.Policy,
+			gotAfterDelete[1].Spec.Policy,
+		})
+
+		// Updating the PolicyException spec must also requeue affected policies; identical spec+labels update is a no-op.
+		pc.updatePolicyException(polex, polex.DeepCopy())
+		submittedMu.Lock()
+		assert.Empty(t, submitted, "unchanged PolicyException spec and labels must not requeue triggers")
+		submittedMu.Unlock()
+
+		// Updating polex.kyverno.io/priority label must requeue affected policies even when Spec is unchanged.
+		priorityUpdated := polex.DeepCopy()
+		priorityUpdated.SetLabels(map[string]string{"polex.kyverno.io/priority": "10"})
+		pc.updatePolicyException(polex, priorityUpdated)
+		submittedMu.Lock()
+		gotAfterPriority := append([]*kyvernov2.UpdateRequest(nil), submitted...)
+		submitted = nil
+		submittedMu.Unlock()
+		require.Len(t, gotAfterPriority, 2, "priority label change must requeue affected generating policies")
+
+		updatedPolex := polex.DeepCopy()
+		updatedPolex.Spec.PolicyRefs = []policiesv1beta1.PolicyRef{{Name: "polex-sync-pol", Kind: "GeneratingPolicy"}}
+		pc.updatePolicyException(polex, updatedPolex)
+		submittedMu.Lock()
+		gotAfterUpdate := append([]*kyvernov2.UpdateRequest(nil), submitted...)
+		submitted = nil
+		submittedMu.Unlock()
+		require.Len(t, gotAfterUpdate, 2, "both removed and retained PolicyRef policies must re-evaluate triggers")
+
+		// Out-of-scope PolicyException (namespace tenant-a when exceptionScope is "kyverno") must not requeue triggers.
+		pcScoped := &policyController{
+			gpolLister:     policiesv1beta1listers.NewGeneratingPolicyLister(gpolIdx),
+			ngpolLister:    policiesv1beta1listers.NewNamespacedGeneratingPolicyLister(ngpolIdx),
+			exceptionScope: celengine.ExceptionScope("kyverno"),
+			urGenerator:    gen,
+			watchManager:   wm,
+			log:            logr.Discard(),
+		}
+		pcScoped.deletePolicyException(polex)
+		pcScoped.updatePolicyException(polex, updatedPolex)
+		submittedMu.Lock()
+		assert.Empty(t, submitted, "out-of-scope PolicyException must not requeue generating policy triggers")
+		submittedMu.Unlock()
+
+		// Table-driven fallback enqueue recovery when WatchManager remembers no triggers.
+		require.NoError(t, gpolIdx.Add(&policiesv1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "disabled-gpol"},
+			Spec:       policiesv1beta1.GeneratingPolicySpec{},
+		}))
+		fallbackCases := []struct {
+			name         string
+			ref          policiesv1beta1.PolicyRef
+			namespaces   []string
+			wantEnqueued []string
+		}{
+			{
+				name:         "eligible cluster GeneratingPolicy enqueued on delete and ref removal",
+				ref:          policiesv1beta1.PolicyRef{Name: "polex-sync-pol", Kind: "GeneratingPolicy"},
+				wantEnqueued: []string{"gpol/polex-sync-pol"},
+			},
+			{
+				name:         "eligible NamespacedGeneratingPolicy enqueued on delete and ref removal",
+				ref:          policiesv1beta1.PolicyRef{Name: "ns-polex-pol", Kind: "NamespacedGeneratingPolicy"},
+				namespaces:   []string{"tenant-a"},
+				wantEnqueued: []string{"ngpol/tenant-a/ns-polex-pol"},
+			},
+			{
+				name: "disabled GeneratingPolicy is not enqueued",
+				ref:  policiesv1beta1.PolicyRef{Name: "disabled-gpol", Kind: "GeneratingPolicy"},
+			},
+			{
+				name: "missing GeneratingPolicy is not enqueued",
+				ref:  policiesv1beta1.PolicyRef{Name: "nonexistent-gpol", Kind: "GeneratingPolicy"},
+			},
+		}
+		for _, fc := range fallbackCases {
+			t.Run(fc.name, func(t *testing.T) {
+				emptyWM := gpol.NewWatchManager(logr.Discard(), dclient.NewEmptyFakeClient())
+				t.Cleanup(emptyWM.Shutdown)
+
+				for _, mode := range []string{"delete", "remove-ref"} {
+					q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[any]())
+					t.Cleanup(q.ShutDown)
+					pcFallback := &policyController{
+						gpolLister:     policiesv1beta1listers.NewGeneratingPolicyLister(gpolIdx),
+						ngpolLister:    policiesv1beta1listers.NewNamespacedGeneratingPolicyLister(ngpolIdx),
+						exceptionScope: celengine.ExceptionScopeAll,
+						queue:          q,
+						watchManager:   emptyWM,
+						log:            logr.Discard(),
+					}
+					ex := &policiesv1beta1.PolicyException{
+						ObjectMeta: metav1.ObjectMeta{Name: "ex-fallback", Namespace: "tenant-a"},
+						Spec: policiesv1beta1.PolicyExceptionSpec{
+							Namespaces: fc.namespaces,
+							PolicyRefs: []policiesv1beta1.PolicyRef{fc.ref},
+						},
+					}
+					if mode == "delete" {
+						pcFallback.deletePolicyException(ex)
+					} else {
+						cleared := ex.DeepCopy()
+						cleared.Spec.PolicyRefs = nil
+						pcFallback.updatePolicyException(ex, cleared)
+					}
+					var got []string
+					for q.Len() > 0 {
+						item, _ := q.Get()
+						if s, ok := item.(string); ok {
+							got = append(got, s)
+						}
+						q.Done(item)
+					}
+					assert.Equal(t, fc.wantEnqueued, got, "mode=%s", mode)
+				}
+			})
+		}
+	})
 }

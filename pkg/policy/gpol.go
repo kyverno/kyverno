@@ -5,15 +5,21 @@ import (
 	"strings"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	"github.com/kyverno/kyverno/api/kyverno"
+	kyvernov2 "github.com/kyverno/kyverno/api/kyverno/v2"
 	"github.com/kyverno/kyverno/pkg/background/common"
+	"github.com/kyverno/kyverno/pkg/background/gpol"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	matchutils "github.com/kyverno/kyverno/pkg/utils/match"
 	"go.uber.org/multierr"
+	admissionv1 "k8s.io/api/admission/v1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/ptr"
 )
 
@@ -130,6 +136,168 @@ func (pc *policyController) handleNamespacedGenerateExisting(ngpol *policiesv1be
 		}
 	}
 	return multierr.Combine(errs...)
+}
+
+func (pc *policyController) requeueGeneratingPolicyTriggers(ctx context.Context, policyKey string, triggers []kyverno.ResourceSpec) ([]kyverno.ResourceSpec, error) {
+	if len(triggers) == 0 {
+		return nil, nil
+	}
+	if !pc.isSynchronizedPolicyActive(policyKey) {
+		return nil, nil
+	}
+	op := gpol.SourceEventOperationFromContext(ctx)
+	unsubmitted, err := pc.submitRequeueTriggerBatches(ctx, policyKey, op, triggers)
+	if len(unsubmitted) > 0 && pc.queue != nil {
+		pc.enqueuePendingTriggerRequeue(policyKey, op, unsubmitted)
+		return nil, err
+	}
+	return unsubmitted, err
+}
+
+func (pc *policyController) submitRequeueTriggerBatches(ctx context.Context, policyKey string, op admissionv1.Operation, triggers []kyverno.ResourceSpec) ([]kyverno.ResourceSpec, error) {
+	ur := newUrMeta()
+	ur.Labels = common.GenerateLabelsSet(policyKey)
+	ur.Spec = kyvernov2.UpdateRequestSpec{
+		Type:   kyvernov2.CELGenerate,
+		Policy: policyKey,
+	}
+	if op != "" {
+		ur.Spec.Context.AdmissionRequestInfo.Operation = op
+	}
+	for _, trigger := range triggers {
+		addRuleContext(ur, policyKey, trigger, false, true, false)
+	}
+	var (
+		unsubmitted []kyverno.ResourceSpec
+		errs        []error
+	)
+	for _, batch := range splitUR(ur, generateBatchSize) {
+		created, err := pc.submitSourceUR(ctx, batch)
+		if !created {
+			for _, rc := range batch.Spec.RuleContext {
+				unsubmitted = append(unsubmitted, rc.Trigger)
+			}
+			if err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return unsubmitted, multierr.Combine(errs...)
+}
+
+type pendingTriggerRequeue struct {
+	trigger kyverno.ResourceSpec
+	op      admissionv1.Operation
+}
+
+func (pc *policyController) enqueuePendingTriggerRequeue(policyKey string, op admissionv1.Operation, triggers []kyverno.ResourceSpec) {
+	if len(triggers) == 0 {
+		return
+	}
+	pc.pendingRequeueMu.Lock()
+	pc.mergePendingTriggersLocked(policyKey, op, triggers)
+	pc.pendingRequeueMu.Unlock()
+	if pc.queue != nil {
+		pc.queue.AddRateLimited("requeue/" + policyKey)
+	}
+}
+
+func (pc *policyController) mergePendingTriggersLocked(policyKey string, op admissionv1.Operation, triggers []kyverno.ResourceSpec) {
+	if pc.pendingTriggerRequeues == nil {
+		pc.pendingTriggerRequeues = map[string][]pendingTriggerRequeue{}
+	}
+	existing := pc.pendingTriggerRequeues[policyKey]
+	for _, tr := range triggers {
+		found := false
+		for _, cur := range existing {
+			if cur.op != op {
+				continue
+			}
+			if (tr.UID != "" && cur.trigger.UID == tr.UID) || (tr.UID == "" && cur.trigger == tr) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			existing = append(existing, pendingTriggerRequeue{
+				trigger: tr,
+				op:      op,
+			})
+		}
+	}
+	pc.pendingTriggerRequeues[policyKey] = existing
+}
+
+func (pc *policyController) clearPendingTriggerRequeue(policyKey string) {
+	pc.pendingRequeueMu.Lock()
+	delete(pc.pendingTriggerRequeues, policyKey)
+	pc.pendingRequeueMu.Unlock()
+}
+
+func (pc *policyController) flushPendingTriggerRequeue(ctx context.Context, policyKey string) error {
+	pc.pendingRequeueMu.Lock()
+	pending := pc.pendingTriggerRequeues[policyKey]
+	delete(pc.pendingTriggerRequeues, policyKey)
+	pc.pendingRequeueMu.Unlock()
+
+	if len(pending) == 0 || !pc.isSynchronizedPolicyActive(policyKey) {
+		return nil
+	}
+
+	type opBatch struct {
+		op       admissionv1.Operation
+		triggers []kyverno.ResourceSpec
+	}
+	var batches []opBatch
+	batchIdx := make(map[admissionv1.Operation]int)
+	for _, item := range pending {
+		idx, exists := batchIdx[item.op]
+		if !exists {
+			idx = len(batches)
+			batchIdx[item.op] = idx
+			batches = append(batches, opBatch{op: item.op})
+		}
+		batches[idx].triggers = append(batches[idx].triggers, item.trigger)
+	}
+
+	var errs []error
+	for _, b := range batches {
+		unsubmitted, err := pc.submitRequeueTriggerBatches(ctx, policyKey, b.op, b.triggers)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		if len(unsubmitted) > 0 {
+			pc.pendingRequeueMu.Lock()
+			pc.mergePendingTriggersLocked(policyKey, b.op, unsubmitted)
+			pc.pendingRequeueMu.Unlock()
+		}
+	}
+	return multierr.Combine(errs...)
+}
+
+func (pc *policyController) isSynchronizedPolicyActive(policyKey string) bool {
+	ns, name, err := cache.SplitMetaNamespaceKey(policyKey)
+	if err != nil {
+		return false
+	}
+	if ns == "" {
+		if pc.gpolLister == nil {
+			return true
+		}
+		pol, err := pc.gpolLister.Get(name)
+		if err != nil {
+			return !apierrors.IsNotFound(err)
+		}
+		return pol.Spec.SynchronizationEnabled()
+	}
+	if pc.ngpolLister == nil {
+		return true
+	}
+	pol, err := pc.ngpolLister.NamespacedGeneratingPolicies(ns).Get(name)
+	if err != nil {
+		return !apierrors.IsNotFound(err)
+	}
+	return pol.Spec.SynchronizationEnabled()
 }
 
 type gpolTrigger struct {
