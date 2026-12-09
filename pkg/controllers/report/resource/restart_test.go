@@ -203,11 +203,30 @@ func newTestController(t *testing.T, cluster *fakeCluster) *controller {
 
 func addWatcher(t *testing.T, c *controller, ctx context.Context, gvr schema.GroupVersionResource, gvk schema.GroupVersionKind) {
 	t.Helper()
+	opened, err := c.openWatcher(ctx, logr.Discard(), gvr)
+	assert.NilError(t, err)
 	c.lock.Lock()
 	defer c.lock.Unlock()
-	w, err := c.startWatcher(ctx, logr.Discard(), gvr, gvk)
+	w, err := c.startWatcher(ctx, logr.Discard(), gvr, gvk, opened)
 	assert.NilError(t, err)
 	c.dynamicWatchers[gvr] = w
+}
+
+func currentWatcher(c *controller, gvr schema.GroupVersionResource) *watcher {
+	c.lock.RLock()
+	defer c.lock.RUnlock()
+	return c.dynamicWatchers[gvr]
+}
+
+// awaitReplaced waits until the restart swapped in a new watcher. The fake cluster hands out
+// a watch before the restart takes the lock, so a watch alone does not mean the cache is updated.
+func awaitReplaced(t *testing.T, c *controller, gvr schema.GroupVersionResource, old *watcher) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for current := currentWatcher(c, gvr); current == nil || current == old; current = currentWatcher(c, gvr) {
+		assert.Assert(t, time.Now().Before(deadline), "timed out waiting for the watcher to be replaced")
+		time.Sleep(time.Millisecond)
+	}
 }
 
 func expireWatch(w startedWatch) {
@@ -237,6 +256,7 @@ func TestWatcherRestartsFromFreshListOnExpiredResourceVersion(t *testing.T) {
 
 	first := cluster.nextWatch(t)
 	assert.Equal(t, first.resourceVersion, "100")
+	old := currentWatcher(c, configMapsGVR)
 
 	// a is deleted and c is created while nothing is watching
 	cluster.setList("200", "b", "c")
@@ -244,6 +264,7 @@ func TestWatcherRestartsFromFreshListOnExpiredResourceVersion(t *testing.T) {
 
 	second := cluster.nextWatch(t)
 	assert.Equal(t, second.resourceVersion, "200")
+	awaitReplaced(t, c, configMapsGVR, old)
 	assertCached(t, c, "a", false)
 	assertCached(t, c, "b", true)
 	assertCached(t, c, "c", true)
@@ -258,6 +279,7 @@ func TestWatcherRestartIsRetriedUntilListSucceeds(t *testing.T) {
 	c := newTestController(t, cluster)
 
 	first := cluster.nextWatch(t)
+	old := currentWatcher(c, configMapsGVR)
 	cluster.setList("300", "a", "b")
 	// more failures than the six attempts the restart used to give up after
 	cluster.failNextLists(7)
@@ -265,6 +287,7 @@ func TestWatcherRestartIsRetriedUntilListSucceeds(t *testing.T) {
 
 	second := cluster.nextWatch(t)
 	assert.Equal(t, second.resourceVersion, "300")
+	awaitReplaced(t, c, configMapsGVR, old)
 	assertCached(t, c, "b", true)
 }
 
@@ -274,6 +297,7 @@ func TestWatcherRestartBacksOffWhenWatchIsRejected(t *testing.T) {
 	c := newTestController(t, cluster)
 
 	first := cluster.nextWatch(t)
+	old := currentWatcher(c, configMapsGVR)
 	cluster.setList("200", "a")
 	// listing works but watching does not, every restart attempt fails
 	cluster.rejectNextWatches(3)
@@ -281,6 +305,7 @@ func TestWatcherRestartBacksOffWhenWatchIsRejected(t *testing.T) {
 
 	second := cluster.nextWatch(t)
 	assert.Equal(t, second.resourceVersion, "200")
+	awaitReplaced(t, c, configMapsGVR, old)
 	// one requeue for the expired watcher, then one per rejected restart
 	assert.Equal(t, c.restartQueue.NumRequeues(configMapsGVR), 4)
 }
@@ -289,9 +314,8 @@ func TestWatcherRestartWithRejectedWatchKeepsOldWatcher(t *testing.T) {
 	cluster := newFakeCluster()
 	cluster.setList("100", "a")
 	c := newTestController(t, cluster)
-	c.lock.RLock()
-	old := c.dynamicWatchers[configMapsGVR]
-	c.lock.RUnlock()
+	cluster.nextWatch(t)
+	old := currentWatcher(c, configMapsGVR)
 
 	var mu sync.Mutex
 	var notified []EventType
@@ -304,32 +328,45 @@ func TestWatcherRestartWithRejectedWatchKeepsOldWatcher(t *testing.T) {
 	notified = nil
 	mu.Unlock()
 
-	first := cluster.nextWatch(t)
+	// restart by hand rather than through the workers, so no retry can run before the checks;
+	// the old watch stays open, nothing is queued
+	old.expired.Store(true)
 	cluster.setList("200", "b")
-	cluster.rejectNextWatches(2)
-	expireWatch(first)
-	// one requeue for the expired watcher and one for the first rejected restart, the
-	// second rejection is still pending so the state below is the one a failure leaves
-	deadline := time.Now().Add(10 * time.Second)
-	for c.restartQueue.NumRequeues(configMapsGVR) < 2 {
-		assert.Assert(t, time.Now().Before(deadline), "timed out waiting for a rejected restart")
-		time.Sleep(time.Millisecond)
-	}
+	cluster.rejectNextWatches(1)
+	assert.Assert(t, c.restartWatcher(context.Background(), configMapsGVR) != nil, "a rejected watch fails the restart")
 
-	c.lock.RLock()
-	current := c.dynamicWatchers[configMapsGVR]
-	c.lock.RUnlock()
-	assert.Assert(t, current == old, "a rejected restart keeps the old watcher")
+	assert.Assert(t, currentWatcher(c, configMapsGVR) == old, "a rejected restart keeps the old watcher")
 	assertCached(t, c, "a", true)
 	assertCached(t, c, "b", false)
 	mu.Lock()
 	assert.Equal(t, len(notified), 0, "a rejected restart notifies nothing: %v", notified)
 	mu.Unlock()
 
+	// the retry succeeds and returns once the replacement is published
+	assert.NilError(t, c.restartWatcher(context.Background(), configMapsGVR))
 	second := cluster.nextWatch(t)
 	assert.Equal(t, second.resourceVersion, "200")
+	assert.Assert(t, currentWatcher(c, configMapsGVR) != old)
 	assertCached(t, c, "a", false)
 	assertCached(t, c, "b", true)
+}
+
+func TestWatcherRestartSkipsWatcherThatDidNotExpire(t *testing.T) {
+	cluster := newFakeCluster()
+	cluster.setList("100", "a")
+	c := newTestController(t, cluster)
+	cluster.nextWatch(t)
+	healthy := currentWatcher(c, configMapsGVR)
+
+	// a restart queued for a watcher that was removed meanwhile, the gvr is watched again
+	// by a healthy watcher by the time the item is processed
+	assert.NilError(t, c.restartWatcher(context.Background(), configMapsGVR))
+	assert.Assert(t, currentWatcher(c, configMapsGVR) == healthy, "a healthy watcher is not restarted")
+	select {
+	case w := <-cluster.watches:
+		t.Fatalf("a healthy watcher was restarted from resource version %s", w.resourceVersion)
+	default:
+	}
 }
 
 func TestWatcherRestartDoesNotBlockCacheWhileListing(t *testing.T) {
@@ -368,6 +405,7 @@ func TestEventsFromReplacedWatcherAreDropped(t *testing.T) {
 	c.lock.RUnlock()
 	// replace a watcher that is still running, its in-flight events must not
 	// reach the replacement
+	old.expired.Store(true)
 	assert.NilError(t, c.restartWatcher(context.Background(), configMapsGVR))
 
 	stale := configMap("a")
