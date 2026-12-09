@@ -259,7 +259,8 @@ func TestWatcherRestartIsRetriedUntilListSucceeds(t *testing.T) {
 
 	first := cluster.nextWatch(t)
 	cluster.setList("300", "a", "b")
-	cluster.failNextLists(3)
+	// more failures than the six attempts the restart used to give up after
+	cluster.failNextLists(7)
 	expireWatch(first)
 
 	second := cluster.nextWatch(t)
@@ -395,4 +396,18 @@ func TestWatcherRestartsDoNotWaitForEachOther(t *testing.T) {
 	expireWatch(secrets)
 	cluster.awaitListing(t)
 	cluster.awaitListing(t)
+}
+
+func TestRestartRateLimiterBacksOffUpToMaxDelay(t *testing.T) {
+	limiter := newRestartRateLimiter()
+	var delays []time.Duration
+	for range 8 {
+		delays = append(delays, limiter.When(configMapsGVR))
+	}
+	assert.DeepEqual(t, delays, []time.Duration{
+		time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second,
+		16 * time.Second, 32 * time.Second, maxRestartDelay, maxRestartDelay,
+	})
+	limiter.Forget(configMapsGVR)
+	assert.Equal(t, limiter.When(configMapsGVR), time.Second, "a forgotten watcher starts over")
 }

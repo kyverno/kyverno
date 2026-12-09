@@ -136,9 +136,7 @@ func NewController(
 			workqueue.DefaultTypedControllerRateLimiter[any](),
 			workqueue.TypedRateLimitingQueueConfig[any]{Name: ControllerName},
 		),
-		restartQueue: workqueue.NewTypedRateLimitingQueue(
-			workqueue.NewTypedItemExponentialFailureRateLimiter[schema.GroupVersionResource](time.Second, maxRestartDelay),
-		),
+		restartQueue:    workqueue.NewTypedRateLimitingQueue(newRestartRateLimiter()),
 		dynamicWatchers: map[schema.GroupVersionResource]*watcher{},
 	}
 	if vpolInformer != nil {
@@ -797,4 +795,9 @@ func convertOperationsForResourceController(ops []admissionregistrationv1alpha1.
 	result := make([]admissionregistrationv1beta1.OperationType, len(ops))
 	copy(result, ops)
 	return result
+}
+
+// newRestartRateLimiter backs off restarts of the same watcher from one second up to maxRestartDelay.
+func newRestartRateLimiter() workqueue.TypedRateLimiter[schema.GroupVersionResource] {
+	return workqueue.NewTypedItemExponentialFailureRateLimiter[schema.GroupVersionResource](time.Second, maxRestartDelay)
 }
