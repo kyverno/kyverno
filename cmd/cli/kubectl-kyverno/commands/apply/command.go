@@ -819,7 +819,7 @@ func (c *ApplyCommandConfig) applyImageValidatingPolicies(
 		informerFactory := informers.NewSharedInformerFactory(kubeClient, 0)
 
 		stopCh := make(chan struct{})
-		// This informer will automatically die at the end of this function and thats ok,
+		// This informer will automatically die at the end of this function and that's ok,
 		// we don't care about it past applying image validating policies anyways
 		defer close(stopCh)
 		secretsInformer := informerFactory.Core().V1().Secrets()
