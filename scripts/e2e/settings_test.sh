@@ -96,8 +96,9 @@ expect "rbac VARIANT selection" "default default" \
   "$(VARIANT=default fixture rbac '' kyverno-configs) $(VARIANT=default fixture rbac '' variant)"
 
 # Invalid arguments.
-expect_error "missing suite" "set SUITE to one of: beta plain rbac stable tls-certificates/mldsa65-self-signed tls/ecdsa-cert-manager tls/rsa-cert-manager" ""
+expect_error "missing suite" "set SUITE to one of: beta empty-matrix plain rbac stable tls-certificates/mldsa65-self-signed tls/ecdsa-cert-manager tls/rsa-cert-manager" ""
 expect_error "unknown suite" "no conformance job runs 'nope'" nope
+expect_error "empty suite matrix" "no Kubernetes versions are available for 'empty-matrix'" empty-matrix
 expect_error "unknown version" "no node image for Kubernetes 1.30. Use one of: v1.34.1 v1.35.2 v1.36.3 v1.37.0 v1.38.0" plain 1.30
 expect_error "unknown key" "unknown key nope" plain '' nope
 VARIANT=nope expect_error "unknown variant" "CI doesn't run 'rbac' with variant 'nope'. Use one of: standard default" rbac

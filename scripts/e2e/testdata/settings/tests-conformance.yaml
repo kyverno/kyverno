@@ -66,6 +66,15 @@ jobs:
   not-conformance:
     steps:
       - run: echo this job doesn't use the conformance action
+  empty-matrix:
+    strategy:
+      matrix:
+        k8s-version: []
+    steps:
+      - uses: ./.github/actions/tests/conformance/run
+        with:
+          k8s-version: ${{ matrix.k8s-version }}
+          tests-path: empty-matrix
   mldsa-certs:
     strategy:
       matrix:
