@@ -259,7 +259,7 @@ func Command() *cobra.Command {
 	if err := cmd.RegisterFlagCompletionFunc("output-format", func(_ *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		return outputFormats.Names(toComplete), cobra.ShellCompDirectiveNoFileComp
 	}); err != nil {
-		log.Log.Error(err, "failed to register output-format completion")
+		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: failed to register output-format completion: %v\n", err)
 	}
 	cmd.Flags().StringVarP(&applyCommandConfig.Namespace, "namespace", "n", "", "Optional Policy parameter passed with cluster flag")
 	cmd.Flags().BoolVarP(&applyCommandConfig.Stdin, "stdin", "i", false, "Optional mutate policy parameter to pipe directly through to kubectl")
