@@ -12,4 +12,4 @@ jobs:
               {"version": "v1.37.0", "image": "kindest/node:v1.37.0@sha256:dddd", "mutatingAdmissionPolicy": "v1"}
             ]
         run: |
-          echo "mldsa-versions=$(jq -c '[.[] | select((.version | capture("^v1\\.(?<minor>[0-9]+)") | .minor | tonumber) >= 38) | .version] | if length > 0 then [last] else [] end' <<< "$NODES")" >> "$GITHUB_OUTPUT"
+          echo "mldsa-versions=$(jq -c '[]' <<< "$NODES")" >> "$GITHUB_OUTPUT"

@@ -10,8 +10,8 @@ jobs:
             [
               {"version": "v1.36.3", "image": "kindest/node:v1.36.3@sha256:cccc", "mutatingAdmissionPolicy": "v1"},
               {"version": "v1.37.0", "image": "kindest/node:v1.37.0@sha256:dddd", "mutatingAdmissionPolicy": "v1"},
-              {"version": "v1.38.0", "image": "kindest/node:v1.38.0@sha256:eeee", "mutatingAdmissionPolicy": "v1"},
+              {"version": "v1.38.0-alpha.0", "image": "kindest/node:v1.38.0-alpha.0", "mutatingAdmissionPolicy": "v1"},
               {"version": "v1.39.0", "image": "kindest/node:v1.39.0@sha256:ffff", "mutatingAdmissionPolicy": "v1"}
             ]
         run: |
-          echo "mldsa-versions=$(jq -c '[.[] | select((.version | capture("^v1\\.(?<minor>[0-9]+)") | .minor | tonumber) >= 38) | .version] | if length > 0 then [last] else [] end' <<< "$NODES")" >> "$GITHUB_OUTPUT"
+          echo "mldsa-versions=$(jq -c '["v1.39.0"]' <<< "$NODES")" >> "$GITHUB_OUTPUT"

@@ -518,8 +518,41 @@ function exportMatrix(matrix) {
     return [l.slice(0, at), l.slice(at + 1)];
   }));
 }
+
+function mldsaVersionsFilter() {
+  const lines = read('.github/workflows/kubernetes-matrix.yaml').split('\n');
+  const script = block(lines, lines.findIndex(l => l.trim() === 'run: |'));
+  const selector = script.split('\n').find(l => l.includes('echo "mldsa-versions='));
+  assert.ok(selector, 'the matrix exports mldsa-versions');
+  const match = selector.match(/jq -c '(.+)' <<< "\$NODES"/);
+  assert.ok(match, 'the output uses a jq selector over NODES');
+  return match[1];
+}
+
+function selectMldsaVersions(nodes) {
+  return JSON.parse(execFileSync('jq', ['-c', mldsaVersionsFilter()], {
+    input: JSON.stringify(nodes), encoding: 'utf8',
+  }));
+}
+
 const LISTS = ['versions', 'beta-versions', 'stable-versions', 'smoke-versions', 'mldsa-versions'];
 const hasJq = spawnSync('jq', ['--version']).status === 0;
+
+test('the workflow ML-DSA filter selects only the newest compatible version', { skip: hasJq ? false : 'needs jq' }, () => {
+  assert.deepEqual(selectMldsaVersions([
+    { version: 'v1.36.3' },
+    { version: 'v1.37.0' },
+    { version: 'v1.38.0-alpha.0' },
+    { version: 'v1.39.0' },
+  ]), ['v1.39.0']);
+});
+
+test('the workflow ML-DSA filter returns an empty list without a compatible version', { skip: hasJq ? false : 'needs jq' }, () => {
+  assert.deepEqual(selectMldsaVersions([
+    { version: 'v1.36.3' },
+    { version: 'v1.37.0' },
+  ]), []);
+});
 
 test('the label matches what a reduced run really runs', { skip: hasJq ? false : 'needs jq' }, async () => {
   const full = exportMatrix('full');
