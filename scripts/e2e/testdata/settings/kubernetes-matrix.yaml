@@ -10,7 +10,8 @@ jobs:
             [
               {"version": "v1.34.1", "image": "kindest/node:v1.34.1@sha256:aaaa", "mutatingAdmissionPolicy": "v1beta1"},
               {"version": "v1.35.2", "image": "kindest/node:v1.35.2@sha256:bbbb", "mutatingAdmissionPolicy": "v1beta1"},
-              {"version": "v1.36.3", "image": "kindest/node:v1.36.3@sha256:cccc", "mutatingAdmissionPolicy": "v1"}
+              {"version": "v1.36.3", "image": "kindest/node:v1.36.3@sha256:cccc", "mutatingAdmissionPolicy": "v1"},
+              {"version": "v1.37.0", "image": "kindest/node:v1.37.0@sha256:dddd", "mutatingAdmissionPolicy": "v1"}
             ]
         run: |
           {
