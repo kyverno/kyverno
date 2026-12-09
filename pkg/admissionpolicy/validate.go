@@ -321,8 +321,8 @@ func processVAPWithoutClient(policy *admissionregistrationv1.ValidatingAdmission
 				continue
 			}
 		}
+		var matchedParams runtime.Object
 		if binding.Spec.ParamRef != nil {
-			var matchedParams runtime.Object
 			paramList := &unstructured.UnstructuredList{}
 			for _, param := range params {
 				unstructuredMap, _ := runtime.DefaultUnstructuredConverter.ToUnstructured(param)
@@ -341,7 +341,7 @@ func processVAPWithoutClient(policy *admissionregistrationv1.ValidatingAdmission
 				matchedParams = paramList
 			}
 
-			if matchedParams == nil && policy.Spec.ParamKind != nil {
+			if matchedParams == nil && policy.Spec.ParamKind != nil && binding.Spec.ParamRef.Namespace != "" {
 				ruleResp := parameterNotFoundResponse(policy.Name, engineapi.Validation, binding.Spec.ParamRef, policy.Spec.FailurePolicy).WithVAPBinding(&bindings[i])
 				er.PolicyResponse.Add(engineapi.ExecutionStats{}, *ruleResp)
 				if ruleResp.Status() == engineapi.RuleStatusError {
@@ -349,20 +349,15 @@ func processVAPWithoutClient(policy *admissionregistrationv1.ValidatingAdmission
 				}
 				continue
 			}
+		}
+		bindingResponse, err := validateResource(policy, &bindings[i], resource, matchedParams, namespace, a)
+		if err != nil {
+			vapLogger.Error(err, "failed to validate resource for validatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
+			continue
+		}
 
-			engineResponse, err := validateResource(policy, &bindings[i], resource, matchedParams, namespace, a)
-			if err != nil {
-				vapLogger.Error(err, "failed to validate resource with params for validatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
-				continue
-			}
-			er = engineResponse
-		} else {
-			engineResponse, err := validateResource(policy, &bindings[i], resource, nil, namespace, a)
-			if err != nil {
-				vapLogger.Error(err, "failed to validate resource for validatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
-				continue
-			}
-			er = engineResponse
+		for _, rule := range bindingResponse.PolicyResponse.Rules {
+			er.PolicyResponse.Add(rule.Stats(), rule)
 		}
 	}
 	return er, nil

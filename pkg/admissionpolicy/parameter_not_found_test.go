@@ -122,6 +122,12 @@ func TestOfflineParameterNotFound(t *testing.T) {
 }
 
 func TestOfflineParameterNotFoundAcrossBindings(t *testing.T) {
+	const (
+		pass      = engineapi.RuleStatusPass
+		skip      = engineapi.RuleStatusSkip
+		fail      = engineapi.RuleStatusFail
+		ruleError = engineapi.RuleStatusError
+	)
 	resource := unstructured.Unstructured{Object: map[string]interface{}{
 		"apiVersion": "apps/v1", "kind": "Deployment",
 		"metadata": map[string]interface{}{"name": "workload", "namespace": "default"},
@@ -138,13 +144,17 @@ func TestOfflineParameterNotFoundAcrossBindings(t *testing.T) {
 		name           string
 		action         admissionregistrationv1.ParameterNotFoundActionType
 		failurePolicy  admissionregistrationv1.FailurePolicyType
-		wantValidation engineapi.RuleStatus
-		wantMutation   engineapi.RuleStatus
+		matchingFirst  bool
+		wantValidation []engineapi.RuleStatus
+		wantMutation   []engineapi.RuleStatus
 		wantReplicas   int64
 	}{
-		{"allow_continues", admissionregistrationv1.AllowAction, admissionregistrationv1.Fail, engineapi.RuleStatusFail, engineapi.RuleStatusPass, 5},
-		{"deny_ignore_continues", admissionregistrationv1.DenyAction, admissionregistrationv1.Ignore, engineapi.RuleStatusFail, engineapi.RuleStatusPass, 5},
-		{"deny_fail_stops", admissionregistrationv1.DenyAction, admissionregistrationv1.Fail, engineapi.RuleStatusError, engineapi.RuleStatusError, 10},
+		{"allow_then_match", admissionregistrationv1.AllowAction, admissionregistrationv1.Fail, false, []engineapi.RuleStatus{pass, fail}, []engineapi.RuleStatus{pass, pass}, 5},
+		{"match_then_allow", admissionregistrationv1.AllowAction, admissionregistrationv1.Fail, true, []engineapi.RuleStatus{fail, pass}, []engineapi.RuleStatus{pass, pass}, 5},
+		{"deny_ignore_then_match", admissionregistrationv1.DenyAction, admissionregistrationv1.Ignore, false, []engineapi.RuleStatus{skip, fail}, []engineapi.RuleStatus{skip, pass}, 5},
+		{"match_then_deny_ignore", admissionregistrationv1.DenyAction, admissionregistrationv1.Ignore, true, []engineapi.RuleStatus{fail, skip}, []engineapi.RuleStatus{pass, skip}, 5},
+		{"deny_fail_before_match", admissionregistrationv1.DenyAction, admissionregistrationv1.Fail, false, []engineapi.RuleStatus{ruleError}, []engineapi.RuleStatus{ruleError}, 10},
+		{"deny_fail_after_match", admissionregistrationv1.DenyAction, admissionregistrationv1.Fail, true, []engineapi.RuleStatus{fail, ruleError}, []engineapi.RuleStatus{pass, ruleError}, 10},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			missingRef := &admissionregistrationv1.ParamRef{
@@ -176,12 +186,21 @@ func TestOfflineParameterNotFoundAcrossBindings(t *testing.T) {
 				matching.Name = "matching"
 				matching.Spec.ParamRef = matchingRef
 
-				data := engineapi.NewValidatingAdmissionPolicyData(policy, missing, matching)
+				bindings := []admissionregistrationv1.ValidatingAdmissionPolicyBinding{missing, matching}
+				if tc.matchingFirst {
+					bindings[0], bindings[1] = bindings[1], bindings[0]
+				}
+				data := engineapi.NewValidatingAdmissionPolicyData(policy, bindings...)
 				data.AddParam(param.DeepCopy())
 				response, err := Validate(data, *resource.DeepCopy(), resource.GroupVersionKind(), gvr, nil, nil, nil, true)
 				require.NoError(t, err)
-				require.Len(t, response.PolicyResponse.Rules, 1)
-				require.Equal(t, tc.wantValidation, response.PolicyResponse.Rules[0].Status())
+				rules := response.PolicyResponse.Rules
+				require.Len(t, rules, len(tc.wantValidation))
+				for i, rule := range rules {
+					require.Equal(t, tc.wantValidation[i], rule.Status())
+					require.NotNil(t, rule.ValidatingAdmissionPolicyBinding())
+					require.Equal(t, bindings[i].Name, rule.ValidatingAdmissionPolicyBinding().Name)
+				}
 			})
 
 			t.Run("mutation", func(t *testing.T) {
@@ -206,12 +225,21 @@ func TestOfflineParameterNotFoundAcrossBindings(t *testing.T) {
 				matching.Name = "matching"
 				matching.Spec.ParamRef = convertParamRefToBeta(matchingRef)
 
-				data := engineapi.NewMutatingAdmissionPolicyData(policy, missing, matching)
+				bindings := []admissionregistrationv1beta1.MutatingAdmissionPolicyBinding{missing, matching}
+				if tc.matchingFirst {
+					bindings[0], bindings[1] = bindings[1], bindings[0]
+				}
+				data := engineapi.NewMutatingAdmissionPolicyData(policy, bindings...)
 				data.AddParam(param.DeepCopy())
 				response, err := Mutate(data, *resource.DeepCopy(), resource.GroupVersionKind(), gvr, nil, nil, nil, true, false)
 				require.NoError(t, err)
-				require.Len(t, response.PolicyResponse.Rules, 1)
-				require.Equal(t, tc.wantMutation, response.PolicyResponse.Rules[0].Status())
+				rules := response.PolicyResponse.Rules
+				require.Len(t, rules, len(tc.wantMutation))
+				for i, rule := range rules {
+					require.Equal(t, tc.wantMutation[i], rule.Status())
+					require.NotNil(t, rule.MutatingAdmissionPolicyBinding())
+					require.Equal(t, bindings[i].Name, rule.MutatingAdmissionPolicyBinding().Name)
+				}
 				replicas, found, err := unstructured.NestedInt64(response.PatchedResource.Object, "spec", "replicas")
 				require.NoError(t, err)
 				require.True(t, found)
