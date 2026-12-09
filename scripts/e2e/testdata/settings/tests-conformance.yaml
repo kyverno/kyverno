@@ -69,7 +69,10 @@ jobs:
   mldsa-certs:
     strategy:
       matrix:
-        k8s-version: ${{ fromJSON(needs.kubernetes-matrix.outputs.mldsa-versions) }}
+        # Exercise a workflow that pins a suite to an explicit compatible
+        # Kubernetes version. The real workflow derives this list from the
+        # matrix so it can wait until a compatible node image is available.
+        k8s-version: [v1.38.0]
     steps:
       - uses: ./.github/actions/tests/conformance/run
         with:
