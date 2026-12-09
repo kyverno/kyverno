@@ -96,7 +96,10 @@ else
 fi
 
 if [[ "$(jq 'length' <<< "$tested")" == 0 ]]; then
-  fail "no Kubernetes v1.38+ node image is available for '$suite'; ML-DSA conformance runs when the Kubernetes matrix includes a compatible API server"
+  if [[ "$suite" == "tls-certificates/mldsa65-self-signed" ]]; then
+    fail "no Kubernetes v1.38+ node image is available for '$suite'; ML-DSA conformance runs when the Kubernetes matrix includes a compatible API server"
+  fi
+  fail "no Kubernetes versions are available for '$suite'"
 fi
 
 if [ -z "$k8s" ]; then
