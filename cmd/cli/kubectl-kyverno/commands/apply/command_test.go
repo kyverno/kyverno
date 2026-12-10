@@ -1140,6 +1140,9 @@ spec:
 }
 
 func Test_Apply_ImageVerificationPolicies(t *testing.T) {
+	// Isolate the credential lookups from the developer's Docker configuration so a
+	// configured credsStore/credHelpers whose helper is not on PATH does not fail the test.
+	t.Setenv("DOCKER_CONFIG", t.TempDir())
 	testcases := []*TestCase{
 		{
 			config: ApplyCommandConfig{

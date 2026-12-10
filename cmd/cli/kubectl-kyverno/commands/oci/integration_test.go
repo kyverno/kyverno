@@ -333,6 +333,9 @@ func TestMovedTagKeepsPinnedContent(t *testing.T) {
 // achievable halves instead: pull.ToTempDir extracts a pinned reference's tree, and apply accepts
 // an "oci://" policy source pinned to a digest.
 func TestApplyAcceptsDigestPinnedOCIReference(t *testing.T) {
+	// Isolate the credential lookups from the developer's Docker configuration so a
+	// configured credsStore/credHelpers whose helper is not on PATH does not fail the test.
+	t.Setenv("DOCKER_CONFIG", t.TempDir())
 	host := ocitest.NewRegistry(t)
 	ref := host + "/bundles/apply-oci:v1"
 	digest := ocitest.PushTree(t, ref, map[string]string{"policy.yaml": integrationVP}, nil)
