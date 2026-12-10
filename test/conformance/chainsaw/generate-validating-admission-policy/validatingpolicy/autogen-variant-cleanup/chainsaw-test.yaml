@@ -58,3 +58,13 @@ spec:
         file: vap-defaults.yaml
     - error:
         file: binding-defaults.yaml
+  - name: add a custom controller to the generated policy
+    try:
+    - patch:
+        file: patch-custom-controller.yaml
+    - assert:
+        file: policy-assert-skipped.yaml
+    - error:
+        file: vap-base.yaml
+    - error:
+        file: binding-base.yaml

@@ -41,6 +41,8 @@ type generatedVAP struct {
 	bindingName string
 	policy      engineapi.GenericPolicy
 	exceptions  []engineapi.GenericException
+	// base is true for vpol-<name>, which may adopt an object with no owner; variants may not
+	base bool
 }
 
 // vapName returns the name of the base ValidatingAdmissionPolicy generated for a policy.
@@ -113,14 +115,17 @@ func desiredVAPs(vpol *policiesv1beta1.ValidatingPolicy, failurePolicy admission
 
 	// Build from copies carrying the effective failure policy. The informer-cached policy must
 	// not be mutated, and an unset field would be defaulted by the API server to Fail.
+	// The spec is deep copied: the builder shares MatchConstraints slices with the policy it is
+	// given, and keepServerDefaults writes into them.
 	base := *vpol
-	base.Spec = vpol.Spec
+	base.Spec = *vpol.Spec.DeepCopy()
 	base.Spec.FailurePolicy = &failurePolicy
 	set = append(set, generatedVAP{
 		name:        vapName(vpol.GetName()),
 		bindingName: constructBindingName(vapName(vpol.GetName())),
 		policy:      engineapi.NewValidatingPolicy(&base),
 		exceptions:  toGenericExceptions(celexceptions),
+		base:        true,
 	})
 
 	pointers := make([]*policiesv1beta1.PolicyException, 0, len(celexceptions))
@@ -165,8 +170,8 @@ func desiredVAPs(vpol *policiesv1beta1.ValidatingPolicy, failurePolicy admission
 // foreignOwner returns the name of the ValidatingPolicy that owns obj when it is not policyName.
 // Such an object belongs to a differently named policy whose generated name collides with a name
 // this policy wants (policy "x" with autogen group "defaults" and policy "x-defaults" both produce
-// "vpol-x-defaults"). It must never be updated or deleted. An object with no owner, or owned by
-// the same policy name under an older UID, is not foreign and is adopted.
+// "vpol-x-defaults"). It must never be updated or deleted. nameConflict decides whether an object
+// that is not foreign may be adopted.
 func foreignOwner(obj metav1.Object, policyName string) (string, bool) {
 	for _, ref := range obj.GetOwnerReferences() {
 		if ref.Kind == validatingPolicyKind && ref.Name != policyName {
@@ -176,18 +181,44 @@ func foreignOwner(obj metav1.Object, policyName string) (string, bool) {
 	return "", false
 }
 
-// findConflict returns a description of the first object in the set that is owned by a differently
-// named ValidatingPolicy, or "" when there is none.
+// ownedByPolicyName reports whether obj has a ValidatingPolicy owner named policyName, under any UID.
+func ownedByPolicyName(obj metav1.Object, policyName string) bool {
+	for _, ref := range obj.GetOwnerReferences() {
+		if ref.Kind == validatingPolicyKind && ref.Name == policyName {
+			return true
+		}
+	}
+	return false
+}
+
+// nameConflict returns why an existing object at a name this policy wants must not be updated or
+// deleted by it, or "" when it may be. An object owned by a differently named ValidatingPolicy never
+// may. The base object may also be one with no owner, as before autogen variants existed. Variants
+// are always generated with an owner reference, so a variant must be owned by a ValidatingPolicy
+// with this name, possibly under an older UID: an unrelated object that has a variant's name is
+// neither taken over nor deleted.
+func nameConflict(kind string, obj metav1.Object, policyName string, base bool) string {
+	if owner, foreign := foreignOwner(obj, policyName); foreign {
+		return conflictMessage(kind, obj.GetName(), owner)
+	}
+	if !base && !ownedByPolicyName(obj, policyName) {
+		return fmt.Sprintf("name conflict: %s %q is not owned by ValidatingPolicy %q", kind, obj.GetName(), policyName)
+	}
+	return ""
+}
+
+// findConflict returns a description of the first object in the set that this policy must not take
+// over, or "" when there is none.
 func (c *controller) findConflict(policyName string, set []generatedVAP) string {
 	for _, entry := range set {
 		if vap, err := c.getValidatingAdmissionPolicy(entry.name); err == nil {
-			if owner, foreign := foreignOwner(vap, policyName); foreign {
-				return conflictMessage("ValidatingAdmissionPolicy", entry.name, owner)
+			if msg := nameConflict("ValidatingAdmissionPolicy", vap, policyName, entry.base); msg != "" {
+				return msg
 			}
 		}
 		if binding, err := c.getValidatingAdmissionPolicyBinding(entry.bindingName); err == nil {
-			if owner, foreign := foreignOwner(binding, policyName); foreign {
-				return conflictMessage("ValidatingAdmissionPolicyBinding", entry.bindingName, owner)
+			if msg := nameConflict("ValidatingAdmissionPolicyBinding", binding, policyName, entry.base); msg != "" {
+				return msg
 			}
 		}
 	}
@@ -245,8 +276,8 @@ func (c *controller) applyVAP(ctx context.Context, policy engineapi.GenericPolic
 	return nil
 }
 
-// nameConflictError reports that a name this policy wants is held by an object owned by a
-// differently named ValidatingPolicy.
+// nameConflictError reports that a name this policy wants is held by an object it must not take
+// over (see nameConflict).
 type nameConflictError struct{ msg string }
 
 func (e *nameConflictError) Error() string { return e.msg }
@@ -262,8 +293,8 @@ func conflictMessage(kind, name, owner string) string {
 func (c *controller) writeVAP(ctx context.Context, observed *admissionregistrationv1.ValidatingAdmissionPolicy, entry generatedVAP) error {
 	client := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies()
 	build := func(o *admissionregistrationv1.ValidatingAdmissionPolicy) error {
-		if owner, foreign := foreignOwner(o, entry.policy.GetName()); foreign {
-			return &nameConflictError{conflictMessage("ValidatingAdmissionPolicy", entry.name, owner)}
+		if msg := nameConflict("ValidatingAdmissionPolicy", o, entry.policy.GetName(), entry.base); msg != "" {
+			return &nameConflictError{msg}
 		}
 		observed := o.Spec.MatchConstraints.DeepCopy()
 		if err := admissionpolicy.BuildValidatingAdmissionPolicy(c.discoveryClient, o, entry.policy, entry.exceptions); err != nil {
@@ -317,8 +348,8 @@ func keepServerDefaults(desired, observed *admissionregistrationv1.MatchResource
 func (c *controller) writeBinding(ctx context.Context, observed *admissionregistrationv1.ValidatingAdmissionPolicyBinding, policy engineapi.GenericPolicy, entry generatedVAP) error {
 	client := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings()
 	build := func(o *admissionregistrationv1.ValidatingAdmissionPolicyBinding) error {
-		if owner, foreign := foreignOwner(o, policy.GetName()); foreign {
-			return &nameConflictError{conflictMessage("ValidatingAdmissionPolicyBinding", entry.bindingName, owner)}
+		if msg := nameConflict("ValidatingAdmissionPolicyBinding", o, policy.GetName(), entry.base); msg != "" {
+			return &nameConflictError{msg}
 		}
 		observed := o.Spec.MatchResources.DeepCopy()
 		if err := admissionpolicy.BuildValidatingAdmissionPolicyBinding(o, policy, entry.name); err != nil {
@@ -393,24 +424,10 @@ func (c *controller) createBinding(ctx context.Context, policy engineapi.Generic
 	return live, nil
 }
 
-// deletableByName reports whether the by-name cleanup of a policy may delete obj. Objects owned by a
-// differently named ValidatingPolicy never are. The base object is deleted even with no owner, as
-// before autogen variants existed. Variants are always generated with an owner reference, so a
-// variant is only deleted when it is owned by a ValidatingPolicy with this name, possibly under an
-// older UID, and an unrelated object that happens to have a variant's name is left alone.
+// deletableByName reports whether the by-name cleanup of a policy may delete obj. It applies the
+// same rule as generation, so cleanup only deletes objects that generation would take over.
 func deletableByName(obj metav1.Object, policyName string, base bool) bool {
-	if _, foreign := foreignOwner(obj, policyName); foreign {
-		return false
-	}
-	if base {
-		return true
-	}
-	for _, ref := range obj.GetOwnerReferences() {
-		if ref.Kind == validatingPolicyKind && ref.Name == policyName {
-			return true
-		}
-	}
-	return false
+	return nameConflict("", obj, policyName, base) == ""
 }
 
 // deleteVAPSetByName deletes, by name, the base ValidatingAdmissionPolicy and binding of a policy

@@ -77,8 +77,9 @@ after the native admission policy and binding were created.
 For a `ValidatingPolicy`, the generated output is a set, not a pair: `vpol-<name>` plus one
 `vpol-<name>-<group>` policy and binding per pod-controller autogen rewrite group (`defaults`, `cronjobs`), built
 from the same `vpolautogen.Autogen` output and `RewriteExceptions` the engine evaluates. `status.generated=true`
-means every member exists, because it removes the policy from Kyverno's own webhook, engine, and background scans.
-The set is gated, applied, and garbage collected as a unit (`vap_set.go`):
+means every member existed when it was written, because it removes the policy from Kyverno's own webhook, engine,
+and background scans. When the set of a generated policy grows (a controller is added), it stays true until the
+new member is created. The set is gated, applied, and garbage collected as a unit (`vap_set.go`):
 
 - Extraction-mode autogen cannot be expressed natively, so a policy with a custom or explicit controller name, an
   unresolvable controller name, or an aliased `object` read generates nothing, including the base, and the reason
@@ -88,8 +89,14 @@ The set is gated, applied, and garbage collected as a unit (`vap_set.go`):
   apply error.
 - When a generated policy becomes ungeneratable, write `generated=false` before deleting the set. The skip path
   also deletes the base and each group variant by name, so objects left by an earlier incarnation of the policy
-  (same name, older owner UID) are removed too. A variant is only deleted by name when a `ValidatingPolicy` with
-  that name owns it, so an unrelated object with a variant's name is kept.
+  (same name, older owner UID) are removed too.
+- `nameConflict` decides which existing objects a policy may update or delete. A variant is always generated with an
+  owner reference, so a variant name held by an object that no `ValidatingPolicy` with this name owns (including an
+  unowned one) is a name conflict: it is neither taken over nor deleted. The base `vpol-<name>` may still adopt or
+  delete an unowned object, as before variants existed.
+- The base and the variants are built from deep copies of the spec (the variants from `Autogen` output), because the
+  builder shares `MatchConstraints` slices with the policy and `keepServerDefaults` writes into them. A shallow copy
+  would write into the informer-cached policy.
 - Stale variants are found by owner UID, not by name or label. Objects owned by a `ValidatingPolicy` with a
   different name are foreign (`vpol-x-defaults` can belong to policy `x` or to policy `x-defaults`): they are never
   updated or deleted, and a collision blocks generation until it clears. The check runs twice: in the

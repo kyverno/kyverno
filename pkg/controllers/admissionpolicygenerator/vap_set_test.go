@@ -710,6 +710,22 @@ func TestHandleVAPGeneration_NameCollisions(t *testing.T) {
 		assert.Equal(t, []string{"vpol-other-binding"}, bindingNames(t, kubeClient))
 	})
 
+	t.Run("an unowned object with a variant name blocks generation and is not taken over", func(t *testing.T) {
+		vpol := fanoutVpol([]string{"deployments", "cronjobs"})
+		name := variantVAPName(fanoutName, "defaults")
+		vap := &admissionregistrationv1.ValidatingAdmissionPolicy{ObjectMeta: metav1.ObjectMeta{Name: name, UID: "unowned-vap"}}
+		c, kubeClient, _ := newVAPTestController(t, vpol, vap)
+
+		err := generate(c, vpol)
+		require.Error(t, err, "the conflict is returned so the delayed requeue keeps polling")
+		assert.Contains(t, err.Error(), fmt.Sprintf(`name conflict: ValidatingAdmissionPolicy %q is not owned by ValidatingPolicy %q`, name, fanoutName))
+		assert.Equal(t, []string{name}, vapNames(t, kubeClient), "nothing is created")
+		got, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(context.Background(), name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Empty(t, got.OwnerReferences, "the unowned object is not adopted")
+		assert.False(t, policyStatus(t, c, fanoutName).Generated)
+	})
+
 	t.Run("an unowned object with a variant name is not deleted when generation is off", func(t *testing.T) {
 		vpol := fanoutVpol([]string{})
 		*vpol.Spec.AutogenConfiguration.ValidatingAdmissionPolicy.Enabled = false
@@ -879,8 +895,11 @@ func TestHandleVAPGeneration_ServerDefaultedFieldsAreNotRewritten(t *testing.T) 
 		return out
 	}
 	kube.ClearActions()
-	require.NoError(t, generate(c, cachedAs(vpol, true)))
+	cached := cachedAs(vpol, true)
+	snapshot := cached.DeepCopy()
+	require.NoError(t, generate(c, cached))
 	assert.Empty(t, updates(), "defaulted fields alone must not cause a write")
+	assert.Equal(t, snapshot.Spec, cached.Spec, "the informer-cached policy must not be written to")
 
 	// a value that is not the server default is drift and is corrected
 	vap, err := policies.Get(ctx, "vpol-"+fanoutName+"-defaults", metav1.GetOptions{})
