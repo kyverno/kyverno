@@ -123,6 +123,17 @@ func Test_ValidateScopeReachNamespaces(t *testing.T) {
 		polex: polex("a", "ValidatingPolicy", "b"),
 		opts:  all,
 	}, {
+		name: "mixed namespaced and cluster-scoped refs reject the foreign entry",
+		polex: func() *policiesv1beta1.PolicyException {
+			p := polex("a", nvpol, "a", "b")
+			p.Spec.PolicyRefs = append(p.Spec.PolicyRefs, policiesv1beta1.PolicyRef{Name: "vpol-2", Kind: "ValidatingPolicy"})
+			return p
+		}(),
+		opts: all,
+		want: []string{
+			`spec.namespaces[1]: Invalid value: "b": exceptionNamespace is "*": a namespaced policy only accepts exceptions from its own namespace, so this entry must equal the exception namespace "a"`,
+		},
+	}, {
 		name:  "concrete namespace is unchanged",
 		polex: polex("central", nvpol, "b"),
 		opts:  ValidationOptions{Enabled: true, Namespace: "central"},
