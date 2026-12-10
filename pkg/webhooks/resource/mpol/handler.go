@@ -27,6 +27,7 @@ import (
 	webhookutils "github.com/kyverno/kyverno/pkg/webhooks/utils"
 	admissionv1 "k8s.io/api/admission/v1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	admissionregistrationv1alpha1 "k8s.io/api/admissionregistration/v1alpha1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
@@ -109,7 +110,7 @@ func (h *handler) mutate(ctx context.Context, logger logr.Logger, admissionReque
 				mpols = h.filterBackgroundPolicies(logger, mpols)
 			}
 			for _, p := range mpols {
-				logger.V(4).Info("creating a UR for mpol", "name", p)
+				logger.V(4).Info("creating a UR for mpol", "policy", p)
 				if err := h.urGenerator.Apply(ctx, kyvernov2.UpdateRequestSpec{
 					Type:   kyvernov2.CELMutate,
 					Policy: p,
@@ -136,7 +137,61 @@ func (h *handler) mutate(ctx context.Context, logger logr.Logger, admissionReque
 		logger.Error(err, "mutation failures")
 		return admissionutils.Response(admissionRequest.UID, err)
 	}
+	// Log based on the per-policy results, not len(resp.Patch): policies that change the
+	// resource and are then reverted by a later policy still applied their mutations, but
+	// leave the aggregate patch empty.
+	// Resource identity (gvk, namespace, name, operation, uid, user, roles) is already on
+	// logger from the admission handler chain, matching the mutate-rule log at the default
+	// v=2 level.
+	logAppliedMutations(logger, response)
 	return resp
+}
+
+// logAppliedMutations records a v=2 event when a MutatingPolicy applies a
+// patch during admission. The message and policy/rules keys match the
+// ClusterPolicy mutate log so the two can be filtered the same way.
+func logAppliedMutations(logger logr.Logger, response mpolengine.EngineResponse) {
+	for _, policy := range response.Policies {
+		if policy.Policy == nil || !policy.Patched || len(policy.ChangedMutations) == 0 || !policyApplied(policy.Rules) {
+			continue
+		}
+		logger.V(2).Info(
+			"mutation rules from policy applied successfully",
+			"policy", mpolengine.PolicyKey(policy.Policy),
+			"rules", mutationRuleNames(policy),
+		)
+	}
+}
+
+func policyApplied(rules []engineapi.RuleResponse) bool {
+	for _, rule := range rules {
+		if rule.Status() == engineapi.RuleStatusPass && rule.Name() != "exception" {
+			return true
+		}
+	}
+	return false
+}
+
+func mutationRuleNames(policy mpolengine.MutatingPolicyResponse) []string {
+	spec := policy.Policy.GetSpec()
+	if spec == nil {
+		return nil
+	}
+	names := make([]string, 0, len(policy.ChangedMutations))
+	for _, i := range policy.ChangedMutations {
+		if i < 0 || i >= len(spec.Mutations) {
+			continue
+		}
+		switch spec.Mutations[i].PatchType {
+		case admissionregistrationv1alpha1.PatchTypeJSONPatch:
+			names = append(names, fmt.Sprintf("mutations[%d] (jsonPatch)", i))
+		case admissionregistrationv1alpha1.PatchTypeApplyConfiguration:
+			names = append(names, fmt.Sprintf("mutations[%d] (applyConfiguration)", i))
+		default:
+			names = append(names, fmt.Sprintf("mutations[%d]", i))
+		}
+	}
+	return names
 }
 
 // logDecisionTraces writes the decision trace of every policy that has one to the log. A policy
@@ -260,7 +315,7 @@ func (h *handler) admissionResponse(request celengine.EngineRequest, response mp
 		return admissionutils.Response(request.Request.UID, err), err
 	}
 
-	if response.PatchedResource != nil {
+	if response.Resource != nil && response.PatchedResource != nil {
 		patches := jsonutils.JoinPatches(patch.ConvertPatches(response.GetPatches()...)...)
 		return admissionutils.MutationResponse(request.Request.UID, patches, warnings...), nil
 	}

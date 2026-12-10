@@ -24,6 +24,7 @@ import (
 	"gomodules.xyz/jsonpatch/v2"
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	schema "k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apiserver/pkg/admission"
@@ -64,6 +65,12 @@ type MutatingPolicyResponse struct {
 	Policy          policiesv1beta1.MutatingPolicyLike
 	Rules           []engineapi.RuleResponse
 	PatchedResource *unstructured.Unstructured
+	// Patched reports whether this policy changed the resource relative to the
+	// preceding state in the evaluation chain.
+	Patched bool
+	// ChangedMutations holds the indexes (into the policy's spec.mutations) of the
+	// mutations that actually changed the resource during this evaluation.
+	ChangedMutations []int
 	// Trace explains how this policy reached its result. It is nil unless the policy was
 	// compiled with tracing on, so callers must nil-check it. Mirrors vpol's
 	// ValidatingPolicyResponse.Trace (pkg/cel/engine/response.go).
@@ -122,13 +129,15 @@ func (e *engineImpl) Evaluate(ctx context.Context, attr admission.Attributes, re
 		return celcompiler.BuildNormalizedRequestMap(&request)
 	})
 
+	prev := object
 	for _, mpol := range mpols {
 		if predicate != nil && !predicate(mpol.Policy) {
 			continue
 		}
 		r, patched := e.handlePolicy(ctx, mpol, attr, request, namespace, requestMapFn, true, nil)
-		response.Policies = append(response.Policies, r)
 		if patched != nil {
+			r.Patched = resourceChanged(prev, patched)
+			prev = patched
 			response.PatchedResource = patched
 			// Update attr to use the patched resource for the next policy evaluation
 			attr = admission.NewAttributesRecord(
@@ -145,6 +154,7 @@ func (e *engineImpl) Evaluate(ctx context.Context, attr admission.Attributes, re
 				attr.GetUserInfo(),
 			)
 		}
+		response.Policies = append(response.Policies, r)
 	}
 	annotateTraces(response.Policies, response.Resource)
 	return response, nil
@@ -163,8 +173,10 @@ func (e *engineImpl) Handle(ctx context.Context, request engine.EngineRequest, p
 			if predicate != nil && !predicate(mpol.Policy) {
 				continue
 			}
+			prev := response.PatchedResource
 			result, patched := e.handlePolicy(ctx, mpol, nil, request.Request, nil, nil, false, response.PatchedResource)
 			if patched != nil {
+				result.Patched = resourceChanged(prev, patched)
 				response.PatchedResource = patched
 			}
 			for _, rule := range result.Rules {
@@ -225,13 +237,15 @@ func (e *engineImpl) Handle(ctx context.Context, request engine.EngineRequest, p
 		return celcompiler.BuildNormalizedRequestMap(&request.Request)
 	})
 
+	prev := response.Resource
 	for _, mpol := range mpols {
 		if predicate != nil && !predicate(mpol.Policy) {
 			continue
 		}
 		ruleResponse, patchedResource := e.handlePolicy(ctx, mpol, attr, request.Request, namespace, requestMapFn, false, nil)
-		response.Policies = append(response.Policies, ruleResponse)
 		if patchedResource != nil {
+			ruleResponse.Patched = resourceChanged(prev, patchedResource)
+			prev = patchedResource
 			response.PatchedResource = patchedResource
 			// Update attr to use the patched resource for the next policy evaluation
 			attr = admission.NewAttributesRecord(
@@ -248,9 +262,23 @@ func (e *engineImpl) Handle(ctx context.Context, request engine.EngineRequest, p
 				attr.GetUserInfo(),
 			)
 		}
+		response.Policies = append(response.Policies, ruleResponse)
 	}
 	annotateTraces(response.Policies, response.Resource)
 	return response, nil
+}
+
+func resourceChanged(prev, next *unstructured.Unstructured) bool {
+	if next == nil {
+		return false
+	}
+	if prev == nil {
+		return true
+	}
+	if prev == next {
+		return false
+	}
+	return !apiequality.Semantic.DeepEqual(prev.Object, next.Object)
 }
 
 // annotateTraces fills in the policy and resource header of every trace. handlePolicy cannot do
@@ -427,6 +455,7 @@ func (e *engineImpl) handlePolicy(ctx context.Context, mpol Policy, attr admissi
 	} else {
 		// Surface evaluated audit annotations as report result properties on successful evaluation.
 		ruleResponse.Rules = append(ruleResponse.Rules, engineapi.RulePass("", engineapi.Mutation, "success", result.AuditAnnotations).WithStats(engineapi.NewExecutionStats(startTime, time.Now())))
+		ruleResponse.ChangedMutations = result.ChangedMutations
 		if tracing && result.Trace != nil {
 			result.Trace.Scope = scope
 			ruleResponse.Trace = result.Trace
