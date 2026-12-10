@@ -126,6 +126,8 @@ type controller struct {
 	reconcileLock   sync.Mutex
 	lock            sync.RWMutex
 	dynamicWatchers map[schema.GroupVersionResource]*watcher
+	// kinds to watch whose first list or watch failed, retried through restartQueue
+	pendingWatchers map[schema.GroupVersionResource]schema.GroupVersionKind
 	eventHandlers   []EventHandler
 }
 
@@ -263,7 +265,11 @@ func (c *controller) processRestarts(ctx context.Context) {
 func (c *controller) restartWatcher(ctx context.Context, gvr schema.GroupVersionResource) error {
 	c.lock.RLock()
 	old, ok := c.dynamicWatchers[gvr]
+	gvk, pending := c.pendingWatchers[gvr]
 	c.lock.RUnlock()
+	if !ok && pending {
+		return c.startPendingWatcher(ctx, gvr, gvk)
+	}
 	// the item is keyed by gvr only: the watcher that expired may have been removed and the
 	// gvr watched again since, a healthy watcher must not be restarted
 	if !ok || !old.expired.Load() {
@@ -302,6 +308,32 @@ func (c *controller) restartWatcher(ctx context.Context, gvr schema.GroupVersion
 		}
 	}
 	c.dynamicWatchers[gvr] = w
+	return nil
+}
+
+// startPendingWatcher retries a kind whose first list or watch failed when it was added,
+// so it gets watched without waiting for an unrelated policy change.
+func (c *controller) startPendingWatcher(ctx context.Context, gvr schema.GroupVersionResource, gvk schema.GroupVersionKind) error {
+	logger := logger.WithValues("gvr", gvr, "gvk", gvk)
+	opened, err := c.openWatcher(ctx, logger, gvr)
+	if err != nil {
+		return err
+	}
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	if pendingGVK, ok := c.pendingWatchers[gvr]; !ok || pendingGVK != gvk || c.dynamicWatchers[gvr] != nil {
+		// no longer wanted, or watched meanwhile
+		opened.first.Stop()
+		return nil
+	}
+	w, err := c.startWatcher(ctx, logger, gvr, gvk, opened)
+	if err != nil {
+		return err
+	}
+	delete(c.pendingWatchers, gvr)
+	c.dynamicWatchers[gvr] = w
+	// a watcher that dies soon after starting backs off from the shortest delay
+	c.restartQueue.Forget(gvr)
 	return nil
 }
 
@@ -455,6 +487,8 @@ func (c *controller) watchResources(ctx context.Context, logger logr.Logger, gvr
 			if ctx.Err() != nil {
 				return
 			}
+			// callers hold the lock from watchResources until w is published, so a watch
+			// that stops right away still finds w here once they release it
 			c.lock.RLock()
 			defer c.lock.RUnlock()
 			if c.dynamicWatchers[gvr] != w {
@@ -700,14 +734,17 @@ func (c *controller) updateDynamicWatchers(ctx context.Context) error {
 	}
 	c.lock.RUnlock()
 	opened := map[schema.GroupVersionResource]*openedWatch{}
+	failed := map[schema.GroupVersionResource]schema.GroupVersionKind{}
 	for gvk, gvr := range missing {
 		if opened[gvr] != nil {
 			continue
 		}
 		logger := logger.WithValues("gvr", gvr, "gvk", gvk)
 		if o, err := c.openWatcher(ctx, logger, gvr); err != nil {
-			logger.Error(err, "failed to start watcher")
+			logger.Error(err, "failed to start watcher, will retry")
+			failed[gvr] = gvk
 		} else {
+			delete(failed, gvr)
 			opened[gvr] = o
 		}
 	}
@@ -723,7 +760,8 @@ func (c *controller) updateDynamicWatchers(ctx context.Context) error {
 		} else if o := opened[gvr]; o != nil {
 			delete(opened, gvr)
 			if w, err := c.startWatcher(ctx, logger, gvr, gvk, o); err != nil {
-				logger.Error(err, "failed to start watcher")
+				logger.Error(err, "failed to start watcher, will retry")
+				failed[gvr] = gvk
 			} else {
 				dynamicWatchers[gvr] = w
 			}
@@ -731,6 +769,12 @@ func (c *controller) updateDynamicWatchers(ctx context.Context) error {
 	}
 	for _, o := range opened {
 		o.first.Stop()
+	}
+	// a kind that failed now is retried with backoff, as this reconcile is not run again
+	// until a policy changes; kinds no longer wanted drop out of the pending set
+	c.pendingWatchers = failed
+	for gvr := range failed {
+		c.restartQueue.AddRateLimited(gvr)
 	}
 	oldDynamicWatcher := c.dynamicWatchers
 	c.dynamicWatchers = dynamicWatchers
