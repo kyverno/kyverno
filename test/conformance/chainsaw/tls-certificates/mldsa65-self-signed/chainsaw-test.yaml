@@ -19,7 +19,7 @@ spec:
             cert="$(kubectl get secret "$secret" -n kyverno -o jsonpath='{.data.tls\.crt}' | base64 -d)"
             # Inspect the DER SubjectPublicKeyInfo algorithm OID directly. This
             # works on runner OpenSSL versions that cannot parse ML-DSA certs.
-            cert_der_hex="$(printf '%s' "$cert" | base64 -d | od -An -v -tx1 | tr -d ' \n')"
+            cert_der_hex="$(printf '%s\n' "$cert" | sed '/^-----/d' | tr -d '\n' | base64 -d | od -An -v -tx1 | tr -d ' \n')"
             if [[ "$cert_der_hex" != *0609608648016503040312* ]]; then
               echo "$description must use ML-DSA-65 (OID 2.16.840.1.101.3.4.3.18)"
               exit 1
