@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -97,6 +98,27 @@ func TestFakeContextProvider_AddImageData(t *testing.T) {
 	got, err = cp.GetImageData("missing:latest", nil)
 	assert.Error(t, err)
 	assert.Nil(t, got)
+}
+
+func TestFakeContextProvider_ToGVR(t *testing.T) {
+	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Version: "v1"}})
+	mapper.Add(schema.GroupVersionKind{Version: "v1", Kind: "Pod"}, meta.RESTScopeNamespace)
+
+	cp := NewFakeContextProvider()
+	cp.SetRESTMapper(mapper)
+
+	gvr, err := cp.ToGVR("v1", "Pod")
+	assert.NoError(t, err)
+	assert.Equal(t, "pods", gvr.Resource)
+	assert.Equal(t, "v1", gvr.Version)
+}
+
+func TestFakeContextProvider_ToGVR_NoRESTMapper(t *testing.T) {
+	cp := NewFakeContextProvider()
+	gvr, err := cp.ToGVR("v1", "Pod")
+	assert.Error(t, err)
+	assert.Nil(t, gvr)
+	assert.Contains(t, err.Error(), "resource.ToGVR")
 }
 
 func TestFakeContextProvider_PostResource(t *testing.T) {

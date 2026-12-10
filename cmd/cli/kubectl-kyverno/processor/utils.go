@@ -59,6 +59,7 @@ func NewContextProvider(dclient dclient.Interface, restMapper meta.RESTMapper, f
 	}
 
 	fakeContextProvider := libs.NewFakeContextProvider()
+	fakeContextProvider.SetRESTMapper(restMapper)
 	if contextPath != "" {
 		ctx, err := clicontext.Load(f, contextPath)
 		if err != nil {
