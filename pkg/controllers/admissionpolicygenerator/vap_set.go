@@ -393,28 +393,37 @@ func (c *controller) createBinding(ctx context.Context, policy engineapi.Generic
 	return live, nil
 }
 
-// deleteBaseVAPByName deletes the base ValidatingAdmissionPolicy and binding of a policy by name,
-// including objects with no owner or an older owner UID, which generation adopts. Objects owned by
-// a differently named ValidatingPolicy are left alone. Deletes carry the cached object's UID as a
-// precondition, so an object replaced after the owner check is not deleted.
-func (c *controller) deleteBaseVAPByName(ctx context.Context, policyName string) error {
-	name := vapName(policyName)
-	if vap, err := c.getValidatingAdmissionPolicy(name); err == nil {
-		if _, foreign := foreignOwner(vap, policyName); !foreign {
-			if err := deleteWithUID(ctx, vap, func(ctx context.Context, name string, opts metav1.DeleteOptions) error {
-				return c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies().Delete(ctx, name, opts)
-			}); err != nil {
-				return err
+// deleteVAPSetByName deletes, by name, the base ValidatingAdmissionPolicy and binding of a policy
+// and those of every translatable autogen group, including objects with no owner or an older owner
+// UID left by an earlier incarnation of the policy, which generation adopts. Objects owned by a
+// differently named ValidatingPolicy are left alone. Deletes carry the cached object's UID as a
+// precondition, so an object replaced after the owner check is not deleted. VAPs are deleted
+// before bindings.
+func (c *controller) deleteVAPSetByName(ctx context.Context, policyName string) error {
+	names := []string{vapName(policyName)}
+	for _, group := range slices.Sorted(maps.Keys(autogen.ReplacementsMap)) {
+		names = append(names, variantVAPName(policyName, group))
+	}
+	for _, name := range names {
+		if vap, err := c.getValidatingAdmissionPolicy(name); err == nil {
+			if _, foreign := foreignOwner(vap, policyName); !foreign {
+				if err := deleteWithUID(ctx, vap, func(ctx context.Context, name string, opts metav1.DeleteOptions) error {
+					return c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies().Delete(ctx, name, opts)
+				}); err != nil {
+					return err
+				}
 			}
 		}
 	}
-	bindingName := constructBindingName(name)
-	if binding, err := c.getValidatingAdmissionPolicyBinding(bindingName); err == nil {
-		if _, foreign := foreignOwner(binding, policyName); !foreign {
-			if err := deleteWithUID(ctx, binding, func(ctx context.Context, name string, opts metav1.DeleteOptions) error {
-				return c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, name, opts)
-			}); err != nil {
-				return err
+	for _, name := range names {
+		bindingName := constructBindingName(name)
+		if binding, err := c.getValidatingAdmissionPolicyBinding(bindingName); err == nil {
+			if _, foreign := foreignOwner(binding, policyName); !foreign {
+				if err := deleteWithUID(ctx, binding, func(ctx context.Context, name string, opts metav1.DeleteOptions) error {
+					return c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, name, opts)
+				}); err != nil {
+					return err
+				}
 			}
 		}
 	}

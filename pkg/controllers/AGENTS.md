@@ -86,7 +86,9 @@ The set is gated, applied, and garbage collected as a unit (`vap_set.go`):
 - An API error while applying writes `generated=false` and returns the error. An `AlreadyExists` on create, or a
   resource-version conflict on update, retries once against the live object; only a second failure is treated as an
   apply error.
-- When a generated policy becomes ungeneratable, write `generated=false` before deleting the set.
+- When a generated policy becomes ungeneratable, write `generated=false` before deleting the set. The skip path
+  also deletes the base and each group variant by name, so objects left by an earlier incarnation of the policy
+  (same name, older owner UID) are removed too.
 - Stale variants are found by owner UID, not by name or label. Objects owned by a `ValidatingPolicy` with a
   different name are foreign (`vpol-x-defaults` can belong to policy `x` or to policy `x-defaults`): they are never
   updated or deleted, and a collision blocks generation until it clears. The check runs twice: in the

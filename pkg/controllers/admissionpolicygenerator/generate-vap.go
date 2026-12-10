@@ -146,9 +146,9 @@ func (c *controller) skipVAPGeneration(ctx context.Context, policy engineapi.Gen
 	if err := c.updatePolicyStatus(ctx, policy, false, reason); err != nil {
 		return err
 	}
-	// delete the base objects by name, which also removes objects left by an earlier incarnation
-	// of the policy, then everything else owned by this policy, such as autogen variants
-	if err := c.deleteBaseVAPByName(ctx, pol.GetName()); err != nil {
+	// delete the base and variant objects by name, which also removes objects left by an earlier
+	// incarnation of the policy, then everything else owned by this policy
+	if err := c.deleteVAPSetByName(ctx, pol.GetName()); err != nil {
 		return err
 	}
 	if err := c.deleteGeneratedVAPs(ctx, pol.GetUID(), nil); err != nil {

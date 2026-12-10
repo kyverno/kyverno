@@ -692,6 +692,26 @@ func TestHandleVAPGeneration_NameCollisions(t *testing.T) {
 		require.Len(t, gotBinding.OwnerReferences, 1)
 		assert.True(t, policyStatus(t, c, fanoutName).Generated)
 	})
+
+	t.Run("variants of an earlier incarnation are deleted when generation is off", func(t *testing.T) {
+		vpol := fanoutVpol([]string{})
+		*vpol.Spec.AutogenConfiguration.ValidatingAdmissionPolicy.Enabled = false
+		old := []metav1.OwnerReference{{Kind: "ValidatingPolicy", Name: fanoutName, UID: "previous-uid"}}
+		var objects []runtime.Object
+		for _, group := range []string{"cronjobs", "defaults"} {
+			name := variantVAPName(fanoutName, group)
+			objects = append(objects,
+				&admissionregistrationv1.ValidatingAdmissionPolicy{ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(name), OwnerReferences: old}},
+				&admissionregistrationv1.ValidatingAdmissionPolicyBinding{ObjectMeta: metav1.ObjectMeta{Name: constructBindingName(name), UID: types.UID(constructBindingName(name)), OwnerReferences: old}},
+			)
+		}
+		c, kubeClient, _ := newVAPTestController(t, vpol, objects...)
+
+		require.NoError(t, generate(c, vpol))
+
+		assert.Empty(t, vapNames(t, kubeClient))
+		assert.Empty(t, bindingNames(t, kubeClient))
+	})
 }
 
 // TestHandleVAPGeneration_NameLength checks that a name over the API limit is a skip, not an
