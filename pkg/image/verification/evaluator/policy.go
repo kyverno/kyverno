@@ -33,6 +33,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apiserver/pkg/admission"
 	"k8s.io/apiserver/pkg/cel/lazy"
 )
@@ -276,11 +277,7 @@ func (c *compiledPolicy) EvaluateWithActivation(ctx context.Context, imgCtx imag
 	}
 	if isK8s {
 		data[engine.VariablesKey] = vars
-		// The activation overrides the Lib's cel.Globals binding, so confine here too
-		// or a namespaced policy would reach the raw context at evaluation time.
-		data[engine.GlobalContextKey] = globalcontext.Context{ContextInterface: engine.ConfineGlobalContext(context, c.namespace)}
-		// binds the image and resource keys to a view of the context scoped to this evaluation
-		libs.BindRequestContext(ctx, context, data)
+		c.bindContext(ctx, context, data)
 	}
 
 	var gvr *metav1.GroupVersionResource
@@ -422,6 +419,15 @@ func (c *compiledPolicy) EvaluateWithActivation(ctx context.Context, imgCtx imag
 	return &EvaluationResult{Result: true, AuditAnnotations: auditAnnotations, MatchedImages: imgList, Trace: decision()}, nil
 }
 
+// bindContext binds the libraries that read the cluster to this request.
+func (c *compiledPolicy) bindContext(ctx context.Context, libctx libs.Context, data map[string]any) {
+	// The activation overrides the Lib's cel.Globals binding, so confine here too
+	// or a namespaced policy would reach the raw context at evaluation time.
+	data[engine.GlobalContextKey] = globalcontext.Context{ContextInterface: engine.ConfineGlobalContext(libctx, c.namespace)}
+	// binds the image and resource keys to a view of the context scoped to this evaluation
+	libs.BindRequestContext(ctx, libctx, data)
+}
+
 func (c *compiledPolicy) checkDigests(imgList []string) (*EvaluationResult, error) {
 	if !c.verifyDigest {
 		return nil, nil
@@ -551,9 +557,9 @@ func (c *compiledPolicy) MutateDigestWithActivation(
 		}
 	}
 
-	// images are extracted from the well-known image fields directly (rather than through
-	// the policy's CEL image extractors) because we need the JSON pointer to the image
-	// reference within the resource in order to build a patch
+	// images in the well-known image fields are read directly, which gives the JSON pointer
+	// needed to patch them. The policy's own image extractors only return values, so the
+	// fields they read are located afterwards.
 	imagesByCategory, err := apiutils.ExtractImagesFromResource(resource, cfg)
 	if err != nil {
 		return nil, err
@@ -561,6 +567,26 @@ func (c *compiledPolicy) MutateDigestWithActivation(
 
 	var patches []jsonpatch.JsonPatchOperation
 	var errs []error
+	// handled holds the fields that already have a patch or a resolution error
+	handled := sets.New[string]()
+	pin := func(pointer, image string) {
+		handled.Insert(pointer)
+		data, err := imgCtx.Get(ctx, image, imageverify.WithRequestContext(ctx, c.authOpts), c.nameOpts)
+		if err != nil {
+			// Record the failure and carry on: an image that cannot be resolved must not
+			// cost the images that can their digest. ClusterPolicy pins each image
+			// independently for the same reason, appending a RuleError for the one it
+			// could not resolve while keeping the patches for the rest
+			// (pkg/engine/internal/imageverifier.go).
+			errs = append(errs, fmt.Errorf("failed to resolve digest for image %s: %w", image, err))
+			return
+		}
+		patches = append(patches, jsonpatch.JsonPatchOperation{
+			Operation: "replace",
+			Path:      pointer,
+			Value:     image + "@" + data.Digest,
+		})
+	}
 	for _, infos := range imagesByCategory {
 		for _, info := range infos {
 			if info.Digest != "" {
@@ -573,21 +599,16 @@ func (c *compiledPolicy) MutateDigestWithActivation(
 			} else if !apply {
 				continue
 			}
-			data, err := imgCtx.Get(ctx, image, imageverify.WithRequestContext(ctx, c.authOpts), c.nameOpts)
-			if err != nil {
-				// Record the failure and carry on: an image that cannot be resolved must not
-				// cost the images that can their digest. ClusterPolicy pins each image
-				// independently for the same reason, appending a RuleError for the one it
-				// could not resolve while keeping the patches for the rest
-				// (pkg/engine/internal/imageverifier.go).
-				errs = append(errs, fmt.Errorf("failed to resolve digest for image %s: %w", image, err))
-				continue
-			}
-			patches = append(patches, jsonpatch.JsonPatchOperation{
-				Operation: "replace",
-				Path:      info.Pointer,
-				Value:     image + "@" + data.Digest,
-			})
+			pin(info.Pointer, image)
+		}
+	}
+	// the profile without a resource type holds only the policy's own extractors
+	if custom := c.imageExtractors.ForResource(nil); len(custom) != 0 {
+		if isK8s(request) {
+			c.bindContext(ctx, libctx, data)
+		}
+		if err := c.pinExtractedImages(ctx, data, custom, resource, handled, pin); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	return patches, multierr.Combine(errs...)
