@@ -61,8 +61,9 @@ func ApplyMutatingCEL(data []byte, config string) []byte {
 // pointers moved under the template at evaluation time, so computed pointers
 // and escaped string literals are mapped by their value. /spec and /metadata
 // move, the way an ApplyConfiguration places its whole value under the
-// template, except /metadata/name and /metadata/namespace, which identify the
-// workload as they do for the selector rewrite. A pointer already under
+// template, and so does the root pointer "", which addresses the pod as a whole.
+// /metadata/name and /metadata/namespace identify the workload as they do for
+// the selector rewrite, so they stay. A pointer already under
 // /spec/template or /spec/jobTemplate is left as written, like an already
 // rewritten selector. Object constructor type names are left as written too: a
 // JSONPatch value is not nested under the template, so its type paths do not
@@ -79,7 +80,7 @@ func ApplyMutatingJSONPatchCEL(data []byte, config string) []byte {
 		under := func(root string) string {
 			return "(" + pointer + " == " + strconv.Quote(root) + " || " + pointer + ".startsWith(" + strconv.Quote(root+"/") + "))"
 		}
-		moved := under("/spec") + " && !" + under("/spec/template") + " && !" + under("/spec/jobTemplate") +
+		moved := pointer + " == \"\" || " + under("/spec") + " && !" + under("/spec/template") + " && !" + under("/spec/jobTemplate") +
 			" || " + under("/metadata") + " && !" + under("/metadata/name") + " && !" + under("/metadata/namespace")
 		return "(" + moved + " ? " + prefix + " + " + pointer + " : " + pointer + ")"
 	}
