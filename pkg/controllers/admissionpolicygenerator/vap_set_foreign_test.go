@@ -168,17 +168,21 @@ func TestHandleVAPGeneration_StaleListerConflict(t *testing.T) {
 	for i := range vaps.Items {
 		vaps.Items[i].Spec.Validations = nil
 		// the live object differs too, so the retry has something to write
+		vaps.Items[i].ResourceVersion = "live"
 		_, err := kube.AdmissionregistrationV1().ValidatingAdmissionPolicies().Update(context.Background(), &vaps.Items[i], metav1.UpdateOptions{})
 		require.NoError(t, err)
-		require.NoError(t, stale.Add(&vaps.Items[i]))
+		cached := vaps.Items[i].DeepCopy()
+		cached.ResourceVersion = "stale"
+		require.NoError(t, stale.Add(cached))
 	}
 	c.vapLister = admissionregistrationv1listers.NewValidatingAdmissionPolicyLister(stale)
 	updates := map[string]int{}
+	// only an update carrying the cached resource version is rejected, so the retry must use the live object
 	kube.PrependReactor("update", "validatingadmissionpolicies", func(action clienttesting.Action) (bool, runtime.Object, error) {
-		name := action.(clienttesting.UpdateAction).GetObject().(metav1.Object).GetName()
-		updates[name]++
-		if name == "vpol-"+fanoutName+"-defaults" && updates[name] == 1 {
-			return true, nil, apierrors.NewConflict(schema.GroupResource{Group: "admissionregistration.k8s.io", Resource: "validatingadmissionpolicies"}, name, nil)
+		obj := action.(clienttesting.UpdateAction).GetObject().(metav1.Object)
+		updates[obj.GetName()]++
+		if obj.GetResourceVersion() == "stale" {
+			return true, nil, apierrors.NewConflict(schema.GroupResource{Group: "admissionregistration.k8s.io", Resource: "validatingadmissionpolicies"}, obj.GetName(), nil)
 		}
 		return false, nil, nil
 	})
@@ -186,7 +190,12 @@ func TestHandleVAPGeneration_StaleListerConflict(t *testing.T) {
 
 	require.NoError(t, generate(c, cachedAs(vpol, true)))
 
-	assert.Equal(t, 2, updates["vpol-"+fanoutName+"-defaults"], "the conflicting update is retried once against the live object")
+	for _, name := range allVAPNames() {
+		assert.Equal(t, 2, updates[name], "the conflicting update of %s is retried once against the live object", name)
+		got, err := kube.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(context.Background(), name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.NotEmpty(t, got.Spec.Validations, "the retry stores the desired spec of %s", name)
+	}
 	for _, update := range statusUpdates(kyvernoClient.Actions()) {
 		got := update.(clienttesting.UpdateAction).GetObject().(*policiesv1beta1.ValidatingPolicy)
 		assert.True(t, got.Status.Generated, "a stale cache must not flip the status")
@@ -204,17 +213,21 @@ func TestHandleVAPGeneration_StaleListerConflictBinding(t *testing.T) {
 	for i := range bindings.Items {
 		bindings.Items[i].Spec.ValidationActions = nil
 		// the live object differs too, so the retry has something to write
+		bindings.Items[i].ResourceVersion = "live"
 		_, err := kube.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Update(context.Background(), &bindings.Items[i], metav1.UpdateOptions{})
 		require.NoError(t, err)
-		require.NoError(t, stale.Add(&bindings.Items[i]))
+		cached := bindings.Items[i].DeepCopy()
+		cached.ResourceVersion = "stale"
+		require.NoError(t, stale.Add(cached))
 	}
 	c.vapbindingLister = admissionregistrationv1listers.NewValidatingAdmissionPolicyBindingLister(stale)
 	updates := map[string]int{}
+	// only an update carrying the cached resource version is rejected, so the retry must use the live object
 	kube.PrependReactor("update", "validatingadmissionpolicybindings", func(action clienttesting.Action) (bool, runtime.Object, error) {
-		name := action.(clienttesting.UpdateAction).GetObject().(metav1.Object).GetName()
-		updates[name]++
-		if name == "vpol-"+fanoutName+"-defaults-binding" && updates[name] == 1 {
-			return true, nil, apierrors.NewConflict(schema.GroupResource{Group: "admissionregistration.k8s.io", Resource: "validatingadmissionpolicybindings"}, name, nil)
+		obj := action.(clienttesting.UpdateAction).GetObject().(metav1.Object)
+		updates[obj.GetName()]++
+		if obj.GetResourceVersion() == "stale" {
+			return true, nil, apierrors.NewConflict(schema.GroupResource{Group: "admissionregistration.k8s.io", Resource: "validatingadmissionpolicybindings"}, obj.GetName(), nil)
 		}
 		return false, nil, nil
 	})
@@ -222,7 +235,13 @@ func TestHandleVAPGeneration_StaleListerConflictBinding(t *testing.T) {
 
 	require.NoError(t, generate(c, cachedAs(vpol, true)))
 
-	assert.Equal(t, 2, updates["vpol-"+fanoutName+"-defaults-binding"], "the conflicting update is retried once against the live object")
+	for _, name := range allVAPNames() {
+		binding := constructBindingName(name)
+		assert.Equal(t, 2, updates[binding], "the conflicting update of %s is retried once against the live object", binding)
+		got, err := kube.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(context.Background(), binding, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.NotEmpty(t, got.Spec.ValidationActions, "the retry stores the desired spec of %s", binding)
+	}
 	for _, update := range statusUpdates(kyvernoClient.Actions()) {
 		got := update.(clienttesting.UpdateAction).GetObject().(*policiesv1beta1.ValidatingPolicy)
 		assert.True(t, got.Status.Generated, "a stale cache must not flip the status")

@@ -16,13 +16,29 @@ spec:
     try:
     - assert:
         file: vap-set.yaml
-    # give the API server time to start evaluating the new bindings
-    - sleep:
-        duration: 10s
+  # a binding can exist shortly before the API server evaluates it
+  - name: wait for the defaults variant to deny deployments
+    use:
+      template: ../../../_step-templates/wait-admission-denied.yaml
+      with:
+        bindings:
+        - name: file
+          value: bad-deployment.yaml
+        - name: message
+          value: ValidatingAdmissionPolicy 'vpol-autogen-enforce-defaults' with binding 'vpol-autogen-enforce-defaults-binding' denied request
+  - name: wait for the cronjobs variant to deny cronjobs
+    use:
+      template: ../../../_step-templates/wait-admission-denied.yaml
+      with:
+        bindings:
+        - name: file
+          value: bad-cronjob.yaml
+        - name: message
+          value: ValidatingAdmissionPolicy 'vpol-autogen-enforce-cronjobs' with binding 'vpol-autogen-enforce-cronjobs-binding' denied request
   - name: deployments are denied by the defaults variant
     try:
     - script:
-        content: kubectl apply -f bad-deployment.yaml
+        content: kubectl apply -f bad-deployment.yaml --dry-run=server
         check:
           ($error != null): true
           (contains($stderr, 'ValidatingAdmissionPolicy ''vpol-autogen-enforce-defaults'' with binding ''vpol-autogen-enforce-defaults-binding'' denied request')): true
@@ -31,7 +47,7 @@ spec:
   - name: cronjobs are denied by the cronjobs variant
     try:
     - script:
-        content: kubectl apply -f bad-cronjob.yaml
+        content: kubectl apply -f bad-cronjob.yaml --dry-run=server
         check:
           ($error != null): true
           (contains($stderr, 'ValidatingAdmissionPolicy ''vpol-autogen-enforce-cronjobs'' with binding ''vpol-autogen-enforce-cronjobs-binding'' denied request')): true

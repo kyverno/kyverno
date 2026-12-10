@@ -535,7 +535,8 @@ func TestHandleVAPGeneration_CollectionFailure(t *testing.T) {
 func TestHandleVAPGeneration_SkipWritesStatusBeforeDeleting(t *testing.T) {
 	vpol := fanoutVpol([]string{"deployments", "cronjobs"})
 	c, kubeClient, _ := generatedController(t, vpol)
-	kubeClient.PrependReactor("delete", "validatingadmissionpolicybindings", func(clienttesting.Action) (bool, runtime.Object, error) {
+	// the first delete fails, so the status must already be written when it is attempted
+	kubeClient.PrependReactor("delete", "validatingadmissionpolicies", func(clienttesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("delete exploded")
 	})
 
@@ -555,7 +556,8 @@ func TestHandleVAPGeneration_SkipWritesStatusBeforeDeleting(t *testing.T) {
 func TestHandleVAPGeneration_SkipWritesStatusBeforeDeletingWhenCacheLags(t *testing.T) {
 	vpol := fanoutVpol([]string{"deployments", "cronjobs"})
 	c, kubeClient, _ := generatedController(t, vpol)
-	kubeClient.PrependReactor("delete", "validatingadmissionpolicybindings", func(clienttesting.Action) (bool, runtime.Object, error) {
+	// the first delete fails, so the status must already be written when it is attempted
+	kubeClient.PrependReactor("delete", "validatingadmissionpolicies", func(clienttesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("delete exploded")
 	})
 
@@ -574,6 +576,19 @@ func TestHandleVAPGeneration_SkipWritesStatusBeforeDeletingWhenCacheLags(t *test
 func TestHandleVAPGeneration_SkipDeletesBaseWithUIDPrecondition(t *testing.T) {
 	vpol := fanoutVpol([]string{"deployments", "cronjobs"})
 	c, kubeClient, _ := generatedController(t, vpol)
+	ctx := context.Background()
+	// give the base objects distinct UIDs, so the test can tell which UID each delete carries
+	baseVAP, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, vapName(fanoutName), metav1.GetOptions{})
+	require.NoError(t, err)
+	baseVAP.UID = "base-vap-uid"
+	_, err = kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().Update(ctx, baseVAP, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	baseBinding, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, constructBindingName(vapName(fanoutName)), metav1.GetOptions{})
+	require.NoError(t, err)
+	baseBinding.UID = "base-binding-uid"
+	_, err = kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Update(ctx, baseBinding, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	refreshListers(t, c, kubeClient)
 	kubeClient.ClearActions()
 
 	changed := cachedAs(vpol, true)
@@ -581,6 +596,7 @@ func TestHandleVAPGeneration_SkipDeletesBaseWithUIDPrecondition(t *testing.T) {
 	require.NoError(t, generate(c, changed))
 
 	base := map[string]bool{vapName(fanoutName): false, constructBindingName(vapName(fanoutName)): false}
+	wantUID := map[string]types.UID{vapName(fanoutName): "base-vap-uid", constructBindingName(vapName(fanoutName)): "base-binding-uid"}
 	for _, action := range kubeClient.Actions() {
 		del, ok := action.(clienttesting.DeleteAction)
 		if !ok {
@@ -593,6 +609,7 @@ func TestHandleVAPGeneration_SkipDeletesBaseWithUIDPrecondition(t *testing.T) {
 		opts := del.GetDeleteOptions()
 		require.NotNil(t, opts.Preconditions, "delete of %s must carry a precondition", del.GetName())
 		require.NotNil(t, opts.Preconditions.UID, "delete of %s must carry a UID precondition", del.GetName())
+		assert.Equal(t, wantUID[del.GetName()], *opts.Preconditions.UID, "delete of %s must carry the cached object's UID", del.GetName())
 	}
 	for name, deleted := range base {
 		assert.True(t, deleted, "%s should have been deleted", name)
