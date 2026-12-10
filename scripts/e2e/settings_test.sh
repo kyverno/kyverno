@@ -20,8 +20,23 @@ fixture() {
 }
 
 fixture_mldsa_matrix() {
-  E2E_WORKFLOW="$fixtures/tests-conformance-mldsa-matrix.yaml" E2E_ACTION="$fixtures/action.yaml" \
-    E2E_MATRIX="$fixtures/kubernetes-matrix-$1.yaml" "$settings" tls-certificates/mldsa65-self-signed "${2:-}" "${3:-}"
+  local matrix nodes stdout_file stderr_file status
+  matrix="$(mktemp)"
+  stdout_file="$(mktemp)"
+  stderr_file="$(mktemp)"
+  nodes="$(yq -r '.nodes' "$fixtures/kubernetes-matrix-$1.yaml")"
+  cp "$here/../../.github/workflows/kubernetes-matrix.yaml" "$matrix"
+  MATRIX_NODES="$nodes" yq -i '.jobs.matrix.steps[0].env.NODES = strenv(MATRIX_NODES)' "$matrix"
+  if E2E_WORKFLOW="$fixtures/tests-conformance-mldsa-matrix.yaml" E2E_ACTION="$fixtures/action.yaml" \
+    E2E_MATRIX="$matrix" "$settings" tls-certificates/mldsa65-self-signed "${2:-}" "${3:-}" >"$stdout_file" 2>"$stderr_file"; then
+    status=0
+  else
+    status=$?
+  fi
+  cat "$stdout_file"
+  cat "$stderr_file" >&2
+  rm -f "$matrix" "$stdout_file" "$stderr_file"
+  return "$status"
 }
 
 # expect <description> <expected> <actual>

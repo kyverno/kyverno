@@ -1195,9 +1195,8 @@ jobs:
           GOBIN="$kind_bin" go install sigs.k8s.io/kind@${{ needs.kubernetes-matrix.outputs.kind-version }}
           echo "$kind_bin" >> "$GITHUB_PATH"
           export PATH="$kind_bin:$PATH"
-          GOFLAGS=-buildvcs=false KUBE_GIT_VERSION=v1.38.0-alpha.0 kind build node-image \
-            --type=source "$GITHUB_WORKSPACE/kubernetes-src" \
-            --image kindest/node:v1.38.0-alpha.0
+          ./scripts/build-mldsa-kind-node.sh "$kind_bin/kind" "$GITHUB_WORKSPACE/kubernetes-src" \
+            kindest/node:v1.38.0-alpha.0
       - uses: ./.github/actions/tests/conformance/run
         with:
           k8s-version: ${{ matrix.k8s-version }}

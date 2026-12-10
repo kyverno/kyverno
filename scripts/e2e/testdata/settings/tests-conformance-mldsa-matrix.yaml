@@ -1,9 +1,12 @@
-# Minimal output-based matrix fixture. The standard local suite fixture below
-# separately exercises literal version pins.
+# Minimal job fixture for settings.sh. The production Kubernetes matrix is
+# supplied by settings_test.sh with synthetic node lists.
 jobs:
   kubernetes-matrix:
-    uses: ./.github/workflows/kubernetes-matrix.yaml
+    runs-on: ubuntu-latest
+    steps: []
   mldsa-certs:
+    needs: kubernetes-matrix
+    runs-on: ubuntu-latest
     strategy:
       matrix:
         k8s-version: ${{ fromJSON(needs.kubernetes-matrix.outputs.mldsa-versions) }}

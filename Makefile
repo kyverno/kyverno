@@ -933,8 +933,7 @@ kind-build-mldsa-node: ## Build the pinned Kubernetes 1.38 test node image for M
 	fi
 	@git -C "$(MLDSA_KUBERNETES_SOURCE)" fetch --depth 1 origin "$(MLDSA_KUBERNETES_COMMIT)"
 	@git -C "$(MLDSA_KUBERNETES_SOURCE)" checkout --detach FETCH_HEAD
-	@GOFLAGS=-buildvcs=false KUBE_GIT_VERSION=v1.38.0-alpha.0 "$(KIND)" build node-image --type=source \
-		"$(MLDSA_KUBERNETES_SOURCE)" --image "$(MLDSA_KIND_NODE_IMAGE)"
+	@./scripts/build-mldsa-kind-node.sh "$(KIND)" "$(MLDSA_KUBERNETES_SOURCE)" "$(MLDSA_KIND_NODE_IMAGE)"
 
 $(KUBECTL_EVICT):
 	@echo Install kubectl-evict... >&2
