@@ -1,0 +1,64 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: autogen-jsonpatch
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: autogen-jsonpatch-local
+---
+# a Pod patch to /metadata/labels is moved to the pod template of the workload
+apiVersion: policies.kyverno.io/v1beta1
+kind: MutatingPolicy
+metadata:
+  name: label-pod-template
+spec:
+  failurePolicy: Fail
+  autogen:
+    podControllers:
+      controllers:
+      - deployments
+      - cronjobs
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE"]
+      resources: ["pods"]
+  matchConditions:
+  - name: namespace
+    expression: object.metadata.namespace == 'autogen-jsonpatch'
+  mutations:
+  - patchType: JSONPatch
+    jsonPatch:
+      expression: >
+        [JSONPatch{op: "add", path: "/metadata/labels/checked", value: "true"}]
+---
+# object is bound locally, so the pod template rewrite cannot follow it and workloads are skipped
+apiVersion: policies.kyverno.io/v1beta1
+kind: MutatingPolicy
+metadata:
+  name: label-local-binding
+spec:
+  failurePolicy: Fail
+  autogen:
+    podControllers:
+      controllers:
+      - deployments
+      - cronjobs
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE"]
+      resources: ["pods"]
+  matchConditions:
+  - name: namespace
+    expression: object.metadata.namespace == 'autogen-jsonpatch-local'
+  mutations:
+  - patchType: JSONPatch
+    jsonPatch:
+      expression: >
+        [{"spec": {"image": "nginx"}}].map(object,
+          JSONPatch{op: "add", path: "/metadata/labels/checked", value: object.spec.image})

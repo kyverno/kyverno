@@ -201,6 +201,21 @@ func TestEvaluateAutogenJSONPatchMovesToPodTemplate(t *testing.T) {
 			assert.NotContains(t, template, "metadatax")
 		},
 	}, {
+		name:       "root pointer addresses the pod template",
+		expression: `[JSONPatch{op: "test", path: "", value: {"metadata": dyn({"labels": {"app": "pod"}}), "spec": dyn(object.spec)}}, JSONPatch{op: "add", path: "/metadata/labels/checked", value: "true"}]`,
+		check: func(t *testing.T, workload, template map[string]any) {
+			assert.Equal(t, map[string]any{"app": "pod", "checked": "true"}, nested(t, template, "metadata", "labels"))
+			assert.Equal(t, map[string]any{"app": "workload"}, nested(t, workload, "metadata", "labels"))
+		},
+	}, {
+		name:       "root pointer replaces the pod template",
+		expression: `[JSONPatch{op: "replace", path: "", value: {"metadata": dyn({"labels": {"app": "replaced"}}), "spec": dyn(object.spec)}}]`,
+		check: func(t *testing.T, workload, template map[string]any) {
+			assert.Equal(t, map[string]any{"app": "replaced"}, nested(t, template, "metadata", "labels"))
+			assert.Equal(t, map[string]any{"app": "workload"}, nested(t, workload, "metadata", "labels"))
+			assert.Contains(t, workload, "apiVersion")
+		},
+	}, {
 		name:       "no patches returned",
 		expression: `object.spec.containers.filter(c, c.name == "missing").map(c, JSONPatch{op: "add", path: "/metadata/labels/" + c.name, value: "true"})`,
 		check: func(t *testing.T, workload, template map[string]any) {
