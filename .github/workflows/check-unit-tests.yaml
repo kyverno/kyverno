@@ -50,6 +50,13 @@ jobs:
         gobuild-cache-include-run-id: 'true'
     - name: Unit test
       run: make test-unit
+    - name: Helm ML-DSA downgrade guard tests
+      env:
+        HELM_PLUGINS: ${{ runner.temp }}/helm-plugins
+      run: |
+        make "$PWD/.tools/helm"
+        "$PWD/.tools/helm" plugin install https://github.com/helm-unittest/helm-unittest --version v1.3.0
+        "$PWD/.tools/helm" unittest ./charts/kyverno --file tests/mldsa-ca-bundle-guard_test.yaml
     - name: Record final disk headroom
       if: always()
       run: |
