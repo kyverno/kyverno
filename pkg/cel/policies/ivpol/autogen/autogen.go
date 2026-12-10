@@ -24,31 +24,6 @@ func RewriteExceptions(exceptions []*policiesv1beta1.PolicyException, config str
 }
 
 func Autogen(policy policiesv1beta1.ImageValidatingPolicyLike) (map[string]policiesv1beta1.ImageValidatingPolicyAutogen, error) {
-	return autogenPolicy(policy, false)
-}
-
-// AutogenDigest returns, for a policy that reads object through an alias, the rewritten rules of
-// its built-in controllers. They are only good for digest pinning, which resolves images from the
-// workload itself and cannot run in extraction mode. Other policies have none.
-//
-// Pinning evaluates matchConditions against the workload, while validation evaluates them against
-// the synthesized Pod, and the two differ for more than aliases: object.kind, the name or the
-// variables are not the same on both. The rules therefore carry no matchConditions, so a workload
-// the policy validates is never left unpinned by one. The cost is that images may be pinned for a
-// workload that a condition would have excluded.
-func AutogenDigest(policy policiesv1beta1.ImageValidatingPolicyLike) (map[string]policiesv1beta1.ImageValidatingPolicyAutogen, error) {
-	if policy == nil || !Aliased(*policy.GetSpec()) {
-		return nil, nil
-	}
-	rules, err := autogenPolicy(policy, true)
-	delete(rules, ExtractionReplacementsRef)
-	for _, rule := range rules {
-		rule.Spec.MatchConditions = nil
-	}
-	return rules, err
-}
-
-func autogenPolicy(policy policiesv1beta1.ImageValidatingPolicyLike, rewrite bool) (map[string]policiesv1beta1.ImageValidatingPolicyAutogen, error) {
 	if policy == nil {
 		return nil, nil
 	}
@@ -66,24 +41,16 @@ func autogenPolicy(policy policiesv1beta1.ImageValidatingPolicyLike, rewrite boo
 			actualControllers = sets.New(pc.Controllers...)
 		}
 	}
-	if rewrite {
-		// an explicit "deployments.v1.apps" names a built-in controller, which pins digests too
-		return generate(*spec, actualControllers, false, autogen.ResolveMutatingConfig)
-	}
-	return generate(*spec, actualControllers, Aliased(*spec), autogen.ResolveConfig)
+	return autogenIvPols(*spec, actualControllers)
 }
 
 func autogenIvPols(spec policiesv1beta1.ImageValidatingPolicySpec, configs sets.Set[string]) (map[string]policiesv1beta1.ImageValidatingPolicyAutogen, error) {
-	return generate(spec, configs, Aliased(spec), autogen.ResolveConfig)
-}
-
-// generate builds the rule of each controller. The rewrite cannot follow an aliased object to the
-// pod template, so an aliased spec is evaluated in extraction mode against the workload's pod
-// template instead.
-func generate(spec policiesv1beta1.ImageValidatingPolicySpec, configs sets.Set[string], aliased bool, resolve func(string) *autogen.Config) (map[string]policiesv1beta1.ImageValidatingPolicyAutogen, error) {
+	// The rewrite cannot follow an aliased object to the pod template. Extraction mode evaluates
+	// the policy as written against the workload's pod template instead.
+	aliased := Aliased(spec)
 	mapping := map[string][]policiesv1beta1.Target{}
 	for config := range configs {
-		if config := resolve(config); config != nil {
+		if config := autogen.ResolveConfig(config); config != nil {
 			ref := config.ReplacementsRef
 			if aliased {
 				ref = ExtractionReplacementsRef

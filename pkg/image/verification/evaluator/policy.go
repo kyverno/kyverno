@@ -526,6 +526,10 @@ func (c *compiledPolicy) MutateDigestWithActivation(
 	if !matched {
 		return nil, nil
 	}
+	exceptionData, err := engine.ExceptionActivation(ctx, data)
+	if err != nil {
+		return nil, err
+	}
 	// skip mutation only for a full exemption (no Images / AllowedValues). Partial
 	// exceptions must not skip digest pinning for the whole resource — same rule as
 	// Evaluate, so validating and mutating paths stay aligned.
@@ -534,7 +538,7 @@ func (c *compiledPolicy) MutateDigestWithActivation(
 		if polex.IsExpired() {
 			continue
 		}
-		match, err := c.match(ctx, data, polex.MatchConditions, nil)
+		match, err := c.match(ctx, exceptionData, polex.MatchConditions, nil)
 		if err != nil {
 			return nil, err
 		}
