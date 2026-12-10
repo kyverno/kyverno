@@ -21,7 +21,7 @@ spec:
               | sed '/^-----/d' \
               | tr -d '\n' \
               | base64 -d \
-              | python3 scripts/check_cert_spki.py
+              | python3 ../../../../../scripts/check_cert_spki.py
             echo "$description uses an ML-DSA-65 public key"
           }
 
