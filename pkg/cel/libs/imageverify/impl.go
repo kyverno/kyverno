@@ -19,6 +19,7 @@ import (
 	"github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/cel/compiler"
 	"github.com/kyverno/kyverno/pkg/cel/matching"
+	"github.com/kyverno/kyverno/pkg/cel/trace"
 	"github.com/kyverno/kyverno/pkg/config"
 	imageverifycache "github.com/kyverno/kyverno/pkg/image/verification/cache"
 	imagecredentials "github.com/kyverno/kyverno/pkg/image/verification/credentials"
@@ -73,6 +74,10 @@ type IvFuncs struct {
 	// verified on a platform image rather than on the index itself, so it is
 	// never returned for a different platform.
 	platformImagePayload map[string]bool
+
+	// tracer records each verification call and the path it took for a decision
+	// trace. It is nil unless the policy was compiled for tracing.
+	tracer *verificationTracer
 }
 
 // cosignImageVerifier exists only so tests can swap in a fake verifier;
@@ -110,6 +115,7 @@ func NewRuntimeForPolicy(ctx context.Context, f *IvFuncs, imgCtx imagedataloader
 	newFuncs.verifiedAttestors = map[string][]v1beta1.Attestor{}
 	newFuncs.platformImagePayload = map[string]bool{}
 	newFuncs.diagnostics = &verificationDiagnostics{}
+	newFuncs.tracer = nil
 
 	return Runtime{functions: &newFuncs}
 }
@@ -220,6 +226,7 @@ func (f *IvFuncs) verifyImageSignatureCall(imageVal ref.Val, attestorsVal ref.Va
 		f.logger.V(4).Info("skipping image, no matchImageReferences match", "image", image)
 		return f.NativeToValue(0)
 	}
+	done := f.traceCall("verifyImageSignatures", image, "", arch, attestors)
 	var count int
 	if arch == "" {
 		count, err = f.verifySignatures(ctx, image, attestors, policyCall)
@@ -228,6 +235,7 @@ func (f *IvFuncs) verifyImageSignatureCall(imageVal ref.Val, attestorsVal ref.Va
 			return f.verifySignatures(ctx, ref, attestors, verifyMode{})
 		})
 	}
+	done(count, err)
 	if err != nil {
 		return types.NewErr("%s", err.Error())
 	}
@@ -242,6 +250,7 @@ func (f *IvFuncs) verifySignatures(ctx context.Context, image string, attestors 
 			f.logger.Error(err, "error occurred during image verify cache get", "image", image)
 		} else if found {
 			f.logger.V(4).Info("image signature verification cache hit", "image", image, "policy", f.policy.GetName())
+			f.traceStep(trace.VerificationStep{Path: trace.VerifyPathCache, Image: image, Result: trace.StepPass, Detail: "verified recently"})
 			if mode.record {
 				f.verifications.Record(image, true)
 			}
@@ -267,8 +276,9 @@ func (f *IvFuncs) verifySignatures(ctx context.Context, image string, attestors 
 		}
 		f.logger.V(4).Info("verifying image signature", "image", image, "attestor", attestor.Name, "type", attestorType(attestor))
 		err := f.verifySignature(ctx, img, attestor)
+		f.traceDigestStep(image, img, attestor.Name, err)
 		if err != nil && mode.indexFallback {
-			_, attempted, childErr := f.verifyIndexChildren(ctx, img, func(ctx context.Context, child *imagedataloader.ImageData) error {
+			_, attempted, childErr := f.verifyIndexChildren(ctx, img, attestor.Name, func(ctx context.Context, child *imagedataloader.ImageData) error {
 				return f.verifySignature(ctx, child, attestor)
 			})
 			if attempted {
@@ -349,6 +359,7 @@ func (f *IvFuncs) verifyAttestationCall(imageVal, attestationVal, attestorsVal r
 	// extractPayload() with an arch may verify that platform image later in the
 	// request, with the attestors the policy used here.
 	f.rememberAttestors(pendingKey(image, attestation), attestors)
+	done := f.traceCall("verifyAttestationSignatures", image, attestation, arch, attestors)
 	var count int
 	if arch == "" {
 		count, err = f.verifyAttestations(ctx, image, attestation, attestors, policyCall)
@@ -357,6 +368,7 @@ func (f *IvFuncs) verifyAttestationCall(imageVal, attestationVal, attestorsVal r
 			return f.verifyAttestations(ctx, ref, attestation, attestors, verifyMode{})
 		})
 	}
+	done(count, err)
 	if err != nil {
 		return types.NewErr("%s", err.Error())
 	}
@@ -396,6 +408,7 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 					f.pendingIntotoRestores[key] = payloads
 				}
 				f.logger.V(4).Info("image attestation verification cache hit", "image", image, "policy", f.policy.GetName())
+				f.traceStep(trace.VerificationStep{Path: trace.VerifyPathCache, Image: image, Result: trace.StepPass, Detail: "verified recently"})
 				if mode.record {
 					f.verifications.Record(image, true)
 				}
@@ -423,8 +436,9 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 		}
 		f.logger.V(4).Info("verifying attestation signature", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", attestorType(attestor))
 		verified, err := f.verifyAttestation(ctx, img, &attest, attestor)
+		f.traceDigestStep(image, img, attestor.Name, err)
 		if err != nil && mode.indexFallback {
-			children, attempted, childErr := f.verifyIndexChildren(ctx, img, func(ctx context.Context, child *imagedataloader.ImageData) error {
+			children, attempted, childErr := f.verifyIndexChildren(ctx, img, attestor.Name, func(ctx context.Context, child *imagedataloader.ImageData) error {
 				_, err := f.verifyAttestation(ctx, child, &attest, attestor)
 				return err
 			})
@@ -561,12 +575,14 @@ func (f *IvFuncs) payloadCall(imageVal, attestationVal ref.Val, arch string) ref
 	if err != nil {
 		return types.WrapErr(err)
 	}
+	done := f.traceCall("extractPayload", image, attestation, arch, nil)
 	var payload any
 	if arch == "" {
 		payload, err = f.payload(ctx, image, attestation)
 	} else {
 		payload, err = f.payloadForArch(ctx, image, attestation, arch)
 	}
+	done(0, err)
 	if err != nil {
 		return types.NewErr("%s", err.Error())
 	}
@@ -605,6 +621,9 @@ func (f *IvFuncs) payload(ctx context.Context, image, attestation string) (any, 
 	if err != nil {
 		return nil, fmt.Errorf("failed to get payload: %v", err)
 	}
+	if f.platformImagePayload[key] {
+		f.traceStep(trace.VerificationStep{Path: trace.VerifyPathPayload, Detail: "verified on the platform images; this is the first platform's payload, pass an arch to choose one"})
+	}
 	return payload, nil
 }
 
@@ -625,6 +644,19 @@ func (f *IvFuncs) get_image_data_string(image ref.Val) ref.Val {
 		}
 		return f.NativeToValue(data)
 	}
+}
+
+// traceDigestStep records the check of image by its own digest: an index or a single image.
+func (f *IvFuncs) traceDigestStep(image string, img *imagedataloader.ImageData, attestor string, err error) {
+	if !f.tracing() {
+		return
+	}
+	path := trace.VerifyPathImage
+	if img.ImageIndex != nil {
+		path = trace.VerifyPathIndex
+	}
+	result, detail := stepResult(err)
+	f.traceStep(trace.VerificationStep{Path: path, Image: image, Attestor: attestor, Result: result, Detail: detail})
 }
 
 func attestorType(attestor v1beta1.Attestor) string {
@@ -724,6 +756,7 @@ func (f *IvFuncs) cachedFailure(image string, attestors []v1beta1.Attestor, atte
 	}
 	f.logger.V(4).Info("image verification failure cache hit", "image", image, "attestation", attestation, "policy", f.policy.GetName())
 	f.diagnostics.record(image, "", attestation, fmt.Errorf("verification failed recently, not retried yet: %s", reason))
+	f.traceStep(trace.VerificationStep{Path: trace.VerifyPathFailureCache, Image: image, Result: trace.StepFail, Detail: reason})
 	if mode.record {
 		f.verifications.Record(image, false)
 	}

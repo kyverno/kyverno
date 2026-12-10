@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 
 	gcrv1 "github.com/google/go-containerregistry/pkg/v1"
 	ggcrtypes "github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	"github.com/kyverno/kyverno/pkg/cel/trace"
 	"github.com/kyverno/kyverno/pkg/toggle"
 	"github.com/kyverno/sdk/extensions/imagedataloader"
 	"golang.org/x/sync/errgroup"
@@ -80,29 +82,56 @@ func matchesArch(platform gcrv1.Platform, arch string) bool {
 
 // platformRefs returns digest references to the images of image that match arch.
 // For an index, these are its matching platform images, in index order. For a
-// single image, it is the image itself when its config matches arch.
+// single image, it is the image itself when its config matches arch. It traces
+// which platforms matched.
 func (f *IvFuncs) platformRefs(ctx context.Context, image, arch string) (refs []string, isIndex bool, err error) {
 	img, err := f.imgCtx.Get(ctx, image, WithRequestContext(ctx, f.authOpts), f.nameOpts)
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to get imagedata: %v", err)
 	}
+	var matched, seen []string
 	if img.ImageIndex == nil {
-		if cfg := img.ConfigData; cfg != nil && matchesArch(gcrv1.Platform{OS: cfg.OS, Architecture: cfg.Architecture, Variant: cfg.Variant}, arch) {
-			return []string{image}, false, nil
+		if cfg := img.ConfigData; cfg != nil {
+			platform := gcrv1.Platform{OS: cfg.OS, Architecture: cfg.Architecture, Variant: cfg.Variant}
+			seen = append(seen, platform.String())
+			if matchesArch(platform, arch) {
+				refs, matched = []string{image}, []string{platform.String()}
+			}
 		}
-		return nil, false, nil
-	}
-	images, err := platformImages(img)
-	if err != nil {
-		return nil, true, fmt.Errorf("failed to read image index: %w", err)
-	}
-	repo := img.NameRef().Context()
-	for _, desc := range images {
-		if desc.Platform != nil && matchesArch(*desc.Platform, arch) {
-			refs = append(refs, repo.Digest(desc.Digest.String()).String())
+	} else {
+		isIndex = true
+		images, err := platformImages(img)
+		if err != nil {
+			return nil, true, fmt.Errorf("failed to read image index: %w", err)
+		}
+		repo := img.NameRef().Context()
+		for _, desc := range images {
+			seen = append(seen, platformString(desc.Platform))
+			if desc.Platform != nil && matchesArch(*desc.Platform, arch) {
+				refs = append(refs, repo.Digest(desc.Digest.String()).String())
+				matched = append(matched, desc.Platform.String()+" "+desc.Digest.String())
+			}
 		}
 	}
-	return refs, true, nil
+	if f.tracing() {
+		if len(refs) == 0 {
+			f.traceStep(trace.VerificationStep{Path: trace.VerifyPathNoPlatform, Detail: fmt.Sprintf("no platform matches %q; the image has %s", arch, joinOrNone(seen))})
+		} else {
+			detail := fmt.Sprintf("%q matches %s", arch, strings.Join(matched, ", "))
+			if isIndex {
+				detail += "; the index digest is checked first, since an attestation on it covers every platform"
+			}
+			f.traceStep(trace.VerificationStep{Path: trace.VerifyPathArch, Detail: detail})
+		}
+	}
+	return refs, isIndex, nil
+}
+
+func joinOrNone(s []string) string {
+	if len(s) == 0 {
+		return "no platform"
+	}
+	return strings.Join(s, ", ")
 }
 
 // verifyForArch returns how many of attestors verify image for the platforms
@@ -172,17 +201,20 @@ func (f *IvFuncs) payloadForArch(ctx context.Context, image, attestation, arch s
 	child := refs[0]
 	payload, err := f.payload(ctx, child, attestation)
 	if err == nil {
+		f.traceStep(trace.VerificationStep{Path: trace.VerifyPathPayload, Image: child, Detail: "verified on this platform image earlier in the request"})
 		return payload, nil
 	}
 	key := pendingKey(image, attestation)
 	if attestors, ok := f.verifiedAttestors[key]; ok {
 		if n, verr := f.verifyAttestations(ctx, child, attestation, attestors, verifyMode{}); verr == nil && n > 0 {
+			f.traceStep(trace.VerificationStep{Path: trace.VerifyPathPayload, Image: child, Detail: "verified on this platform image now"})
 			return f.payload(ctx, child, attestation)
 		}
 	}
 	if f.platformImagePayload[key] {
 		return nil, fmt.Errorf("platform image %s: %w", child, err)
 	}
+	f.traceStep(trace.VerificationStep{Path: trace.VerifyPathPayload, Image: image, Detail: "from the index, which covers every platform"})
 	return f.payload(ctx, image, attestation)
 }
 
@@ -210,24 +242,56 @@ func describesPlatformImage(desc gcrv1.Descriptor) bool {
 // platform images, so the caller keeps the index result. Every platform image
 // must verify: the scheduler picks the node, and so the platform, after
 // admission, so any of them can be pulled.
+//
+// attestor names the attestor verify uses, for the trace.
 func (f *IvFuncs) verifyIndexChildren(
 	ctx context.Context,
 	img *imagedataloader.ImageData,
+	attestor string,
 	verify func(context.Context, *imagedataloader.ImageData) error,
 ) (children []*imagedataloader.ImageData, attempted bool, err error) {
 	if !toggle.FromContext(ctx).EnableMultiArchImageVerification() {
+		if img != nil && img.ImageIndex != nil {
+			f.traceStep(trace.VerificationStep{
+				Path:     trace.VerifyPathFallbackDisabled,
+				Attestor: attestor,
+				Detail:   "the platform images are not checked: --" + toggle.EnableMultiArchImageVerificationFlagName + "=false",
+			})
+		}
 		return nil, false, nil
 	}
-	digests, err := imageIndexChildren(img)
+	images, err := platformImages(img)
 	if err != nil {
 		return nil, true, fmt.Errorf("failed to read image index: %w", err)
 	}
-	if len(digests) == 0 {
+	if len(images) == 0 {
 		return nil, false, nil
 	}
 
 	repo := img.NameRef().Context()
+	digests := make([]string, len(images))
+	for i, desc := range images {
+		digests[i] = desc.Digest.String()
+	}
 	children = make([]*imagedataloader.ImageData, len(digests))
+	// results and checked hold each platform image's outcome for the trace;
+	// each goroutine writes only its own entries, and they are read after Wait.
+	results := make([]error, len(digests))
+	checked := make([]bool, len(digests))
+	defer func() {
+		if !f.tracing() {
+			return
+		}
+		for i, desc := range images {
+			step := trace.VerificationStep{Path: trace.VerifyPathPlatformImage, Platform: platformString(desc.Platform), Image: desc.Digest.String(), Attestor: attestor}
+			if checked[i] {
+				step.Result, step.Detail = stepResult(results[i])
+			} else {
+				step.Result, step.Detail = trace.StepNotChecked, "stopped after another platform image failed"
+			}
+			f.traceStep(step)
+		}
+	}()
 	// gctx only signals the remaining children to stop after the first
 	// failure. Fetches use ctx, because the ImageData they produce is kept in
 	// the request's ImageContext and errgroup cancels gctx when Wait returns.
@@ -238,11 +302,14 @@ func (f *IvFuncs) verifyIndexChildren(
 			if err := gctx.Err(); err != nil {
 				return err
 			}
+			checked[i] = true
 			child, err := f.imgCtx.Get(ctx, repo.Digest(digest).String(), WithRequestContext(ctx, f.authOpts), f.nameOpts)
 			if err != nil {
-				return fmt.Errorf("platform image %s: failed to get imagedata: %w", digest, err)
+				results[i] = fmt.Errorf("failed to get imagedata: %w", err)
+				return fmt.Errorf("platform image %s: %w", digest, results[i])
 			}
 			if err := verify(ctx, child); err != nil {
+				results[i] = err
 				return fmt.Errorf("platform image %s: %w", digest, err)
 			}
 			children[i] = child

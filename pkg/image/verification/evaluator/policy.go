@@ -120,6 +120,9 @@ func (c *compiledPolicy) EvaluateWithActivation(ctx context.Context, imgCtx imag
 		return nil, err
 	}
 	boundRuntime := imageverify.NewRuntimeForPolicy(ctx, c.ivFuncs, imgCtx, cache, results)
+	if c.trace {
+		boundRuntime.EnableVerificationTrace()
+	}
 	data[imageverify.RuntimeKey] = boundRuntime
 	// override the compile-time http context so reused programs see this call's CLI HTTP mocks
 	if context != nil {
@@ -158,7 +161,16 @@ func (c *compiledPolicy) EvaluateWithActivation(ctx context.Context, imgCtx imag
 				})
 			}
 		}
-		return &trace.Decision{Match: matchTraces, Variables: variableTraces, Images: imagesTrace, Validations: validations, Verdict: verdict}
+		verifications, omitted := boundRuntime.VerificationTrace()
+		return &trace.Decision{
+			Match:                matchTraces,
+			Variables:            variableTraces,
+			Images:               imagesTrace,
+			Verifications:        verifications,
+			VerificationsOmitted: omitted,
+			Validations:          validations,
+			Verdict:              verdict,
+		}
 	}
 	// failed is every error return from here on: unchanged without tracing, and with tracing the
 	// error stays the second return value while the result carries what was traced before it

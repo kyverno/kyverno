@@ -59,6 +59,7 @@ func Render(w io.Writer, d *Decision) {
 			row(w, "IMAGES", "skipped", img.Category+": "+img.Image+"  (not matched by matchImageReferences)")
 		}
 	}
+	renderVerifications(w, d)
 	// with a single validation the list would only repeat the verdict line
 	listed := len(d.Validations) > 1
 	if listed {
