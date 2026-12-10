@@ -710,6 +710,20 @@ func TestHandleVAPGeneration_NameCollisions(t *testing.T) {
 		assert.Equal(t, []string{"vpol-other-binding"}, bindingNames(t, kubeClient))
 	})
 
+	t.Run("an unowned object with a variant name is not deleted when generation is off", func(t *testing.T) {
+		vpol := fanoutVpol([]string{})
+		*vpol.Spec.AutogenConfiguration.ValidatingAdmissionPolicy.Enabled = false
+		name := variantVAPName(fanoutName, "defaults")
+		vap := &admissionregistrationv1.ValidatingAdmissionPolicy{ObjectMeta: metav1.ObjectMeta{Name: name, UID: "unowned-vap"}}
+		binding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{ObjectMeta: metav1.ObjectMeta{Name: constructBindingName(name), UID: "unowned-binding"}}
+		c, kubeClient, _ := newVAPTestController(t, vpol, vap, binding)
+
+		require.NoError(t, generate(c, vpol))
+
+		assert.Equal(t, []string{name}, vapNames(t, kubeClient))
+		assert.Equal(t, []string{constructBindingName(name)}, bindingNames(t, kubeClient))
+	})
+
 	t.Run("variants of an earlier incarnation are deleted when generation is off", func(t *testing.T) {
 		vpol := fanoutVpol([]string{})
 		*vpol.Spec.AutogenConfiguration.ValidatingAdmissionPolicy.Enabled = false

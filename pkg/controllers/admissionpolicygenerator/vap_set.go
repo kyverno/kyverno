@@ -393,20 +393,40 @@ func (c *controller) createBinding(ctx context.Context, policy engineapi.Generic
 	return live, nil
 }
 
+// deletableByName reports whether the by-name cleanup of a policy may delete obj. Objects owned by a
+// differently named ValidatingPolicy never are. The base object is deleted even with no owner, as
+// before autogen variants existed. Variants are always generated with an owner reference, so a
+// variant is only deleted when it is owned by a ValidatingPolicy with this name, possibly under an
+// older UID, and an unrelated object that happens to have a variant's name is left alone.
+func deletableByName(obj metav1.Object, policyName string, base bool) bool {
+	if _, foreign := foreignOwner(obj, policyName); foreign {
+		return false
+	}
+	if base {
+		return true
+	}
+	for _, ref := range obj.GetOwnerReferences() {
+		if ref.Kind == validatingPolicyKind && ref.Name == policyName {
+			return true
+		}
+	}
+	return false
+}
+
 // deleteVAPSetByName deletes, by name, the base ValidatingAdmissionPolicy and binding of a policy
-// and those of every translatable autogen group, including objects with no owner or an older owner
-// UID left by an earlier incarnation of the policy, which generation adopts. Objects owned by a
-// differently named ValidatingPolicy are left alone. Deletes carry the cached object's UID as a
-// precondition, so an object replaced after the owner check is not deleted. VAPs are deleted
-// before bindings.
+// and those of every translatable autogen group, including objects left by an earlier incarnation
+// of the policy under an older owner UID. deletableByName decides which objects may be deleted.
+// Deletes carry the cached object's UID as a precondition, so an object replaced after the owner
+// check is not deleted. VAPs are deleted before bindings.
 func (c *controller) deleteVAPSetByName(ctx context.Context, policyName string) error {
-	names := []string{vapName(policyName)}
+	names := make([]string, 0, 1+len(autogen.ReplacementsMap))
+	names = append(names, vapName(policyName))
 	for _, group := range slices.Sorted(maps.Keys(autogen.ReplacementsMap)) {
 		names = append(names, variantVAPName(policyName, group))
 	}
-	for _, name := range names {
+	for i, name := range names {
 		if vap, err := c.getValidatingAdmissionPolicy(name); err == nil {
-			if _, foreign := foreignOwner(vap, policyName); !foreign {
+			if deletableByName(vap, policyName, i == 0) {
 				if err := deleteWithUID(ctx, vap, func(ctx context.Context, name string, opts metav1.DeleteOptions) error {
 					return c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies().Delete(ctx, name, opts)
 				}); err != nil {
@@ -415,10 +435,10 @@ func (c *controller) deleteVAPSetByName(ctx context.Context, policyName string) 
 			}
 		}
 	}
-	for _, name := range names {
+	for i, name := range names {
 		bindingName := constructBindingName(name)
 		if binding, err := c.getValidatingAdmissionPolicyBinding(bindingName); err == nil {
-			if _, foreign := foreignOwner(binding, policyName); !foreign {
+			if deletableByName(binding, policyName, i == 0) {
 				if err := deleteWithUID(ctx, binding, func(ctx context.Context, name string, opts metav1.DeleteOptions) error {
 					return c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, name, opts)
 				}); err != nil {
