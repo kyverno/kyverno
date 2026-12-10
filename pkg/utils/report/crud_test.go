@@ -348,3 +348,182 @@ func TestDeepCopy_Success(t *testing.T) {
 		assert.Equal(t, r.GetName(), copied.GetName())
 	}
 }
+
+func TestCreatePermanentReport_NilResultReturnsError(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("WgpolicyReportAdapter", func(t *testing.T) {
+		client := versionedfake.NewSimpleClientset()
+		client.PrependReactor("create", "policyreports", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, (*policyreportv1alpha2.PolicyReport)(nil), nil
+		})
+		polr := openreports.NewWGPolAdapter(&policyreportv1alpha2.PolicyReport{
+			ObjectMeta: metav1.ObjectMeta{Name: "polr-nil", Namespace: "default"},
+		})
+		res, err := CreatePermanentReport(ctx, polr, client, nil)
+		require.ErrorIs(t, err, errNilAPIResult)
+		assert.True(t, res == nil, "expected untyped nil ReportInterface, got %T", res)
+	})
+
+	t.Run("WgpolicyClusterReportAdapter", func(t *testing.T) {
+		client := versionedfake.NewSimpleClientset()
+		client.PrependReactor("create", "clusterpolicyreports", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, (*policyreportv1alpha2.ClusterPolicyReport)(nil), nil
+		})
+		cpolr := openreports.NewWGCpolAdapter(&policyreportv1alpha2.ClusterPolicyReport{
+			ObjectMeta: metav1.ObjectMeta{Name: "cpolr-nil"},
+		})
+		res, err := CreatePermanentReport(ctx, cpolr, client, nil)
+		require.ErrorIs(t, err, errNilAPIResult)
+		assert.True(t, res == nil, "expected untyped nil ReportInterface, got %T", res)
+	})
+
+	t.Run("ReportAdapter", func(t *testing.T) {
+		orClient := orfake.NewSimpleClientset()
+		orClient.PrependReactor("create", "reports", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, (*openreportsv1alpha1.Report)(nil), nil
+		})
+		rep := &openreports.ReportAdapter{
+			Report: &openreportsv1alpha1.Report{
+				ObjectMeta: metav1.ObjectMeta{Name: "rep-nil", Namespace: "default"},
+			},
+		}
+		res, err := CreatePermanentReport(ctx, rep, nil, orClient.OpenreportsV1alpha1())
+		require.ErrorIs(t, err, errNilAPIResult)
+		assert.True(t, res == nil, "expected untyped nil ReportInterface, got %T", res)
+	})
+
+	t.Run("ClusterReportAdapter", func(t *testing.T) {
+		orClient := orfake.NewSimpleClientset()
+		orClient.PrependReactor("create", "clusterreports", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, (*openreportsv1alpha1.ClusterReport)(nil), nil
+		})
+		crep := &openreports.ClusterReportAdapter{
+			ClusterReport: &openreportsv1alpha1.ClusterReport{
+				ObjectMeta: metav1.ObjectMeta{Name: "crep-nil"},
+			},
+		}
+		res, err := CreatePermanentReport(ctx, crep, nil, orClient.OpenreportsV1alpha1())
+		require.ErrorIs(t, err, errNilAPIResult)
+		assert.True(t, res == nil, "expected untyped nil ReportInterface, got %T", res)
+	})
+}
+
+func TestUpdateReport_NilResultReturnsError(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("WgpolicyReportAdapter", func(t *testing.T) {
+		client := versionedfake.NewSimpleClientset()
+		client.PrependReactor("update", "policyreports", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, (*policyreportv1alpha2.PolicyReport)(nil), nil
+		})
+		polr := openreports.NewWGPolAdapter(&policyreportv1alpha2.PolicyReport{
+			ObjectMeta: metav1.ObjectMeta{Name: "polr-nil", Namespace: "default"},
+		})
+		res, err := UpdateReport(ctx, polr, client, nil)
+		require.ErrorIs(t, err, errNilAPIResult)
+		assert.True(t, res == nil, "expected untyped nil ReportInterface, got %T", res)
+	})
+
+	t.Run("WgpolicyClusterReportAdapter", func(t *testing.T) {
+		client := versionedfake.NewSimpleClientset()
+		client.PrependReactor("update", "clusterpolicyreports", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, (*policyreportv1alpha2.ClusterPolicyReport)(nil), nil
+		})
+		cpolr := openreports.NewWGCpolAdapter(&policyreportv1alpha2.ClusterPolicyReport{
+			ObjectMeta: metav1.ObjectMeta{Name: "cpolr-nil"},
+		})
+		res, err := UpdateReport(ctx, cpolr, client, nil)
+		require.ErrorIs(t, err, errNilAPIResult)
+		assert.True(t, res == nil, "expected untyped nil ReportInterface, got %T", res)
+	})
+
+	t.Run("ReportAdapter", func(t *testing.T) {
+		orClient := orfake.NewSimpleClientset()
+		orClient.PrependReactor("update", "reports", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, (*openreportsv1alpha1.Report)(nil), nil
+		})
+		rep := &openreports.ReportAdapter{
+			Report: &openreportsv1alpha1.Report{
+				ObjectMeta: metav1.ObjectMeta{Name: "rep-nil", Namespace: "default"},
+			},
+		}
+		res, err := UpdateReport(ctx, rep, nil, orClient.OpenreportsV1alpha1())
+		require.ErrorIs(t, err, errNilAPIResult)
+		assert.True(t, res == nil, "expected untyped nil ReportInterface, got %T", res)
+	})
+
+	t.Run("ClusterReportAdapter", func(t *testing.T) {
+		orClient := orfake.NewSimpleClientset()
+		orClient.PrependReactor("update", "clusterreports", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, (*openreportsv1alpha1.ClusterReport)(nil), nil
+		})
+		crep := &openreports.ClusterReportAdapter{
+			ClusterReport: &openreportsv1alpha1.ClusterReport{
+				ObjectMeta: metav1.ObjectMeta{Name: "crep-nil"},
+			},
+		}
+		res, err := UpdateReport(ctx, crep, nil, orClient.OpenreportsV1alpha1())
+		require.ErrorIs(t, err, errNilAPIResult)
+		assert.True(t, res == nil, "expected untyped nil ReportInterface, got %T", res)
+	})
+
+	t.Run("EphemeralReport", func(t *testing.T) {
+		client := versionedfake.NewSimpleClientset()
+		client.PrependReactor("update", "ephemeralreports", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, (*reportsv1.EphemeralReport)(nil), nil
+		})
+		ephr := &reportsv1.EphemeralReport{
+			ObjectMeta: metav1.ObjectMeta{Name: "ephr-nil", Namespace: "default"},
+		}
+		res, err := UpdateReport(ctx, ephr, client, nil)
+		require.ErrorIs(t, err, errNilAPIResult)
+		assert.True(t, res == nil, "expected untyped nil ReportInterface, got %T", res)
+	})
+
+	t.Run("ClusterEphemeralReport", func(t *testing.T) {
+		client := versionedfake.NewSimpleClientset()
+		client.PrependReactor("update", "clusterephemeralreports", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, (*reportsv1.ClusterEphemeralReport)(nil), nil
+		})
+		cephr := &reportsv1.ClusterEphemeralReport{
+			ObjectMeta: metav1.ObjectMeta{Name: "cephr-nil"},
+		}
+		res, err := UpdateReport(ctx, cephr, client, nil)
+		require.ErrorIs(t, err, errNilAPIResult)
+		assert.True(t, res == nil, "expected untyped nil ReportInterface, got %T", res)
+	})
+}
+
+func TestCreateEphemeralReport_NilResultReturnsError(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("EphemeralReport", func(t *testing.T) {
+		client := versionedfake.NewSimpleClientset()
+		client.PrependReactor("create", "ephemeralreports", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, (*reportsv1.EphemeralReport)(nil), nil
+		})
+		ephr := &reportsv1.EphemeralReport{
+			ObjectMeta: metav1.ObjectMeta{Name: "ephr-nil", Namespace: "default"},
+		}
+		res, err := CreateEphemeralReport(ctx, ephr, client)
+		require.ErrorIs(t, err, errNilAPIResult)
+		assert.True(t, res == nil, "expected untyped nil ReportInterface, got %T", res)
+	})
+
+	t.Run("ClusterEphemeralReport", func(t *testing.T) {
+		client := versionedfake.NewSimpleClientset()
+		client.PrependReactor("create", "clusterephemeralreports", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, (*reportsv1.ClusterEphemeralReport)(nil), nil
+		})
+		cephr := &reportsv1.ClusterEphemeralReport{
+			ObjectMeta: metav1.ObjectMeta{Name: "cephr-nil"},
+		}
+		res, err := CreateEphemeralReport(ctx, cephr, client)
+		require.ErrorIs(t, err, errNilAPIResult)
+		assert.True(t, res == nil, "expected untyped nil ReportInterface, got %T", res)
+	})
+}
