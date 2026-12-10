@@ -341,27 +341,65 @@ func newFaultyBundleRegistry(t *testing.T, fail func(*http.Request) bool) (name.
 	return repo, &armed
 }
 
-func Test_BundleDetection_ReferrersFailure_IsReturned(t *testing.T) {
-	repo, armed := newFaultyBundleRegistry(t, func(r *http.Request) bool {
-		return r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/referrers/")
-	})
-	subject := pushSubject(t, repo, "subject")
-	pushReferrer(t, repo, subject, []byte(validBundle), testBundleMediaType, testBundleMediaType)
-	img := fetchTestImage(t, repo.Tag("subject").String())
+// Test_BundleDetection_ReferrerFailures_AreReturned covers every registry read
+// bundle detection performs on a referrer: listing the referrers, fetching the
+// referrer manifest, and reading the bundle layer. Each failure must surface
+// with its transport error rather than being skipped as "no bundles".
+func Test_BundleDetection_ReferrerFailures_AreReturned(t *testing.T) {
+	cases := []struct {
+		name    string
+		wantErr string
+		fail    func(r *http.Request, subjectDigest string) bool
+	}{
+		{
+			name:    "referrers listing fails",
+			wantErr: "failed to list image referrers",
+			fail: func(r *http.Request, _ string) bool {
+				return r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/referrers/")
+			},
+		},
+		{
+			name:    "referrer manifest fetch fails",
+			wantErr: "failed to fetch referrer manifest",
+			fail: func(r *http.Request, subjectDigest string) bool {
+				return r.Method == http.MethodGet &&
+					strings.Contains(r.URL.Path, "/manifests/sha256:") &&
+					!strings.HasSuffix(r.URL.Path, subjectDigest)
+			},
+		},
+		{
+			name:    "bundle layer read fails",
+			wantErr: "failed to read bundle layer",
+			fail: func(r *http.Request, _ string) bool {
+				return r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/blobs/sha256:")
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var subjectDigest string
+			repo, armed := newFaultyBundleRegistry(t, func(r *http.Request) bool {
+				return tc.fail(r, subjectDigest)
+			})
+			subject := pushSubject(t, repo, "subject")
+			subjectDigest = subject.Digest.String()
+			pushReferrer(t, repo, subject, []byte(validBundle), testBundleMediaType, testBundleMediaType)
+			img := fetchTestImage(t, repo.Tag("subject").String())
 
-	v := NewVerifier(nil, logr.Discard())
-	armed.Store(true)
-	_, _, _, err := v.buildCheckOptsWithBundleDetection(context.TODO(), bundleTestAttestor(), img)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to list image referrers")
+			v := NewVerifier(nil, logr.Discard())
+			armed.Store(true)
+			_, _, _, err := v.buildCheckOptsWithBundleDetection(context.TODO(), bundleTestAttestor(), img)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
 
-	// Keep the transport error in the chain so the negative cache can tell this
-	// transient failure apart from a deterministic verification failure.
-	var transportErr *transport.Error
-	require.ErrorAs(t, err, &transportErr)
-	assert.Equal(t, http.StatusServiceUnavailable, transportErr.StatusCode)
+			// Keep the transport error in the chain so the negative cache can tell
+			// this transient failure apart from a deterministic verification failure.
+			var transportErr *transport.Error
+			require.ErrorAs(t, err, &transportErr)
+			assert.Equal(t, http.StatusServiceUnavailable, transportErr.StatusCode)
+		})
+	}
 }
-
 func Test_VerifyImageSignature_ReferrersFailure_IsReturned(t *testing.T) {
 	repo, armed := newFaultyBundleRegistry(t, func(r *http.Request) bool {
 		return r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/referrers/")

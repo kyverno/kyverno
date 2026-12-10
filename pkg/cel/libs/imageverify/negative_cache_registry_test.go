@@ -11,6 +11,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/google/cel-go/common/types"
+	"github.com/google/cel-go/common/types/ref"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
@@ -33,11 +34,11 @@ func (c *fixedImageContext) Get(context.Context, string, []remote.Option, []name
 	return c.img, nil
 }
 
-// Test_VerifyImageSignature_ReferrersFailure_IsNotNegativelyCached covers #19191
-// end to end against an in-process registry: a 503 on the referrers endpoint
-// must surface as a transient error and must not be served from the negative
-// cache once the registry recovers.
-func Test_VerifyImageSignature_ReferrersFailure_IsNotNegativelyCached(t *testing.T) {
+// Test_VerifyImage_ReferrersFailure_IsNotNegativelyCached covers #19191 end to
+// end against an in-process registry: a 503 on the referrers endpoint must
+// surface as a transient error for both signature and attestation verification,
+// and must not be served from the negative cache once the registry recovers.
+func Test_VerifyImage_ReferrersFailure_IsNotNegativelyCached(t *testing.T) {
 	vs := imagetest.NewVirtualSigstore(t)
 	trustedRoot := vs.TrustedRootJSON(t)
 
@@ -76,36 +77,64 @@ func Test_VerifyImageSignature_ReferrersFailure_IsNotNegativelyCached(t *testing
 	// Fixture sanity: the bundle verifies while the registry is healthy.
 	require.NoError(t, cosignverifier.NewVerifier(nil, logr.Discard()).VerifyImageSignature(context.TODO(), img, &attestor))
 
-	ivCache, err := imageverifycache.New(
-		imageverifycache.WithMaxSize(0),
-		imageverifycache.WithTTLDuration(0),
-		imageverifycache.WithNegativeTTLDuration(time.Minute),
-	)
-	require.NoError(t, err)
-	imgCtx := &fixedImageContext{img: img}
-	pol := &v1beta1.ImageValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "test-ivpol", Namespace: "ns-a"}}
-	newRuntime := func() Runtime {
-		f := &IvFuncs{
-			Adapter:        types.DefaultTypeAdapter,
-			logger:         logr.Discard(),
-			policy:         pol,
-			cosignVerifier: cosignverifier.NewVerifier(nil, logr.Discard()),
-			notaryVerifier: &negTestNotaryVerifier{},
-		}
-		return NewRuntimeForPolicy(context.Background(), f, imgCtx, ivCache, &ImageVerificationResults{})
-	}
-
 	imageRef := repo.Digest(subject.Digest.String()).String()
+	cases := []struct {
+		name        string
+		attestation *v1beta1.Attestation
+	}{
+		{name: "signature"},
+		{name: "attestation", attestation: &v1beta1.Attestation{
+			Name:   "slsa",
+			InToto: &v1beta1.InToto{Type: imagetest.DefaultPredicateType},
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ivCache, err := imageverifycache.New(
+				imageverifycache.WithMaxSize(0),
+				imageverifycache.WithTTLDuration(0),
+				imageverifycache.WithNegativeTTLDuration(time.Minute),
+			)
+			require.NoError(t, err)
+			imgCtx := &fixedImageContext{img: img}
+			pol := &v1beta1.ImageValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "test-ivpol", Namespace: "ns-a"}}
+			newRuntime := func() Runtime {
+				f := &IvFuncs{
+					Adapter:        types.DefaultTypeAdapter,
+					logger:         logr.Discard(),
+					policy:         pol,
+					cosignVerifier: cosignverifier.NewVerifier(nil, logr.Discard()),
+					notaryVerifier: &negTestNotaryVerifier{},
+				}
+				if tc.attestation != nil {
+					f.attestationList = map[string]v1beta1.Attestation{tc.attestation.Name: *tc.attestation}
+				}
+				return NewRuntimeForPolicy(context.Background(), f, imgCtx, ivCache, &ImageVerificationResults{})
+			}
+			verify := func(rt Runtime) ref.Val {
+				attestors := rt.functions.NativeToValue([]v1beta1.Attestor{attestor})
+				if tc.attestation == nil {
+					return rt.functions.verify_image_signature_string_stringarray(types.String(imageRef), attestors)
+				}
+				return rt.functions.verify_image_attestations_string_string_stringarray(types.String(imageRef), types.String(tc.attestation.Name), attestors)
+			}
 
-	armed.Store(true)
-	rt1 := newRuntime()
-	out1 := rt1.functions.verify_image_signature_string_stringarray(types.String(imageRef), rt1.functions.NativeToValue([]v1beta1.Attestor{attestor}))
-	assert.Equal(t, int64(0), out1.Value())
-	assert.Contains(t, rt1.VerificationDiagnostics(), "failed to list image referrers")
-	assert.NotContains(t, rt1.VerificationDiagnostics(), "no signatures found")
+			armed.Store(true)
+			rt1 := newRuntime()
+			out1 := verify(rt1)
+			assert.Equal(t, int64(0), out1.Value())
+			assert.Contains(t, rt1.VerificationDiagnostics(), "failed to list image referrers")
+			assert.NotContains(t, rt1.VerificationDiagnostics(), "no signatures found")
 
-	armed.Store(false)
-	rt2 := newRuntime()
-	out2 := rt2.functions.verify_image_signature_string_stringarray(types.String(imageRef), rt2.functions.NativeToValue([]v1beta1.Attestor{attestor}))
-	assert.Equal(t, int64(1), out2.Value(), "the transient referrers failure must not be served from the negative cache")
+			armed.Store(false)
+			rt2 := newRuntime()
+			out2 := verify(rt2)
+			assert.Equal(t, int64(1), out2.Value(), "the transient referrers failure must not be served from the negative cache")
+			if tc.attestation != nil {
+				payload, err := img.GetPayload(*tc.attestation)
+				require.NoError(t, err, "the verified attestation payload must be available after recovery")
+				assert.NotNil(t, payload)
+			}
+		})
+	}
 }
