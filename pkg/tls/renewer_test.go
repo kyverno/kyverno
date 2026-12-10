@@ -102,6 +102,46 @@ func ageNewestCA(t *testing.T, r *certRenewer, age time.Duration) {
 	require.NoError(t, r.writeCASecret(ctx, key, certs...))
 }
 
+func expireCA(t *testing.T, r *certRenewer, index int) {
+	t.Helper()
+	ctx := context.Background()
+	secret, key, certs, err := r.decodeCASecret(ctx)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, index, 0)
+	require.Less(t, index, len(certs))
+
+	caKey := key
+	matched := false
+	keys := []crypto.PrivateKey{key}
+	if previous, ok := secret.Data[previousCAKey]; ok {
+		previousKey, err := pemToPrivateKey(previous)
+		require.NoError(t, err)
+		keys = append(keys, previousKey)
+	}
+	for _, candidate := range keys {
+		signer, ok := candidate.(crypto.Signer)
+		require.True(t, ok)
+		public, ok := signer.Public().(interface{ Equal(crypto.PublicKey) bool })
+		require.True(t, ok)
+		if public.Equal(certs[index].PublicKey) {
+			caKey = candidate
+			matched = true
+			break
+		}
+	}
+	require.True(t, matched)
+	signer, ok := caKey.(crypto.Signer)
+	require.True(t, ok)
+	templ := *certs[index]
+	templ.NotBefore = time.Now().Add(-day)
+	templ.NotAfter = time.Now().Add(-time.Minute)
+	der, err := x509.CreateCertificate(rand.Reader, &templ, &templ, signer.Public(), caKey)
+	require.NoError(t, err)
+	certs[index], err = x509.ParseCertificate(der)
+	require.NoError(t, err)
+	require.NoError(t, r.writeCASecret(ctx, key, certs...))
+}
+
 // renew runs one reconcile the way the certmanager controller does. Webhook configurations may still hold
 // the previous CA bundle afterwards, so the serving certificate must verify against it as well as the new one.
 func renew(t *testing.T, r *certRenewer) (certState, certState) {
@@ -224,6 +264,17 @@ func TestCertRenewerMLDSACABundleStaysAnnotatedUntilOldCAIsRemoved(t *testing.T)
 	caSecret, err := changed.client.Get(context.Background(), changed.caSecret, metav1.GetOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, string(MLDSA65), caSecret.Annotations[CABundleAlgorithmAnnotation])
+
+	// Once the serving certificate uses the replacement CA, expiring the old
+	// ML-DSA CA removes both the certificate and its compatibility marker.
+	expireCA(t, changed, 0)
+	require.NoError(t, changed.RenewCA(context.Background()))
+	state := readState(t, changed)
+	require.Len(t, state.bundle, 1)
+	assert.False(t, isMLDSACertificate(state.bundle[0]))
+	caSecret, err = changed.client.Get(context.Background(), changed.caSecret, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.NotContains(t, caSecret.Annotations, CABundleAlgorithmAnnotation)
 }
 
 func TestCertRenewerKeyAlgorithmChangeServingCertificateAboutToExpire(t *testing.T) {
