@@ -15,6 +15,7 @@ type mockToggles struct {
 	generateMutatingAdmissionPolicy   bool
 	dumpMutatePatches                 bool
 	allowHTTPInNamespacedPolicies     bool
+	verifyImageIndexChildren          bool
 }
 
 func (m mockToggles) ProtectManagedResources() bool  { return m.protectManagedResources }
@@ -27,6 +28,7 @@ func (m mockToggles) GenerateValidatingAdmissionPolicy() bool {
 func (m mockToggles) GenerateMutatingAdmissionPolicy() bool { return m.generateMutatingAdmissionPolicy }
 func (m mockToggles) DumpMutatePatches() bool               { return m.dumpMutatePatches }
 func (m mockToggles) AllowHTTPInNamespacedPolicies() bool   { return m.allowHTTPInNamespacedPolicies }
+func (m mockToggles) VerifyImageIndexChildren() bool        { return m.verifyImageIndexChildren }
 
 func TestNewContext(t *testing.T) {
 	tests := []struct {

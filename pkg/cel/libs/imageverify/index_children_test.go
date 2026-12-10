@@ -1,0 +1,234 @@
+package imageverify
+
+import (
+	"context"
+	"errors"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/go-logr/logr"
+	"github.com/google/cel-go/common/types"
+	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/registry"
+	gcrv1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/empty"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
+	"github.com/google/go-containerregistry/pkg/v1/partial"
+	"github.com/google/go-containerregistry/pkg/v1/random"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/static"
+	ggcrtypes "github.com/google/go-containerregistry/pkg/v1/types"
+	"github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	"github.com/kyverno/kyverno/pkg/toggle"
+	"github.com/kyverno/sdk/extensions/imagedataloader"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// indexChildrenToggles turns on only the toggle under test.
+type indexChildrenToggles struct {
+	toggle.Toggles
+	enabled bool
+}
+
+func (t indexChildrenToggles) VerifyImageIndexChildren() bool { return t.enabled }
+
+// signedDigests is a notary fake: an image signature verifies when its digest is
+// in the set, and a referrer attestation when its payload is {"signed":true}.
+type signedDigests struct {
+	fakeNotary
+	mu     sync.Mutex
+	digest map[string]bool
+}
+
+func (s *signedDigests) VerifyImageSignature(_ context.Context, img *imagedataloader.ImageData, _, _ string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.digest[img.Digest] {
+		return nil
+	}
+	return errors.New("no signature")
+}
+
+func (s *signedDigests) VerifyAttestationSignature(ctx context.Context, img *imagedataloader.ImageData, referrerType, certs, tsaCerts string) ([]gcrv1.Descriptor, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.fakeNotary.VerifyAttestationSignature(ctx, img, referrerType, certs, tsaCerts)
+}
+
+type indexTest struct {
+	repo      name.Repository
+	image     string
+	index     gcrv1.Hash
+	children  []gcrv1.Descriptor
+	notary    *signedDigests
+	base      *IvFuncs
+	attestors []v1beta1.Attestor
+}
+
+// newIndexTest pushes a linux/amd64 + linux/arm64 index, plus a BuildKit-style
+// attestation manifest when withBuildKit is set, and tags it v1.
+func newIndexTest(t *testing.T, withBuildKit bool) *indexTest {
+	t.Helper()
+	srv := httptest.NewServer(registry.New(registry.WithReferrersSupport(true)))
+	t.Cleanup(srv.Close)
+	repo, err := name.NewRepository(strings.TrimPrefix(srv.URL, "http://") + "/app")
+	require.NoError(t, err)
+
+	it := &indexTest{repo: repo, notary: &signedDigests{digest: map[string]bool{}}}
+	var idx gcrv1.ImageIndex = empty.Index
+	for _, arch := range []string{"amd64", "arm64"} {
+		img, err := random.Image(64, 1)
+		require.NoError(t, err)
+		idx = mutate.AppendManifests(idx, mutate.IndexAddendum{Add: img, Descriptor: gcrv1.Descriptor{Platform: &gcrv1.Platform{OS: "linux", Architecture: arch}}})
+	}
+	if withBuildKit {
+		img, err := random.Image(64, 1)
+		require.NoError(t, err)
+		idx = mutate.AppendManifests(idx, mutate.IndexAddendum{Add: img, Descriptor: gcrv1.Descriptor{Platform: &gcrv1.Platform{OS: unknownPlatform, Architecture: unknownPlatform}}})
+	}
+	require.NoError(t, remote.WriteIndex(repo.Tag("v1"), idx))
+	manifest, err := idx.IndexManifest()
+	require.NoError(t, err)
+	it.children = manifest.Manifests
+	it.index, err = idx.Digest()
+	require.NoError(t, err)
+	it.image = repo.Tag("v1").String()
+
+	it.attestors = []v1beta1.Attestor{{Name: "notary", Notary: &v1beta1.Notary{Certs: &v1beta1.StringOrExpression{Value: "cert"}}}}
+	pol := &v1beta1.ImageValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "index-children"},
+		Spec: v1beta1.ImageValidatingPolicySpec{
+			Attestors:    it.attestors,
+			Attestations: []v1beta1.Attestation{{Name: "sbom", Referrer: &v1beta1.Referrer{Type: sbomType}}},
+		},
+	}
+	it.base = &IvFuncs{Adapter: types.DefaultTypeAdapter, logger: logr.Discard(), policy: pol, attestationList: attestationMap(pol), notaryVerifier: it.notary}
+	return it
+}
+
+// attach adds an SBOM referrer with payload to subject.
+func (it *indexTest) attach(t *testing.T, subject gcrv1.Descriptor, payload string) {
+	t.Helper()
+	img, err := mutate.AppendLayers(empty.Image, static.NewLayer([]byte(payload), ggcrtypes.MediaType("application/json")))
+	require.NoError(t, err)
+	img = mutate.ConfigMediaType(mutate.MediaType(img, ggcrtypes.OCIManifestSchema1), sbomType)
+	referrer, ok := mutate.Subject(img, subject).(gcrv1.Image)
+	require.True(t, ok)
+	digest, err := referrer.Digest()
+	require.NoError(t, err)
+	require.NoError(t, remote.Write(it.repo.Digest(digest.String()), referrer))
+}
+
+func (it *indexTest) runtime(t *testing.T, enabled bool) *IvFuncs {
+	t.Helper()
+	imgCtx, err := imagedataloader.NewImageContext(nil, nil, nil)
+	require.NoError(t, err)
+	ctx := toggle.NewContext(context.Background(), indexChildrenToggles{enabled: enabled})
+	return NewRuntimeForPolicy(ctx, it.base, imgCtx, nil, NewImageVerificationResults()).functions
+}
+
+func (it *indexTest) verifyAttestations(f *IvFuncs) any {
+	return f.verify_image_attestations_string_string_stringarray(f.NativeToValue(it.image), f.NativeToValue("sbom"), f.NativeToValue(it.attestors)).Value()
+}
+
+func (it *indexTest) verifySignatures(f *IvFuncs) any {
+	return f.verify_image_signature_string_stringarray(f.NativeToValue(it.image), f.NativeToValue(it.attestors)).Value()
+}
+
+func Test_index_children_attestation_disabled_by_default(t *testing.T) {
+	t.Parallel()
+	it := newIndexTest(t, false)
+	for _, child := range it.children {
+		it.attach(t, child, `{"signed":true}`)
+	}
+	assert.Equal(t, int64(0), it.verifyAttestations(it.runtime(t, false)))
+}
+
+func Test_index_children_attestation_every_platform_verified(t *testing.T) {
+	t.Parallel()
+	it := newIndexTest(t, true)
+	for _, child := range it.children[:2] {
+		it.attach(t, child, `{"signed":true}`)
+	}
+	f := it.runtime(t, true)
+	assert.Equal(t, int64(1), it.verifyAttestations(f))
+
+	payload := f.payload_string_string(f.NativeToValue(it.image), f.NativeToValue("sbom"))
+	assert.Equal(t, map[string]any{"signed": true}, payload.Value())
+}
+
+func Test_index_children_attestation_missing_platform_denies(t *testing.T) {
+	t.Parallel()
+	it := newIndexTest(t, false)
+	it.attach(t, it.children[0], `{"signed":true}`)
+	f := it.runtime(t, true)
+	assert.Equal(t, int64(0), it.verifyAttestations(f))
+	assert.Contains(t, strings.Join(f.diagnostics.entries, "\n"), "platform image "+it.children[1].Digest.String())
+}
+
+func Test_index_children_attestation_on_index_skips_children(t *testing.T) {
+	t.Parallel()
+	it := newIndexTest(t, false)
+	indexDesc := gcrv1.Descriptor{MediaType: ggcrtypes.OCIImageIndex, Digest: it.index}
+	desc, err := remote.Head(it.repo.Digest(it.index.String()))
+	require.NoError(t, err)
+	indexDesc.MediaType, indexDesc.Size = desc.MediaType, desc.Size
+	it.attach(t, indexDesc, `{"signed":true}`)
+	f := it.runtime(t, true)
+	assert.Equal(t, int64(1), it.verifyAttestations(f))
+	assert.Equal(t, 1, it.notary.calls, "children are only checked when the index fails")
+}
+
+func Test_index_children_signature(t *testing.T) {
+	t.Parallel()
+	it := newIndexTest(t, true)
+	it.notary.digest[it.children[0].Digest.String()] = true
+	assert.Equal(t, int64(0), it.verifySignatures(it.runtime(t, true)), "one platform image is unsigned")
+
+	it.notary.digest[it.children[1].Digest.String()] = true
+	assert.Equal(t, int64(0), it.verifySignatures(it.runtime(t, false)), "fallback disabled")
+	assert.Equal(t, int64(1), it.verifySignatures(it.runtime(t, true)), "BuildKit attestation manifest is skipped")
+}
+
+func Test_imageIndexChildren_single_image(t *testing.T) {
+	t.Parallel()
+	digests, err := imageIndexChildren(&imagedataloader.ImageData{})
+	require.NoError(t, err)
+	assert.Empty(t, digests)
+}
+
+func Test_describesPlatformImage(t *testing.T) {
+	t.Parallel()
+	img, err := random.Image(8, 1)
+	require.NoError(t, err)
+	base, err := partial.Descriptor(img)
+	require.NoError(t, err)
+	with := func(mod func(*gcrv1.Descriptor)) gcrv1.Descriptor {
+		d := *base
+		mod(&d)
+		return d
+	}
+	tests := []struct {
+		name string
+		desc gcrv1.Descriptor
+		want bool
+	}{
+		{"no platform", *base, true},
+		{"linux/arm64", with(func(d *gcrv1.Descriptor) { d.Platform = &gcrv1.Platform{OS: "linux", Architecture: "arm64"} }), true},
+		{"buildkit attestation", with(func(d *gcrv1.Descriptor) { d.Platform = &gcrv1.Platform{OS: "unknown", Architecture: "unknown"} }), false},
+		{"oci config artifact type", with(func(d *gcrv1.Descriptor) { d.ArtifactType = string(ggcrtypes.OCIConfigJSON) }), true},
+		{"docker config artifact type", with(func(d *gcrv1.Descriptor) { d.ArtifactType = string(ggcrtypes.DockerConfigJSON) }), true},
+		{"referrer artifact type", with(func(d *gcrv1.Descriptor) { d.ArtifactType = sbomType }), false},
+		{"nested index", with(func(d *gcrv1.Descriptor) { d.MediaType = ggcrtypes.OCIImageIndex }), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, describesPlatformImage(tt.desc))
+		})
+	}
+}

@@ -3,6 +3,8 @@ package imageverify
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"slices"
 
 	"github.com/go-logr/logr"
@@ -197,31 +199,30 @@ func (f *IvFuncs) verify_image_signature_string_stringarray(image ref.Val, attes
 		}
 
 		for _, attestor := range attestors {
-			if attestor.IsCosign() {
-				f.logger.V(4).Info("verifying image signature", "image", image, "attestor", attestor.Name, "type", "cosign")
-				if err := f.cosignVerifier.VerifyImageSignature(ctx, img, &attestor); err != nil {
-					f.diagnostics.record(image, attestor.Name, "", err)
-					f.logger.V(6).Info("image signature verification failed", "image", image, "attestor", attestor.Name, "type", "cosign", "error", err)
-				} else {
-					f.logger.V(4).Info("image signature verified", "image", image, "attestor", attestor.Name, "type", "cosign")
-					count += 1
+			if !attestor.IsCosign() && !attestor.IsNotary() {
+				continue
+			}
+			f.logger.V(4).Info("verifying image signature", "image", image, "attestor", attestor.Name, "type", attestorType(attestor))
+			err := f.verifySignature(ctx, img, attestor)
+			if err != nil {
+				_, attempted, childErr := f.verifyIndexChildren(ctx, img, func(ctx context.Context, child *imagedataloader.ImageData) error {
+					return f.verifySignature(ctx, child, attestor)
+				})
+				if attempted {
+					if childErr == nil {
+						f.logger.V(4).Info("image signature verified on every platform image of the index", "image", image, "attestor", attestor.Name)
+						err = nil
+					} else {
+						err = fmt.Errorf("%w; platform images: %w", err, childErr)
+					}
 				}
-			} else if attestor.IsNotary() {
-				var certs, tsaCerts string
-				if attestor.Notary.Certs != nil {
-					certs = attestor.Notary.Certs.Value
-				}
-				if attestor.Notary.TSACerts != nil {
-					tsaCerts = attestor.Notary.TSACerts.Value
-				}
-				f.logger.V(4).Info("verifying image signature", "image", image, "attestor", attestor.Name, "type", "notary")
-				if err := f.notaryVerifier.VerifyImageSignature(ctx, img, certs, tsaCerts); err != nil {
-					f.diagnostics.record(image, attestor.Name, "", err)
-					f.logger.V(6).Info("image signature verification failed", "image", image, "attestor", attestor.Name, "type", "notary", "error", err)
-				} else {
-					f.logger.V(4).Info("image signature verified", "image", image, "attestor", attestor.Name, "type", "notary")
-					count += 1
-				}
+			}
+			if err != nil {
+				f.diagnostics.record(image, attestor.Name, "", err)
+				f.logger.V(6).Info("image signature verification failed", "image", image, "attestor", attestor.Name, "type", attestorType(attestor), "error", err)
+			} else {
+				f.logger.V(4).Info("image signature verified", "image", image, "attestor", attestor.Name, "type", attestorType(attestor))
+				count += 1
 			}
 		}
 		f.logger.V(6).Info("verifyImageSignatures returning", "image", image, "verifiedCount", count)
@@ -298,35 +299,35 @@ func (f *IvFuncs) verify_image_attestations_string_string_stringarray(args ...re
 
 		var verifiedReferrers []gcrv1.Descriptor
 		for _, attestor := range attestors {
-			if attestor.IsCosign() {
-				f.logger.V(4).Info("verifying attestation signature", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "cosign")
-				if err := f.cosignVerifier.VerifyAttestationSignature(ctx, img, &attest, &attestor); err != nil {
-					f.diagnostics.record(image, attestor.Name, attestation, err)
-					f.logger.V(6).Info("attestation signature verification failed", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "cosign", "error", err)
-				} else {
-					f.logger.V(4).Info("attestation signature verified", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "cosign")
-					count += 1
+			if !attestor.IsCosign() && !attestor.IsNotary() {
+				continue
+			}
+			if attestor.IsNotary() && attest.Referrer == nil {
+				return types.NewErr("notary verifier only supports oci 1.1 referrers as attestations")
+			}
+			f.logger.V(4).Info("verifying attestation signature", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", attestorType(attestor))
+			verified, err := f.verifyAttestation(ctx, img, &attest, attestor)
+			if err != nil {
+				children, attempted, childErr := f.verifyIndexChildren(ctx, img, func(ctx context.Context, child *imagedataloader.ImageData) error {
+					_, err := f.verifyAttestation(ctx, child, &attest, attestor)
+					return err
+				})
+				if attempted {
+					if childErr == nil {
+						f.logger.V(4).Info("attestation signature verified on every platform image of the index", "image", image, "attestation", attestation, "attestor", attestor.Name)
+						verified, err = exposeChildPayload(img, children[0], attest), nil
+					} else {
+						err = fmt.Errorf("%w; platform images: %w", err, childErr)
+					}
 				}
-			} else if attestor.IsNotary() {
-				if attest.Referrer == nil {
-					return types.NewErr("notary verifier only supports oci 1.1 referrers as attestations")
-				}
-				var certs, tsaCerts string
-				if attestor.Notary.Certs != nil {
-					certs = attestor.Notary.Certs.Value
-				}
-				if attestor.Notary.TSACerts != nil {
-					tsaCerts = attestor.Notary.TSACerts.Value
-				}
-				f.logger.V(4).Info("verifying attestation signature", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "notary")
-				if verified, err := f.notaryVerifier.VerifyAttestationSignature(ctx, img, attest.Referrer.Type, certs, tsaCerts); err != nil {
-					f.diagnostics.record(image, attestor.Name, attestation, err)
-					f.logger.V(6).Info("attestation signature verification failed", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "notary", "error", err)
-				} else {
-					f.logger.V(4).Info("attestation signature verified", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "notary")
-					verifiedReferrers = append(verifiedReferrers, verified...)
-					count += 1
-				}
+			}
+			if err != nil {
+				f.diagnostics.record(image, attestor.Name, attestation, err)
+				f.logger.V(6).Info("attestation signature verification failed", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", attestorType(attestor), "error", err)
+			} else {
+				f.logger.V(4).Info("attestation signature verified", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", attestorType(attestor))
+				verifiedReferrers = append(verifiedReferrers, verified...)
+				count += 1
 			}
 		}
 		f.logger.V(6).Info("verifyAttestationSignatures returning", "image", image, "attestation", attestation, "verifiedCount", count)
@@ -472,4 +473,68 @@ func (f *IvFuncs) get_image_data_string(image ref.Val) ref.Val {
 		}
 		return f.NativeToValue(data)
 	}
+}
+
+func attestorType(attestor v1beta1.Attestor) string {
+	if attestor.IsCosign() {
+		return "cosign"
+	}
+	return "notary"
+}
+
+// verifySignature verifies the image signature of img with a cosign or notary attestor.
+func (f *IvFuncs) verifySignature(ctx context.Context, img *imagedataloader.ImageData, attestor v1beta1.Attestor) error {
+	if attestor.IsCosign() {
+		return f.cosignVerifier.VerifyImageSignature(ctx, img, &attestor)
+	}
+	if attestor.IsNotary() {
+		var certs, tsaCerts string
+		if attestor.Notary.Certs != nil {
+			certs = attestor.Notary.Certs.Value
+		}
+		if attestor.Notary.TSACerts != nil {
+			tsaCerts = attestor.Notary.TSACerts.Value
+		}
+		return f.notaryVerifier.VerifyImageSignature(ctx, img, certs, tsaCerts)
+	}
+	return errors.New("unsupported attestor")
+}
+
+// verifyAttestation verifies attest on img with a cosign or notary attestor.
+// For notary it returns the referrers it verified.
+func (f *IvFuncs) verifyAttestation(ctx context.Context, img *imagedataloader.ImageData, attest *v1beta1.Attestation, attestor v1beta1.Attestor) ([]gcrv1.Descriptor, error) {
+	if attestor.IsCosign() {
+		return nil, f.cosignVerifier.VerifyAttestationSignature(ctx, img, attest, &attestor)
+	}
+	if attestor.IsNotary() {
+		var certs, tsaCerts string
+		if attestor.Notary.Certs != nil {
+			certs = attestor.Notary.Certs.Value
+		}
+		if attestor.Notary.TSACerts != nil {
+			tsaCerts = attestor.Notary.TSACerts.Value
+		}
+		return f.notaryVerifier.VerifyAttestationSignature(ctx, img, attest.Referrer.Type, certs, tsaCerts)
+	}
+	return nil, errors.New("unsupported attestor")
+}
+
+// exposeChildPayload records the payload verified on a platform image on the
+// index's ImageData, so extractPayload() and the verification cache see it for
+// the image the policy named. The caller passes the first platform image in
+// index order, so the choice is deterministic. Platform images share a
+// repository, so a referrer verified on one is fetchable through the index.
+// It returns the referrers it recorded.
+func exposeChildPayload(index, child *imagedataloader.ImageData, attest v1beta1.Attestation) []gcrv1.Descriptor {
+	if attest.IsReferrer() {
+		referrers := child.VerifiedReferrers(attest.Referrer.Type)
+		for _, desc := range referrers {
+			index.AddVerifiedReferrer(desc)
+		}
+		return referrers
+	}
+	for predicateType, data := range intotoPayloadsFromImage(child, attest) {
+		index.AddVerifiedIntotoPayloads(predicateType, data)
+	}
+	return nil
 }

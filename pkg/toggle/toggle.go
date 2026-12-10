@@ -63,6 +63,11 @@ const (
 	HTTPAllowlistFlagName    = "httpAllowlist"
 	HTTPAllowlistDescription = "Comma-separated list of URL prefixes (scheme+host[+path]) permitted in CEL http.Get/Post and apiCall.service calls. When set, only matching URLs are allowed. Example: 'https://api.example.com,https://webhook.corp/v1/'."
 	httpAllowlistEnvVar      = "FLAG_HTTP_ALLOWLIST"
+	// verify the image children of a multi-arch image index
+	VerifyImageIndexChildrenFlagName    = "verifyImageIndexChildren"
+	VerifyImageIndexChildrenDescription = "Set the flag to 'true' to verify the platform images of a multi-arch image index when the index digest has no matching signature or attestation. Every platform image in the index must verify."
+	verifyImageIndexChildrenEnvVar      = "FLAG_VERIFY_IMAGE_INDEX_CHILDREN"
+	defaultVerifyImageIndexChildren     = false
 )
 
 var (
@@ -76,6 +81,7 @@ var (
 	AllowHTTPInNamespacedPolicies     = newToggle(defaultAllowHTTPInNamespacedPolicies, allowHTTPInNamespacedPoliciesEnvVar)
 	HTTPBlocklist                     = newStringSliceFlag(append([]string{}, defaultPolicyHTTPBlocklist...), httpBlocklistEnvVar)
 	HTTPAllowlist                     = newStringSliceFlag(nil, httpAllowlistEnvVar)
+	VerifyImageIndexChildren          = newToggle(defaultVerifyImageIndexChildren, verifyImageIndexChildrenEnvVar)
 )
 
 type ToggleFlag interface {
