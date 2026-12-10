@@ -629,3 +629,57 @@ func TestLoadResourcesConcurrently_InvalidSubresourceName(t *testing.T) {
 		})
 	}
 }
+
+// TestLoadResourcesConcurrently_SubresourceOnly checks that a policy matching
+// only a subresource (empty gvkMap) does not call the loader with an empty
+// resource type list, which it rejects with "at least one resource type must
+// be specified", and still loads the subresource.
+func TestLoadResourcesConcurrently_SubresourceOnly(t *testing.T) {
+	scaleGVK := schema.GroupVersionKind{Group: "autoscaling", Version: "v1", Kind: "Scale"}
+	var calls [][]schema.GroupVersionKind
+	original := loadResourcesConcurrent
+	t.Cleanup(func() { loadResourcesConcurrent = original })
+	loadResourcesConcurrent = func(_ []engineapi.GenericPolicy, _ dclient.Interface, opts loader.ResourceOptions, _ bool) ([]*unstructured.Unstructured, error) {
+		calls = append(calls, opts.ResourceTypes)
+		if len(opts.ResourceTypes) == 0 {
+			return nil, errors.New("at least one resource type must be specified")
+		}
+		scale := &unstructured.Unstructured{}
+		scale.SetGroupVersionKind(scaleGVK)
+		scale.SetNamespace("default")
+		scale.SetName("nginx")
+		return []*unstructured.Unstructured{scale}, nil
+	}
+
+	rf := &ResourceFetcher{
+		Client:    newSubresourceTestClient(t),
+		Namespace: "default",
+		ResourceOptions: loader.ResourceOptions{
+			Namespace:   "default",
+			Concurrency: 2,
+			BatchSize:   100,
+		},
+	}
+	info := &resourceTypeInfo{
+		gvkMap: map[schema.GroupVersionKind]bool{},
+		subresourceMap: map[schema.GroupVersionKind]v1alpha1.Subresource{
+			scaleGVK: scaleSubresource("deployments/scale"),
+		},
+	}
+
+	result, err := rf.loadResourcesConcurrently(info)
+	if err != nil {
+		t.Fatalf("loadResourcesConcurrently() error = %v", err)
+	}
+	if len(calls) != 1 || len(calls[0]) != 1 || calls[0][0] != scaleGVK {
+		t.Fatalf("expected a single loader call for %v, got %v", scaleGVK, calls)
+	}
+	if len(result) != 1 {
+		t.Fatalf("expected only the Scale subresource, got %d resources: %v", len(result), result)
+	}
+	for _, r := range result {
+		if r.GroupVersionKind() != scaleGVK || r.GetNamespace() != "default" || r.GetName() != "nginx" {
+			t.Errorf("unexpected resource %v %s/%s", r.GroupVersionKind(), r.GetNamespace(), r.GetName())
+		}
+	}
+}
