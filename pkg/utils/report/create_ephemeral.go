@@ -43,11 +43,29 @@ func IsNamespaceTerminationError(err error) bool {
 func CreateEphemeralReport(ctx context.Context, report reportsv1.ReportInterface, client versioned.Interface) (reportsv1.ReportInterface, error) {
 	switch v := report.(type) {
 	case *reportsv1.EphemeralReport:
-		report, err := client.ReportsV1().EphemeralReports(report.GetNamespace()).Create(ctx, v, metav1.CreateOptions{})
-		return report, err
+		if v == nil {
+			return nil, errNilReport
+		}
+		created, err := client.ReportsV1().EphemeralReports(v.GetNamespace()).Create(ctx, v, metav1.CreateOptions{})
+		if err != nil {
+			return nil, err
+		}
+		if created == nil {
+			return nil, nil
+		}
+		return created, nil
 	case *reportsv1.ClusterEphemeralReport:
-		report, err := client.ReportsV1().ClusterEphemeralReports().Create(ctx, v, metav1.CreateOptions{})
-		return report, err
+		if v == nil {
+			return nil, errNilReport
+		}
+		created, err := client.ReportsV1().ClusterEphemeralReports().Create(ctx, v, metav1.CreateOptions{})
+		if err != nil {
+			return nil, err
+		}
+		if created == nil {
+			return nil, nil
+		}
+		return created, nil
 	default:
 		return nil, errors.New("unknow type")
 	}
