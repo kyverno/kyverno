@@ -304,6 +304,18 @@ func TestEvaluateAutogenJSONPatchFailuresReadThePodTemplate(t *testing.T) {
 			require.Error(t, res.Error)
 			assert.Contains(t, res.Error.Error(), "/"+strings.Join(workload.template, "/")+"/metadata/annotations/missing")
 		},
+	}, {
+		name:       "copy without from is invalid and does not read the pod template",
+		expression: `[JSONPatch{op: "copy", path: "/metadata/labels/copied"}]`,
+		check:      requireRejectedWithoutTemplateCopy,
+	}, {
+		name:       "copy with an empty from is invalid and does not read the pod template",
+		expression: `[JSONPatch{op: "copy", from: "", path: "/metadata/labels/copied"}]`,
+		check:      requireRejectedWithoutTemplateCopy,
+	}, {
+		name:       "move without from is invalid and does not read the pod template",
+		expression: `[JSONPatch{op: "move", path: "/metadata/labels/moved"}]`,
+		check:      requireRejectedWithoutTemplateCopy,
 	}} {
 		for _, workload := range jsonPatchWorkloads {
 			t.Run(workload.controller+"/"+tt.name, func(t *testing.T) {
@@ -327,5 +339,17 @@ func TestEvaluateAutogenJSONPatchFailuresReadThePodTemplate(t *testing.T) {
 				tt.check(t, workload, res)
 			})
 		}
+	}
+}
+
+// requireRejectedWithoutTemplateCopy asserts that an operation which needs a
+// from pointer is rejected when the author gave none. The empty from that
+// JSONPatch reports for an unset field must not be mapped to the pod template
+// root, or the operation would succeed by copying the whole template.
+func requireRejectedWithoutTemplateCopy(t *testing.T, workload jsonPatchWorkload, res *EvaluationResult) {
+	t.Helper()
+	require.Error(t, res.Error)
+	if res.PatchedResource != nil {
+		assert.NotContains(t, nested(t, res.PatchedResource.Object, append(append([]string{}, workload.template...), "metadata")...), "labels/copied")
 	}
 }
