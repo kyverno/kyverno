@@ -585,6 +585,10 @@ func (c *controller) reconcileReport(
 	if err != nil {
 		return err
 	}
+	if target.GetUID() != uid {
+		// A resource recreated under the same name is queued under its own UID.
+		return nil
+	}
 	// load observed report
 	observed, err := c.getReport(ctx, namespace, name)
 	if err != nil {
@@ -721,6 +725,17 @@ func (c *controller) reconcileReport(
 		controllerutils.SetAnnotation(desired, annotationLastScanTime, time.Now().Format(time.RFC3339))
 	}
 	if c.policyReports {
+		// The resource may have been deleted or replaced while its policies were evaluated.
+		current, err := c.client.GetResource(ctx, gvk.GroupVersion().String(), gvk.Kind, resource.Namespace, resource.Name)
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if current.GetUID() != uid {
+			return nil
+		}
 		return c.storeReport(ctx, observed, desired)
 	}
 	return nil
