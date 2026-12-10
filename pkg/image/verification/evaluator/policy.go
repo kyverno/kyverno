@@ -245,39 +245,22 @@ func (c *compiledPolicy) EvaluateWithActivation(ctx context.Context, imgCtx imag
 			return &EvaluationResult{Exceptions: matchedExceptions, Trace: decision()}, nil
 		}
 	}
-	vars := lazy.NewMapValue(engine.VariablesType)
-	for name, variable := range c.variables {
-		vars.Append(name, func(*lazy.MapValue) ref.Val {
-			out, _, err := variable.ContextEval(ctx, data)
-			if c.trace {
-				if t, ok := c.tracedVariables[name]; ok {
-					// out is still the deciding program's value; the twin only explains it. Any
-					// variable the re-run reads comes from this same lazy map, so it matches.
-					details := engine.TraceDetails(ctx, t.Traced, data, err)
-					// variables are lazy, so this records them in the order they are first read
-					variableTraces = append(variableTraces, trace.NamedExpressionTrace{
-						Name:            name,
-						ExpressionTrace: buildExpressionTrace(t.AST, out, details, err),
-					})
-				}
-			}
-			// A budget refusal arrives together with a usable value (the counter is charged
-			// after evaluation), so it must win over the value, as the policy compilers do.
-			if engine.IsResourceError(err) {
-				return types.WrapErr(err)
-			}
-			if out != nil {
-				return out
-			}
-			if err != nil {
-				return types.WrapErr(err)
-			}
-			return nil
-		})
-	}
 	if isK8s {
-		data[engine.VariablesKey] = vars
-		c.bindContext(ctx, context, data)
+		c.bindActivation(ctx, context, data, func(name string, out ref.Val, err error) {
+			if !c.trace {
+				return
+			}
+			if t, ok := c.tracedVariables[name]; ok {
+				// out is still the deciding program's value; the twin only explains it. Any
+				// variable the re-run reads comes from this same lazy map, so it matches.
+				details := engine.TraceDetails(ctx, t.Traced, data, err)
+				// variables are lazy, so this records them in the order they are first read
+				variableTraces = append(variableTraces, trace.NamedExpressionTrace{
+					Name:            name,
+					ExpressionTrace: buildExpressionTrace(t.AST, out, details, err),
+				})
+			}
+		})
 	}
 
 	var gvr *metav1.GroupVersionResource
@@ -419,8 +402,32 @@ func (c *compiledPolicy) EvaluateWithActivation(ctx context.Context, imgCtx imag
 	return &EvaluationResult{Result: true, AuditAnnotations: auditAnnotations, MatchedImages: imgList, Trace: decision()}, nil
 }
 
-// bindContext binds the libraries that read the cluster to this request.
-func (c *compiledPolicy) bindContext(ctx context.Context, libctx libs.Context, data map[string]any) {
+// bindActivation adds what image extractors and validations can read beside the admission data:
+// the policy's variables, evaluated lazily against data, and the libraries that read the cluster.
+// record, if not nil, is called for each variable evaluated.
+func (c *compiledPolicy) bindActivation(ctx context.Context, libctx libs.Context, data map[string]any, record func(string, ref.Val, error)) {
+	vars := lazy.NewMapValue(engine.VariablesType)
+	for name, variable := range c.variables {
+		vars.Append(name, func(*lazy.MapValue) ref.Val {
+			out, _, err := variable.ContextEval(ctx, data)
+			if record != nil {
+				record(name, out, err)
+			}
+			// A budget refusal arrives together with a usable value (the counter is charged
+			// after evaluation), so it must win over the value, as the policy compilers do.
+			if engine.IsResourceError(err) {
+				return types.WrapErr(err)
+			}
+			if out != nil {
+				return out
+			}
+			if err != nil {
+				return types.WrapErr(err)
+			}
+			return nil
+		})
+	}
+	data[engine.VariablesKey] = vars
 	// The activation overrides the Lib's cel.Globals binding, so confine here too
 	// or a namespaced policy would reach the raw context at evaluation time.
 	data[engine.GlobalContextKey] = globalcontext.Context{ContextInterface: engine.ConfineGlobalContext(libctx, c.namespace)}
@@ -604,10 +611,11 @@ func (c *compiledPolicy) MutateDigestWithActivation(
 	}
 	// the profile without a resource type holds only the policy's own extractors
 	if custom := c.imageExtractors.ForResource(nil); len(custom) != 0 {
+		var bind func(map[string]any)
 		if isK8s(request) {
-			c.bindContext(ctx, libctx, data)
+			bind = func(data map[string]any) { c.bindActivation(ctx, libctx, data, nil) }
 		}
-		if err := c.pinExtractedImages(ctx, data, custom, resource, handled, pin); err != nil {
+		if err := c.pinExtractedImages(ctx, data, bind, custom, resource, handled, pin); err != nil {
 			errs = append(errs, err)
 		}
 	}

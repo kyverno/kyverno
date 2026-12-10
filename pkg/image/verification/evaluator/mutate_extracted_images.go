@@ -14,25 +14,32 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 )
 
-// extractorProbe marks a field to find out whether an image extractor reads it. It is short and
-// valid in a tag or a repository name, so the marked value still parses as an image reference.
-const extractorProbe = "-kvp"
+// probeDigest stands in for the digest a field would be pinned to, to find out whether an image
+// extractor reads the field.
+var probeDigest = "@sha256:" + strings.Repeat("0", 64)
 
 var pointerEscaper = strings.NewReplacer("~", "~0", "/", "~1")
 
 // pinExtractedImages calls pin for every field of resource that one of extractors reads an
 // unpinned, matching image from. An extractor returns images but not where they come from, so
-// each field holding such an image is marked in a copy of the resource and extracted again: the
-// field is read if the marked value comes back. An image an extractor computes, rather than
-// reads as it is, has no field to patch.
+// each field holding such an image is given a digest in a copy of the resource and extracted
+// again, and is pinned only if that value comes back. This leaves alone a field the extractors do
+// not read, and also one they stop returning once pinned, as pinning it would take the image out
+// of verification. An image an extractor computes has no field to patch.
+//
+// bind, if not nil, adds the variables and libraries to the data of each extraction.
 func (c *compiledPolicy) pinExtractedImages(
 	ctx context.Context,
 	data map[string]any,
+	bind func(map[string]any),
 	extractors map[string]engine.ImageExtractor,
 	resource unstructured.Unstructured,
 	handled sets.Set[string],
 	pin func(pointer, image string),
 ) error {
+	if bind != nil {
+		bind(data)
+	}
 	extracted, err := engine.ExtractImages(ctx, data, extractors)
 	if err != nil {
 		return fmt.Errorf("failed to extract images: %w", err)
@@ -57,13 +64,23 @@ func (c *compiledPolicy) pinExtractedImages(
 	object := resource.DeepCopy().Object
 	probed := maps.Clone(data)
 	probed[engine.ObjectKey] = object
+	// extractors can read the same object through request.object
+	if request, ok := data[engine.RequestKey].(map[string]any); ok && request["object"] != nil {
+		request = maps.Clone(request)
+		request["object"] = object
+		probed[engine.RequestKey] = request
+	}
 	reads := func(image string) (bool, error) {
+		// variables are cached once read, so each extraction needs its own
+		if bind != nil {
+			bind(probed)
+		}
 		found, err := engine.ExtractImages(ctx, probed, extractors)
 		if err != nil {
 			return false, fmt.Errorf("failed to locate image %s: %w", image, err)
 		}
 		for _, images := range found {
-			if slices.Contains(images, image+extractorProbe) {
+			if slices.Contains(images, image+probeDigest) {
 				return true, nil
 			}
 		}
@@ -90,7 +107,7 @@ func (c *compiledPolicy) pinExtractedImages(
 			if !wanted.Has(value) || handled.Has(pointer) {
 				return nil
 			}
-			set(value + extractorProbe)
+			set(value + probeDigest)
 			found, err := reads(value)
 			set(value)
 			if err != nil {
