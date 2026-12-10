@@ -6,7 +6,7 @@ This package implements the `kubectl-kyverno test` CLI command, which executes d
 
 1. **Test Loading (`test.go`, `load.go`)**:
    - Parses `kyverno-test.yaml` declarations including policies, resources, variables, and expected results.
-   - Discovers and loads test files from directories, Git repositories, or standard input.
+   - Discovers and loads test files from local directories or Git repositories. (Policy and resource paths may be read from standard input, but the test directory argument may not.)
 
 2. **Policy Execution (`test.go`)**:
    - Policies are applied against input resources to generate engine responses.
