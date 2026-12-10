@@ -22,7 +22,7 @@ func UpdateReport(ctx context.Context, report reportsv1.ReportInterface, client 
 			return nil, err
 		}
 		if updated == nil {
-			return nil, nil
+			return nil, errNilAPIResult
 		}
 		return &openreports.ReportAdapter{Report: updated}, nil
 	case *openreports.ClusterReportAdapter:
@@ -34,7 +34,7 @@ func UpdateReport(ctx context.Context, report reportsv1.ReportInterface, client 
 			return nil, err
 		}
 		if updated == nil {
-			return nil, nil
+			return nil, errNilAPIResult
 		}
 		return &openreports.ClusterReportAdapter{ClusterReport: updated}, nil
 	case *openreports.WgpolicyClusterReportAdapter:
@@ -46,7 +46,7 @@ func UpdateReport(ctx context.Context, report reportsv1.ReportInterface, client 
 			return nil, err
 		}
 		if wgpolr == nil {
-			return nil, nil
+			return nil, errNilAPIResult
 		}
 		return openreports.NewWGCpolAdapter(wgpolr), nil
 	case *openreports.WgpolicyReportAdapter:
@@ -58,7 +58,7 @@ func UpdateReport(ctx context.Context, report reportsv1.ReportInterface, client 
 			return nil, err
 		}
 		if wgpolr == nil {
-			return nil, nil
+			return nil, errNilAPIResult
 		}
 		return openreports.NewWGPolAdapter(wgpolr), nil
 	case *reportsv1.EphemeralReport:
@@ -70,7 +70,7 @@ func UpdateReport(ctx context.Context, report reportsv1.ReportInterface, client 
 			return nil, err
 		}
 		if updated == nil {
-			return nil, nil
+			return nil, errNilAPIResult
 		}
 		return updated, nil
 	case *reportsv1.ClusterEphemeralReport:
@@ -82,7 +82,7 @@ func UpdateReport(ctx context.Context, report reportsv1.ReportInterface, client 
 			return nil, err
 		}
 		if updated == nil {
-			return nil, nil
+			return nil, errNilAPIResult
 		}
 		return updated, nil
 	default:

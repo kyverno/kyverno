@@ -51,7 +51,7 @@ func CreateEphemeralReport(ctx context.Context, report reportsv1.ReportInterface
 			return nil, err
 		}
 		if created == nil {
-			return nil, nil
+			return nil, errNilAPIResult
 		}
 		return created, nil
 	case *reportsv1.ClusterEphemeralReport:
@@ -63,7 +63,7 @@ func CreateEphemeralReport(ctx context.Context, report reportsv1.ReportInterface
 			return nil, err
 		}
 		if created == nil {
-			return nil, nil
+			return nil, errNilAPIResult
 		}
 		return created, nil
 	default:

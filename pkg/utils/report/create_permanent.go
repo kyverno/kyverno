@@ -11,7 +11,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-var errNilReport = errors.New("report cannot be nil")
+var (
+	errNilReport    = errors.New("report cannot be nil")
+	errNilAPIResult = errors.New("API client returned nil report")
+)
 
 func CreatePermanentReport(ctx context.Context, report reportsv1.ReportInterface, client versioned.Interface, orClient openreportsclient.OpenreportsV1alpha1Interface) (reportsv1.ReportInterface, error) {
 	switch v := report.(type) {
@@ -24,7 +27,7 @@ func CreatePermanentReport(ctx context.Context, report reportsv1.ReportInterface
 			return nil, err
 		}
 		if created == nil {
-			return nil, nil
+			return nil, errNilAPIResult
 		}
 		return &openreports.ReportAdapter{Report: created}, nil
 	case *openreports.ClusterReportAdapter:
@@ -36,7 +39,7 @@ func CreatePermanentReport(ctx context.Context, report reportsv1.ReportInterface
 			return nil, err
 		}
 		if created == nil {
-			return nil, nil
+			return nil, errNilAPIResult
 		}
 		return &openreports.ClusterReportAdapter{ClusterReport: created}, nil
 	case *openreports.WgpolicyReportAdapter:
@@ -48,7 +51,7 @@ func CreatePermanentReport(ctx context.Context, report reportsv1.ReportInterface
 			return nil, err
 		}
 		if created == nil {
-			return nil, nil
+			return nil, errNilAPIResult
 		}
 		return openreports.NewWGPolAdapter(created), nil
 	case *openreports.WgpolicyClusterReportAdapter:
@@ -60,7 +63,7 @@ func CreatePermanentReport(ctx context.Context, report reportsv1.ReportInterface
 			return nil, err
 		}
 		if created == nil {
-			return nil, nil
+			return nil, errNilAPIResult
 		}
 		return openreports.NewWGCpolAdapter(created), nil
 	default:
