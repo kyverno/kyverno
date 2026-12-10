@@ -140,13 +140,11 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 // until the colliding object is gone.
 func (c *controller) skipVAPGeneration(ctx context.Context, policy engineapi.GenericPolicy, reason string, conflict bool) error {
 	pol := policy.AsValidatingPolicy()
-	// Write generated=false before deleting when the policy is currently marked generated: a
-	// failed delete part-way through the set must not leave Kyverno not enforcing it.
-	statusFirst := pol.Status.Generated
-	if statusFirst {
-		if err := c.updatePolicyStatus(ctx, policy, false, reason); err != nil {
-			return err
-		}
+	// Write generated=false before deleting anything. The informer copy can lag a previous
+	// generated=true write, so the cached status can't decide the order: a failed delete part-way
+	// through the set must not leave Kyverno not enforcing the policy.
+	if err := c.updatePolicyStatus(ctx, policy, false, reason); err != nil {
+		return err
 	}
 	// delete the base objects by name, which also removes objects left by an earlier incarnation
 	// of the policy, then everything else owned by this policy, such as autogen variants
@@ -155,11 +153,6 @@ func (c *controller) skipVAPGeneration(ctx context.Context, policy engineapi.Gen
 	}
 	if err := c.deleteGeneratedVAPs(ctx, pol.GetUID(), nil); err != nil {
 		return err
-	}
-	if !statusFirst {
-		if err := c.updatePolicyStatus(ctx, policy, false, reason); err != nil {
-			return err
-		}
 	}
 	if conflict {
 		return errors.New(reason)

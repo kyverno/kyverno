@@ -395,12 +395,15 @@ func (c *controller) createBinding(ctx context.Context, policy engineapi.Generic
 
 // deleteBaseVAPByName deletes the base ValidatingAdmissionPolicy and binding of a policy by name,
 // including objects with no owner or an older owner UID, which generation adopts. Objects owned by
-// a differently named ValidatingPolicy are left alone.
+// a differently named ValidatingPolicy are left alone. Deletes carry the cached object's UID as a
+// precondition, so an object replaced after the owner check is not deleted.
 func (c *controller) deleteBaseVAPByName(ctx context.Context, policyName string) error {
 	name := vapName(policyName)
 	if vap, err := c.getValidatingAdmissionPolicy(name); err == nil {
 		if _, foreign := foreignOwner(vap, policyName); !foreign {
-			if err := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies().Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			if err := deleteWithUID(ctx, vap, func(ctx context.Context, name string, opts metav1.DeleteOptions) error {
+				return c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies().Delete(ctx, name, opts)
+			}); err != nil {
 				return err
 			}
 		}
@@ -408,7 +411,9 @@ func (c *controller) deleteBaseVAPByName(ctx context.Context, policyName string)
 	bindingName := constructBindingName(name)
 	if binding, err := c.getValidatingAdmissionPolicyBinding(bindingName); err == nil {
 		if _, foreign := foreignOwner(binding, policyName); !foreign {
-			if err := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, bindingName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			if err := deleteWithUID(ctx, binding, func(ctx context.Context, name string, opts metav1.DeleteOptions) error {
+				return c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, name, opts)
+			}); err != nil {
 				return err
 			}
 		}

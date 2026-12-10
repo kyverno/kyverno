@@ -549,6 +549,56 @@ func TestHandleVAPGeneration_SkipWritesStatusBeforeDeleting(t *testing.T) {
 	assert.Contains(t, status.GetConditionStatus().Message, "not built-in controller names")
 }
 
+// TestHandleVAPGeneration_SkipWritesStatusBeforeDeletingWhenCacheLags checks that the skip path
+// writes generated=false before deleting even when the informer copy still says not generated,
+// because the cache can lag the controller's own generated=true write.
+func TestHandleVAPGeneration_SkipWritesStatusBeforeDeletingWhenCacheLags(t *testing.T) {
+	vpol := fanoutVpol([]string{"deployments", "cronjobs"})
+	c, kubeClient, _ := generatedController(t, vpol)
+	kubeClient.PrependReactor("delete", "validatingadmissionpolicybindings", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("delete exploded")
+	})
+
+	// the live status is generated=true, but the cached copy has not caught up
+	changed := cachedAs(vpol, false)
+	changed.Spec.AutogenConfiguration.PodControllers.Controllers = []string{"jobsets.v1alpha2.jobset.x-k8s.io"}
+	err := generate(c, changed)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "delete exploded")
+	status := policyStatus(t, c, fanoutName)
+	assert.False(t, status.Generated, "Kyverno must be enforcing before the set is torn down")
+}
+
+// TestHandleVAPGeneration_SkipDeletesBaseWithUIDPrecondition checks that the by-name delete of the
+// base objects carries the cached object's UID, so an object replaced after the owner check is kept.
+func TestHandleVAPGeneration_SkipDeletesBaseWithUIDPrecondition(t *testing.T) {
+	vpol := fanoutVpol([]string{"deployments", "cronjobs"})
+	c, kubeClient, _ := generatedController(t, vpol)
+	kubeClient.ClearActions()
+
+	changed := cachedAs(vpol, true)
+	changed.Spec.AutogenConfiguration.PodControllers.Controllers = []string{"jobsets.v1alpha2.jobset.x-k8s.io"}
+	require.NoError(t, generate(c, changed))
+
+	base := map[string]bool{vapName(fanoutName): false, constructBindingName(vapName(fanoutName)): false}
+	for _, action := range kubeClient.Actions() {
+		del, ok := action.(clienttesting.DeleteAction)
+		if !ok {
+			continue
+		}
+		if _, isBase := base[del.GetName()]; !isBase {
+			continue
+		}
+		base[del.GetName()] = true
+		opts := del.GetDeleteOptions()
+		require.NotNil(t, opts.Preconditions, "delete of %s must carry a precondition", del.GetName())
+		require.NotNil(t, opts.Preconditions.UID, "delete of %s must carry a UID precondition", del.GetName())
+	}
+	for name, deleted := range base {
+		assert.True(t, deleted, "%s should have been deleted", name)
+	}
+}
+
 // TestHandleVAPGeneration_LaggingInformer checks that objects that exist in the cluster but not yet
 // in the informer caches are updated, and that the policy is not flipped to not generated.
 func TestHandleVAPGeneration_LaggingInformer(t *testing.T) {
