@@ -183,6 +183,7 @@ working in that area: [`api/`](./api/AGENTS.md), [`pkg/engine/`](./pkg/engine/AG
 [`pkg/controllers/`](./pkg/controllers/AGENTS.md), [`pkg/event/`](./pkg/event/AGENTS.md), [`pkg/config/`](./pkg/config/AGENTS.md),
 [`pkg/deprecations/`](./pkg/deprecations/AGENTS.md), [`pkg/utils/admission/`](./pkg/utils/admission/AGENTS.md),
 [`pkg/utils/kube/`](./pkg/utils/kube/AGENTS.md), [`pkg/utils/jsonpointer/`](./pkg/utils/jsonpointer/AGENTS.md),
+[`pkg/utils/api/`](./pkg/utils/api/AGENTS.md),
 [`pkg/tls/`](./pkg/tls/AGENTS.md),
 [`cmd/cli/kubectl-kyverno/exception/`](./cmd/cli/kubectl-kyverno/exception/AGENTS.md),
 [`cmd/cli/kubectl-kyverno/commands/test/`](./cmd/cli/kubectl-kyverno/commands/test/AGENTS.md),
