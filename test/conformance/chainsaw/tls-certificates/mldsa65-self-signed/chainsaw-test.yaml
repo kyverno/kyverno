@@ -77,4 +77,3 @@ spec:
         content: |
           #!/bin/bash
           kubectl delete namespace test-mldsa65-self-signed --ignore-not-found=true
-          kubectl delete validatingpolicy require-labels-test --ignore-not-found=true
