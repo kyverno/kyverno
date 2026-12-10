@@ -12,11 +12,23 @@ spec:
         file: policy.yaml
     - assert:
         file: policy-assert.yaml
-  - name: check validatingadmissionpolicy not generated
+  - name: check validatingadmissionpolicies generated for the base and each autogen group
     try:
-    - error:
+    - assert:
         file: validatingadmissionpolicy.yaml
-  - name: check validatingadmissionpolicybinding not generated
+    - assert:
+        file: validatingadmissionpolicy-defaults.yaml
+    - assert:
+        file: validatingadmissionpolicy-cronjobs.yaml
+  - name: check validatingadmissionpolicybindings generated for the base and each autogen group
     try:
-    - error:
+    - assert:
         file: validatingadmissionpolicybinding.yaml
+    - assert:
+        file: validatingadmissionpolicybinding-defaults.yaml
+    - assert:
+        file: validatingadmissionpolicybinding-cronjobs.yaml
+  - name: check validatingwebhookconfiguration
+    try:
+    - assert:
+        file: validatingwebhookconfiguration.yaml

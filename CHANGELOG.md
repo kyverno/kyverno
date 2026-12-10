@@ -1,5 +1,6 @@
 ## Unreleased
 
+- feat(policy): generate a ValidatingAdmissionPolicy and binding for each pod-controller autogen group (`vpol-<name>-defaults`, `vpol-<name>-cronjobs`) when a `ValidatingPolicy` enables VAP generation, instead of skipping generation; generation is all-or-nothing and policies that need pod-template extraction (custom controller names, aliased `object`) are not generated (#17423)
 - fix(policy): scope background lists of namespaced triggers for generating and mutating policies to the policy namespace, while retaining matches for the policy's own Namespace (#18841)
 <!-- coderabbit-ai-generated:v1 -->
 

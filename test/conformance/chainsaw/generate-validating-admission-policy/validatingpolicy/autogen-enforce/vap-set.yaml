@@ -1,0 +1,26 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: vpol-autogen-enforce-binding
+spec:
+  policyName: vpol-autogen-enforce
+  validationActions:
+  - Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: vpol-autogen-enforce-defaults-binding
+spec:
+  policyName: vpol-autogen-enforce-defaults
+  validationActions:
+  - Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: vpol-autogen-enforce-cronjobs-binding
+spec:
+  policyName: vpol-autogen-enforce-cronjobs
+  validationActions:
+  - Deny

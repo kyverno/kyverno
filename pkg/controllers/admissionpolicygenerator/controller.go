@@ -222,7 +222,7 @@ func (c *controller) reconcile(ctx context.Context, logger logr.Logger, key, nam
 		// policies owned by another controller, such as Kyverno Authz, are never generated, and
 		// resources generated before the policy changed owners are removed
 		if !celpolicies.IsKyvernoOwned(vpol.Spec) {
-			return c.deleteGeneratedVAP(ctx, vpol.GetName(), vpol.GetUID())
+			return c.deleteGeneratedVAP(ctx, vpol.GetUID())
 		}
 		generateValidatingAdmissionPolicy := toggle.FromContext(ctx).GenerateValidatingAdmissionPolicy()
 		if !generateValidatingAdmissionPolicy {

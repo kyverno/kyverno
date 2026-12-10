@@ -40,24 +40,22 @@ func deleteIfGenerated[T metav1.Object](ctx context.Context, name string, owner 
 		logger.V(2).Info("skipping deletion of an admission policy resource that wasn't generated for this policy", "name", name)
 		return nil
 	}
+	return deleteWithUID(ctx, obj, del)
+}
+
+// deleteWithUID deletes obj conditionally on its UID and ignores NotFound.
+func deleteWithUID(ctx context.Context, obj metav1.Object, del deleteFunc) error {
 	uid := obj.GetUID()
-	if err := del(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}); err != nil && !apierrors.IsNotFound(err) {
+	if err := del(ctx, obj.GetName(), metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}); err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
 	return nil
 }
 
-// deleteGeneratedVAP deletes the ValidatingAdmissionPolicy and binding generated for a ValidatingPolicy.
-func (c *controller) deleteGeneratedVAP(ctx context.Context, policyName string, owner types.UID) error {
-	vapName := "vpol-" + policyName
-	if err := deleteIfGenerated(ctx, vapName, owner, c.getValidatingAdmissionPolicy, func(ctx context.Context, name string, opts metav1.DeleteOptions) error {
-		return c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies().Delete(ctx, name, opts)
-	}); err != nil {
-		return err
-	}
-	return deleteIfGenerated(ctx, constructBindingName(vapName), owner, c.getValidatingAdmissionPolicyBinding, func(ctx context.Context, name string, opts metav1.DeleteOptions) error {
-		return c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, name, opts)
-	})
+// deleteGeneratedVAP deletes every ValidatingAdmissionPolicy and binding generated for a
+// ValidatingPolicy, including the variants generated for pod-controller autogen groups.
+func (c *controller) deleteGeneratedVAP(ctx context.Context, owner types.UID) error {
+	return c.deleteGeneratedVAPs(ctx, owner, nil)
 }
 
 // deleteGeneratedMAP deletes the MutatingAdmissionPolicy and binding generated for a MutatingPolicy,

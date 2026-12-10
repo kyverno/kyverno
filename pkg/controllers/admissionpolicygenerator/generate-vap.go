@@ -6,16 +6,11 @@ import (
 	"fmt"
 	"time"
 
-	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/admissionpolicy"
-	vpolautogen "github.com/kyverno/kyverno/pkg/cel/policies/vpol/autogen"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	"github.com/kyverno/kyverno/pkg/event"
 	"github.com/kyverno/kyverno/pkg/toggle"
-	controllerutils "github.com/kyverno/kyverno/pkg/utils/controller"
-	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 )
 
 func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.GenericPolicy) (err error) {
@@ -41,56 +36,39 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 	}()
 	pol := policy.AsValidatingPolicy()
 	wantVap := pol.GetSpec().GenerateValidatingAdmissionPolicyEnabled()
-	shouldDelete := !wantVap
 
-	var celexceptions []policiesv1beta1.PolicyException
+	var set []generatedVAP
 	var reason string
+	// conflict is set when the skip reason is a name collision with another policy's objects. It is
+	// returned as an error so the delayed requeue keeps polling until the collision is gone.
+	var conflict bool
 	if wantVap {
-		// Read autogen from the spec: status.autogen is written later by the
-		// policystatus controller and can still be empty on a new policy.
-		autogenConfigs, err := vpolautogen.Autogen(pol)
+		celexceptions, err := c.getCELExceptions(policy.GetName(), pol.GetKind(), pol.GetNamespace())
 		if err != nil {
-			return fmt.Errorf("failed to compute autogen configs for %s: %w", pol.GetName(), err)
+			return fmt.Errorf("failed to get celexceptions by name %s: %v", policy.GetName(), err)
 		}
-		isAutogen := len(autogenConfigs) > 0
-		if isAutogen {
-			shouldDelete = true
-			reason = "skip generating ValidatingAdmissionPolicy: pod controllers autogen is enabled."
-		} else {
-			celexceptions, err = c.getCELExceptions(policy.GetName(), pol.GetKind(), pol.GetNamespace())
-			if err != nil {
-				return fmt.Errorf("failed to get celexceptions by name %s: %v", policy.GetName(), err)
+		// armed before any gate: an exception expiring can make a skipped policy generatable
+		c.requeueAtExpiry(policy.GetName(), "ValidatingPolicy", celexceptions)
+		failurePolicy := pol.GetFailurePolicy(toggle.FromContext(ctx).ForceFailurePolicyIgnore())
+		var skip string
+		set, skip, err = desiredVAPs(pol, failurePolicy, celexceptions)
+		if err != nil {
+			return err
+		}
+		if skip == "" {
+			if skip = c.findConflict(pol.GetName(), set); skip != "" {
+				conflict = true
 			}
-			c.requeueAtExpiry(policy.GetName(), "ValidatingPolicy", celexceptions)
-			if ok, msg := admissionpolicy.CanGenerateNativePolicy(celexceptions); !ok {
-				shouldDelete = true
-				reason = "skip generating ValidatingAdmissionPolicy: " + msg
-			}
+		}
+		if skip != "" {
+			reason = "skip generating ValidatingAdmissionPolicy: " + skip
 		}
 	} else {
 		reason = "skip generating ValidatingAdmissionPolicy: not enabled."
 	}
 
-	vapName := "vpol-" + policy.GetName()
-	vapBindingName := constructBindingName(vapName)
-	// get the ValidatingAdmissionPolicy and ValidatingAdmissionPolicyBinding if exists.
-	observedVAP, vapErr := c.getValidatingAdmissionPolicy(vapName)
-	observedVAPbinding, vapBindingErr := c.getValidatingAdmissionPolicyBinding(vapBindingName)
-
-	if shouldDelete {
-		// delete the ValidatingAdmissionPolicy if exist
-		if vapErr == nil {
-			if err := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies().Delete(ctx, vapName, metav1.DeleteOptions{}); err != nil {
-				return err
-			}
-		}
-		// delete the ValidatingAdmissionPolicyBinding if exist
-		if vapBindingErr == nil {
-			if err := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, vapBindingName, metav1.DeleteOptions{}); err != nil {
-				return err
-			}
-		}
-		return c.updatePolicyStatus(ctx, policy, false, reason)
+	if !wantVap || reason != "" {
+		return c.skipVAPGeneration(ctx, policy, reason, conflict)
 	}
 
 	// Expiry is armed before these permission checks, which return an error so the workqueue retains a retry.
@@ -110,91 +88,81 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 		}
 		return errors.New("insufficient permissions to generate ValidatingAdmissionPolicyBindings")
 	}
-	genericExceptions := make([]engineapi.GenericException, 0)
-	for _, exception := range celexceptions {
-		genericExceptions = append(genericExceptions, engineapi.NewCELPolicyException(&exception))
+
+	// Apply the whole set. generated stays false until every member exists, so a failure part-way
+	// leaves Kyverno enforcing the policy and the members created so far only double-enforce.
+	applyErr := c.buildVAPSet(policy, set)
+	for _, entry := range set {
+		if applyErr != nil {
+			break
+		}
+		applyErr = c.applyVAP(ctx, policy, entry)
+	}
+	if applyErr != nil {
+		// A foreign object that reached the informer after the conflict check is the same
+		// condition findConflict reports: skip, clean up this policy's objects, and poll.
+		var nameConflict *nameConflictError
+		if errors.As(applyErr, &nameConflict) {
+			return c.skipVAPGeneration(ctx, policy, "skip generating ValidatingAdmissionPolicy: "+nameConflict.Error(), true)
+		}
+		// Written unconditionally, not only when the cached status says generated: the cache can lag
+		// this controller's own previous write. An AlreadyExists from a lagging informer never gets
+		// here, because applyVAP falls back to updating the live object.
+		if statusErr := c.updatePolicyStatus(ctx, policy, false, "failed to generate ValidatingAdmissionPolicy: "+applyErr.Error()); statusErr != nil {
+			return errors.Join(applyErr, statusErr)
+		}
+		return applyErr
 	}
 
-	if vapErr != nil {
-		if !apierrors.IsNotFound(vapErr) {
-			return fmt.Errorf("failed to get validatingadmissionpolicy %s: %v", vapName, vapErr)
-		}
-		observedVAP = &admissionregistrationv1.ValidatingAdmissionPolicy{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: vapName,
-			},
-		}
+	keep := sets.New[string]()
+	for _, entry := range set {
+		keep.Insert(entry.name, entry.bindingName)
 	}
-	if vapBindingErr != nil {
-		if !apierrors.IsNotFound(vapBindingErr) {
-			return fmt.Errorf("failed to get validatingadmissionpolicybinding %s: %v", vapBindingName, vapBindingErr)
-		}
-		observedVAPbinding = &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: vapBindingName,
-			},
-		}
+	// A failed collection leaves the status as it is: the set is complete, so a stale variant only
+	// over-enforces a controller that was removed.
+	if err := c.deleteGeneratedVAPs(ctx, pol.GetUID(), keep); err != nil {
+		return err
 	}
 
-	// Build from a copy carrying the effective failure policy. The informer-cached policy must
-	// not be mutated, and an unset field would be defaulted by the API server to Fail.
-	buildPolicy := policy
-	if vpol := policy.AsValidatingPolicy(); vpol != nil {
-		failurePolicy := vpol.GetFailurePolicy(toggle.FromContext(ctx).ForceFailurePolicyIgnore())
-		policyCopy := *vpol
-		policyCopy.Spec = vpol.Spec
-		policyCopy.Spec.FailurePolicy = &failurePolicy
-		buildPolicy = engineapi.NewValidatingPolicy(&policyCopy)
-	}
-
-	if observedVAP.ResourceVersion == "" {
-		err := admissionpolicy.BuildValidatingAdmissionPolicy(c.discoveryClient, observedVAP, buildPolicy, genericExceptions)
-		if err != nil {
-			return fmt.Errorf("failed to build validatingadmissionpolicy %s: %v", observedVAP.GetName(), err)
-		}
-		_, err = c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies().Create(ctx, observedVAP, metav1.CreateOptions{})
-		if err != nil {
-			return fmt.Errorf("failed to create validatingadmissionpolicy %s: %v", observedVAP.GetName(), err)
-		}
-	} else {
-		_, err := controllerutils.Update(
-			ctx,
-			observedVAP,
-			c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies(),
-			func(observed *admissionregistrationv1.ValidatingAdmissionPolicy) error {
-				return admissionpolicy.BuildValidatingAdmissionPolicy(c.discoveryClient, observed, buildPolicy, genericExceptions)
-			})
-		if err != nil {
-			return fmt.Errorf("failed to update validatingadmissionpolicy %s: %v", observedVAP.GetName(), err)
-		}
-	}
-
-	if observedVAPbinding.ResourceVersion == "" {
-		err := admissionpolicy.BuildValidatingAdmissionPolicyBinding(observedVAPbinding, policy)
-		if err != nil {
-			return fmt.Errorf("failed to build validatingadmissionpolicybinding %s: %v", observedVAPbinding.GetName(), err)
-		}
-		_, err = c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Create(ctx, observedVAPbinding, metav1.CreateOptions{})
-		if err != nil {
-			return fmt.Errorf("failed to create validatingadmissionpolicybinding %s: %v", observedVAPbinding.GetName(), err)
-		}
-	} else {
-		_, err := controllerutils.Update(
-			ctx,
-			observedVAPbinding,
-			c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings(),
-			func(observed *admissionregistrationv1.ValidatingAdmissionPolicyBinding) error {
-				return admissionpolicy.BuildValidatingAdmissionPolicyBinding(observed, policy)
-			})
-		if err != nil {
-			return fmt.Errorf("failed to update validatingadmissionpolicybinding %s: %v", observedVAPbinding.GetName(), err)
-		}
-	}
-
+	// the status message stays empty on success, which is how the API documents a generated policy
 	if err := c.updatePolicyStatus(ctx, policy, true, ""); err != nil {
 		return err
 	}
-	c.eventGen.Add(event.NewValidatingAdmissionPolicyEvent(policy, observedVAP.Name, observedVAPbinding.Name)...)
+	for _, entry := range set {
+		c.eventGen.Add(event.NewValidatingAdmissionPolicyEvent(policy, entry.name, entry.bindingName)...)
+	}
 
+	return nil
+}
+
+// skipVAPGeneration removes every ValidatingAdmissionPolicy and binding generated for the policy and
+// records why in its status. A conflict is returned as an error so the delayed requeue keeps polling
+// until the colliding object is gone.
+func (c *controller) skipVAPGeneration(ctx context.Context, policy engineapi.GenericPolicy, reason string, conflict bool) error {
+	pol := policy.AsValidatingPolicy()
+	// Write generated=false before deleting when the policy is currently marked generated: a
+	// failed delete part-way through the set must not leave Kyverno not enforcing it.
+	statusFirst := pol.Status.Generated
+	if statusFirst {
+		if err := c.updatePolicyStatus(ctx, policy, false, reason); err != nil {
+			return err
+		}
+	}
+	// delete the base objects by name, which also removes objects left by an earlier incarnation
+	// of the policy, then everything else owned by this policy, such as autogen variants
+	if err := c.deleteBaseVAPByName(ctx, pol.GetName()); err != nil {
+		return err
+	}
+	if err := c.deleteGeneratedVAPs(ctx, pol.GetUID(), nil); err != nil {
+		return err
+	}
+	if !statusFirst {
+		if err := c.updatePolicyStatus(ctx, policy, false, reason); err != nil {
+			return err
+		}
+	}
+	if conflict {
+		return errors.New(reason)
+	}
 	return nil
 }
