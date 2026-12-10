@@ -2,6 +2,7 @@ package imageverify
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/google/cel-go/cel"
@@ -121,6 +122,25 @@ func Test_arch_signature(t *testing.T) {
 	}
 	assert.Equal(t, int64(1), sig("arm64"))
 	assert.Equal(t, int64(0), sig("amd64"))
+}
+
+func Test_cached_failure_keeps_reason_and_skips_registry(t *testing.T) {
+	t.Parallel()
+	it := newIndexTest(t, false)
+	it.attach(t, it.children[0], amd64Payload)
+	it.image = it.repo.Digest(it.index.String()).String()
+	cache, err := imageverifycache.New(imageverifycache.WithMaxSize(0), imageverifycache.WithTTLDuration(0))
+	require.NoError(t, err)
+
+	require.Equal(t, int64(0), it.verifyAttestations(it.runtimeWithCache(t, cache)))
+	calls := it.notary.calls
+
+	second := it.runtimeWithCache(t, cache)
+	require.Equal(t, int64(0), it.verifyAttestations(second))
+	assert.Equal(t, calls, it.notary.calls, "a recent failure is not retried")
+	diagnostics := strings.Join(second.diagnostics.entries, "\n")
+	assert.Contains(t, diagnostics, "verification failed recently")
+	assert.Contains(t, diagnostics, "platform image "+it.children[1].Digest.String())
 }
 
 func Test_arch_overloads_compile(t *testing.T) {

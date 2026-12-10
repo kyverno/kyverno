@@ -17,6 +17,13 @@ import (
 
 const (
 	defaultTTL = 1 * time.Hour
+	// DefaultFailureTTL is how long a failed verification is remembered. It is
+	// short so an attestation attached after a failure is seen soon, while still
+	// sparing the registry repeated failing checks, such as an Audit policy on
+	// an unsigned image or a Deployment retrying a denied Pod.
+	DefaultFailureTTL = 30 * time.Second
+	// maxFailureReason bounds the reason stored with a failure entry.
+	maxFailureReason = 4 << 10
 	// DefaultMaxSize is the default cache budget in bytes (10 MiB).
 	DefaultMaxSize = 10 << 20
 	// expectedEntryCost is the average entry cost assumed when sizing
@@ -26,9 +33,10 @@ const (
 )
 
 type cache struct {
-	logger  logr.Logger
-	maxSize int64
-	ttl     time.Duration
+	logger     logr.Logger
+	maxSize    int64
+	ttl        time.Duration
+	failureTTL time.Duration
 
 	// keyed on a combination of attestation hash, attestor hash and image digest.
 	// its goal is to save work in two cases. this exact attestor hash has verified
@@ -40,7 +48,7 @@ type cache struct {
 type Option = func(*cache) error
 
 func New(options ...Option) (Client, error) {
-	cache := &cache{}
+	cache := &cache{failureTTL: DefaultFailureTTL}
 	for _, opt := range options {
 		if err := opt(cache); err != nil {
 			return nil, err
@@ -193,6 +201,58 @@ func hasUnbindableKeyMaterial(attestors []v1beta1.Attestor) bool {
 		}
 	}
 	return false
+}
+
+// WithFailureTTLDuration sets how long a failed verification is remembered.
+// 0 disables caching of failed verifications.
+func WithFailureTTLDuration(t time.Duration) Option {
+	return func(c *cache) error {
+		if t < 0 {
+			return fmt.Errorf("failure TTL must not be negative: %s", t)
+		}
+		c.failureTTL = t
+		return nil
+	}
+}
+
+// failureKey returns the key of a failure entry, or "" when the result must not
+// be cached. The prefix keeps it apart from the success entry for the same
+// image, attestors, and attestation.
+func (c *cache) failureKey(imageRef string, attestors []v1beta1.Attestor, attestation *v1beta1.Attestation) (string, error) {
+	if c.failureTTL <= 0 {
+		return "", nil
+	}
+	key, err := c.key(imageRef, attestors, attestation)
+	if err != nil || key == "" {
+		return "", err
+	}
+	return "failure|" + key, nil
+}
+
+func (c *cache) SetFailure(imageRef string, attestors []v1beta1.Attestor, attestation *v1beta1.Attestation, reason string) error {
+	key, err := c.failureKey(imageRef, attestors, attestation)
+	if err != nil || key == "" {
+		return err
+	}
+	if len(reason) > maxFailureReason {
+		reason = reason[:maxFailureReason]
+	}
+	c.cache.SetWithTTL(key, reason, int64(1+len(reason)), c.failureTTL)
+	c.cache.Wait()
+	return nil
+}
+
+func (c *cache) GetFailure(imageRef string, attestors []v1beta1.Attestor, attestation *v1beta1.Attestation) (bool, string, error) {
+	key, err := c.failureKey(imageRef, attestors, attestation)
+	if err != nil || key == "" {
+		return false, "", err
+	}
+	val, found := c.cache.Get(key)
+	if !found {
+		return false, "", nil
+	}
+	reason, _ := val.(string)
+	return true, reason, nil
 }
 
 // key returns the entry key, or "" when the result must not be cached.

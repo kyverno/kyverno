@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"slices"
 
 	"github.com/go-logr/logr"
@@ -13,6 +15,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	gcrv1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/cel/compiler"
 	"github.com/kyverno/kyverno/pkg/cel/matching"
@@ -245,6 +248,9 @@ func (f *IvFuncs) verifySignatures(ctx context.Context, image string, attestors 
 			return len(attestors), nil
 		}
 	}
+	if f.cachedFailure(image, attestors, nil, "", mode) {
+		return 0, nil
+	}
 
 	// Fetch image data once before the loop: the image reference and
 	// credentials are the same for every attestor.
@@ -254,6 +260,7 @@ func (f *IvFuncs) verifySignatures(ctx context.Context, image string, attestors 
 	}
 
 	count := 0
+	transient := false
 	for _, attestor := range attestors {
 		if !attestor.IsCosign() && !attestor.IsNotary() {
 			continue
@@ -274,6 +281,7 @@ func (f *IvFuncs) verifySignatures(ctx context.Context, image string, attestors 
 			}
 		}
 		if err != nil {
+			transient = transient || isTransient(err)
 			f.diagnostics.record(image, attestor.Name, "", err)
 			f.logger.V(6).Info("image signature verification failed", "image", image, "attestor", attestor.Name, "type", attestorType(attestor), "error", err)
 		} else {
@@ -286,6 +294,9 @@ func (f *IvFuncs) verifySignatures(ctx context.Context, image string, attestors 
 		if _, err := f.ivCache.Set(image, attestors, nil, nil); err != nil {
 			f.logger.Error(err, "error occurred during image verify cache set", "image", image)
 		}
+	}
+	if count == 0 && !transient && ctx.Err() == nil {
+		f.cacheFailure(image, attestors, nil, "")
 	}
 	if mode.record && len(attestors) > 0 {
 		f.verifications.Record(image, count == len(attestors))
@@ -392,12 +403,16 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 			}
 		}
 	}
+	if f.cachedFailure(image, attestors, &attest, attestation, mode) {
+		return 0, nil
+	}
 	img, err := f.imgCtx.Get(ctx, image, WithRequestContext(ctx, f.authOpts), f.nameOpts)
 	if err != nil {
 		return 0, fmt.Errorf("failed to get imagedata: %v", err)
 	}
 
 	count := 0
+	transient := false
 	var verifiedReferrers []gcrv1.Descriptor
 	for _, attestor := range attestors {
 		if !attestor.IsCosign() && !attestor.IsNotary() {
@@ -424,6 +439,7 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 			}
 		}
 		if err != nil {
+			transient = transient || isTransient(err)
 			f.diagnostics.record(image, attestor.Name, attestation, err)
 			f.logger.V(6).Info("attestation signature verification failed", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", attestorType(attestor), "error", err)
 		} else {
@@ -452,6 +468,9 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 				f.logger.Error(err, "error occurred during image verify cache set", "image", image)
 			}
 		}
+	}
+	if count == 0 && !transient && ctx.Err() == nil {
+		f.cacheFailure(image, attestors, &attest, attestation)
 	}
 	if mode.record && len(attestors) > 0 {
 		f.verifications.Record(image, count == len(attestors))
@@ -686,4 +705,56 @@ func (f *IvFuncs) markPlatformImagePayload(key string) {
 		f.platformImagePayload = map[string]bool{}
 	}
 	f.platformImagePayload[key] = true
+}
+
+// cachedFailure reports whether no attestor verified image within the failure
+// TTL. On a hit it restores the recorded reason as a diagnostic, so a denial
+// still says why, and records the result like a fresh verification would.
+func (f *IvFuncs) cachedFailure(image string, attestors []v1beta1.Attestor, attest *v1beta1.Attestation, attestation string, mode verifyMode) bool {
+	if f.ivCache == nil || len(attestors) == 0 {
+		return false
+	}
+	found, reason, err := f.ivCache.GetFailure(image, attestors, attest)
+	if err != nil {
+		f.logger.Error(err, "error occurred during image verify cache get", "image", image)
+		return false
+	}
+	if !found {
+		return false
+	}
+	f.logger.V(4).Info("image verification failure cache hit", "image", image, "attestation", attestation, "policy", f.policy.GetName())
+	f.diagnostics.record(image, "", attestation, fmt.Errorf("verification failed recently, not retried yet: %s", reason))
+	if mode.record {
+		f.verifications.Record(image, false)
+	}
+	return true
+}
+
+// cacheFailure records that no attestor verified image, with the diagnostics
+// gathered for it as the reason.
+func (f *IvFuncs) cacheFailure(image string, attestors []v1beta1.Attestor, attest *v1beta1.Attestation, attestation string) {
+	if f.ivCache == nil || len(attestors) == 0 {
+		return
+	}
+	if err := f.ivCache.SetFailure(image, attestors, attest, f.diagnostics.reason(image, attestation)); err != nil {
+		f.logger.Error(err, "error occurred during image verify cache set", "image", image)
+	}
+}
+
+// isTransient reports whether err may not recur on the next attempt: the
+// request was cancelled or timed out, or the registry was unavailable or rate
+// limited. Such a failure says nothing about the image, so it is not cached.
+func isTransient(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	var terr *transport.Error
+	if errors.As(err, &terr) {
+		return terr.StatusCode == http.StatusTooManyRequests || terr.StatusCode >= http.StatusInternalServerError
+	}
+	return false
 }

@@ -28,6 +28,26 @@ func (r Runtime) BeginValidation() {
 	}
 }
 
+// reason returns the diagnostics recorded for image and attestation, joined, so
+// a cached failure can report why it failed.
+func (d *verificationDiagnostics) reason(image, attestation string) string {
+	if d == nil {
+		return ""
+	}
+	prefix := fmt.Sprintf("image %q, ", image)
+	var matching []string
+	for _, entry := range d.entries {
+		if !strings.HasPrefix(entry, prefix) {
+			continue
+		}
+		if attestation != "" && !strings.Contains(entry, fmt.Sprintf(", attestation %q: ", attestation)) {
+			continue
+		}
+		matching = append(matching, strings.TrimPrefix(entry, prefix))
+	}
+	return strings.Join(matching, "; ")
+}
+
 // VerificationDiagnostics returns an immutable, bounded message suffix for the
 // current validation. Snapshot it before evaluating messages or audit annotations.
 func (r Runtime) VerificationDiagnostics() string {

@@ -186,7 +186,7 @@ func Test_impl_verify_referrer_attestation_degraded_cache_entry_reverifies(t *te
 	}
 }
 
-func Test_impl_verify_referrer_attestation_failure_is_not_cached_or_exposed(t *testing.T) {
+func Test_impl_verify_referrer_attestation_failure_is_cached_briefly_and_not_exposed(t *testing.T) {
 	t.Parallel()
 	rt := newReferrerTest(t)
 	rt.push(t, `{"signed":false}`)
@@ -196,7 +196,22 @@ func Test_impl_verify_referrer_attestation_failure_is_not_cached_or_exposed(t *t
 		require.Equal(t, int64(0), count.Value())
 		assert.True(t, types.IsError(payload()), "extractPayload() must not return a referrer nobody verified")
 	}
-	assert.Equal(t, 2, rt.notary.calls, "a failed verification must not be cached")
+	assert.Equal(t, 1, rt.notary.calls, "a failed verification is remembered for the failure TTL")
+}
+
+func Test_impl_verify_referrer_attestation_failure_not_cached_without_failure_ttl(t *testing.T) {
+	t.Parallel()
+	rt := newReferrerTest(t)
+	var err error
+	rt.ivCache, err = imageverifycache.New(imageverifycache.WithMaxSize(0), imageverifycache.WithTTLDuration(0), imageverifycache.WithFailureTTLDuration(0))
+	require.NoError(t, err)
+	rt.push(t, `{"signed":false}`)
+
+	for range 2 {
+		count, _ := rt.admit(t)
+		require.Equal(t, int64(0), count.Value())
+	}
+	assert.Equal(t, 2, rt.notary.calls, "a zero failure TTL disables caching of failures")
 }
 
 func Test_verifiedReferrersPayload_dedupes_and_keeps_only_restore_fields(t *testing.T) {

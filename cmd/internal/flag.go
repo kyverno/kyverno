@@ -69,9 +69,10 @@ var (
 	// image verify payload limit
 	imageVerifyPayloadLimit int64
 	// image verify cache
-	imageVerifyCacheEnabled     bool
-	imageVerifyCacheTTLDuration time.Duration
-	imageVerifyCacheMaxSize     int64
+	imageVerifyCacheEnabled            bool
+	imageVerifyCacheTTLDuration        time.Duration
+	imageVerifyCacheFailureTTLDuration time.Duration
+	imageVerifyCacheMaxSize            int64
 	// image data cache
 	imageDataCacheEnabled        bool
 	imageDataCacheMaxSize        int64
@@ -176,6 +177,7 @@ func initImageVerifyCacheFlags() {
 	flag.BoolVar(&imageVerifyCacheEnabled, "imageVerifyCacheEnabled", true, "Enable a TTL cache for verified images.")
 	flag.Int64Var(&imageVerifyCacheMaxSize, "imageVerifyCacheMaxSize", imageverifycache.DefaultMaxSize, "Maximum size of the TTL cache in bytes. Each entry is charged the size of the attestation payloads it stores plus a small fixed overhead, so actual memory use is somewhat higher than this value. Default is 10485760 (10 MiB). 0 sets the value to default.")
 	flag.DurationVar(&imageVerifyCacheTTLDuration, "imageVerifyCacheTTLDuration", 60*time.Minute, "Maximum TTL value for a cache expressed as duration. Default is 60m. 0 sets the value to default.")
+	flag.DurationVar(&imageVerifyCacheFailureTTLDuration, "imageVerifyCacheFailureTTLDuration", imageverifycache.DefaultFailureTTL, "How long a failed image verification is remembered, so repeated checks of an image without a matching signature or attestation skip the registry. Keep it short: an attestation attached after a failure is seen once the entry expires. Default is 30s. 0 disables caching of failed verifications.")
 }
 
 func initImageDataCacheFlags() {
