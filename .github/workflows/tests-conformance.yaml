@@ -13,6 +13,10 @@ on:
       release-sha:
         type: string
         default: ""
+      use-github-token:
+        description: Pass the workflow token to conformance tests
+        type: boolean
+        default: true
       matrix:
         description: >-
           Kubernetes versions to test: full runs every supported version,
@@ -51,7 +55,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: standard
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: assert
 
   cel-http:
@@ -73,7 +77,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: standard
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: cel/http
 
   deleting-policies:
@@ -96,7 +100,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: standard
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: deleting-policies
           shard-index: ${{ matrix.shard-index }}
           shard-count: 6
@@ -120,7 +124,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: standard,legacy-denial-probe
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: deprecations
 
   events:
@@ -142,7 +146,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: standard
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: events
 
   force-failure-policy-ignore:
@@ -164,7 +168,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: standard,force-failure-policy-ignore
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: force-failure-policy-ignore
 
   generate-mutating-admission-policy:
@@ -187,7 +191,7 @@ jobs:
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kind-config: ./scripts/config/kind/vap-v1beta1.yaml
           kyverno-configs: standard,generate-mutating-admission-policy
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: generate-mutating-admission-policy
 
   generate-mutating-admission-policy-v1:
@@ -209,7 +213,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: standard,generate-mutating-admission-policy
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: generate-mutating-admission-policy-v1
 
   generate-validating-admission-policy:
@@ -231,7 +235,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: standard
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: generate-validating-admission-policy
 
   generating-policies:
@@ -254,7 +258,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: standard
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: generating-policies
           shard-index: ${{ matrix.shard-index }}
           shard-count: 6
@@ -279,7 +283,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: standard
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: globalcontext
 
   policy-exception-metrics:
@@ -301,7 +305,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: standard
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: metrics/policy-exception
           explicit-install-settings: --set admissionController.replicas=2
 
@@ -325,7 +329,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: standard
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: image-validating-policies
           shard-index: ${{ matrix.shard-index }}
           shard-count: 3
@@ -349,7 +353,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: standard
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: lease
 
   mutate:
@@ -372,7 +376,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: standard
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: mutate
           shard-index: ${{ matrix.shard-index }}
           shard-count: 3
@@ -397,7 +401,7 @@ jobs:
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kind-config: ./scripts/config/kind/vap-v1beta1.yaml
           kyverno-configs: standard,mutating-admission-policy-reports
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: mutating-admission-policy-reports
 
   mutating-admission-policy-reports-v1:
@@ -419,7 +423,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: standard,mutating-admission-policy-reports
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: mutating-admission-policy-reports-v1
 
   mutating-policies:
@@ -442,7 +446,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: standard
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: mutating-policies
           shard-index: ${{ matrix.shard-index }}
           shard-count: 3
@@ -466,7 +470,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: standard
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: namespaced-deleting-policies
 
   namespaced-generating-policies:
@@ -489,7 +493,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: standard
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: namespaced-generating-policies
           shard-index: ${{ matrix.shard-index }}
           shard-count: 3
@@ -513,7 +517,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: standard
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: namespaced-image-validating-policies
 
   namespaced-mutating-policies:
@@ -535,7 +539,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: standard
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: namespaced-mutating-policies
 
   namespaced-validating-policies:
@@ -558,7 +562,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: standard
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: namespaced-validating-policies
           shard-index: ${{ matrix.shard-index }}
           shard-count: 3
@@ -582,7 +586,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: default
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: policy-exceptions-disabled
 
   rbac:
@@ -605,7 +609,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: ${{ matrix.kyverno-configs }}
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: rbac
           variant: ${{ matrix.kyverno-configs }}
 
@@ -629,7 +633,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: standard
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: reports
           shard-index: ${{ matrix.shard-index }}
           shard-count: 3
@@ -653,7 +657,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: standard,ttl
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: ttl
 
   validating-admission-policy-reports:
@@ -675,7 +679,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: standard
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: validating-admission-policy-reports
 
   validating-policies:
@@ -698,7 +702,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: standard
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: validating-policies
           shard-index: ${{ matrix.shard-index }}
           shard-count: 5
@@ -722,7 +726,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: standard
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: webhook-bootstrap-exclusion
 
   monitor-helm-secret-size:
@@ -823,7 +827,7 @@ jobs:
       - name: Test with Chainsaw
         shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
         run: |
           set -e
           mkdir -p "$GITHUB_WORKSPACE/release-reports"
@@ -1128,7 +1132,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: standard
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: tls-certificates/${{ matrix.key-algorithm.test-dir }}
           install-cert-manager: 'true'
           explicit-install-settings: ${{ matrix.key-algorithm.helm-settings }}
@@ -1160,7 +1164,7 @@ jobs:
           node-image: ${{ fromJSON(needs.kubernetes-matrix.outputs.images)[matrix.k8s-version] }}
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kyverno-configs: standard
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: tls-certificates/${{ matrix.key-algorithm.test-dir }}
           explicit-install-settings: ${{ matrix.key-algorithm.helm-settings }}
 
@@ -1204,6 +1208,6 @@ jobs:
           kind-version: ${{ needs.kubernetes-matrix.outputs.kind-version }}
           kubectl-version: v1.37.0
           kyverno-configs: standard
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ inputs.use-github-token && secrets.GITHUB_TOKEN || '' }}
           tests-path: tls-certificates/mldsa65-self-signed
           explicit-install-settings: --set admissionController.tlsKeyAlgorithm=MLDSA65 --set cleanupController.tlsKeyAlgorithm=MLDSA65
