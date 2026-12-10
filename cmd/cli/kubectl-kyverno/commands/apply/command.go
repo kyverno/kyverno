@@ -130,6 +130,7 @@ type ApplyCommandConfig struct {
 	Concurrent                int
 	BatchSize                 int
 	ContinueOnError           bool
+	discoveryWarnings         io.Writer
 	ShowPerformance           bool
 	CrdPaths                  []string
 	deprecationWarnings       []string
@@ -164,6 +165,7 @@ func Command() *cobra.Command {
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) (err error) {
 			out := cmd.OutOrStdout()
+			applyCommandConfig.discoveryWarnings = cmd.ErrOrStderr()
 			if applyCommandConfig.PolicyReport || applyCommandConfig.GenerateExceptions || applyCommandConfig.Stdin {
 				removeColor = true
 			}
@@ -1160,7 +1162,7 @@ func (c *ApplyCommandConfig) loadResources(out io.Writer, paths []string, polici
 	if c.resourceRequestInfo == nil {
 		c.resourceRequestInfo = make(map[*unstructured.Unstructured]common.ResourceRequestInfo)
 	}
-	resources, err := common.GetResourceAccordingToResourcePath(out, nil, paths, c.Cluster, policies, dClient, c.Namespace, c.PolicyReport, c.ClusterWideResources, "", resourceOptions, c.ShowPerformance, c.resourceRequestInfo)
+	resources, err := common.GetResourceAccordingToResourcePath(out, c.discoveryWarnings, nil, paths, c.Cluster, policies, dClient, c.Namespace, c.PolicyReport, c.ClusterWideResources, "", resourceOptions, c.ShowPerformance, c.resourceRequestInfo)
 	if err != nil {
 		return resources, nil, fmt.Errorf("failed to load resources (%w)", err)
 	}

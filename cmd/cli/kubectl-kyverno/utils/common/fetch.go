@@ -51,6 +51,7 @@ type ResourceRequestInfo struct {
 type ResourceFetcher struct {
 	RequestInfo          map[*unstructured.Unstructured]ResourceRequestInfo
 	Out                  io.Writer
+	WarningOut           io.Writer
 	Policies             []engineapi.GenericPolicy
 	ResourcePaths        []string
 	Client               dclient.Interface
@@ -229,26 +230,19 @@ func (rf *ResourceFetcher) getKindsFromPolicy(
 	if matchResources == nil {
 		return nil
 	}
-	// The deferred REST mapper can discard partial discovery errors and report
-	// a missing kind instead. Check discovery for the policy's selected versions.
+	// The deferred REST mapper can turn partial discovery errors into no-match errors.
 	if disco := rf.Client.Discovery(); disco != nil && disco.CachedDiscoveryInterface() != nil {
-		if _, _, err := disco.CachedDiscoveryInterface().ServerGroupsAndResources(); err != nil {
-			failed, partial := discovery.GroupDiscoveryFailedErrorGroups(err)
-			if !partial {
-				return fmt.Errorf("discover API resources: %w", err)
-			}
-			for gv, cause := range failed {
-				for _, rule := range matchResources.ResourceRules {
-					for _, group := range rule.APIGroups {
-						for _, version := range rule.APIVersions {
-							if wildcard.Match(group, gv.Group) && wildcard.Match(version, gv.Version) {
-								return fmt.Errorf("discover API resources for %s: %w", gv, cause)
-							}
-						}
-					}
-				}
+		_, served, err := disco.CachedDiscoveryInterface().ServerGroupsAndResources()
+		if err != nil {
+			if err := rf.handlePartialDiscovery(matchResources.ResourceRules, err); err != nil {
+				return err
 			}
 		}
+		exact, err := rf.addWildcardResources(matchResources.ResourceRules, served, info)
+		if err != nil {
+			return err
+		}
+		matchResources = &admissionregistrationv1.MatchResources{ResourceRules: exact}
 	}
 	restMapper, err := utils.GetRESTMapper(rf.Client)
 	if err != nil {
@@ -266,11 +260,106 @@ func (rf *ResourceFetcher) getKindsFromPolicy(
 	return nil
 }
 
+func (rf *ResourceFetcher) handlePartialDiscovery(rules []admissionregistrationv1.NamedRuleWithOperations, err error) error {
+	failed, partial := discovery.GroupDiscoveryFailedErrorGroups(err)
+	if !partial {
+		return fmt.Errorf("discover API resources: %w", err)
+	}
+	var skipped []error
+	for gv, cause := range failed {
+		matched := false
+		for _, rule := range rules {
+			for _, group := range rule.APIGroups {
+				for _, version := range rule.APIVersions {
+					if !wildcard.Match(group, gv.Group) || !wildcard.Match(version, gv.Version) {
+						continue
+					}
+					if !rf.ResourceOptions.ContinueOnError || (group == gv.Group && version == gv.Version) ||
+						errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
+						return fmt.Errorf("discover API resources for %s: %w", gv, cause)
+					}
+					matched = true
+				}
+			}
+		}
+		if matched {
+			skipped = append(skipped, fmt.Errorf("%s: %w", gv, cause))
+		}
+	}
+	if len(skipped) != 0 {
+		warningOut := rf.WarningOut
+		if warningOut == nil {
+			warningOut = rf.Out
+		}
+		if warningOut != nil {
+			fmt.Fprintf(warningOut, "Warning: cluster scan is incomplete because discovery failed for wildcard-selected APIs: %v\n", errors.Join(skipped...))
+		}
+	}
+	return nil
+}
+
+// Resolve wildcard selectors using the served endpoints. The REST mapper
+// requires concrete names and treats an empty group as unspecified.
+func (rf *ResourceFetcher) addWildcardResources(rules []admissionregistrationv1.NamedRuleWithOperations, served []*metav1.APIResourceList, info *resourceTypeInfo) ([]admissionregistrationv1.NamedRuleWithOperations, error) {
+	type selector struct {
+		gvk         schema.GroupVersionKind
+		subresource string
+	}
+	var exact []admissionregistrationv1.NamedRuleWithOperations
+	matched := make(map[selector]struct{})
+	for _, rule := range rules {
+		for _, group := range rule.APIGroups {
+			for _, version := range rule.APIVersions {
+				for _, resource := range rule.Resources {
+					parent, subresource, _ := strings.Cut(resource, "/")
+					if group != "*" && version != "*" && parent != "*" {
+						exact = append(exact, admissionregistrationv1.NamedRuleWithOperations{
+							RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+								Rule: admissionregistrationv1.Rule{APIGroups: []string{group}, APIVersions: []string{version}, Resources: []string{resource}},
+							},
+						})
+						continue
+					}
+					for _, list := range served {
+						gv, err := schema.ParseGroupVersion(list.GroupVersion)
+						if err != nil {
+							return nil, fmt.Errorf("parse discovered group/version %q: %w", list.GroupVersion, err)
+						}
+						if !wildcard.Match(group, gv.Group) || !wildcard.Match(version, gv.Version) {
+							continue
+						}
+						for _, candidate := range list.APIResources {
+							if strings.Contains(candidate.Name, "/") || !wildcard.Match(parent, candidate.Name) {
+								continue
+							}
+							gvk := gv.WithKind(candidate.Kind)
+							matched[selector{gvk, subresource}] = struct{}{}
+							if resource == "*/*" {
+								matched[selector{gvk, ""}] = struct{}{}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	for target := range matched {
+		if err := rf.addDiscoveredResource(target.gvk.Group, target.gvk.Version, target.gvk.Kind, target.subresource, info); err != nil {
+			return nil, err
+		}
+	}
+	return exact, nil
+}
+
 func (rf *ResourceFetcher) addToresourceTypeInfo(
 	kind string,
 	info *resourceTypeInfo,
 ) error {
 	group, version, kind, subresource := kubeutils.ParseKindSelector(kind)
+	return rf.addDiscoveredResource(group, version, kind, subresource, info)
+}
+
+func (rf *ResourceFetcher) addDiscoveredResource(group, version, kind, subresource string, info *resourceTypeInfo) error {
 	resourceDefs, err := rf.Client.Discovery().FindResources(group, version, kind, subresource)
 	if errors.Is(err, dclient.ErrResourceNotFound) {
 		return nil

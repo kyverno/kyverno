@@ -8,8 +8,11 @@ ordinary resources still use `loader.LoadResourcesConcurrent`, including when th
 same policy also matches subresources. That loader accepts GVKs only: fetch
 subresources through `listResources` and merge the results without replacing
 ordinary resources. Subresource-only matches must not invoke the concurrent
-loader with an empty list of resource types. Propagate discovery and mapping errors
-from policy extraction; failed discovery must never become an empty successful scan.
+loader with an empty list of resource types. Propagate discovery and mapping
+errors from policy extraction. With
+`--continue-on-error`, a partial discovery failure matched only through a
+wildcard produces a warning while served APIs are still scanned. Explicitly
+selected group/versions, total discovery failure, and cancellation remain fatal.
 Unserved group/version/resource combinations and absent subresources are
 nonmatches. Keep scanning the served endpoints in the same policy.
 Each sequential list and get request has its own five-minute timeout. Release each

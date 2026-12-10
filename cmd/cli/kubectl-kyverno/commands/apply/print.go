@@ -189,7 +189,7 @@ func sanitizeDNSNameSegment(s string) string {
 // a Kubernetes resource, it appends a DNS-safe, length-bounded endpoint segment and short SHA-256
 // digest over the unsanitized identifiers and endpoint tuple (policy, rule, namespace,
 // resourceName, group, version, resource, subresource) so sanitization, truncation, cross-group,
-// and subresource exceptions do not collide.
+// and subresource differences survive normalization.
 func exceptionName(policy, rule, namespace, resourceName string, endpoint engineapi.RequestEndpoint) string {
 	base := strings.Join([]string{policy, rule, namespace, resourceName}, "-")
 	if endpoint.Resource.Resource == "" {
@@ -206,7 +206,7 @@ func exceptionName(policy, rule, namespace, resourceName string, endpoint engine
 		endpoint.Resource.Resource,
 		endpoint.Subresource,
 	}, "\x00")))
-	digest := hex.EncodeToString(sum[:4])
+	digest := hex.EncodeToString(sum[:16])
 
 	prefixParts := make([]string, 0, 5)
 	for _, raw := range []string{

@@ -302,6 +302,7 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 			nsResolver := p.getNamespaceResolver()
 			eng := mpolengine.NewEngine(provider, nsResolver, matching.NewMatcher(), tcm, contextProvider)
 			mapping, err := resourceMapping()
+			knownEndpoint := err == nil
 			if err != nil {
 				if !p.Cluster {
 					mapping = &meta.RESTMapping{
@@ -366,7 +367,10 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 						Rules: r.Rules,
 					},
 				}
-				response = response.WithPolicy(engineapi.NewMutatingPolicyFromLike(r.Policy)).WithRequestEndpoint(gvr, subresource)
+				response = response.WithPolicy(engineapi.NewMutatingPolicyFromLike(r.Policy))
+				if knownEndpoint {
+					response = response.WithRequestEndpoint(gvr, subresource)
+				}
 
 				// processMutateEngineResponse counts the response, so it is not counted here as well.
 				// A response with no rules, such as the autogen copy of a Pod policy evaluated against a
@@ -548,6 +552,7 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 				eng := vpolengine.NewEngine(provider, p.getNamespaceResolver(), matching.NewMatcher())
 				// map gvk to gvr
 				mapping, err := resourceMapping()
+				knownEndpoint := err == nil
 				if err != nil {
 					if !p.Cluster {
 						mapping = &meta.RESTMapping{
@@ -603,7 +608,10 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 							Rules: r.Rules,
 						},
 					}
-					response = response.WithPolicy(engineapi.NewValidatingPolicyFromLike(r.Policy)).WithRequestEndpoint(gvr, subresource)
+					response = response.WithPolicy(engineapi.NewValidatingPolicyFromLike(r.Policy))
+					if knownEndpoint {
+						response = response.WithRequestEndpoint(gvr, subresource)
+					}
 					p.Rc.AddValidatingPolicyResponse(p.AuditWarn, response)
 					responses = append(responses, response)
 				}
@@ -733,6 +741,7 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 			engine := gpolengine.NewEngine(p.getNamespaceResolver(), matching.NewMatcher())
 			// map gvk to gvr
 			mapping, err := resourceMapping()
+			knownEndpoint := err == nil
 			if err != nil {
 				if !p.Cluster {
 					mapping = &meta.RESTMapping{
@@ -786,7 +795,10 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 						generateResponse := engineapi.EngineResponse{
 							Resource: *engineResponse.Trigger,
 						}
-						generateResponse = generateResponse.WithPolicy(engineapi.NewGeneratingPolicyFromLike(res.Policy)).WithRequestEndpoint(gvr, subresource)
+						generateResponse = generateResponse.WithPolicy(engineapi.NewGeneratingPolicyFromLike(res.Policy))
+						if knownEndpoint {
+							generateResponse = generateResponse.WithRequestEndpoint(gvr, subresource)
+						}
 						p.Rc.addGenerateResponse(generateResponse)
 						responses = append(responses, generateResponse)
 						continue
@@ -797,7 +809,10 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 							Rules: []engineapi.RuleResponse{*res.Result},
 						},
 					}
-					generateResponse = generateResponse.WithPolicy(engineapi.NewGeneratingPolicyFromLike(res.Policy)).WithRequestEndpoint(gvr, subresource)
+					generateResponse = generateResponse.WithPolicy(engineapi.NewGeneratingPolicyFromLike(res.Policy))
+					if knownEndpoint {
+						generateResponse = generateResponse.WithRequestEndpoint(gvr, subresource)
+					}
 					if err := p.processGenerateResponse(generateResponse, resPath); err != nil {
 						return responses, err
 					}

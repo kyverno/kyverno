@@ -26,7 +26,7 @@ import (
 
 // GetResourceAccordingToResourcePath - get resources according to the resource path
 func GetResourceAccordingToResourcePath(
-	out io.Writer,
+	out, warningOut io.Writer,
 	fs billy.Filesystem,
 	resourcePaths []string,
 	cluster bool,
@@ -85,6 +85,7 @@ func GetResourceAccordingToResourcePath(
 				fetcher := &ResourceFetcher{
 					RequestInfo:          requestInfo,
 					Out:                  out,
+					WarningOut:           warningOut,
 					Policies:             policies,
 					ResourcePaths:        resourcePaths,
 					Client:               dClient,
@@ -106,6 +107,7 @@ func GetResourceAccordingToResourcePath(
 			fetcher := &ResourceFetcher{
 				RequestInfo:          requestInfo,
 				Out:                  out,
+				WarningOut:           warningOut,
 				Policies:             policies,
 				ResourcePaths:        resourcePaths,
 				Client:               dClient,

@@ -447,6 +447,18 @@ func Test_printExceptions_CrossGroupDistinctNames(t *testing.T) {
 		assert.NotEqual(t, nameA, nameB)
 	})
 
+	t.Run("truncated names with the same 32-bit digest stay distinct", func(t *testing.T) {
+		endpoint := engineapi.RequestEndpoint{
+			Resource: schema.GroupVersionResource{Group: "example.com", Version: "v1", Resource: "widgets"},
+		}
+		policy := strings.Repeat("p", 245)
+		first := exceptionName(policy, "validation", "default", "obj-15814", endpoint)
+		second := exceptionName(policy, "validation", "default", "obj-25760", endpoint)
+		assert.NotEqual(t, first, second)
+		assert.Empty(t, validation.IsDNS1123Subdomain(first))
+		assert.Empty(t, validation.IsDNS1123Subdomain(second))
+	})
+
 	t.Run("sanitization and prefix truncation preserve uniqueness", func(t *testing.T) {
 		cmEndpoint := engineapi.RequestEndpoint{
 			Resource: schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"},

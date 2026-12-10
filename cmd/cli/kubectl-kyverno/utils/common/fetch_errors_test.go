@@ -1,6 +1,8 @@
 package common
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -148,7 +150,8 @@ func TestClusterResourceSelectionPropagatesSelectedDiscoveryFailure(t *testing.T
 		{GroupVersion: "alpha.example.com/v1", APIResources: []metav1.APIResource{{Name: "widgets", Kind: "Widget"}}},
 	}}}
 	disco := dclient.NewServerResourcesDiscovery(delegate)
-	fetcher := ResourceFetcher{Client: discoveryGroupCollisionClient{discovery: discoveryWithCachedClient{
+	var warnings bytes.Buffer
+	fetcher := ResourceFetcher{WarningOut: &warnings, Client: discoveryGroupCollisionClient{discovery: discoveryWithCachedClient{
 		IDiscovery: disco, cached: partialDiscoveryClient{
 			CachedDiscoveryInterface: disco.CachedDiscoveryInterface(),
 			err:                      &discovery.ErrGroupDiscoveryFailed{Groups: map[schema.GroupVersion]error{gv: failure}},
@@ -161,4 +164,29 @@ func TestClusterResourceSelectionPropagatesSelectedDiscoveryFailure(t *testing.T
 	if err := fetcher.getKindsFromPolicy(makeMatchResources("alpha.example.com", "widgets"), info); err != nil || len(info.gvkMap) != 1 {
 		t.Fatalf("expected one served kind despite unrelated discovery failure, got %v, %v", info.gvkMap, err)
 	}
+
+	wildcardConstraints := makeMatchResources("*", "widgets")
+	wildcardConstraints.ResourceRules[0].APIVersions = []string{"*"}
+	if err := fetcher.getKindsFromPolicy(wildcardConstraints, info); !errors.Is(err, failure) {
+		t.Fatalf("expected strict wildcard discovery to fail, got %v", err)
+	}
+	fetcher.ResourceOptions.ContinueOnError = true
+	info.gvkMap = map[schema.GroupVersionKind]bool{}
+	widget := schema.GroupVersionKind{Group: "alpha.example.com", Version: "v1", Kind: "Widget"}
+	if err := fetcher.getKindsFromPolicy(wildcardConstraints, info); err != nil || len(info.gvkMap) != 1 || !info.gvkMap[widget] {
+		t.Fatalf("expected the served Widget to survive wildcard discovery, got %v, %v", info.gvkMap, err)
+	}
+	if !strings.Contains(warnings.String(), "cluster scan is incomplete") || !strings.Contains(warnings.String(), gv.String()) {
+		t.Fatalf("expected a visible warning about %s, got %q", gv, warnings.String())
+	}
+	wildcardConstraints.ResourceRules = append(wildcardConstraints.ResourceRules, makeMatchResources(gv.Group, "widgets").ResourceRules...)
+	if err := fetcher.getKindsFromPolicy(wildcardConstraints, info); !errors.Is(err, failure) {
+		t.Fatalf("expected an explicit discovery failure despite continue-on-error, got %v", err)
+	}
+	if err := fetcher.handlePartialDiscovery(wildcardConstraints.ResourceRules[:1], &discovery.ErrGroupDiscoveryFailed{
+		Groups: map[schema.GroupVersion]error{gv: context.DeadlineExceeded},
+	}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected deadline error despite continue-on-error, got %v", err)
+	}
+
 }

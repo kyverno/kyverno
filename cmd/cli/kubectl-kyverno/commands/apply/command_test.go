@@ -18,6 +18,7 @@ import (
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/output/color"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/processor"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/report"
+	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/store"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/utils/common"
 	"github.com/kyverno/kyverno/pkg/cel/trace"
 	pkgdeprecations "github.com/kyverno/kyverno/pkg/deprecations"
@@ -3295,6 +3296,62 @@ spec:
 			require.Equal(t, tc.wantPass, rc.Pass)
 			require.Equal(t, tc.wantFail, rc.Fail)
 			require.Equal(t, tc.wantError, rc.Error)
+		})
+	}
+}
+
+func TestGenerateExceptionsUsesOnlyMappedEndpoints(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		group        string
+		kind         string
+		resource     string
+		wantEndpoint bool
+	}{
+		{name: "guessed custom plural", group: "fallback-test.example.com", kind: "Widget", resource: "widgets"},
+		{name: "known Kubernetes resource", kind: "ConfigMap", resource: "configmaps", wantEndpoint: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gv := schema.GroupVersion{Group: tc.group, Version: "v1"}
+			resource := &unstructured.Unstructured{}
+			resource.SetGroupVersionKind(gv.WithKind(tc.kind))
+			resource.SetName("sample")
+			resource.SetNamespace("default")
+			require.NoError(t, unstructured.SetNestedField(resource.Object, "false", "metadata", "labels", "allowed"))
+			policy := &policiesv1beta1.ValidatingPolicy{}
+			require.NoError(t, yaml.Unmarshal(fmt.Appendf(nil, `apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: check-endpoint
+spec:
+  validationActions: [Deny]
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [%q]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [%q]
+  validations:
+  - expression: object.metadata.labels.allowed == 'true'
+`, tc.group, tc.resource), policy))
+			p := processor.PolicyProcessor{
+				Store:              &store.Store{},
+				Resource:           *resource,
+				ValidatingPolicies: []policiesv1beta1.ValidatingPolicyLike{policy},
+				Rc:                 &processor.ResultCounts{},
+				Out:                io.Discard,
+			}
+			responses, err := p.ApplyPoliciesOnResource()
+			require.NoError(t, err)
+			require.NotEmpty(t, responses)
+			var out bytes.Buffer
+			printExceptions(&out, responses, false, "yaml", 0)
+			require.Contains(t, out.String(), "object.metadata.name")
+			if tc.wantEndpoint {
+				assert.Contains(t, out.String(), "request.resource.resource")
+			} else {
+				assert.NotContains(t, out.String(), "request.resource")
+			}
 		})
 	}
 }
