@@ -34,7 +34,7 @@ type indexChildrenToggles struct {
 	enabled bool
 }
 
-func (t indexChildrenToggles) VerifyImageIndexChildren() bool { return t.enabled }
+func (t indexChildrenToggles) EnableMultiArchImageVerification() bool { return t.enabled }
 
 // signedDigests is a notary fake: an image signature verifies when its digest is
 // in the set, and a referrer attestation when its payload is {"signed":true}.
@@ -139,7 +139,7 @@ func (it *indexTest) verifySignatures(f *IvFuncs) any {
 	return f.verify_image_signature_string_stringarray(f.NativeToValue(it.image), f.NativeToValue(it.attestors)).Value()
 }
 
-func Test_index_children_attestation_disabled_by_default(t *testing.T) {
+func Test_index_children_attestation_disabled(t *testing.T) {
 	t.Parallel()
 	it := newIndexTest(t, false)
 	for _, child := range it.children {

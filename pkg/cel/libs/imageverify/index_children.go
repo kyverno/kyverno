@@ -72,7 +72,7 @@ func (f *IvFuncs) verifyIndexChildren(
 	img *imagedataloader.ImageData,
 	verify func(context.Context, *imagedataloader.ImageData) error,
 ) (children []*imagedataloader.ImageData, attempted bool, err error) {
-	if !toggle.FromContext(ctx).VerifyImageIndexChildren() {
+	if !toggle.FromContext(ctx).EnableMultiArchImageVerification() {
 		return nil, false, nil
 	}
 	digests, err := imageIndexChildren(img)

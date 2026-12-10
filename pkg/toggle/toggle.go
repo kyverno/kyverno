@@ -63,11 +63,11 @@ const (
 	HTTPAllowlistFlagName    = "httpAllowlist"
 	HTTPAllowlistDescription = "Comma-separated list of URL prefixes (scheme+host[+path]) permitted in CEL http.Get/Post and apiCall.service calls. When set, only matching URLs are allowed. Example: 'https://api.example.com,https://webhook.corp/v1/'."
 	httpAllowlistEnvVar      = "FLAG_HTTP_ALLOWLIST"
-	// verify the image children of a multi-arch image index
-	VerifyImageIndexChildrenFlagName    = "verifyImageIndexChildren"
-	VerifyImageIndexChildrenDescription = "Set the flag to 'true' to verify the platform images of a multi-arch image index when the index digest has no matching signature or attestation. Every platform image in the index must verify."
-	verifyImageIndexChildrenEnvVar      = "FLAG_VERIFY_IMAGE_INDEX_CHILDREN"
-	defaultVerifyImageIndexChildren     = false
+	// verify the platform images of a multi-arch image index
+	EnableMultiArchImageVerificationFlagName    = "enableMultiArchImageVerification"
+	EnableMultiArchImageVerificationDescription = "Set the flag to 'false' to stop verifying the platform images of a multi-arch image index. When enabled, platform images are verified only when the index digest has no matching signature or attestation, and every platform image must verify."
+	enableMultiArchImageVerificationEnvVar      = "FLAG_ENABLE_MULTI_ARCH_IMAGE_VERIFICATION"
+	defaultEnableMultiArchImageVerification     = true
 )
 
 var (
@@ -81,7 +81,7 @@ var (
 	AllowHTTPInNamespacedPolicies     = newToggle(defaultAllowHTTPInNamespacedPolicies, allowHTTPInNamespacedPoliciesEnvVar)
 	HTTPBlocklist                     = newStringSliceFlag(append([]string{}, defaultPolicyHTTPBlocklist...), httpBlocklistEnvVar)
 	HTTPAllowlist                     = newStringSliceFlag(nil, httpAllowlistEnvVar)
-	VerifyImageIndexChildren          = newToggle(defaultVerifyImageIndexChildren, verifyImageIndexChildrenEnvVar)
+	EnableMultiArchImageVerification  = newToggle(defaultEnableMultiArchImageVerification, enableMultiArchImageVerificationEnvVar)
 )
 
 type ToggleFlag interface {

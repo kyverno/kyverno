@@ -15,7 +15,7 @@ type Toggles interface {
 	GenerateMutatingAdmissionPolicy() bool
 	DumpMutatePatches() bool
 	AllowHTTPInNamespacedPolicies() bool
-	VerifyImageIndexChildren() bool
+	EnableMultiArchImageVerification() bool
 }
 
 type defaultToggles struct{}
@@ -52,8 +52,8 @@ func (defaultToggles) AllowHTTPInNamespacedPolicies() bool {
 	return AllowHTTPInNamespacedPolicies.Enabled()
 }
 
-func (defaultToggles) VerifyImageIndexChildren() bool {
-	return VerifyImageIndexChildren.Enabled()
+func (defaultToggles) EnableMultiArchImageVerification() bool {
+	return EnableMultiArchImageVerification.Enabled()
 }
 
 type contextKey struct{}
