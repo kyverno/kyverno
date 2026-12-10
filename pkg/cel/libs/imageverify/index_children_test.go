@@ -2,6 +2,7 @@ package imageverify
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http/httptest"
 	"strings"
@@ -53,10 +54,27 @@ func (s *signedDigests) VerifyImageSignature(_ context.Context, img *imagedatalo
 	return errors.New("no signature")
 }
 
-func (s *signedDigests) VerifyAttestationSignature(ctx context.Context, img *imagedataloader.ImageData, referrerType, certs, tsaCerts string) ([]gcrv1.Descriptor, error) {
+// VerifyAttestationSignature verifies the first referrer whose payload has "signed": true.
+func (s *signedDigests) VerifyAttestationSignature(_ context.Context, img *imagedataloader.ImageData, referrerType, _, _ string) ([]gcrv1.Descriptor, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.fakeNotary.VerifyAttestationSignature(ctx, img, referrerType, certs, tsaCerts)
+	s.calls++
+	referrers, err := img.FetchReferrers(referrerType)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range referrers {
+		data, _, err := img.FetchReferrerData(r)
+		if err != nil {
+			continue
+		}
+		var payload map[string]any
+		if json.Unmarshal(data, &payload) == nil && payload["signed"] == true {
+			img.AddVerifiedReferrer(r)
+			return []gcrv1.Descriptor{r}, nil
+		}
+	}
+	return nil, errors.New("no signed referrer")
 }
 
 type indexTest struct {
@@ -173,11 +191,7 @@ func Test_index_children_attestation_missing_platform_denies(t *testing.T) {
 func Test_index_children_attestation_on_index_skips_children(t *testing.T) {
 	t.Parallel()
 	it := newIndexTest(t, false)
-	indexDesc := gcrv1.Descriptor{MediaType: ggcrtypes.OCIImageIndex, Digest: it.index}
-	desc, err := remote.Head(it.repo.Digest(it.index.String()))
-	require.NoError(t, err)
-	indexDesc.MediaType, indexDesc.Size = desc.MediaType, desc.Size
-	it.attach(t, indexDesc, `{"signed":true}`)
+	it.attach(t, it.indexDescriptor(t), `{"signed":true}`)
 	f := it.runtime(t, true)
 	assert.Equal(t, int64(1), it.verifyAttestations(f))
 	assert.Equal(t, 1, it.notary.calls, "children are only checked when the index fails")
