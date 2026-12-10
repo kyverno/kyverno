@@ -693,6 +693,23 @@ func TestHandleVAPGeneration_NameCollisions(t *testing.T) {
 		assert.True(t, policyStatus(t, c, fanoutName).Generated)
 	})
 
+	t.Run("an object also owned by another policy is not collected by owner UID", func(t *testing.T) {
+		vpol := fanoutVpol([]string{})
+		*vpol.Spec.AutogenConfiguration.ValidatingAdmissionPolicy.Enabled = false
+		owners := []metav1.OwnerReference{
+			{Kind: "ValidatingPolicy", Name: fanoutName, UID: fanoutUID},
+			{Kind: "ValidatingPolicy", Name: "other", UID: "uid-other"},
+		}
+		vap := &admissionregistrationv1.ValidatingAdmissionPolicy{ObjectMeta: metav1.ObjectMeta{Name: "vpol-other", UID: "shared-vap", OwnerReferences: owners}}
+		binding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{ObjectMeta: metav1.ObjectMeta{Name: "vpol-other-binding", UID: "shared-binding", OwnerReferences: owners}}
+		c, kubeClient, _ := newVAPTestController(t, vpol, vap, binding)
+
+		require.NoError(t, generate(c, vpol))
+
+		assert.Equal(t, []string{"vpol-other"}, vapNames(t, kubeClient))
+		assert.Equal(t, []string{"vpol-other-binding"}, bindingNames(t, kubeClient))
+	})
+
 	t.Run("variants of an earlier incarnation are deleted when generation is off", func(t *testing.T) {
 		vpol := fanoutVpol([]string{})
 		*vpol.Spec.AutogenConfiguration.ValidatingAdmissionPolicy.Enabled = false

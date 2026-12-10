@@ -54,8 +54,8 @@ func deleteWithUID(ctx context.Context, obj metav1.Object, del deleteFunc) error
 
 // deleteGeneratedVAP deletes every ValidatingAdmissionPolicy and binding generated for a
 // ValidatingPolicy, including the variants generated for pod-controller autogen groups.
-func (c *controller) deleteGeneratedVAP(ctx context.Context, owner types.UID) error {
-	return c.deleteGeneratedVAPs(ctx, owner, nil)
+func (c *controller) deleteGeneratedVAP(ctx context.Context, policyName string, owner types.UID) error {
+	return c.deleteGeneratedVAPs(ctx, policyName, owner, nil)
 }
 
 // deleteGeneratedMAP deletes the MutatingAdmissionPolicy and binding generated for a MutatingPolicy,

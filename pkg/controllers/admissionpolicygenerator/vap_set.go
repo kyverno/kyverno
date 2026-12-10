@@ -432,8 +432,9 @@ func (c *controller) deleteVAPSetByName(ctx context.Context, policyName string) 
 
 // deleteGeneratedVAPs deletes every ValidatingAdmissionPolicy and binding owned by the policy with
 // the given UID whose name is not in keep. Owner UID, not the managed-by label or a list of known
-// group names, decides what is collected. VAPs are deleted before bindings.
-func (c *controller) deleteGeneratedVAPs(ctx context.Context, owner types.UID, keep sets.Set[string]) error {
+// group names, decides what is collected. An object that also has a ValidatingPolicy owner with a
+// different name is foreign and left alone. VAPs are deleted before bindings.
+func (c *controller) deleteGeneratedVAPs(ctx context.Context, policyName string, owner types.UID, keep sets.Set[string]) error {
 	if c.vapLister == nil || c.vapbindingLister == nil {
 		return nil
 	}
@@ -446,6 +447,9 @@ func (c *controller) deleteGeneratedVAPs(ctx context.Context, owner types.UID, k
 	})
 	for _, vap := range vaps {
 		if !isOwnedBy(vap, owner) || keep.Has(vap.Name) {
+			continue
+		}
+		if _, foreign := foreignOwner(vap, policyName); foreign {
 			continue
 		}
 		if err := deleteWithUID(ctx, vap, func(ctx context.Context, name string, opts metav1.DeleteOptions) error {
@@ -463,6 +467,9 @@ func (c *controller) deleteGeneratedVAPs(ctx context.Context, owner types.UID, k
 	})
 	for _, binding := range bindings {
 		if !isOwnedBy(binding, owner) || keep.Has(binding.Name) {
+			continue
+		}
+		if _, foreign := foreignOwner(binding, policyName); foreign {
 			continue
 		}
 		if err := deleteWithUID(ctx, binding, func(ctx context.Context, name string, opts metav1.DeleteOptions) error {

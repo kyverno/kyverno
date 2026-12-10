@@ -120,7 +120,7 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 	}
 	// A failed collection leaves the status as it is: the set is complete, so a stale variant only
 	// over-enforces a controller that was removed.
-	if err := c.deleteGeneratedVAPs(ctx, pol.GetUID(), keep); err != nil {
+	if err := c.deleteGeneratedVAPs(ctx, pol.GetName(), pol.GetUID(), keep); err != nil {
 		return err
 	}
 
@@ -151,7 +151,7 @@ func (c *controller) skipVAPGeneration(ctx context.Context, policy engineapi.Gen
 	if err := c.deleteVAPSetByName(ctx, pol.GetName()); err != nil {
 		return err
 	}
-	if err := c.deleteGeneratedVAPs(ctx, pol.GetUID(), nil); err != nil {
+	if err := c.deleteGeneratedVAPs(ctx, pol.GetName(), pol.GetUID(), nil); err != nil {
 		return err
 	}
 	if conflict {
