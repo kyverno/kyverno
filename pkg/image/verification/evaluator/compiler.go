@@ -328,7 +328,7 @@ func (c *compilerImpl) createBaseIvpolEnv(libsctx libs.Context, ivpol policiesv1
 			IntroducedVersion: ivpolCompilerVersion,
 			EnvOptions:        baseOpts,
 		},
-		// libaries
+		// libraries
 		environment.VersionedOptions{
 			IntroducedVersion: ivpolCompilerVersion,
 			EnvOptions:        libEnvOpts,

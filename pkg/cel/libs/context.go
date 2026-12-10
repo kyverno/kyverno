@@ -33,7 +33,7 @@ import (
 	"k8s.io/klog/v2"
 )
 
-// a global store for the libaries context, gets initialized when NewContextProvider gets called
+// a global store for the libraries context, gets initialized when NewContextProvider gets called
 // in the controller main functions
 var LibraryContext Context
 

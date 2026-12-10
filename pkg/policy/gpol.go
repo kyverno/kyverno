@@ -23,7 +23,7 @@ func (pc *policyController) createURForGeneratingPolicy(gpol *policiesv1beta1.Ge
 	downstreams := pc.watchManager.GetDownstreams(gpol.GetName())
 	synchronize := gpol.Spec.SynchronizationEnabled()
 	if len(downstreams) == 0 {
-		// create a UR to restore the dynamic watcher cache in case backgound controller is restarted
+		// create a UR to restore the dynamic watcher cache in case background controller is restarted
 		pc.log.V(4).Info("no downstream resources found for generating policy, creating UR to restore dynamic watcher cache")
 		triggers := pc.getGeneratingPolicyTriggers(gpol.Spec.MatchConstraints, "")
 		for _, trigger := range triggers {
