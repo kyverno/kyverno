@@ -136,6 +136,10 @@ func (p *processor) Process(ur *kyvernov2.UpdateRequest) error {
 
 	liveTrigger, liveAR, err := p.resolveTrigger(ctx, ur)
 	if err != nil {
+		if errors.Is(err, errUnidentifiableTrigger) {
+			logger.V(2).Info("skipping mutate-existing update request for unidentifiable trigger", "ur", ur.GetName(), "policy", ur.Spec.GetPolicyKey(), "reason", err.Error())
+			return updateURStatus(p.statusControl, *ur, nil, nil)
+		}
 		return updateURStatus(p.statusControl, *ur, err, nil)
 	}
 
@@ -593,6 +597,8 @@ func (p *processor) GetPolicy(ur *kyvernov2.UpdateRequest) (v1beta1.MutatingPoli
 	return nil, updateURStatus(p.statusControl, *ur, multierr.Combine(failures...), nil)
 }
 
+var errUnidentifiableTrigger = errors.New("trigger resource has neither name nor uid; cannot verify live state")
+
 // resolveTrigger verifies that an admission-triggered UpdateRequest corresponds to a
 // persisted cluster state change (live object matching UID for CREATE/UPDATE, or confirmed
 // deletion for DELETE) and returns an AdmissionRequest whose Object reflects the live
@@ -646,8 +652,7 @@ func (p *processor) resolveTrigger(ctx context.Context, ur *kyvernov2.UpdateRequ
 	}
 
 	if urResource.GetUID() == "" && urResource.GetName() == "" {
-		return nil, nil, fmt.Errorf("trigger resource %s/%s has neither name nor uid; cannot verify live state",
-			urResource.GetAPIVersion(), urResource.GetKind())
+		return nil, nil, fmt.Errorf("%w (%s/%s)", errUnidentifiableTrigger, urResource.GetAPIVersion(), urResource.GetKind())
 	}
 
 	triggerSpec := kyverno.ResourceSpec{

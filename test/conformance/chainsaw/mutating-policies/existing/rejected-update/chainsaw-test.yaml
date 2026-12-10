@@ -47,11 +47,7 @@ spec:
         expect:
         - check:
             ($error != null): true
-  - name: wait for background processing
-    try:
-    - sleep:
-        duration: 5s
-  - name: verify target configmap does not receive rejected label
+  - name: verify target configmap receives the live trigger label
     try:
     - assert:
         resource:
@@ -61,5 +57,5 @@ spec:
             name: target-cm
             namespace: test-mpol-rejected-update
             labels:
-              (env != 'rejected'): true
+              env: safe
 
