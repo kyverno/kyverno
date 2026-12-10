@@ -2,12 +2,18 @@ package aggregate_test
 
 import (
 	"testing"
+	"time"
 
 	reportsv1 "github.com/kyverno/kyverno/api/reports/v1"
 	"github.com/kyverno/kyverno/pkg/controllers/report/aggregate"
 	reportutils "github.com/kyverno/kyverno/pkg/utils/report"
 	openreportsv1alpha1 "github.com/openreports/reports-api/apis/openreports.io/v1alpha1"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 )
 
@@ -78,4 +84,32 @@ func keys(m map[string]openreportsv1alpha1.ReportResult) []string {
 		ks = append(ks, k)
 	}
 	return ks
+}
+
+func TestAggregateResults_RemovesPreviouslyMatchingNativeMutation(t *testing.T) {
+	t.Parallel()
+	const uid types.UID = "resource"
+	const policy = "previously-matching"
+	scannedAt := time.Unix(100, 500)
+	newResult := func(name string, timestamp time.Time) openreportsv1alpha1.ReportResult {
+		return openreportsv1alpha1.ReportResult{
+			Policy: name, Source: reportutils.SourceMutatingAdmissionPolicy,
+			Timestamp: metav1.Timestamp{Seconds: timestamp.Unix(), Nanos: int32(timestamp.Nanosecond())}, //nolint:gosec // Nanoseconds fit in int32.
+		}
+	}
+	stale := newResult(policy, scannedAt.Add(-time.Nanosecond))
+	unrelated := newResult("still-matching", scannedAt.Add(-time.Nanosecond))
+	permanent := reportutils.NewPolicyReport("default", string(uid), &corev1.ObjectReference{}, false, stale, unrelated)
+	noMatch := reportutils.NewBackgroundScanReport("default", string(uid), schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}, "config", uid)
+	require.NoError(t, reportutils.SetUnmatchedMutatingAdmissionPolicies(noMatch, []string{policy}, scannedAt))
+	maps := aggregate.Maps{Mappol: sets.New(policy, unrelated.Policy)}
+
+	assert.Equal(t, []openreportsv1alpha1.ReportResult{unrelated}, aggregate.AggregateResults(maps, uid, permanent, noMatch))
+	assert.Equal(t, []openreportsv1alpha1.ReportResult{unrelated}, aggregate.AggregateResults(maps, uid, noMatch, permanent))
+
+	matchedAgain := reportutils.DeepCopy(noMatch)
+	require.NoError(t, reportutils.SetUnmatchedMutatingAdmissionPolicies(matchedAgain, nil, scannedAt))
+	fresh := newResult(policy, scannedAt.Add(time.Nanosecond))
+	reportutils.SetResults(matchedAgain, fresh)
+	assert.ElementsMatch(t, []openreportsv1alpha1.ReportResult{unrelated, fresh}, aggregate.AggregateResults(maps, uid, permanent, matchedAgain, noMatch))
 }

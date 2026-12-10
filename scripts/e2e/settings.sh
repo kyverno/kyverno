@@ -106,6 +106,7 @@ settings="$(jq -n --argjson job "$job" --argjson defaults "$defaults" --argjson 
     "kind-image": $node.image,
     "kind-version": $kind,
     "kind-config": ($w["kind-config"] | sub(".*/"; "") | sub("\\.yaml$"; "")),
+    "chainsaw-tests": ($w["chainsaw-tests"] // ""),
     "kyverno-configs": $w["kyverno-configs"],
     "explicit-install-settings": $w["explicit-install-settings"],
     "install-cert-manager": $w["install-cert-manager"],

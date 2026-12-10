@@ -44,11 +44,11 @@ spec:
         timeout: 90s
         content: |
           set -eu
-          trap 'kubectl delete configmap map-scope-probe -n map-scope-dev --ignore-not-found >/dev/null' EXIT
           attempt=0
           while [ "$attempt" -lt 30 ]; do
             attempt=$((attempt + 1))
-            managed=$(kubectl create -f - -o jsonpath='{.data.managed}' <<'EOF'
+            # Server-side dry run exercises admission without persisting a probe.
+            if managed=$(kubectl create --dry-run=server -f - -o jsonpath='{.data.managed}' <<'EOF'
           apiVersion: v1
           kind: ConfigMap
           metadata:
@@ -59,9 +59,7 @@ spec:
           data:
             original: value
           EOF
-            )
-            kubectl delete configmap map-scope-probe -n map-scope-dev --wait=true >/dev/null
-            if [ "$managed" = "true" ]; then
+            ) && [ "$managed" = "native" ]; then
               exit 0
             fi
             sleep 2

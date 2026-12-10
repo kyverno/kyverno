@@ -42,26 +42,40 @@ func Mutate(
 	isFake bool,
 	backgroundScan bool,
 ) (engineapi.EngineResponse, error) {
-	var (
-		resPath       = fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName())
-		policy        = data.GetDefinition()
-		bindings      = data.GetBindings()
-		namespace     *corev1.Namespace
-		namespaceName = resource.GetNamespace()
-	)
+	return mutate(data, resource, gvk, gvr, namespaceSelectorMap, nil, client, userInfo, isFake, backgroundScan)
+}
 
-	if gvk.Kind == "Namespace" && gvk.Version == "v1" && gvk.Group == "" {
+// ScanMutatingAdmissionPolicy evaluates a background scan using the full informer namespace.
+func ScanMutatingAdmissionPolicy(
+	data *engineapi.MutatingAdmissionPolicyData,
+	resource unstructured.Unstructured,
+	gvr schema.GroupVersionResource,
+	namespace *corev1.Namespace,
+	client dclient.Interface,
+) (engineapi.EngineResponse, error) {
+	return mutate(data, resource, resource.GroupVersionKind(), gvr, nil, namespace, client, nil, false, true)
+}
+
+func mutate(
+	data *engineapi.MutatingAdmissionPolicyData,
+	resource unstructured.Unstructured,
+	gvk schema.GroupVersionKind,
+	gvr schema.GroupVersionResource,
+	namespaceSelectorMap map[string]map[string]string,
+	cachedNamespace *corev1.Namespace,
+	client dclient.Interface,
+	userInfo *authenticationv1.UserInfo,
+	isFake bool,
+	backgroundScan bool,
+) (engineapi.EngineResponse, error) {
+	resPath := fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName())
+	policy, bindings := data.GetDefinition(), data.GetBindings()
+	namespaceName := resource.GetNamespace()
+	if gvk == (schema.GroupVersionKind{Version: "v1", Kind: "Namespace"}) {
 		namespaceName = ""
 	}
+	namespace := namespaceForEvaluation(namespaceName, namespaceSelectorMap, cachedNamespace)
 
-	if namespaceName != "" {
-		namespace = &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   namespaceName,
-				Labels: namespaceSelectorMap[namespaceName],
-			},
-		}
-	}
 	user := ResolveUser(userInfo)
 	a := admission.NewAttributesRecord(resource.DeepCopyObject(), nil, gvk, resource.GetNamespace(), resource.GetName(), gvr, "", admission.Create, nil, false, user)
 
@@ -70,7 +84,7 @@ func Mutate(
 	}
 
 	if client != nil && !isFake {
-		return processMAPWithClient(policy, bindings, resource, namespaceName, namespace, client, gvr, a, resPath, backgroundScan)
+		return processMAPWithClient(policy, bindings, resource, namespaceName, cachedNamespace, client, gvr, a, resPath, backgroundScan)
 	}
 
 	return processMAPWithoutClient(policy, bindings, resource, namespace, data.GetParams(), gvr, a, resPath, backgroundScan)
@@ -100,8 +114,11 @@ func processMAPNoBindings(policy *admissionregistrationv1beta1.MutatingAdmission
 }
 
 // processMAPWithClient evaluates a MutatingAdmissionPolicy using live parameter resources.
-func processMAPWithClient(policy *admissionregistrationv1beta1.MutatingAdmissionPolicy, bindings []admissionregistrationv1beta1.MutatingAdmissionPolicyBinding, resource unstructured.Unstructured, namespaceName string, namespace *corev1.Namespace, client dclient.Interface, gvr schema.GroupVersionResource, a admission.Attributes, resPath string, backgroundScan bool) (engineapi.EngineResponse, error) {
-	nsLister := NewCustomNamespaceLister(client)
+func processMAPWithClient(policy *admissionregistrationv1beta1.MutatingAdmissionPolicy, bindings []admissionregistrationv1beta1.MutatingAdmissionPolicyBinding, resource unstructured.Unstructured, namespaceName string, cachedNamespace *corev1.Namespace, client dclient.Interface, gvr schema.GroupVersionResource, a admission.Attributes, resPath string, backgroundScan bool) (engineapi.EngineResponse, error) {
+	nsLister := &requestNamespaceLister{
+		NamespaceLister: NewCustomNamespaceLister(client),
+		namespace:       cachedNamespace,
+	}
 	matcher := generic.NewPolicyMatcher(matching.NewMatcher(nsLister, client.GetKubeClient()))
 	o := admission.NewObjectInterfacesFromScheme(runtime.NewScheme())
 	er := engineapi.NewEngineResponse(resource, engineapi.NewMutatingAdmissionPolicy(policy), nil)
@@ -127,8 +144,9 @@ func processMAPWithClient(policy *admissionregistrationv1beta1.MutatingAdmission
 		return er, nil
 	}
 
+	var namespace *corev1.Namespace
 	if namespaceName != "" {
-		namespace, err = client.GetKubeClient().CoreV1().Namespaces().Get(context.TODO(), namespaceName, metav1.GetOptions{})
+		namespace, err = nsLister.Get(namespaceName)
 		if err != nil {
 			mapLogger.Error(err, "failed to get namespace for mutatingadmissionpolicy", "policy", policy.GetName(), "namespace", namespaceName, "resource", resPath)
 			return er, err
@@ -148,6 +166,9 @@ func processMAPWithClient(policy *admissionregistrationv1beta1.MutatingAdmission
 		isMatch, err := matcher.BindingMatches(a, o, mutating.NewMutatingAdmissionPolicyBindingAccessor(ConvertMutatingAdmissionPolicyBinding(&binding)))
 		if err != nil {
 			mapLogger.Error(err, "failed to match policy binding for mutatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
+			if backgroundScan {
+				return er, err
+			}
 			continue
 		}
 		if !isMatch {
@@ -180,6 +201,9 @@ func processMAPWithClient(policy *admissionregistrationv1beta1.MutatingAdmission
 			newEr, err := mutateResource(policy, &bindings[i], resource, matchedParams, gvr, namespace, a, backgroundScan)
 			if err != nil {
 				mapLogger.Error(err, "failed to mutate resource with params for mutatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
+				if backgroundScan {
+					return er, err
+				}
 				continue
 			}
 			// replace the resource with the new patched resource to apply it to the next binding and replace the engine response with the latest engine response
@@ -189,6 +213,9 @@ func processMAPWithClient(policy *admissionregistrationv1beta1.MutatingAdmission
 			newEr, err := mutateResource(policy, &bindings[i], resource, nil, gvr, namespace, a, backgroundScan)
 			if err != nil {
 				mapLogger.Error(err, "failed to mutate resource with params for mutatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
+				if backgroundScan {
+					return er, err
+				}
 				continue
 			}
 			// replace the resource with the new patched resource to apply it to the next binding and replace the engine response with the latest engine response
@@ -343,6 +370,9 @@ func mutateResource(
 			newVersionedObject, err := patcher.Patch(context.TODO(), patchRequest, celconfig.RuntimeCELCostBudget)
 			if err != nil {
 				mapLogger.Error(err, "failed to apply patch for mutatingadmissionpolicy", "policy", policy.GetName(), "resource", fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName()))
+				if backgroundScan {
+					return engineResponse, err
+				}
 				return engineResponse, nil
 			}
 			versionedAttributes.UpdateObject(newVersionedObject)

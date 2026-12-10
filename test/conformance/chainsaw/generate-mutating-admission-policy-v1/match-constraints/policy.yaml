@@ -30,8 +30,12 @@ spec:
     expression: request.operation == "CREATE"
   - name: test-namespaces
     expression: request.namespace in ['map-scope-dev', 'map-scope-prod']
+  # Kyverno's webhook exposes request.object. Native admission exposes the
+  # admitted object only as the top-level object variable.
   mutations:
   - patchType: JSONPatch
     jsonPatch:
       expression: >-
-        [JSONPatch{op: "add", path: "/data/managed", value: "true"}]
+        has(object.data.managed) ? [] :
+        [JSONPatch{op: "add", path: "/data/managed",
+        value: has(dyn(request).object) && dyn(request).object != null ? "webhook" : "native"}]

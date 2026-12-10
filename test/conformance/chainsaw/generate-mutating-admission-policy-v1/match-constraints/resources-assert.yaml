@@ -4,7 +4,7 @@ metadata:
   name: selected
   namespace: map-scope-dev
 data:
-  managed: "true"
+  managed: native
 ---
 apiVersion: v1
 kind: ConfigMap

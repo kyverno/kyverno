@@ -32,15 +32,39 @@ func (c *CustomNamespaceLister) List(selector labels.Selector) (ret []*corev1.Na
 }
 
 func (c *CustomNamespaceLister) Get(name string) (*corev1.Namespace, error) {
-	namespace, err := c.dClient.GetKubeClient().CoreV1().Namespaces().Get(context.Background(), name, metav1.GetOptions{})
-	if err != nil {
-		return nil, err
+	return c.dClient.GetKubeClient().CoreV1().Namespaces().Get(context.Background(), name, metav1.GetOptions{})
+}
+
+// requestNamespaceLister reuses the supplied namespace or the first successful
+// live lookup across policy matching, binding matching, and CEL evaluation.
+type requestNamespaceLister struct {
+	corev1listers.NamespaceLister
+	namespace *corev1.Namespace
+}
+
+func (l *requestNamespaceLister) Get(name string) (*corev1.Namespace, error) {
+	if l.namespace != nil && l.namespace.Name == name {
+		return l.namespace, nil
 	}
-	return namespace, nil
+	namespace, err := l.NamespaceLister.Get(name)
+	if err == nil {
+		l.namespace = namespace
+	}
+	return namespace, err
 }
 
 func NewCustomNamespaceLister(dClient dclient.Interface) corev1listers.NamespaceLister {
 	return &CustomNamespaceLister{
 		dClient: dClient,
 	}
+}
+
+func namespaceForEvaluation(name string, labelsByNamespace map[string]map[string]string, cached *corev1.Namespace) *corev1.Namespace {
+	if name == "" {
+		return nil
+	}
+	if cached != nil && cached.Name == name {
+		return cached
+	}
+	return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labelsByNamespace[name]}}
 }

@@ -25,3 +25,31 @@ spec:
         timeout: 3m
     - assert:
         file: resources.yaml
+  - name: remove stale results after the resource stops matching
+    try:
+    - patch:
+        resource:
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: matching
+            namespace: alpha-report-matched
+            labels:
+              policy-scope: excluded
+    - assert:
+        timeout: 3m
+        resource:
+          apiVersion: wgpolicyk8s.io/v1alpha2
+          kind: PolicyReport
+          metadata:
+            namespace: alpha-report-matched
+          scope:
+            kind: ConfigMap
+            name: matching
+          summary:
+            pass: 1
+            fail: 0
+          results:
+          - policy: alpha-match-resources-control
+            result: pass
+          (length(results)): 1

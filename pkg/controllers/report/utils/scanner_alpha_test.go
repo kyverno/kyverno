@@ -30,16 +30,14 @@ func TestScanResource_AlphaMutatingAdmissionPolicyMatchResources(t *testing.T) {
 	t.Parallel()
 
 	namespaces := map[string]*corev1.Namespace{}
-	var namespaceObjects []runtime.Object
 	for _, object := range readAlphaMatchResourcesFixture(t, "namespaces.yaml") {
 		var namespace corev1.Namespace
 		require.NoError(t, runtime.DefaultUnstructuredConverter.FromUnstructured(object.Object, &namespace))
 		namespaces[namespace.Name] = &namespace
-		namespaceObjects = append(namespaceObjects, &namespace)
 	}
 	client := dclient.NewFakeClientWithDisco(
 		dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()),
-		kubefake.NewSimpleClientset(namespaceObjects...),
+		kubefake.NewSimpleClientset(), // The scanner must use the informer namespaces above.
 		dclient.NewFakeDiscoveryClient(nil),
 	)
 	var alphaPolicies []admissionregistrationv1alpha1.MutatingAdmissionPolicy

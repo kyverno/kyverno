@@ -935,7 +935,7 @@ test-e2e-local: $(HELM) ## Create a kind cluster, deploy Kyverno, and run a conf
 	@$(MAKE) kind-deploy-kyverno KIND_VERSION='$(call E2E_SETTING,kind-version)' USE_CONFIG='$(call E2E_SETTING,kyverno-configs)' EXPLICIT_INSTALL_SETTINGS='$(call E2E_SETTING,explicit-install-settings)'
 	kubectl apply --server-side --force-conflicts -R -f ./config/crds
 	kubectl wait --namespace kyverno --for=condition=ready pod --selector '!job-name' --timeout=60s
-	cd ./test/conformance/chainsaw/$(SUITE) && PATH="$(TOOLS_DIR):$$PATH" chainsaw test --config .chainsaw.yaml --include-test-regex '^chainsaw$$/$(TEST)'
+	cd ./test/conformance/chainsaw/$(SUITE) && PATH="$(TOOLS_DIR):$$PATH" chainsaw test --config .chainsaw.yaml --include-test-regex '^chainsaw$$/$(if $(filter undefined,$(origin TEST)),$(call E2E_SETTING,chainsaw-tests),$(TEST))'
 
 #############
 # CLI TESTS #
