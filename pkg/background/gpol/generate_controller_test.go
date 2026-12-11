@@ -2,6 +2,7 @@ package gpol
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/background/common"
 	celengine "github.com/kyverno/kyverno/pkg/cel/engine"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
+	"github.com/kyverno/kyverno/pkg/cel/matching"
 	gpolcompiler "github.com/kyverno/kyverno/pkg/cel/policies/gpol/compiler"
 	gpolengine "github.com/kyverno/kyverno/pkg/cel/policies/gpol/engine"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
@@ -25,6 +27,7 @@ import (
 	admissionv1 "k8s.io/api/admission/v1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -953,4 +956,132 @@ func TestProcessUR_SyncRevertsEditMadeBeforeCacheRefresh(t *testing.T) {
 			assert.Equal(t, reportutils.CalculateResourceHash(*f.written()), f.cachedHash())
 		})
 	}
+}
+
+func TestProcessUR_SyncDeletesDownstreamWhenTriggerLabelsStopMatchingObjectSelector(t *testing.T) {
+	prevReportingCfg := reportutils.ReportingCfg
+	reportutils.ReportingCfg = reportutils.NewReportingConfig(nil)
+	t.Cleanup(func() { reportutils.ReportingCfg = prevReportingCfg })
+
+	spec := mirrorSpec(false)
+	spec.MatchConstraints.ObjectSelector = &metav1.LabelSelector{
+		MatchLabels: map[string]string{"team": "true"},
+		MatchExpressions: []metav1.LabelSelectorRequirement{{
+			Key:      "tier",
+			Operator: metav1.LabelSelectorOpNotIn,
+			Values:   []string{"platinum"},
+		}},
+	}
+	policy := &policiesv1beta1.GeneratingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: mirrorPolicyName},
+		Spec:       spec,
+	}
+
+	compiled, errs := gpolcompiler.NewCompiler().Compile(policy, nil)
+	require.Empty(t, errs)
+
+	oldTrigger := makeUnstructured("", "", "v1", "ConfigMap", "tenant-settings", mirrorNamespace, mirrorTriggerUID, map[string]string{
+		"team": "true",
+		"tier": "bronze",
+	})
+	require.NoError(t, unstructured.SetNestedField(oldTrigger.Object, "50", "data", "quota"))
+	newTrigger := makeUnstructured("", "", "v1", "ConfigMap", "tenant-settings", mirrorNamespace, mirrorTriggerUID, map[string]string{
+		"team": "true",
+		"tier": "platinum",
+	})
+	require.NoError(t, unstructured.SetNestedField(newTrigger.Object, "50", "data", "quota"))
+
+	oldRaw, err := json.Marshal(oldTrigger.Object)
+	require.NoError(t, err)
+	newRaw, err := json.Marshal(newTrigger.Object)
+	require.NoError(t, err)
+
+	downstream := makeUnstructured("", "", "v1", "ConfigMap", "tenant-settings-mirror", mirrorNamespace, mirrorDownstreamU, map[string]string{
+		kyverno.LabelAppManagedBy:       kyverno.ValueKyvernoApp,
+		common.GeneratePolicyLabel:      mirrorPolicyName,
+		common.GeneratePolicyScopeLabel: common.GeneratePolicyScopeCluster,
+		common.GenerateTriggerNSLabel:   mirrorNamespace,
+		common.GenerateTriggerUIDLabel:  mirrorTriggerUID,
+	})
+
+	fakeClient, err := dclient.NewFakeClient(runtime.NewScheme(), nil, newTrigger, downstream)
+	require.NoError(t, err)
+	fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient(nil))
+
+	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Version: "v1"}})
+	mapper.Add(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}, meta.RESTScopeNamespace)
+	libsCtx, err := libs.NewContextProvider(fakeClient, nil, nil, mapper, false)
+	require.NoError(t, err)
+
+	wm := &WatchManager{
+		log:        logging.WithName("test-watch-manager"),
+		client:     fakeClient,
+		restMapper: mapper,
+		dynamicWatchers: map[schema.GroupVersionResource]*watcher{
+			configMapGVR: {
+				watcher: watch.NewFake(),
+				metadataCache: map[types.UID]Resource{
+					downstream.GetUID(): {
+						Name:      downstream.GetName(),
+						Namespace: downstream.GetNamespace(),
+						Labels:    downstream.GetLabels(),
+						Hash:      reportutils.CalculateResourceHash(*downstream),
+						Data:      downstream,
+						PolicyKey: mirrorPolicyName,
+					},
+				},
+			},
+		},
+		policyRefs: map[string][]schema.GroupVersionResource{mirrorPolicyName: {configMapGVR}},
+		refCount:   map[schema.GroupVersionResource]int{configMapGVR: 1},
+	}
+	t.Cleanup(wm.StopWatchers)
+
+	statusControl := &recordingStatusControl{}
+	controller := &CELGenerateController{
+		client:        fakeClient,
+		restMapper:    mapper,
+		context:       libsCtx,
+		engine:        gpolengine.NewEngine(func(name string) *corev1.Namespace { return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}} }, matching.NewMatcher()),
+		provider:      &testProvider{policy: gpolengine.Policy{Policy: policy, CompiledPolicy: compiled}},
+		watchManager:  wm,
+		statusControl: statusControl,
+		eventGen:      testEventGen{},
+		log:           logging.WithName("test-gpol-controller"),
+	}
+
+	ur := &kyvernov2.UpdateRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "ur-object-selector"},
+		Spec: kyvernov2.UpdateRequestSpec{
+			Type:   kyvernov2.CELGenerate,
+			Policy: mirrorPolicyName,
+			Context: kyvernov2.UpdateRequestSpecContext{
+				AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+					Operation: admissionv1.Update,
+					AdmissionRequest: &admissionv1.AdmissionRequest{
+						UID:       types.UID("req-uid"),
+						Kind:      metav1.GroupVersionKind{Version: "v1", Kind: "ConfigMap"},
+						Resource:  metav1.GroupVersionResource{Version: "v1", Resource: "configmaps"},
+						Name:      newTrigger.GetName(),
+						Namespace: newTrigger.GetNamespace(),
+						Operation: admissionv1.Update,
+						Object:    runtime.RawExtension{Raw: newRaw},
+						OldObject: runtime.RawExtension{Raw: oldRaw},
+					},
+				},
+			},
+			RuleContext: []kyvernov2.RuleContext{{
+				Rule:        "rule",
+				Synchronize: true,
+				Trigger:     common.ResourceSpecFromUnstructured(*newTrigger),
+			}},
+		},
+	}
+
+	require.NoError(t, controller.ProcessUR(ur))
+	require.False(t, statusControl.failed, "UR must not be marked Failed: %s", statusControl.message)
+
+	_, err = fakeClient.GetResource(context.Background(), "", "ConfigMap", mirrorNamespace, downstream.GetName())
+	assert.True(t, apierrors.IsNotFound(err), "downstream resource should be deleted when trigger labels no longer match objectSelector, got err=%v", err)
+	assert.Empty(t, wm.GetDownstreams(mirrorPolicyName))
 }
