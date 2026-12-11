@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web-pod
+  namespace: default
+  labels:
+    app: pod
+    image: nginx
+spec:
+  containers:
+  - name: web
+    image: nginx

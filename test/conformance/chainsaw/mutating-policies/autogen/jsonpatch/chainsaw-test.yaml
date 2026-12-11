@@ -1,0 +1,54 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: autogen-jsonpatch
+spec:
+  concurrent: false
+  steps:
+  - name: create policies
+    use:
+      template: ../../../_step-templates/create-policy.yaml
+      with:
+        bindings:
+        - name: file
+          value: policies.yaml
+  - name: wait-pod-template-policy-ready
+    use:
+      template: ../../../_step-templates/mutating-policy-ready.yaml
+      with:
+        bindings:
+        - name: name
+          value: label-pod-template
+  - name: wait-local-binding-policy-ready
+    use:
+      template: ../../../_step-templates/mutating-policy-ready.yaml
+      with:
+        bindings:
+        - name: name
+          value: label-local-binding
+  - name: sleep
+    try:
+    - sleep:
+        duration: 3s
+  # failurePolicy is Fail, so a broken autogen rule would deny these workloads
+  - name: create resources
+    try:
+    - create:
+        file: resources.yaml
+  - name: pods are labeled by every policy
+    try:
+    - assert:
+        file: patched-pods.yaml
+  - name: the pod template is labeled and the workload is not
+    try:
+    - assert:
+        file: patched-workloads.yaml
+  - name: the workload labels are untouched
+    try:
+    - error:
+        file: unpatched-workload-labels.yaml
+  - name: local binding policy admits workloads without mutating them
+    try:
+    - error:
+        file: unpatched-local-binding-workloads.yaml

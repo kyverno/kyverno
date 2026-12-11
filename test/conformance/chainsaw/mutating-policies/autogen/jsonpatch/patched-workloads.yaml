@@ -1,0 +1,29 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: autogen-jsonpatch
+  labels:
+    app: workload
+spec:
+  template:
+    metadata:
+      labels:
+        app: web
+        checked: "true"
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: web-cron
+  namespace: autogen-jsonpatch
+  labels:
+    app: workload
+spec:
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            app: web
+            checked: "true"

@@ -1492,13 +1492,12 @@ func TestAutogenWildcardBuiltInVersionKeepsWildcardTarget(t *testing.T) {
 	assert.Contains(t, generated.Spec.Mutations[0].ApplyConfiguration.Expression, "Object.spec.template.spec")
 }
 
-// TestAutogenJSONPatchExplicitBuiltInStaysInExtractionMode covers JSONPatch
-// mutations on a controller named by its explicit canonical built-in form.
-// Converting a Pod patch to the workload's template is not implemented, and
-// applying it to the workload itself would mutate the wrong object (a Pod patch
-// to /metadata/labels/checked labels the Deployment), so that target stays in
-// extraction mode, where the MutatingPolicy engine skips it.
-func TestAutogenJSONPatchExplicitBuiltInStaysInExtractionMode(t *testing.T) {
+// TestAutogenJSONPatchExplicitBuiltInConvertsLikeBareName covers JSONPatch
+// mutations on a controller named by its explicit canonical built-in form. The
+// target converts like its bare name, with the patch pointers moved to the pod
+// template, so a Pod patch to /metadata/labels/checked labels the pods and not
+// the Deployment.
+func TestAutogenJSONPatchExplicitBuiltInConvertsLikeBareName(t *testing.T) {
 	expression := `[JSONPatch{op: "add", path: "/metadata/labels/checked", value: "true"}]`
 	policy := newMutatingPolicyForController(
 		[]string{"deployments.v1.apps"},
@@ -1509,13 +1508,13 @@ func TestAutogenJSONPatchExplicitBuiltInStaysInExtractionMode(t *testing.T) {
 
 	result, err := Autogen(policy)
 	require.NoError(t, err)
-	require.Contains(t, result, autogen.ExtractionReplacementsRef, "got refs %v", sets.List(sets.KeySet(result)))
-	assert.NotContains(t, result, autogen.AutogenDefaults)
+	require.Contains(t, result, autogen.AutogenDefaults, "got refs %v", sets.List(sets.KeySet(result)))
+	assert.NotContains(t, result, autogen.ExtractionReplacementsRef)
 
-	generated := result[autogen.ExtractionReplacementsRef]
+	generated := result[autogen.AutogenDefaults]
 	require.Len(t, generated.Spec.Mutations, 1)
 	require.NotNil(t, generated.Spec.Mutations[0].JSONPatch)
-	assert.Equal(t, expression, generated.Spec.Mutations[0].JSONPatch.Expression)
+	assert.Equal(t, templateJSONPatch(expression, autogen.AutogenDefaults), generated.Spec.Mutations[0].JSONPatch.Expression)
 }
 
 // TestAutogenUnconvertibleMutationStaysInExtractionMode covers a mutation whose
