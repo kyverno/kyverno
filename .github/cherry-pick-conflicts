@@ -1,0 +1,5 @@
+Source commit: 1a484e9a34ada17ae7531c62dad77f8c4a97f5ab
+Conflicted paths:
+go.mod
+go.sum
+pkg/image/verifiers/ivpol/cosign/verifier.go
