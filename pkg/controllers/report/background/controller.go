@@ -22,6 +22,7 @@ import (
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	"github.com/kyverno/kyverno/pkg/event"
 	gctxstore "github.com/kyverno/kyverno/pkg/globalcontext/store"
+	imageverifycache "github.com/kyverno/kyverno/pkg/image/verification/cache"
 	controllerutils "github.com/kyverno/kyverno/pkg/utils/controller"
 	datautils "github.com/kyverno/kyverno/pkg/utils/data"
 	reportutils "github.com/kyverno/kyverno/pkg/utils/report"
@@ -103,6 +104,7 @@ type controller struct {
 
 	providerCache utils.ProviderCache
 	scanner       utils.Scanner
+	ivCache       imageverifycache.Client
 }
 
 func NewController(
@@ -135,6 +137,7 @@ func NewController(
 	mapper meta.RESTMapper,
 	typeConverter patch.TypeConverterManager,
 	secretLister corev1listers.SecretLister,
+	ivCache imageverifycache.Client,
 ) controllers.Controller {
 	ephrInformer := metadataFactory.ForResource(reportsv1.SchemeGroupVersion.WithResource("ephemeralreports"))
 	cephrInformer := metadataFactory.ForResource(reportsv1.SchemeGroupVersion.WithResource("clusterephemeralreports"))
@@ -161,6 +164,7 @@ func NewController(
 		secretLister:       secretLister,
 		typeConverter:      typeConverter,
 		providerCache:      providerCache,
+		ivCache:            ivCache,
 		scanner: utils.NewScannerWithCache(
 			logger,
 			config,
@@ -171,6 +175,7 @@ func NewController(
 			typeConverter,
 			celengine.ExceptionScope(exceptionNamespace),
 			providerCache,
+			ivCache,
 		),
 	}
 	if vpolInformer != nil {
@@ -688,7 +693,7 @@ func (c *controller) reconcileReport(
 		if full || reevaluate || actual[reportutils.PolicyLabel(policy)] != policy.GetResourceVersion() {
 			scanner := c.scanner
 			if scanner == nil {
-				scanner = utils.NewScanner(logger, c.config, c.client, c.gctxStore, c.mapper, c.secretLister, c.typeConverter, celengine.ExceptionScope(c.exceptionNamespace))
+				scanner = utils.NewScanner(logger, c.config, c.client, c.gctxStore, c.mapper, c.secretLister, c.typeConverter, celengine.ExceptionScope(c.exceptionNamespace), c.ivCache)
 			}
 			for _, result := range scanner.ScanResource(ctx, *target, gvr, "", ns, vapBindings, mapBindings, celexceptions, policy) {
 				if result.Error != nil {
