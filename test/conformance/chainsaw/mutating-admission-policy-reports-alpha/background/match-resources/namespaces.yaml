@@ -1,0 +1,26 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: alpha-report-matched
+  labels:
+    reports-test: alpha-match-resources
+    policy-scope: included
+    binding-scope: included
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: alpha-report-policy-excluded
+  labels:
+    reports-test: alpha-match-resources
+    policy-scope: excluded
+    binding-scope: included
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: alpha-report-binding-excluded
+  labels:
+    reports-test: alpha-match-resources
+    policy-scope: included
+    binding-scope: excluded

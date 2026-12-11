@@ -20,6 +20,9 @@ on:
       beta-versions:
         description: Versions supporting the beta MutatingAdmissionPolicy API
         value: ${{ jobs.matrix.outputs.beta-versions }}
+      alpha-map-versions:
+        description: Kubernetes 1.34 version used to test the alpha MutatingAdmissionPolicy API
+        value: ${{ jobs.matrix.outputs.alpha-map-versions }}
       stable-versions:
         description: Versions supporting the stable MutatingAdmissionPolicy API
         value: ${{ jobs.matrix.outputs.stable-versions }}
@@ -39,6 +42,7 @@ jobs:
     outputs:
       versions: ${{ steps.matrix.outputs.versions }}
       beta-versions: ${{ steps.matrix.outputs.beta-versions }}
+      alpha-map-versions: ${{ steps.matrix.outputs.alpha-map-versions }}
       stable-versions: ${{ steps.matrix.outputs.stable-versions }}
       smoke-versions: ${{ steps.matrix.outputs.smoke-versions }}
       images: ${{ steps.matrix.outputs.images }}
@@ -96,6 +100,7 @@ jobs:
           {
             echo "versions=$(jq -c 'map(.version)' <<< "$NODES")"
             echo "beta-versions=$(jq -c 'map(select(.mutatingAdmissionPolicy == "v1beta1") | .version)' <<< "$NODES")"
+            echo "alpha-map-versions=$(jq -c 'map(.version | select(startswith("v1.34.")))' <<< "$NODES")"
             echo "stable-versions=$(jq -c 'map(select(.mutatingAdmissionPolicy == "v1") | .version)' <<< "$NODES")"
             echo "smoke-versions=$(jq -c '[last.version]' <<< "$NODES")"
             echo "images=$(jq -c 'map({key: .version, value: .image}) | from_entries' <<< "$NODES")"

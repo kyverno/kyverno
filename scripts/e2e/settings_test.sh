@@ -50,6 +50,7 @@ expect "defaults" "k8s-version=v1.36.3
 kind-image=kindest/node:v1.36.3@sha256:cccc
 kind-version=v0.99.0
 kind-config=default
+chainsaw-tests=
 kyverno-configs=standard
 explicit-install-settings=
 install-cert-manager=false
@@ -69,6 +70,12 @@ expect "stable suite defaults to the latest stable version" "v1.36.3" "$(fixture
 expect "boolean input" "true" "$(fixture stable '' install-kubectl-evict)"
 expect "untested version runs with a warning" \
   "settings.sh: CI doesn't run beta on v1.36.3; running it anyway." "$(fixture beta 1.36 2>&1 > /dev/null)"
+
+expect "alpha reporting selects the same Kubernetes minor locally as CI" "v1.34" \
+  "$("$settings" mutating-admission-policy-reports-alpha '' k8s-version | cut -d. -f1,2)"
+
+expect "alpha reporting uses the CI test filter locally" 'background/match-resources[[]alpha-background-match-resources[]]$' \
+  "$("$settings" mutating-admission-policy-reports-alpha '' chainsaw-tests)"
 
 # Certificate jobs: one suite per key-algorithm entry.
 expect "certificate matrix expansion" "--set certManager.algorithm=ECDSA --set certManager.size=256" \

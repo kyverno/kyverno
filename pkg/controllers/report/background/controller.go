@@ -611,6 +611,7 @@ func (c *controller) reconcileReport(
 		}
 	}
 	var ruleResults []openreportsv1alpha1.ReportResult
+	var unmatchedMaps []string
 	if !full {
 		policyNameToLabel := map[string]string{}
 		for _, policy := range policies {
@@ -632,11 +633,12 @@ func (c *controller) reconcileReport(
 			key := cache.MetaObjectToName(&binding).String()
 			policyNameToLabel[key] = reportutils.ValidatingAdmissionPolicyBindingLabel(binding)
 		}
-		for _, binding := range mapBindings {
-			key := cache.MetaObjectToName(&binding).String()
-			policyNameToLabel[key] = reportutils.MutatingAdmissionPolicyBindingLabel(&binding)
-		}
 		for _, result := range observed.GetResults() {
+			// Native MAP results are always refreshed below, including when a
+			// previously matching policy or binding no longer selects the resource.
+			if result.Source == reportutils.SourceMutatingAdmissionPolicy {
+				continue
+			}
 			// The result is kept as it is if:
 			// 1. The Kyverno policy and its matched exceptions are unchanged
 			// 2. The ValidatingAdmissionPolicy and its matched binding are unchanged
@@ -652,10 +654,8 @@ func (c *controller) reconcileReport(
 			}
 			label := policyNameToLabel[result.Policy]
 			vapBindingLabel := policyNameToLabel[result.Properties["binding"]]
-			mapBindingLabel := policyNameToLabel[result.Properties["mapBinding"]]
 			if (label != "" && expected[label] == actual[label]) ||
-				(vapBindingLabel != "" && expected[vapBindingLabel] == actual[vapBindingLabel]) ||
-				(mapBindingLabel != "" && expected[mapBindingLabel] == actual[mapBindingLabel]) || keepResult {
+				(vapBindingLabel != "" && expected[vapBindingLabel] == actual[vapBindingLabel]) || keepResult {
 				ruleResults = append(ruleResults, result)
 			}
 		}
@@ -677,15 +677,9 @@ func (c *controller) reconcileReport(
 					break
 				}
 			}
-		} else if policy.AsMutatingAdmissionPolicy() != nil {
-			for _, binding := range mapBindings {
-				if actual[reportutils.MutatingAdmissionPolicyBindingLabel(&binding)] != binding.GetResourceVersion() {
-					reevaluate = true
-					break
-				}
-			}
 		}
-		if full || reevaluate || actual[reportutils.PolicyLabel(policy)] != policy.GetResourceVersion() {
+		isMAP := policy.AsMutatingAdmissionPolicy() != nil
+		if full || reevaluate || isMAP || actual[reportutils.PolicyLabel(policy)] != policy.GetResourceVersion() {
 			scanner := c.scanner
 			if scanner == nil {
 				scanner = utils.NewScanner(logger, c.config, c.client, c.gctxStore, c.mapper, c.secretLister, c.typeConverter, celengine.ExceptionScope(c.exceptionNamespace))
@@ -694,7 +688,11 @@ func (c *controller) reconcileReport(
 				if result.Error != nil {
 					return result.Error
 				} else if result.EngineResponse != nil {
-					ruleResults = append(ruleResults, reportutils.EngineResponseToReportResults(*result.EngineResponse)...)
+					results := reportutils.EngineResponseToReportResults(*result.EngineResponse)
+					if isMAP && len(results) == 0 {
+						unmatchedMaps = append(unmatchedMaps, policy.GetName())
+					}
+					ruleResults = append(ruleResults, results...)
 					utils.GenerateEvents(logger, c.eventGen, c.config, *result.EngineResponse)
 				}
 			}
@@ -717,6 +715,9 @@ func (c *controller) reconcileReport(
 	}
 	reportutils.SetResourceVersionLabels(desired, target)
 	reportutils.SetResults(desired, ruleResults...)
+	if err := reportutils.SetUnmatchedMutatingAdmissionPolicies(desired, unmatchedMaps, time.Now()); err != nil {
+		return err
+	}
 	if full || !controllerutils.HasAnnotation(desired, annotationLastScanTime) {
 		controllerutils.SetAnnotation(desired, annotationLastScanTime, time.Now().Format(time.RFC3339))
 	}
@@ -729,7 +730,8 @@ func (c *controller) reconcileReport(
 func (c *controller) storeReport(ctx context.Context, observed, desired reportsv1.ReportInterface) error {
 	var err error
 	hasReport := observed.GetResourceVersion() != ""
-	wantsReport := desired != nil && len(desired.GetResults()) != 0
+	wantsReport := desired != nil && (len(desired.GetResults()) != 0 ||
+		controllerutils.HasAnnotation(desired, reportutils.AnnotationUnmatchedMutatingAdmissionPolicies))
 	if !hasReport && !wantsReport {
 		return nil
 	} else if !hasReport && wantsReport {

@@ -1,0 +1,54 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: matching
+  namespace: alpha-report-matched
+  labels:
+    policy-scope: included
+    binding-scope: included
+data:
+  original: value
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: policy-object-excluded
+  namespace: alpha-report-matched
+  labels:
+    policy-scope: excluded
+    binding-scope: included
+data:
+  original: value
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: binding-object-excluded
+  namespace: alpha-report-matched
+  labels:
+    policy-scope: included
+    binding-scope: excluded
+data:
+  original: value
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: matching
+  namespace: alpha-report-policy-excluded
+  labels:
+    policy-scope: included
+    binding-scope: included
+data:
+  original: value
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: matching
+  namespace: alpha-report-binding-excluded
+  labels:
+    policy-scope: included
+    binding-scope: included
+data:
+  original: value

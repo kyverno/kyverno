@@ -158,26 +158,42 @@ func Validate(
 	userInfo *authenticationv1.UserInfo,
 	isFake bool,
 ) (engineapi.EngineResponse, error) {
-	var (
-		resPath       = fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName())
-		policy        = policyData.GetDefinition()
-		bindings      = policyData.GetBindings()
-		namespace     = &corev1.Namespace{}
-		namespaceName = resource.GetNamespace()
-	)
+	return validate(policyData, resource, gvk, gvr, namespaceSelectorMap, nil, client, userInfo, isFake)
+}
 
-	if gvk.Kind == "Namespace" && gvk.Version == "v1" && gvk.Group == "" {
+// ScanValidatingAdmissionPolicy evaluates a background scan using the full informer namespace.
+func ScanValidatingAdmissionPolicy(
+	policyData *engineapi.ValidatingAdmissionPolicyData,
+	resource unstructured.Unstructured,
+	gvr schema.GroupVersionResource,
+	namespace *corev1.Namespace,
+	client dclient.Interface,
+) (engineapi.EngineResponse, error) {
+	return validate(policyData, resource, resource.GroupVersionKind(), gvr, nil, namespace, client, nil, false)
+}
+
+func validate(
+	policyData *engineapi.ValidatingAdmissionPolicyData,
+	resource unstructured.Unstructured,
+	gvk schema.GroupVersionKind,
+	gvr schema.GroupVersionResource,
+	namespaceSelectorMap map[string]map[string]string,
+	cachedNamespace *corev1.Namespace,
+	client dclient.Interface,
+	userInfo *authenticationv1.UserInfo,
+	isFake bool,
+) (engineapi.EngineResponse, error) {
+	resPath := fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName())
+	policy, bindings := policyData.GetDefinition(), policyData.GetBindings()
+	namespaceName := resource.GetNamespace()
+	if gvk == (schema.GroupVersionKind{Version: "v1", Kind: "Namespace"}) {
 		namespaceName = ""
 	}
-
-	if namespaceName != "" {
-		namespace = &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   namespaceName,
-				Labels: namespaceSelectorMap[namespaceName],
-			},
-		}
+	namespace := namespaceForEvaluation(namespaceName, namespaceSelectorMap, cachedNamespace)
+	if namespace == nil {
+		namespace = &corev1.Namespace{}
 	}
+
 	user := ResolveUser(userInfo)
 	a := admission.NewAttributesRecord(resource.DeepCopyObject(), nil, gvk, resource.GetNamespace(), resource.GetName(), gvr, "", admission.Create, nil, false, user)
 
@@ -186,7 +202,7 @@ func Validate(
 	}
 
 	if client != nil && !isFake {
-		return processVAPWithClient(policy, bindings, resource, namespaceName, namespace, client, a, resPath)
+		return processVAPWithClient(policy, bindings, resource, namespaceName, cachedNamespace, client, a, resPath)
 	}
 
 	return processVAPWithoutClient(policy, bindings, resource, namespace, policyData.GetParams(), a, resPath)
@@ -214,8 +230,11 @@ func processVAPNoBindings(policy *admissionregistrationv1.ValidatingAdmissionPol
 	return er, nil
 }
 
-func processVAPWithClient(policy *admissionregistrationv1.ValidatingAdmissionPolicy, bindings []admissionregistrationv1.ValidatingAdmissionPolicyBinding, resource unstructured.Unstructured, namespaceName string, namespace *corev1.Namespace, client dclient.Interface, a admission.Attributes, resPath string) (engineapi.EngineResponse, error) {
-	nsLister := NewCustomNamespaceLister(client)
+func processVAPWithClient(policy *admissionregistrationv1.ValidatingAdmissionPolicy, bindings []admissionregistrationv1.ValidatingAdmissionPolicyBinding, resource unstructured.Unstructured, namespaceName string, cachedNamespace *corev1.Namespace, client dclient.Interface, a admission.Attributes, resPath string) (engineapi.EngineResponse, error) {
+	nsLister := &requestNamespaceLister{
+		NamespaceLister: NewCustomNamespaceLister(client),
+		namespace:       cachedNamespace,
+	}
 	matcher := generic.NewPolicyMatcher(matching.NewMatcher(nsLister, client.GetKubeClient()))
 	o := admission.NewObjectInterfacesFromScheme(runtime.NewScheme())
 	er := engineapi.NewEngineResponse(resource, engineapi.NewValidatingAdmissionPolicy(policy), nil)
@@ -241,8 +260,9 @@ func processVAPWithClient(policy *admissionregistrationv1.ValidatingAdmissionPol
 		return er, nil
 	}
 
+	namespace := &corev1.Namespace{}
 	if namespaceName != "" {
-		namespace, err = client.GetKubeClient().CoreV1().Namespaces().Get(context.TODO(), namespaceName, metav1.GetOptions{})
+		namespace, err = nsLister.Get(namespaceName)
 		if err != nil {
 			vapLogger.Error(err, "failed to get namespace for validatingadmissionpolicy", "policy", policy.GetName(), "namespace", namespaceName, "resource", resPath)
 			return er, err

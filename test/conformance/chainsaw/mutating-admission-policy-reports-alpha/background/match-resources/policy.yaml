@@ -1,0 +1,114 @@
+apiVersion: admissionregistration.k8s.io/v1alpha1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: alpha-match-resources
+  labels:
+    reports.kyverno.io/enabled: "true"
+spec:
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        reports-test: alpha-match-resources
+        policy-scope: included
+    objectSelector:
+      matchLabels:
+        policy-scope: included
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [configmaps]
+  matchConditions:
+  - name: test-namespaces
+    expression: >-
+      request.namespace in ['alpha-report-matched', 'alpha-report-policy-excluded', 'alpha-report-binding-excluded']
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  mutations:
+  - patchType: ApplyConfiguration
+    applyConfiguration:
+      expression: >-
+        Object{metadata: Object.metadata{labels: {"alpha-mutated": "true"}}}
+---
+apiVersion: admissionregistration.k8s.io/v1alpha1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: alpha-match-resources
+spec:
+  policyName: alpha-match-resources
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        reports-test: alpha-match-resources
+        binding-scope: included
+    objectSelector:
+      matchLabels:
+        binding-scope: included
+---
+apiVersion: admissionregistration.k8s.io/v1alpha1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: alpha-match-resources-unbound
+  labels:
+    reports.kyverno.io/enabled: "true"
+spec:
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        reports-test: alpha-match-resources
+        policy-scope: included
+    objectSelector:
+      matchLabels:
+        policy-scope: included
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [configmaps]
+  matchConditions:
+  - name: test-namespaces
+    expression: >-
+      request.namespace in ['alpha-report-matched', 'alpha-report-policy-excluded', 'alpha-report-binding-excluded']
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  mutations:
+  - patchType: ApplyConfiguration
+    applyConfiguration:
+      expression: >-
+        Object{metadata: Object.metadata{labels: {"alpha-mutated": "true"}}}
+---
+# A no-op policy provides a background-scan completion signal for every resource,
+# including resources excluded by the policy or binding above.
+apiVersion: admissionregistration.k8s.io/v1alpha1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: alpha-match-resources-control
+  labels:
+    reports.kyverno.io/enabled: "true"
+spec:
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        reports-test: alpha-match-resources
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [configmaps]
+  matchConditions:
+  - name: test-namespaces
+    expression: >-
+      request.namespace in ['alpha-report-matched', 'alpha-report-policy-excluded', 'alpha-report-binding-excluded']
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  mutations:
+  - patchType: ApplyConfiguration
+    applyConfiguration:
+      expression: Object{}
+---
+apiVersion: admissionregistration.k8s.io/v1alpha1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: alpha-match-resources-control
+spec:
+  policyName: alpha-match-resources-control

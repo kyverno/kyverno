@@ -99,6 +99,19 @@ func MergeReports(maps Maps, accumulator map[string]openreportsv1alpha1.ReportRe
 			}
 		}
 	}
+	for _, report := range reports {
+		if report == nil {
+			continue
+		}
+		policies, scannedAt := reportutils.UnmatchedMutatingAdmissionPolicies(report)
+		for _, policy := range policies {
+			key := reportutils.SourceMutatingAdmissionPolicy + "/" + policy + "/" + string(uid)
+			if result, ok := accumulator[key]; ok &&
+				!time.Unix(result.Timestamp.Seconds, int64(result.Timestamp.Nanos)).After(scannedAt) {
+				delete(accumulator, key)
+			}
+		}
+	}
 }
 
 // AggregateResults runs MergeReports over the given reports and returns the

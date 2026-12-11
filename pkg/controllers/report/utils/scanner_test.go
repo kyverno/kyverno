@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	admissionregistrationv1alpha1 "k8s.io/api/admissionregistration/v1alpha1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -277,6 +278,59 @@ func TestFilterMatchConditionSkips(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got := filterMatchConditionSkips(tt.rules)
 			assert.Equal(t, tt.expectedCount, len(got))
+		})
+	}
+}
+
+func TestScanResource_ValidatingAdmissionPolicyUsesInformerNamespace(t *testing.T) {
+	t.Parallel()
+	resource, gvr := newPodResource()
+	constraints := podMatchSpec.MatchConstraints.DeepCopy()
+	constraints.NamespaceSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"team": "platform"}}
+	vap := &admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "namespace-policy"},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
+			MatchConstraints: constraints,
+			Validations: []admissionregistrationv1.Validation{{
+				Expression: `namespaceObject.metadata.annotations["owner"] == "platform"`,
+			}},
+		},
+	}
+	for _, tc := range []struct {
+		name     string
+		bindings []admissionregistrationv1.ValidatingAdmissionPolicyBinding
+	}{
+		{name: "unbound"},
+		{name: "bound", bindings: []admissionregistrationv1.ValidatingAdmissionPolicyBinding{{
+			ObjectMeta: metav1.ObjectMeta{Name: "namespace-binding"},
+			Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+				PolicyName:        vap.Name,
+				ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
+			},
+		}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			scanner := newTestScanner(t)
+			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+				Name: resource.GetNamespace(), Annotations: map[string]string{"owner": "platform"},
+			}}
+			for _, team := range []string{"platform", "other"} {
+				ns.Labels = map[string]string{"team": team}
+				policy := engineapi.NewValidatingAdmissionPolicy(vap.DeepCopy())
+				results := scanner.ScanResource(t.Context(), resource, gvr, "", ns, tc.bindings, nil, nil, policy)
+				require.Len(t, results, 1)
+				for _, result := range results {
+					require.NoError(t, result.Error)
+					require.NotNil(t, result.EngineResponse)
+					if team == "platform" {
+						require.Len(t, result.EngineResponse.PolicyResponse.Rules, 1)
+						assert.Equal(t, engineapi.RuleStatusPass, result.EngineResponse.PolicyResponse.Rules[0].Status())
+					} else {
+						assert.Empty(t, result.EngineResponse.PolicyResponse.Rules)
+					}
+				}
+			}
 		})
 	}
 }
