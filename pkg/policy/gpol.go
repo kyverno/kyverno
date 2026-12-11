@@ -372,16 +372,20 @@ func (pc *policyController) triggerMatches(
 		}
 	}
 
-	// check if the resource's namespace matches the namespace selector
-	if nsSelector != nil {
+	// check if the resource's namespace matches the namespace selector.
+	// Like admission, the selector never skips a cluster-scoped object other
+	// than a core Namespace.
+	baseResource, _, _ := strings.Cut(gvr.Resource, "/")
+	isNamespace := gvr.Group == "" && baseResource == "namespaces"
+	if nsSelector != nil && (isNamespace || resource.GetNamespace() != "") {
 		var labels map[string]string
 		var nsName string
 		// for namespace resources, check the labels directly
-		if resource.GetKind() == "Namespace" {
+		if isNamespace {
 			labels = resource.GetLabels()
 			nsName = resource.GetName()
 		} else {
-			nsName := resource.GetNamespace()
+			nsName = resource.GetNamespace()
 			namespace, err := pc.client.GetResource(context.TODO(), "v1", "Namespace", "", nsName)
 			if err != nil {
 				pc.log.Error(err, "failed to get namespace", "name", nsName)

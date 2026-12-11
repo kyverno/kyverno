@@ -887,3 +887,141 @@ func TestGetGpolTriggers_WildcardAPIGroups(t *testing.T) {
 	})
 
 }
+
+// Admission never skips a cluster-scoped object other than a Namespace because
+// of the namespace selector, and background discovery must agree.
+func TestGetGpolTriggers_NamespaceSelectorClusterScoped(t *testing.T) {
+	configMapGVR := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
+	namespaceGVR := schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}
+	nodeGVR := schema.GroupVersionResource{Version: "v1", Resource: "nodes"}
+	// A custom cluster-scoped kind that is also called Namespace.
+	tenantGVR := schema.GroupVersionResource{Group: "example.com", Version: "v1", Resource: "tenantnamespaces"}
+
+	mapper := restmapper.NewDiscoveryRESTMapper([]*restmapper.APIGroupResources{
+		{
+			Group: metav1.APIGroup{
+				Name:             "",
+				Versions:         []metav1.GroupVersionForDiscovery{{GroupVersion: "v1", Version: "v1"}},
+				PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "v1", Version: "v1"},
+			},
+			VersionedResources: map[string][]metav1.APIResource{
+				"v1": {
+					{Name: "configmaps", Namespaced: true, Kind: "ConfigMap"},
+					{Name: "namespaces", Namespaced: false, Kind: "Namespace"},
+					{Name: "nodes", Namespaced: false, Kind: "Node"},
+				},
+			},
+		},
+		{
+			Group: metav1.APIGroup{
+				Name:             "example.com",
+				Versions:         []metav1.GroupVersionForDiscovery{{GroupVersion: "example.com/v1", Version: "v1"}},
+				PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "example.com/v1", Version: "v1"},
+			},
+			VersionedResources: map[string][]metav1.APIResource{
+				"v1": {{Name: "tenantnamespaces", Namespaced: false, Kind: "Namespace"}},
+			},
+		},
+	})
+
+	object := func(kind, namespace, name string, labels map[string]any) *unstructured.Unstructured {
+		metadata := map[string]any{"name": name, "uid": name + "-uid"}
+		if namespace != "" {
+			metadata["namespace"] = namespace
+		}
+		if labels != nil {
+			metadata["labels"] = labels
+		}
+		return &unstructured.Unstructured{Object: map[string]any{"apiVersion": "v1", "kind": kind, "metadata": metadata}}
+	}
+	client, err := dclient.NewFakeClient(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{
+			configMapGVR: "ConfigMapList",
+			namespaceGVR: "NamespaceList",
+			nodeGVR:      "NodeList",
+			tenantGVR:    "NamespaceList",
+		},
+		object("Namespace", "", "team-a", map[string]any{"team": "a"}),
+		object("Namespace", "", "team-b", map[string]any{"team": "b"}),
+		object("ConfigMap", "team-a", "config-a", nil),
+		object("ConfigMap", "team-b", "config-b", nil),
+		object("Node", "", "node-1", nil),
+	)
+	require.NoError(t, err)
+	discovery := dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{configMapGVR, namespaceGVR, nodeGVR, tenantGVR})
+	discovery.AddGVRToGVKMapping(configMapGVR, configMapGVR.GroupVersion().WithKind("ConfigMap"))
+	discovery.AddGVRToGVKMapping(namespaceGVR, namespaceGVR.GroupVersion().WithKind("Namespace"))
+	discovery.AddGVRToGVKMapping(nodeGVR, nodeGVR.GroupVersion().WithKind("Node"))
+	discovery.AddGVRToGVKMapping(tenantGVR, tenantGVR.GroupVersion().WithKind("Namespace"))
+	client.SetDiscovery(discovery)
+	// The fake tracker guesses "namespaces" from the kind, so create the
+	// custom object through the discovery-backed client instead.
+	tenant := object("Namespace", "", "tenant-1", map[string]any{"team": "a"})
+	tenant.SetAPIVersion("example.com/v1")
+	_, err = client.CreateResource(context.Background(), "example.com/v1", "Namespace", "", tenant, false)
+	require.NoError(t, err)
+
+	pc := &policyController{client: client, restMapper: mapper, log: logr.Discard()}
+
+	tests := []struct {
+		name      string
+		selector  *metav1.LabelSelector
+		group     string
+		resources []string
+		wantNames []string
+	}{
+		{
+			name:      "empty selector keeps nodes",
+			selector:  &metav1.LabelSelector{},
+			resources: []string{"nodes"},
+			wantNames: []string{"node-1"},
+		},
+		{
+			name:      "non-matching selector keeps nodes",
+			selector:  &metav1.LabelSelector{MatchLabels: map[string]string{"team": "c"}},
+			resources: []string{"nodes"},
+			wantNames: []string{"node-1"},
+		},
+		{
+			name:      "selector still filters namespaced resources",
+			selector:  &metav1.LabelSelector{MatchLabels: map[string]string{"team": "a"}},
+			resources: []string{"configmaps"},
+			wantNames: []string{"config-a"},
+		},
+		{
+			name:      "selector still filters namespaces by their own labels",
+			selector:  &metav1.LabelSelector{MatchLabels: map[string]string{"team": "b"}},
+			resources: []string{"namespaces"},
+			wantNames: []string{"team-b"},
+		},
+		{
+			name:      "selector does not apply to a custom kind named Namespace",
+			selector:  &metav1.LabelSelector{MatchLabels: map[string]string{"team": "c"}},
+			group:     "example.com",
+			resources: []string{"tenantnamespaces"},
+			wantNames: []string{"tenant-1"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			match := &admissionregistrationv1.MatchResources{
+				NamespaceSelector: tc.selector,
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+					RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+						Rule: admissionregistrationv1.Rule{
+							APIGroups:   []string{tc.group},
+							APIVersions: []string{"v1"},
+							Resources:   tc.resources,
+						},
+					},
+				}},
+			}
+			var names []string
+			for _, trigger := range pc.getGpolTriggers(match, "") {
+				names = append(names, trigger.GetName())
+			}
+			assert.ElementsMatch(t, tc.wantNames, names)
+		})
+	}
+}
