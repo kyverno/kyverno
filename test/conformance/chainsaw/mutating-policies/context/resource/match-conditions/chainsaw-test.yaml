@@ -32,10 +32,24 @@ spec:
     try:
     - create:
         file: cm.yaml
+  # The policy reports ready before the admission webhook's policy cache has
+  # loaded it, so the first create right after install can be admitted
+  # unmutated. Recreate the deployment until the webhook mutates it.
   - name: create deployment without env label
     try:
-    - create:
-        file: deployment-namespaced.yaml
+    - script:
+        timeout: 1m30s
+        content: |
+          for i in $(seq 1 15); do
+            kubectl create -n "$NAMESPACE" -f deployment-namespaced.yaml
+            env=$(kubectl get deployment test-deployment -n "$NAMESPACE" -o jsonpath='{.metadata.labels.env}')
+            if [ "$env" = "production" ]; then
+              exit 0
+            fi
+            kubectl delete deployment test-deployment -n "$NAMESPACE" --wait=true
+            sleep 5
+          done
+          exit 1
   - name: check deployment was mutated
     try:
     - assert:
