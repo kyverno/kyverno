@@ -208,6 +208,11 @@ imports-check: imports
 	@echo 'To correct this, locally run "make imports" and commit the changes.' >&2
 	@git diff --quiet --exit-code .
 
+.PHONY: precommit
+precommit: ## Run fast pre-commit checks on directly changed Go files and packages (set PRECOMMIT_LINT=1 to include golangci-lint)
+precommit: $(if $(findstring /,$(GOIMPORTS)),$(GOIMPORTS)) $(if $(filter 1 true TRUE yes YES,$(PRECOMMIT_LINT)),$(if $(findstring /,$(GOLANGCI_LINT)),$(GOLANGCI_LINT)))
+	@CGO_ENABLED=$(CGO_ENABLED) GOIMPORTS="$(GOIMPORTS)" GOLANGCI_LINT="$(GOLANGCI_LINT)" GOLANGCI_CONFIG="$(GOLANGCI_CONFIG)" PRECOMMIT_BASE="$(PRECOMMIT_BASE)" PRECOMMIT_LINT="$(PRECOMMIT_LINT)" PRECOMMIT_MOD_TIDY="$(PRECOMMIT_MOD_TIDY)" PRECOMMIT_HOOK="$(PRECOMMIT_HOOK)" ./scripts/precommit.sh
+
 .PHONY: lint
 lint: ## Run golangci-lint
 lint: $(GOLANGCI_LINT)
