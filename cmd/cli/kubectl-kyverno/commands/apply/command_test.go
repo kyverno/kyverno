@@ -3357,3 +3357,124 @@ spec:
 		})
 	}
 }
+
+func TestSimulatedDeleteWithNonmatchingMutatingPolicyAndDenyingVAP(t *testing.T) {
+	const policies = `apiVersion: policies.kyverno.io/v1beta1
+kind: MutatingPolicy
+metadata:
+  name: unrelated-create-mutation
+spec:
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE"]
+      resources: ["configmaps"]
+  mutations:
+  - patchType: JSONPatch
+    jsonPatch:
+      expression: '[JSONPatch{op: "add", path: "/metadata/labels/touched", value: "true"}]'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: deny-protected-cm-delete
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["DELETE"]
+      resources: ["configmaps"]
+      resourceNames: ["protected-cm"]
+  validations:
+  - expression: "false"
+    message: "protected-cm cannot be deleted"
+`
+	const resource = `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: protected-cm
+  namespace: default
+`
+	const values = `apiVersion: cli.kyverno.io/v1alpha1
+kind: Values
+globalValues:
+  request.operation: DELETE
+`
+	dir := t.TempDir()
+	policyPath := filepath.Join(dir, "policies.yaml")
+	resourcePath := filepath.Join(dir, "cm.yaml")
+	valuesPath := filepath.Join(dir, "values.yaml")
+	require.NoError(t, os.WriteFile(policyPath, []byte(policies), 0o600))
+	require.NoError(t, os.WriteFile(resourcePath, []byte(resource), 0o600))
+	require.NoError(t, os.WriteFile(valuesPath, []byte(values), 0o600))
+
+	config := ApplyCommandConfig{
+		PolicyPaths:   []string{policyPath},
+		ResourcePaths: []string{resourcePath},
+		ValuesFile:    valuesPath,
+	}
+	var out bytes.Buffer
+	counts, _, _, responses, err := config.applyCommandHelper(t.Context(), &out)
+	require.NoError(t, err)
+	assert.Zero(t, counts.Pass, out.String())
+	assert.Equal(t, 1, counts.Fail, out.String())
+	assert.Zero(t, counts.Error, out.String())
+	require.Len(t, responses, 1)
+	require.Len(t, responses[0].PolicyResponse.Rules, 1)
+	assert.Contains(t, responses[0].PolicyResponse.Rules[0].Message(), "protected-cm cannot be deleted")
+}
+
+func TestOfflineValuesFileScaleValidatingPolicyPreservesResponseKind(t *testing.T) {
+	const policy = `apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: check-scale-subresource
+spec:
+  validationActions: [Deny]
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["apps"]
+      apiVersions: ["v1"]
+      operations: ["CREATE"]
+      resources: ["deployments/scale"]
+  validations:
+  - expression: "request.kind.kind == 'Scale' && request.resource.resource == 'deployments' && request.subResource == 'scale'"
+    message: "expected Scale response kind on deployments/scale endpoint"
+`
+	const resource = `apiVersion: autoscaling/v1
+kind: Scale
+metadata:
+  name: web
+  namespace: default
+spec:
+  replicas: 2
+`
+	const values = `apiVersion: cli.kyverno.io/v1alpha1
+kind: Values
+subresources:
+- parentResource: {group: apps, version: v1, kind: Deployment, name: deployments, namespaced: true}
+  subresource: {group: autoscaling, version: v1, kind: Scale, name: deployments/scale, namespaced: true}
+`
+	dir := t.TempDir()
+	policyPath := filepath.Join(dir, "policy.yaml")
+	resourcePath := filepath.Join(dir, "scale.yaml")
+	valuesPath := filepath.Join(dir, "values.yaml")
+	require.NoError(t, os.WriteFile(policyPath, []byte(policy), 0o600))
+	require.NoError(t, os.WriteFile(resourcePath, []byte(resource), 0o600))
+	require.NoError(t, os.WriteFile(valuesPath, []byte(values), 0o600))
+
+	config := ApplyCommandConfig{
+		PolicyPaths:   []string{policyPath},
+		ResourcePaths: []string{resourcePath},
+		ValuesFile:    valuesPath,
+	}
+	var out bytes.Buffer
+	counts, _, _, _, err := config.applyCommandHelper(t.Context(), &out)
+	require.NoError(t, err)
+	assert.Equal(t, 1, counts.Pass, out.String())
+	assert.Zero(t, counts.Fail, out.String())
+	assert.Zero(t, counts.Error, out.String())
+}

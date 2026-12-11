@@ -295,7 +295,7 @@ func TestListResourcesUsesIndependentRequestDeadlines(t *testing.T) {
 		}
 	}
 	resources, err := fetcher.listResources(t.Context(), info)
-	if err != nil || len(resources) != 2 || calls != 4 {
+	if err != nil || len(resources) != 2 || calls != 3 {
 		t.Fatalf("got %d resources, %d calls, error %v", len(resources), calls, err)
 	}
 	if !errors.Is(previous.Err(), context.Canceled) {

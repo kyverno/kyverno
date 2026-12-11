@@ -193,15 +193,35 @@ func TestGetFromClusterWildcardExpansion(t *testing.T) {
 			},
 		},
 		{
-			name: "partial resource wildcard expands matching core parents",
+			name: "widgets slash star retains parent and object subresources",
+			rule: admissionregistrationv1.NamedRuleWithOperations{
+				RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+					Rule: admissionregistrationv1.Rule{APIGroups: []string{"alpha.example.com"}, APIVersions: []string{"v1"}, Resources: []string{"widgets/*"}},
+				},
+			},
+			want: map[string]schema.GroupVersionKind{
+				"Widget/":       widgetGVK,
+				"Widget/status": widgetGVK,
+				"Widget/resize": widgetGVK,
+			},
+		},
+		{
+			name: "partial resource wildcard does not match globs",
 			rule: admissionregistrationv1.NamedRuleWithOperations{
 				RuleWithOperations: admissionregistrationv1.RuleWithOperations{
 					Rule: admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pod*"}},
 				},
 			},
-			want: map[string]schema.GroupVersionKind{
-				"Pod/": podGVK,
+			want: map[string]schema.GroupVersionKind{},
+		},
+		{
+			name: "partial subresource wildcard does not match globs",
+			rule: admissionregistrationv1.NamedRuleWithOperations{
+				RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+					Rule: admissionregistrationv1.Rule{APIGroups: []string{"alpha.example.com"}, APIVersions: []string{"v1"}, Resources: []string{"widgets/st*"}},
+				},
 			},
+			want: map[string]schema.GroupVersionKind{},
 		},
 	}
 
@@ -244,9 +264,18 @@ func TestGetFromClusterSkipsNonObjectAndStreamingSubresources(t *testing.T) {
 				{Name: "bindings", Kind: "Binding", Namespaced: true, Verbs: metav1.Verbs{"create"}},
 			},
 		},
+		{
+			GroupVersion: "alpha.example.com/v1",
+			APIResources: []metav1.APIResource{
+				{Name: "backupoptionses", Kind: "BackupOptions", Namespaced: true, Verbs: metav1.Verbs{"get", "list"}},
+				{Name: "backupoptionses/status", Kind: "BackupOptions", Namespaced: true, Verbs: metav1.Verbs{"get", "update"}},
+				{Name: "widgets", Kind: "Widget", Namespaced: true, Verbs: metav1.Verbs{"get", "list"}},
+				{Name: "widgets/log", Kind: "Widget", Namespaced: true, Verbs: metav1.Verbs{"get"}},
+			},
+		},
 	}
 
-	t.Run("star slash star skips streaming and non-object subresources", func(t *testing.T) {
+	t.Run("star slash star skips core streaming and non-object subresources but keeps custom ones", func(t *testing.T) {
 		rule := admissionregistrationv1.NamedRuleWithOperations{
 			RuleWithOperations: admissionregistrationv1.RuleWithOperations{
 				Rule: admissionregistrationv1.Rule{APIGroups: []string{"*"}, APIVersions: []string{"*"}, Resources: []string{"*/*"}},
@@ -258,10 +287,16 @@ func TestGetFromClusterSkipsNonObjectAndStreamingSubresources(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := resourceEndpointsByKind(resources)
-		if len(got) != 2 || got["Pod/"] == (schema.GroupVersionKind{}) || got["Pod/status"] == (schema.GroupVersionKind{}) {
+		if len(got) != 6 ||
+			got["Pod/"] == (schema.GroupVersionKind{}) ||
+			got["Pod/status"] == (schema.GroupVersionKind{}) ||
+			got["BackupOptions/"] == (schema.GroupVersionKind{}) ||
+			got["BackupOptions/status"] == (schema.GroupVersionKind{}) ||
+			got["Widget/"] == (schema.GroupVersionKind{}) ||
+			got["Widget/log"] == (schema.GroupVersionKind{}) {
 			t.Fatalf("unexpected endpoints loaded: %+v", got)
 		}
-		if len(client.requestedSubresources) != 1 || client.requestedSubresources["status"] != 1 {
+		if client.requestedSubresources["status"] != 2 || client.requestedSubresources["log"] != 1 || len(client.requestedSubresources) != 2 {
 			t.Fatalf("unexpected subresource requests: %+v", client.requestedSubresources)
 		}
 		if client.listedKinds["Binding"] != 0 {
@@ -292,6 +327,76 @@ func TestGetFromClusterSkipsNonObjectAndStreamingSubresources(t *testing.T) {
 			t.Fatalf("expected zero subresource GetResource calls, got %+v", client.requestedSubresources)
 		}
 	})
+}
+
+func TestGetFromClusterUsesFetcherNamespaceForConcurrentLoad(t *testing.T) {
+	lists := []*metav1.APIResourceList{{
+		GroupVersion: "v1",
+		APIResources: []metav1.APIResource{
+			{Name: "namespaces", Kind: "Namespace", Namespaced: false, Verbs: metav1.Verbs{"get", "list"}},
+		},
+	}}
+	rule := admissionregistrationv1.NamedRuleWithOperations{
+		RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+			Rule: admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}},
+		},
+	}
+	fetcher, _, dynClient := newWildcardTestFetcher(t, lists, rule, 2)
+	fetcher.Namespace = ""
+	fetcher.ResourceOptions.Namespace = "stale-ns"
+
+	resources, err := fetcher.getFromCluster()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resources) != 1 {
+		t.Fatalf("expected 1 namespace resource, got %d", len(resources))
+	}
+	for _, action := range dynClient.Actions() {
+		if action.GetNamespace() != "" {
+			t.Fatalf("expected concurrent loader to list with empty namespace, got %q", action.GetNamespace())
+		}
+	}
+}
+
+func TestGetFromClusterReusesParentListsAcrossSubresources(t *testing.T) {
+	lists := []*metav1.APIResourceList{{
+		GroupVersion: "alpha.example.com/v1",
+		APIResources: []metav1.APIResource{
+			{Name: "widgets", Kind: "Widget", Namespaced: true, Verbs: metav1.Verbs{"get", "list"}},
+			{Name: "widgets/status", Kind: "Widget", Namespaced: true, Verbs: metav1.Verbs{"get", "update"}},
+			{Name: "widgets/resize", Kind: "Widget", Namespaced: true, Verbs: metav1.Verbs{"get", "patch"}},
+		},
+	}}
+	rule := admissionregistrationv1.NamedRuleWithOperations{
+		RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+			Rule: admissionregistrationv1.Rule{APIGroups: []string{"alpha.example.com"}, APIVersions: []string{"v1"}, Resources: []string{"widgets", "widgets/status", "widgets/resize"}},
+		},
+	}
+	for _, concurrency := range []int{1, 2} {
+		t.Run(fmt.Sprintf("concurrency=%d", concurrency), func(t *testing.T) {
+			fetcher, client, dynClient := newWildcardTestFetcher(t, lists, rule, concurrency)
+			resources, err := fetcher.getFromCluster()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(resources) != 3 {
+				t.Fatalf("expected 3 resources (parent + 2 subresources), got %d", len(resources))
+			}
+			if concurrency == 1 {
+				if client.listedKinds["Widget"] != 1 {
+					t.Fatalf("expected Widget to be listed once sequentially, got %d", client.listedKinds["Widget"])
+				}
+			} else {
+				if len(dynClient.Actions()) != 1 {
+					t.Fatalf("expected 1 concurrent dynamic list action, got %d", len(dynClient.Actions()))
+				}
+				if client.listedKinds["Widget"] != 0 {
+					t.Fatalf("expected subresources to reuse concurrently loaded parent list, got %d sequential list calls", client.listedKinds["Widget"])
+				}
+			}
+		})
+	}
 }
 
 func TestGetFromClusterWildcardConcurrentManyKinds(t *testing.T) {

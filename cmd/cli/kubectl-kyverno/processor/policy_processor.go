@@ -136,7 +136,8 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 			return nil, err
 		}
 	}
-	gvk, subresource := resource.GroupVersionKind(), ""
+	gvk := resource.GroupVersionKind()
+	mappingGVK, subresource := gvk, ""
 	if p.Cluster {
 		subresource = p.ResourceRequestInfo.Subresource
 	}
@@ -152,7 +153,7 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 				Kind:    s.Subresource.Kind,
 			}
 			if gvk == subgvk {
-				gvk = schema.GroupVersionKind{
+				mappingGVK = schema.GroupVersionKind{
 					Group:   s.ParentResource.Group,
 					Version: s.ParentResource.Version,
 					Kind:    s.ParentResource.Kind,
@@ -179,7 +180,7 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 		if p.Cluster && p.ResourceRequestInfo.Subresource != "" {
 			return &meta.RESTMapping{Resource: p.ResourceRequestInfo.ParentResource, GroupVersionKind: p.ResourceRequestInfo.ParentKind}, nil
 		}
-		return restMapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+		return restMapper.RESTMapping(mappingGVK.GroupKind(), mappingGVK.Version)
 	}
 	nativeOperation := admission.Operation(p.resolveOperation())
 	if nativeOperation == "" {
@@ -189,7 +190,7 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 	if len(p.MutatingAdmissionPolicies) != 0 && nativeOperation != admission.Delete {
 		mapping, err := resourceMapping()
 		if err != nil {
-			return nil, fmt.Errorf("failed to map gvk to gvr %s: %w", gvk, err)
+			return nil, fmt.Errorf("failed to map gvk to gvr %s: %w", mappingGVK, err)
 		} else {
 			var user authenticationv1.UserInfo
 			if p.UserInfo != nil {
@@ -297,28 +298,27 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 				p.JsonPayload = *reps.PatchedResource
 			}
 		}
-		if resource.Object != nil {
+		if resource.Object != nil && (nativeOperation != admission.Delete || len(p.TargetResources) > 0) {
 			tcm := mpolcompiler.NewStaticTypeConverterManager(p.openAPI())
 			nsResolver := p.getNamespaceResolver()
-			eng := mpolengine.NewEngine(provider, nsResolver, matching.NewMatcher(), tcm, contextProvider)
 			mapping, err := resourceMapping()
 			knownEndpoint := err == nil
 			if err != nil {
 				if !p.Cluster {
 					mapping = &meta.RESTMapping{
 						Resource: schema.GroupVersionResource{
-							Group:   gvk.Group,
-							Version: gvk.Version,
+							Group:   mappingGVK.Group,
+							Version: mappingGVK.Version,
 						},
 					}
 
-					newR, err := p.resolveResource(gvk.Kind)
+					newR, err := p.resolveResource(mappingGVK.Kind)
 					if err != nil {
-						return nil, fmt.Errorf("failed to map gvk to gvr %s: %w", gvk, err)
+						return nil, fmt.Errorf("failed to map gvk to gvr %s: %w", mappingGVK, err)
 					}
 					mapping.Resource.Resource = newR
 				} else {
-					return nil, fmt.Errorf("failed to map gvk to gvr %s: %w", gvk, err)
+					return nil, fmt.Errorf("failed to map gvk to gvr %s: %w", mappingGVK, err)
 				}
 			}
 			gvr := mapping.Resource
@@ -342,47 +342,50 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 				false,
 				nil,
 			)
-			// Skip inline mutation for policies with active target constraints, as admission does.
-			reps, err := eng.Handle(context.TODO(), request, func(policy policiesv1beta1.MutatingPolicyLike) bool {
-				return policy.GetSpec().EvaluationMode() != policieskyvernoio.EvaluationModeJSON &&
-					mpolengine.NoTargetMatchConstraintPolicy()(policy)
-			})
-			if err != nil {
-				return nil, fmt.Errorf("failed to apply mutating policies on resource %s (%w)", resource.GetName(), err)
-			}
-			p.explainMutations(reps.Policies)
-			for _, r := range reps.Policies {
-				if len(r.Rules) == 0 && hasSelector(r.Policy.GetSpec().MatchConstraints) {
-					continue
+			if nativeOperation != admission.Delete {
+				eng := mpolengine.NewEngine(provider, nsResolver, matching.NewMatcher(), tcm, contextProvider)
+				// Skip inline mutation for policies with active target constraints, as admission does.
+				reps, err := eng.Handle(context.TODO(), request, func(policy policiesv1beta1.MutatingPolicyLike) bool {
+					return policy.GetSpec().EvaluationMode() != policieskyvernoio.EvaluationModeJSON &&
+						mpolengine.NoTargetMatchConstraintPolicy()(policy)
+				})
+				if err != nil {
+					return nil, fmt.Errorf("failed to apply mutating policies on resource %s (%w)", resource.GetName(), err)
 				}
-				patched := *reps.Resource
-				if reps.PatchedResource != nil {
-					patched = *reps.PatchedResource
-				}
-
-				response := engineapi.EngineResponse{
-					Resource:        *reps.Resource,
-					PatchedResource: patched,
-					PolicyResponse: engineapi.PolicyResponse{
-						Rules: r.Rules,
-					},
-				}
-				response = response.WithPolicy(engineapi.NewMutatingPolicyFromLike(r.Policy))
-				if knownEndpoint {
-					response = response.WithRequestEndpoint(gvr, subresource)
-				}
-
-				// processMutateEngineResponse counts the response, so it is not counted here as well.
-				// A response with no rules, such as the autogen copy of a Pod policy evaluated against a
-				// Pod, mutated nothing, so it is not printed or written to the output file.
-				if len(r.Rules) > 0 {
-					if err := p.processMutateEngineResponse(response, resPath); err != nil {
-						return responses, fmt.Errorf("failed to print mutated result (%w)", err)
+				p.explainMutations(reps.Policies)
+				for _, r := range reps.Policies {
+					if len(r.Rules) == 0 && hasSelector(r.Policy.GetSpec().MatchConstraints) {
+						continue
 					}
-				}
+					patched := *reps.Resource
+					if reps.PatchedResource != nil {
+						patched = *reps.PatchedResource
+					}
 
-				responses = append(responses, response)
-				resource = response.PatchedResource
+					response := engineapi.EngineResponse{
+						Resource:        *reps.Resource,
+						PatchedResource: patched,
+						PolicyResponse: engineapi.PolicyResponse{
+							Rules: r.Rules,
+						},
+					}
+					response = response.WithPolicy(engineapi.NewMutatingPolicyFromLike(r.Policy))
+					if knownEndpoint {
+						response = response.WithRequestEndpoint(gvr, subresource)
+					}
+
+					// processMutateEngineResponse counts the response, so it is not counted here as well.
+					// A response with no rules, such as the autogen copy of a Pod policy evaluated against a
+					// Pod, mutated nothing, so it is not printed or written to the output file.
+					if len(r.Rules) > 0 {
+						if err := p.processMutateEngineResponse(response, resPath); err != nil {
+							return responses, fmt.Errorf("failed to print mutated result (%w)", err)
+						}
+					}
+
+					responses = append(responses, response)
+					resource = response.PatchedResource
+				}
 			}
 			// mutateExisting MutatingPolicies - process target resources
 			if len(p.TargetResources) > 0 {
@@ -477,7 +480,7 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 		// map gvk to gvr
 		mapping, err := resourceMapping()
 		if err != nil {
-			return nil, fmt.Errorf("failed to map gvk to gvr %s: %w", gvk, err)
+			return nil, fmt.Errorf("failed to map gvk to gvr %s: %w", mappingGVK, err)
 		}
 		gvr := mapping.Resource
 		var user authenticationv1.UserInfo
@@ -557,18 +560,18 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 					if !p.Cluster {
 						mapping = &meta.RESTMapping{
 							Resource: schema.GroupVersionResource{
-								Group:   gvk.Group,
-								Version: gvk.Version,
+								Group:   mappingGVK.Group,
+								Version: mappingGVK.Version,
 							},
 						}
 
-						newR, err := p.resolveResource(gvk.Kind)
+						newR, err := p.resolveResource(mappingGVK.Kind)
 						if err != nil {
-							return nil, fmt.Errorf("failed to map gvk to gvr %s: %w", gvk, err)
+							return nil, fmt.Errorf("failed to map gvk to gvr %s: %w", mappingGVK, err)
 						}
 						mapping.Resource.Resource = newR
 					} else {
-						return nil, fmt.Errorf("failed to map gvk to gvr %s: %w", gvk, err)
+						return nil, fmt.Errorf("failed to map gvk to gvr %s: %w", mappingGVK, err)
 					}
 				}
 
@@ -746,18 +749,18 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 				if !p.Cluster {
 					mapping = &meta.RESTMapping{
 						Resource: schema.GroupVersionResource{
-							Group:   gvk.Group,
-							Version: gvk.Version,
+							Group:   mappingGVK.Group,
+							Version: mappingGVK.Version,
 						},
 					}
 
-					newR, err := p.resolveResource(gvk.Kind)
+					newR, err := p.resolveResource(mappingGVK.Kind)
 					if err != nil {
-						return nil, fmt.Errorf("failed to map gvk to gvr %s: %w", gvk, err)
+						return nil, fmt.Errorf("failed to map gvk to gvr %s: %w", mappingGVK, err)
 					}
 					mapping.Resource.Resource = newR
 				} else {
-					return nil, fmt.Errorf("failed to map gvk to gvr %s: %w", gvk, err)
+					return nil, fmt.Errorf("failed to map gvk to gvr %s: %w", mappingGVK, err)
 				}
 			}
 			gvr := mapping.Resource

@@ -461,14 +461,46 @@ func TestHandleWithSubresourceAttributes(t *testing.T) {
 	scale.SetGroupVersionKind(schema.GroupVersionKind{Group: "autoscaling", Version: "v1", Kind: "Scale"})
 	scale.SetName("nginx")
 	scale.SetNamespace("default")
-	gvr := schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
-	attrs := admission.NewAttributesRecord(&scale, nil, scale.GroupVersionKind(), scale.GetNamespace(), scale.GetName(), gvr, "scale", admission.Create, nil, false, nil)
 	e := NewEngine(nsResolver, invalidMapper, &libs.FakeContextProvider{}, matcher)
-	got, err := e.HandleWithAttributes(t.Context(), pol, scale, attrs)
-	require.NoError(t, err)
-	assert.True(t, got.PolicyMatched)
-	assert.True(t, got.Match)
 
-	_, err = e.HandleWithAttributes(t.Context(), pol, scale, nil)
-	assert.True(t, meta.IsNoMatchError(err), "without attributes the mapper should be consulted: %v", err)
+	tests := []struct {
+		name          string
+		attrs         admission.Attributes
+		wantMatched   bool
+		wantMatch     bool
+		wantNoMatchEr bool
+	}{
+		{
+			name:        "matching apps/v1 deployments/scale",
+			attrs:       admission.NewAttributesRecord(&scale, nil, scale.GroupVersionKind(), scale.GetNamespace(), scale.GetName(), schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}, "scale", admission.Create, nil, false, nil),
+			wantMatched: true,
+			wantMatch:   true,
+		},
+		{
+			name:  "nonmatching status subresource",
+			attrs: admission.NewAttributesRecord(&scale, nil, scale.GroupVersionKind(), scale.GetNamespace(), scale.GetName(), schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}, "status", admission.Create, nil, false, nil),
+		},
+		{
+			name:  "nonmatching API group",
+			attrs: admission.NewAttributesRecord(&scale, nil, scale.GroupVersionKind(), scale.GetNamespace(), scale.GetName(), schema.GroupVersionResource{Group: "custom.example.com", Version: "v1", Resource: "deployments"}, "scale", admission.Create, nil, false, nil),
+		},
+		{
+			name:          "nil attributes consults mapper",
+			attrs:         nil,
+			wantNoMatchEr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := e.HandleWithAttributes(t.Context(), pol, scale, tc.attrs)
+			if tc.wantNoMatchEr {
+				assert.True(t, meta.IsNoMatchError(err), "without attributes the mapper should be consulted: %v", err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantMatched, got.PolicyMatched)
+			assert.Equal(t, tc.wantMatch, got.Match)
+		})
+	}
 }

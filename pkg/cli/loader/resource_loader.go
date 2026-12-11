@@ -192,14 +192,21 @@ func (cl *ClusterLoader) executeTasks(ctx context.Context, tasks []LoadTask) ([]
 			return nil, ctx.Err()
 		case result, ok := <-cl.workerPool.GetResults():
 			if !ok {
+				if len(results) < expectedResults {
+					return nil, fmt.Errorf("worker pool closed before all tasks completed: received %d of %d", len(results), expectedResults)
+				}
 				return results, nil
 			}
 			results = append(results, result)
-		case <-timer.C:
-			if !cl.resourceOptions.ContinueOnError {
-				return nil, fmt.Errorf("timeout waiting for task results")
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
 			}
-			return results, nil
+			timer.Reset(cl.resourceOptions.Timeout)
+		case <-timer.C:
+			return nil, fmt.Errorf("timeout waiting for task results: received %d of %d: %w", len(results), expectedResults, context.DeadlineExceeded)
 		}
 	}
 

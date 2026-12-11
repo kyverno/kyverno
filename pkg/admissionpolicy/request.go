@@ -14,13 +14,19 @@ func newAdmissionAttributes(resource unstructured.Unstructured, oldResource *uns
 	if oldResource != nil {
 		oldSrc = oldResource
 	}
+	metaSrc := &resource
 	switch operation {
 	case admission.Update:
 		object, oldObject = resource.DeepCopyObject(), oldSrc.DeepCopyObject()
 	case admission.Delete:
 		oldObject = oldSrc.DeepCopyObject()
+		metaSrc = oldSrc
 	default:
 		object = resource.DeepCopyObject()
 	}
-	return admission.NewAttributesRecord(object, oldObject, resource.GroupVersionKind(), resource.GetNamespace(), resource.GetName(), gvr, subresource, operation, nil, false, ResolveUser(user))
+	attrNamespace := metaSrc.GetNamespace()
+	if metaGVK := metaSrc.GroupVersionKind(); metaGVK.Kind == "Namespace" && metaGVK.Version == "v1" && metaGVK.Group == "" {
+		attrNamespace = metaSrc.GetName()
+	}
+	return admission.NewAttributesRecord(object, oldObject, metaSrc.GroupVersionKind(), attrNamespace, metaSrc.GetName(), gvr, subresource, operation, nil, false, ResolveUser(user))
 }

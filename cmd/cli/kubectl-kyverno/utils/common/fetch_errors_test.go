@@ -189,4 +189,35 @@ func TestClusterResourceSelectionPropagatesSelectedDiscoveryFailure(t *testing.T
 		t.Fatalf("expected deadline error despite continue-on-error, got %v", err)
 	}
 
+	unrelatedGV := schema.GroupVersion{Group: "gamma.example.com", Version: "v1"}
+	explicitAlphaRules := makeMatchResources("alpha.example.com", "widgets").ResourceRules
+	if err := fetcher.handlePartialDiscovery(explicitAlphaRules, &discovery.ErrGroupDiscoveryFailed{
+		Groups: map[schema.GroupVersion]error{unrelatedGV: failure},
+	}); err != nil {
+		t.Fatalf("expected unrelated non-canceled discovery failure to be nonfatal, got %v", err)
+	}
+	for _, cancelCause := range []error{context.Canceled, context.DeadlineExceeded} {
+		if err := fetcher.handlePartialDiscovery(explicitAlphaRules, &discovery.ErrGroupDiscoveryFailed{
+			Groups: map[schema.GroupVersion]error{unrelatedGV: cancelCause},
+		}); !errors.Is(err, cancelCause) {
+			t.Fatalf("expected unrelated %v discovery failure to fail, got %v", cancelCause, err)
+		}
+	}
+
+	emptyDelegate := &fakediscovery.FakeDiscovery{Fake: &clienttesting.Fake{}}
+	emptyDisco := dclient.NewServerResourcesDiscovery(emptyDelegate)
+	emptyFetcher := ResourceFetcher{
+		ResourceOptions: loader.ResourceOptions{ContinueOnError: true},
+		Client: discoveryGroupCollisionClient{discovery: discoveryWithCachedClient{
+			IDiscovery: emptyDisco,
+			cached: partialDiscoveryClient{
+				CachedDiscoveryInterface: emptyDisco.CachedDiscoveryInterface(),
+				err:                      &discovery.ErrGroupDiscoveryFailed{Groups: map[schema.GroupVersion]error{gv: failure}},
+			},
+		}},
+	}
+	var discErr *discovery.ErrGroupDiscoveryFailed
+	if err := emptyFetcher.getKindsFromPolicy(makeMatchResources("alpha.example.com", "widgets"), &resourceTypeInfo{gvkMap: map[schema.GroupVersionKind]bool{}}); !errors.As(err, &discErr) || !strings.Contains(err.Error(), failure.Error()) {
+		t.Fatalf("expected empty served discovery with error to fail even with ContinueOnError, got %v", err)
+	}
 }
