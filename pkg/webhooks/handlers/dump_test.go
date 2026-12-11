@@ -11,6 +11,7 @@ import (
 	"gotest.tools/v3/assert"
 	admissionv1 "k8s.io/api/admission/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -179,6 +180,88 @@ func Test_RedactPayload(t *testing.T) {
 			}
 		})
 	}
+}
+
+func Test_RedactPayloadConfigMap(t *testing.T) {
+	payload := &admissionRequestPayload{Kind: metav1.GroupVersionKind{Kind: "ConfigMap"}}
+	payload.Object = unstructured.Unstructured{Object: map[string]interface{}{
+		"data":       map[string]interface{}{"password": "hunter2"},
+		"binaryData": map[string]interface{}{"blob": "aGVsbG8="},
+	}}
+	payload.OldObject = unstructured.Unstructured{Object: map[string]interface{}{
+		"data": map[string]interface{}{"token": "abc"},
+	}}
+
+	redacted, err := redactPayload(payload)
+	assert.NilError(t, err)
+
+	data, found, err := unstructured.NestedMap(redacted.Object.Object, "data")
+	assert.NilError(t, err)
+	assert.Assert(t, found)
+	assert.Equal(t, data["password"], redactedValue)
+
+	binaryData, found, err := unstructured.NestedMap(redacted.Object.Object, "binaryData")
+	assert.NilError(t, err)
+	assert.Assert(t, found)
+	assert.Equal(t, binaryData["blob"], redactedValue)
+
+	oldData, _, err := unstructured.NestedMap(redacted.OldObject.Object, "data")
+	assert.NilError(t, err)
+	assert.Equal(t, oldData["token"], redactedValue)
+}
+
+func Test_RedactPayloadPod(t *testing.T) {
+	env := []interface{}{
+		map[string]interface{}{"name": "TOKEN", "value": "s3cret"},
+		map[string]interface{}{
+			"name": "FROM_SECRET",
+			"valueFrom": map[string]interface{}{
+				"secretKeyRef": map[string]interface{}{"name": "creds", "key": "token"},
+			},
+		},
+	}
+	container := map[string]interface{}{"name": "app", "env": env}
+	payload := &admissionRequestPayload{Kind: metav1.GroupVersionKind{Kind: "Pod"}}
+	payload.Object = unstructured.Unstructured{Object: map[string]interface{}{
+		"spec": map[string]interface{}{
+			"containers":          []interface{}{container},
+			"initContainers":      []interface{}{map[string]interface{}{"name": "init", "env": env}},
+			"ephemeralContainers": []interface{}{map[string]interface{}{"name": "debug", "env": env}},
+		},
+	}}
+
+	redacted, err := redactPayload(payload)
+	assert.NilError(t, err)
+
+	for _, field := range []string{"containers", "initContainers", "ephemeralContainers"} {
+		containers, found, err := unstructured.NestedSlice(redacted.Object.Object, "spec", field)
+		assert.NilError(t, err)
+		assert.Assert(t, found)
+		env, found, err := unstructured.NestedSlice(containers[0].(map[string]interface{}), "env")
+		assert.NilError(t, err)
+		assert.Assert(t, found)
+
+		variable := env[0].(map[string]interface{})
+		assert.Equal(t, variable["value"], redactedValue)
+
+		fromSecret := env[1].(map[string]interface{})
+		_, hasValue := fromSecret["value"]
+		assert.Assert(t, !hasValue)
+	}
+}
+
+func Test_RedactPayloadLeavesOtherKinds(t *testing.T) {
+	payload := &admissionRequestPayload{Kind: metav1.GroupVersionKind{Kind: "Deployment"}}
+	payload.Object = unstructured.Unstructured{Object: map[string]interface{}{
+		"data": map[string]interface{}{"password": "hunter2"},
+	}}
+
+	redacted, err := redactPayload(payload)
+	assert.NilError(t, err)
+
+	data, _, err := unstructured.NestedMap(redacted.Object.Object, "data")
+	assert.NilError(t, err)
+	assert.Equal(t, data["password"], "hunter2")
 }
 
 type testLogEntry struct {
