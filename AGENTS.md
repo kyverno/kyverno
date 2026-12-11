@@ -43,9 +43,8 @@ pkg/                  # Core library code
   logging/            #   Structured logging utilities
   metrics/            #   Prometheus metrics
   validation/         #   Policy validation logic
-  autogen/            #   Auto-generation of rules for Pod controllers
   image/              #   Image signature/attestation verification (cosign + notary verifiers live under
-                      #   image/verifiers/{cpol,ivpol}/{cosign,notary}; pkg/cosign and pkg/notary no longer exist)
+                      #   image/verifiers/ivpol/{cosign,notary}; pkg/cosign and pkg/notary no longer exist)
   sigstoretuf/        #   TUF root/trust management for sigstore, used by pkg/image's cosign verifiers
   utils/              #   Shared utilities
 ext/                  # Small standalone utility packages
