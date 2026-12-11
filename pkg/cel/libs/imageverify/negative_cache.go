@@ -83,15 +83,8 @@ func isTransientVerifyError(err error) bool {
 	if errors.As(err, &urlErr) {
 		return true
 	}
-	var transportErr *transport.Error
-	if errors.As(err, &transportErr) {
-		switch transportErr.StatusCode {
-		case http.StatusUnauthorized, http.StatusForbidden, http.StatusRequestTimeout, http.StatusTooManyRequests:
-			return true
-		}
-		if transportErr.StatusCode >= http.StatusInternalServerError {
-			return true
-		}
+	if hasTransientTransportError(err) {
+		return true
 	}
 	msg := strings.ToLower(err.Error())
 	for _, needle := range []string{
@@ -122,4 +115,35 @@ func isTransientVerifyError(err error) bool {
 		}
 	}
 	return false
+}
+
+// hasTransientTransportError reports whether any registry transport error in
+// err's tree has a transient status. errors.As would stop at the first one, so
+// a 400 joined before a 507 would hide the server failure.
+func hasTransientTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if transportErr, ok := err.(*transport.Error); ok && isTransientStatus(transportErr.StatusCode) {
+		return true
+	}
+	switch wrapped := err.(type) {
+	case interface{ Unwrap() []error }:
+		for _, e := range wrapped.Unwrap() {
+			if hasTransientTransportError(e) {
+				return true
+			}
+		}
+	case interface{ Unwrap() error }:
+		return hasTransientTransportError(wrapped.Unwrap())
+	}
+	return false
+}
+
+func isTransientStatus(status int) bool {
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusRequestTimeout, http.StatusTooManyRequests:
+		return true
+	}
+	return status >= http.StatusInternalServerError
 }

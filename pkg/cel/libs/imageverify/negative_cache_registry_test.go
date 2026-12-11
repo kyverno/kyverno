@@ -55,10 +55,16 @@ func signedV3Image(t *testing.T, reg *imagetest.Registry) (string, gcrv1.Descrip
 	}
 }
 
-// failReferrerManifests makes the registry answer the first referrer manifest
-// it is asked for with 404 and every other referrer manifest with 503, so two
-// referrers fail to load for different reasons.
-func failReferrerManifests(reg *imagetest.Registry, subject gcrv1.Descriptor) {
+// failReferrerManifests returns an outage that makes the registry answer the
+// first referrer manifest it is asked for with first and every other referrer
+// manifest with rest, so two referrers fail to load for different reasons.
+func failReferrerManifests(first, rest int) func(*imagetest.Registry, gcrv1.Descriptor) {
+	return func(reg *imagetest.Registry, subject gcrv1.Descriptor) {
+		failManifests(reg, subject, first, rest)
+	}
+}
+
+func failManifests(reg *imagetest.Registry, subject gcrv1.Descriptor, first, rest int) {
 	var mu sync.Mutex
 	statuses := map[string]int{}
 	reg.SetFault(func(r *http.Request) int {
@@ -69,9 +75,9 @@ func failReferrerManifests(reg *imagetest.Registry, subject gcrv1.Descriptor) {
 		mu.Lock()
 		defer mu.Unlock()
 		if _, seen := statuses[ref]; !seen {
-			statuses[ref] = http.StatusServiceUnavailable
+			statuses[ref] = rest
 			if len(statuses) == 1 {
-				statuses[ref] = http.StatusNotFound
+				statuses[ref] = first
 			}
 		}
 		return statuses[ref]
@@ -105,10 +111,16 @@ func Test_NegativeCache_ReferrersUnavailable(t *testing.T) {
 			wantErrs:    []string{"503 Service Unavailable"},
 		},
 		{
-			name:          "signature, two referrer manifests fail",
+			name:          "signature, two referrer manifests fail with 404 and 503",
 			extraReferrer: true,
-			outage:        failReferrerManifests,
+			outage:        failReferrerManifests(http.StatusNotFound, http.StatusServiceUnavailable),
 			wantErrs:      []string{"image not found in registry", "503 Service Unavailable"},
+		},
+		{
+			name:          "signature, two referrer manifests fail with 400 and 507",
+			extraReferrer: true,
+			outage:        failReferrerManifests(http.StatusBadRequest, http.StatusInsufficientStorage),
+			wantErrs:      []string{"400 Bad Request", "507 Insufficient Storage"},
 		},
 	}
 	for _, tt := range tests {
