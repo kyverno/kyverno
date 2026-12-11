@@ -33,3 +33,4 @@ spec:
         expect:
         - check:
             (contains($error, 'ivpol-mutate-digest-custom')): true
+            (contains($error, 'does not have a digest')): true
