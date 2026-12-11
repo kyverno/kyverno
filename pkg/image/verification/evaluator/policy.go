@@ -246,7 +246,8 @@ func (c *compiledPolicy) EvaluateWithActivation(ctx context.Context, imgCtx imag
 		}
 	}
 	if isK8s {
-		c.bindActivation(ctx, context, data, func(name string, out ref.Val, err error) {
+		c.bindLibraries(ctx, context, data)
+		c.bindVariables(ctx, data, func(name string, out ref.Val, err error) {
 			if !c.trace {
 				return
 			}
@@ -402,10 +403,9 @@ func (c *compiledPolicy) EvaluateWithActivation(ctx context.Context, imgCtx imag
 	return &EvaluationResult{Result: true, AuditAnnotations: auditAnnotations, MatchedImages: imgList, Trace: decision()}, nil
 }
 
-// bindActivation adds what image extractors and validations can read beside the admission data:
-// the policy's variables, evaluated lazily against data, and the libraries that read the cluster.
+// bindVariables adds the policy's variables, evaluated lazily against data and cached once read.
 // record, if not nil, is called for each variable evaluated.
-func (c *compiledPolicy) bindActivation(ctx context.Context, libctx libs.Context, data map[string]any, record func(string, ref.Val, error)) {
+func (c *compiledPolicy) bindVariables(ctx context.Context, data map[string]any, record func(string, ref.Val, error)) {
 	vars := lazy.NewMapValue(engine.VariablesType)
 	for name, variable := range c.variables {
 		vars.Append(name, func(*lazy.MapValue) ref.Val {
@@ -428,6 +428,10 @@ func (c *compiledPolicy) bindActivation(ctx context.Context, libctx libs.Context
 		})
 	}
 	data[engine.VariablesKey] = vars
+}
+
+// bindLibraries binds the libraries that read the cluster to this request.
+func (c *compiledPolicy) bindLibraries(ctx context.Context, libctx libs.Context, data map[string]any) {
 	// The activation overrides the Lib's cel.Globals binding, so confine here too
 	// or a namespaced policy would reach the raw context at evaluation time.
 	data[engine.GlobalContextKey] = globalcontext.Context{ContextInterface: engine.ConfineGlobalContext(libctx, c.namespace)}
@@ -576,7 +580,8 @@ func (c *compiledPolicy) MutateDigestWithActivation(
 	var errs []error
 	// handled holds the fields that already have a patch or a resolution error
 	handled := sets.New[string]()
-	pin := func(pointer, image string) {
+	// pin reports whether the field got a patch
+	pin := func(pointer, image string) bool {
 		handled.Insert(pointer)
 		data, err := imgCtx.Get(ctx, image, imageverify.WithRequestContext(ctx, c.authOpts), c.nameOpts)
 		if err != nil {
@@ -586,13 +591,14 @@ func (c *compiledPolicy) MutateDigestWithActivation(
 			// could not resolve while keeping the patches for the rest
 			// (pkg/engine/internal/imageverifier.go).
 			errs = append(errs, fmt.Errorf("failed to resolve digest for image %s: %w", image, err))
-			return
+			return false
 		}
 		patches = append(patches, jsonpatch.JsonPatchOperation{
 			Operation: "replace",
 			Path:      pointer,
 			Value:     image + "@" + data.Digest,
 		})
+		return true
 	}
 	for _, infos := range imagesByCategory {
 		for _, info := range infos {
@@ -613,9 +619,15 @@ func (c *compiledPolicy) MutateDigestWithActivation(
 	if custom := c.imageExtractors.ForResource(nil); len(custom) != 0 {
 		var bind func(map[string]any)
 		if isK8s(request) {
-			bind = func(data map[string]any) { c.bindActivation(ctx, libctx, data, nil) }
+			// bound once, so that every extraction shares the request's library lookups
+			c.bindLibraries(ctx, libctx, data)
+			bind = func(data map[string]any) { c.bindVariables(ctx, data, nil) }
 		}
-		if err := c.pinExtractedImages(ctx, data, bind, custom, resource, handled, pin); err != nil {
+		patched := sets.New[string]()
+		for _, patch := range patches {
+			patched.Insert(patch.Path)
+		}
+		if err := c.pinExtractedImages(ctx, data, bind, custom, resource, handled, patched, pin); err != nil {
 			errs = append(errs, err)
 		}
 	}

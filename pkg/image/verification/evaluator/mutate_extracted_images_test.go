@@ -196,6 +196,37 @@ func TestMutateDigestExtractorFailure(t *testing.T) {
 	}
 }
 
+// Patches are applied together, so the extractors must still return every image with all of them
+// in place. This one returns nothing once both steps have a digest: pinning both would leave
+// neither verified, so one keeps its tag and validation rejects it.
+func TestMutateDigestChecksPatchesTogether(t *testing.T) {
+	for name, images := range map[string][]string{
+		"different images": {"example.com/a:v1", "example.com/b:v1"},
+		"same image":       {"example.com/a:v1", "example.com/a:v1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			got, err := mutateTask(t, mutationImages{}, task(nil, step(images[0]), step(images[1])),
+				"object.spec.steps.all(s, s.image.contains('@')) ? [] : object.spec.steps.map(s, s.image)")
+			require.NoError(t, err)
+			require.Equal(t, map[string]any{"/spec/steps/0/image": images[0] + "@" + imageVolumeDigest}, got)
+		})
+	}
+}
+
+// Every field holding an image is pinned when the extractor removes duplicates, and a field it
+// does not read stays alone even after the same image was pinned elsewhere.
+func TestMutateDigestPinsRepeatedImages(t *testing.T) {
+	object := task(nil, step("example.com/app:v1"), step("example.com/app:v1"))
+	object["status"] = map[string]any{"image": "example.com/app:v1"}
+	got, err := mutateTask(t, mutationImages{}, object, "object.spec.steps.map(s, s.image).distinct()")
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{
+		"/spec/steps/0/image": "example.com/app:v1@" + imageVolumeDigest,
+		"/spec/steps/1/image": "example.com/app:v1@" + imageVolumeDigest,
+	}, got)
+}
+
 // An image the extractor computes is not stored in any field, so there is nothing to patch.
 func TestMutateDigestSkipsComputedImages(t *testing.T) {
 	got, err := mutateTask(t, mutationImages{}, task(nil, step("app:v1")),

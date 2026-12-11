@@ -14,38 +14,100 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 )
 
-// probeDigest stands in for the digest a field would be pinned to, to find out whether an image
-// extractor reads the field.
-var probeDigest = "@sha256:" + strings.Repeat("0", 64)
+// Digests that stand in for the real ones while locating fields. Each field gets its own, so that
+// its presence in an extraction says that this field was read.
+var probePrefix = "@sha256:" + strings.Repeat("0", 48)
+
+func probeDigest(field int) string { return fmt.Sprintf("%s%016d", probePrefix, field) }
+
+// withoutProbes returns the set of images with the stand-in digests removed.
+func withoutProbes(images []string) sets.Set[string] {
+	out := sets.New[string]()
+	for _, image := range images {
+		image, _, _ = strings.Cut(image, probePrefix)
+		out.Insert(image)
+	}
+	return out
+}
 
 var pointerEscaper = strings.NewReplacer("~", "~0", "/", "~1")
+
+// walkStrings calls visit for every string in value, in a stable order, with its JSON pointer and
+// a function that replaces it.
+func walkStrings(pointer string, value any, set func(string), visit func(string, string, func(string)) error) error {
+	switch value := value.(type) {
+	case map[string]any:
+		for _, key := range slices.Sorted(maps.Keys(value)) {
+			if err := walkStrings(pointer+"/"+pointerEscaper.Replace(key), value[key], func(s string) { value[key] = s }, visit); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for i := range value {
+			if err := walkStrings(pointer+"/"+strconv.Itoa(i), value[i], func(s string) { value[i] = s }, visit); err != nil {
+				return err
+			}
+		}
+	case string:
+		return visit(pointer, value, set)
+	}
+	return nil
+}
 
 // pinExtractedImages calls pin for every field of resource that one of extractors reads an
 // unpinned, matching image from. An extractor returns images but not where they come from, so
 // each field holding such an image is given a digest in a copy of the resource and extracted
-// again, and is pinned only if that value comes back. This leaves alone a field the extractors do
-// not read, and also one they stop returning once pinned, as pinning it would take the image out
-// of verification. An image an extractor computes has no field to patch.
+// again. The copy keeps the digests of the fields already pinned, and a field is pinned only if
+// the extractors then read it, read every field pinned before it, and return the same images as
+// before apart from digests. This leaves alone a field the extractors do not read, and one that
+// pinning would take out of verification, alone or together with others. An image an extractor
+// computes has no field to patch.
 //
-// bind, if not nil, adds the variables and libraries to the data of each extraction.
+// patched holds the fields pinned already, and handled those not to try. bind, if not nil, adds
+// the variables to the data of each extraction.
 func (c *compiledPolicy) pinExtractedImages(
 	ctx context.Context,
 	data map[string]any,
 	bind func(map[string]any),
 	extractors map[string]engine.ImageExtractor,
 	resource unstructured.Unstructured,
-	handled sets.Set[string],
-	pin func(pointer, image string),
+	handled, patched sets.Set[string],
+	pin func(pointer, image string) bool,
 ) error {
-	if bind != nil {
-		bind(data)
+	object := resource.DeepCopy().Object
+	probed := maps.Clone(data)
+	probed[engine.ObjectKey] = object
+	// extractors can read the same object through request.object
+	if request, ok := data[engine.RequestKey].(map[string]any); ok && request["object"] != nil {
+		request = maps.Clone(request)
+		request["object"] = object
+		probed[engine.RequestKey] = request
 	}
-	extracted, err := engine.ExtractImages(ctx, data, extractors)
+	extract := func() (map[string][]string, error) {
+		// variables are cached once read, so each extraction needs its own
+		if bind != nil {
+			bind(probed)
+		}
+		return engine.ExtractImages(ctx, probed, extractors)
+	}
+
+	// start from the resource as the earlier patches leave it
+	fields := 0
+	_ = walkStrings("", object, nil, func(pointer, value string, set func(string)) error {
+		if patched.Has(pointer) {
+			fields++
+			set(value + probeDigest(fields))
+		}
+		return nil
+	})
+	baseline, err := extract()
 	if err != nil {
 		return fmt.Errorf("failed to extract images: %w", err)
 	}
 	wanted := sets.New[string]()
-	for _, images := range extracted {
+	expected := map[string]sets.Set[string]{}
+	for name, images := range baseline {
+		expected[name] = withoutProbes(images)
 		for _, image := range images {
 			if strings.Contains(image, "@") {
 				continue
@@ -61,63 +123,30 @@ func (c *compiledPolicy) pinExtractedImages(
 		return nil
 	}
 
-	object := resource.DeepCopy().Object
-	probed := maps.Clone(data)
-	probed[engine.ObjectKey] = object
-	// extractors can read the same object through request.object
-	if request, ok := data[engine.RequestKey].(map[string]any); ok && request["object"] != nil {
-		request = maps.Clone(request)
-		request["object"] = object
-		probed[engine.RequestKey] = request
-	}
-	reads := func(image string) (bool, error) {
-		// variables are cached once read, so each extraction needs its own
-		if bind != nil {
-			bind(probed)
+	var marked []string
+	return walkStrings("", object, nil, func(pointer, value string, set func(string)) error {
+		if !wanted.Has(value) || handled.Has(pointer) {
+			return nil
 		}
-		found, err := engine.ExtractImages(ctx, probed, extractors)
+		fields++
+		mark := value + probeDigest(fields)
+		set(mark)
+		found, err := extract()
 		if err != nil {
-			return false, fmt.Errorf("failed to locate image %s: %w", image, err)
-		}
-		for _, images := range found {
-			if slices.Contains(images, image+probeDigest) {
-				return true, nil
-			}
-		}
-		return false, nil
-	}
-
-	var walk func(pointer string, value any, set func(string)) error
-	walk = func(pointer string, value any, set func(string)) error {
-		switch value := value.(type) {
-		case map[string]any:
-			// sorted so that patches and errors come out in the same order every time
-			for _, key := range slices.Sorted(maps.Keys(value)) {
-				if err := walk(pointer+"/"+pointerEscaper.Replace(key), value[key], func(s string) { value[key] = s }); err != nil {
-					return err
-				}
-			}
-		case []any:
-			for i := range value {
-				if err := walk(pointer+"/"+strconv.Itoa(i), value[i], func(s string) { value[i] = s }); err != nil {
-					return err
-				}
-			}
-		case string:
-			if !wanted.Has(value) || handled.Has(pointer) {
-				return nil
-			}
-			set(value + probeDigest)
-			found, err := reads(value)
 			set(value)
-			if err != nil {
-				return err
-			}
-			if found {
-				pin(pointer, value)
-			}
+			return fmt.Errorf("failed to locate image %s: %w", value, err)
 		}
+		returned := sets.New[string]()
+		keep := true
+		for name, images := range found {
+			returned.Insert(images...)
+			keep = keep && withoutProbes(images).Equal(expected[name])
+		}
+		if keep && returned.HasAll(append(marked, mark)...) && pin(pointer, value) {
+			marked = append(marked, mark)
+			return nil
+		}
+		set(value)
 		return nil
-	}
-	return walk("", object, nil)
+	})
 }
