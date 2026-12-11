@@ -10,8 +10,11 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -500,29 +503,82 @@ func Test_V2Attestation_Keyed_IgnoreTlog(t *testing.T) {
 		require.NoError(t, err)
 		trJSON := trustedRootJSON(t, tr)
 
+		var rekorCalls atomic.Int32
+		rekorSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rekorCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if strings.HasSuffix(r.URL.Path, "/api/v1/log/entries/retrieve") || strings.HasSuffix(r.URL.Path, "/api/v1/index/retrieve") {
+				_, _ = w.Write([]byte("[]"))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer rekorSrv.Close()
+
 		repo, _ := newBundleRegistry(t)
 		pushSubject(t, repo, "subject")
 		pubPEM := attestV2(t, repo, "subject", "", predicateType, `{"bomFormat":"CycloneDX"}`)
 
-		tufCalls := stubTufUnreachable(t)
-		img := fetchTestImage(t, repo.Tag("subject").String())
-		v := NewVerifier(nil, logr.Discard())
-		attestor := &v1beta1.Attestor{
-			Name: "keyed-tlog-required",
-			Cosign: &v1beta1.Cosign{
-				Key:         &v1beta1.Key{Data: pubPEM},
-				TrustedRoot: &v1beta1.StringOrExpression{Value: trJSON},
-				CTLog: &v1beta1.CTLog{
+		for _, tc := range []struct {
+			name            string
+			ctlog           *v1beta1.CTLog
+			wantErrContains string
+			wantRekorCalls  bool
+		}{
+			{
+				name:            "nil CTLog",
+				ctlog:           nil,
+				wantErrContains: "offline verification failed",
+				wantRekorCalls:  false,
+			},
+			{
+				name: "insecureIgnoreTlog false",
+				ctlog: &v1beta1.CTLog{
+					URL:                rekorSrv.URL,
+					InsecureIgnoreTlog: false,
+					InsecureIgnoreSCT:  false,
+				},
+				wantErrContains: "no matching attestations",
+				wantRekorCalls:  true,
+			},
+			{
+				name: "insecureIgnoreTlog false with insecureIgnoreSCT true",
+				ctlog: &v1beta1.CTLog{
+					URL:                rekorSrv.URL,
 					InsecureIgnoreTlog: false,
 					InsecureIgnoreSCT:  true,
 				},
+				wantErrContains: "no matching attestations",
+				wantRekorCalls:  true,
 			},
-		}
-		attestation := &v1beta1.Attestation{Name: "sbom", InToto: &v1beta1.InToto{Type: predicateType}}
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rekorCalls.Store(0)
+				tufCalls := stubTufUnreachable(t)
+				img := fetchTestImage(t, repo.Tag("subject").String())
+				v := NewVerifier(nil, logr.Discard())
+				attestor := &v1beta1.Attestor{
+					Name: "keyed-tlog-required",
+					Cosign: &v1beta1.Cosign{
+						Key:         &v1beta1.Key{Data: pubPEM},
+						TrustedRoot: &v1beta1.StringOrExpression{Value: trJSON},
+						CTLog:       tc.ctlog,
+					},
+				}
+				attestation := &v1beta1.Attestation{Name: "sbom", InToto: &v1beta1.InToto{Type: predicateType}}
 
-		err = v.VerifyAttestationSignature(context.Background(), img, attestation, attestor)
-		require.Error(t, err)
-		assert.Zero(t, tufCalls.Load())
+				err = v.VerifyAttestationSignature(context.Background(), img, attestation, attestor)
+				require.Error(t, err)
+				require.ErrorContains(t, err, tc.wantErrContains)
+				require.NotContains(t, err.Error(), "rekor URL must be provided")
+				assert.Zero(t, tufCalls.Load())
+				if tc.wantRekorCalls {
+					assert.Positive(t, rekorCalls.Load())
+				} else {
+					assert.Zero(t, rekorCalls.Load())
+				}
+			})
+		}
 	})
 }
 
