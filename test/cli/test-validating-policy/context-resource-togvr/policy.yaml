@@ -1,0 +1,18 @@
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: to-gvr-probe
+spec:
+  validationActions: [Deny]
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: [v1]
+      operations: [CREATE, UPDATE]
+      resources: [pods]
+  variables:
+    - name: pod
+      expression: resource.get(resource.ToGVR("v1", "Pod"), "default", "probe-pod")
+  validations:
+    - expression: variables.pod.metadata.name == "probe-pod"
+      message: ToGVR probe

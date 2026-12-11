@@ -1,0 +1,15 @@
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Context
+metadata:
+  name: context
+spec:
+  resources:
+  - apiVersion: v1
+    kind: Pod
+    metadata:
+      name: probe-pod
+      namespace: default
+    spec:
+      containers:
+      - name: nginx
+        image: nginx:latest
