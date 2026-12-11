@@ -4,7 +4,10 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/stretchr/testify/assert"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 )
 
 func TestImageVerificationResults_StatusDistinguishesNeverCheckedFromFailed(t *testing.T) {
@@ -88,8 +91,122 @@ func TestImageVerificationResults_NilReceiverIsSafe(t *testing.T) {
 	var l *ImageVerificationResults
 	assert.NotPanics(t, func() {
 		l.Record("ghcr.io/kyverno/test-verify-image:signed", true)
+		l.Merge(NewImageVerificationResults())
 		verified, attempted := l.Status("ghcr.io/kyverno/test-verify-image:signed")
 		assert.False(t, verified)
 		assert.False(t, attempted)
 	})
+}
+
+func TestImageVerificationResults_Merge(t *testing.T) {
+	t.Parallel()
+	const imgOK = "ghcr.io/kyverno/ok:latest"
+	const imgFail = "ghcr.io/kyverno/fail:latest"
+
+	dst := NewImageVerificationResults()
+	dst.Record(imgOK, false)
+
+	src := NewImageVerificationResults()
+	src.Record(imgOK, true)
+	src.Record(imgFail, false)
+
+	dst.Merge(nil)
+	dst.Merge(dst)
+	dst.Merge(src)
+
+	verified, attempted := dst.Status(imgOK)
+	assert.True(t, verified)
+	assert.True(t, attempted)
+
+	verified, attempted = dst.Status(imgFail)
+	assert.False(t, verified)
+	assert.True(t, attempted)
+}
+
+func TestVisibleVerifications_Scoping(t *testing.T) {
+	t.Parallel()
+	const (
+		clusterDenyImg  = "ghcr.io/kyverno/cluster-deny:v1"
+		clusterAuditImg = "ghcr.io/kyverno/cluster-audit:v1"
+		nsADenyImg      = "ghcr.io/kyverno/ns-a-deny:v1"
+		nsAAuditImg     = "ghcr.io/kyverno/ns-a-audit:v1"
+		ownFailedImg    = "ghcr.io/kyverno/own-failed:v1"
+	)
+
+	makeResults := func(img string, ok bool) *ImageVerificationResults {
+		r := NewImageVerificationResults()
+		r.Record(img, ok)
+		return r
+	}
+
+	contributions := []VerificationContribution{
+		{Namespace: "", Enforcing: true, Results: makeResults(clusterDenyImg, true)},
+		{Namespace: "", Enforcing: false, Results: makeResults(clusterAuditImg, true)},
+		{Namespace: "tenant-a", Enforcing: true, Results: makeResults(nsADenyImg, true)},
+		{Namespace: "tenant-a", Enforcing: false, Results: makeResults(nsAAuditImg, true)},
+	}
+
+	t.Run("cluster enforcing only sees cluster enforcing", func(t *testing.T) {
+		t.Parallel()
+		got := VisibleVerifications(makeResults(ownFailedImg, false), contributions, "", true)
+		assert.True(t, func() bool { v, _ := got.Status(clusterDenyImg); return v }())
+		assert.False(t, func() bool { _, a := got.Status(clusterAuditImg); return a }())
+		assert.False(t, func() bool { _, a := got.Status(nsADenyImg); return a }())
+		assert.False(t, func() bool { _, a := got.Status(nsAAuditImg); return a }())
+		v, a := got.Status(ownFailedImg)
+		assert.False(t, v)
+		assert.True(t, a)
+	})
+
+	t.Run("cluster non-enforcing sees cluster enforcing and non-enforcing, not namespaced", func(t *testing.T) {
+		t.Parallel()
+		got := VisibleVerifications(nil, contributions, "", false)
+		assert.True(t, func() bool { v, _ := got.Status(clusterDenyImg); return v }())
+		assert.True(t, func() bool { v, _ := got.Status(clusterAuditImg); return v }())
+		assert.False(t, func() bool { _, a := got.Status(nsADenyImg); return a }())
+		assert.False(t, func() bool { _, a := got.Status(nsAAuditImg); return a }())
+	})
+
+	t.Run("namespaced enforcing sees cluster enforcing and same-namespace enforcing", func(t *testing.T) {
+		t.Parallel()
+		got := VisibleVerifications(nil, contributions, "tenant-a", true)
+		assert.True(t, func() bool { v, _ := got.Status(clusterDenyImg); return v }())
+		assert.True(t, func() bool { v, _ := got.Status(nsADenyImg); return v }())
+		assert.False(t, func() bool { _, a := got.Status(clusterAuditImg); return a }())
+		assert.False(t, func() bool { _, a := got.Status(nsAAuditImg); return a }())
+	})
+
+	t.Run("other namespace enforcing only sees cluster enforcing", func(t *testing.T) {
+		t.Parallel()
+		got := VisibleVerifications(nil, contributions, "tenant-b", true)
+		assert.True(t, func() bool { v, _ := got.Status(clusterDenyImg); return v }())
+		assert.False(t, func() bool { _, a := got.Status(nsADenyImg); return a }())
+	})
+
+	t.Run("namespaced non-enforcing sees cluster and same-namespace contributions", func(t *testing.T) {
+		t.Parallel()
+		got := VisibleVerifications(nil, contributions, "tenant-a", false)
+		assert.True(t, func() bool { v, _ := got.Status(clusterDenyImg); return v }())
+		assert.True(t, func() bool { v, _ := got.Status(clusterAuditImg); return v }())
+		assert.True(t, func() bool { v, _ := got.Status(nsADenyImg); return v }())
+		assert.True(t, func() bool { v, _ := got.Status(nsAAuditImg); return v }())
+	})
+}
+
+func TestIsEnforcingPolicy(t *testing.T) {
+	t.Parallel()
+	auditPol := &v1beta1.ImageValidatingPolicy{
+		Spec: v1beta1.ImageValidatingPolicySpec{
+			ValidationAction: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Audit},
+		},
+	}
+	defaultPol := &v1beta1.ImageValidatingPolicy{}
+
+	assert.True(t, IsEnforcingPolicy(sets.New(admissionregistrationv1.Deny), auditPol))
+	assert.True(t, IsEnforcingPolicy(sets.New(admissionregistrationv1.Audit, admissionregistrationv1.Deny), auditPol))
+	assert.False(t, IsEnforcingPolicy(sets.New(admissionregistrationv1.Audit), defaultPol))
+	assert.False(t, IsEnforcingPolicy(sets.New(admissionregistrationv1.Warn), defaultPol))
+	assert.True(t, IsEnforcingPolicy(nil, defaultPol))
+	assert.False(t, IsEnforcingPolicy(nil, auditPol))
+	assert.False(t, IsEnforcingPolicy(nil, nil))
 }

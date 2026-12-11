@@ -66,11 +66,18 @@ func evaluateWith(ctx context.Context, ictx imagedataloader.ImageContext, ivpols
 
 	policies := filterPolicies(ivpols, isAdmissionRequest)
 
+	type evalEntry struct {
+		namespace     string
+		enforcing     bool
+		compiled      CompiledPolicy
+		result        *EvaluationResult
+		verifications *imageverify.ImageVerificationResults
+	}
+
 	results := make(map[string]*EvaluationResult, len(policies))
-	// Shared by every policy evaluated below, so required sees cross-policy evidence.
-	verifications := imageverify.NewImageVerificationResults()
+	entries := make([]evalEntry, 0, len(policies))
+	var contributions []imageverify.VerificationContribution
 	c := NewCompilerWithTrace(lister, tracing)
-	compiled := make(map[string]CompiledPolicy, len(policies))
 	// there is no matcher on this path; the scope says what was evaluated instead
 	scope := trace.ScopeTrace{Applied: true, Reason: "evaluated against a JSON payload, so no matchConstraints apply"}
 	if isAdmissionRequest {
@@ -93,7 +100,8 @@ func evaluateWith(ctx context.Context, ictx imagedataloader.ImageContext, ivpols
 			return nil, fmt.Errorf("failed to compile policy %v", errList)
 		}
 
-		result, err := p.Evaluate(ctx, ictx, nil, verifications, admissionAttr, request, namespace, isAdmissionRequest, requestMapFn, nil)
+		localVerifications := imageverify.NewImageVerificationResults()
+		result, err := p.Evaluate(ctx, ictx, nil, localVerifications, admissionAttr, request, namespace, isAdmissionRequest, requestMapFn, nil)
 		if err != nil {
 			if !tracing {
 				return nil, err
@@ -105,21 +113,34 @@ func evaluateWith(ctx context.Context, ictx imagedataloader.ImageContext, ivpols
 		}
 		withHeader(ivpol.Policy, result)
 		results[ivpol.Policy.GetName()] = result
-		compiled[ivpol.Policy.GetName()] = p
+		if result != nil && !result.Skipped && len(result.Exceptions) == 0 && result.Error == nil && result.Result {
+			ns := ivpol.Policy.GetNamespace()
+			enforcing := imageverify.IsEnforcingPolicy(ivpol.Actions, ivpol.Policy)
+			contributions = append(contributions, imageverify.VerificationContribution{
+				Namespace: ns,
+				Enforcing: enforcing,
+				Results:   localVerifications,
+			})
+			entries = append(entries, evalEntry{
+				namespace:     ns,
+				enforcing:     enforcing,
+				compiled:      p,
+				result:        result,
+				verifications: localVerifications,
+			})
+		}
 	}
 	// required is settled only now: a policy's images may have been verified by a
-	// policy evaluated after it
-	for name, result := range results {
-		if result == nil || !result.Result {
-			continue
-		}
-		if err := compiled[name].EnforceRequired(result.MatchedImages, verifications); err != nil {
-			result.Result = false
-			result.Message = err.Error()
-			if result.Trace != nil {
+	// policy evaluated after it, scoped by passing status, enforcement action, and namespace
+	for _, entry := range entries {
+		visible := imageverify.VisibleVerifications(entry.verifications, contributions, entry.namespace, entry.enforcing)
+		if err := entry.compiled.EnforceRequired(entry.result.MatchedImages, visible); err != nil {
+			entry.result.Result = false
+			entry.result.Message = err.Error()
+			if entry.result.Trace != nil {
 				// the validations passed, then required turned the result into a failure; no
 				// single expression decided that, so the verdict carries only the message
-				result.Trace.Verdict = trace.VerdictTrace{
+				entry.result.Trace.Verdict = trace.VerdictTrace{
 					Status:  trace.VerdictFail,
 					Message: "every validation passed, but validationConfigurations.required failed: " + err.Error(),
 				}
