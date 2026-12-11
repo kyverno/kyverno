@@ -60,18 +60,20 @@ logged, never reflected in UR status.
 
 ## Trigger resolution prefers live state, but the admission payload isn't fully off-limits
 
-This applies to CEL `gpol`, which calls `common.GetTrigger`/`common.GetResource`
-(`pkg/background/common/resource.go`). `mpol` doesn't use this machinery at all (its processor never imports
-these functions) and isn't covered by anything below.
+This applies to CEL `gpol` and `mpol`. Both call `common.GetResource`
+(`pkg/background/common/resource.go`) to look up the trigger live by UID. `gpol` also calls
+`common.GetTrigger`, while `mpol`'s `resolveTrigger` (`pkg/background/mpol/processor.go`) verifies
+`DELETE` triggers by re-querying the live cluster and rebuilds `request.object` from the live
+object for `CREATE`/`UPDATE` triggers (skipping unidentifiable `CREATE` triggers without name or UID).
 
 `common.GetResource` looks up the trigger resource **live, by UID** — if the UID isn't found among live resources,
 it refuses to fall back to the UR's recorded admission-request payload and errors instead
 (see https://github.com/kyverno/kyverno/issues/16566): a rejected or superseded admission request must not drive
-policy evaluation. Delete-operation triggers are verified similarly — the controller re-queries the live cluster to
-confirm the deletion actually persisted (and wasn't itself rejected by another webhook) before treating the
-resource as gone.
+policy evaluation. Delete-operation triggers are verified similarly in both `gpol` (`common.GetTrigger`) and
+`mpol` (`resolveTrigger`) — the controller re-queries the live cluster to confirm the deletion actually persisted
+(and wasn't itself rejected by another webhook) before treating the resource as gone.
 
-That said, two real fallbacks to the admission payload exist, and neither is a bug:
+That said, two real fallbacks to the admission payload exist in `gpol` (`common.GetResource`/`getTriggerForCreateOperation`), and neither is a bug:
 - `GetResource`'s final branch (after the UID and name lookups both fall through) decodes
   `AdmissionRequest.Object.Raw`/`OldObject.Raw` directly when the resource spec has **neither** a UID **nor** a
   name — this is reachable from `getTriggerForUpdateOperation`, so "update triggers never use the payload" isn't

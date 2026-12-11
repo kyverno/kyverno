@@ -134,6 +134,15 @@ func (p *processor) Process(ur *kyvernov2.UpdateRequest) error {
 		return fmt.Errorf("mutating policy %s is not compiled yet", key)
 	}
 
+	liveTrigger, liveAR, err := p.resolveTrigger(ctx, ur)
+	if err != nil {
+		if errors.Is(err, errUnidentifiableTrigger) {
+			logger.V(2).Info("skipping mutate-existing update request for unidentifiable trigger", "ur", ur.GetName(), "policy", ur.Spec.GetPolicyKey(), "reason", err.Error())
+			return updateURStatus(p.statusControl, *ur, nil, nil)
+		}
+		return updateURStatus(p.statusControl, *ur, err, nil)
+	}
+
 	targetConstraints := mpol.GetMatchConstraints()
 	if len(mpol.GetTargetMatchConstraints().ResourceRules) != 0 && mpol.GetTargetMatchConstraints().Expression == "" {
 		targetConstraints = mpol.GetTargetMatchConstraints().MatchResources
@@ -188,7 +197,7 @@ func (p *processor) Process(ur *kyvernov2.UpdateRequest) error {
 		var objects *unstructured.UnstructuredList
 		// ctx, not context.TODO(): the target expression is CEL and must charge the
 		// request budget established above.
-		objects, err = p.getTargetsFromExpression(ctx, ur, mpol)
+		objects, err = p.getTargetsFromExpressionWithTrigger(ctx, ur, mpol, liveTrigger, liveAR)
 		if err != nil {
 			return updateURStatus(p.statusControl, *ur, err, nil)
 		}
@@ -237,7 +246,6 @@ func (p *processor) Process(ur *kyvernov2.UpdateRequest) error {
 		return updateURStatus(p.statusControl, *ur, multierr.Combine(failures...), nil)
 	}
 
-	baseAR := ur.Spec.Context.AdmissionRequestInfo.AdmissionRequest
 	// Derive policyName and scopePredicate from the resolved mpol object rather than from the
 	// UR key. New URs store the stable policy key (namespace/name) for NamespacedMutatingPolicies,
 	// but URs created by older versions may still carry the bare policy name; deriving scope from
@@ -259,7 +267,7 @@ func (p *processor) Process(ur *kyvernov2.UpdateRequest) error {
 			// Operation is Update (background scans mutate already-existing resources).
 			// Object.Raw, Kind, Resource, Namespace and Name are populated so that request.*
 			// CEL variables (request.object, request.namespace, etc.) reflect the actual target.
-			ar := baseAR
+			ar := liveAR
 			if ar == nil {
 				raw, err := json.Marshal(object.Object)
 				if err != nil {
@@ -589,32 +597,102 @@ func (p *processor) GetPolicy(ur *kyvernov2.UpdateRequest) (v1beta1.MutatingPoli
 	return nil, updateURStatus(p.statusControl, *ur, multierr.Combine(failures...), nil)
 }
 
-func (p *processor) getTargetsFromExpression(ctx context.Context, ur *kyvernov2.UpdateRequest, mpol v1beta1.MutatingPolicyLike) (*unstructured.UnstructuredList, error) {
-	ar := ur.Spec.Context.AdmissionRequestInfo.AdmissionRequest
-	if ar == nil {
-		return nil, fmt.Errorf("invalid update request passed, the fields needed to extract resource data are nil")
+var errUnidentifiableTrigger = errors.New("trigger resource has neither name nor uid; cannot verify live state")
+
+// resolveTrigger verifies that an admission-triggered UpdateRequest corresponds to a
+// persisted cluster state change (live object matching UID for CREATE/UPDATE, or confirmed
+// deletion for DELETE) and returns an AdmissionRequest whose Object reflects the live
+// object rather than the potentially rejected admission payload.
+func (p *processor) resolveTrigger(ctx context.Context, ur *kyvernov2.UpdateRequest) (*unstructured.Unstructured, *admissionv1.AdmissionRequest, error) {
+	baseAR := ur.Spec.Context.AdmissionRequestInfo.AdmissionRequest
+	if baseAR == nil {
+		return nil, nil, nil
 	}
 
-	raw := ar.Object.Raw
-	if ar.Operation == admissionv1.Delete {
-		raw = ar.OldObject.Raw
+	op := baseAR.Operation
+	if op == "" {
+		op = ur.Spec.Context.AdmissionRequestInfo.Operation
 	}
-	if raw == nil {
-		return nil, fmt.Errorf("invalid update request passed, the fields needed to extract resource data are nil")
+
+	raw := baseAR.Object.Raw
+	if op == admissionv1.Delete {
+		raw = baseAR.OldObject.Raw
+	}
+	if len(raw) == 0 {
+		return nil, nil, fmt.Errorf("invalid update request passed, the fields needed to extract resource data are nil")
 	}
 
 	var urResource unstructured.Unstructured
-	err := json.Unmarshal(raw, &urResource)
+	if err := json.Unmarshal(raw, &urResource); err != nil {
+		return nil, nil, err
+	}
+
+	if op == admissionv1.Delete {
+		// Verify the deletion was actually persisted: if the live object still exists
+		// with the same UID and is not terminating, the delete request was rejected
+		// downstream and mutation must not proceed.
+		namespace := urResource.GetNamespace()
+		if urResource.GetKind() == "Namespace" {
+			namespace = ""
+		}
+		live, err := p.client.GetResource(ctx, urResource.GetAPIVersion(), urResource.GetKind(), namespace, urResource.GetName())
+		if err != nil && !apierrors.IsNotFound(err) {
+			return nil, nil, fmt.Errorf("failed to verify deletion of trigger resource %s/%s %s/%s with uid %s: %w",
+				urResource.GetAPIVersion(), urResource.GetKind(), urResource.GetNamespace(), urResource.GetName(), urResource.GetUID(), err)
+		}
+		if live != nil && live.GetUID() == urResource.GetUID() && live.GetDeletionTimestamp() == nil {
+			return nil, nil, fmt.Errorf("trigger resource %s/%s %s/%s with uid %s still exists in the cluster, the delete request may have been rejected by the API server",
+				urResource.GetAPIVersion(), urResource.GetKind(), urResource.GetNamespace(), urResource.GetName(), urResource.GetUID())
+		}
+		liveAR := *baseAR
+		if liveAR.Operation == "" {
+			liveAR.Operation = op
+		}
+		return &urResource, &liveAR, nil
+	}
+
+	if urResource.GetUID() == "" && urResource.GetName() == "" {
+		return nil, nil, fmt.Errorf("%w (%s/%s)", errUnidentifiableTrigger, urResource.GetAPIVersion(), urResource.GetKind())
+	}
+
+	triggerSpec := kyverno.ResourceSpec{
+		APIVersion: urResource.GetAPIVersion(),
+		Kind:       urResource.GetKind(),
+		Namespace:  urResource.GetNamespace(),
+		Name:       urResource.GetName(),
+		UID:        urResource.GetUID(),
+	}
+	liveTrigger, err := common.GetResource(p.client, triggerSpec, ur.Spec, logger)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	liveRaw, err := json.Marshal(liveTrigger.Object)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to marshal live trigger object: %w", err)
+	}
+	liveAR := *baseAR
+	if liveAR.Operation == "" {
+		liveAR.Operation = op
+	}
+	liveAR.Object = runtime.RawExtension{Raw: liveRaw}
+	if liveAR.Name == "" {
+		liveAR.Name = liveTrigger.GetName()
+	}
+	return liveTrigger, &liveAR, nil
+}
+
+func (p *processor) getTargetsFromExpression(ctx context.Context, ur *kyvernov2.UpdateRequest, mpol v1beta1.MutatingPolicyLike) (*unstructured.UnstructuredList, error) {
+	originalObj, ar, err := p.resolveTrigger(ctx, ur)
 	if err != nil {
 		return nil, err
 	}
+	return p.getTargetsFromExpressionWithTrigger(ctx, ur, mpol, originalObj, ar)
+}
 
-	originalObj := &urResource
-	if ar.Operation != admissionv1.Delete {
-		originalObj, err = p.client.GetResource(ctx, urResource.GetAPIVersion(), urResource.GetKind(), urResource.GetNamespace(), urResource.GetName())
-		if err != nil {
-			return nil, err
-		}
+func (p *processor) getTargetsFromExpressionWithTrigger(ctx context.Context, _ *kyvernov2.UpdateRequest, mpol v1beta1.MutatingPolicyLike, originalObj *unstructured.Unstructured, ar *admissionv1.AdmissionRequest) (*unstructured.UnstructuredList, error) {
+	if ar == nil || originalObj == nil {
+		return nil, fmt.Errorf("invalid update request passed, the fields needed to extract resource data are nil")
 	}
 	pol, err := p.engine.GetCompiledPolicy(mpolengine.PolicyKey(mpol))
 	if err != nil {

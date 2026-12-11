@@ -1,0 +1,22 @@
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: reject-unsafe-env-vpol
+spec:
+  failurePolicy: Fail
+  validationActions:
+  - Deny
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["UPDATE"]
+      resources: ["configmaps"]
+      resourceNames: ["trigger-cm"]
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: test-mpol-rejected-update
+  validations:
+  - expression: object.metadata.labels['env'] != 'rejected'
+    message: "env=rejected is not allowed"
+

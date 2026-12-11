@@ -189,7 +189,7 @@ func TestProcess_FilteredTargetSkipsEngine(t *testing.T) {
 	}
 	fakeClient, err := dclient.NewFakeClient(scheme, gvrToListKind, cm)
 	assert.NoError(t, err)
-	fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient(nil))
+	fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "pods"}}))
 
 	kyvernoClient := fake.NewSimpleClientset(
 		&policiesv1beta1.MutatingPolicy{
@@ -296,7 +296,7 @@ func TestProcess_NilAdmissionRequest_DoesNotPanic(t *testing.T) {
 	fakeClient, err := dclient.NewFakeClient(scheme, gvrToListKind, cm)
 	assert.NoError(t, err)
 	// Wire up the discovery client (pre-registers configmaps) so ListResource can resolve the GVR.
-	fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient(nil))
+	fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "pods"}}))
 
 	kyvernoClient := fake.NewSimpleClientset(
 		&policiesv1beta1.MutatingPolicy{
@@ -756,7 +756,7 @@ func newRemoveAFixture(t *testing.T) (dclient.Interface, versioned.Interface, me
 	}
 	fakeClient, err := dclient.NewFakeClient(scheme, gvrToListKind, cm)
 	assert.NoError(t, err)
-	fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient(nil))
+	fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "pods"}}))
 
 	kyvernoClient := fake.NewSimpleClientset(
 		&policiesv1beta1.MutatingPolicy{
@@ -908,7 +908,7 @@ func newBackgroundScanFixture(t *testing.T, policies ...runtime.Object) (dclient
 	}
 	fakeClient, err := dclient.NewFakeClient(scheme, gvrToListKind, ns, cm)
 	assert.NoError(t, err)
-	fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient(nil))
+	fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "pods"}}))
 	restMapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Group: "", Version: "v1"}})
 	restMapper.Add(schema.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"}, meta.RESTScopeNamespace)
 	return fakeClient, fake.NewSimpleClientset(policies...), restMapper
@@ -1102,7 +1102,7 @@ func TestProcess_ResourceRulesConfinesNamespacedPolicyToItsOwnNamespace(t *testi
 			unstructuredObj("rbac.authorization.k8s.io/v1", "ClusterRole", "", "cluster-admin"),
 		)
 		assert.NoError(t, err)
-		fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient(nil))
+		fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "pods"}}))
 		tc := &targetTrackingClient{Interface: fakeClient}
 
 		m := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Version: "v1"}, crdGV, rbacGV})
@@ -1160,7 +1160,7 @@ func TestProcess_ResourceRulesRecordsFailureForDroppedClusterScopedKind(t *testi
 		map[schema.GroupVersionResource]string{{Version: "v1", Resource: "namespaces"}: "NamespaceList"},
 		unstructuredObj("v1", "Namespace", "", "ns1"))
 	assert.NoError(t, err)
-	fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient(nil))
+	fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "pods"}}))
 
 	m := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Version: "v1"}})
 	m.Add(schema.GroupVersionKind{Version: "v1", Kind: "Namespace"}, meta.RESTScopeRoot)
@@ -1196,7 +1196,7 @@ func TestProcess_ClusterScopedPolicyStillTargetsClusterScopedKinds(t *testing.T)
 		map[schema.GroupVersionResource]string{{Version: "v1", Resource: "namespaces"}: "NamespaceList"},
 		unstructuredObj("v1", "Namespace", "", "ns1"), unstructuredObj("v1", "Namespace", "", "ns2"))
 	assert.NoError(t, err)
-	fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient(nil))
+	fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "pods"}}))
 	tc := &targetTrackingClient{Interface: fakeClient}
 
 	m := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Version: "v1"}})
@@ -1672,7 +1672,7 @@ func TestProcess_RejectsMutationThatRedirectsTargetIdentity(t *testing.T) {
 	}
 	fakeClient, err := dclient.NewFakeClient(scheme, gvrToListKind, cm, ns1)
 	assert.NoError(t, err)
-	fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient(nil))
+	fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "pods"}}))
 
 	nmpol := &policiesv1beta1.NamespacedMutatingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "mypol", Namespace: "ns1"},
@@ -1762,4 +1762,706 @@ func (m *mockUpdateTrackingClient) UpdateResource(ctx context.Context, apiVersio
 		return m.updateResource(ctx, apiVersion, kind, namespace, obj, dryRun, subresources...)
 	}
 	return m.Interface.UpdateResource(ctx, apiVersion, kind, namespace, obj, dryRun, subresources...)
+}
+
+type capturingRequestEngine struct {
+	fakeEngine
+	capturedRequests []admissionv1.AdmissionRequest
+	evaluateFn       func(attr admission.Attributes, req admissionv1.AdmissionRequest) (mpolengine.EngineResponse, error)
+}
+
+func (e *capturingRequestEngine) Evaluate(_ context.Context, attr admission.Attributes, req admissionv1.AdmissionRequest, _ mpolengine.Predicate) (mpolengine.EngineResponse, error) {
+	e.capturedRequests = append(e.capturedRequests, req)
+	if e.evaluateFn != nil {
+		return e.evaluateFn(attr, req)
+	}
+	obj := attr.GetObject().(*unstructured.Unstructured)
+	return mpolengine.EngineResponse{Resource: obj}, nil
+}
+
+type compiledPolicyEngine struct {
+	fakeEngine
+	policy mpolengine.Policy
+}
+
+func (e *compiledPolicyEngine) GetCompiledPolicy(string) (mpolengine.Policy, error) {
+	return e.policy, nil
+}
+
+func TestProcess_RejectedUpdateUsesLiveTrigger(t *testing.T) {
+	livePod := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata": map[string]any{
+			"name":      "trigger-pod",
+			"namespace": "default",
+			"uid":       "pod-uid-1",
+			"labels": map[string]any{
+				"copy": "safe",
+			},
+		},
+	}}
+	rejectedPod := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata": map[string]any{
+			"name":      "trigger-pod",
+			"namespace": "default",
+			"uid":       "pod-uid-1",
+			"labels": map[string]any{
+				"copy": "rejected",
+			},
+		},
+	}}
+	targetCM := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata": map[string]any{
+			"name":            "target-cm",
+			"namespace":       "default",
+			"resourceVersion": "1",
+		},
+	}}
+
+	rejectedRaw, err := json.Marshal(rejectedPod.Object)
+	assert.NoError(t, err)
+
+	fakeClient, err := dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		{Group: "", Version: "v1", Resource: "pods"}:       "PodList",
+		{Group: "", Version: "v1", Resource: "configmaps"}: "ConfigMapList",
+	}, livePod, targetCM)
+	assert.NoError(t, err)
+	fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "pods"}}))
+
+	restMapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Group: "", Version: "v1"}})
+	restMapper.Add(schema.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"}, meta.RESTScopeNamespace)
+	restMapper.Add(schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Pod"}, meta.RESTScopeNamespace)
+
+	mpol := &policiesv1beta1.MutatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "copy-label"},
+		Spec: policiesv1beta1.MutatingPolicySpec{
+			MatchConstraints: &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+					RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+						Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Update},
+						Rule: admissionregistrationv1.Rule{
+							APIGroups:   []string{""},
+							APIVersions: []string{"v1"},
+							Resources:   []string{"pods"},
+						},
+					},
+				}},
+			},
+			TargetMatchConstraints: &policiesv1beta1.TargetMatchConstraints{
+				MatchResources: admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Rule: admissionregistrationv1.Rule{
+								APIGroups:   []string{""},
+								APIVersions: []string{"v1"},
+								Resources:   []string{"configmaps"},
+							},
+						},
+					}},
+				},
+			},
+		},
+	}
+
+	eng := &capturingRequestEngine{
+		evaluateFn: func(attr admission.Attributes, req admissionv1.AdmissionRequest) (mpolengine.EngineResponse, error) {
+			var reqObj unstructured.Unstructured
+			if err := json.Unmarshal(req.Object.Raw, &reqObj); err != nil {
+				return mpolengine.EngineResponse{}, err
+			}
+			cm := attr.GetObject().(*unstructured.Unstructured)
+			patched := cm.DeepCopy()
+			labels := patched.GetLabels()
+			if labels == nil {
+				labels = map[string]string{}
+			}
+			labels["copied"] = reqObj.GetLabels()["copy"]
+			patched.SetLabels(labels)
+			return mpolengine.EngineResponse{
+				Resource:        cm,
+				PatchedResource: patched,
+			}, nil
+		},
+	}
+
+	sc := &fakeStatusControl{}
+	p := NewProcessor(
+		fakeClient,
+		fake.NewSimpleClientset(mpol),
+		eng,
+		restMapper,
+		&libs.FakeContextProvider{},
+		sc,
+		event.NewFake(),
+		config.NewDefaultConfiguration(false),
+	)
+
+	ur := &kyvernov2.UpdateRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "ur-rejected-update", Namespace: "kyverno"},
+		Spec: kyvernov2.UpdateRequestSpec{
+			Policy: "copy-label",
+			Context: kyvernov2.UpdateRequestSpecContext{
+				AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+					Operation: admissionv1.Update,
+					AdmissionRequest: &admissionv1.AdmissionRequest{
+						Operation: admissionv1.Update,
+						Namespace: "default",
+						Name:      "trigger-pod",
+						Object:    runtime.RawExtension{Raw: rejectedRaw},
+					},
+				},
+			},
+		},
+	}
+
+	err = p.Process(ur)
+	assert.NoError(t, err)
+	assert.False(t, sc.failedCalled, "unexpected failure: %s", sc.failedMsg)
+	if assert.Len(t, eng.capturedRequests, 1) {
+		var evaluatedTrigger unstructured.Unstructured
+		assert.NoError(t, json.Unmarshal(eng.capturedRequests[0].Object.Raw, &evaluatedTrigger))
+		assert.Equal(t, "safe", evaluatedTrigger.GetLabels()["copy"], "request.object must come from the live trigger, not the rejected admission payload")
+	}
+
+	updatedCM, err := fakeClient.GetResource(context.Background(), "v1", "ConfigMap", "default", "target-cm")
+	assert.NoError(t, err)
+	assert.Equal(t, "safe", updatedCM.GetLabels()["copied"])
+}
+
+func TestProcess_StaleUIDRejectsStaticAndExpressionTargets(t *testing.T) {
+	livePod := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata": map[string]any{
+			"name":      "trigger-pod",
+			"namespace": "default",
+			"uid":       "live-uid",
+		},
+	}}
+	stalePod := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata": map[string]any{
+			"name":      "trigger-pod",
+			"namespace": "default",
+			"uid":       "stale-uid",
+		},
+	}}
+	targetCM := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata": map[string]any{
+			"name":      "target-cm",
+			"namespace": "default",
+		},
+	}}
+
+	staleRaw, err := json.Marshal(stalePod.Object)
+	assert.NoError(t, err)
+
+	for _, tc := range []struct {
+		name string
+		expr string
+	}{
+		{name: "static-targets", expr: ""},
+		{name: "expression-targets", expr: "resource.Get('v1', 'configmaps', 'default', 'target-cm')"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeClient, err := dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+				{Group: "", Version: "v1", Resource: "pods"}:       "PodList",
+				{Group: "", Version: "v1", Resource: "configmaps"}: "ConfigMapList",
+			}, livePod, targetCM)
+			assert.NoError(t, err)
+			fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "pods"}}))
+
+			restMapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Group: "", Version: "v1"}})
+			restMapper.Add(schema.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"}, meta.RESTScopeNamespace)
+			restMapper.Add(schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Pod"}, meta.RESTScopeNamespace)
+
+			mpol := &policiesv1beta1.MutatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "copy-label"},
+				Spec: policiesv1beta1.MutatingPolicySpec{
+					TargetMatchConstraints: &policiesv1beta1.TargetMatchConstraints{
+						Expression: tc.expr,
+						MatchResources: admissionregistrationv1.MatchResources{
+							ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+								RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+									Rule: admissionregistrationv1.Rule{
+										APIGroups:   []string{""},
+										APIVersions: []string{"v1"},
+										Resources:   []string{"configmaps"},
+									},
+								},
+							}},
+						},
+					},
+				},
+			}
+
+			eng := &capturingRequestEngine{}
+			sc := &fakeStatusControl{}
+			p := NewProcessor(
+				fakeClient,
+				fake.NewSimpleClientset(mpol),
+				eng,
+				restMapper,
+				&libs.FakeContextProvider{},
+				sc,
+				event.NewFake(),
+				config.NewDefaultConfiguration(false),
+			)
+
+			ur := &kyvernov2.UpdateRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "ur-stale-uid", Namespace: "kyverno"},
+				Spec: kyvernov2.UpdateRequestSpec{
+					Policy: "copy-label",
+					Context: kyvernov2.UpdateRequestSpecContext{
+						AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+							Operation: admissionv1.Update,
+							AdmissionRequest: &admissionv1.AdmissionRequest{
+								Operation: admissionv1.Update,
+								Namespace: "default",
+								Name:      "trigger-pod",
+								Object:    runtime.RawExtension{Raw: staleRaw},
+							},
+						},
+					},
+				},
+			}
+
+			err = p.Process(ur)
+			assert.NoError(t, err)
+			assert.True(t, sc.failedCalled, "expected UR to fail on stale trigger UID")
+			assert.Contains(t, sc.failedMsg, "not found in the cluster")
+			assert.Empty(t, eng.capturedRequests, "engine must not evaluate when trigger UID does not match live resource")
+		})
+	}
+}
+
+func TestProcess_RejectedCreateAndDeleteFailForStaticTargets(t *testing.T) {
+	livePod := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata": map[string]any{
+			"name":      "trigger-pod",
+			"namespace": "default",
+			"uid":       "pod-uid-1",
+		},
+	}}
+	targetCM := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata": map[string]any{
+			"name":      "target-cm",
+			"namespace": "default",
+		},
+	}}
+	podRaw, err := json.Marshal(livePod.Object)
+	assert.NoError(t, err)
+
+	restMapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Group: "", Version: "v1"}})
+	restMapper.Add(schema.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"}, meta.RESTScopeNamespace)
+
+	mpol := &policiesv1beta1.MutatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "copy-label"},
+		Spec: policiesv1beta1.MutatingPolicySpec{
+			TargetMatchConstraints: &policiesv1beta1.TargetMatchConstraints{
+				MatchResources: admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Rule: admissionregistrationv1.Rule{
+								APIGroups:   []string{""},
+								APIVersions: []string{"v1"},
+								Resources:   []string{"configmaps"},
+							},
+						},
+					}},
+				},
+			},
+		},
+	}
+
+	t.Run("rejected-create", func(t *testing.T) {
+		fakeClient, err := dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			{Group: "", Version: "v1", Resource: "pods"}:       "PodList",
+			{Group: "", Version: "v1", Resource: "configmaps"}: "ConfigMapList",
+		}, targetCM)
+		assert.NoError(t, err)
+		fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "pods"}}))
+
+		eng := &capturingRequestEngine{}
+		sc := &fakeStatusControl{}
+		p := NewProcessor(fakeClient, fake.NewSimpleClientset(mpol), eng, restMapper, &libs.FakeContextProvider{}, sc, event.NewFake(), nil)
+
+		ur := &kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-rejected-create", Namespace: "kyverno"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Policy: "copy-label",
+				Context: kyvernov2.UpdateRequestSpecContext{
+					AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+						Operation: admissionv1.Create,
+						AdmissionRequest: &admissionv1.AdmissionRequest{
+							Operation: admissionv1.Create,
+							Namespace: "default",
+							Name:      "trigger-pod",
+							Object:    runtime.RawExtension{Raw: podRaw},
+						},
+					},
+				},
+			},
+		}
+
+		assert.NoError(t, p.Process(ur))
+		assert.True(t, sc.failedCalled)
+		assert.Empty(t, eng.capturedRequests)
+	})
+
+	t.Run("rejected-delete", func(t *testing.T) {
+		fakeClient, err := dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			{Group: "", Version: "v1", Resource: "pods"}:       "PodList",
+			{Group: "", Version: "v1", Resource: "configmaps"}: "ConfigMapList",
+		}, livePod, targetCM)
+		assert.NoError(t, err)
+		fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "pods"}}))
+
+		eng := &capturingRequestEngine{}
+		sc := &fakeStatusControl{}
+		p := NewProcessor(fakeClient, fake.NewSimpleClientset(mpol), eng, restMapper, &libs.FakeContextProvider{}, sc, event.NewFake(), nil)
+
+		ur := &kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-rejected-delete", Namespace: "kyverno"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Policy: "copy-label",
+				Context: kyvernov2.UpdateRequestSpecContext{
+					AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+						Operation: admissionv1.Delete,
+						AdmissionRequest: &admissionv1.AdmissionRequest{
+							Operation: admissionv1.Delete,
+							Namespace: "default",
+							Name:      "trigger-pod",
+							OldObject: runtime.RawExtension{Raw: podRaw},
+						},
+					},
+				},
+			},
+		}
+
+		assert.NoError(t, p.Process(ur))
+		assert.True(t, sc.failedCalled)
+		assert.Contains(t, sc.failedMsg, "still exists in the cluster")
+		assert.Empty(t, eng.capturedRequests)
+	})
+
+	t.Run("unidentifiable-createname-skips-without-retry", func(t *testing.T) {
+		generateNamePod := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"metadata": map[string]any{
+				"generateName": "rs-pod-",
+				"namespace":    "default",
+			},
+		}}
+		genRaw, err := json.Marshal(generateNamePod.Object)
+		assert.NoError(t, err)
+
+		fakeClient, err := dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			{Group: "", Version: "v1", Resource: "pods"}:       "PodList",
+			{Group: "", Version: "v1", Resource: "configmaps"}: "ConfigMapList",
+		}, targetCM)
+		assert.NoError(t, err)
+		fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "pods"}}))
+
+		eng := &capturingRequestEngine{}
+		sc := &fakeStatusControl{}
+		p := NewProcessor(fakeClient, fake.NewSimpleClientset(mpol), eng, restMapper, &libs.FakeContextProvider{}, sc, event.NewFake(), nil)
+
+		ur := &kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-createname", Namespace: "kyverno"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Policy: "copy-label",
+				Context: kyvernov2.UpdateRequestSpecContext{
+					AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+						Operation: admissionv1.Create,
+						AdmissionRequest: &admissionv1.AdmissionRequest{
+							Operation: admissionv1.Create,
+							Namespace: "default",
+							Object:    runtime.RawExtension{Raw: genRaw},
+						},
+					},
+				},
+			},
+		}
+
+		assert.NoError(t, p.Process(ur))
+		assert.False(t, sc.failedCalled, "unidentifiable generateName trigger must not be marked Failed to avoid infinite retry")
+		assert.True(t, sc.successCalled, "unidentifiable generateName trigger should complete without evaluation")
+		assert.Empty(t, eng.capturedRequests)
+	})
+}
+
+type errorGetClient struct {
+	dclient.Interface
+	err error
+}
+
+func (c *errorGetClient) GetResource(_ context.Context, _, _, _, _ string, _ ...string) (*unstructured.Unstructured, error) {
+	return nil, c.err
+}
+
+func TestProcess_DeleteLiveObjectBranches(t *testing.T) {
+	deletedPod := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata": map[string]any{
+			"name":      "trigger-pod",
+			"namespace": "default",
+			"uid":       "pod-uid-old",
+		},
+	}}
+	podRaw, err := json.Marshal(deletedPod.Object)
+	assert.NoError(t, err)
+
+	targetCM := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata": map[string]any{
+			"name":            "target-cm",
+			"namespace":       "default",
+			"resourceVersion": "1",
+		},
+	}}
+
+	restMapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Group: "", Version: "v1"}})
+	restMapper.Add(schema.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"}, meta.RESTScopeNamespace)
+
+	mpol := &policiesv1beta1.MutatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "copy-label"},
+		Spec: policiesv1beta1.MutatingPolicySpec{
+			TargetMatchConstraints: &policiesv1beta1.TargetMatchConstraints{
+				MatchResources: admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Rule: admissionregistrationv1.Rule{
+								APIGroups:   []string{""},
+								APIVersions: []string{"v1"},
+								Resources:   []string{"configmaps"},
+							},
+						},
+					}},
+				},
+			},
+		},
+	}
+
+	makeDeleteUR := func() *kyvernov2.UpdateRequest {
+		return &kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-delete", Namespace: "kyverno"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Policy: "copy-label",
+				Context: kyvernov2.UpdateRequestSpecContext{
+					AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+						Operation: admissionv1.Delete,
+						AdmissionRequest: &admissionv1.AdmissionRequest{
+							Operation: admissionv1.Delete,
+							Namespace: "default",
+							Name:      "trigger-pod",
+							OldObject: runtime.RawExtension{Raw: podRaw},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	t.Run("recreated-with-different-uid-succeeds", func(t *testing.T) {
+		recreatedPod := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"metadata": map[string]any{
+				"name":      "trigger-pod",
+				"namespace": "default",
+				"uid":       "pod-uid-new",
+			},
+		}}
+		fakeClient, err := dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			{Group: "", Version: "v1", Resource: "pods"}:       "PodList",
+			{Group: "", Version: "v1", Resource: "configmaps"}: "ConfigMapList",
+		}, recreatedPod, targetCM)
+		assert.NoError(t, err)
+		fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "pods"}}))
+
+		eng := &capturingRequestEngine{}
+		sc := &fakeStatusControl{}
+		p := NewProcessor(fakeClient, fake.NewSimpleClientset(mpol), eng, restMapper, &libs.FakeContextProvider{}, sc, event.NewFake(), nil)
+
+		assert.NoError(t, p.Process(makeDeleteUR()))
+		assert.False(t, sc.failedCalled, "unexpected failure: %s", sc.failedMsg)
+		assert.True(t, sc.successCalled)
+		assert.Len(t, eng.capturedRequests, 1)
+	})
+
+	t.Run("terminating-same-uid-succeeds", func(t *testing.T) {
+		terminatingPod := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"metadata": map[string]any{
+				"name":              "trigger-pod",
+				"namespace":         "default",
+				"uid":               "pod-uid-old",
+				"deletionTimestamp": "2026-01-01T00:00:00Z",
+			},
+		}}
+		fakeClient, err := dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			{Group: "", Version: "v1", Resource: "pods"}:       "PodList",
+			{Group: "", Version: "v1", Resource: "configmaps"}: "ConfigMapList",
+		}, terminatingPod, targetCM)
+		assert.NoError(t, err)
+		fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "pods"}}))
+
+		eng := &capturingRequestEngine{}
+		sc := &fakeStatusControl{}
+		p := NewProcessor(fakeClient, fake.NewSimpleClientset(mpol), eng, restMapper, &libs.FakeContextProvider{}, sc, event.NewFake(), nil)
+
+		assert.NoError(t, p.Process(makeDeleteUR()))
+		assert.False(t, sc.failedCalled, "unexpected failure: %s", sc.failedMsg)
+		assert.True(t, sc.successCalled)
+		assert.Len(t, eng.capturedRequests, 1)
+	})
+
+	t.Run("non-notfound-get-error-fails", func(t *testing.T) {
+		baseClient, err := dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			{Group: "", Version: "v1", Resource: "pods"}:       "PodList",
+			{Group: "", Version: "v1", Resource: "configmaps"}: "ConfigMapList",
+		}, targetCM)
+		assert.NoError(t, err)
+		baseClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "pods"}}))
+
+		errClient := &errorGetClient{
+			Interface: baseClient,
+			err:       errors.New("apiserver timeout"),
+		}
+
+		eng := &capturingRequestEngine{}
+		sc := &fakeStatusControl{}
+		p := NewProcessor(errClient, fake.NewSimpleClientset(mpol), eng, restMapper, &libs.FakeContextProvider{}, sc, event.NewFake(), nil)
+
+		assert.NoError(t, p.Process(makeDeleteUR()))
+		assert.True(t, sc.failedCalled)
+		assert.Contains(t, sc.failedMsg, "failed to verify deletion")
+		assert.Empty(t, eng.capturedRequests)
+	})
+}
+
+func TestGetTargetsFromExpression_UsesLiveRequestObject(t *testing.T) {
+	oldLibCtx := libs.LibraryContext
+	libCtx := libs.NewFakeContextProvider()
+	libs.LibraryContext = libCtx
+	defer func() {
+		libs.LibraryContext = oldLibCtx
+	}()
+
+	liveCM := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata": map[string]any{
+			"name":      "trigger-cm",
+			"namespace": "default",
+			"uid":       "cm-uid-1",
+			"labels": map[string]any{
+				"target": "live-cm",
+			},
+		},
+	}}
+	rejectedCM := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata": map[string]any{
+			"name":      "trigger-cm",
+			"namespace": "default",
+			"uid":       "cm-uid-1",
+			"labels": map[string]any{
+				"target": "rejected-cm",
+			},
+		},
+	}}
+	targetObj := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata": map[string]any{
+			"name":      "live-cm",
+			"namespace": "default",
+		},
+	}}
+	assert.NoError(t, libCtx.AddResource(schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}, targetObj))
+
+	rejectedRaw, err := json.Marshal(rejectedCM.Object)
+	assert.NoError(t, err)
+
+	fakeClient, err := dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		{Group: "", Version: "v1", Resource: "configmaps"}: "ConfigMapList",
+	}, liveCM)
+	assert.NoError(t, err)
+	fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "pods"}}))
+
+	mpol := &policiesv1beta1.MutatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "mypol"},
+		Spec: policiesv1beta1.MutatingPolicySpec{
+			MatchConditions: []admissionregistrationv1.MatchCondition{
+				{
+					Name:       "check-live-request-object",
+					Expression: "request.object.metadata.labels['target'] == 'live-cm'",
+				},
+			},
+			TargetMatchConstraints: &policiesv1beta1.TargetMatchConstraints{
+				Expression: "resource.List('v1', 'configmaps', 'default')",
+			},
+		},
+	}
+
+	compiled, errs := mpolcompiler.NewCompiler().Compile(mpol, nil)
+	assert.Empty(t, errs)
+	eng := &compiledPolicyEngine{
+		policy: mpolengine.Policy{
+			Policy:         mpol,
+			CompiledPolicy: compiled,
+		},
+	}
+	p := NewProcessor(
+		fakeClient,
+		fake.NewSimpleClientset(),
+		eng,
+		meta.NewDefaultRESTMapper(nil),
+		libCtx,
+		&fakeStatusControl{},
+		event.NewFake(),
+		nil,
+	)
+
+	ur := &kyvernov2.UpdateRequest{
+		Spec: kyvernov2.UpdateRequestSpec{
+			Policy: "mypol",
+			Context: kyvernov2.UpdateRequestSpecContext{
+				AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+					Operation: admissionv1.Update,
+					AdmissionRequest: &admissionv1.AdmissionRequest{
+						Operation: admissionv1.Update,
+						Namespace: "default",
+						Name:      "trigger-cm",
+						Object:    runtime.RawExtension{Raw: rejectedRaw},
+					},
+				},
+			},
+		},
+	}
+
+	targets, err := p.getTargetsFromExpression(context.Background(), ur, mpol)
+	assert.NoError(t, err)
+	if assert.NotNil(t, targets) && assert.Len(t, targets.Items, 1) {
+		assert.Equal(t, "live-cm", targets.Items[0].GetName())
+	}
 }
