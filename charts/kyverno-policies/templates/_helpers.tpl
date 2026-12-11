@@ -133,6 +133,40 @@ helm.sh/chart: {{ template "kyverno-policies.chart" . }}
 {{- include "kyverno-policies.validationActions" $action -}}
 {{- end -}}
 
+{{/* Enable native ValidatingAdmissionPolicy generation for a ValidatingPolicy
+     only when the stable admissionregistration.k8s.io/v1 VAP API is
+     available, and disable pod-controller autogen in that case, which
+     otherwise makes the admissionpolicy generator skip VAP creation (see
+     pkg/controllers/admissionpolicygenerator/generate-vap.go).
+     When the stable VAP API is unavailable, preserve pod-controller
+     autogen and disable VAP generation so workload coverage is not lost
+     on clusters where no VAP can be generated.
+     On clusters with stable VAP, this is an explicit VAP-only choice for
+     the policies that use this helper: with pod-controller autogen
+     disabled, Kyverno no longer evaluates workload controller objects
+     (for example Deployments, StatefulSets, and CronJobs) against them.
+     Native admission still enforces them on the Pods those controllers
+     create, because the API server admits the Pod objects themselves, but
+     Kyverno-side evaluation and background scans of the controller objects
+     no longer flag these violations. Once the VAP is generated, native
+     admission replaces Kyverno's admission webhook for the policy (the
+     webhook controller filters generated policies out); it does not run
+     in addition to it.
+     Workload targets cannot be preserved alongside a VAP:
+     a ValidatingAdmissionPolicy built from the policy only carries the
+     Pod-targeted CEL, and generating native policies per workload kind
+     would need a new generator feature. */}}
+{{- define "kyverno-policies.vpolAutogen" -}}
+{{- $stableVAPAPI := and
+      (.Capabilities.APIVersions.Has "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy")
+      (.Capabilities.APIVersions.Has "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicyBinding") -}}
+autogen:
+  podControllers:
+    enabled: {{ not $stableVAPAPI }}
+  validatingAdmissionPolicy:
+    enabled: {{ $stableVAPAPI }}
+{{- end -}}
+
 {{/* Resolve vpolExclude for a specific policy.
      Per-policy entry (vpolExcludeByPolicy.<name>) replaces the global default (vpolExclude) entirely.
      Receives dict with "name" (policy name) and "values" (.Values).
