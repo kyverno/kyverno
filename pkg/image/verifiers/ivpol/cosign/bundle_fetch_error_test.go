@@ -69,6 +69,43 @@ func Test_V3Bundle_ReferrersUnavailable_AttestationReportsFetchError(t *testing.
 	require.NoError(t, v.VerifyAttestationSignature(context.TODO(), img, attestation, attestor), "the attestation verifies once the registry recovers")
 }
 
+// Test_V3Bundle_BundleLayerUnavailable_ReportsFetchError covers a registry that
+// lists the referrers but fails while the bundle layer is downloaded: the read
+// error must be reported like a failed referrers lookup.
+func Test_V3Bundle_BundleLayerUnavailable_ReportsFetchError(t *testing.T) {
+	reg := imagetest.NewRegistry(t)
+	subject := pushSubject(t, reg.Repo, "subject")
+	img := fetchTestImage(t, reg.Repo.Tag("subject").String())
+
+	bundleJSON, pubPEM := signV3Bundle(t, subject.Digest.Hex, "https://example.com/predicate")
+	pushReferrer(t, reg.Repo, subject, bundleJSON, testBundleMediaType, testBundleMediaType)
+
+	v := NewVerifier(nil, logr.Discard())
+	attestor := &v1beta1.Attestor{Name: "test", Cosign: keyAttestorFor(pubPEM)}
+
+	reg.FailBlobs.Store(true)
+	requireReferrersUnavailable(t, v.VerifyImageSignature(context.TODO(), img, attestor))
+
+	reg.FailBlobs.Store(false)
+	require.NoError(t, v.VerifyImageSignature(context.TODO(), img, attestor), "the image verifies once the registry recovers")
+}
+
+// Test_V2SignedImage_ReferrersUnavailable_StillVerifies checks that a fetch
+// error is only reported on failure: an image signed with a legacy .sig tag
+// verifies while the referrers API is down, and its verification stays a success.
+func Test_V2SignedImage_ReferrersUnavailable_StillVerifies(t *testing.T) {
+	reg := imagetest.NewRegistry(t)
+	pushSubject(t, reg.Repo, "subject")
+	pubPEM := signV2(t, reg.Repo, "subject")
+	img := fetchTestImage(t, reg.Repo.Tag("subject").String())
+
+	v := NewVerifier(nil, logr.Discard())
+	attestor := &v1beta1.Attestor{Name: "test", Cosign: keyAttestorFor(pubPEM)}
+
+	reg.FailReferrers.Store(true)
+	require.NoError(t, v.VerifyImageSignature(context.TODO(), img, attestor))
+}
+
 // Test_UnsignedImage_ReportsNoFetchError keeps the deterministic case
 // deterministic: an image with no signatures and a healthy registry fails
 // without any fetch error attached.

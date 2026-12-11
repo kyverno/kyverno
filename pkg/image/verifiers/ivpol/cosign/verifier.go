@@ -169,9 +169,10 @@ const bundleLayerMediaTypePrefix = "application/vnd.dev.sigstore.bundle"
 // which continues past any referrer it cannot turn into a bundle.
 //
 // Skipping keeps verification going, but the bundles returned may then be
-// incomplete, so the first registry error met (resolving the digest, listing
-// the referrers or fetching a referrer manifest) is returned as fetchErr for the
-// caller to report if verification fails.
+// incomplete, so every registry error met (resolving the digest, listing the
+// referrers, fetching a referrer manifest or reading a bundle layer) is returned
+// joined as fetchErr, for the caller to report if verification fails. A bundle
+// that was read but is invalid or over the size limit is not a fetch error.
 func (v *Verifier) loadBundles(ref name.Reference, registryClientOpts []ociremote.Option) (bundles []*sgbundle.Bundle, hash *v1.Hash, fetchErr error) {
 	digest, err := ociremote.ResolveDigest(ref, registryClientOpts...)
 	if err != nil {
@@ -192,6 +193,7 @@ func (v *Verifier) loadBundles(ref name.Reference, registryClientOpts []ociremot
 		bundleRepo = targetRepo
 	}
 
+	var fetchErrs []error
 	for _, result := range index.Manifests {
 		st, err := name.ParseReference(fmt.Sprintf("%s@%s", bundleRepo, result.Digest.String()))
 		if err != nil {
@@ -203,17 +205,13 @@ func (v *Verifier) loadBundles(ref name.Reference, registryClientOpts []ociremot
 		img, err := ociremote.SignedImage(st, registryClientOpts...)
 		if err != nil {
 			v.log.V(2).Info("skipping referrer: cannot fetch referrer manifest", "digest", result.Digest.String(), "err", err.Error())
-			if fetchErr == nil {
-				fetchErr = err
-			}
+			fetchErrs = append(fetchErrs, err)
 			continue
 		}
 		manifest, err := img.Manifest()
 		if err != nil {
 			v.log.V(2).Info("skipping referrer: cannot read referrer manifest", "digest", result.Digest.String(), "err", err.Error())
-			if fetchErr == nil {
-				fetchErr = err
-			}
+			fetchErrs = append(fetchErrs, err)
 			continue
 		}
 		if len(manifest.Layers) != 1 {
@@ -224,7 +222,12 @@ func (v *Verifier) loadBundles(ref name.Reference, registryClientOpts []ociremot
 			continue
 		}
 		layers, err := img.Layers()
-		if err != nil || len(layers) != 1 {
+		if err != nil {
+			v.log.V(2).Info("skipping referrer: cannot read referrer layers", "digest", result.Digest.String(), "err", err.Error())
+			fetchErrs = append(fetchErrs, err)
+			continue
+		}
+		if len(layers) != 1 {
 			continue
 		}
 		bundle, err := parseBundleLayer(layers[0])
@@ -236,14 +239,22 @@ func (v *Verifier) loadBundles(ref name.Reference, registryClientOpts []ociremot
 				v.log.Info("skipping bundle referrer: exceeds the payload limit, raise --imageVerifyPayloadLimit to accept it", "digest", result.Digest.String(), "err", err.Error())
 			} else {
 				v.log.V(2).Info("skipping referrer: not a usable sigstore bundle", "digest", result.Digest.String(), "err", err.Error())
+				if !stderrors.Is(err, errInvalidBundle) {
+					// the layer could not be read, so the bundle may be fine
+					fetchErrs = append(fetchErrs, err)
+				}
 			}
 			continue
 		}
 		bundles = append(bundles, bundle)
 	}
 
-	return bundles, &h, fetchErr
+	return bundles, &h, stderrors.Join(fetchErrs...)
 }
+
+// errInvalidBundle marks a bundle layer that was read in full but is not a
+// usable sigstore bundle, so loadBundles can tell it apart from a failed read.
+var errInvalidBundle = stderrors.New("not a usable sigstore bundle")
 
 // parseBundleLayer applies cosign ociremote.Bundle's acceptance predicate to a
 // bounded read of the layer: protojson into a protobundle, sgbundle.NewBundle,
@@ -256,15 +267,15 @@ func parseBundleLayer(layer v1.Layer) (*sgbundle.Bundle, error) {
 	}
 	pb := &protobundle.Bundle{}
 	if err := protojson.Unmarshal(bundleBytes, pb); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", errInvalidBundle, err)
 	}
 	// cosign passes o.BundleOpts here; this repo never sets any, so there are none.
 	b, err := sgbundle.NewBundle(pb)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", errInvalidBundle, err)
 	}
 	if !b.MinVersion("v0.3") {
-		return nil, fmt.Errorf("bundle version too old (requires v0.3+)")
+		return nil, fmt.Errorf("%w: bundle version too old (requires v0.3+)", errInvalidBundle)
 	}
 	return b, nil
 }
