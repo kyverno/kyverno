@@ -1248,7 +1248,7 @@ rollout-all: rollout-cleanup-controller rollout-reports-controller rollout-admis
 ###########
 
 .PHONY: dev-lab-ingress-ngingx
-dev-lab-ingress-ngingx: ## Deploy ingress-ngingx
+dev-lab-ingress-ngingx: ## Deploy ingress-ngingx (create the cluster with KIND_CONFIG=ingress)
 	@echo Install ingress-ngingx... >&2
 	@kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/main/deploy/static/provider/kind/deploy.yaml
 	@sleep 15
