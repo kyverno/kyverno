@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -50,6 +51,10 @@ type Registry struct {
 	// FailBlobs, while set, makes the registry answer every blob GET with 503
 	// Service Unavailable, to simulate a registry failing mid-download.
 	FailBlobs *atomic.Bool
+	// TruncateBlobs, while set, makes the registry send only half of every blob
+	// body it serves while declaring the full length, so the download is cut
+	// short and the client reads io.ErrUnexpectedEOF.
+	TruncateBlobs *atomic.Bool
 
 	fault *atomic.Pointer[func(*http.Request) int]
 }
@@ -69,7 +74,7 @@ func (r *Registry) SetFault(f func(*http.Request) int) {
 func NewRegistry(t *testing.T) *Registry {
 	t.Helper()
 	var blobGets atomic.Int64
-	var failReferrers, failBlobs atomic.Bool
+	var failReferrers, failBlobs, truncateBlobs atomic.Bool
 	var fault atomic.Pointer[func(*http.Request) int]
 	inner := registry.New(registry.WithReferrersSupport(true))
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -89,6 +94,18 @@ func NewRegistry(t *testing.T) *Registry {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
+			if truncateBlobs.Load() {
+				rec := httptest.NewRecorder()
+				inner.ServeHTTP(rec, r)
+				for k, v := range rec.Header() {
+					w.Header()[k] = v
+				}
+				body := rec.Body.Bytes()
+				w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+				w.WriteHeader(rec.Code)
+				_, _ = w.Write(body[:len(body)/2])
+				return
+			}
 		}
 		inner.ServeHTTP(w, r)
 	}))
@@ -101,6 +118,7 @@ func NewRegistry(t *testing.T) *Registry {
 		BlobGets:      &blobGets,
 		FailReferrers: &failReferrers,
 		FailBlobs:     &failBlobs,
+		TruncateBlobs: &truncateBlobs,
 		fault:         &fault,
 	}
 }

@@ -39,6 +39,14 @@ func Test_isTransientVerifyError(t *testing.T) {
 		{name: "context canceled", err: fmt.Errorf("wrapped: %w", context.Canceled), want: true},
 		{name: "context deadline exceeded", err: fmt.Errorf("wrapped: %w", context.DeadlineExceeded), want: true},
 		{name: "body cut short", err: fmt.Errorf("reading bundle layer: %w", io.ErrUnexpectedEOF), want: true},
+		{name: "400 joined before 507", err: fmt.Errorf("no signatures found (referrers could not be read: %w)", errors.Join(
+			fmt.Errorf("GET a: %w", &transport.Error{StatusCode: http.StatusBadRequest}),
+			fmt.Errorf("GET b: %w", &transport.Error{StatusCode: http.StatusInsufficientStorage}),
+		)), want: true},
+		{name: "two non-transient statuses", err: errors.Join(
+			&transport.Error{StatusCode: http.StatusBadRequest},
+			&transport.Error{StatusCode: http.StatusNotFound},
+		), want: false},
 		{name: "body cut short, flattened", err: errors.New("failed to verify cosign signatures: unexpected EOF"), want: true},
 		{name: "net error", err: &net.OpError{Op: "dial", Err: errors.New("connection refused")}, want: true},
 		{name: "url error", err: &url.Error{Op: "Get", URL: "https://rekor.sigstore.dev", Err: errors.New("timeout")}, want: true},
