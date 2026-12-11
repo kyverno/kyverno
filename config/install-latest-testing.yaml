@@ -90553,6 +90553,11 @@ rules:
       - generatingpolicies
       - imagevalidatingpolicies
       - mutatingpolicies
+      - namespaceddeletingpolicies
+      - namespacedgeneratingpolicies
+      - namespacedimagevalidatingpolicies
+      - namespacedmutatingpolicies
+      - namespacedvalidatingpolicies
       - policyexceptions
       - validatingpolicies
     verbs:
@@ -91621,7 +91626,7 @@ spec:
             - --maxGlobalContextEntries=0
             - --loggingFormat=text
             - --v=2
-            - --enableNamespacedPolicies=false
+            - --enableNamespacedPolicies=true
             - --omitEvents=PolicyApplied,PolicySkipped
             - --enablePolicyException=false
             - --protectManagedResources=false
@@ -91801,7 +91806,7 @@ spec:
             - --maxGlobalContextEntries=0
             - --loggingFormat=text
             - --v=2
-            - --enableNamespacedPolicies=false
+            - --enableNamespacedPolicies=true
             - --omitEvents=PolicyApplied,PolicySkipped
             - --enablePolicyException=false
             - --enableReporting=validate,mutate,mutateExisting,imageVerify,generate
@@ -91934,7 +91939,7 @@ spec:
             - --maxGlobalContextEntries=0
             - --loggingFormat=text
             - --v=2
-            - --enableNamespacedPolicies=false
+            - --enableNamespacedPolicies=true
             - --protectManagedResources=false
             - --ttlReconciliationInterval=1m
             
@@ -92103,7 +92108,7 @@ spec:
             - --maxGlobalContextEntries=0
             - --loggingFormat=text
             - --v=2
-            - --enableNamespacedPolicies=false
+            - --enableNamespacedPolicies=true
             - --omitEvents=PolicyApplied,PolicySkipped
             - --enablePolicyException=false
             - --allowInsecureRegistry=false

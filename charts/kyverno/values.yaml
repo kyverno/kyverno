@@ -1029,8 +1029,9 @@ features:
   namespacedPolicies:
     # -- Enables namespaced policies (NamespacedValidatingPolicy, NamespacedMutatingPolicy,
     # NamespacedGeneratingPolicy, NamespacedImageValidatingPolicy and NamespacedDeletingPolicy).
-    # Disabled by default because namespaced policies are authored by namespace tenants; enable only if your cluster uses them.
-    enabled: false
+    # Namespaced policies are authored by namespace tenants; disable them if your cluster doesn't use them.
+    # A future release disables them by default, so set this explicitly to keep them enabled.
+    enabled: true
   policyExceptions:
     # -- Enables the feature
     enabled: false
