@@ -178,6 +178,21 @@ func checkOptions(ctx context.Context, att *v1beta1.Cosign, baseROpts []remote.O
 			return nil, fmt.Errorf("failed to resolve trusted material: %w", err)
 		}
 		opts.TrustedMaterial = tr
+		// cosign ignores RootCerts once TrustedMaterial is set, so a certChain on
+		// a certificate attestor would no longer be enforced. Keep it enforced by
+		// requiring signing certificates to chain to both the inline root and
+		// certChain.
+		if att.Certificate != nil && att.Certificate.CertificateChain != nil && att.Certificate.CertificateChain.Value != "" {
+			chainPEM := []byte(att.Certificate.CertificateChain.Value)
+			if n := countPEMCertBlocks(chainPEM); n > maxIntermediateCerts+1 {
+				return nil, fmt.Errorf("certificate chain too long (%d), maximum allowed is %d", n, maxIntermediateCerts+1)
+			}
+			chainRoots, err := certPoolFromBytes(chainPEM)
+			if err != nil {
+				return nil, fmt.Errorf("failed to load certificates: %w", err)
+			}
+			opts.TrustedMaterial = certChainConstrainedMaterial{TrustedMaterial: tr, chainRoots: chainRoots}
+		}
 	}
 
 	if att.CTLog != nil {
@@ -281,7 +296,9 @@ func checkOptions(ctx context.Context, att *v1beta1.Cosign, baseROpts []remote.O
 	}
 
 	if att.Certificate != nil {
-		if att.Certificate.Certificate != nil && att.Certificate.Certificate.Value != "" {
+		hasCert := att.Certificate.Certificate != nil && att.Certificate.Certificate.Value != ""
+		hasChain := att.Certificate.CertificateChain != nil && att.Certificate.CertificateChain.Value != ""
+		if hasCert {
 			// load cert and optionally a cert chain as a verifier
 			cert, err := certFromBytes([]byte(att.Certificate.Certificate.Value))
 			if err != nil {
@@ -320,6 +337,13 @@ func checkOptions(ctx context.Context, att *v1beta1.Cosign, baseROpts []remote.O
 				return nil, fmt.Errorf("failed to load certificates: %w", err)
 			}
 			opts.RootCerts = cp
+		}
+		if !hasCert && !hasChain {
+			// A certificate attestor with neither certificate nor certChain carries
+			// no verifier material, for the same reasons as the key attestor above:
+			// with an inline trustedRoot it would accept any certificate that
+			// chains to that root. A certChain-only attestor stays valid.
+			return nil, fmt.Errorf("certificate attestor requires a certificate or certChain")
 		}
 
 		return opts, nil
