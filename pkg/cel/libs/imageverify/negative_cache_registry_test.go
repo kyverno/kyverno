@@ -3,12 +3,16 @@ package imageverify
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/google/cel-go/common/types"
 	"github.com/google/cel-go/common/types/ref"
+	gcrv1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	imageverifycache "github.com/kyverno/kyverno/pkg/image/verification/cache"
 	"github.com/kyverno/kyverno/pkg/image/verifiers/ivpol/cosign"
@@ -24,8 +28,9 @@ import (
 const predicateType = "https://example.com/predicate"
 
 // signedV3Image pushes an image with a key-signed cosign v3 bundle attached as a
-// referrer and returns its digest reference and the attestor that verifies it.
-func signedV3Image(t *testing.T, reg *imagetest.Registry) (string, v1beta1.Attestor) {
+// referrer and returns its digest reference, its descriptor and the attestor
+// that verifies it.
+func signedV3Image(t *testing.T, reg *imagetest.Registry) (string, gcrv1.Descriptor, v1beta1.Attestor) {
 	t.Helper()
 	subject := imagetest.PushSubject(t, reg.Repo, "subject")
 	kp, err := sign.NewEphemeralKeypair(nil)
@@ -41,7 +46,7 @@ func signedV3Image(t *testing.T, reg *imagetest.Registry) (string, v1beta1.Attes
 	imagetest.PushReferrer(t, reg.Repo, subject, raw, imagetest.BundleMediaType, imagetest.BundleMediaType)
 	pubPEM, err := kp.GetPublicKeyPem()
 	require.NoError(t, err)
-	return reg.Repo.Digest(subject.Digest.String()).String(), v1beta1.Attestor{
+	return reg.Repo.Digest(subject.Digest.String()).String(), subject, v1beta1.Attestor{
 		Name: "signer",
 		Cosign: &v1beta1.Cosign{
 			Key:   &v1beta1.Key{Data: pubPEM},
@@ -50,23 +55,69 @@ func signedV3Image(t *testing.T, reg *imagetest.Registry) (string, v1beta1.Attes
 	}
 }
 
-// Test_NegativeCache_ReferrersUnavailable covers a registry whose referrers API
-// fails while a correctly signed image is verified, for signatures and for
-// attestations. The failed verification must not be stored in the negative
-// cache, so the image verifies again as soon as the registry recovers.
+// failReferrerManifests makes the registry answer the first referrer manifest
+// it is asked for with 404 and every other referrer manifest with 503, so two
+// referrers fail to load for different reasons.
+func failReferrerManifests(reg *imagetest.Registry, subject gcrv1.Descriptor) {
+	var mu sync.Mutex
+	statuses := map[string]int{}
+	reg.SetFault(func(r *http.Request) int {
+		_, ref, ok := strings.Cut(r.URL.Path, "/manifests/")
+		if !ok || !strings.HasPrefix(ref, "sha256:") || ref == subject.Digest.String() {
+			return 0
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if _, seen := statuses[ref]; !seen {
+			statuses[ref] = http.StatusServiceUnavailable
+			if len(statuses) == 1 {
+				statuses[ref] = http.StatusNotFound
+			}
+		}
+		return statuses[ref]
+	})
+}
+
+// Test_NegativeCache_ReferrersUnavailable covers registry failures while a
+// correctly signed image is verified: the referrers API down, for signatures and
+// for attestations, and two referrer manifests failing for different reasons.
+// The failed verification must report every failure, must not be stored in the
+// negative cache, and the image must verify again once the registry recovers.
 func Test_NegativeCache_ReferrersUnavailable(t *testing.T) {
 	attestation := v1beta1.Attestation{Name: "attest", InToto: &v1beta1.InToto{Type: predicateType}}
+	failReferrers := func(reg *imagetest.Registry, _ gcrv1.Descriptor) { reg.FailReferrers.Store(true) }
 	tests := []struct {
-		name        string
-		attestation *v1beta1.Attestation
+		name          string
+		attestation   *v1beta1.Attestation
+		extraReferrer bool
+		outage        func(*imagetest.Registry, gcrv1.Descriptor)
+		wantErrs      []string
 	}{
-		{name: "signature"},
-		{name: "attestation", attestation: &attestation},
+		{
+			name:     "signature, referrers API down",
+			outage:   failReferrers,
+			wantErrs: []string{"503 Service Unavailable"},
+		},
+		{
+			name:        "attestation, referrers API down",
+			attestation: &attestation,
+			outage:      failReferrers,
+			wantErrs:    []string{"503 Service Unavailable"},
+		},
+		{
+			name:          "signature, two referrer manifests fail",
+			extraReferrer: true,
+			outage:        failReferrerManifests,
+			wantErrs:      []string{"image not found in registry", "503 Service Unavailable"},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			reg := imagetest.NewRegistry(t)
-			image, attestor := signedV3Image(t, reg)
+			image, subject, attestor := signedV3Image(t, reg)
+			if tt.extraReferrer {
+				imagetest.PushReferrer(t, reg.Repo, subject, []byte(`{"unrelated":true}`), imagetest.BundleMediaType, imagetest.BundleMediaType)
+			}
 
 			ivCache, err := imageverifycache.New(
 				imageverifycache.WithMaxSize(0),
@@ -102,14 +153,31 @@ func Test_NegativeCache_ReferrersUnavailable(t *testing.T) {
 				return count
 			}
 
-			reg.FailReferrers.Store(true)
-			assert.Equal(t, int64(0), verify(), "verification fails while the referrers API is down")
+			tt.outage(reg, subject)
+			assert.Equal(t, int64(0), verify(), "verification fails during the outage")
 
 			found, _, _, err := ivCache.GetNegative(image, []v1beta1.Attestor{attestor}, tt.attestation, "")
 			require.NoError(t, err)
 			assert.False(t, found, "a failure caused by the registry must not be negative-cached")
 
+			// the verifier's error carries every registry failure, not only the first
+			idf, err := imagedataloader.New(nil, nil, nil)
+			require.NoError(t, err)
+			img, err := idf.FetchImageData(context.Background(), image, nil, nil)
+			require.NoError(t, err)
+			var verr error
+			if tt.attestation == nil {
+				verr = verifier.VerifyImageSignature(context.Background(), img, &attestor)
+			} else {
+				verr = verifier.VerifyAttestationSignature(context.Background(), img, tt.attestation, &attestor)
+			}
+			require.Error(t, verr)
+			for _, want := range tt.wantErrs {
+				assert.Contains(t, verr.Error(), want)
+			}
+
 			reg.FailReferrers.Store(false)
+			reg.SetFault(nil)
 			assert.Equal(t, int64(1), verify(), "the image verifies once the registry recovers")
 		})
 	}

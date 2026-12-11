@@ -121,3 +121,21 @@ func Test_UnsignedImage_ReportsNoFetchError(t *testing.T) {
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "could not be read")
 }
+
+// Test_MalformedBundleLayer_IsNotAFetchError keeps a layer that was downloaded
+// but cannot be decompressed out of the fetch errors: no retry fixes it, so the
+// failure stays deterministic.
+func Test_MalformedBundleLayer_IsNotAFetchError(t *testing.T) {
+	reg := imagetest.NewRegistry(t)
+	subject := pushSubject(t, reg.Repo, "subject")
+	img := fetchTestImage(t, reg.Repo.Tag("subject").String())
+	// gzip magic followed by a body that is not a gzip stream
+	pushReferrer(t, reg.Repo, subject, []byte("\x1f\x8b\x08\x00not a gzip stream"), testBundleMediaType, testBundleMediaType)
+
+	v := NewVerifier(nil, logr.Discard())
+	attestor := &v1beta1.Attestor{Name: "test", Cosign: keyAttestorFor(otherPublicKey(t))}
+
+	err := v.VerifyImageSignature(context.TODO(), img, attestor)
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "could not be read")
+}

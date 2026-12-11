@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -71,7 +72,7 @@ func isTransientVerifyError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
 	var netErr net.Error
@@ -114,6 +115,7 @@ func isTransientVerifyError(err error) bool {
 		"tls handshake timeout",
 		"context canceled",
 		"context deadline exceeded",
+		"unexpected eof",
 	} {
 		if strings.Contains(msg, needle) {
 			return true

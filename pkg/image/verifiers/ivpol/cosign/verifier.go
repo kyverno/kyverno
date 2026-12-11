@@ -7,12 +7,16 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"io"
+	"net"
+	"net/url"
 	"strings"
 	"sync"
 
 	"github.com/go-logr/logr"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/image/verifiers"
 	"github.com/kyverno/kyverno/pkg/logging"
@@ -127,8 +131,8 @@ func (v *Verifier) candidateStore(ctx context.Context, image *imagedataloader.Im
 
 // buildCheckOptsWithBundleDetection builds CheckOpts and loads any cosign v3 bundle
 // referrers attached to the image, so verification can reuse the same bounded read
-// instead of asking cosign to enumerate referrers again. fetchErr is the first
-// registry error met while reading the referrers, see loadBundles.
+// instead of asking cosign to enumerate referrers again. fetchErr joins the
+// registry and read errors met while reading the referrers, see loadBundles.
 func (v *Verifier) buildCheckOptsWithBundleDetection(ctx context.Context, attestor *policiesv1beta1.Cosign, image *imagedataloader.ImageData) (cOpts *cosign.CheckOpts, bundles []*sgbundle.Bundle, hash *v1.Hash, fetchErr error, err error) {
 	cOpts, err = checkOptions(ctx, attestor, image.RemoteOpts(), image.NameOpts(), v.secretLister)
 	if err != nil {
@@ -172,7 +176,8 @@ const bundleLayerMediaTypePrefix = "application/vnd.dev.sigstore.bundle"
 // incomplete, so every registry error met (resolving the digest, listing the
 // referrers, fetching a referrer manifest or reading a bundle layer) is returned
 // joined as fetchErr, for the caller to report if verification fails. A bundle
-// that was read but is invalid or over the size limit is not a fetch error.
+// layer that was read but is malformed or over the size limit is not a fetch
+// error, see isLayerFetchError.
 func (v *Verifier) loadBundles(ref name.Reference, registryClientOpts []ociremote.Option) (bundles []*sgbundle.Bundle, hash *v1.Hash, fetchErr error) {
 	digest, err := ociremote.ResolveDigest(ref, registryClientOpts...)
 	if err != nil {
@@ -239,8 +244,8 @@ func (v *Verifier) loadBundles(ref name.Reference, registryClientOpts []ociremot
 				v.log.Info("skipping bundle referrer: exceeds the payload limit, raise --imageVerifyPayloadLimit to accept it", "digest", result.Digest.String(), "err", err.Error())
 			} else {
 				v.log.V(2).Info("skipping referrer: not a usable sigstore bundle", "digest", result.Digest.String(), "err", err.Error())
-				if !stderrors.Is(err, errInvalidBundle) {
-					// the layer could not be read, so the bundle may be fine
+				if isLayerFetchError(err) {
+					// the layer could not be downloaded, so the bundle may be fine
 					fetchErrs = append(fetchErrs, err)
 				}
 			}
@@ -252,9 +257,20 @@ func (v *Verifier) loadBundles(ref name.Reference, registryClientOpts []ociremot
 	return bundles, &h, stderrors.Join(fetchErrs...)
 }
 
-// errInvalidBundle marks a bundle layer that was read in full but is not a
-// usable sigstore bundle, so loadBundles can tell it apart from a failed read.
-var errInvalidBundle = stderrors.New("not a usable sigstore bundle")
+// isLayerFetchError reports whether reading a bundle layer failed because the
+// download failed (a registry or network error, or a body cut short), as
+// opposed to a layer that was downloaded but is malformed, which no retry fixes.
+func isLayerFetchError(err error) bool {
+	var transportErr *transport.Error
+	var netErr net.Error
+	var urlErr *url.Error
+	return stderrors.As(err, &transportErr) ||
+		stderrors.As(err, &netErr) ||
+		stderrors.As(err, &urlErr) ||
+		stderrors.Is(err, io.ErrUnexpectedEOF) ||
+		stderrors.Is(err, context.Canceled) ||
+		stderrors.Is(err, context.DeadlineExceeded)
+}
 
 // parseBundleLayer applies cosign ociremote.Bundle's acceptance predicate to a
 // bounded read of the layer: protojson into a protobundle, sgbundle.NewBundle,
@@ -267,15 +283,15 @@ func parseBundleLayer(layer v1.Layer) (*sgbundle.Bundle, error) {
 	}
 	pb := &protobundle.Bundle{}
 	if err := protojson.Unmarshal(bundleBytes, pb); err != nil {
-		return nil, fmt.Errorf("%w: %w", errInvalidBundle, err)
+		return nil, err
 	}
 	// cosign passes o.BundleOpts here; this repo never sets any, so there are none.
 	b, err := sgbundle.NewBundle(pb)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", errInvalidBundle, err)
+		return nil, err
 	}
 	if !b.MinVersion("v0.3") {
-		return nil, fmt.Errorf("%w: bundle version too old (requires v0.3+)", errInvalidBundle)
+		return nil, fmt.Errorf("bundle version too old (requires v0.3+)")
 	}
 	return b, nil
 }
