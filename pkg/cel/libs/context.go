@@ -315,11 +315,11 @@ func (cp *contextProvider) GenerateResourcesContext(ctx context.Context, namespa
 			// but just store it in the generated resources list.
 			if cp.cliEvaluation {
 				item.SetUID("")
-				item.SetManagedFields(nil)
-				item.SetAnnotations(nil)
-				item.SetNamespace(targetNamespace)
-				item.SetResourceVersion("")
+				item.SetSelfLink("")
 				item.SetCreationTimestamp(metav1.Time{})
+				item.SetManagedFields(nil)
+				item.SetResourceVersion("")
+				item.SetNamespace(targetNamespace)
 				cp.generatedResources = append(cp.generatedResources, item)
 				continue
 			}
