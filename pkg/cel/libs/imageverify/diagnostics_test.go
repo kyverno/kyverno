@@ -96,7 +96,7 @@ func TestCosignVerificationDiagnosticsCounts(t *testing.T) {
 					results := NewImageVerificationResults()
 					cache, err := imageverifycache.New(imageverifycache.WithMaxSize(0), imageverifycache.WithTTLDuration(0))
 					require.NoError(t, err)
-					r := NewRuntimeForPolicy(context.Background(), ivFuncs, runtimeImages{image: &imagedataloader.ImageData{}}, cache, results)
+					r := NewRuntimeForPolicy(context.Background(), ivFuncs, runtimeImages{image: &imagedataloader.ImageData{}}, cache, results, nil, "")
 					verifier := &diagnosticVerifier{err: cause}
 					r.functions.cosignVerifier = verifier
 					attestors := []policiesv1beta1.Attestor{{Name: "invalid", Cosign: &policiesv1beta1.Cosign{}}, {Name: "valid", Cosign: &policiesv1beta1.Cosign{}}}
@@ -129,7 +129,7 @@ func TestCosignVerificationDiagnosticsCounts(t *testing.T) {
 					require.NoError(t, err)
 					require.False(t, found, "partial verification must not be cached")
 					require.Nil(t, ivFuncs.diagnostics)
-					other := NewRuntimeForPolicy(context.Background(), ivFuncs, nil, nil, nil)
+					other := NewRuntimeForPolicy(context.Background(), ivFuncs, nil, nil, nil, nil, "")
 					require.Empty(t, other.VerificationDiagnostics())
 				})
 			}
@@ -149,7 +149,7 @@ func TestVerificationDiagnosticsCacheHit(t *testing.T) {
 	stored, err := cache.Set("ghcr.io/example/app@sha256:b31bfb4d0213f254d361e0079deaaebefa4f82ba7aa76ef82e90b4935ad5b105", attestors, nil, nil)
 	require.NoError(t, err)
 	require.True(t, stored)
-	r := NewRuntimeForPolicy(context.Background(), ivFuncs, nil, cache, nil)
+	r := NewRuntimeForPolicy(context.Background(), ivFuncs, nil, cache, nil, nil, "")
 	r.functions.diagnostics.record("previous", "invalid", "", context.Canceled)
 	r.BeginValidation()
 	ast, issues := env.Compile(`verifyImageSignatures("ghcr.io/example/app@sha256:b31bfb4d0213f254d361e0079deaaebefa4f82ba7aa76ef82e90b4935ad5b105",attestors) > 0`)
@@ -171,7 +171,7 @@ func TestCosignVerificationDiagnosticsFailureUncached(t *testing.T) {
 	cache, err := imageverifycache.New(imageverifycache.WithMaxSize(0), imageverifycache.WithTTLDuration(0))
 	require.NoError(t, err)
 	results := NewImageVerificationResults()
-	r := NewRuntimeForPolicy(context.Background(), ivFuncs, runtimeImages{image: &imagedataloader.ImageData{}}, cache, results)
+	r := NewRuntimeForPolicy(context.Background(), ivFuncs, runtimeImages{image: &imagedataloader.ImageData{}}, cache, results, nil, "")
 	verifier := &diagnosticVerifier{err: context.Canceled}
 	r.functions.cosignVerifier = verifier
 	attestors := []policiesv1beta1.Attestor{{Name: "invalid", Cosign: &policiesv1beta1.Cosign{}}}
@@ -221,7 +221,7 @@ func TestVerificationResults_RequireAllAttestorsToSucceed(t *testing.T) {
 				results := NewImageVerificationResults()
 				cache, err := imageverifycache.New(imageverifycache.WithMaxSize(0), imageverifycache.WithTTLDuration(0))
 				require.NoError(t, err)
-				r := NewRuntimeForPolicy(context.Background(), ivFuncs, runtimeImages{image: &imagedataloader.ImageData{}}, cache, results)
+				r := NewRuntimeForPolicy(context.Background(), ivFuncs, runtimeImages{image: &imagedataloader.ImageData{}}, cache, results, nil, "")
 				verifier := &diagnosticVerifier{err: errors.New("invalid signature")}
 				r.functions.cosignVerifier = verifier
 
@@ -250,7 +250,7 @@ func TestVerificationResults_RequireAllAttestorsToSucceed(t *testing.T) {
 				results := NewImageVerificationResults()
 				cache, err := imageverifycache.New(imageverifycache.WithMaxSize(0), imageverifycache.WithTTLDuration(0))
 				require.NoError(t, err)
-				r := NewRuntimeForPolicy(context.Background(), ivFuncs, runtimeImages{image: &imagedataloader.ImageData{}}, cache, results)
+				r := NewRuntimeForPolicy(context.Background(), ivFuncs, runtimeImages{image: &imagedataloader.ImageData{}}, cache, results, nil, "")
 				verifier := &diagnosticVerifier{err: errors.New("invalid signature")}
 				r.functions.cosignVerifier = verifier
 

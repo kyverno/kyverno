@@ -82,7 +82,7 @@ func Test_VerifyImageSignature_NegativeCache(t *testing.T) {
 			cosignVerifier: verifier,
 			notaryVerifier: &negTestNotaryVerifier{},
 		}
-		return NewRuntimeForPolicy(context.Background(), f, imgCtx, ivCache, &ImageVerificationResults{})
+		return NewRuntimeForPolicy(context.Background(), f, imgCtx, ivCache, &ImageVerificationResults{}, nil, "")
 	}
 
 	newNegativeTestCache := func(t *testing.T) imageverifycache.Client {
@@ -181,7 +181,7 @@ func Test_VerifyImageSignature_NegativeCache(t *testing.T) {
 				cosignVerifier:  verifier,
 				notaryVerifier:  &negTestNotaryVerifier{},
 			}
-			return NewRuntimeForPolicy(context.Background(), f, imgCtx, ivCache, &ImageVerificationResults{})
+			return NewRuntimeForPolicy(context.Background(), f, imgCtx, ivCache, &ImageVerificationResults{}, nil, "")
 		}
 
 		rt1 := newAttFuncs()

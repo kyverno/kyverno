@@ -11,13 +11,14 @@ import (
 	"github.com/kyverno/kyverno/pkg/cel/compiler"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
 	"github.com/kyverno/kyverno/pkg/cel/libs/gzip"
+	"github.com/kyverno/kyverno/pkg/cel/libs/imagedata"
 	"github.com/kyverno/kyverno/pkg/cel/policies/gpol/template"
+	"github.com/kyverno/kyverno/pkg/registryconfig"
 	"github.com/kyverno/sdk/extensions/cel/libs/generator"
 	"github.com/kyverno/sdk/extensions/cel/libs/globalcontext"
 	"github.com/kyverno/sdk/extensions/cel/libs/hash"
 	"github.com/kyverno/sdk/extensions/cel/libs/http"
 	"github.com/kyverno/sdk/extensions/cel/libs/image"
-	"github.com/kyverno/sdk/extensions/cel/libs/imagedata"
 	"github.com/kyverno/sdk/extensions/cel/libs/json"
 	"github.com/kyverno/sdk/extensions/cel/libs/math"
 	"github.com/kyverno/sdk/extensions/cel/libs/random"
@@ -114,7 +115,10 @@ func (c *compilerImpl) createBaseGpolEnv(libsctx libs.Context, namespace string)
 				imagedata.Lib(
 					imagedata.Context{ContextInterface: libsctx},
 					imagedata.Latest(),
-					nil,
+					// this policy doesn't have a way to specify registry credentials, only the ivpol does.
+					nil, // global credentials: the context provider fetches and caches with them
+					registryconfig.Global().NameOptions(),
+					registryconfig.Global().Transport(),
 				),
 				hash.Lib(
 					hash.Latest(),

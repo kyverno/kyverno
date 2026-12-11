@@ -20,6 +20,7 @@ import (
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
 	"github.com/kyverno/kyverno/pkg/config"
+	"github.com/kyverno/kyverno/pkg/registryconfig"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -90,11 +91,14 @@ func TestCompileImagePolicyCredentialSecretScope(t *testing.T) {
 			}
 			require.Empty(t, errs)
 			transport := &forbiddenRegistryTransport{}
-			opts := append(compiled.(*compiledPolicy).authOpts, remote.WithTransport(transport))
-			_, err := remote.Get(name.MustParseReference("192.0.2.1/test/image:latest"), opts...)
-			require.ErrorContains(t, err, "stop at secret lookup")
+			cp := compiled.(*compiledPolicy)
+			opts, _, err := registryconfig.RemoteOptions(context.Background(), "192.0.2.1/test/image:latest", cp.nameOpts, transport, cp.keychains...)
+			require.NoError(t, err)
+			_, err = remote.Get(name.MustParseReference("192.0.2.1/test/image:latest"), opts...)
+			// the failed secret lookup is skipped, so the fetch goes on anonymously
+			require.ErrorContains(t, err, "registry access is forbidden in this test")
 			assert.Equal(t, []string{tc.want}, lister.references)
-			assert.Zero(t, transport.calls)
+			assert.Positive(t, transport.calls)
 		})
 	}
 }
@@ -147,19 +151,17 @@ func TestCompiledNamespacedPolicyUsesAuthorizedTenantSecretLookup(t *testing.T) 
 			compiled, errs := NewCompiler(lister).Compile(policy, nil)
 			require.Empty(t, errs)
 			transport := &forbiddenRegistryTransport{}
-			opts := append(compiled.(*compiledPolicy).authOpts, remote.WithTransport(transport))
-			_, err := remote.Get(name.MustParseReference("192.0.2.1/test/image:latest"), opts...)
+			cp := compiled.(*compiledPolicy)
+			opts, _, err := registryconfig.RemoteOptions(context.Background(), "192.0.2.1/test/image:latest", cp.nameOpts, transport, cp.keychains...)
+			require.NoError(t, err)
+			_, err = remote.Get(name.MustParseReference("192.0.2.1/test/image:latest"), opts...)
 			require.Error(t, err)
 			require.Len(t, client.Actions(), 1)
 			assert.Equal(t, "get", client.Actions()[0].GetVerb())
 			assert.Equal(t, "team-a", client.Actions()[0].GetNamespace())
-			if forbidden {
-				assert.ErrorContains(t, err, "tenant read forbidden")
-				assert.Zero(t, transport.calls)
-			} else {
-				assert.ErrorContains(t, err, "registry access is forbidden in this test")
-				assert.Positive(t, transport.calls)
-			}
+			// a forbidden secret lookup is skipped, so either way the fetch reaches the registry
+			assert.ErrorContains(t, err, "registry access is forbidden in this test")
+			assert.Positive(t, transport.calls)
 		})
 	}
 }

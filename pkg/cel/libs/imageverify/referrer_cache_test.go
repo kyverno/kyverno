@@ -134,7 +134,7 @@ func (rt *referrerTest) admit(t *testing.T) (count ref.Val, payload func() ref.V
 	t.Helper()
 	imgCtx, err := imagedataloader.NewImageContext(nil, nil, nil)
 	require.NoError(t, err)
-	f := NewRuntimeForPolicy(context.Background(), rt.base, imgCtx, rt.ivCache, NewImageVerificationResults()).functions
+	f := NewRuntimeForPolicy(context.Background(), rt.base, imgCtx, rt.ivCache, NewImageVerificationResults(), nil, "").functions
 	count = f.verify_image_attestations_string_string_stringarray(f.NativeToValue(rt.image), f.NativeToValue("sbom"), f.NativeToValue(rt.attestors))
 	return count, func() ref.Val { return f.payload_string_string(f.NativeToValue(rt.image), f.NativeToValue("sbom")) }
 }
