@@ -23,7 +23,7 @@ func (h *gctxHandlers) Validate(ctx context.Context, logger logr.Logger, request
 		logger.Error(err, "failed to unmarshal global context entry from admission request")
 		return admissionutils.Response(request.UID, err)
 	}
-	warnings, err := validation.Validate(ctx, logger, gctx)
+	warnings, err := validation.Validate(ctx, logger, gctx, request.Resource.Version)
 	if err != nil {
 		logger.Error(err, "global context entry validation errors")
 	}

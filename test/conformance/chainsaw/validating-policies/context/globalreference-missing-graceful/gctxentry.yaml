@@ -8,4 +8,4 @@ spec:
     refreshInterval: 1h
   projections:
     - name: count
-      jmesPath: "items | length(@)" 
+      expression: "object.items.size()" 

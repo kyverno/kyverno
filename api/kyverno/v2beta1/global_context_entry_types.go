@@ -167,7 +167,7 @@ type ExternalAPICall struct {
 
 // Validate implements programmatic validation
 func (e *ExternalAPICall) Validate(path *field.Path) (errs field.ErrorList) {
-	if e.RefreshInterval.Duration == 0*time.Second {
+	if e.RefreshInterval == nil || e.RefreshInterval.Duration == 0*time.Second {
 		errs = append(errs, field.Required(path.Child("refreshIntervalSeconds"), "A Resource entry requires a refresh interval greater than 0 seconds"))
 	}
 	if (e.Service == nil && e.URLPath == "") || (e.Service != nil && e.URLPath != "") {
@@ -198,7 +198,9 @@ type GlobalContextEntryProjection struct {
 	// +kubebuilder:validation:Required
 	Name string `json:"name"`
 	// JMESPath is the JMESPath expression to extract the value from the cached resource.
-	// Mutually exclusive with Expression.
+	// Deprecated: jmesPath is deprecated since Kyverno 1.21 and is planned for removal in 1.22 from both kyverno.io/v2beta1
+	// and kyverno.io/v2; v2beta1 is the storage version, so the field cannot leave one version before the other.
+	// Use expression (CEL) instead. Mutually exclusive with Expression.
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:MinLength=1
 	JMESPath string `json:"jmesPath,omitempty"`

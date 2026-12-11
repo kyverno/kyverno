@@ -54,6 +54,13 @@ the single source of truth consumed by `pkg/controllers/webhook`, `cmd/kyverno/m
 `cmd/cleanup-controller/main.go`. The typed `Validate` methods in this package no longer contain
 the block themselves; they only run once the gate has already let a request through.
 
+## The `GlobalContextEntry` webhook warns on `v2beta1`/`v2` and denies on `v2alpha1`
+
+`pkg/webhooks/globalcontext` serves `v2alpha1`, `v2beta1`, and `v2` (rule in `cmd/kyverno/main.go`) with
+`failurePolicy: Ignore`. `pkg/validation/globalcontext.Validate` takes `request.Resource.Version`: validation
+errors deny only `v2alpha1`; for the stable-tier versions they are returned as `validation: ...` warnings next to
+the `jmesPath` deprecation warning, so the webhook never blocks a stable-version write.
+
 ## Two separate PolicyException admission handlers exist, on purpose
 
 `pkg/webhooks/exception` (legacy `kyverno.io` `PolicyException`) and `pkg/webhooks/celexception` (CEL

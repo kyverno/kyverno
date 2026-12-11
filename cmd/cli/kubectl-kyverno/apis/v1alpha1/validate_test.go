@@ -518,3 +518,17 @@ func TestRawExtensionToObject(t *testing.T) {
 		}
 	})
 }
+
+func TestGlobalContextEntryDeprecations(t *testing.T) {
+	entries := []GlobalContextEntryValue{
+		{Name: "a", FieldPath: "root", Projections: []GlobalContextProjection{{Name: "p", Path: "items"}, {Name: "q", Expression: "object.items"}}},
+		{Name: "b", Projections: []GlobalContextProjection{{Name: "r", Expression: "object"}}},
+	}
+	warnings := GlobalContextEntryDeprecations(entries)
+	if len(warnings) != 2 {
+		t.Fatalf("expected 2 warnings, got %v", warnings)
+	}
+	if !strings.Contains(warnings[0], "fieldPath is deprecated") || !strings.Contains(warnings[1], `projection "p": path is deprecated`) {
+		t.Fatalf("unexpected warnings %v", warnings)
+	}
+}

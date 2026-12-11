@@ -1,0 +1,17 @@
+---
+apiVersion: kyverno.io/v2
+kind: GlobalContextEntry
+metadata:
+  name: jmespath-deprecated-v2
+spec:
+  apiCall:
+    service:
+      url: https://svc.kyverno/example
+      caBundle: |-
+        -----BEGIN CERTIFICATE-----
+        -----REDACTED-----
+        -----END CERTIFICATE-----
+    refreshInterval: 1h
+  projections:
+    - name: count
+      jmesPath: items | length(@)

@@ -180,6 +180,15 @@ func TestExternalAPICallValidate(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "nil RefreshInterval",
+			apiCall: ExternalAPICall{
+				APICall: kyverno.APICall{
+					URLPath: "/api/v1/namespaces",
+				},
+			},
+			wantErr: true,
+		},
+		{
 			name: "both Service and URLPath",
 			apiCall: ExternalAPICall{
 				APICall: kyverno.APICall{
@@ -243,66 +252,27 @@ func TestGlobalContextEntryProjectionValidate(t *testing.T) {
 		wantErr    bool
 	}{
 		{
-			name: "valid projection",
-			projection: GlobalContextEntryProjection{
-				Name:     "example",
-				JMESPath: "metadata.name",
-			},
-			gctxName: "globalContext",
-			wantErr:  false,
+			name:       "valid projection",
+			projection: GlobalContextEntryProjection{Name: "example", Expression: "object.size()"},
+			gctxName:   "globalContext",
 		},
 		{
-			name: "missing name",
-			projection: GlobalContextEntryProjection{
-				JMESPath: "metadata.name",
-			},
-			gctxName: "globalContext",
-			wantErr:  true,
+			name:       "missing name",
+			projection: GlobalContextEntryProjection{Expression: "object.size()"},
+			gctxName:   "globalContext",
+			wantErr:    true,
 		},
 		{
-			name: "name same as global context entry name",
-			projection: GlobalContextEntryProjection{
-				Name:     "globalContext",
-				JMESPath: "metadata.name",
-			},
-			gctxName: "globalContext",
-			wantErr:  true,
+			name:       "name same as global context entry name",
+			projection: GlobalContextEntryProjection{Name: "globalContext", Expression: "object.size()"},
+			gctxName:   "globalContext",
+			wantErr:    true,
 		},
 		{
-			name: "neither JMESPath nor Expression",
-			projection: GlobalContextEntryProjection{
-				Name: "example",
-			},
-			gctxName: "globalContext",
-			wantErr:  true,
-		},
-		{
-			name: "invalid JMESPath",
-			projection: GlobalContextEntryProjection{
-				Name:     "example",
-				JMESPath: "invalid[",
-			},
-			gctxName: "globalContext",
-			wantErr:  true,
-		},
-		{
-			name: "valid Expression only",
-			projection: GlobalContextEntryProjection{
-				Name:       "example",
-				Expression: "object.size()",
-			},
-			gctxName: "globalContext",
-			wantErr:  false,
-		},
-		{
-			name: "both JMESPath and Expression",
-			projection: GlobalContextEntryProjection{
-				Name:       "example",
-				JMESPath:   "metadata.name",
-				Expression: "object.size()",
-			},
-			gctxName: "globalContext",
-			wantErr:  true,
+			name:       "missing expression",
+			projection: GlobalContextEntryProjection{Name: "example"},
+			gctxName:   "globalContext",
+			wantErr:    true,
 		},
 	}
 
@@ -316,83 +286,17 @@ func TestGlobalContextEntryProjectionValidate(t *testing.T) {
 	}
 }
 
-// TestGlobalContextEntryProjectionValidate_ErrorShape pins which field.Error each branch of
-// the jmesPath/expression exactly-one-of check reports, since wantErr alone can't
-// distinguish "both set" from "neither set" or tell an expression-only error from a
-// JMESPath-compile error.
-func TestGlobalContextEntryProjectionValidate_ErrorShape(t *testing.T) {
-	tests := []struct {
-		name         string
-		projection   GlobalContextEntryProjection
-		wantErrType  field.ErrorType
-		wantErrField string
-	}{
-		{
-			name: "neither set reports Required at the projection path",
-			projection: GlobalContextEntryProjection{
-				Name: "example",
-			},
-			wantErrType:  field.ErrorTypeRequired,
-			wantErrField: "projection",
-		},
-		{
-			name: "both set reports Forbidden at the expression field",
-			projection: GlobalContextEntryProjection{
-				Name:       "example",
-				JMESPath:   "metadata.name",
-				Expression: "object.size()",
-			},
-			wantErrType:  field.ErrorTypeForbidden,
-			wantErrField: "projection.expression",
-		},
-		{
-			name: "invalid JMESPath reports Invalid at the jmesPath field",
-			projection: GlobalContextEntryProjection{
-				Name:     "example",
-				JMESPath: "invalid[",
-			},
-			wantErrType:  field.ErrorTypeInvalid,
-			wantErrField: "projection.jmesPath",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			errs := tt.projection.Validate(field.NewPath("projection"), "globalContext")
-			var found *field.Error
-			for _, e := range errs {
-				if e.Type == tt.wantErrType && e.Field == tt.wantErrField {
-					found = e
-					break
-				}
-			}
-			if found == nil {
-				t.Fatalf("expected an error of type %v at field %q, got %v", tt.wantErrType, tt.wantErrField, errs)
-			}
-		})
-	}
-}
-
-// TestGlobalContextEntryProjectionValidate_EmptyJMESPathDoesNotCompile ensures an
-// explicitly empty JMESPath alongside a set Expression is treated as expression-only: the
-// JMESPath compiler is never invoked, so an empty string can't surface as an "invalid
-// JMESPath" error.
-//
-// This is defence in depth, not the user-facing contract. The CRD schema is stricter:
-// minLength rejects `jmesPath: ""`, and the XValidation rule counts an explicitly present
-// empty string, so the API server refuses this input before any webhook runs. Go cannot
-// tell an absent string from an empty one, so Validate stays lenient rather than reporting
-// a bogus "invalid JMESPath" for a field the user never set.
-func TestGlobalContextEntryProjectionValidate_EmptyJMESPathDoesNotCompile(t *testing.T) {
-	p := GlobalContextEntryProjection{
-		Name:       "example",
-		JMESPath:   "",
-		Expression: "object.size()",
-	}
+// TestGlobalContextEntryProjectionValidate_MissingExpressionShape pins the error type and
+// field path for a projection without an expression.
+func TestGlobalContextEntryProjectionValidate_MissingExpressionShape(t *testing.T) {
+	p := GlobalContextEntryProjection{Name: "example"}
 	errs := p.Validate(field.NewPath("projection"), "globalContext")
-	if len(errs) != 0 {
-		t.Errorf("expected no errors for expression-only projection with empty JMESPath, got %v", errs)
+	for _, e := range errs {
+		if e.Type == field.ErrorTypeRequired && e.Field == "projection.expression" {
+			return
+		}
 	}
+	t.Fatalf("expected a Required error at projection.expression, got %v", errs)
 }
 
 func generateRandomVersion() string {

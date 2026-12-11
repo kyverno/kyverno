@@ -138,8 +138,9 @@ spec:
                   type: object
                   x-kubernetes-preserve-unknown-fields: true
                 fieldPath:
-                  description: FieldPath is an optional JMESPath applied to decoded
-                    Data (or the resources list) to produce the root before projections.
+                  description: |-
+                    FieldPath is an optional JMESPath applied to decoded Data (or the resources list) to produce the root before projections.
+                    Deprecated: fieldPath is deprecated since Kyverno 1.21 and is planned for removal in 1.22. Shape the root in data, or use a projection expression (CEL).
                   type: string
                 name:
                   description: Name is the name of the GlobalContextEntry resource.
@@ -167,6 +168,7 @@ spec:
                       path:
                         description: |-
                           Path is a JMESPath expression evaluated against the root after FieldPath (if any) is applied.
+                          Deprecated: path is deprecated since Kyverno 1.21 and is planned for removal in 1.22. Use expression (CEL) instead.
                           Mutually exclusive with Expression.
                         type: string
                     required:
