@@ -152,8 +152,11 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 					Version: s.ParentResource.Version,
 					Kind:    s.ParentResource.Kind,
 				}
-				parts := strings.Split(s.Subresource.Name, "/")
-				subresource = parts[1]
+				_, name, err := common.ParseSubresourceName(s.Subresource.Name)
+				if err != nil {
+					return nil, fmt.Errorf("subresource %s: %w", subgvk, err)
+				}
+				subresource = name
 			}
 		}
 	}

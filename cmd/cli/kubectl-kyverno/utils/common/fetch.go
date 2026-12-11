@@ -27,6 +27,9 @@ import (
 
 var errOpenResourceFile = errors.New("open resource file")
 
+// loadResourcesConcurrent is the concurrent cluster loader, overridable in tests.
+var loadResourcesConcurrent = loader.LoadResourcesConcurrent
+
 type resourceTypeInfo struct {
 	gvkMap         map[schema.GroupVersionKind]bool
 	subresourceMap map[schema.GroupVersionKind]v1alpha1.Subresource
@@ -104,37 +107,9 @@ func (rf *ResourceFetcher) getFromCluster() ([]*unstructured.Unstructured, error
 	var err error
 	// fetch the resources from the cluster.
 	if rf.ResourceOptions.Concurrency > 1 {
-		log.Log.V(3).Info("Loading resources concurrently", "count", len(info.gvkMap))
-		// Convert gvkMaps to slice
-		gvks := make([]schema.GroupVersionKind, 0, len(info.gvkMap))
-		for gvk := range info.gvkMap {
-			gvks = append(gvks, gvk)
-		}
-		rf.ResourceOptions.ResourceTypes = gvks
-		resourceList, err := loader.LoadResourcesConcurrent(rf.Policies, rf.Client, rf.ResourceOptions, rf.ShowPerformance)
+		resourceMap, err = rf.loadResourcesConcurrently(info)
 		if err != nil {
 			return nil, err
-		}
-		for _, resource := range resourceList {
-			key := fmt.Sprintf("%s::%s::%s", resource.GroupVersionKind(), resource.GetNamespace(), resource.GetName())
-			resourceMap[key] = resource.DeepCopy()
-		}
-
-		if len(info.subresourceMap) > 0 {
-			var subResourceGvks []schema.GroupVersionKind
-			for subGvk := range info.subresourceMap {
-				subResourceGvks = append(subResourceGvks, subGvk)
-			}
-			rf.ResourceOptions.ResourceTypes = subResourceGvks
-			subResourceList, err := loader.LoadResourcesConcurrent(rf.Policies, rf.Client, rf.ResourceOptions, rf.ShowPerformance)
-			log.Log.V(3).Info("Loading sublist concurrently", "count", len(subResourceList))
-			if err != nil {
-				return nil, err
-			}
-			for _, resource := range subResourceList {
-				key := fmt.Sprintf("%s::%s::%s", resource.GroupVersionKind(), resource.GetNamespace(), resource.GetName())
-				resourceMap[key] = resource.DeepCopy()
-			}
 		}
 	} else {
 		start := time.Now()
@@ -172,6 +147,57 @@ func (rf *ResourceFetcher) getFromCluster() ([]*unstructured.Unstructured, error
 		}
 	}
 	return resources, nil
+}
+
+// loadResourcesConcurrently fetches the resources and subresources described by
+// info using the concurrent loader. Subresources with a malformed name are
+// skipped, matching the sequential listResources path. The loader is only
+// called for a resource type list that is non-empty.
+func (rf *ResourceFetcher) loadResourcesConcurrently(info *resourceTypeInfo) (map[string]*unstructured.Unstructured, error) {
+	resourceMap := make(map[string]*unstructured.Unstructured)
+	log.Log.V(3).Info("Loading resources concurrently", "count", len(info.gvkMap))
+	// Convert gvkMaps to slice
+	gvks := make([]schema.GroupVersionKind, 0, len(info.gvkMap))
+	for gvk := range info.gvkMap {
+		gvks = append(gvks, gvk)
+	}
+	// the loader rejects an empty resource type list, so skip it for
+	// subresource-only policies.
+	if len(gvks) > 0 {
+		rf.ResourceOptions.ResourceTypes = gvks
+		resourceList, err := loadResourcesConcurrent(rf.Policies, rf.Client, rf.ResourceOptions, rf.ShowPerformance)
+		if err != nil {
+			return nil, err
+		}
+		for _, resource := range resourceList {
+			key := fmt.Sprintf("%s::%s::%s", resource.GroupVersionKind(), resource.GetNamespace(), resource.GetName())
+			resourceMap[key] = resource.DeepCopy()
+		}
+	}
+
+	var subResourceGvks []schema.GroupVersionKind
+	for subGvk, subresource := range info.subresourceMap {
+		if _, _, err := ParseSubresourceName(subresource.Subresource.Name); err != nil {
+			log.Log.V(3).Info("skipping subresource", "gvk", subGvk, "error", err)
+			continue
+		}
+		subResourceGvks = append(subResourceGvks, subGvk)
+	}
+	// the loader rejects an empty resource type list, so only call it when
+	// at least one valid subresource remains.
+	if len(subResourceGvks) > 0 {
+		rf.ResourceOptions.ResourceTypes = subResourceGvks
+		subResourceList, err := loadResourcesConcurrent(rf.Policies, rf.Client, rf.ResourceOptions, rf.ShowPerformance)
+		log.Log.V(3).Info("Loading sublist concurrently", "count", len(subResourceList))
+		if err != nil {
+			return nil, err
+		}
+		for _, resource := range subResourceList {
+			key := fmt.Sprintf("%s::%s::%s", resource.GroupVersionKind(), resource.GetNamespace(), resource.GetName())
+			resourceMap[key] = resource.DeepCopy()
+		}
+	}
+	return resourceMap, nil
 }
 
 func (rf *ResourceFetcher) extractResourcesFromPolicies(info *resourceTypeInfo) {
@@ -288,6 +314,11 @@ func (rf *ResourceFetcher) listResources(
 
 	// list subresources
 	for subGVK, subresource := range info.subresourceMap {
+		_, subresourceName, err := ParseSubresourceName(subresource.Subresource.Name)
+		if err != nil {
+			log.Log.V(3).Info("skipping subresource", "gvk", subGVK, "error", err)
+			continue
+		}
 		parentGV := schema.GroupVersion{
 			Group:   subresource.ParentResource.Group,
 			Version: subresource.ParentResource.Version,
@@ -305,7 +336,6 @@ func (rf *ResourceFetcher) listResources(
 		}
 
 		for _, parent := range resourceList.Items {
-			subresourceName := strings.Split(subresource.Subresource.Name, "/")[1]
 			resource, err := rf.Client.GetResource(
 				context.TODO(),
 				parentGV.String(),
