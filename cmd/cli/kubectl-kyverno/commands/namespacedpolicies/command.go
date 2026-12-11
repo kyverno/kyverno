@@ -7,6 +7,7 @@ import (
 	"sort"
 	"time"
 
+	celpolicies "github.com/kyverno/kyverno/pkg/cel/policies"
 	"github.com/kyverno/kyverno/pkg/config"
 	"github.com/spf13/cobra"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -154,13 +155,24 @@ func countKind(ctx context.Context, apiServerClient apiextensionsclientset.Inter
 	}
 	names := make([]string, 0, len(list.Items))
 	for i := range list.Items {
+		if !ownedByKyverno(&list.Items[i]) {
+			continue
+		}
 		names = append(names, list.Items[i].GetNamespace()+"/"+list.Items[i].GetName())
 	}
+	count := len(names)
 	sort.Strings(names)
 	if len(names) > maxNamesPerKind {
 		names = names[:maxNamesPerKind]
 	}
-	return kindResult{Kind: kind, Count: len(list.Items), Names: names}, nil
+	return kindResult{Kind: kind, Count: count, Names: names}, nil
+}
+
+// ownedByKyverno reports whether Kyverno enforces the policy. Policies whose spec.evaluation.mode
+// belongs to another controller, such as Kyverno Authz, are not affected by the toggle and are not counted.
+func ownedByKyverno(obj *unstructured.Unstructured) bool {
+	mode, _, _ := unstructured.NestedString(obj.Object, "spec", "evaluation", "mode")
+	return celpolicies.IsKyvernoEvaluationMode(mode)
 }
 
 func printResults(out io.Writer, results []kindResult, total int) {
