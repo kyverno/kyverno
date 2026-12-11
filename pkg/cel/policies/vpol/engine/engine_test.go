@@ -1625,3 +1625,120 @@ func TestHandle_SharedActivationBuilder_Failure(t *testing.T) {
 	assert.ElementsMatch(t, []string{"matching-1", "matching-2"}, evaluated)
 	assert.Equal(t, 1, requestMapInvocations, "injected failing request-map function must run exactly once across matching policies")
 }
+
+func TestHandle_NegativeObjectSelectorOnCreate(t *testing.T) {
+	cases := []struct {
+		name        string
+		policyName  string
+		requirement metav1.LabelSelectorRequirement
+		objName     string
+		rawObj      []byte
+		wantRules   int
+	}{
+		{
+			name:       "resource with skip=true is excluded on CREATE",
+			policyName: "deny-opted-in",
+			requirement: metav1.LabelSelectorRequirement{
+				Key:      "skip",
+				Operator: metav1.LabelSelectorOpNotIn,
+				Values:   []string{"true"},
+			},
+			objName:   "opted-out",
+			rawObj:    []byte(`{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"opted-out","namespace":"default","labels":{"skip":"true"}}}`),
+			wantRules: 0,
+		},
+		{
+			name:       "resource without skip label is matched and evaluated on CREATE",
+			policyName: "deny-opted-in",
+			requirement: metav1.LabelSelectorRequirement{
+				Key:      "skip",
+				Operator: metav1.LabelSelectorOpNotIn,
+				Values:   []string{"true"},
+			},
+			objName:   "selected",
+			rawObj:    []byte(`{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"selected","namespace":"default"}}`),
+			wantRules: 1,
+		},
+		{
+			name:       "resource with skip=true is excluded with DoesNotExist on CREATE",
+			policyName: "deny-opted-in-dne",
+			requirement: metav1.LabelSelectorRequirement{
+				Key:      "skip",
+				Operator: metav1.LabelSelectorOpDoesNotExist,
+			},
+			objName:   "opted-out",
+			rawObj:    []byte(`{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"opted-out","namespace":"default","labels":{"skip":"true"}}}`),
+			wantRules: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := &policiesv1beta1.ValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: tc.policyName,
+				},
+				Spec: policiesv1beta1.ValidatingPolicySpec{
+					MatchConstraints: &admissionregistrationv1.MatchResources{
+						ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{
+							{
+								RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+									Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+									Rule: admissionregistrationv1.Rule{
+										APIGroups:   []string{""},
+										APIVersions: []string{"v1"},
+										Resources:   []string{"configmaps"},
+									},
+								},
+							},
+						},
+						ObjectSelector: &metav1.LabelSelector{
+							MatchExpressions: []metav1.LabelSelectorRequirement{tc.requirement},
+						},
+					},
+					Validations: []admissionregistrationv1.Validation{
+						{
+							Expression: "false",
+							Message:    "should never be evaluated for skip=true",
+						},
+					},
+				},
+			}
+
+			provider, err := NewProvider(
+				compiler.NewCompiler(),
+				[]policiesv1beta1.ValidatingPolicyLike{policy},
+				nil,
+				celengine.ExceptionScopeAll,
+			)
+			require.NoError(t, err)
+
+			eng := NewEngine(
+				provider,
+				func(string) *corev1.Namespace { return nil },
+				matching.NewMatcher(),
+			)
+
+			req := EngineRequest{
+				Request: admissionv1.AdmissionRequest{
+					Kind:      metav1.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"},
+					Resource:  metav1.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"},
+					Namespace: "default",
+					Name:      tc.objName,
+					Operation: admissionv1.Create,
+					Object: runtime.RawExtension{
+						Raw: tc.rawObj,
+					},
+				},
+			}
+
+			resp, err := eng.Handle(context.Background(), req, nil)
+			require.NoError(t, err)
+			require.Len(t, resp.Policies, 1)
+			require.Len(t, resp.Policies[0].Rules, tc.wantRules)
+			if tc.wantRules > 0 {
+				assert.Equal(t, engineapi.RuleStatusFail, resp.Policies[0].Rules[0].Status())
+			}
+		})
+	}
+}
