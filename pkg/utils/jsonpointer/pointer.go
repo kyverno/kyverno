@@ -230,7 +230,12 @@ func (p Pointer) AppendPath(s string) Pointer {
 }
 
 // SkipN will return a new Pointer where the first N element are stripped.
+// A negative N is treated as 0, i.e., no elements are stripped.
 func (p Pointer) SkipN(n int) Pointer {
+	if n < 0 {
+		n = 0
+	}
+
 	if n > len(p)-1 {
 		return []string{}
 	}
@@ -239,6 +244,7 @@ func (p Pointer) SkipN(n int) Pointer {
 }
 
 // SkipPast will return a new Pointer where every element upto and including the specified string has been stripped off.
+// If the specified string is not present in the pointer, the full pointer is returned.
 func (p Pointer) SkipPast(s string) Pointer {
 	return p[slices.Index(p, s)+1:]
 }
