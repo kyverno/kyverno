@@ -9,6 +9,14 @@
 
 <!-- /coderabbit-ai-generated:v1 -->
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:a03fbf776a74d90fa353f511ad15768a9d824bbc453c34403baa8d890fc92d4d -->
+
+- fix(admissionpolicy): honor `--forceFailurePolicyIgnore` in generated validating and mutating admission policies, so CEL evaluation errors are ignored even when the source policy specifies `Fail` (#18773)
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 ### Note
 
 - Changed `--exceptionNamespace` so that leaving it unset now accepts no `PolicyException` resources, instead of behaving like `*`. Set it to a concrete namespace to keep exceptions working; `*` also works, but under `*` a namespaced policy only accepts exceptions filed in its own namespace, not from an arbitrary shared namespace.
