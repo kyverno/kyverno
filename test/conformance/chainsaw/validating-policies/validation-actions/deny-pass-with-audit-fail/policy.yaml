@@ -1,0 +1,51 @@
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: blocked-state-audit-env
+spec:
+  validationActions:
+    - Audit
+  failurePolicy: Fail
+  evaluation:
+    background:
+      enabled: false
+  matchConstraints:
+    objectSelector:
+      matchLabels:
+        blocked-state-test: "true"
+    resourceRules:
+    - apiGroups:   [""]
+      apiVersions: [v1]
+      operations:  [CREATE, UPDATE]
+      resources:   [configmaps]
+  validations:
+    - expression: >-
+        has(object.metadata.labels) && 'env' in object.metadata.labels && object.metadata.labels['env'] == 'prod'
+      message: >-
+        ConfigMap labels must be env=prod
+---
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: blocked-state-deny-team
+spec:
+  validationActions:
+    - Deny
+  failurePolicy: Fail
+  evaluation:
+    background:
+      enabled: false
+  matchConstraints:
+    objectSelector:
+      matchLabels:
+        blocked-state-test: "true"
+    resourceRules:
+    - apiGroups:   [""]
+      apiVersions: [v1]
+      operations:  [CREATE, UPDATE]
+      resources:   [configmaps]
+  validations:
+    - expression: >-
+        has(object.metadata.labels) && 'team' in object.metadata.labels && object.metadata.labels['team'] != ''
+      message: >-
+        ConfigMap must have a team label

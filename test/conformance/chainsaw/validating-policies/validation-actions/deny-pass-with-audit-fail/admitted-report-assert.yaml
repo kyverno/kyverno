@@ -1,0 +1,26 @@
+apiVersion: wgpolicyk8s.io/v1alpha2
+kind: PolicyReport
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kyverno
+  ownerReferences:
+  - apiVersion: v1
+    kind: ConfigMap
+    name: blocked-state-admitted
+scope:
+  apiVersion: v1
+  kind: ConfigMap
+  name: blocked-state-admitted
+(results[?policy == 'blocked-state-audit-env']):
+- message: ConfigMap labels must be env=prod
+  result: fail
+  source: KyvernoValidatingPolicy
+(results[?policy == 'blocked-state-deny-team']):
+- result: pass
+  source: KyvernoValidatingPolicy
+summary:
+  error: 0
+  fail: 1
+  pass: 1
+  skip: 0
+  warn: 0

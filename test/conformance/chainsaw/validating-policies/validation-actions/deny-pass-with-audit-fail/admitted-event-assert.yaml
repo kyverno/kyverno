@@ -1,0 +1,25 @@
+apiVersion: v1
+kind: Event
+metadata:
+  namespace: default
+involvedObject:
+  apiVersion: policies.kyverno.io/v1beta1
+  kind: ValidatingPolicy
+  name: blocked-state-audit-env
+related:
+  kind: ConfigMap
+  name: blocked-state-admitted
+reason: PolicyViolation
+action: Resource Passed
+reportingComponent: kyverno-admission
+type: Warning
+---
+apiVersion: v1
+kind: Event
+involvedObject:
+  kind: ConfigMap
+  name: blocked-state-admitted
+reason: PolicyViolation
+action: Resource Passed
+reportingComponent: kyverno-admission
+type: Warning
