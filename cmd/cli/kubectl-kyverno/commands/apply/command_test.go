@@ -2951,6 +2951,8 @@ spec:
     expression: "[]"
   - name: ephemeralContainers
     expression: "[]"
+  - name: imageVolumes
+    expression: "[]"
   attestors:
   - name: unused
     cosign:

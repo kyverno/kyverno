@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -312,7 +313,7 @@ func (rf *ResourceFetcher) addWildcardResources(rules []admissionregistrationv1.
 			for _, version := range rule.APIVersions {
 				for _, resource := range rule.Resources {
 					parent, subresource, _ := strings.Cut(resource, "/")
-					if group != "*" && version != "*" && parent != "*" {
+					if !wildcard.ContainsWildcard(group) && !wildcard.ContainsWildcard(version) && !wildcard.ContainsWildcard(parent) {
 						exact = append(exact, admissionregistrationv1.NamedRuleWithOperations{
 							RuleWithOperations: admissionregistrationv1.RuleWithOperations{
 								Rule: admissionregistrationv1.Rule{APIGroups: []string{group}, APIVersions: []string{version}, Resources: []string{resource}},
@@ -374,8 +375,14 @@ func (rf *ResourceFetcher) addDiscoveredResource(group, version, kind, subresour
 		}
 
 		if parent.SubResource == "" {
+			if len(child.Verbs) > 0 && !slices.Contains(child.Verbs, "list") {
+				continue
+			}
 			info.gvkMap[parent.GroupVersionKind()] = true
 		} else {
+			if !isObjectSubresource(parent.SubResource, child) {
+				continue
+			}
 			subGVK := schema.GroupVersionKind{
 				Group:   child.Group,
 				Version: child.Version,
@@ -405,6 +412,24 @@ func (rf *ResourceFetcher) addDiscoveredResource(group, version, kind, subresour
 		}
 	}
 	return nil
+}
+
+var nonObjectSubresources = map[string]bool{
+	"attach":      true,
+	"exec":        true,
+	"log":         true,
+	"portforward": true,
+	"proxy":       true,
+}
+
+func isObjectSubresource(subresource string, apiResource metav1.APIResource) bool {
+	if nonObjectSubresources[subresource] || strings.HasSuffix(apiResource.Kind, "Options") {
+		return false
+	}
+	if len(apiResource.Verbs) > 0 && !slices.Contains(apiResource.Verbs, "get") {
+		return false
+	}
+	return true
 }
 
 // listResources fetches matched resources sequentially, preserving API groups and subresource identities.

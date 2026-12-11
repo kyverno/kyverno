@@ -3,6 +3,8 @@ package loader
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -218,4 +220,65 @@ func TestWorkerPool_ResultChannelClosing(t *testing.T) {
 	// Verify result channel is closed after processing
 	_, ok := <-wp.GetResults()
 	assert.False(t, ok, "Result channel should be closed after Close()")
+}
+
+func TestWorkerPool_BackpressureLosslessSubmission(t *testing.T) {
+	logger := logrus.New()
+	wp := NewWorkerPool(WorkerPoolConfig{
+		Workers:   2,
+		QueueSize: 4,
+		Logger:    logger,
+	})
+
+	const totalTasks = 14
+	gvr := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}
+	gvk := schema.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"}
+
+	obj := &unstructured.Unstructured{}
+	obj.SetName("test-object")
+	obj.SetNamespace("default")
+	obj.SetKind("ConfigMap")
+	obj.SetAPIVersion("v1")
+
+	client := createFakeClient(obj)
+	client.PrependReactor("list", "configmaps", func(action kubeTesting.Action) (bool, runtime.Object, error) {
+		time.Sleep(10 * time.Millisecond)
+		return false, nil, nil
+	})
+	resourceClient := client.Resource(gvr).Namespace("default")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer wp.Close(cancel)
+
+	var submitWG sync.WaitGroup
+	submitWG.Add(1)
+	go func() {
+		defer submitWG.Done()
+		for i := 0; i < totalTasks; i++ {
+			wp.SubmitTask(ctx, LoadTask{
+				ID:          fmt.Sprintf("task-%d", i),
+				GVK:         gvk,
+				GVR:         gvr,
+				Namespace:   "default",
+				ListOptions: v1.ListOptions{Limit: 100},
+				Client:      resourceClient,
+			})
+		}
+	}()
+
+	seen := make(map[string]bool, totalTasks)
+	deadline := time.After(5 * time.Second)
+	for i := 0; i < totalTasks; i++ {
+		select {
+		case result := <-wp.GetResults():
+			assert.NoError(t, result.Error)
+			assert.Len(t, result.Resources, 1)
+			seen[result.TaskID] = true
+		case <-deadline:
+			t.Fatalf("timed out waiting for all %d results; received %d", totalTasks, len(seen))
+		}
+	}
+
+	submitWG.Wait()
+	assert.Len(t, seen, totalTasks)
 }

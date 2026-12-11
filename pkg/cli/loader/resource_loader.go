@@ -164,24 +164,42 @@ func (cl *ClusterLoader) executeTasks(ctx context.Context, tasks []LoadTask) ([]
 		return nil, nil
 	}
 
-	for _, task := range tasks {
-		cl.workerPool.SubmitTask(ctx, task)
-	}
+	submitCtx, cancelSubmit := context.WithCancel(ctx)
+	var submitWG sync.WaitGroup
+	submitWG.Add(1)
+	go func() {
+		defer submitWG.Done()
+		for _, task := range tasks {
+			if submitCtx.Err() != nil {
+				return
+			}
+			cl.workerPool.SubmitTask(submitCtx, task)
+		}
+	}()
+	defer func() {
+		cancelSubmit()
+		submitWG.Wait()
+	}()
 
-	var results []LoadTaskResult
+	results := make([]LoadTaskResult, 0, len(tasks))
 	expectedResults := len(tasks)
+	timer := time.NewTimer(cl.resourceOptions.Timeout)
+	defer timer.Stop()
 
 	for i := 0; i < expectedResults; i++ {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case result := <-cl.workerPool.GetResults():
+		case result, ok := <-cl.workerPool.GetResults():
+			if !ok {
+				return results, nil
+			}
 			results = append(results, result)
-		case <-time.After(cl.resourceOptions.Timeout):
+		case <-timer.C:
 			if !cl.resourceOptions.ContinueOnError {
 				return nil, fmt.Errorf("timeout waiting for task results")
 			}
-			break
+			return results, nil
 		}
 	}
 
