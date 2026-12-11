@@ -127,20 +127,34 @@ func (v *Verifier) candidateStore(ctx context.Context, image *imagedataloader.Im
 
 // buildCheckOptsWithBundleDetection builds CheckOpts and loads any cosign v3 bundle
 // referrers attached to the image, so verification can reuse the same bounded read
-// instead of asking cosign to enumerate referrers again.
-func (v *Verifier) buildCheckOptsWithBundleDetection(ctx context.Context, attestor *policiesv1beta1.Cosign, image *imagedataloader.ImageData) (*cosign.CheckOpts, []*sgbundle.Bundle, *v1.Hash, error) {
-	cOpts, err := checkOptions(ctx, attestor, image.RemoteOpts(), image.NameOpts(), v.secretLister)
+// instead of asking cosign to enumerate referrers again. fetchErr is the first
+// registry error met while reading the referrers, see loadBundles.
+func (v *Verifier) buildCheckOptsWithBundleDetection(ctx context.Context, attestor *policiesv1beta1.Cosign, image *imagedataloader.ImageData) (cOpts *cosign.CheckOpts, bundles []*sgbundle.Bundle, hash *v1.Hash, fetchErr error, err error) {
+	cOpts, err = checkOptions(ctx, attestor, image.RemoteOpts(), image.NameOpts(), v.secretLister)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 
-	bundles, hash := v.loadBundles(image.NameRef(), cOpts.RegistryClientOpts)
+	bundles, hash, fetchErr = v.loadBundles(image.NameRef(), cOpts.RegistryClientOpts)
 	cOpts.NewBundleFormat = len(bundles) > 0
 	if cOpts.NewBundleFormat && shouldUseSignedTimestamps(cOpts.IgnoreTlog, cOpts.UseSignedTimestamps, cOpts.TrustedMaterial) {
 		cOpts.UseSignedTimestamps = true
 	}
 
-	return cOpts, bundles, hash, nil
+	return cOpts, bundles, hash, fetchErr, nil
+}
+
+// withBundleFetchErr adds the registry error that kept the bundle referrers from
+// being read to a failed verification. Without it the failure reads like a
+// verdict on the image ("no signatures found"), although the signature may sit
+// in the referrer that could not be fetched. Both errors stay in the chain, so
+// callers can still tell a registry failure apart (errors.As on the transport
+// error), for example to keep it out of the negative verification cache.
+func withBundleFetchErr(err, fetchErr error) error {
+	if err == nil || fetchErr == nil {
+		return err
+	}
+	return fmt.Errorf("%w (sigstore bundle referrers could not be read: %w)", err, fetchErr)
 }
 
 // bundleLayerMediaTypePrefix identifies the layer of a cosign v3 sigstore bundle referrer.
@@ -153,19 +167,24 @@ const bundleLayerMediaTypePrefix = "application/vnd.dev.sigstore.bundle"
 // asking cosign to fetch them again. A referrer that cannot be read or parsed
 // within the limit is skipped, not fatal, matching cosign's own GetBundles,
 // which continues past any referrer it cannot turn into a bundle.
-func (v *Verifier) loadBundles(ref name.Reference, registryClientOpts []ociremote.Option) ([]*sgbundle.Bundle, *v1.Hash) {
+//
+// Skipping keeps verification going, but the bundles returned may then be
+// incomplete, so the first registry error met (resolving the digest, listing
+// the referrers or fetching a referrer manifest) is returned as fetchErr for the
+// caller to report if verification fails.
+func (v *Verifier) loadBundles(ref name.Reference, registryClientOpts []ociremote.Option) (bundles []*sgbundle.Bundle, hash *v1.Hash, fetchErr error) {
 	digest, err := ociremote.ResolveDigest(ref, registryClientOpts...)
 	if err != nil {
-		return nil, nil
+		return nil, nil, err
 	}
-	hash, err := v1.NewHash(digest.Identifier())
+	h, err := v1.NewHash(digest.Identifier())
 	if err != nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	index, err := ociremote.Referrers(digest, "", registryClientOpts...)
 	if err != nil {
-		return nil, nil
+		return nil, nil, err
 	}
 
 	bundleRepo := digest.Repository
@@ -173,7 +192,6 @@ func (v *Verifier) loadBundles(ref name.Reference, registryClientOpts []ociremot
 		bundleRepo = targetRepo
 	}
 
-	var bundles []*sgbundle.Bundle
 	for _, result := range index.Manifests {
 		st, err := name.ParseReference(fmt.Sprintf("%s@%s", bundleRepo, result.Digest.String()))
 		if err != nil {
@@ -185,11 +203,17 @@ func (v *Verifier) loadBundles(ref name.Reference, registryClientOpts []ociremot
 		img, err := ociremote.SignedImage(st, registryClientOpts...)
 		if err != nil {
 			v.log.V(2).Info("skipping referrer: cannot fetch referrer manifest", "digest", result.Digest.String(), "err", err.Error())
+			if fetchErr == nil {
+				fetchErr = err
+			}
 			continue
 		}
 		manifest, err := img.Manifest()
 		if err != nil {
 			v.log.V(2).Info("skipping referrer: cannot read referrer manifest", "digest", result.Digest.String(), "err", err.Error())
+			if fetchErr == nil {
+				fetchErr = err
+			}
 			continue
 		}
 		if len(manifest.Layers) != 1 {
@@ -218,7 +242,7 @@ func (v *Verifier) loadBundles(ref name.Reference, registryClientOpts []ociremot
 		bundles = append(bundles, bundle)
 	}
 
-	return bundles, &hash
+	return bundles, &h, fetchErr
 }
 
 // parseBundleLayer applies cosign ociremote.Bundle's acceptance predicate to a
@@ -333,7 +357,7 @@ func shouldUseSignedTimestamps(ignoreTlog, useSignedTimestamps bool, trustedMate
 	return ignoreTlog && !useSignedTimestamps && trustedMaterial != nil
 }
 
-func (v *Verifier) VerifyImageSignature(ctx context.Context, image *imagedataloader.ImageData, attestor *policiesv1beta1.Attestor) error {
+func (v *Verifier) VerifyImageSignature(ctx context.Context, image *imagedataloader.ImageData, attestor *policiesv1beta1.Attestor) (verifyErr error) {
 	if attestor.Cosign == nil {
 		return fmt.Errorf("cosign verifier only supports cosign attestor")
 	}
@@ -341,7 +365,8 @@ func (v *Verifier) VerifyImageSignature(ctx context.Context, image *imagedataloa
 	logger := v.log.WithValues("image", image.Image, "digest", image.Digest, "attestor", attestor.Name)
 	logger.V(2).Info("verifying cosign image signature", "image", image.Image)
 
-	cOpts, bundles, hash, err := v.buildCheckOptsWithBundleDetection(ctx, attestor.Cosign, image)
+	cOpts, bundles, hash, fetchErr, err := v.buildCheckOptsWithBundleDetection(ctx, attestor.Cosign, image)
+	defer func() { verifyErr = withBundleFetchErr(verifyErr, fetchErr) }()
 	if err != nil {
 		err := errors.Wrapf(err, "failed to build cosign verification opts")
 		logger.Error(err, "image verification failed")
@@ -400,7 +425,7 @@ func (v *Verifier) VerifyImageSignature(ctx context.Context, image *imagedataloa
 	return nil
 }
 
-func (v *Verifier) VerifyAttestationSignature(ctx context.Context, image *imagedataloader.ImageData, attestation *policiesv1beta1.Attestation, attestor *policiesv1beta1.Attestor) error {
+func (v *Verifier) VerifyAttestationSignature(ctx context.Context, image *imagedataloader.ImageData, attestation *policiesv1beta1.Attestation, attestor *policiesv1beta1.Attestor) (verifyErr error) {
 	if attestation.InToto == nil {
 		return fmt.Errorf("cosgin verifier only supports intoto referrers as attestations")
 	}
@@ -411,7 +436,8 @@ func (v *Verifier) VerifyAttestationSignature(ctx context.Context, image *imaged
 	logger := v.log.WithValues("image", image.Image, "digest", image.Digest, "attestation", attestation.Name, "attestor", attestor.Name)
 	logger.V(2).Info("verifying cosign attestation signature", "image", image.Image)
 
-	cOpts, bundles, hash, err := v.buildCheckOptsWithBundleDetection(ctx, attestor.Cosign, image)
+	cOpts, bundles, hash, fetchErr, err := v.buildCheckOptsWithBundleDetection(ctx, attestor.Cosign, image)
+	defer func() { verifyErr = withBundleFetchErr(verifyErr, fetchErr) }()
 	if err != nil {
 		err := errors.Wrapf(err, "failed to build cosign verification opts")
 		logger.Error(err, "image verification failed")

@@ -1,0 +1,86 @@
+package cosign
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"testing"
+
+	"github.com/go-logr/logr"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
+	"github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	"github.com/kyverno/kyverno/test/integration/framework/imagetest"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// requireReferrersUnavailable checks that a verification that failed while the
+// referrers API was down says so, and keeps the registry status in the error chain.
+func requireReferrersUnavailable(t *testing.T, err error) {
+	t.Helper()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "sigstore bundle referrers could not be read")
+	var terr *transport.Error
+	require.True(t, errors.As(err, &terr), "the registry error must stay in the chain, got: %v", err)
+	assert.Equal(t, http.StatusServiceUnavailable, terr.StatusCode)
+}
+
+// Test_V3Bundle_ReferrersUnavailable_ReportsFetchError covers a registry whose
+// referrers API fails while the image is verified. The bundle cannot be read, so
+// verification fails, but the error must name the registry failure and not only
+// "no signatures found", which reads like a verdict on a correctly signed image.
+func Test_V3Bundle_ReferrersUnavailable_ReportsFetchError(t *testing.T) {
+	reg := imagetest.NewRegistry(t)
+	subject := pushSubject(t, reg.Repo, "subject")
+	img := fetchTestImage(t, reg.Repo.Tag("subject").String())
+
+	bundleJSON, pubPEM := signV3Bundle(t, subject.Digest.Hex, "https://example.com/predicate")
+	pushReferrer(t, reg.Repo, subject, bundleJSON, testBundleMediaType, testBundleMediaType)
+
+	v := NewVerifier(nil, logr.Discard())
+	attestor := &v1beta1.Attestor{Name: "test", Cosign: keyAttestorFor(pubPEM)}
+
+	reg.FailReferrers.Store(true)
+	requireReferrersUnavailable(t, v.VerifyImageSignature(context.TODO(), img, attestor))
+
+	reg.FailReferrers.Store(false)
+	require.NoError(t, v.VerifyImageSignature(context.TODO(), img, attestor), "the image verifies once the registry recovers")
+}
+
+// Test_V3Bundle_ReferrersUnavailable_AttestationReportsFetchError is the same
+// case on the attestation path, which reads the referrers the same way.
+func Test_V3Bundle_ReferrersUnavailable_AttestationReportsFetchError(t *testing.T) {
+	reg := imagetest.NewRegistry(t)
+	subject := pushSubject(t, reg.Repo, "subject")
+	img := fetchTestImage(t, reg.Repo.Tag("subject").String())
+
+	predicateType := "https://example.com/predicate"
+	bundleJSON, pubPEM := signV3Bundle(t, subject.Digest.Hex, predicateType)
+	pushReferrer(t, reg.Repo, subject, bundleJSON, testBundleMediaType, testBundleMediaType)
+
+	v := NewVerifier(nil, logr.Discard())
+	attestor := &v1beta1.Attestor{Name: "test", Cosign: keyAttestorFor(pubPEM)}
+	attestation := &v1beta1.Attestation{Name: "test", InToto: &v1beta1.InToto{Type: predicateType}}
+
+	reg.FailReferrers.Store(true)
+	requireReferrersUnavailable(t, v.VerifyAttestationSignature(context.TODO(), img, attestation, attestor))
+
+	reg.FailReferrers.Store(false)
+	require.NoError(t, v.VerifyAttestationSignature(context.TODO(), img, attestation, attestor), "the attestation verifies once the registry recovers")
+}
+
+// Test_UnsignedImage_ReportsNoFetchError keeps the deterministic case
+// deterministic: an image with no signatures and a healthy registry fails
+// without any fetch error attached.
+func Test_UnsignedImage_ReportsNoFetchError(t *testing.T) {
+	reg := imagetest.NewRegistry(t)
+	pushSubject(t, reg.Repo, "subject")
+	img := fetchTestImage(t, reg.Repo.Tag("subject").String())
+
+	v := NewVerifier(nil, logr.Discard())
+	attestor := &v1beta1.Attestor{Name: "test", Cosign: keyAttestorFor(otherPublicKey(t))}
+
+	err := v.VerifyImageSignature(context.TODO(), img, attestor)
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "could not be read")
+}

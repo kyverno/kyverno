@@ -199,7 +199,7 @@ func Test_V2SignedImage_WithOversizedBundleReferrer_IsAdmitted(t *testing.T) {
 	v := NewVerifier(nil, logr.Discard())
 	attestor := &v1beta1.Attestor{Name: "test", Cosign: keyAttestorFor(pubPEM)}
 
-	cOpts, bundles, _, err := v.buildCheckOptsWithBundleDetection(context.TODO(), attestor.Cosign, img)
+	cOpts, bundles, _, _, err := v.buildCheckOptsWithBundleDetection(context.TODO(), attestor.Cosign, img)
 	require.NoError(t, err)
 	assert.False(t, cOpts.NewBundleFormat)
 	assert.Empty(t, bundles)
