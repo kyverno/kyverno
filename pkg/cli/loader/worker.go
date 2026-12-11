@@ -17,7 +17,13 @@ type WorkerPool struct {
 	taskQueue  chan LoadTask
 	resultChan chan LoadTaskResult
 	wg         sync.WaitGroup
+	submitWg   sync.WaitGroup
+	mu         sync.RWMutex
+	closed     bool
+	closeOnce  sync.Once
 	logger     *logrus.Logger
+	ctx        context.Context
+	cancel     context.CancelFunc
 }
 
 type WorkerPoolConfig struct {
@@ -44,16 +50,19 @@ type LoadTaskResult struct {
 }
 
 func NewWorkerPool(config WorkerPoolConfig) *WorkerPool {
+	ctx, cancel := context.WithCancel(context.Background())
 	wp := &WorkerPool{
 		workers:    config.Workers,
 		taskQueue:  make(chan LoadTask, config.QueueSize),
 		resultChan: make(chan LoadTaskResult, config.QueueSize),
 		logger:     config.Logger,
+		ctx:        ctx,
+		cancel:     cancel,
 	}
 
 	for i := 0; i < config.Workers; i++ {
 		wp.wg.Add(1)
-		go wp.worker(context.Background(), i)
+		go wp.worker(wp.ctx, i)
 	}
 
 	return wp
@@ -78,6 +87,12 @@ func (wp *WorkerPool) worker(ctx context.Context, id int) {
 			select {
 			case wp.resultChan <- result:
 			case <-ctx.Done():
+				// Best-effort non-blocking send so canceled tasks deterministically
+				// deliver results when the channel has capacity, without blocking Close().
+				select {
+				case wp.resultChan <- result:
+				default:
+				}
 				return
 			}
 		}
@@ -123,17 +138,51 @@ func (wp *WorkerPool) processTask(ctx context.Context, task LoadTask) LoadTaskRe
 }
 
 func (wp *WorkerPool) SubmitTask(ctx context.Context, task LoadTask) {
+	wp.mu.RLock()
+	if wp.closed {
+		wp.mu.RUnlock()
+		wp.logger.Debug("worker pool is closed; ignoring submitted task: ", task.ID)
+		return
+	}
+	var wpDone <-chan struct{}
+	if wp.ctx != nil {
+		wpDone = wp.ctx.Done()
+	}
+
+	// Fast-path: check cancellation and attempt non-blocking enqueue while holding
+	// RLock so a concurrent Close cannot strand a task in taskQueue.
 	select {
 	case <-ctx.Done():
+		wp.mu.RUnlock()
+		wp.logger.Debug("context cancelled; ignoring submitted task: ", task.ID)
+		return
+	case <-wpDone:
+		wp.mu.RUnlock()
 		wp.logger.Debug("worker pool is closed; ignoring submitted task: ", task.ID)
 		return
 	default:
-		select {
-		case wp.taskQueue <- task:
-			return
-		default:
-			wp.logger.Debug("task queue is full; ignoring submitted task: ", task.ID)
-		}
+	}
+
+	select {
+	case wp.taskQueue <- task:
+		wp.mu.RUnlock()
+		return
+	default:
+	}
+
+	wp.submitWg.Add(1)
+	wp.mu.RUnlock()
+	defer wp.submitWg.Done()
+
+	select {
+	case wp.taskQueue <- task:
+		return
+	case <-ctx.Done():
+		wp.logger.Debug("context cancelled; ignoring submitted task: ", task.ID)
+		return
+	case <-wpDone:
+		wp.logger.Debug("worker pool is closed; ignoring submitted task: ", task.ID)
+		return
 	}
 }
 
@@ -141,9 +190,31 @@ func (wp *WorkerPool) GetResults() <-chan LoadTaskResult {
 	return wp.resultChan
 }
 
+func (wp *WorkerPool) Cancel() {
+	wp.mu.Lock()
+	defer wp.mu.Unlock()
+	if wp.cancel != nil {
+		wp.cancel()
+	}
+}
+
 func (wp *WorkerPool) Close(cancel context.CancelFunc) {
-	cancel()
-	close(wp.taskQueue)
-	wp.wg.Wait()
-	close(wp.resultChan)
+	if cancel != nil {
+		cancel()
+	}
+	wp.closeOnce.Do(func() {
+		wp.mu.Lock()
+		wpCancel := wp.cancel
+		wp.closed = true
+		wp.mu.Unlock()
+		if wpCancel != nil {
+			wpCancel()
+		}
+		wp.wg.Wait()
+		wp.submitWg.Wait()
+		close(wp.taskQueue)
+		for range wp.taskQueue {
+		}
+		close(wp.resultChan)
+	})
 }
