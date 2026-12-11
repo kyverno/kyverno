@@ -215,8 +215,8 @@ func processMAPWithoutClient(policy *admissionregistrationv1beta1.MutatingAdmiss
 				continue
 			}
 		}
+		var matchedParams runtime.Object
 		if binding.Spec.ParamRef != nil {
-			var matchedParams runtime.Object
 			paramList := &unstructured.UnstructuredList{}
 			for _, param := range params {
 				unstructuredMap, _ := runtime.DefaultUnstructuredConverter.ToUnstructured(param)
@@ -235,27 +235,34 @@ func processMAPWithoutClient(policy *admissionregistrationv1beta1.MutatingAdmiss
 				matchedParams = paramList
 			}
 
-			newEr, err := mutateResource(policy, &bindings[i], resource, matchedParams, gvr, namespace, a, backgroundScan)
-			if err != nil {
-				mapLogger.Error(err, "failed to mutate resource for mutatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
+			if matchedParams == nil && policy.Spec.ParamKind != nil && binding.Spec.ParamRef.Namespace != "" {
+				ruleResp := parameterNotFoundResponse(policy.Name, engineapi.Mutation, convertParamRef(binding.Spec.ParamRef), (*admissionregistrationv1.FailurePolicyType)(policy.Spec.FailurePolicy)).WithMAPBinding(&bindings[i])
+				er.PolicyResponse.Add(engineapi.ExecutionStats{}, *ruleResp)
+				if ruleResp.Status() == engineapi.RuleStatusError {
+					return er.WithPatchedResource(er.Resource), nil
+				}
 				continue
 			}
-			resource = newEr.PatchedResource
-			er = newEr
-		} else {
-			newEr, err := mutateResource(policy, &bindings[i], resource, nil, gvr, namespace, a, backgroundScan)
-			if err != nil {
-				mapLogger.Error(err, "failed to mutate resource with params for mutatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
-				continue
-			}
-			resource = newEr.PatchedResource
-			er = newEr
+		}
+		bindingResponse, err := mutateResource(policy, &bindings[i], resource, matchedParams, gvr, namespace, a, backgroundScan)
+		if err != nil {
+			mapLogger.Error(err, "failed to mutate resource for mutatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
+			continue
+		}
+		resource = bindingResponse.PatchedResource
+		er.PatchedResource = resource
+
+		for _, rule := range bindingResponse.PolicyResponse.Rules {
+			er.PolicyResponse.Add(rule.Stats(), rule)
 		}
 	}
 	return er, nil
 }
 
 func matchesSelector(obj *unstructured.Unstructured, ref *admissionregistrationv1.ParamRef) bool {
+	if ref.Namespace != "" && obj.GetNamespace() != ref.Namespace {
+		return false
+	}
 	if ref.Selector != nil {
 		selector, _ := metav1.LabelSelectorAsSelector(ref.Selector)
 		return selector.Matches(labels.Set(obj.GetLabels()))
