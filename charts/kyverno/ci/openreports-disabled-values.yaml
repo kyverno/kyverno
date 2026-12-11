@@ -1,0 +1,3 @@
+openreports:
+  enabled: false
+  installCrds: false

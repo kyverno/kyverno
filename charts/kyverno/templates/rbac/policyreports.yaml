@@ -19,6 +19,19 @@ rules:
       - patch
       - update
       - watch
+  - apiGroups:
+      - openreports.io
+    resources:
+      - reports
+      - clusterreports
+    verbs:
+      - create
+      - delete
+      - get
+      - list
+      - patch
+      - update
+      - watch
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -32,6 +45,15 @@ rules:
     resources:
       - policyreports
       - clusterpolicyreports
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - openreports.io
+    resources:
+      - reports
+      - clusterreports
     verbs:
       - get
       - list

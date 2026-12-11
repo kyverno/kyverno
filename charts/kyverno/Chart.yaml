@@ -30,6 +30,14 @@ annotations:
       url: https://kyverno.io/docs
   # valid kinds are: added, changed, deprecated, removed, fixed and security
   artifacthub.io/changes: |
+    - kind: changed
+      description: Enable `openreports.enabled` and `openreports.installCrds` by default, so reports use the `openreports.io` API group.
+    - kind: changed
+      description: If you installed the OpenReports CRDs yourself, set `openreports.installCrds` to `false` before you upgrade, or Helm fails with an ownership conflict.
+    - kind: changed
+      description: Template rendering now fails when `openreports.enabled` is `false` and `openreports.installCrds` is `true`, or when `reportsServer.enabled` and `openreports.installCrds` are both `true`.
+    - kind: deprecated
+      description: The `wgpolicyk8s.io` report API group and `crds.groups.wgpolicyk8s` are deprecated and planned for removal in 1.22.
     - kind: fixed
       description: Grant the background controller every permission the chart aggregates into the admin and view roles, so generate rules can create RoleBindings to admin again.
     - kind: fixed
