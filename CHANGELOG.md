@@ -1,5 +1,13 @@
 ## Unreleased
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:d8c1b6662b0e17a46e1fcc2cdebfbacff6243c28f79464c3dd057646e6b0f5f2 -->
+
+- fix(autogen): report PolicyExceptions for exempted pod templates alongside passing templates in custom workloads, while enforcing required image verification for non-exempt templates (#18262)
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 - fix(policy): scope background lists of namespaced triggers for generating and mutating policies to the policy namespace, while retaining matches for the policy's own Namespace (#18841)
 <!-- coderabbit-ai-generated:v1 -->
 
