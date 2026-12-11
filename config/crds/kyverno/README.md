@@ -11,7 +11,7 @@ Snapshot baseline: commit `22a7827fe` (upstream/main, 2026-10-23). Generator:
 `hack/controller-gen`, built from `hack/controller-gen/go.mod`
 (`sigs.k8s.io/controller-tools` v0.22.0, `-buildvcs=false`, hence the
 `controller-gen.kubebuilder.io/version: (devel)` header in every file). Go
-1.27.5. `Makefile`'s `CONTROLLER_GEN_VERSION` variable labels the Helm chart's
+1.27.3. `Makefile`'s `CONTROLLER_GEN_VERSION` variable labels the Helm chart's
 own version annotation only; it isn't the generator version and wasn't
 touched for this snapshot.
 
