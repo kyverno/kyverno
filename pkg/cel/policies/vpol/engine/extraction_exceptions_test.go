@@ -65,7 +65,7 @@ func TestHandle_ExtractionMode_ExemptTemplateNextToPassingTemplate(t *testing.T)
 				Name:       "legacy",
 				Expression: "object.spec.containers.exists(c, c.image.startsWith('legacy/'))",
 			}}
-			provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, []*policiesv1beta1.PolicyException{polex})
+			provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, []*policiesv1beta1.PolicyException{polex}, celengine.ExceptionScopeAll)
 			require.NoError(t, err)
 			eng := NewEngine(provider, func(string) *corev1.Namespace { return nil }, matching.NewMatcher())
 			req := celengine.Request(
