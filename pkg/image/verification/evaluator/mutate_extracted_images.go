@@ -10,6 +10,7 @@ import (
 
 	engine "github.com/kyverno/kyverno/pkg/cel/compiler"
 	"github.com/kyverno/kyverno/pkg/cel/matching"
+	"github.com/kyverno/kyverno/pkg/logging"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/sets"
 )
@@ -29,6 +30,9 @@ func withoutProbes(images []string) sets.Set[string] {
 	}
 	return out
 }
+
+// maxProbes bounds the fields located in one resource: each costs an extraction over all of it.
+const maxProbes = 100
 
 var pointerEscaper = strings.NewReplacer("~", "~0", "/", "~1")
 
@@ -61,7 +65,8 @@ func walkStrings(pointer string, value any, set func(string), visit func(string,
 // the extractors then read it, read every field pinned before it, and return the same images as
 // before apart from digests. This leaves alone a field the extractors do not read, and one that
 // pinning would take out of verification, alone or together with others. An image an extractor
-// computes has no field to patch.
+// computes has no field to patch. A field whose extraction fails is left alone too, as the digest
+// it was given is made up and a library looking it up can fail for that reason only.
 //
 // patched holds the fields pinned already, and handled those not to try. bind, if not nil, adds
 // the variables to the data of each extraction.
@@ -91,15 +96,6 @@ func (c *compiledPolicy) pinExtractedImages(
 		return engine.ExtractImages(ctx, probed, extractors)
 	}
 
-	// start from the resource as the earlier patches leave it
-	fields := 0
-	_ = walkStrings("", object, nil, func(pointer, value string, set func(string)) error {
-		if patched.Has(pointer) {
-			fields++
-			set(value + probeDigest(fields))
-		}
-		return nil
-	})
 	baseline, err := extract()
 	if err != nil {
 		return fmt.Errorf("failed to extract images: %w", err)
@@ -123,18 +119,33 @@ func (c *compiledPolicy) pinExtractedImages(
 		return nil
 	}
 
+	// start the probes from the resource as the earlier patches leave it
+	fields := 0
+	_ = walkStrings("", object, nil, func(pointer, value string, set func(string)) error {
+		if patched.Has(pointer) {
+			fields++
+			set(value + probeDigest(fields))
+		}
+		return nil
+	})
+
 	var marked []string
+	probes := 0
 	return walkStrings("", object, nil, func(pointer, value string, set func(string)) error {
 		if !wanted.Has(value) || handled.Has(pointer) {
 			return nil
+		}
+		if probes++; probes > maxProbes {
+			return fmt.Errorf("more than %d fields hold images to pin", maxProbes)
 		}
 		fields++
 		mark := value + probeDigest(fields)
 		set(mark)
 		found, err := extract()
 		if err != nil {
+			logging.WithName("ivpol/mutate").V(2).Info("not pinning image, extraction failed with a placeholder digest", "field", pointer, "error", err.Error())
 			set(value)
-			return fmt.Errorf("failed to locate image %s: %w", value, err)
+			return nil
 		}
 		returned := sets.New[string]()
 		keep := true

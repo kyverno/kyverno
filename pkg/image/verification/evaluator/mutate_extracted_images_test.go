@@ -168,8 +168,8 @@ func TestMutateDigestExtractorUsesRequestContext(t *testing.T) {
 	}
 }
 
-// An extractor that fails is reported, whether on the resource itself or only while a field is
-// being located. Fields pinned before the failure keep their patch.
+// An extractor that fails on the resource is reported. One that fails only with the placeholder
+// digest, as a registry lookup of it would, leaves that field to validation.
 func TestMutateDigestExtractorFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -184,16 +184,29 @@ func TestMutateDigestExtractorFailure(t *testing.T) {
 	}, {
 		name:      "while locating a field",
 		extractor: "object.spec.steps.map(s, s.image.startsWith('example.com/bad') && s.image.contains('@') ? string(object.spec.missing) : s.image)",
-		wantErr:   "failed to locate image example.com/bad:v1",
 		want:      map[string]any{"/spec/steps/0/image": "example.com/app:v1@" + imageVolumeDigest},
 	}} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			got, err := mutateTask(t, mutationImages{}, task(nil, step("example.com/app:v1"), step("example.com/bad:v1")), tc.extractor)
-			require.ErrorContains(t, err, tc.wantErr)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+			}
 			require.Equal(t, tc.want, got)
 		})
 	}
+}
+
+func TestMutateDigestBoundsProbes(t *testing.T) {
+	steps := make([]any, maxProbes+1)
+	for i := range steps {
+		steps[i] = step("example.com/app:v1")
+	}
+	got, err := mutateTask(t, mutationImages{}, task(nil, steps...), stepImages)
+	require.ErrorContains(t, err, "fields hold images to pin")
+	require.Len(t, got, maxProbes)
 }
 
 // Patches are applied together, so the extractors must still return every image with all of them
