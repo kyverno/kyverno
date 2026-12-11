@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mutate-digest-custom-unpinnable
+  namespace: default
+  annotations:
+    example.com/tag-only: ghcr.io/kyverno/test-verify-image:signed-keyless
