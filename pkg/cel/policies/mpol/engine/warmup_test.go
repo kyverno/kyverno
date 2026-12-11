@@ -57,6 +57,8 @@ func mutationPolicy(name string) *policiesv1beta1.MutatingPolicy {
 // objects must be compiled and visible to Fetch() synchronously, without waiting on any
 // workqueue-driven Reconcile call.
 func TestWarmUp_PopulatesPoliciesBeforeAnyReconcileEvent(t *testing.T) {
+	// exercises namespaced policies, which are disabled by default
+	setNamespacedPolicies(t, true)
 	scheme := warmUpTestScheme(t)
 	cpol := mutationPolicy("cluster-policy")
 	npol := &policiesv1beta1.NamespacedMutatingPolicy{
