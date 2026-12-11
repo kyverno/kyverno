@@ -30,6 +30,8 @@ annotations:
       url: https://kyverno.io/docs
   # valid kinds are: added, changed, deprecated, removed, fixed and security
   artifacthub.io/changes: |
+    - kind: security
+      description: Scope the migrate-resources hook ClusterRole to the CRDs listed in `crds.migration.resources` instead of every resource in the kyverno.io and policies.kyverno.io groups.
     - kind: fixed
       description: Grant the background controller every permission the chart aggregates into the admin and view roles, so generate rules can create RoleBindings to admin again.
     - kind: fixed

@@ -1025,6 +1025,11 @@ verify-policyexceptions-namespace-guard: helm-setup-dependency-charts ## Verify 
 	@echo Verify policyExceptions namespace guard... >&2
 	@HELM=$(HELM) KUBE_VERSION=$(KUBE_VERSION) ./scripts/verify-policyexceptions-namespace-guard.sh
 
+.PHONY: verify-migrate-resources-rbac
+verify-migrate-resources-rbac: helm-setup-dependency-charts ## Verify the post-upgrade migrate-resources hook ClusterRole stays scoped to crds.migration.resources (no cluster needed)
+	@echo Verify migrate-resources hook RBAC scope... >&2
+	@HELM=$(HELM) KUBE_VERSION=$(KUBE_VERSION) ./scripts/verify-migrate-resources-rbac.sh
+
 .PHONY: verify-policies-psa-version
 verify-policies-psa-version: $(HELM) ## Verify the policies chart renders the PSA behavior for each podSecurityVersion and the pss-psa-version CLI test policies are up to date (no cluster needed)
 	@echo Verify podSecurityVersion rendering... >&2
