@@ -2,14 +2,20 @@ package loader
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	fakediscovery "k8s.io/client-go/discovery/fake"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	clienttesting "k8s.io/client-go/testing"
 )
 
 func TestNewClusterLoader(t *testing.T) {
@@ -135,4 +141,160 @@ func TestClusterLoader_Close(t *testing.T) {
 		assert.NoError(t, loader.Close(cancel))
 		assert.NoError(t, loader.Close(cancel))
 	})
+}
+
+func TestClusterLoader_LoadResourcesExceedingQueueSize(t *testing.T) {
+	const totalKinds = 12
+	apiResources := make([]metav1.APIResource, 0, totalKinds)
+	gvks := make([]schema.GroupVersionKind, 0, totalKinds)
+	listKinds := make(map[schema.GroupVersionResource]string, totalKinds)
+	objects := make([]runtime.Object, 0, totalKinds)
+	scheme := runtime.NewScheme()
+
+	for i := 0; i < totalKinds; i++ {
+		kind := fmt.Sprintf("Widget%d", i)
+		plural := fmt.Sprintf("widget%ds", i)
+		apiResources = append(apiResources, metav1.APIResource{
+			Name:       plural,
+			Kind:       kind,
+			Namespaced: true,
+		})
+		gvk := schema.GroupVersionKind{Group: "alpha.example.com", Version: "v1", Kind: kind}
+		gvks = append(gvks, gvk)
+		gvr := schema.GroupVersionResource{Group: "alpha.example.com", Version: "v1", Resource: plural}
+		listKinds[gvr] = kind + "List"
+		scheme.AddKnownTypeWithName(gvk, &unstructured.Unstructured{})
+		scheme.AddKnownTypeWithName(schema.GroupVersionKind{Group: "alpha.example.com", Version: "v1", Kind: kind + "List"}, &unstructured.UnstructuredList{})
+		objects = append(objects, &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "alpha.example.com/v1",
+				"kind":       kind,
+				"metadata": map[string]interface{}{
+					"name":      fmt.Sprintf("item-%d", i),
+					"namespace": "default",
+				},
+			},
+		})
+	}
+
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, objects...)
+	delegate := &fakediscovery.FakeDiscovery{Fake: &clienttesting.Fake{
+		Resources: []*metav1.APIResourceList{{
+			GroupVersion: "alpha.example.com/v1",
+			APIResources: apiResources,
+		}},
+	}}
+	client := dclient.NewFakeClientWithDisco(dynClient, nil, dclient.NewServerResourcesDiscovery(delegate))
+
+	loader, err := NewClusterLoader(client, ResourceOptions{
+		ResourceTypes:   gvks,
+		Concurrency:     2,
+		BatchSize:       100,
+		Namespace:       "default",
+		ContinueOnError: true,
+		Timeout:         5 * time.Second,
+	})
+	assert.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer loader.Close(cancel)
+
+	result, err := loader.LoadResources(ctx)
+	require.NoError(t, err)
+	assert.Len(t, result.Resources, totalKinds)
+	assert.Empty(t, result.Report.Errors)
+}
+
+func TestClusterLoader_PerResultTimeoutReset(t *testing.T) {
+	const totalKinds = 4
+	apiResources := make([]metav1.APIResource, 0, totalKinds)
+	gvks := make([]schema.GroupVersionKind, 0, totalKinds)
+	listKinds := make(map[schema.GroupVersionResource]string, totalKinds)
+	scheme := runtime.NewScheme()
+
+	for i := 0; i < totalKinds; i++ {
+		kind := fmt.Sprintf("Widget%d", i)
+		plural := fmt.Sprintf("widget%ds", i)
+		apiResources = append(apiResources, metav1.APIResource{
+			Name:       plural,
+			Kind:       kind,
+			Namespaced: true,
+		})
+		gvk := schema.GroupVersionKind{Group: "alpha.example.com", Version: "v1", Kind: kind}
+		gvks = append(gvks, gvk)
+		listKinds[schema.GroupVersionResource{Group: "alpha.example.com", Version: "v1", Resource: plural}] = kind + "List"
+		scheme.AddKnownTypeWithName(gvk, &unstructured.Unstructured{})
+		scheme.AddKnownTypeWithName(schema.GroupVersionKind{Group: "alpha.example.com", Version: "v1", Kind: kind + "List"}, &unstructured.UnstructuredList{})
+	}
+
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds)
+	dynClient.PrependReactor("list", "*", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		time.Sleep(50 * time.Millisecond)
+		return false, nil, nil
+	})
+	delegate := &fakediscovery.FakeDiscovery{Fake: &clienttesting.Fake{
+		Resources: []*metav1.APIResourceList{{
+			GroupVersion: "alpha.example.com/v1",
+			APIResources: apiResources,
+		}},
+	}}
+	client := dclient.NewFakeClientWithDisco(dynClient, nil, dclient.NewServerResourcesDiscovery(delegate))
+
+	cl, err := NewClusterLoader(client, ResourceOptions{
+		ResourceTypes: gvks,
+		Concurrency:   1,
+		BatchSize:     100,
+		Namespace:     "default",
+	})
+	require.NoError(t, err)
+	// Per-result timeout (120ms) is longer than each 50ms task, but shorter than the 200ms total scan.
+	cl.resourceOptions.Timeout = 120 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cl.Close(cancel)
+
+	result, err := cl.LoadResources(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, totalKinds, result.Report.TotalRequested)
+	assert.Empty(t, result.Report.Errors)
+}
+
+func TestClusterLoader_StalledTaskTimeoutWithContinueOnError(t *testing.T) {
+	scheme := runtime.NewScheme()
+	gvk := schema.GroupVersionKind{Group: "alpha.example.com", Version: "v1", Kind: "Widget"}
+	gvr := schema.GroupVersionResource{Group: "alpha.example.com", Version: "v1", Resource: "widgets"}
+	scheme.AddKnownTypeWithName(gvk, &unstructured.Unstructured{})
+	scheme.AddKnownTypeWithName(schema.GroupVersionKind{Group: "alpha.example.com", Version: "v1", Kind: "WidgetList"}, &unstructured.UnstructuredList{})
+
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+		gvr: "WidgetList",
+	})
+	dynClient.PrependReactor("list", "*", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		<-time.After(500 * time.Millisecond)
+		return false, nil, nil
+	})
+	delegate := &fakediscovery.FakeDiscovery{Fake: &clienttesting.Fake{
+		Resources: []*metav1.APIResourceList{{
+			GroupVersion: "alpha.example.com/v1",
+			APIResources: []metav1.APIResource{{Name: "widgets", Kind: "Widget", Namespaced: true}},
+		}},
+	}}
+	client := dclient.NewFakeClientWithDisco(dynClient, nil, dclient.NewServerResourcesDiscovery(delegate))
+
+	cl, err := NewClusterLoader(client, ResourceOptions{
+		ResourceTypes:   []schema.GroupVersionKind{gvk},
+		Concurrency:     1,
+		BatchSize:       100,
+		Namespace:       "default",
+		ContinueOnError: true,
+	})
+	require.NoError(t, err)
+	cl.resourceOptions.Timeout = 50 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cl.Close(cancel)
+
+	_, err = cl.LoadResources(ctx)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
 }

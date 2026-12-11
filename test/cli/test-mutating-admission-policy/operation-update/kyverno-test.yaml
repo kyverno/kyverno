@@ -1,0 +1,17 @@
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: native-mutation-update
+policies:
+- policy.yaml
+resources:
+- resource.yaml
+results:
+- isMutatingAdmissionPolicy: true
+  kind: ConfigMap
+  operation: UPDATE
+  patchedResources: patched.yaml
+  policy: update-config
+  resources:
+  - update-config
+  result: pass

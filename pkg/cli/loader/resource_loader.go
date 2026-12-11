@@ -164,24 +164,49 @@ func (cl *ClusterLoader) executeTasks(ctx context.Context, tasks []LoadTask) ([]
 		return nil, nil
 	}
 
-	for _, task := range tasks {
-		cl.workerPool.SubmitTask(ctx, task)
-	}
+	submitCtx, cancelSubmit := context.WithCancel(ctx)
+	var submitWG sync.WaitGroup
+	submitWG.Add(1)
+	go func() {
+		defer submitWG.Done()
+		for _, task := range tasks {
+			if submitCtx.Err() != nil {
+				return
+			}
+			cl.workerPool.SubmitTask(submitCtx, task)
+		}
+	}()
+	defer func() {
+		cancelSubmit()
+		submitWG.Wait()
+	}()
 
-	var results []LoadTaskResult
+	results := make([]LoadTaskResult, 0, len(tasks))
 	expectedResults := len(tasks)
+	timer := time.NewTimer(cl.resourceOptions.Timeout)
+	defer timer.Stop()
 
 	for i := 0; i < expectedResults; i++ {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case result := <-cl.workerPool.GetResults():
-			results = append(results, result)
-		case <-time.After(cl.resourceOptions.Timeout):
-			if !cl.resourceOptions.ContinueOnError {
-				return nil, fmt.Errorf("timeout waiting for task results")
+		case result, ok := <-cl.workerPool.GetResults():
+			if !ok {
+				if len(results) < expectedResults {
+					return nil, fmt.Errorf("worker pool closed before all tasks completed: received %d of %d", len(results), expectedResults)
+				}
+				return results, nil
 			}
-			break
+			results = append(results, result)
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(cl.resourceOptions.Timeout)
+		case <-timer.C:
+			return nil, fmt.Errorf("timeout waiting for task results: received %d of %d: %w", len(results), expectedResults, context.DeadlineExceeded)
 		}
 	}
 

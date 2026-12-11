@@ -26,7 +26,7 @@ import (
 
 // GetResourceAccordingToResourcePath - get resources according to the resource path
 func GetResourceAccordingToResourcePath(
-	out io.Writer,
+	out, warningOut io.Writer,
 	fs billy.Filesystem,
 	resourcePaths []string,
 	cluster bool,
@@ -38,6 +38,7 @@ func GetResourceAccordingToResourcePath(
 	policyResourcePath string,
 	resourceOptions loader.ResourceOptions,
 	showPerformance bool,
+	requestInfo map[*unstructured.Unstructured]ResourceRequestInfo,
 ) (resources []*unstructured.Unstructured, err error) {
 	if fs != nil {
 		resources, err = GetResourcesWithTest(out, fs, resourcePaths, policyResourcePath)
@@ -82,7 +83,9 @@ func GetResourceAccordingToResourcePath(
 			}
 			if clusterWideResources {
 				fetcher := &ResourceFetcher{
+					RequestInfo:          requestInfo,
 					Out:                  out,
+					WarningOut:           warningOut,
 					Policies:             policies,
 					ResourcePaths:        resourcePaths,
 					Client:               dClient,
@@ -102,7 +105,9 @@ func GetResourceAccordingToResourcePath(
 				}
 			}
 			fetcher := &ResourceFetcher{
+				RequestInfo:          requestInfo,
 				Out:                  out,
+				WarningOut:           warningOut,
 				Policies:             policies,
 				ResourcePaths:        resourcePaths,
 				Client:               dClient,

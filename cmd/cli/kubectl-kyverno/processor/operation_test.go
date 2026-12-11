@@ -116,3 +116,25 @@ func TestAdmissionRequestShapeUpdateDeepCopy(t *testing.T) {
 	object.(*unstructured.Unstructured).SetLabels(map[string]string{"mutated": "true"})
 	assert.Empty(t, oldObject.(*unstructured.Unstructured).GetLabels())
 }
+
+func TestAdmissionRequestShapeWithOld(t *testing.T) {
+	oldResource := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata":   map[string]interface{}{"name": "test-pod", "labels": map[string]interface{}{"env": "dev"}},
+	}}
+	mutated := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata":   map[string]interface{}{"name": "test-pod", "labels": map[string]interface{}{"env": "prod"}},
+	}}
+	op, object, oldObject := AdmissionRequestShapeWithOld("UPDATE", mutated, oldResource)
+	assert.Equal(t, admissionv1.Update, op)
+	assert.Equal(t, "prod", object.(*unstructured.Unstructured).GetLabels()["env"])
+	assert.Equal(t, "dev", oldObject.(*unstructured.Unstructured).GetLabels()["env"])
+
+	op, object, oldObject = AdmissionRequestShapeWithOld("DELETE", mutated, oldResource)
+	assert.Equal(t, admissionv1.Delete, op)
+	assert.Nil(t, object)
+	assert.Equal(t, "dev", oldObject.(*unstructured.Unstructured).GetLabels()["env"])
+}

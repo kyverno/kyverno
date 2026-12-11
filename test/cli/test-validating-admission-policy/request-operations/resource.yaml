@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: protected-config
+  namespace: default
+data:
+  protected: "true"

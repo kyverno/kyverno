@@ -9,12 +9,14 @@ import (
 	"github.com/kyverno/kyverno/pkg/cel/matching"
 	"github.com/kyverno/kyverno/pkg/cel/policies/dpol/compiler"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apiserver/pkg/admission"
 )
 
 var (
@@ -445,4 +447,60 @@ func TestHandleError(t *testing.T) {
 	assert.Error(t, err)
 	assert.False(t, resp.Match)
 	assert.False(t, resp.PolicyMatched)
+}
+
+// TestHandleWithSubresourceAttributes matches the parent endpoint without a Scale REST mapping.
+func TestHandleWithSubresourceAttributes(t *testing.T) {
+	policy := dpol.DeepCopy()
+	policy.Spec.MatchConstraints.ResourceRules[0].Resources = []string{"deployments/scale"}
+	compiled, errs := compiler.NewCompiler().Compile(policy, nil)
+	require.Empty(t, errs)
+	pol := Policy{Policy: policy, CompiledPolicy: compiled}
+
+	scale := unstructured.Unstructured{}
+	scale.SetGroupVersionKind(schema.GroupVersionKind{Group: "autoscaling", Version: "v1", Kind: "Scale"})
+	scale.SetName("nginx")
+	scale.SetNamespace("default")
+	e := NewEngine(nsResolver, invalidMapper, &libs.FakeContextProvider{}, matcher)
+
+	tests := []struct {
+		name          string
+		attrs         admission.Attributes
+		wantMatched   bool
+		wantMatch     bool
+		wantNoMatchEr bool
+	}{
+		{
+			name:        "matching apps/v1 deployments/scale",
+			attrs:       admission.NewAttributesRecord(&scale, nil, scale.GroupVersionKind(), scale.GetNamespace(), scale.GetName(), schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}, "scale", admission.Create, nil, false, nil),
+			wantMatched: true,
+			wantMatch:   true,
+		},
+		{
+			name:  "nonmatching status subresource",
+			attrs: admission.NewAttributesRecord(&scale, nil, scale.GroupVersionKind(), scale.GetNamespace(), scale.GetName(), schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}, "status", admission.Create, nil, false, nil),
+		},
+		{
+			name:  "nonmatching API group",
+			attrs: admission.NewAttributesRecord(&scale, nil, scale.GroupVersionKind(), scale.GetNamespace(), scale.GetName(), schema.GroupVersionResource{Group: "custom.example.com", Version: "v1", Resource: "deployments"}, "scale", admission.Create, nil, false, nil),
+		},
+		{
+			name:          "nil attributes consults mapper",
+			attrs:         nil,
+			wantNoMatchEr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := e.HandleWithAttributes(t.Context(), pol, scale, tc.attrs)
+			if tc.wantNoMatchEr {
+				assert.True(t, meta.IsNoMatchError(err), "without attributes the mapper should be consulted: %v", err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantMatched, got.PolicyMatched)
+			assert.Equal(t, tc.wantMatch, got.Match)
+		})
+	}
 }

@@ -31,11 +31,21 @@ import (
 )
 
 func GetKinds(matchResources *admissionregistrationv1.MatchResources, mapper meta.RESTMapper) []string {
+	kinds, err := GetKindsWithError(matchResources, mapper)
+	if err != nil {
+		vapLogger.Error(err, "failed to resolve policy resource kinds")
+	}
+	return kinds
+}
+
+// GetKindsWithError resolves policy resource kinds without hiding mapping failures.
+func GetKindsWithError(matchResources *admissionregistrationv1.MatchResources, mapper meta.RESTMapper) ([]string, error) {
 	if matchResources == nil {
-		return nil
+		return nil, nil
 	}
 
 	var kindList []string
+	var resolutionErrors []error
 	for _, rule := range matchResources.ResourceRules {
 		if len(rule.APIGroups) == 0 || len(rule.APIVersions) == 0 {
 			continue
@@ -45,8 +55,11 @@ func GetKinds(matchResources *admissionregistrationv1.MatchResources, mapper met
 			for _, version := range rule.APIVersions {
 				for _, resource := range rule.Resources {
 					kinds, err := resolveKinds(group, version, resource, mapper)
+					if meta.IsNoMatchError(err) {
+						continue
+					}
 					if err != nil {
-						vapLogger.Error(err, fmt.Sprintf("failed to resolve kind for group %s, version %s, resource %s", group, version, resource))
+						resolutionErrors = append(resolutionErrors, fmt.Errorf("failed to resolve kind for group %s, version %s, resource %s: %w", group, version, resource, err))
 						continue
 					}
 					kindList = append(kindList, kinds...)
@@ -54,7 +67,7 @@ func GetKinds(matchResources *admissionregistrationv1.MatchResources, mapper met
 			}
 		}
 	}
-	return kindList
+	return kindList, errors.Join(resolutionErrors...)
 }
 
 func GetGVRs(matchResources *admissionregistrationv1.MatchResources, mapper meta.RESTMapper) []schema.GroupVersionResource {
@@ -151,23 +164,37 @@ func resolveKinds(group, version, resource string, mapper meta.RESTMapper) ([]st
 func Validate(
 	policyData *engineapi.ValidatingAdmissionPolicyData,
 	resource unstructured.Unstructured,
-	gvk schema.GroupVersionKind,
+	oldResource *unstructured.Unstructured,
 	gvr schema.GroupVersionResource,
 	namespaceSelectorMap map[string]map[string]string,
 	client dclient.Interface,
 	userInfo *authenticationv1.UserInfo,
 	isFake bool,
+	subresource string,
+	operation admission.Operation,
 ) (engineapi.EngineResponse, error) {
+	src := &resource
+	if operation == admission.Delete && oldResource != nil {
+		src = oldResource
+	}
 	var (
-		resPath       = fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName())
+		resPath       = fmt.Sprintf("%s/%s/%s", src.GetNamespace(), src.GetKind(), src.GetName())
 		policy        = policyData.GetDefinition()
 		bindings      = policyData.GetBindings()
 		namespace     = &corev1.Namespace{}
-		namespaceName = resource.GetNamespace()
+		namespaceName = src.GetNamespace()
 	)
 
+	gvk := src.GroupVersionKind()
 	if gvk.Kind == "Namespace" && gvk.Version == "v1" && gvk.Group == "" {
 		namespaceName = ""
+		namespace = &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        src.GetName(),
+				Labels:      src.GetLabels(),
+				Annotations: src.GetAnnotations(),
+			},
+		}
 	}
 
 	if namespaceName != "" {
@@ -178,18 +205,17 @@ func Validate(
 			},
 		}
 	}
-	user := ResolveUser(userInfo)
-	a := admission.NewAttributesRecord(resource.DeepCopyObject(), nil, gvk, resource.GetNamespace(), resource.GetName(), gvr, "", admission.Create, nil, false, user)
+	a := newAdmissionAttributes(resource, oldResource, gvr, subresource, operation, userInfo)
 
 	if len(bindings) == 0 {
-		return processVAPNoBindings(policy, resource, namespace, a, resPath)
+		return processVAPNoBindings(policy, *src, namespace, a, resPath)
 	}
 
 	if client != nil && !isFake {
-		return processVAPWithClient(policy, bindings, resource, namespaceName, namespace, client, a, resPath)
+		return processVAPWithClient(policy, bindings, *src, namespaceName, namespace, client, a, resPath)
 	}
 
-	return processVAPWithoutClient(policy, bindings, resource, namespace, policyData.GetParams(), a, resPath)
+	return processVAPWithoutClient(policy, bindings, *src, namespace, policyData.GetParams(), a, resPath)
 }
 
 func processVAPNoBindings(policy *admissionregistrationv1.ValidatingAdmissionPolicy, resource unstructured.Unstructured, namespace *corev1.Namespace, a admission.Attributes, resPath string) (engineapi.EngineResponse, error) {
@@ -402,7 +428,10 @@ func validateResource(
 		policy.Spec.FailurePolicy,
 		nil,
 	)
-	versionedAttr, _ := admission.NewVersionedAttributes(a, a.GetKind(), nil)
+	versionedAttr, err := admission.NewVersionedAttributes(a, a.GetKind(), nil)
+	if err != nil {
+		return engineResponse, err
+	}
 	validateResult := validator.Validate(context.TODO(), a.GetResource(), versionedAttr, parameterResource, namespace, celconfig.RuntimeCELCostBudget, nil)
 
 	// no validations are returned if match conditions aren't met

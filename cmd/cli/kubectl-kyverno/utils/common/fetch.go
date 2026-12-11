@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -23,16 +24,34 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/discovery"
 )
 
 var errOpenResourceFile = errors.New("open resource file")
 
 type resourceTypeInfo struct {
 	gvkMap         map[schema.GroupVersionKind]bool
-	subresourceMap map[schema.GroupVersionKind]v1alpha1.Subresource
+	subresourceMap map[subresourceKey]v1alpha1.Subresource
 }
+
+// subresourceKey distinguishes endpoints that return the same GVK, such as status and resize or different parents' scale endpoints.
+type subresourceKey struct {
+	schema.GroupVersionKind
+	parent schema.GroupVersionResource
+	name   string
+}
+
+// ResourceRequestInfo identifies a discovered subresource endpoint independently of its response object.
+type ResourceRequestInfo struct {
+	ParentKind     schema.GroupVersionKind
+	ParentResource schema.GroupVersionResource
+	Subresource    string
+}
+
 type ResourceFetcher struct {
+	RequestInfo          map[*unstructured.Unstructured]ResourceRequestInfo
 	Out                  io.Writer
+	WarningOut           io.Writer
 	Policies             []engineapi.GenericPolicy
 	ResourcePaths        []string
 	Client               dclient.Interface
@@ -96,52 +115,60 @@ func (rf *ResourceFetcher) getFromCluster() ([]*unstructured.Unstructured, error
 	resources := make([]*unstructured.Unstructured, 0)
 	info := &resourceTypeInfo{
 		gvkMap:         make(map[schema.GroupVersionKind]bool),
-		subresourceMap: make(map[schema.GroupVersionKind]v1alpha1.Subresource),
+		subresourceMap: make(map[subresourceKey]v1alpha1.Subresource),
 	}
 	// extract the matched resources from the policies.
-	rf.extractResourcesFromPolicies(info)
+	if err := rf.extractResourcesFromPolicies(info); err != nil {
+		return nil, err
+	}
 	resourceMap := make(map[string]*unstructured.Unstructured)
-	var err error
-	// fetch the resources from the cluster.
-	if rf.ResourceOptions.Concurrency > 1 {
+	var preloadedParents map[schema.GroupVersionKind][]unstructured.Unstructured
+	// Load ordinary resources concurrently even when subresources also match.
+	// The concurrent loader accepts GVKs only and cannot address subresource endpoints.
+	if rf.ResourceOptions.Concurrency > 1 && len(info.gvkMap) > 0 {
 		log.Log.V(3).Info("Loading resources concurrently", "count", len(info.gvkMap))
 		// Convert gvkMaps to slice
 		gvks := make([]schema.GroupVersionKind, 0, len(info.gvkMap))
 		for gvk := range info.gvkMap {
 			gvks = append(gvks, gvk)
 		}
-		rf.ResourceOptions.ResourceTypes = gvks
-		resourceList, err := loader.LoadResourcesConcurrent(rf.Policies, rf.Client, rf.ResourceOptions, rf.ShowPerformance)
+		opts := rf.ResourceOptions
+		opts.Namespace = rf.Namespace
+		opts.ResourceTypes = gvks
+		resourceList, err := loader.LoadResourcesConcurrent(rf.Policies, rf.Client, opts, rf.ShowPerformance)
 		if err != nil {
 			return nil, err
+		}
+		if len(info.subresourceMap) > 0 {
+			preloadedParents = make(map[schema.GroupVersionKind][]unstructured.Unstructured, len(info.gvkMap))
+			for gvk := range info.gvkMap {
+				preloadedParents[gvk] = []unstructured.Unstructured{}
+			}
 		}
 		for _, resource := range resourceList {
-			key := fmt.Sprintf("%s::%s::%s", resource.GroupVersionKind(), resource.GetNamespace(), resource.GetName())
-			resourceMap[key] = resource.DeepCopy()
+			gvk := resource.GroupVersionKind()
+			key := fmt.Sprintf("%s::%s::%s", gvk, resource.GetNamespace(), resource.GetName())
+			copied := resource.DeepCopy()
+			if preloadedParents != nil {
+				if _, exists := resourceMap[key]; !exists {
+					preloadedParents[gvk] = append(preloadedParents[gvk], *copied)
+				}
+			}
+			resourceMap[key] = copied
 		}
-
-		if len(info.subresourceMap) > 0 {
-			var subResourceGvks []schema.GroupVersionKind
-			for subGvk := range info.subresourceMap {
-				subResourceGvks = append(subResourceGvks, subGvk)
-			}
-			rf.ResourceOptions.ResourceTypes = subResourceGvks
-			subResourceList, err := loader.LoadResourcesConcurrent(rf.Policies, rf.Client, rf.ResourceOptions, rf.ShowPerformance)
-			log.Log.V(3).Info("Loading sublist concurrently", "count", len(subResourceList))
-			if err != nil {
-				return nil, err
-			}
-			for _, resource := range subResourceList {
-				key := fmt.Sprintf("%s::%s::%s", resource.GroupVersionKind(), resource.GetNamespace(), resource.GetName())
-				resourceMap[key] = resource.DeepCopy()
-			}
-		}
-	} else {
+		// Only subresources remain for the sequential loader. Keep their endpoint
+		// identities separate when merging with the concurrently loaded parents.
+		info = &resourceTypeInfo{subresourceMap: info.subresourceMap}
+	}
+	if len(info.gvkMap) > 0 || len(info.subresourceMap) > 0 {
 		start := time.Now()
 		log.Log.V(3).Info("Loading resources sequentially...")
-		resourceMap, err = rf.listResources(info)
+		sequentialResources, err := rf.listResourcesWithPreloaded(context.Background(), info, preloadedParents)
 		if err != nil {
 			return nil, err
+		}
+		for key, resource := range sequentialResources {
+			resourceMap[key] = resource
 		}
 		log.Log.V(3).Info("Loaded resources in", "duration", time.Since(start))
 	}
@@ -174,7 +201,7 @@ func (rf *ResourceFetcher) getFromCluster() ([]*unstructured.Unstructured, error
 	return resources, nil
 }
 
-func (rf *ResourceFetcher) extractResourcesFromPolicies(info *resourceTypeInfo) {
+func (rf *ResourceFetcher) extractResourcesFromPolicies(info *resourceTypeInfo) error {
 	for _, policy := range rf.Policies {
 		var matchResources *admissionregistrationv1.MatchResources
 		if vap := policy.AsValidatingAdmissionPolicy(); vap != nil {
@@ -201,8 +228,11 @@ func (rf *ResourceFetcher) extractResourcesFromPolicies(info *resourceTypeInfo) 
 		} else if nmp := policy.AsNamespacedMutatingPolicy(); nmp != nil {
 			matchResources = nmp.Spec.MatchConstraints
 		}
-		rf.getKindsFromPolicy(matchResources, info)
+		if err := rf.getKindsFromPolicy(matchResources, info); err != nil {
+			return fmt.Errorf("extract resource types for policy %s: %w", policy.GetName(), err)
+		}
 	}
+	return nil
 }
 
 // getKindsFromPolicy will return the kinds from the following policies match block:
@@ -212,27 +242,256 @@ func (rf *ResourceFetcher) extractResourcesFromPolicies(info *resourceTypeInfo) 
 func (rf *ResourceFetcher) getKindsFromPolicy(
 	matchResources *admissionregistrationv1.MatchResources,
 	info *resourceTypeInfo,
-) {
+) error {
+	if matchResources == nil {
+		return nil
+	}
+	// The deferred REST mapper can turn partial discovery errors into no-match errors.
+	if disco := rf.Client.Discovery(); disco != nil && disco.CachedDiscoveryInterface() != nil {
+		_, served, err := disco.CachedDiscoveryInterface().ServerGroupsAndResources()
+		if err != nil {
+			if len(served) == 0 {
+				return fmt.Errorf("discover API resources: %w", err)
+			}
+			if err := rf.handlePartialDiscovery(matchResources.ResourceRules, err); err != nil {
+				return err
+			}
+		}
+		exact, err := rf.addWildcardResources(matchResources.ResourceRules, served, info)
+		if err != nil {
+			return err
+		}
+		matchResources = &admissionregistrationv1.MatchResources{ResourceRules: exact}
+	}
 	restMapper, err := utils.GetRESTMapper(rf.Client)
 	if err != nil {
-		log.Log.V(3).Info("failed to get rest mapper", "error", err)
-		return
+		return fmt.Errorf("get resource mapper: %w", err)
 	}
-	kinds := admissionpolicy.GetKinds(matchResources, restMapper)
+	kinds, err := admissionpolicy.GetKindsWithError(matchResources, restMapper)
+	if err != nil {
+		return err
+	}
 	for _, kind := range kinds {
-		rf.addToresourceTypeInfo(kind, info)
+		if err := rf.addToresourceTypeInfo(kind, info); err != nil {
+			return err
+		}
 	}
+	return nil
+}
+
+func matchesAdmissionSelector(pattern, value string) bool {
+	return pattern == "*" || pattern == value
+}
+
+func (rf *ResourceFetcher) handlePartialDiscovery(rules []admissionregistrationv1.NamedRuleWithOperations, err error) error {
+	failed, partial := discovery.GroupDiscoveryFailedErrorGroups(err)
+	if !partial {
+		return fmt.Errorf("discover API resources: %w", err)
+	}
+	var skipped []error
+	for gv, cause := range failed {
+		if errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
+			return fmt.Errorf("discover API resources for %s: %w", gv, cause)
+		}
+		matched := false
+		for _, rule := range rules {
+			for _, group := range rule.APIGroups {
+				for _, version := range rule.APIVersions {
+					if !matchesAdmissionSelector(group, gv.Group) || !matchesAdmissionSelector(version, gv.Version) {
+						continue
+					}
+					if !rf.ResourceOptions.ContinueOnError || (group == gv.Group && version == gv.Version) {
+						return fmt.Errorf("discover API resources for %s: %w", gv, cause)
+					}
+					matched = true
+				}
+			}
+		}
+		if matched {
+			skipped = append(skipped, fmt.Errorf("%s: %w", gv, cause))
+		}
+	}
+	if len(skipped) != 0 {
+		warningOut := rf.WarningOut
+		if warningOut == nil {
+			warningOut = rf.Out
+		}
+		if warningOut != nil {
+			fmt.Fprintf(warningOut, "Warning: cluster scan is incomplete because discovery failed for wildcard-selected APIs: %v\n", errors.Join(skipped...))
+		}
+	}
+	return nil
+}
+
+type indexedSubresource struct {
+	name     string
+	resource metav1.APIResource
+}
+
+type indexedParent struct {
+	gv           schema.GroupVersion
+	resource     metav1.APIResource
+	subresources []indexedSubresource
+}
+
+func indexServedResources(served []*metav1.APIResourceList) ([]*indexedParent, error) {
+	type parentKey struct {
+		gv   schema.GroupVersion
+		name string
+	}
+	parentsByKey := make(map[parentKey]*indexedParent)
+	subsByKey := make(map[parentKey][]indexedSubresource)
+	parents := make([]*indexedParent, 0)
+
+	for _, list := range served {
+		if list == nil {
+			continue
+		}
+		gv, err := schema.ParseGroupVersion(list.GroupVersion)
+		if err != nil {
+			return nil, fmt.Errorf("parse discovered group/version %q: %w", list.GroupVersion, err)
+		}
+		for _, candidate := range list.APIResources {
+			if parentName, subName, hasSub := strings.Cut(candidate.Name, "/"); hasSub {
+				key := parentKey{gv: gv, name: parentName}
+				subsByKey[key] = append(subsByKey[key], indexedSubresource{
+					name:     subName,
+					resource: candidate,
+				})
+				continue
+			}
+			key := parentKey{gv: gv, name: candidate.Name}
+			if _, exists := parentsByKey[key]; !exists {
+				parent := &indexedParent{
+					gv:       gv,
+					resource: candidate,
+				}
+				parentsByKey[key] = parent
+				parents = append(parents, parent)
+			}
+		}
+	}
+
+	for key, subs := range subsByKey {
+		if parent := parentsByKey[key]; parent != nil {
+			parent.subresources = append(parent.subresources, subs...)
+		}
+	}
+	return parents, nil
+}
+
+// Resolve wildcard selectors using the served endpoints. The REST mapper
+// requires concrete names and treats an empty group as unspecified.
+func (rf *ResourceFetcher) addWildcardResources(rules []admissionregistrationv1.NamedRuleWithOperations, served []*metav1.APIResourceList, info *resourceTypeInfo) ([]admissionregistrationv1.NamedRuleWithOperations, error) {
+	if info.gvkMap == nil {
+		info.gvkMap = make(map[schema.GroupVersionKind]bool)
+	}
+	if info.subresourceMap == nil {
+		info.subresourceMap = make(map[subresourceKey]v1alpha1.Subresource)
+	}
+	var exact []admissionregistrationv1.NamedRuleWithOperations
+	var parents []*indexedParent
+	indexed := false
+
+	for _, rule := range rules {
+		for _, group := range rule.APIGroups {
+			for _, version := range rule.APIVersions {
+				for _, resource := range rule.Resources {
+					parent, subresource, _ := strings.Cut(resource, "/")
+					if group != "*" && version != "*" && parent != "*" && subresource != "*" {
+						exact = append(exact, admissionregistrationv1.NamedRuleWithOperations{
+							RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+								Rule: admissionregistrationv1.Rule{APIGroups: []string{group}, APIVersions: []string{version}, Resources: []string{resource}},
+							},
+						})
+						continue
+					}
+					if !indexed {
+						var err error
+						parents, err = indexServedResources(served)
+						if err != nil {
+							return nil, err
+						}
+						indexed = true
+					}
+					for _, entry := range parents {
+						if !matchesAdmissionSelector(group, entry.gv.Group) ||
+							!matchesAdmissionSelector(version, entry.gv.Version) ||
+							!matchesAdmissionSelector(parent, entry.resource.Name) {
+							continue
+						}
+						if subresource == "" || subresource == "*" {
+							if (!rf.ClusterWideResources || !entry.resource.Namespaced) &&
+								(len(entry.resource.Verbs) == 0 || slices.Contains(entry.resource.Verbs, "list")) {
+								info.gvkMap[entry.gv.WithKind(entry.resource.Kind)] = true
+							}
+						}
+						if subresource != "" {
+							for _, child := range entry.subresources {
+								if rf.ClusterWideResources && child.resource.Namespaced {
+									continue
+								}
+								if !matchesAdmissionSelector(subresource, child.name) {
+									continue
+								}
+								if !isObjectSubresource(entry.gv.Group, entry.resource.Name, child.name, child.resource) {
+									continue
+								}
+								subGVK := schema.GroupVersionKind{
+									Group:   child.resource.Group,
+									Version: child.resource.Version,
+									Kind:    child.resource.Kind,
+								}
+								// Discovery can omit a subresource's group and version when it inherits them from its parent.
+								if subGVK.Group == "" {
+									subGVK.Group = entry.gv.Group
+								}
+								if subGVK.Version == "" {
+									subGVK.Version = entry.gv.Version
+								}
+								parentGVR := entry.gv.WithResource(entry.resource.Name)
+								key := subresourceKey{
+									GroupVersionKind: subGVK,
+									parent:           parentGVR,
+									name:             child.name,
+								}
+								info.subresourceMap[key] = v1alpha1.Subresource{
+									Subresource: child.resource,
+									ParentResource: metav1.APIResource{
+										Group:   entry.gv.Group,
+										Version: entry.gv.Version,
+										Kind:    entry.resource.Kind,
+										Name:    entry.resource.Name,
+									},
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return exact, nil
 }
 
 func (rf *ResourceFetcher) addToresourceTypeInfo(
 	kind string,
 	info *resourceTypeInfo,
-) {
+) error {
 	group, version, kind, subresource := kubeutils.ParseKindSelector(kind)
+	return rf.addDiscoveredResource(group, version, kind, subresource, info)
+}
+
+func (rf *ResourceFetcher) addDiscoveredResource(group, version, kind, subresource string, info *resourceTypeInfo) error {
+	if subresource != "" && subresource != "*" && strings.ContainsAny(subresource, "*?") {
+		return nil
+	}
 	resourceDefs, err := rf.Client.Discovery().FindResources(group, version, kind, subresource)
+	if errors.Is(err, dclient.ErrResourceNotFound) {
+		return nil
+	}
 	if err != nil {
-		log.Log.V(2).Info("Failed to find resource", "kind", kind, "error", err)
-		return
+		return fmt.Errorf("discover resource %s: %w", kind, err)
 	}
 
 	for parent, child := range resourceDefs {
@@ -241,14 +500,32 @@ func (rf *ResourceFetcher) addToresourceTypeInfo(
 		}
 
 		if parent.SubResource == "" {
+			if len(child.Verbs) > 0 && !slices.Contains(child.Verbs, "list") {
+				continue
+			}
 			info.gvkMap[parent.GroupVersionKind()] = true
 		} else {
+			if !isObjectSubresource(parent.Group, parent.Resource, parent.SubResource, child) {
+				continue
+			}
 			subGVK := schema.GroupVersionKind{
 				Group:   child.Group,
 				Version: child.Version,
 				Kind:    child.Kind,
 			}
-			info.subresourceMap[subGVK] = v1alpha1.Subresource{
+			// Discovery can omit a subresource's group and version when it inherits them from its parent.
+			if subGVK.Group == "" {
+				subGVK.Group = parent.Group
+			}
+			if subGVK.Version == "" {
+				subGVK.Version = parent.Version
+			}
+			key := subresourceKey{
+				GroupVersionKind: subGVK,
+				parent:           parent.GroupVersionResource(),
+				name:             parent.SubResource,
+			}
+			info.subresourceMap[key] = v1alpha1.Subresource{
 				Subresource: child,
 				ParentResource: metav1.APIResource{
 					Group:   parent.Group,
@@ -259,72 +536,153 @@ func (rf *ResourceFetcher) addToresourceTypeInfo(
 			}
 		}
 	}
+	return nil
 }
 
+type nonObjectEndpoint struct {
+	group       string
+	resource    string
+	subresource string
+}
+
+var knownNonObjectSubresources = map[nonObjectEndpoint]bool{
+	{group: "", resource: "pods", subresource: "attach"}:      true,
+	{group: "", resource: "pods", subresource: "exec"}:        true,
+	{group: "", resource: "pods", subresource: "log"}:         true,
+	{group: "", resource: "pods", subresource: "portforward"}: true,
+	{group: "", resource: "pods", subresource: "proxy"}:       true,
+	{group: "", resource: "nodes", subresource: "proxy"}:      true,
+	{group: "", resource: "services", subresource: "proxy"}:   true,
+}
+
+func isObjectSubresource(parentGroup, parentResource, subresource string, apiResource metav1.APIResource) bool {
+	if knownNonObjectSubresources[nonObjectEndpoint{group: parentGroup, resource: parentResource, subresource: subresource}] {
+		return false
+	}
+	if len(apiResource.Verbs) > 0 && !slices.Contains(apiResource.Verbs, "get") {
+		return false
+	}
+	return true
+}
+
+// listResources fetches matched resources sequentially, preserving API groups and subresource identities.
 func (rf *ResourceFetcher) listResources(
+	ctx context.Context,
 	info *resourceTypeInfo,
 ) (map[string]*unstructured.Unstructured, error) {
+	return rf.listResourcesWithPreloaded(ctx, info, nil)
+}
+
+func (rf *ResourceFetcher) listResourcesWithPreloaded(
+	ctx context.Context,
+	info *resourceTypeInfo,
+	preloadedParents map[schema.GroupVersionKind][]unstructured.Unstructured,
+) (map[string]*unstructured.Unstructured, error) {
 	result := make(map[string]*unstructured.Unstructured)
+	parentLists := make(map[schema.GroupVersionKind][]unstructured.Unstructured, len(info.gvkMap)+len(preloadedParents))
+	for gvk, items := range preloadedParents {
+		parentLists[gvk] = items
+	}
 
 	// list standard resources
 	for gvk := range info.gvkMap {
+		requestCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		resourceList, err := rf.Client.ListResource(
-			context.TODO(),
+			requestCtx,
 			gvk.GroupVersion().String(),
 			gvk.Kind,
 			rf.Namespace,
 			nil,
 		)
+		cancel()
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				return nil, err
+			}
 			log.Log.V(3).Info("failed to list resource", "gvk", gvk, "error", err)
 			continue
 		}
+		parentLists[gvk] = resourceList.Items
 		for _, resource := range resourceList.Items {
-			key := fmt.Sprintf("%s::%s::%s", gvk.Kind, resource.GetNamespace(), resource.GetName())
+			key := fmt.Sprintf("%s::%s::%s", gvk.String(), resource.GetNamespace(), resource.GetName())
 			resource.SetGroupVersionKind(gvk)
 			result[key] = resource.DeepCopy()
 		}
 	}
 
 	// list subresources
-	for subGVK, subresource := range info.subresourceMap {
+	for key, subresource := range info.subresourceMap {
+		subGVK := key.GroupVersionKind
 		parentGV := schema.GroupVersion{
 			Group:   subresource.ParentResource.Group,
 			Version: subresource.ParentResource.Version,
 		}
-		resourceList, err := rf.Client.ListResource(
-			context.TODO(),
-			parentGV.String(),
-			subresource.ParentResource.Kind,
-			rf.Namespace,
-			nil,
-		)
-		if err != nil {
-			log.Log.V(3).Info("failed to list parent resource", "gv", parentGV, "kind", subresource.ParentResource.Kind, "error", err)
-			continue
-		}
-
-		for _, parent := range resourceList.Items {
-			subresourceName := strings.Split(subresource.Subresource.Name, "/")[1]
-			resource, err := rf.Client.GetResource(
-				context.TODO(),
+		parentGVK := parentGV.WithKind(subresource.ParentResource.Kind)
+		parents, cached := parentLists[parentGVK]
+		if !cached {
+			requestCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+			resourceList, err := rf.Client.ListResource(
+				requestCtx,
 				parentGV.String(),
 				subresource.ParentResource.Kind,
 				rf.Namespace,
+				nil,
+			)
+			cancel()
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if errors.Is(err, context.DeadlineExceeded) {
+					return nil, err
+				}
+				log.Log.V(3).Info("failed to list parent resource", "gv", parentGV, "kind", subresource.ParentResource.Kind, "error", err)
+				continue
+			}
+			parents = resourceList.Items
+			parentLists[parentGVK] = parents
+		}
+
+		for _, parent := range parents {
+			subresourceName := strings.Split(subresource.Subresource.Name, "/")[1]
+			requestCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+			resource, err := rf.Client.GetResource(
+				requestCtx,
+				parentGV.String(),
+				subresource.ParentResource.Kind,
+				parent.GetNamespace(),
 				parent.GetName(),
 				subresourceName,
 			)
+			cancel()
 			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if errors.Is(err, context.DeadlineExceeded) {
+					return nil, err
+				}
 				log.Log.V(3).Info("failed to get subresource", "parent", parent.GetName(), "subresource", subresourceName, "error", err)
 				continue
 			}
 
-			key := fmt.Sprintf("%s::%s::%s", subGVK.Kind, resource.GetNamespace(), resource.GetName())
+			resourceKey := fmt.Sprintf("%s::%s::%s::%s::%s", subGVK.String(), key.parent.String(), subresourceName, resource.GetNamespace(), resource.GetName())
 			resource.SetGroupVersionKind(subGVK)
-			result[key] = resource.DeepCopy()
+			loaded := resource.DeepCopy()
+			result[resourceKey] = loaded
+			if rf.RequestInfo != nil {
+				rf.RequestInfo[loaded] = ResourceRequestInfo{
+					ParentKind:     parentGV.WithKind(subresource.ParentResource.Kind),
+					ParentResource: key.parent,
+					Subresource:    subresourceName,
+				}
+			}
 		}
 	}
-	return result, nil
+	return result, ctx.Err()
 }
 
 // GetResourcesWithTest with gets matched resources by the given policies

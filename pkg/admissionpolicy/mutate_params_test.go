@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"testing"
 
+	"k8s.io/apiserver/pkg/admission"
+
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	kubeutils "github.com/kyverno/kyverno/pkg/utils/kube"
@@ -102,7 +104,6 @@ func Test_Mutate_ClusterScopedResourceWithParamRef(t *testing.T) {
 			}
 			resource, err := kubeutils.BytesToUnstructured(rawResource)
 			assert.NilError(t, err)
-			gvk := resource.GroupVersionKind()
 			gvr := schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}
 
 			// param ConfigMap seeded into the fake dynamic client
@@ -128,7 +129,7 @@ func Test_Mutate_ClusterScopedResourceWithParamRef(t *testing.T) {
 			client := dclient.NewFakeClientWithDisco(dyn, kube, namespacedDisco{dclient.NewFakeDiscoveryClient(nil)})
 
 			data := engineapi.NewMutatingAdmissionPolicyData(&policy, binding)
-			er, err := Mutate(data, *resource, gvk, gvr, nil, client, nil, false, true)
+			er, err := Mutate(data, *resource, nil, gvr, nil, client, nil, false, true, "", admission.Create)
 
 			if tc.wantErr != "" {
 				assert.ErrorContains(t, err, tc.wantErr)

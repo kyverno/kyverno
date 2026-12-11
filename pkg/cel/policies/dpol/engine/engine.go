@@ -53,6 +53,12 @@ func NewEngine(nsResolver engine.NamespaceResolver, mapper meta.RESTMapper, cont
 }
 
 func (e *Engine) Handle(ctx context.Context, policy Policy, resource unstructured.Unstructured) (EngineResponse, error) {
+	return e.HandleWithAttributes(ctx, policy, resource, nil)
+}
+
+// HandleWithAttributes preserves a discovered endpoint's identity when its response has a different kind.
+// A nil attributes value derives the endpoint from the resource, as ordinary deletion scans do.
+func (e *Engine) HandleWithAttributes(ctx context.Context, policy Policy, resource unstructured.Unstructured, attributes admission.Attributes) (EngineResponse, error) {
 	// A shared CEL cost budget for every policy this call evaluates (requestbudget.Ensure
 	// is a no-op if the webhook handler already set one on ctx).
 	ctx, _ = requestbudget.Ensure(ctx)
@@ -90,25 +96,26 @@ func (e *Engine) Handle(ctx context.Context, policy Policy, resource unstructure
 			return withTrace(EngineResponse{}, errored(err)), err
 		}
 
-		mapping, err := e.mapper.RESTMapping(resource.GroupVersionKind().GroupKind(), resource.GroupVersionKind().Version)
-		if err != nil {
-			return withTrace(EngineResponse{}, errored(err)), err
+		attr := attributes
+		if attr == nil {
+			mapping, err := e.mapper.RESTMapping(resource.GroupVersionKind().GroupKind(), resource.GroupVersionKind().Version)
+			if err != nil {
+				return withTrace(EngineResponse{}, errored(err)), err
+			}
+			attr = admission.NewAttributesRecord(
+				&resource,
+				nil,
+				resource.GroupVersionKind(),
+				namespace,
+				resource.GetName(),
+				mapping.Resource,
+				"",
+				admission.Create,
+				nil,
+				false,
+				nil,
+			)
 		}
-
-		// create admission attributes
-		attr := admission.NewAttributesRecord(
-			&resource,
-			nil,
-			resource.GroupVersionKind(),
-			namespace,
-			resource.GetName(),
-			mapping.Resource,
-			"",
-			admission.Create,
-			nil,
-			false,
-			nil,
-		)
 
 		if namespace != "" {
 			ns = e.nsResolver(namespace)

@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	"k8s.io/apiserver/pkg/admission"
+
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	kubeutils "github.com/kyverno/kyverno/pkg/utils/kube"
 	"gotest.tools/v3/assert"
@@ -47,14 +49,14 @@ func TestValidate_BackgroundScan_UserInfoUsernameIsAvailable(t *testing.T) {
 	nodeGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "nodes"}
 
 	// The reports controller passes a non-nil but empty UserInfo for background scans.
-	resp, err := Validate(policyData, *resource, resource.GroupVersionKind(), nodeGVR, map[string]map[string]string{}, nil, &authenticationv1.UserInfo{}, true)
+	resp, err := Validate(policyData, *resource, nil, nodeGVR, map[string]map[string]string{}, nil, &authenticationv1.UserInfo{}, true, "", admission.Create)
 	assert.NilError(t, err)
 	assert.Assert(t, !hasUserInfoError(err, resp), "request.userInfo.username must be available during background scan")
 	assert.Equal(t, 1, len(resp.PolicyResponse.Rules))
 	assert.Equal(t, engineapi.RuleStatusPass, resp.PolicyResponse.Rules[0].Status())
 
 	// A nil UserInfo (the other background-scan entry point) must behave the same.
-	resp, err = Validate(policyData, *resource, resource.GroupVersionKind(), nodeGVR, map[string]map[string]string{}, nil, nil, true)
+	resp, err = Validate(policyData, *resource, nil, nodeGVR, map[string]map[string]string{}, nil, nil, true, "", admission.Create)
 	assert.NilError(t, err)
 	assert.Assert(t, !hasUserInfoError(err, resp), "request.userInfo.username must be available for nil UserInfo too")
 }
@@ -84,7 +86,7 @@ func TestMutate_BackgroundScan_UserInfoUsernameIsAvailable(t *testing.T) {
 
 	// Empty UserInfo (background scan): the matchCondition references request.userInfo.username,
 	// which must be available so evaluation does not error.
-	resp, err := Mutate(policyData, *resource, resource.GroupVersionKind(), cmGVR, map[string]map[string]string{}, nil, &authenticationv1.UserInfo{}, true, true)
+	resp, err := Mutate(policyData, *resource, nil, cmGVR, map[string]map[string]string{}, nil, &authenticationv1.UserInfo{}, true, true, "", admission.Create)
 	assert.NilError(t, err)
 	assert.Assert(t, !hasUserInfoError(err, resp), "request.userInfo.username must be available for MAP background scan")
 }
@@ -130,7 +132,7 @@ func TestValidate_BackgroundScan_GroupsAndUIDAreAvailable(t *testing.T) {
 			}
 			policyData := engineapi.NewValidatingAdmissionPolicyData(policy)
 
-			resp, err := Validate(policyData, *resource, resource.GroupVersionKind(), nodeGVR, map[string]map[string]string{}, nil, &authenticationv1.UserInfo{}, true)
+			resp, err := Validate(policyData, *resource, nil, nodeGVR, map[string]map[string]string{}, nil, &authenticationv1.UserInfo{}, true, "", admission.Create)
 			assert.NilError(t, err)
 			assert.Assert(t, !noSuchKey(tc.field, err, resp), "request.userInfo.%s must be available during background scan", tc.field)
 			assert.Equal(t, engineapi.RuleStatusPass, resp.PolicyResponse.Rules[0].Status(), "the synthetic scan user must not be a privileged group / known uid")
@@ -179,7 +181,7 @@ func TestValidate_RealUserInfoIsPreserved(t *testing.T) {
 	nodeGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "nodes"}
 
 	realUser := &authenticationv1.UserInfo{Username: "system:serviceaccount:kube-system:cronjob-controller"}
-	resp, err := Validate(policyData, *resource, resource.GroupVersionKind(), nodeGVR, map[string]map[string]string{}, nil, realUser, true)
+	resp, err := Validate(policyData, *resource, nil, nodeGVR, map[string]map[string]string{}, nil, realUser, true, "", admission.Create)
 	assert.NilError(t, err)
 	assert.Equal(t, 1, len(resp.PolicyResponse.Rules))
 	assert.Equal(t, engineapi.RuleStatusFail, resp.PolicyResponse.Rules[0].Status(), "the real username must be used, so the policy fails")

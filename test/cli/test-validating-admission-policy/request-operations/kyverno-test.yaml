@@ -1,0 +1,23 @@
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: native-request-operations
+policies:
+- policy.yaml
+resources:
+- resource.yaml
+results:
+- isValidatingAdmissionPolicy: true
+  kind: ConfigMap
+  operation: DELETE
+  policy: check-request-operation
+  resources:
+  - protected-config
+  result: fail
+- isValidatingAdmissionPolicy: true
+  kind: ConfigMap
+  operation: UPDATE
+  policy: check-request-operation
+  resources:
+  - protected-config
+  result: pass

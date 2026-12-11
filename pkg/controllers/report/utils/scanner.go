@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apiserver/pkg/admission"
 	"k8s.io/apiserver/pkg/admission/plugin/policy/mutating/patch"
 	corev1listers "k8s.io/client-go/listers/core/v1"
 )
@@ -303,7 +304,7 @@ func (s *scanner) ScanResource(
 					policyData.AddBinding(binding)
 				}
 			}
-			res, err := admissionpolicy.Validate(policyData, resource, resource.GroupVersionKind(), gvr, map[string]map[string]string{}, s.client, &authenticationv1.UserInfo{}, false)
+			res, err := admissionpolicy.Validate(policyData, resource, nil, gvr, map[string]map[string]string{}, s.client, &authenticationv1.UserInfo{}, false, "", admission.Create)
 			results[&vaps[i]] = ScanResult{&res, err}
 		}
 	}
@@ -315,7 +316,7 @@ func (s *scanner) ScanResource(
 					policyData.AddBinding(binding)
 				}
 			}
-			res, err := admissionpolicy.Mutate(policyData, resource, resource.GroupVersionKind(), gvr, map[string]map[string]string{}, s.client, &authenticationv1.UserInfo{}, false, true)
+			res, err := admissionpolicy.Mutate(policyData, resource, nil, gvr, map[string]map[string]string{}, s.client, &authenticationv1.UserInfo{}, false, true, "", admission.Create)
 			results[&maps[i]] = ScanResult{&res, err}
 		}
 	}
