@@ -217,7 +217,7 @@ metadata:
   generation: 2
   labels:
     app.kubernetes.io/managed-by: kyverno
-    audit.kyverno.io/resource.hash: dae620c229e01ae80bf829cfd8325920
+    audit.kyverno.io/resource.hash: 99e37afe0177b67cf9428b6f7ccecfcd8dba99f68856940d8ddfc3dedb13456
     audit.kyverno.io/resource.uid: bb228314-0e3e-42c2-b945-63efe9279ad4
     cpol.kyverno.io/disallow-capabilities: "226174"
     cpol.kyverno.io/disallow-capabilities-strict: "226697"
