@@ -2,6 +2,7 @@ package policy
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -16,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/restmapper"
+	clienttesting "k8s.io/client-go/testing"
 )
 
 // newFakeRESTMapper builds APIGroupResources by hand instead of hitting a
@@ -618,6 +620,14 @@ func TestGetGpolTriggers_WildcardAPIGroups(t *testing.T) {
 			"apiVersion": "v1", "kind": "Namespace",
 			"metadata": map[string]any{"name": "existing-ns", "uid": "namespace-uid"},
 		}},
+		&unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1", "kind": "Namespace",
+			"metadata": map[string]any{
+				"name":   "labeled-ns",
+				"uid":    "labeled-namespace-uid",
+				"labels": map[string]any{"team": "a"},
+			},
+		}},
 	)
 	require.NoError(t, err)
 
@@ -654,6 +664,7 @@ func TestGetGpolTriggers_WildcardAPIGroups(t *testing.T) {
 		resource             string
 		scope                *admissionregistrationv1.ScopeType
 		policyNamespace      string
+		objectSelector       *metav1.LabelSelector
 		wantNoList           bool
 		excludeCore          bool
 		excludeAlpha         bool
@@ -738,7 +749,7 @@ func TestGetGpolTriggers_WildcardAPIGroups(t *testing.T) {
 		{
 			name:   "cluster scope includes cluster-scoped resources",
 			groups: []string{"*"}, versions: []string{"v1"}, resource: "namespaces", scope: &clusterScope,
-			wantNames: []string{"existing-ns"},
+			wantNames: []string{"existing-ns", "labeled-ns"},
 		},
 		{
 			name:   "namespaced scope excludes cluster-scoped resources",
@@ -752,6 +763,17 @@ func TestGetGpolTriggers_WildcardAPIGroups(t *testing.T) {
 		{
 			name:   "namespaced policy skips other Namespaces",
 			groups: []string{""}, versions: []string{"v1"}, resource: "namespaces", policyNamespace: "other-ns",
+		},
+		{
+			name:   "namespaced policy skips its Namespace when the object selector does not match",
+			groups: []string{""}, versions: []string{"v1"}, resource: "namespaces", policyNamespace: "existing-ns",
+			objectSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"team": "a"}},
+		},
+		{
+			name:   "namespaced policy keeps its Namespace when the object selector matches",
+			groups: []string{""}, versions: []string{"v1"}, resource: "namespaces", policyNamespace: "labeled-ns",
+			objectSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"team": "a"}},
+			wantNames:      []string{"labeled-ns"},
 		},
 		{
 			name:   "namespaced policy skips Nodes before listing",
@@ -770,6 +792,7 @@ func TestGetGpolTriggers_WildcardAPIGroups(t *testing.T) {
 				resource = "configmaps"
 			}
 			match := &admissionregistrationv1.MatchResources{
+				ObjectSelector: tc.objectSelector,
 				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
 					ResourceNames: tc.resourceNames,
 					RuleWithOperations: admissionregistrationv1.RuleWithOperations{
@@ -831,6 +854,15 @@ func TestGetGpolTriggers_WildcardAPIGroups(t *testing.T) {
 			dynamicClient := client.GetDynamicInterface().(*dynamicfake.FakeDynamicClient)
 			dynamicClient.ClearActions()
 			triggers := pc.getGpolTriggers(match, tc.policyNamespace)
+			if resource == "namespaces" && tc.policyNamespace != "" {
+				actions := dynamicClient.Actions()
+				require.Len(t, actions, 1)
+				require.True(t, actions[0].Matches("list", "namespaces"))
+				list, ok := actions[0].(clienttesting.ListAction)
+				require.True(t, ok)
+				assert.Empty(t, list.GetNamespace())
+				assert.Equal(t, "metadata.name="+tc.policyNamespace, list.GetListRestrictions().Fields.String())
+			}
 			if tc.wantNoList {
 				for _, action := range dynamicClient.Actions() {
 					assert.False(t, action.Matches("list", resource), "unexpected LIST for %s", resource)
@@ -886,4 +918,31 @@ func TestGetGpolTriggers_WildcardAPIGroups(t *testing.T) {
 		}, versionsBySubresource)
 	})
 
+	t.Run("namespace list error does not block other triggers", func(t *testing.T) {
+		dynamicClient := client.GetDynamicInterface().(*dynamicfake.FakeDynamicClient)
+		dynamicClient.ClearActions()
+		dynamicClient.PrependReactor("list", "namespaces", func(clienttesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("namespace list failed")
+		})
+		match := &admissionregistrationv1.MatchResources{
+			ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+				RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+					Rule: admissionregistrationv1.Rule{
+						APIGroups:   []string{""},
+						APIVersions: []string{"v1"},
+						Resources:   []string{"namespaces", "configmaps"},
+					},
+				},
+			}},
+		}
+
+		triggers := pc.getGpolTriggers(match, "default")
+		actions := dynamicClient.Actions()
+		require.Len(t, actions, 2)
+		assert.True(t, actions[0].Matches("list", "namespaces"))
+		assert.True(t, actions[1].Matches("list", "configmaps"))
+		require.Len(t, triggers, 1)
+		assert.Equal(t, "core-config", triggers[0].GetName())
+		assert.Equal(t, "default", triggers[0].GetNamespace())
+	})
 }
