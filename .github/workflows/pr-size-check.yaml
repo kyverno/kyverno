@@ -1,0 +1,110 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+
+# Enforces CONTRIBUTING.md "Keep PRs small": a PR over the line limit gets the `needs-demo` label and a comment
+# asking the author to split it or demo it. A maintainer adds `demo-done` after the demo, which clears the label.
+# Uses only the GitHub API; never checks out or runs PR code.
+
+name: PR size check
+
+on:
+  pull_request_target:
+    branches:
+      - main
+    # `edited` covers a PR retargeted to main.
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled, edited]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow_ref }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  size:
+    name: PR size
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read # Lists changed files.
+      issues: write # Adds/removes labels and posts the comment.
+    steps:
+      - name: Count hand-written lines
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const LIMIT = 500;
+            const NEEDS_DEMO = 'needs-demo';
+            const DEMO_DONE = 'demo-done';
+            const MARKER = '<!-- pr-size-check -->';
+            // Generated files: the same list as .coderabbit.yaml's path_filters (keep the two in sync), plus
+            // go.sum. Non-Go files under test/ are fixtures; Go code there (test/integration, test/fuzz) counts.
+            const EXCLUDED = [
+              /^pkg\/client\//,
+              /^api\/.*\/zz_generated\.[^/]*\.go$/,
+              /^config\/crds\/.*\.yaml$/,
+              /^cmd\/cli\/kubectl-kyverno\/(config|data)\/crds\//,
+              /^charts\/kyverno\/charts\/crds\/templates\//,
+              /^config\/install-latest-testing\.yaml$/,
+              /^docs\/user\/crd\//,
+              /^docs\/user\/cli\/(commands|crd)\//,
+              /^charts\/(.*\/)?README\.md$/,
+              /^pkg\/clients\/.*\.generated\.go$/,
+              /^pkg\/config\/mocks\/mock_config\.go$/,
+              /^go\.sum$/,
+              /^test\/(?!.*\.go$)/,
+            ];
+
+            const pr = context.payload.pull_request;
+            const { owner, repo } = context.repo;
+            const issue_number = pr.number;
+            const labels = pr.labels.map((l) => l.name);
+
+            const files = await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number: issue_number, per_page: 100 });
+            // listFiles returns at most 3,000 files; a PR it can't list in full is oversized regardless.
+            const truncated = files.length < pr.changed_files;
+            const counted = files.filter((f) => !EXCLUDED.some((re) => re.test(f.filename)));
+            const lines = counted.reduce((sum, f) => sum + f.additions + f.deletions, 0);
+            core.info(`${lines} hand-written changed lines across ${counted.length} files (limit ${LIMIT}, truncated: ${truncated})`);
+
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number, per_page: 100 });
+            const own = comments.find((c) => c.user?.login === 'github-actions[bot]' && c.body?.includes(MARKER));
+            const rule = '[Keep PRs small](https://github.com/kyverno/kyverno/blob/main/CONTRIBUTING.md#keep-prs-small)';
+
+            if (labels.includes(DEMO_DONE) || (!truncated && lines <= LIMIT)) {
+              if (labels.includes(NEEDS_DEMO)) {
+                await github.rest.issues.removeLabel({ owner, repo, issue_number, name: NEEDS_DEMO });
+              }
+              if (own) {
+                const reason = labels.includes(DEMO_DONE)
+                  ? `This PR has been demoed (\`${DEMO_DONE}\`).`
+                  : `This PR now changes **${lines}** hand-written lines, within the ~${LIMIT}-line limit in ${rule}.`;
+                const body = `${MARKER}\n✅ ${reason} No demo needed.`;
+                if (own.body !== body) {
+                  await github.rest.issues.updateComment({ owner, repo, comment_id: own.id, body });
+                }
+              }
+              return;
+            }
+
+            if (!labels.includes(NEEDS_DEMO)) {
+              await github.rest.issues.addLabels({ owner, repo, issue_number, labels: [NEEDS_DEMO] });
+            }
+            const size = truncated
+              ? `more than ${files.length} files, too many for the GitHub API to list`
+              : `**${lines}** hand-written lines (not counting generated files or \`test/\` fixtures)`;
+            const body = [
+              MARKER,
+              `This PR changes ${size}, which is over the ~${LIMIT}-line limit in ${rule}.`,
+              '',
+              'Before it is reviewed, please either:',
+              '- split it into smaller, single-purpose PRs, or',
+              '- demo it: present it at a [Kyverno maintainers meeting](https://kyverno.io/community/#community-meetings) (add it to the agenda and link the agenda item here), or post a recorded demo video on this PR.',
+              '',
+              `After the demo, a maintainer will add the \`${DEMO_DONE}\` label.`,
+            ].join('\n');
+            if (!own) {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            } else if (own.body !== body) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: own.id, body });
+            }

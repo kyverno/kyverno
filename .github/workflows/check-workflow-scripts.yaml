@@ -17,6 +17,7 @@ on:
       - .github/tests/**
       - .github/workflows/check-workflow-scripts.yaml
       - .github/workflows/e2e-gate.yaml
+      - .github/workflows/pr-size-check.yaml
       - .github/actions/workflow/failure-issue/**
       # Read by the tests of the Tests workflow.
       - .github/workflows/check-tests.yaml
