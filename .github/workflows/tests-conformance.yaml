@@ -13,6 +13,12 @@ on:
       release-sha:
         type: string
         default: ""
+      ref:
+        description: >-
+          Git ref or commit SHA to check out when testing a commit other than
+          github.sha (for example, a pull request head SHA from an issue_comment run).
+        type: string
+        default: ""
       matrix:
         description: >-
           Kubernetes versions to test: full runs every supported version,
@@ -43,7 +49,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -65,7 +71,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -88,7 +94,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -112,7 +118,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -134,7 +140,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -156,7 +162,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -178,7 +184,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -201,7 +207,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -223,7 +229,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -246,7 +252,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -271,7 +277,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -317,7 +323,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -341,7 +347,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -364,7 +370,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -388,7 +394,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -411,7 +417,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -434,7 +440,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -458,7 +464,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -481,7 +487,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -505,7 +511,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -527,7 +533,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -550,7 +556,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -574,7 +580,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -597,7 +603,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -621,7 +627,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -645,7 +651,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -667,7 +673,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -690,7 +696,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -714,7 +720,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -737,7 +743,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - name: Install helm
         uses: ./.github/actions/tools/helm
@@ -791,7 +797,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - if: inputs.release-candidate
         uses: ./.github/actions/release/restore
@@ -875,7 +881,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - name: Install helm
         uses: ./.github/actions/tools/helm
@@ -955,7 +961,7 @@ jobs:
       - name: Checkout kyverno/kyverno
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - name: Install helm
         uses: ./.github/actions/tools/helm
@@ -1005,7 +1011,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - name: Install helm
         uses: ./.github/actions/tools/helm
@@ -1065,7 +1071,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - name: Install helm
         uses: ./.github/actions/tools/helm
@@ -1120,7 +1126,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
@@ -1152,7 +1158,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release-sha || github.sha }}
+          ref: ${{ inputs.release-sha || inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tests/conformance/run
         with:
