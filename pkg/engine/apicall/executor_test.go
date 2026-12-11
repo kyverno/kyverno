@@ -2,6 +2,7 @@ package apicall
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -356,6 +357,11 @@ func Test_ExecuteServiceCall_BlocklistRejectsRedirectToMetadataHost(t *testing.T
 
 	_, err := testExecutor().Execute(context.Background(), getServiceCall(src.URL))
 	assert.ErrorContains(t, err, "blocked")
+}
+
+func Test_ServiceTLSConfig_RequiresTLS13(t *testing.T) {
+	config := serviceTLSConfig(nil)
+	assert.Equal(t, config.MinVersion, uint16(tls.VersionTLS13))
 }
 
 func caBundlePEM(t *testing.T, srv *httptest.Server) string {
