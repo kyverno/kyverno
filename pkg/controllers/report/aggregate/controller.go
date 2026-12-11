@@ -1,7 +1,9 @@
 package aggregate
 
 import (
+	"cmp"
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -845,14 +847,11 @@ func (c *controller) backReconcile(ctx context.Context, logger logr.Logger, _, n
 			return err
 		}
 	}
+	var results []openreportsv1alpha1.ReportResult
 	// if there was no error aggregating the report we can delete ephemeral reports
 	defer func() {
 		if err == nil {
-			for _, ephemeralReport := range ephemeralReports {
-				if err := deleteReport(ctx, ephemeralReport, c.client, c.orClient); err != nil {
-					logger.Error(err, "failed to delete ephemeral report")
-				}
-			}
+			c.cleanupEphemeralReports(ctx, logger, ephemeralReports, len(results) == 0)
 		}
 	}()
 	// aggregate reports
@@ -890,9 +889,9 @@ func (c *controller) backReconcile(ctx context.Context, logger logr.Logger, _, n
 	}
 	reports = append(reports, ephemeralReports...)
 	merged := map[string]openreportsv1alpha1.ReportResult{}
-	MergeReports(maps, merged, types.UID(name), reports...)
+	watermarks := mergeReports(maps, merged, types.UID(name), reports...)
 	policySet := sets.New[string]() // collect policies for cache population
-	results := make([]openreportsv1alpha1.ReportResult, 0, len(merged))
+	results = make([]openreportsv1alpha1.ReportResult, 0, len(merged))
 	for _, result := range merged {
 		results = append(results, result)
 		if result.Policy != "" {
@@ -922,6 +921,9 @@ func (c *controller) backReconcile(ctx context.Context, logger logr.Logger, _, n
 		if len(ephemeralReports) == 0 && report.GetResourceVersion() != "" {
 			desired := reportutils.DeepCopy(report)
 			reportutils.SetResults(desired, results...)
+			if err := reportutils.SetUnmatchedMutatingAdmissionPolicyWatermarks(desired, watermarks); err != nil {
+				return err
+			}
 			if utils.ReportsAreIdentical(report, desired) {
 				c.cacheMu.Lock()
 				c.reportUUIDToPolicyCache[string(report.GetUID())] = policySet
@@ -930,6 +932,9 @@ func (c *controller) backReconcile(ctx context.Context, logger logr.Logger, _, n
 			}
 		}
 		reportutils.SetResults(report, results...)
+		if err := reportutils.SetUnmatchedMutatingAdmissionPolicyWatermarks(report, watermarks); err != nil {
+			return err
+		}
 		if report.GetResourceVersion() == "" {
 			r, err := reportutils.CreatePermanentReport(ctx, report, c.client, c.orClient)
 			if err != nil {
@@ -952,4 +957,80 @@ func (c *controller) backReconcile(ctx context.Context, logger logr.Logger, _, n
 		}
 	}
 	return nil
+}
+
+func (c *controller) cleanupEphemeralReports(
+	ctx context.Context,
+	logger logr.Logger,
+	ephemeralReports []reportsv1.ReportInterface,
+	noPermanentReport bool,
+) {
+	if len(ephemeralReports) == 0 {
+		return
+	}
+	ordered := slices.Clone(ephemeralReports)
+	slices.SortStableFunc(ordered, func(a, b reportsv1.ReportInterface) int {
+		aPolicies, aTime := reportutils.UnmatchedMutatingAdmissionPolicies(a)
+		bPolicies, bTime := reportutils.UnmatchedMutatingAdmissionPolicies(b)
+		if x := cmp.Compare(boolInt(len(aPolicies) > 0), boolInt(len(bPolicies) > 0)); x != 0 {
+			return x
+		}
+		if len(aPolicies) > 0 {
+			if x := cmp.Compare(boolInt(!hasMAPResult(a)), boolInt(!hasMAPResult(b))); x != 0 {
+				return x
+			}
+			return aTime.Compare(bTime)
+		}
+		return 0
+	})
+	var failed []reportsv1.ReportInterface
+	for _, ephemeralReport := range ordered {
+		// Without a surviving permanent report, keep tombstone ephemeral reports
+		// until every older matching input that they suppress has been deleted.
+		if noPermanentReport && suppressesAnyMAPResult(ephemeralReport, failed) {
+			continue
+		}
+		if err := deleteReport(ctx, ephemeralReport, c.client, c.orClient); err != nil {
+			logger.Error(err, "failed to delete ephemeral report")
+			failed = append(failed, ephemeralReport)
+		}
+	}
+}
+
+func boolInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+func hasMAPResult(report reportsv1.ReportInterface) bool {
+	for _, res := range report.GetResults() {
+		if res.Source == reportutils.SourceMutatingAdmissionPolicy {
+			return true
+		}
+	}
+	return false
+}
+
+func suppressesAnyMAPResult(candidate reportsv1.ReportInterface, reports []reportsv1.ReportInterface) bool {
+	if len(reports) == 0 {
+		return false
+	}
+	policies, scannedAt := reportutils.UnmatchedMutatingAdmissionPolicies(candidate)
+	if len(policies) == 0 {
+		return false
+	}
+	unmatched := sets.New(policies...)
+	for _, r := range reports {
+		for _, res := range r.GetResults() {
+			if res.Source != reportutils.SourceMutatingAdmissionPolicy || !unmatched.Has(res.Policy) {
+				continue
+			}
+			if !time.Unix(res.Timestamp.Seconds, int64(res.Timestamp.Nanos)).After(scannedAt) {
+				return true
+			}
+		}
+	}
+	return false
 }

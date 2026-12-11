@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
@@ -16,11 +17,15 @@ import (
 	reportutils "github.com/kyverno/kyverno/pkg/utils/report"
 	openreportsv1alpha1 "github.com/openreports/reports-api/apis/openreports.io/v1alpha1"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	admissionregistrationv1beta1 "k8s.io/api/admissionregistration/v1beta1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	admissionregistrationv1beta1listers "k8s.io/client-go/listers/admissionregistration/v1beta1"
 	metafake "k8s.io/client-go/metadata/fake"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
@@ -264,4 +269,177 @@ func TestLegacyPoliciesPresent(t *testing.T) {
 			assert.Equal(t, tt.wantPresent, present)
 		})
 	}
+}
+
+func TestBackReconcile_MAPDeleteFailureDoesNotResurrectStaleResult(t *testing.T) {
+	t.Parallel()
+	const (
+		namespace     = "default"
+		uid           = "cm-uid"
+		stalePolicy   = "stale-map"
+		activePolicy  = "active-map"
+		oldReportName = "zzz-old-match"
+		noMatchName   = "aaa-no-match"
+	)
+	scannedAt := time.Unix(200, 500).UTC()
+	staleTS := metav1.Timestamp{Seconds: scannedAt.Add(-time.Second).Unix(), Nanos: 100}
+	freshTS := metav1.Timestamp{Seconds: scannedAt.Add(time.Second).Unix(), Nanos: 200}
+
+	newMAP := func(name string) *admissionregistrationv1beta1.MutatingAdmissionPolicy {
+		return &admissionregistrationv1beta1.MutatingAdmissionPolicy{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   name,
+				Labels: map[string]string{kyverno.LabelEnableVAPReporting: "true"},
+			},
+		}
+	}
+	newEphemeral := func(name string, results []openreportsv1alpha1.ReportResult, unmatched []string, ts time.Time) *reportsv1.EphemeralReport {
+		r := &reportsv1.EphemeralReport{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: namespace,
+				Labels: map[string]string{
+					kyverno.LabelAppManagedBy:    kyverno.ValueKyvernoApp,
+					reportutils.LabelSource:      "background-scan",
+					reportutils.LabelResourceUid: uid,
+				},
+				OwnerReferences: []metav1.OwnerReference{
+					{APIVersion: "v1", Kind: "ConfigMap", Name: "cm", UID: types.UID(uid)},
+				},
+			},
+			Spec: reportsv1.EphemeralReportSpec{Results: results},
+		}
+		require.NoError(t, reportutils.SetUnmatchedMutatingAdmissionPolicies(r, unmatched, ts))
+		return r
+	}
+
+	t.Run("surviving permanent report persists watermark across deletion failure", func(t *testing.T) {
+		t.Parallel()
+		polr := &v1alpha2.PolicyReport{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            uid,
+				Namespace:       namespace,
+				ResourceVersion: "1",
+				Labels:          map[string]string{kyverno.LabelAppManagedBy: kyverno.ValueKyvernoApp},
+			},
+			Results: []v1alpha2.PolicyReportResult{
+				{Source: reportutils.SourceMutatingAdmissionPolicy, Policy: stalePolicy, Timestamp: staleTS},
+				{Source: reportutils.SourceMutatingAdmissionPolicy, Policy: activePolicy, Timestamp: staleTS},
+			},
+		}
+		ephrOld := newEphemeral(oldReportName, []openreportsv1alpha1.ReportResult{
+			{Source: reportutils.SourceMutatingAdmissionPolicy, Policy: stalePolicy, Timestamp: staleTS},
+		}, nil, time.Time{})
+		ephrNoMatch := newEphemeral(noMatchName, nil, []string{stalePolicy}, scannedAt)
+
+		client := versionedfake.NewSimpleClientset(polr, ephrOld, ephrNoMatch)
+		failOldDelete := true
+		client.PrependReactor("delete", "ephemeralreports", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			del := action.(k8stesting.DeleteAction)
+			if failOldDelete && del.GetName() == oldReportName {
+				return true, nil, errors.New("transient delete error")
+			}
+			return false, nil, nil
+		})
+
+		mapIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+		require.NoError(t, mapIndexer.Add(newMAP(stalePolicy)))
+		require.NoError(t, mapIndexer.Add(newMAP(activePolicy)))
+		c := &controller{
+			client:                  client,
+			mapLister:               admissionregistrationv1beta1listers.NewMutatingAdmissionPolicyLister(mapIndexer),
+			cacheMu:                 &sync.Mutex{},
+			reportUUIDToPolicyCache: map[string]sets.Set[string]{},
+		}
+
+		// Reconcile 1: ephrNoMatch deletes cleanly while ephrOld delete fails; watermark must survive on polr.
+		require.NoError(t, c.backReconcile(context.Background(), logr.Discard(), "", namespace, uid))
+		updatedPolr, err := client.Wgpolicyk8sV1alpha2().PolicyReports(namespace).Get(context.Background(), uid, metav1.GetOptions{})
+		require.NoError(t, err)
+		require.Len(t, updatedPolr.Results, 1)
+		assert.Equal(t, activePolicy, updatedPolr.Results[0].Policy)
+		assert.Equal(t, map[string]time.Time{stalePolicy: scannedAt}, reportutils.UnmatchedMutatingAdmissionPolicyWatermarks(updatedPolr))
+
+		_, err = client.ReportsV1().EphemeralReports(namespace).Get(context.Background(), noMatchName, metav1.GetOptions{})
+		assert.True(t, apierrors.IsNotFound(err), "no-match report may be deleted once watermark is persisted")
+		_, err = client.ReportsV1().EphemeralReports(namespace).Get(context.Background(), oldReportName, metav1.GetOptions{})
+		assert.NoError(t, err, "older matching report remains after failed deletion")
+
+		// Reconcile 2: ephrOld is still present and ephrNoMatch is gone; watermark keeps stalePolicy suppressed.
+		failOldDelete = false
+		require.NoError(t, c.backReconcile(context.Background(), logr.Discard(), "", namespace, uid))
+		updatedPolr, err = client.Wgpolicyk8sV1alpha2().PolicyReports(namespace).Get(context.Background(), uid, metav1.GetOptions{})
+		require.NoError(t, err)
+		require.Len(t, updatedPolr.Results, 1)
+		assert.Equal(t, activePolicy, updatedPolr.Results[0].Policy)
+		_, err = client.ReportsV1().EphemeralReports(namespace).Get(context.Background(), oldReportName, metav1.GetOptions{})
+		assert.True(t, apierrors.IsNotFound(err))
+
+		// Reconcile 3: when stalePolicy matches again after the watermark, the watermark is cleared.
+		ephrFresh := newEphemeral("ephr-fresh", []openreportsv1alpha1.ReportResult{
+			{Source: reportutils.SourceMutatingAdmissionPolicy, Policy: stalePolicy, Timestamp: freshTS},
+		}, nil, time.Time{})
+		_, err = client.ReportsV1().EphemeralReports(namespace).Create(context.Background(), ephrFresh, metav1.CreateOptions{})
+		require.NoError(t, err)
+		require.NoError(t, c.backReconcile(context.Background(), logr.Discard(), "", namespace, uid))
+		updatedPolr, err = client.Wgpolicyk8sV1alpha2().PolicyReports(namespace).Get(context.Background(), uid, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Len(t, updatedPolr.Results, 2)
+		assert.Nil(t, reportutils.UnmatchedMutatingAdmissionPolicyWatermarks(updatedPolr))
+	})
+
+	t.Run("deleted permanent report retains tombstone ephemeral report until older match deletes", func(t *testing.T) {
+		t.Parallel()
+		polr := &v1alpha2.PolicyReport{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            uid,
+				Namespace:       namespace,
+				ResourceVersion: "1",
+				Labels:          map[string]string{kyverno.LabelAppManagedBy: kyverno.ValueKyvernoApp},
+			},
+			Results: []v1alpha2.PolicyReportResult{
+				{Source: reportutils.SourceMutatingAdmissionPolicy, Policy: stalePolicy, Timestamp: staleTS},
+			},
+		}
+		ephrOld := newEphemeral(oldReportName, []openreportsv1alpha1.ReportResult{
+			{Source: reportutils.SourceMutatingAdmissionPolicy, Policy: stalePolicy, Timestamp: staleTS},
+		}, nil, time.Time{})
+		ephrNoMatch := newEphemeral(noMatchName, nil, []string{stalePolicy}, scannedAt)
+
+		client := versionedfake.NewSimpleClientset(polr, ephrOld, ephrNoMatch)
+		failOldDelete := true
+		client.PrependReactor("delete", "ephemeralreports", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			del := action.(k8stesting.DeleteAction)
+			if failOldDelete && del.GetName() == oldReportName {
+				return true, nil, errors.New("transient delete error")
+			}
+			return false, nil, nil
+		})
+
+		mapIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+		require.NoError(t, mapIndexer.Add(newMAP(stalePolicy)))
+		c := &controller{
+			client:                  client,
+			mapLister:               admissionregistrationv1beta1listers.NewMutatingAdmissionPolicyLister(mapIndexer),
+			cacheMu:                 &sync.Mutex{},
+			reportUUIDToPolicyCache: map[string]sets.Set[string]{},
+		}
+
+		// Reconcile 1: permanent report is deleted; ephrOld delete fails so ephrNoMatch tombstone must be retained.
+		require.NoError(t, c.backReconcile(context.Background(), logr.Discard(), "", namespace, uid))
+		_, err := client.Wgpolicyk8sV1alpha2().PolicyReports(namespace).Get(context.Background(), uid, metav1.GetOptions{})
+		assert.True(t, apierrors.IsNotFound(err))
+		_, err = client.ReportsV1().EphemeralReports(namespace).Get(context.Background(), noMatchName, metav1.GetOptions{})
+		assert.NoError(t, err, "tombstone must be retained while older matching report failed to delete")
+
+		// Reconcile 2: ephrOld delete now succeeds; permanent report stays absent and both ephemeral reports are removed.
+		failOldDelete = false
+		require.NoError(t, c.backReconcile(context.Background(), logr.Discard(), "", namespace, uid))
+		_, err = client.Wgpolicyk8sV1alpha2().PolicyReports(namespace).Get(context.Background(), uid, metav1.GetOptions{})
+		assert.True(t, apierrors.IsNotFound(err), "stale result must not be resurrected")
+		_, err = client.ReportsV1().EphemeralReports(namespace).Get(context.Background(), oldReportName, metav1.GetOptions{})
+		assert.True(t, apierrors.IsNotFound(err))
+		_, err = client.ReportsV1().EphemeralReports(namespace).Get(context.Background(), noMatchName, metav1.GetOptions{})
+		assert.True(t, apierrors.IsNotFound(err))
+	})
 }

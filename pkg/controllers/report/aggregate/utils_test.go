@@ -107,6 +107,11 @@ func TestAggregateResults_RemovesPreviouslyMatchingNativeMutation(t *testing.T) 
 	assert.Equal(t, []openreportsv1alpha1.ReportResult{unrelated}, aggregate.AggregateResults(maps, uid, permanent, noMatch))
 	assert.Equal(t, []openreportsv1alpha1.ReportResult{unrelated}, aggregate.AggregateResults(maps, uid, noMatch, permanent))
 
+	require.NoError(t, reportutils.SetUnmatchedMutatingAdmissionPolicyWatermarks(permanent, map[string]time.Time{policy: scannedAt}))
+	oldMatch := reportutils.NewBackgroundScanReport("default", string(uid), schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}, "config", uid)
+	reportutils.SetResults(oldMatch, stale)
+	assert.Equal(t, []openreportsv1alpha1.ReportResult{unrelated}, aggregate.AggregateResults(maps, uid, permanent, oldMatch))
+
 	matchedAgain := reportutils.DeepCopy(noMatch)
 	require.NoError(t, reportutils.SetUnmatchedMutatingAdmissionPolicies(matchedAgain, nil, scannedAt))
 	fresh := newResult(policy, scannedAt.Add(time.Nanosecond))

@@ -54,6 +54,10 @@ func mergeLatestResult(accumulator map[string]openreportsv1alpha1.ReportResult, 
 // accumulator must be non-nil.
 // Pure: no I/O, no clients, no clock.
 func MergeReports(maps Maps, accumulator map[string]openreportsv1alpha1.ReportResult, uid types.UID, reports ...reportsv1.ReportInterface) {
+	mergeReports(maps, accumulator, uid, reports...)
+}
+
+func mergeReports(maps Maps, accumulator map[string]openreportsv1alpha1.ReportResult, uid types.UID, reports ...reportsv1.ReportInterface) map[string]time.Time {
 	for _, report := range reports {
 		if report == nil {
 			continue
@@ -99,19 +103,39 @@ func MergeReports(maps Maps, accumulator map[string]openreportsv1alpha1.ReportRe
 			}
 		}
 	}
+	watermarks := map[string]time.Time{}
+	recordWatermark := func(policy string, scannedAt time.Time) {
+		if policy == "" || scannedAt.IsZero() || maps.Mappol == nil || !maps.Mappol.Has(policy) {
+			return
+		}
+		scannedAt = scannedAt.UTC()
+		if prev, ok := watermarks[policy]; !ok || scannedAt.After(prev) {
+			watermarks[policy] = scannedAt
+		}
+	}
 	for _, report := range reports {
 		if report == nil {
 			continue
 		}
 		policies, scannedAt := reportutils.UnmatchedMutatingAdmissionPolicies(report)
 		for _, policy := range policies {
-			key := reportutils.SourceMutatingAdmissionPolicy + "/" + policy + "/" + string(uid)
-			if result, ok := accumulator[key]; ok &&
-				!time.Unix(result.Timestamp.Seconds, int64(result.Timestamp.Nanos)).After(scannedAt) {
+			recordWatermark(policy, scannedAt)
+		}
+		for policy, watermark := range reportutils.UnmatchedMutatingAdmissionPolicyWatermarks(report) {
+			recordWatermark(policy, watermark)
+		}
+	}
+	for policy, watermark := range watermarks {
+		key := reportutils.SourceMutatingAdmissionPolicy + "/" + policy + "/" + string(uid)
+		if result, ok := accumulator[key]; ok {
+			if !time.Unix(result.Timestamp.Seconds, int64(result.Timestamp.Nanos)).After(watermark) {
 				delete(accumulator, key)
+			} else {
+				delete(watermarks, policy)
 			}
 		}
 	}
+	return watermarks
 }
 
 // AggregateResults runs MergeReports over the given reports and returns the

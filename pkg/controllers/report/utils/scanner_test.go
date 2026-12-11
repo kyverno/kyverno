@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	admissionregistrationv1alpha1 "k8s.io/api/admissionregistration/v1alpha1"
+	admissionregistrationv1beta1 "k8s.io/api/admissionregistration/v1beta1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -333,4 +334,62 @@ func TestScanResource_ValidatingAdmissionPolicyUsesInformerNamespace(t *testing.
 			}
 		})
 	}
+}
+
+func TestScanResource_MutatingAdmissionPolicyPatchErrorIsolatedPerPolicy(t *testing.T) {
+	t.Parallel()
+	configMap := unstructured.Unstructured{}
+	configMap.SetGroupVersionKind(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"})
+	configMap.SetName("no-data")
+	configMap.SetNamespace("default")
+	gvr := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
+	constraints := &admissionregistrationv1beta1.MatchResources{
+		ResourceRules: []admissionregistrationv1beta1.NamedRuleWithOperations{{
+			RuleWithOperations: admissionregistrationv1beta1.RuleWithOperations{
+				Operations: []admissionregistrationv1beta1.OperationType{admissionregistrationv1beta1.Create},
+				Rule:       admissionregistrationv1beta1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"configmaps"}},
+			},
+		}},
+	}
+	failing := &admissionregistrationv1beta1.MutatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "failing-map"},
+		Spec: admissionregistrationv1beta1.MutatingAdmissionPolicySpec{
+			MatchConstraints: constraints.DeepCopy(),
+			Mutations: []admissionregistrationv1beta1.Mutation{{
+				PatchType: admissionregistrationv1beta1.PatchTypeJSONPatch,
+				JSONPatch: &admissionregistrationv1beta1.JSONPatch{
+					Expression: `[JSONPatch{op: "add", path: "/data/managed", value: "true"}]`,
+				},
+			}},
+		},
+	}
+	healthy := &admissionregistrationv1beta1.MutatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "healthy-map"},
+		Spec: admissionregistrationv1beta1.MutatingAdmissionPolicySpec{
+			MatchConstraints: constraints.DeepCopy(),
+			Mutations: []admissionregistrationv1beta1.Mutation{{
+				PatchType: admissionregistrationv1beta1.PatchTypeJSONPatch,
+				JSONPatch: &admissionregistrationv1beta1.JSONPatch{
+					Expression: `[JSONPatch{op: "add", path: "/metadata/labels", value: {"managed": "true"}}]`,
+				},
+			}},
+		},
+	}
+	p1 := engineapi.NewMutatingAdmissionPolicy(failing)
+	p2 := engineapi.NewMutatingAdmissionPolicy(healthy)
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}}
+
+	results := newTestScanner(t).ScanResource(t.Context(), configMap, gvr, "", ns, nil, nil, nil, p1, p2)
+	require.Len(t, results, 2)
+
+	statuses := map[string]engineapi.RuleStatus{}
+	for _, res := range results {
+		require.NoError(t, res.Error)
+		require.NotNil(t, res.EngineResponse)
+		require.Len(t, res.EngineResponse.PolicyResponse.Rules, 1)
+		rule := res.EngineResponse.PolicyResponse.Rules[0]
+		statuses[rule.Name()] = rule.Status()
+	}
+	assert.Equal(t, engineapi.RuleStatusError, statuses["failing-map"])
+	assert.Equal(t, engineapi.RuleStatusFail, statuses["healthy-map"])
 }

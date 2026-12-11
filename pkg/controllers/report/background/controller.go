@@ -7,6 +7,7 @@ import (
 
 	"github.com/go-logr/logr"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	policyreportv1alpha2 "github.com/kyverno/kyverno/api/policyreport/v1alpha2"
 	reportsv1 "github.com/kyverno/kyverno/api/reports/v1"
 	"github.com/kyverno/kyverno/pkg/breaker"
 	celengine "github.com/kyverno/kyverno/pkg/cel/engine"
@@ -22,10 +23,12 @@ import (
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	"github.com/kyverno/kyverno/pkg/event"
 	gctxstore "github.com/kyverno/kyverno/pkg/globalcontext/store"
+	"github.com/kyverno/kyverno/pkg/openreports"
 	controllerutils "github.com/kyverno/kyverno/pkg/utils/controller"
 	datautils "github.com/kyverno/kyverno/pkg/utils/data"
 	reportutils "github.com/kyverno/kyverno/pkg/utils/report"
 	openreportsv1alpha1 "github.com/openreports/reports-api/apis/openreports.io/v1alpha1"
+	openreportsclient "github.com/openreports/reports-api/pkg/client/clientset/versioned/typed/openreports.io/v1alpha1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	admissionregistrationv1alpha1 "k8s.io/api/admissionregistration/v1alpha1"
 	admissionregistrationv1beta1 "k8s.io/api/admissionregistration/v1beta1"
@@ -33,9 +36,12 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apiserver/pkg/admission/plugin/policy/mutating/patch"
+	"k8s.io/client-go/informers"
 	admissionregistrationv1informers "k8s.io/client-go/informers/admissionregistration/v1"
 	admissionregistrationv1alpha1informers "k8s.io/client-go/informers/admissionregistration/v1alpha1"
 	admissionregistrationv1beta1informers "k8s.io/client-go/informers/admissionregistration/v1beta1"
@@ -62,6 +68,7 @@ type controller struct {
 	// clients
 	client        dclient.Interface
 	kyvernoClient versioned.Interface
+	orClient      openreportsclient.OpenreportsV1alpha1Interface
 
 	// listers
 	vpolLister            policiesv1beta1listers.ValidatingPolicyLister
@@ -81,6 +88,10 @@ type controller struct {
 	mapAlphaBindingLister admissionregistrationv1alpha1listers.MutatingAdmissionPolicyBindingLister
 	bgscanrLister         cache.GenericLister
 	cbgscanrLister        cache.GenericLister
+	polrLister            cache.GenericLister
+	cpolrLister           cache.GenericLister
+	polrSynced            cache.InformerSynced
+	cpolrSynced           cache.InformerSynced
 	nsLister              corev1listers.NamespaceLister
 	secretLister          corev1listers.SecretLister
 
@@ -108,6 +119,7 @@ type controller struct {
 func NewController(
 	client dclient.Interface,
 	kyvernoClient versioned.Interface,
+	orClient openreportsclient.OpenreportsV1alpha1Interface,
 	metadataFactory metadatainformers.SharedInformerFactory,
 	vpolInformer policiesv1beta1informers.ValidatingPolicyInformer,
 	nvpolInformer policiesv1beta1informers.NamespacedValidatingPolicyInformer,
@@ -138,6 +150,17 @@ func NewController(
 ) controllers.Controller {
 	ephrInformer := metadataFactory.ForResource(reportsv1.SchemeGroupVersion.WithResource("ephemeralreports"))
 	cephrInformer := metadataFactory.ForResource(reportsv1.SchemeGroupVersion.WithResource("clusterephemeralreports"))
+	var (
+		polrInformer  informers.GenericInformer
+		cpolrInformer informers.GenericInformer
+	)
+	if orClient != nil {
+		polrInformer = metadataFactory.ForResource(openreportsv1alpha1.SchemeGroupVersion.WithResource("reports"))
+		cpolrInformer = metadataFactory.ForResource(openreportsv1alpha1.SchemeGroupVersion.WithResource("clusterreports"))
+	} else {
+		polrInformer = metadataFactory.ForResource(policyreportv1alpha2.SchemeGroupVersion.WithResource("policyreports"))
+		cpolrInformer = metadataFactory.ForResource(policyreportv1alpha2.SchemeGroupVersion.WithResource("clusterpolicyreports"))
+	}
 	queue := workqueue.NewTypedRateLimitingQueueWithConfig(
 		workqueue.DefaultTypedControllerRateLimiter[string](),
 		workqueue.TypedRateLimitingQueueConfig[string]{Name: ControllerName},
@@ -146,8 +169,13 @@ func NewController(
 	c := controller{
 		client:             client,
 		kyvernoClient:      kyvernoClient,
+		orClient:           orClient,
 		bgscanrLister:      ephrInformer.Lister(),
 		cbgscanrLister:     cephrInformer.Lister(),
+		polrLister:         polrInformer.Lister(),
+		cpolrLister:        cpolrInformer.Lister(),
+		polrSynced:         polrInformer.Informer().HasSynced,
+		cpolrSynced:        cpolrInformer.Informer().HasSynced,
 		nsLister:           nsInformer.Lister(),
 		queue:              queue,
 		metadataCache:      metadataCache,
@@ -611,7 +639,12 @@ func (c *controller) reconcileReport(
 		}
 	}
 	var ruleResults []openreportsv1alpha1.ReportResult
-	var unmatchedMaps []string
+	var observedMAPResults []openreportsv1alpha1.ReportResult
+	for _, result := range observed.GetResults() {
+		if result.Source == reportutils.SourceMutatingAdmissionPolicy {
+			observedMAPResults = append(observedMAPResults, result)
+		}
+	}
 	if !full {
 		policyNameToLabel := map[string]string{}
 		for _, policy := range policies {
@@ -660,6 +693,8 @@ func (c *controller) reconcileReport(
 			}
 		}
 	}
+	candidateUnmatchedMaps := sets.New[string]()
+	erroredMaps := sets.New[string]()
 	// calculate necessary results
 	for _, policy := range policies {
 		if vpol := policy.AsValidatingPolicy(); vpol != nil && vpol.Status.Generated {
@@ -690,13 +725,32 @@ func (c *controller) reconcileReport(
 				} else if result.EngineResponse != nil {
 					results := reportutils.EngineResponseToReportResults(*result.EngineResponse)
 					if isMAP && len(results) == 0 {
-						unmatchedMaps = append(unmatchedMaps, policy.GetName())
+						if result.EngineResponse.IsError() {
+							erroredMaps.Insert(policy.GetName())
+						} else {
+							candidateUnmatchedMaps.Insert(policy.GetName())
+						}
 					}
 					ruleResults = append(ruleResults, results...)
 					utils.GenerateEvents(logger, c.eventGen, c.config, *result.EngineResponse)
 				}
 			}
 		}
+	}
+	if erroredMaps.Len() > 0 {
+		for _, result := range observedMAPResults {
+			if erroredMaps.Has(result.Policy) {
+				ruleResults = append(ruleResults, result)
+			}
+		}
+	}
+	var unmatchedMaps []string
+	if candidateUnmatchedMaps.Len() > 0 {
+		previouslyReported, err := c.previouslyReportedMAPs(ctx, namespace, name, uid, observed, candidateUnmatchedMaps)
+		if err != nil {
+			return err
+		}
+		unmatchedMaps = sets.List(previouslyReported)
 	}
 	desired := reportutils.DeepCopy(observed)
 	for key := range desired.GetLabels() {
@@ -756,6 +810,159 @@ func (c *controller) storeReport(ctx context.Context, observed, desired reportsv
 		_, err = reportutils.UpdateReport(ctx, desired, c.kyvernoClient, nil)
 		return err
 	}
+}
+
+func (c *controller) previouslyReportedMAPs(
+	ctx context.Context,
+	namespace string,
+	name string,
+	uid types.UID,
+	observed reportsv1.ReportInterface,
+	candidates sets.Set[string],
+) (sets.Set[string], error) {
+	if candidates.Len() == 0 {
+		return nil, nil
+	}
+	found := sets.New[string]()
+	collectFromReport := func(report reportsv1.ReportInterface) {
+		if report == nil {
+			return
+		}
+		for _, res := range report.GetResults() {
+			if res.Source == reportutils.SourceMutatingAdmissionPolicy && candidates.Has(res.Policy) {
+				found.Insert(res.Policy)
+			}
+		}
+	}
+	collectFromReport(observed)
+	if found.Len() == candidates.Len() {
+		return found, nil
+	}
+	permReport, err := c.getPermanentReport(ctx, namespace, name)
+	if err != nil {
+		return nil, err
+	}
+	collectFromReport(permReport)
+	if found.Len() == candidates.Len() {
+		return found, nil
+	}
+	pendingNames, err := c.listPendingEphemeralReportNames(namespace, uid, observed.GetName())
+	if err != nil {
+		return nil, err
+	}
+	for _, pendingName := range pendingNames {
+		pendingReport, err := c.getReport(ctx, namespace, pendingName)
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return nil, err
+		}
+		collectFromReport(pendingReport)
+		if found.Len() == candidates.Len() {
+			return found, nil
+		}
+	}
+	return found, nil
+}
+
+func (c *controller) getPermanentReport(ctx context.Context, namespace, name string) (reportsv1.ReportInterface, error) {
+	if namespace == "" {
+		if c.cpolrLister != nil && c.cpolrSynced != nil && c.cpolrSynced() {
+			if _, err := c.cpolrLister.Get(name); err != nil {
+				if apierrors.IsNotFound(err) {
+					return nil, nil
+				}
+				return nil, err
+			}
+		}
+		if c.orClient != nil {
+			report, err := c.orClient.ClusterReports().Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				if apierrors.IsNotFound(err) {
+					return nil, nil
+				}
+				return nil, err
+			}
+			return &openreports.ClusterReportAdapter{ClusterReport: report}, nil
+		}
+		if c.kyvernoClient == nil {
+			return nil, nil
+		}
+		report, err := c.kyvernoClient.Wgpolicyk8sV1alpha2().ClusterPolicyReports().Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		return openreports.NewWGCpolAdapter(report), nil
+	}
+	if c.polrLister != nil && c.polrSynced != nil && c.polrSynced() {
+		if _, err := c.polrLister.ByNamespace(namespace).Get(name); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil, nil
+			}
+			return nil, err
+		}
+	}
+	if c.orClient != nil {
+		report, err := c.orClient.Reports(namespace).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		return &openreports.ReportAdapter{Report: report}, nil
+	}
+	if c.kyvernoClient == nil {
+		return nil, nil
+	}
+	report, err := c.kyvernoClient.Wgpolicyk8sV1alpha2().PolicyReports(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return openreports.NewWGPolAdapter(report), nil
+}
+
+func (c *controller) listPendingEphemeralReportNames(namespace string, uid types.UID, observedName string) ([]string, error) {
+	if c.kyvernoClient == nil {
+		return nil, nil
+	}
+	selector, err := reportutils.SelectorResourceUidEquals(uid)
+	if err != nil {
+		return nil, err
+	}
+	var items []runtime.Object
+	if namespace == "" {
+		if c.cbgscanrLister == nil {
+			return nil, nil
+		}
+		items, err = c.cbgscanrLister.List(selector)
+	} else {
+		if c.bgscanrLister == nil {
+			return nil, nil
+		}
+		items, err = c.bgscanrLister.ByNamespace(namespace).List(selector)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, item := range items {
+		metaObj, ok := item.(metav1.Object)
+		if !ok {
+			continue
+		}
+		if name := metaObj.GetName(); name != "" && name != observedName {
+			names = append(names, name)
+		}
+	}
+	return names, nil
 }
 
 func (c *controller) reconcile(ctx context.Context, log logr.Logger, key, namespace, name string) error {

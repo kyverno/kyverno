@@ -350,6 +350,9 @@ func mutateResource(
 	matchResults := matcher.Match(context.TODO(), versionedAttributes, nil, nil)
 	if matchResults.Error != nil {
 		mapLogger.Error(matchResults.Error, "match conditions evaluation failed for mutatingadmissionpolicy", "policy", policy.GetName(), "resource", fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName()))
+		if backgroundScan {
+			return errorEngineResponse(engineResponse, policy, binding, startTime, "failed to evaluate match conditions", matchResults.Error), nil
+		}
 		return engineResponse, matchResults.Error
 	} else if !matchResults.Matches {
 		// match conditions are not met, then skip mutations
@@ -371,7 +374,7 @@ func mutateResource(
 			if err != nil {
 				mapLogger.Error(err, "failed to apply patch for mutatingadmissionpolicy", "policy", policy.GetName(), "resource", fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName()))
 				if backgroundScan {
-					return engineResponse, err
+					return errorEngineResponse(engineResponse, policy, binding, startTime, "failed to apply patch", err), nil
 				}
 				return engineResponse, nil
 			}
@@ -403,4 +406,21 @@ func mutateResource(
 		engineResponse = engineResponse.WithPolicyResponse(policyResp)
 	}
 	return engineResponse, nil
+}
+
+func errorEngineResponse(
+	engineResponse engineapi.EngineResponse,
+	policy *admissionregistrationv1beta1.MutatingAdmissionPolicy,
+	binding *admissionregistrationv1beta1.MutatingAdmissionPolicyBinding,
+	startTime time.Time,
+	msg string,
+	err error,
+) engineapi.EngineResponse {
+	policyResp := engineapi.NewPolicyResponse()
+	ruleResp := engineapi.RuleError(policy.GetName(), engineapi.Mutation, msg, err, nil)
+	if binding != nil {
+		ruleResp = ruleResp.WithMAPBinding(binding)
+	}
+	policyResp.Add(engineapi.NewExecutionStats(startTime, time.Now()), *ruleResp)
+	return engineResponse.WithPolicyResponse(policyResp)
 }

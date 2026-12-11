@@ -9,6 +9,7 @@ import (
 	utils "github.com/kyverno/kyverno/pkg/utils/restmapper"
 	"gotest.tools/v3/assert"
 	admissionregistrationv1beta1 "k8s.io/api/admissionregistration/v1beta1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apiserver/pkg/admission"
 )
 
@@ -801,4 +802,82 @@ func Test_MutateResourceNilMatchConstraints(t *testing.T) {
 	a := admission.NewAttributesRecord(resource.DeepCopyObject(), nil, gvk, resource.GetNamespace(), resource.GetName(), gvr, "", admission.Create, nil, false, nil)
 	_, err = mutateResource(&policy, nil, *resource, nil, gvr, nil, a, false)
 	assert.NilError(t, err)
+}
+
+func Test_MutateResourcePatchAndMatchConditionError(t *testing.T) {
+	rawResource := []byte(`{
+    "apiVersion": "v1",
+    "kind": "ConfigMap",
+    "metadata": {
+        "name": "no-data",
+        "namespace": "default"
+    }
+}`)
+	resource, err := kubeutils.BytesToUnstructured(rawResource)
+	assert.NilError(t, err)
+
+	gvk := resource.GroupVersionKind()
+	restMapper, err := utils.GetRESTMapper(nil)
+	assert.NilError(t, err)
+	mapping, err := restMapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+	assert.NilError(t, err)
+	gvr := mapping.Resource
+	a := admission.NewAttributesRecord(resource.DeepCopyObject(), nil, gvk, resource.GetNamespace(), resource.GetName(), gvr, "", admission.Create, nil, false, nil)
+	binding := &admissionregistrationv1beta1.MutatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-binding"},
+	}
+
+	patchFailPolicy := admissionregistrationv1beta1.MutatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "add-data-managed"},
+		Spec: admissionregistrationv1beta1.MutatingAdmissionPolicySpec{
+			Mutations: []admissionregistrationv1beta1.Mutation{{
+				PatchType: admissionregistrationv1beta1.PatchTypeJSONPatch,
+				JSONPatch: &admissionregistrationv1beta1.JSONPatch{
+					Expression: `[JSONPatch{op: "add", path: "/data/managed", value: "true"}]`,
+				},
+			}},
+		},
+	}
+
+	t.Run("background patch error returns RuleError with binding", func(t *testing.T) {
+		response, err := mutateResource(&patchFailPolicy, binding, *resource, nil, gvr, nil, a, true)
+		assert.NilError(t, err)
+		assert.Equal(t, len(response.PolicyResponse.Rules), 1)
+		rule := response.PolicyResponse.Rules[0]
+		assert.Equal(t, rule.Status(), engineapi.RuleStatusError)
+		assert.Equal(t, rule.Name(), patchFailPolicy.Name)
+		assert.Equal(t, rule.MutatingAdmissionPolicyBinding(), binding)
+	})
+
+	t.Run("admission patch error returns empty response", func(t *testing.T) {
+		response, err := mutateResource(&patchFailPolicy, binding, *resource, nil, gvr, nil, a, false)
+		assert.NilError(t, err)
+		assert.Equal(t, len(response.PolicyResponse.Rules), 0)
+	})
+
+	matchCondFailPolicy := admissionregistrationv1beta1.MutatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "bad-match-condition"},
+		Spec: admissionregistrationv1beta1.MutatingAdmissionPolicySpec{
+			MatchConditions: []admissionregistrationv1beta1.MatchCondition{{
+				Name:       "missing-data",
+				Expression: `object.data.key == "value"`,
+			}},
+			Mutations: []admissionregistrationv1beta1.Mutation{{
+				PatchType: admissionregistrationv1beta1.PatchTypeJSONPatch,
+				JSONPatch: &admissionregistrationv1beta1.JSONPatch{
+					Expression: `[JSONPatch{op: "add", path: "/metadata/labels/ok", value: "true"}]`,
+				},
+			}},
+		},
+	}
+
+	t.Run("background match condition error returns RuleError", func(t *testing.T) {
+		response, err := mutateResource(&matchCondFailPolicy, binding, *resource, nil, gvr, nil, a, true)
+		assert.NilError(t, err)
+		assert.Equal(t, len(response.PolicyResponse.Rules), 1)
+		rule := response.PolicyResponse.Rules[0]
+		assert.Equal(t, rule.Status(), engineapi.RuleStatusError)
+		assert.Equal(t, rule.Name(), matchCondFailPolicy.Name)
+		assert.Equal(t, rule.MutatingAdmissionPolicyBinding(), binding)
+	})
 }
