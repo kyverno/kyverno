@@ -25,13 +25,14 @@ metadata:
     {{- include "kyverno-policies.customAnnotations" (dict "name" $name "values" .Values) | nindent 4 }}
   labels: {{ include "kyverno-policies.labels" . | nindent 4 }}
 spec:
+  {{- include "kyverno-policies.policyAutogen" (dict "name" $name "values" .Values "Capabilities" .Capabilities) | nindent 2 }}
   failurePolicy: {{ .Values.failurePolicy }}
   matchConstraints:
     resourceRules:
     - apiGroups: [""]
       apiVersions: [v1]
       operations: [CREATE, UPDATE]
-      resources: [pods]
+      resources: {{ include "kyverno-policies.podResources" (dict "name" $name "values" .Values) }}
     {{- with (include "kyverno-policies.policyVpolExclude" (dict "name" $name "values" .Values) | fromYaml) }}
     {{- with .excludeResourceRules }}
     excludeResourceRules:
