@@ -1282,6 +1282,69 @@ func TestPrintTestResultExcludedResources(t *testing.T) {
 	}
 }
 
+func TestPrintTestResultAutogenResponsesDoNotEmitPrematureExcludedRow(t *testing.T) {
+	color.Init(true)
+
+	policy := engineapi.NewValidatingPolicy(&policiesv1beta1.ValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-policy"},
+	})
+	emptyResponse := engineapi.NewEngineResponse(unstructured.Unstructured{}, policy, nil)
+	matchingResponse := engineapi.NewEngineResponse(unstructured.Unstructured{}, policy, nil).WithPolicyResponse(engineapi.PolicyResponse{
+		Rules: []engineapi.RuleResponse{
+			*engineapi.RulePass("validate", engineapi.Validation, "passed", nil),
+		},
+	})
+
+	tests := []struct {
+		name      string
+		responses []engineapi.EngineResponse
+	}{
+		{
+			name:      "empty response before matching response",
+			responses: []engineapi.EngineResponse{emptyResponse, matchingResponse},
+		},
+		{
+			name:      "matching response before empty response",
+			responses: []engineapi.EngineResponse{matchingResponse, emptyResponse},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			responses := &TestResponse{
+				Trigger: map[string][]engineapi.EngineResponse{
+					"v1,Pod,default,test": tt.responses,
+				},
+				TriggerByOperation: map[string]map[string][]engineapi.EngineResponse{},
+				Target:             map[string][]engineapi.EngineResponse{},
+				SkippedPolicies:    map[string]string{},
+				DeletingPolicies:   map[string]struct{}{},
+			}
+			testResults := []v1alpha1.TestResult{{
+				TestResultBase: v1alpha1.TestResultBase{
+					Policy: "test-policy",
+					Result: openreportsv1alpha1.Result(openreports.StatusPass),
+				},
+				TestResultData: v1alpha1.TestResultData{
+					Resources: []string{"test"},
+				},
+			}}
+
+			rc := &resultCounts{}
+			resultsTable := table.Table{}
+			err := printTestResult(testResults, responses, rc, &resultsTable, nil, "", true)
+			require.NoError(t, err)
+
+			require.Len(t, resultsTable.RawRows, 1)
+			assert.Equal(t, "Pass", resultsTable.RawRows[0].Result)
+			assert.Equal(t, "Ok", resultsTable.RawRows[0].Reason)
+			assert.Equal(t, 1, rc.Pass)
+			assert.Zero(t, rc.Skip)
+			assert.Zero(t, rc.Fail)
+		})
+	}
+}
+
 func Test_OperationDelete(t *testing.T) {
 	wd, err := os.Getwd()
 	require.NoError(t, err, "Failed to get working directory")
