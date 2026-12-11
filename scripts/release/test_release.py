@@ -562,7 +562,7 @@ class LocalArtifacts(unittest.TestCase):
                              f"{values[key + '.tag']}")
                 self.assertEqual(reference, native[name])
                 references[key] = reference
-        self.assertEqual(len(references), 8)
+        self.assertEqual(len(references), 9)
         self.assertEqual(set(references.values()), set(native.values()))
 
     def test_k6_policies_use_the_retained_package_without_repository_fallback(self):
