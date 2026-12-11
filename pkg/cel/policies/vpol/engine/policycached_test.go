@@ -100,6 +100,8 @@ var policyKinds = []struct {
 // PolicyCached to False and status.ready to false, doesn't write again for the same failure, and
 // sets the condition back to True once the policy compiles.
 func TestReconcile_PolicyCachedCondition(t *testing.T) {
+	// exercises namespaced policies, which are disabled by default
+	setNamespacedPolicies(t, true)
 	for _, kind := range policyKinds {
 		t.Run(kind.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -182,6 +184,8 @@ func TestReconcile_PolicyCachedCondition_NoWrite(t *testing.T) {
 // policy was converted to a ValidatingAdmissionPolicy is cleared, since the engine no longer
 // enforces the policy.
 func TestReconcile_PolicyCachedCondition_Generated(t *testing.T) {
+	// exercises namespaced policies, which are disabled by default
+	setNamespacedPolicies(t, true)
 	for _, kind := range policyKinds {
 		t.Run(kind.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -224,6 +228,8 @@ func TestReconcile_PolicyCachedCondition_Generated(t *testing.T) {
 // of a policy that moved to another controller, such as Kyverno Authz, even when it recorded a
 // PolicyCached condition while it owned the policy.
 func TestReconcile_PolicyCachedCondition_OtherController(t *testing.T) {
+	// exercises namespaced policies, which are disabled by default
+	setNamespacedPolicies(t, true)
 	for _, kind := range policyKinds {
 		t.Run(kind.name, func(t *testing.T) {
 			ctx := context.Background()
