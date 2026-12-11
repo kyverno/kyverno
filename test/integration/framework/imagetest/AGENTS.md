@@ -22,6 +22,7 @@ Shared in-process OCI 1.1 registry and ephemeral virtual Sigstore helpers for of
 - `NewVirtualSigstore` wraps `sigstore-go/pkg/testing/ca.NewVirtualSigstore()` (in-memory Fulcio CA + RFC 3161
   TSA). `TrustedRootJSON` and `ComposeTrustedRootJSON` intentionally omit Rekor and CTLog entries so callers
   verify offline with `insecureIgnoreTlog: true` and `insecureIgnoreSCT: true` without TUF egress.
-- `SignKeylessBundle` produces a Sigstore v0.3 bundle (DSSE envelope + Fulcio leaf cert + RFC 3161 timestamp)
-  and `SignLegacyKeyless` attaches a legacy `.sig` tag signature.
+- `SignKeylessBundle` and `SignKeylessAttestationBundle` produce Sigstore v0.3 bundles (DSSE envelope + Fulcio leaf
+  cert + RFC 3161 timestamp; the latter accepts a custom in-toto v1 predicate payload) and `SignLegacyKeyless`
+  attaches a legacy `.sig` tag signature.
 - Every helper accepting `*testing.T` must call `t.Helper()`.
