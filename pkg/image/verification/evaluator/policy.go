@@ -33,6 +33,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apiserver/pkg/admission"
 	"k8s.io/apiserver/pkg/cel/lazy"
 )
@@ -244,43 +245,23 @@ func (c *compiledPolicy) EvaluateWithActivation(ctx context.Context, imgCtx imag
 			return &EvaluationResult{Exceptions: matchedExceptions, Trace: decision()}, nil
 		}
 	}
-	vars := lazy.NewMapValue(engine.VariablesType)
-	for name, variable := range c.variables {
-		vars.Append(name, func(*lazy.MapValue) ref.Val {
-			out, _, err := variable.ContextEval(ctx, data)
-			if c.trace {
-				if t, ok := c.tracedVariables[name]; ok {
-					// out is still the deciding program's value; the twin only explains it. Any
-					// variable the re-run reads comes from this same lazy map, so it matches.
-					details := engine.TraceDetails(ctx, t.Traced, data, err)
-					// variables are lazy, so this records them in the order they are first read
-					variableTraces = append(variableTraces, trace.NamedExpressionTrace{
-						Name:            name,
-						ExpressionTrace: buildExpressionTrace(t.AST, out, details, err),
-					})
-				}
-			}
-			// A budget refusal arrives together with a usable value (the counter is charged
-			// after evaluation), so it must win over the value, as the policy compilers do.
-			if engine.IsResourceError(err) {
-				return types.WrapErr(err)
-			}
-			if out != nil {
-				return out
-			}
-			if err != nil {
-				return types.WrapErr(err)
-			}
-			return nil
-		})
-	}
 	if isK8s {
-		data[engine.VariablesKey] = vars
-		// The activation overrides the Lib's cel.Globals binding, so confine here too
-		// or a namespaced policy would reach the raw context at evaluation time.
-		data[engine.GlobalContextKey] = globalcontext.Context{ContextInterface: engine.ConfineGlobalContext(context, c.namespace)}
-		// binds the image and resource keys to a view of the context scoped to this evaluation
-		libs.BindRequestContext(ctx, context, data)
+		c.bindLibraries(ctx, context, data)
+		c.bindVariables(ctx, data, func(name string, out ref.Val, err error) {
+			if !c.trace {
+				return
+			}
+			if t, ok := c.tracedVariables[name]; ok {
+				// out is still the deciding program's value; the twin only explains it. Any
+				// variable the re-run reads comes from this same lazy map, so it matches.
+				details := engine.TraceDetails(ctx, t.Traced, data, err)
+				// variables are lazy, so this records them in the order they are first read
+				variableTraces = append(variableTraces, trace.NamedExpressionTrace{
+					Name:            name,
+					ExpressionTrace: buildExpressionTrace(t.AST, out, details, err),
+				})
+			}
+		})
 	}
 
 	var gvr *metav1.GroupVersionResource
@@ -422,6 +403,42 @@ func (c *compiledPolicy) EvaluateWithActivation(ctx context.Context, imgCtx imag
 	return &EvaluationResult{Result: true, AuditAnnotations: auditAnnotations, MatchedImages: imgList, Trace: decision()}, nil
 }
 
+// bindVariables adds the policy's variables, evaluated lazily against data and cached once read.
+// record, if not nil, is called for each variable evaluated.
+func (c *compiledPolicy) bindVariables(ctx context.Context, data map[string]any, record func(string, ref.Val, error)) {
+	vars := lazy.NewMapValue(engine.VariablesType)
+	for name, variable := range c.variables {
+		vars.Append(name, func(*lazy.MapValue) ref.Val {
+			out, _, err := variable.ContextEval(ctx, data)
+			if record != nil {
+				record(name, out, err)
+			}
+			// A budget refusal arrives together with a usable value (the counter is charged
+			// after evaluation), so it must win over the value, as the policy compilers do.
+			if engine.IsResourceError(err) {
+				return types.WrapErr(err)
+			}
+			if out != nil {
+				return out
+			}
+			if err != nil {
+				return types.WrapErr(err)
+			}
+			return nil
+		})
+	}
+	data[engine.VariablesKey] = vars
+}
+
+// bindLibraries binds the libraries that read the cluster to this request.
+func (c *compiledPolicy) bindLibraries(ctx context.Context, libctx libs.Context, data map[string]any) {
+	// The activation overrides the Lib's cel.Globals binding, so confine here too
+	// or a namespaced policy would reach the raw context at evaluation time.
+	data[engine.GlobalContextKey] = globalcontext.Context{ContextInterface: engine.ConfineGlobalContext(libctx, c.namespace)}
+	// binds the image and resource keys to a view of the context scoped to this evaluation
+	libs.BindRequestContext(ctx, libctx, data)
+}
+
 func (c *compiledPolicy) checkDigests(imgList []string) (*EvaluationResult, error) {
 	if !c.verifyDigest {
 		return nil, nil
@@ -551,9 +568,9 @@ func (c *compiledPolicy) MutateDigestWithActivation(
 		}
 	}
 
-	// images are extracted from the well-known image fields directly (rather than through
-	// the policy's CEL image extractors) because we need the JSON pointer to the image
-	// reference within the resource in order to build a patch
+	// images in the well-known image fields are read directly, which gives the JSON pointer
+	// needed to patch them. The policy's own image extractors only return values, so the
+	// fields they read are located afterwards.
 	imagesByCategory, err := apiutils.ExtractImagesFromResource(resource, cfg)
 	if err != nil {
 		return nil, err
@@ -561,6 +578,28 @@ func (c *compiledPolicy) MutateDigestWithActivation(
 
 	var patches []jsonpatch.JsonPatchOperation
 	var errs []error
+	// handled holds the fields that already have a patch or a resolution error
+	handled := sets.New[string]()
+	// pin reports whether the field got a patch
+	pin := func(pointer, image string) bool {
+		handled.Insert(pointer)
+		data, err := imgCtx.Get(ctx, image, imageverify.WithRequestContext(ctx, c.authOpts), c.nameOpts)
+		if err != nil {
+			// Record the failure and carry on: an image that cannot be resolved must not
+			// cost the images that can their digest. ClusterPolicy pins each image
+			// independently for the same reason, appending a RuleError for the one it
+			// could not resolve while keeping the patches for the rest
+			// (pkg/engine/internal/imageverifier.go).
+			errs = append(errs, fmt.Errorf("failed to resolve digest for image %s: %w", image, err))
+			return false
+		}
+		patches = append(patches, jsonpatch.JsonPatchOperation{
+			Operation: "replace",
+			Path:      pointer,
+			Value:     image + "@" + data.Digest,
+		})
+		return true
+	}
 	for _, infos := range imagesByCategory {
 		for _, info := range infos {
 			if info.Digest != "" {
@@ -573,21 +612,23 @@ func (c *compiledPolicy) MutateDigestWithActivation(
 			} else if !apply {
 				continue
 			}
-			data, err := imgCtx.Get(ctx, image, imageverify.WithRequestContext(ctx, c.authOpts), c.nameOpts)
-			if err != nil {
-				// Record the failure and carry on: an image that cannot be resolved must not
-				// cost the images that can their digest. ClusterPolicy pins each image
-				// independently for the same reason, appending a RuleError for the one it
-				// could not resolve while keeping the patches for the rest
-				// (pkg/engine/internal/imageverifier.go).
-				errs = append(errs, fmt.Errorf("failed to resolve digest for image %s: %w", image, err))
-				continue
-			}
-			patches = append(patches, jsonpatch.JsonPatchOperation{
-				Operation: "replace",
-				Path:      info.Pointer,
-				Value:     image + "@" + data.Digest,
-			})
+			pin(info.Pointer, image)
+		}
+	}
+	// the profile without a resource type holds only the policy's own extractors
+	if custom := c.imageExtractors.ForResource(nil); len(custom) != 0 {
+		var bind func(map[string]any)
+		if isK8s(request) {
+			// bound once, so that every extraction shares the request's library lookups
+			c.bindLibraries(ctx, libctx, data)
+			bind = func(data map[string]any) { c.bindVariables(ctx, data, nil) }
+		}
+		patched := sets.New[string]()
+		for _, patch := range patches {
+			patched.Insert(patch.Path)
+		}
+		if err := c.pinExtractedImages(ctx, data, bind, custom, resource, handled, patched, pin); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	return patches, multierr.Combine(errs...)

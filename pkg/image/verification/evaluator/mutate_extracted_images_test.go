@@ -1,0 +1,260 @@
+package evaluator
+
+import (
+	"context"
+	"testing"
+
+	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	"github.com/kyverno/kyverno/pkg/cel/libs"
+	"github.com/kyverno/kyverno/pkg/config"
+	"github.com/kyverno/sdk/extensions/imagedataloader"
+	"github.com/stretchr/testify/require"
+	admissionv1 "k8s.io/api/admission/v1"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apiserver/pkg/admission"
+)
+
+// mutateTask runs MutateDigest for a policy matching example.com/* with the given images
+// extractors on a Task, and returns the patches keyed by path.
+func mutateTask(t *testing.T, images imagedataloader.ImageContext, task map[string]any, extractors ...string) (map[string]any, error) {
+	t.Helper()
+	return mutateTaskWith(t, compileTaskPolicy(t, extractors...), images, nil, task)
+}
+
+func compileTaskPolicy(t *testing.T, extractors ...string) CompiledPolicy {
+	t.Helper()
+	policy := &policiesv1beta1.ImageValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "ivpol-mutate-extracted"},
+		Spec: policiesv1beta1.ImageValidatingPolicySpec{
+			MatchImageReferences: []policiesv1beta1.MatchImageReference{{Glob: "example.com/*"}},
+			Variables:            []admissionregistrationv1.Variable{{Name: "steps", Expression: "object.spec.steps"}},
+		},
+	}
+	for i, expression := range extractors {
+		policy.Spec.ImageExtractors = append(policy.Spec.ImageExtractors, policiesv1beta1.ImageExtractor{
+			Name:       "custom" + string(rune('a'+i)),
+			Expression: expression,
+		})
+	}
+	compiled, errs := NewCompiler(nil).Compile(policy, nil)
+	require.Empty(t, errs)
+	return compiled
+}
+
+func mutateTaskWith(t *testing.T, compiled CompiledPolicy, images imagedataloader.ImageContext, libctx libs.Context, task map[string]any) (map[string]any, error) {
+	t.Helper()
+	resource := unstructured.Unstructured{Object: task}
+	original := resource.DeepCopy()
+	gvk := schema.GroupVersionKind{Group: "tekton.dev", Version: "v1", Kind: "Task"}
+	gvr := metav1.GroupVersionResource{Group: "tekton.dev", Version: "v1", Resource: "tasks"}
+	raw, err := resource.MarshalJSON()
+	require.NoError(t, err)
+	request := &admissionv1.AdmissionRequest{
+		Operation:       admissionv1.Create,
+		Kind:            metav1.GroupVersionKind(gvk),
+		Resource:        gvr,
+		RequestResource: &gvr,
+		Name:            "build",
+		Namespace:       "default",
+		Object:          runtime.RawExtension{Raw: raw},
+	}
+	attr := admission.NewAttributesRecord(&resource, nil, gvk, "default", "build", schema.GroupVersionResource(gvr), "", admission.Create, nil, false, nil)
+
+	patches, err := compiled.MutateDigest(context.Background(), images, nil, nil, attr, request, nil, resource, nil, config.NewDefaultConfiguration(false), libctx)
+	require.Equal(t, original.Object, resource.Object, "the admitted object must not be modified")
+	got := map[string]any{}
+	for _, patch := range patches {
+		require.Equal(t, "replace", patch.Operation)
+		require.NotContains(t, got, patch.Path, "a field is patched once")
+		got[patch.Path] = patch.Value
+	}
+	return got, err
+}
+
+func task(annotations map[string]any, steps ...any) map[string]any {
+	return map[string]any{
+		"apiVersion": "tekton.dev/v1",
+		"kind":       "Task",
+		"metadata":   map[string]any{"name": "build", "namespace": "default", "annotations": annotations},
+		"spec":       map[string]any{"steps": steps},
+	}
+}
+
+func step(image string) any { return map[string]any{"name": "s", "image": image} }
+
+const stepImages = "object.spec.steps.map(s, s.image)"
+
+// Images that only a policy's images extractor finds are pinned in the field they are read from.
+// A field holding the same string that no extractor reads, an image already pinned and one the
+// policy does not match are left alone.
+func TestMutateDigestPinsExtractedImages(t *testing.T) {
+	pinned := "example.com/pinned@" + imageVolumeDigest
+	got, err := mutateTask(t, mutationImages{}, task(
+		map[string]any{"note": "example.com/app:v1"},
+		step("example.com/app:v1"), step(pinned), step("other.example/app:v1"), step("example.com/app:v1"),
+	), stepImages)
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{
+		"/spec/steps/0/image": "example.com/app:v1@" + imageVolumeDigest,
+		"/spec/steps/3/image": "example.com/app:v1@" + imageVolumeDigest,
+	}, got)
+}
+
+// Keys are escaped in the patch path, extractors may filter, and two extractors reading the same
+// field patch it once.
+func TestMutateDigestExtractedImagePaths(t *testing.T) {
+	got, err := mutateTask(t, mutationImages{}, task(
+		map[string]any{"example.com/sidecar~image": "example.com/sidecar:v1"},
+		step("example.com/app:v1"),
+	),
+		"[object.metadata.annotations['example.com/sidecar~image']]",
+		"object.spec.steps.map(s, s.image).filter(i, i.startsWith('example.com/'))",
+		stepImages,
+	)
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{
+		"/metadata/annotations/example.com~1sidecar~0image": "example.com/sidecar:v1@" + imageVolumeDigest,
+		"/spec/steps/0/image":                               "example.com/app:v1@" + imageVolumeDigest,
+	}, got)
+}
+
+// Extractors can reach a field through request.object or the policy's variables too.
+func TestMutateDigestPinsImagesReadIndirectly(t *testing.T) {
+	for name, extractor := range map[string]string{
+		"request.object": "request.object.spec.steps.map(s, s.image)",
+		"variables":      "dyn(variables).steps.map(s, s.image)",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			got, err := mutateTask(t, mutationImages{}, task(nil, step("example.com/app:v1")), extractor)
+			require.NoError(t, err)
+			require.Equal(t, map[string]any{"/spec/steps/0/image": "example.com/app:v1@" + imageVolumeDigest}, got)
+		})
+	}
+}
+
+// An extractor that would no longer return the image once pinned leaves the field alone: with a
+// digest it would not be verified.
+func TestMutateDigestKeepsImagesInTheExtractor(t *testing.T) {
+	for name, extractor := range map[string]string{
+		"exact value":      "object.spec.steps.map(s, s.image).filter(i, i == 'example.com/app:v1')",
+		"tag suffix":       "object.spec.steps.map(s, s.image).filter(i, i.endsWith(':v1'))",
+		"without a digest": "object.spec.steps.map(s, s.image).filter(i, !i.contains('@'))",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			got, err := mutateTask(t, mutationImages{}, task(nil, step("example.com/app:v1")), extractor)
+			require.NoError(t, err)
+			require.Empty(t, got)
+		})
+	}
+}
+
+// Extractors are evaluated with the context of the request being mutated, also when the compiled
+// policy is reused.
+func TestMutateDigestExtractorUsesRequestContext(t *testing.T) {
+	compiled := compileTaskPolicy(t, "object.spec.steps.map(s, s.image).filter(i, i.startsWith(string(globalContext.Get('prefix', ''))))")
+	for prefix, want := range map[string]string{"example.com/a": "/spec/steps/0/image", "example.com/b": "/spec/steps/1/image"} {
+		libctx := libs.NewFakeContextProvider()
+		libctx.AddGlobalReference("prefix", prefix)
+		got, err := mutateTaskWith(t, compiled, mutationImages{}, libctx, task(nil, step("example.com/a:v1"), step("example.com/b:v1")))
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Contains(t, got, want)
+	}
+}
+
+// An extractor that fails on the resource is reported. One that fails only with the placeholder
+// digest, as a registry lookup of it would, leaves that field to validation.
+func TestMutateDigestExtractorFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		extractor string
+		wantErr   string
+		want      map[string]any
+	}{{
+		name:      "on extraction",
+		extractor: "object.spec.missing.map(s, s.image)",
+		wantErr:   "failed to extract images",
+		want:      map[string]any{},
+	}, {
+		name:      "while locating a field",
+		extractor: "object.spec.steps.map(s, s.image.startsWith('example.com/bad') && s.image.contains('@') ? string(object.spec.missing) : s.image)",
+		want:      map[string]any{"/spec/steps/0/image": "example.com/app:v1@" + imageVolumeDigest},
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := mutateTask(t, mutationImages{}, task(nil, step("example.com/app:v1"), step("example.com/bad:v1")), tc.extractor)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestMutateDigestBoundsProbes(t *testing.T) {
+	steps := make([]any, maxProbes+1)
+	for i := range steps {
+		steps[i] = step("example.com/app:v1")
+	}
+	got, err := mutateTask(t, mutationImages{}, task(nil, steps...), stepImages)
+	require.ErrorContains(t, err, "fields hold images to pin")
+	require.Len(t, got, maxProbes)
+}
+
+// Patches are applied together, so the extractors must still return every image with all of them
+// in place. This one returns nothing once both steps have a digest: pinning both would leave
+// neither verified, so one keeps its tag and validation rejects it.
+func TestMutateDigestChecksPatchesTogether(t *testing.T) {
+	for name, images := range map[string][]string{
+		"different images": {"example.com/a:v1", "example.com/b:v1"},
+		"same image":       {"example.com/a:v1", "example.com/a:v1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			got, err := mutateTask(t, mutationImages{}, task(nil, step(images[0]), step(images[1])),
+				"object.spec.steps.all(s, s.image.contains('@')) ? [] : object.spec.steps.map(s, s.image)")
+			require.NoError(t, err)
+			require.Equal(t, map[string]any{"/spec/steps/0/image": images[0] + "@" + imageVolumeDigest}, got)
+		})
+	}
+}
+
+// Every field holding an image is pinned when the extractor removes duplicates, and a field it
+// does not read stays alone even after the same image was pinned elsewhere.
+func TestMutateDigestPinsRepeatedImages(t *testing.T) {
+	object := task(nil, step("example.com/app:v1"), step("example.com/app:v1"))
+	object["status"] = map[string]any{"image": "example.com/app:v1"}
+	got, err := mutateTask(t, mutationImages{}, object, "object.spec.steps.map(s, s.image).distinct()")
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{
+		"/spec/steps/0/image": "example.com/app:v1@" + imageVolumeDigest,
+		"/spec/steps/1/image": "example.com/app:v1@" + imageVolumeDigest,
+	}, got)
+}
+
+// An image the extractor computes is not stored in any field, so there is nothing to patch.
+func TestMutateDigestSkipsComputedImages(t *testing.T) {
+	got, err := mutateTask(t, mutationImages{}, task(nil, step("app:v1")),
+		"object.spec.steps.map(s, 'example.com/' + s.image)")
+	require.NoError(t, err)
+	require.Empty(t, got)
+}
+
+// An extracted image whose digest cannot be resolved is reported, and does not cost the others
+// their patch.
+func TestMutateDigestExtractedImageResolutionFailure(t *testing.T) {
+	got, err := mutateTask(t, failingImages{fail: "example.com/gone:v1"},
+		task(nil, step("example.com/gone:v1"), step("example.com/app:v1")), stepImages)
+	require.ErrorContains(t, err, "failed to resolve digest for image example.com/gone:v1")
+	require.Equal(t, map[string]any{
+		"/spec/steps/1/image": "example.com/app:v1@" + imageVolumeDigest,
+	}, got)
+}
