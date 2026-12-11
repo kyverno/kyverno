@@ -4,4 +4,4 @@ metadata:
   name: mutate-digest-custom
   namespace: default
   annotations:
-    example.com/image: ghcr.io/kyverno/test-verify-image:signed-keyless
+    example.com/image: ghcr.io/kyverno/test-verify-image:signed

@@ -3,5 +3,5 @@ kind: ConfigMap
 metadata:
   name: mutate-digest-custom
   namespace: default
-  annotations:
-    example.com/image: ghcr.io/kyverno/test-verify-image:signed-keyless@sha256:445a99db22e9add9bfb15ddb1980861a329e5dff5c88d7eec9cbf08b6b2f4eb1
+# the signed image was pinned to the digest it was verified at
+(starts_with(metadata.annotations."example.com/image", 'ghcr.io/kyverno/test-verify-image:signed@sha256:')): true

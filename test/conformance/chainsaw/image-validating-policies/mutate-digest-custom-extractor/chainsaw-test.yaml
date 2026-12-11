@@ -20,12 +20,20 @@ spec:
         bindings:
         - name: name
           value: ivpol-mutate-digest-custom
-  - name: pin an image found by a custom extractor
+  - name: pin a signed image found by a custom extractor
     try:
     - create:
         file: configmap.yaml
     - assert:
         file: assert-configmap.yaml
+  - name: deny an unsigned image found by a custom extractor
+    try:
+    - create:
+        file: configmap-unsigned.yaml
+        expect:
+        - check:
+            (contains($error, 'ivpol-mutate-digest-custom')): true
+            (contains($error, 'failed to verify image with notary cert')): true
   - name: deny an image that cannot be pinned
     try:
     - create:
