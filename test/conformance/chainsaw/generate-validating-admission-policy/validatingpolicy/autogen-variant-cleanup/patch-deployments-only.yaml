@@ -1,0 +1,9 @@
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: autogen-variant-cleanup
+spec:
+  autogen:
+    podControllers:
+      controllers:
+      - deployments

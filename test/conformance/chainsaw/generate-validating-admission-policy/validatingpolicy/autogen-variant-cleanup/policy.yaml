@@ -1,0 +1,26 @@
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: autogen-variant-cleanup
+spec:
+  autogen:
+    podControllers:
+      controllers:
+      - deployments
+      - cronjobs
+    validatingAdmissionPolicy:
+      enabled: true
+  validationActions:
+    - Audit
+  matchConstraints:
+    resourceRules:
+    - apiGroups:   [""]
+      apiVersions: [v1]
+      operations:  [CREATE, UPDATE]
+      resources:   ["pods"]
+  validations:
+    - expression: >-
+        object.spec.containers.all(container, has(container.securityContext) &&
+        has(container.securityContext.privileged) &&
+        container.securityContext.privileged == false)
+      message: Privileged containers are disallowed.

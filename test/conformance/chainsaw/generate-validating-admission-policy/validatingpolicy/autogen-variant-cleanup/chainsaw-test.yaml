@@ -1,0 +1,70 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: autogen-variant-cleanup
+spec:
+  concurrent: false
+  steps:
+  - name: create policy
+    try:
+    - create:
+        file: policy.yaml
+    - assert:
+        file: policy-assert.yaml
+  - name: check the base and both variants are generated
+    try:
+    - assert:
+        file: vap-base.yaml
+    - assert:
+        file: vap-defaults.yaml
+    - assert:
+        file: vap-cronjobs.yaml
+    - assert:
+        file: binding-base.yaml
+    - assert:
+        file: binding-defaults.yaml
+    - assert:
+        file: binding-cronjobs.yaml
+  - name: narrow the controllers to deployments
+    try:
+    - patch:
+        file: patch-deployments-only.yaml
+    - assert:
+        file: policy-assert.yaml
+    - assert:
+        file: vap-base.yaml
+    - assert:
+        file: vap-defaults.yaml
+    - assert:
+        file: binding-base.yaml
+    - assert:
+        file: binding-defaults.yaml
+    - error:
+        file: vap-cronjobs.yaml
+    - error:
+        file: binding-cronjobs.yaml
+  - name: disable pod controller autogen
+    try:
+    - patch:
+        file: patch-autogen-disabled.yaml
+    - assert:
+        file: policy-assert.yaml
+    - assert:
+        file: vap-base.yaml
+    - assert:
+        file: binding-base.yaml
+    - error:
+        file: vap-defaults.yaml
+    - error:
+        file: binding-defaults.yaml
+  - name: add a custom controller to the generated policy
+    try:
+    - patch:
+        file: patch-custom-controller.yaml
+    - assert:
+        file: policy-assert-skipped.yaml
+    - error:
+        file: vap-base.yaml
+    - error:
+        file: binding-base.yaml

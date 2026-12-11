@@ -10,7 +10,6 @@ import (
 	versionedfake "github.com/kyverno/kyverno/pkg/client/clientset/versioned/fake"
 	policiesv1beta1listers "github.com/kyverno/kyverno/pkg/client/listers/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
-	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	"github.com/kyverno/kyverno/pkg/event"
 	"github.com/kyverno/kyverno/pkg/toggle"
 	"github.com/stretchr/testify/assert"
@@ -130,53 +129,6 @@ func disallowPrivilegeEscalationVpol(statusAutogenConfigs map[string]policiesv1b
 				Configs: statusAutogenConfigs,
 			},
 		},
-	}
-}
-
-// TestHandleVAPGeneration_PodControllerAutogen checks that no ValidatingAdmissionPolicy is
-// generated for a policy with pod-controller autogen, including right after the policy is
-// created, before the policystatus controller has written status.autogen.
-func TestHandleVAPGeneration_PodControllerAutogen(t *testing.T) {
-	tests := []struct {
-		name           string
-		statusConfigs  map[string]policiesv1beta1.ValidatingPolicyAutogen
-		disableAutogen bool
-		wantGenerated  bool
-	}{{
-		name: "autogen in the spec, status.autogen not written yet",
-	}, {
-		name:          "autogen in the spec and in status.autogen",
-		statusConfigs: map[string]policiesv1beta1.ValidatingPolicyAutogen{"deployments": {}},
-	}, {
-		// autogen is on by default for pod-shaped policies, so an empty controllers list turns it off
-		name:           "autogen turned off",
-		disableAutogen: true,
-		wantGenerated:  true,
-	}}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ctx := context.Background()
-			vpol := disallowPrivilegeEscalationVpol(tt.statusConfigs)
-			if tt.disableAutogen {
-				vpol.Spec.AutogenConfiguration.PodControllers.Controllers = []string{}
-			}
-			c, kubeClient, kyvernoClient := newVAPTestController(t, vpol)
-
-			require.NoError(t, c.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(vpol)))
-
-			_, vapErr := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, "vpol-disallow-privilege-escalation", metav1.GetOptions{})
-			_, bindingErr := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, "vpol-disallow-privilege-escalation-binding", metav1.GetOptions{})
-			updated, err := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, "disallow-privilege-escalation", metav1.GetOptions{})
-			require.NoError(t, err)
-			if tt.wantGenerated {
-				assert.NoError(t, vapErr, "a ValidatingAdmissionPolicy is expected")
-				assert.NoError(t, bindingErr, "a ValidatingAdmissionPolicyBinding is expected")
-			} else {
-				assert.True(t, apierrors.IsNotFound(vapErr), "no ValidatingAdmissionPolicy expected: got err=%v", vapErr)
-				assert.True(t, apierrors.IsNotFound(bindingErr), "no ValidatingAdmissionPolicyBinding expected: got err=%v", bindingErr)
-			}
-			assert.Equal(t, tt.wantGenerated, updated.Status.Generated)
-		})
 	}
 }
 

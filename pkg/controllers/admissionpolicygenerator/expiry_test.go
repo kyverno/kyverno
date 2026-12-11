@@ -77,6 +77,8 @@ func TestExpiryArmedBeforePermissionChecks(t *testing.T) {
 	type testCase struct {
 		kind, version, deny, ineligible string
 		conflict                        bool
+		// podControllers keeps the policy's built-in pod controllers, so a set of policies is generated
+		podControllers bool
 	}
 	var tests []testCase
 	for _, deny := range []string{"validatingadmissionpolicies", "validatingadmissionpolicybindings"} {
@@ -89,18 +91,21 @@ func TestExpiryArmedBeforePermissionChecks(t *testing.T) {
 			tests = append(tests, testCase{kind: "MutatingPolicy", version: version, deny: deny, conflict: true})
 		}
 	}
-	for _, ineligible := range []string{"disabled", "autogen"} {
-		tests = append(tests, testCase{kind: "ValidatingPolicy", deny: "validatingadmissionpolicies", ineligible: ineligible})
+	// a pod-controller autogen policy is eligible: it generates a set of policies, so its permission
+	// check failure arms expiry like any other
+	for _, deny := range []string{"validatingadmissionpolicies", "validatingadmissionpolicybindings"} {
+		tests = append(tests, testCase{kind: "ValidatingPolicy", deny: deny, podControllers: true})
 	}
+	tests = append(tests, testCase{kind: "ValidatingPolicy", deny: "validatingadmissionpolicies", ineligible: "disabled"})
 	for _, ineligible := range []string{"disabled", "autogen", "server side apply"} {
 		tests = append(tests, testCase{kind: "MutatingPolicy", version: "v1", deny: "mutatingadmissionpolicies", ineligible: ineligible})
 	}
 	for _, tt := range tests {
-		testName := fmt.Sprintf("%s/%s/%s/%s/conflict=%t", tt.kind, tt.version, tt.deny, tt.ineligible, tt.conflict)
+		testName := fmt.Sprintf("%s/%s/%s/%s/conflict=%t/podControllers=%t", tt.kind, tt.version, tt.deny, tt.ineligible, tt.conflict, tt.podControllers)
 		t.Run(testName, func(t *testing.T) {
 			vpol := disallowPrivilegeEscalationVpol(nil)
 			vpol.Kind = "ValidatingPolicy"
-			if tt.ineligible != "autogen" {
+			if tt.ineligible != "autogen" && !tt.podControllers {
 				vpol.Spec.AutogenConfiguration.PodControllers.Controllers = []string{}
 			}
 			if tt.ineligible == "disabled" {

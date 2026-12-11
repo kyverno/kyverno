@@ -1,0 +1,9 @@
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: autogen-custom-controller
+status:
+  generated: false
+  conditionStatus:
+    (contains(message, 'skip generating ValidatingAdmissionPolicy')): true
+    (contains(message, 'not built-in controller names')): true

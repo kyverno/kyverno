@@ -8,4 +8,7 @@ metadata:
   - apiVersion: policies.kyverno.io/v1beta1
     kind: ValidatingPolicy
     name: disallow-privilege-escalation
-spec: {}
+spec:
+  policyName: vpol-disallow-privilege-escalation
+  validationActions:
+  - Audit

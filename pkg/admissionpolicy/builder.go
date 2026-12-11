@@ -124,10 +124,12 @@ func replaceExpressions(expr string, replacements map[string]string) string {
 	return expr
 }
 
-// BuildValidatingAdmissionPolicyBinding is used to build a Kubernetes ValidatingAdmissionPolicyBinding from a Kyverno policy
+// BuildValidatingAdmissionPolicyBinding is used to build a Kubernetes ValidatingAdmissionPolicyBinding from a Kyverno policy.
+// vapName is the name of the ValidatingAdmissionPolicy the binding points to.
 func BuildValidatingAdmissionPolicyBinding(
 	vapbinding *admissionregistrationv1.ValidatingAdmissionPolicyBinding,
 	policy engineapi.GenericPolicy,
+	vapName string,
 ) error {
 	var validationActions []admissionregistrationv1.ValidationAction
 	var paramRef *admissionregistrationv1.ParamRef
@@ -135,7 +137,7 @@ func BuildValidatingAdmissionPolicyBinding(
 
 	if vpol := policy.AsValidatingPolicy(); vpol != nil {
 		validationActions = vpol.Spec.ValidationActions()
-		policyName = "vpol-" + vpol.GetName()
+		policyName = vapName
 	}
 
 	// set owner reference

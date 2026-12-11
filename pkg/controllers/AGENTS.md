@@ -74,6 +74,35 @@ return status-write errors through reconciliation so the workqueue retries resou
 fresh informer object. Logging and swallowing a conflict can leave `status.generated` false indefinitely even
 after the native admission policy and binding were created.
 
+For a `ValidatingPolicy`, the generated output is a set, not a pair: `vpol-<name>` plus one
+`vpol-<name>-<group>` policy and binding per pod-controller autogen rewrite group (`defaults`, `cronjobs`), built
+from the same `vpolautogen.Autogen` output and `RewriteExceptions` the engine evaluates. `status.generated=true`
+means every member existed when it was written, because it removes the policy from Kyverno's own webhook, engine,
+and background scans. When the set of a generated policy grows (a controller is added), it stays true until the
+new member is created. The set is gated, applied, and garbage collected as a unit (`vap_set.go`):
+
+- Extraction-mode autogen cannot be expressed natively, so a policy with a custom or explicit controller name, an
+  unresolvable controller name, or an aliased `object` read generates nothing, including the base, and the reason
+  goes in `status.conditionStatus.message`. The message stays empty on success.
+- An API error while applying writes `generated=false` and returns the error. An `AlreadyExists` on create, or a
+  resource-version conflict on update, retries once against the live object; only a second failure is treated as an
+  apply error.
+- When a generated policy becomes ungeneratable, write `generated=false` before deleting the set. The skip path
+  also deletes the base and each group variant by name, so objects left by an earlier incarnation of the policy
+  (same name, older owner UID) are removed too.
+- `nameConflict` decides which existing objects a policy may update or delete. A variant is always generated with an
+  owner reference, so a variant name held by an object that no `ValidatingPolicy` with this name owns (including an
+  unowned one) is a name conflict: it is neither taken over nor deleted. The base `vpol-<name>` may still adopt or
+  delete an unowned object, as before variants existed.
+- The base and the variants are built from deep copies of the spec (the variants from `Autogen` output), because the
+  builder shares `MatchConstraints` slices with the policy and `keepServerDefaults` writes into them. A shallow copy
+  would write into the informer-cached policy.
+- Stale variants are found by owner UID, not by name or label. Objects owned by a `ValidatingPolicy` with a
+  different name are foreign (`vpol-x-defaults` can belong to policy `x` or to policy `x-defaults`): they are never
+  updated or deleted, and a collision blocks generation until it clears. The check runs twice: in the
+  conflict check against the listers, and on the copy about to be written by an update (which also covers the live
+  object fetched after an `AlreadyExists`), so an object that reaches the informer mid-reconcile is not taken over. A conflict found at the write site takes the same skip path as the first check. An update is skipped when the observed object already matches, so the fields the API server defaults on `matchConstraints` are kept from the observed object.
+
 ## Two confirmed-stale rows in `docs/dev/controllers/README.md`
 
 That table lists `admission-report-controller` and `update-request-controller` as if they were `pkg/controllers/*`
