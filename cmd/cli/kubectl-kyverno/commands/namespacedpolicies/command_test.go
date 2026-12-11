@@ -157,3 +157,32 @@ func TestRun_FailsWhenNoVersionServed(t *testing.T) {
 		fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds()))
 	require.ErrorContains(t, err, "no served version")
 }
+
+func TestRun_SkipsPoliciesOwnedByOtherControllers(t *testing.T) {
+	withMode := func(o *unstructured.Unstructured, mode string) *unstructured.Unstructured {
+		require.NoError(t, unstructured.SetNestedField(o.Object, mode, "spec", "evaluation", "mode"))
+		return o
+	}
+	t.Run("only foreign policies pass", func(t *testing.T) {
+		dyn := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds(),
+			withMode(obj("NamespacedValidatingPolicy", "tenant-a", "envoy"), "Envoy"),
+			withMode(obj("NamespacedValidatingPolicy", "tenant-a", "http"), "HTTP"),
+		)
+		var out bytes.Buffer
+		err := run(context.Background(), &out, apiextensionsfake.NewSimpleClientset(allCRDs()...), dyn)
+		require.NoError(t, err)
+	})
+	t.Run("Kyverno-owned modes are counted", func(t *testing.T) {
+		dyn := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds(),
+			withMode(obj("NamespacedValidatingPolicy", "tenant-a", "envoy"), "Envoy"),
+			withMode(obj("NamespacedValidatingPolicy", "tenant-a", "json"), "JSON"),
+			withMode(obj("NamespacedValidatingPolicy", "tenant-a", "kube"), "Kubernetes"),
+			obj("NamespacedValidatingPolicy", "tenant-a", "default"),
+		)
+		var out bytes.Buffer
+		err := run(context.Background(), &out, apiextensionsfake.NewSimpleClientset(allCRDs()...), dyn)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "found 3 namespaced policy resource")
+		require.NotContains(t, out.String(), "tenant-a/envoy")
+	})
+}

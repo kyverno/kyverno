@@ -17,12 +17,26 @@
     {{- end -}}
     {{- if ne $apiVersion "" -}}
       {{- $result := lookup $apiVersion $kind "" "" -}}
-      {{- if and $result $result.items -}}
-        {{- $count := len $result.items -}}
+      {{/*
+        Policies whose spec.evaluation.mode belongs to another controller, such as Kyverno Authz, are not
+        enforced by Kyverno either way, so they don't block the upgrade.
+      */}}
+      {{- $owned := list -}}
+      {{- if $result -}}
+        {{- range $item := ($result.items | default list) -}}
+          {{- $mode := "" -}}
+          {{- with $item.spec -}}{{- with .evaluation -}}{{- $mode = .mode | default "" -}}{{- end -}}{{- end -}}
+          {{- if has $mode (list "" "Kubernetes" "JSON") -}}
+            {{- $owned = append $owned $item -}}
+          {{- end -}}
+        {{- end -}}
+      {{- end -}}
+      {{- if $owned -}}
+        {{- $count := len $owned -}}
         {{- $total = add $total $count -}}
         {{- $lines = append $lines (printf "  | - %s: %d" $kind $count) -}}
         {{- $names := list -}}
-        {{- range $item := $result.items -}}
+        {{- range $item := $owned -}}
           {{- $names = append $names (printf "%s/%s" $item.metadata.namespace $item.metadata.name) -}}
         {{- end -}}
         {{- range $i, $name := sortAlpha $names -}}
