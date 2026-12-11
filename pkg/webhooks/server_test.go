@@ -160,17 +160,19 @@ func TestNewServer(t *testing.T) {
 	debugOpts := DebugModeOptions{DumpPayload: false}
 	tlsProvider := func() ([]byte, []byte, error) { return []byte("cert"), []byte("key"), nil }
 
-	s := NewServer(
-		ctx, pHandlers, rHandlers, eHandlers, celHandlers, gcHandlers,
-		cfg, metricsMgr, debugOpts, tlsProvider,
-		mwcClient, vwcClient, leaseClient, runtimeMock,
-		rbLister, crbLister, discoveryMock, "localhost", 8080, "",
-	)
-
-	assert.NotNil(t, s)
-	srvStruct, ok := s.(*server)
-	assert.True(t, ok)
-	assert.Equal(t, "[localhost]:8080", srvStruct.server.Addr)
+	newServer := func() *server {
+		s := NewServer(
+			ctx, pHandlers, rHandlers, eHandlers, celHandlers, gcHandlers,
+			cfg, metricsMgr, debugOpts, tlsProvider,
+			mwcClient, vwcClient, leaseClient, runtimeMock,
+			rbLister, crbLister, discoveryMock, "localhost", 8080, "",
+		)
+		require.NotNil(t, s)
+		srvStruct, ok := s.(*server)
+		require.True(t, ok)
+		return srvStruct
+	}
+	assert.Equal(t, "[localhost]:8080", newServer().server.Addr)
 }
 
 // buildTestServer wires NewServer with mock handlers, mirroring TestNewServer, and returns the

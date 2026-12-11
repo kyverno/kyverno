@@ -1,0 +1,77 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: mldsa65-self-signed
+spec:
+  steps:
+  - name: verify-ml-dsa-certificates
+    try:
+    - script:
+        timeout: 60s
+        content: |
+          #!/bin/bash
+          set -euo pipefail
+
+          assert_mldsa65() {
+            secret="$1"
+            description="$2"
+            kubectl get secret "$secret" -n kyverno -o jsonpath='{.data.tls\.crt}' \
+              | base64 -d \
+              | sed '/^-----/d' \
+              | tr -d '\n' \
+              | base64 -d \
+              | python3 ../../../../../scripts/check_cert_spki.py
+            echo "$description uses an ML-DSA-65 public key"
+          }
+
+          assert_mldsa65 kyverno-svc.kyverno.svc.kyverno-tls-ca "Admission CA certificate"
+          assert_mldsa65 kyverno-svc.kyverno.svc.kyverno-tls-pair "Admission serving certificate"
+          assert_mldsa65 kyverno-cleanup-controller.kyverno.svc.kyverno-tls-ca "Cleanup CA certificate"
+          assert_mldsa65 kyverno-cleanup-controller.kyverno.svc.kyverno-tls-pair "Cleanup serving certificate"
+  - name: install-policy
+    try:
+    - apply:
+        file: 01-test-policy.yaml
+  - name: wait-policy-ready
+    use:
+      template: ../../_step-templates/validating-policy-ready.yaml
+      with:
+        bindings:
+        - name: name
+          value: require-labels-test
+  - name: verify-webhook-handshake-and-policy
+    try:
+    - script:
+        timeout: 60s
+        content: |
+          #!/bin/bash
+          set -euo pipefail
+
+          namespace="test-mldsa65-self-signed"
+          kubectl create namespace "$namespace"
+          error_file=$(mktemp)
+          trap 'rm -f "$error_file"' EXIT
+
+          # A policy denial proves the API server completed the TLS handshake and
+          # received an admission response, rather than failing to call the webhook.
+          if kubectl run rejected-pod --image=registry.k8s.io/pause:3.10 --restart=Never \
+            -n "$namespace" > /dev/null 2>"$error_file"; then
+            echo "Expected the policy to deny a pod without the required label"
+            exit 1
+          fi
+          if ! grep -q "denied the request" "$error_file"; then
+            cat "$error_file"
+            echo "The request failed without a policy denial; webhook TLS may be broken"
+            exit 1
+          fi
+
+          # A valid request must pass through the same ML-DSA TLS webhook.
+          kubectl run accepted-pod --image=registry.k8s.io/pause:3.10 --restart=Never \
+            --labels="app.kubernetes.io/name=test" -n "$namespace"
+    finally:
+    - script:
+        timeout: 60s
+        content: |
+          #!/bin/bash
+          kubectl delete namespace test-mldsa65-self-signed --ignore-not-found=true

@@ -98,6 +98,10 @@ jobs:
         run: |
           set -e
           make verify-policyexceptions-namespace-guard
+      - name: Verify ML-DSA certificate version guards
+        # Keep both controller version gates and their certificate-management
+        # exceptions covered by deterministic Helm renders without a cluster.
+        run: make verify-mldsa-helm-guards
       - name: Verify scale-to-zero release scope
         run: bash scripts/verify-scale-to-zero-hook.sh
       - name: Verify restrict-sysctls allow-list

@@ -919,13 +919,28 @@ E2E_SETTING = $(shell VARIANT='$(VARIANT)' ./scripts/e2e/settings.sh '$(SUITE)' 
 E2E_OPENREPORTS_URL := https://raw.githubusercontent.com/openreports/reports-api/refs/heads/main/config/install.yaml
 # Some suites run kubectl evict. CI installs the plugin the same way.
 KUBECTL_EVICT := $(TOOLS_DIR)/kubectl-evict
+MLDSA_KIND_NODE_IMAGE := kindest/node:v1.38.0-alpha.0
+MLDSA_KUBERNETES_SOURCE := $(TOOLS_DIR)/kubernetes-mldsa
+MLDSA_KUBERNETES_COMMIT := 6e35dc20ce6d3cf5de0e8cb53e9af16e6955b0f6
+
+.PHONY: kind-build-mldsa-node
+kind-build-mldsa-node: ## Build the pinned Kubernetes 1.38 test node image for ML-DSA conformance
+	@GOBIN=$(TOOLS_DIR) go install sigs.k8s.io/kind@v0.33.0
+	@if [ ! -d "$(MLDSA_KUBERNETES_SOURCE)/.git" ]; then \
+		mkdir -p "$(MLDSA_KUBERNETES_SOURCE)"; \
+		git -C "$(MLDSA_KUBERNETES_SOURCE)" init; \
+		git -C "$(MLDSA_KUBERNETES_SOURCE)" remote add origin https://github.com/kubernetes/kubernetes.git; \
+	fi
+	@git -C "$(MLDSA_KUBERNETES_SOURCE)" fetch --depth 1 origin "$(MLDSA_KUBERNETES_COMMIT)"
+	@git -C "$(MLDSA_KUBERNETES_SOURCE)" checkout --detach FETCH_HEAD
+	@./scripts/build-mldsa-kind-node.sh "$(KIND)" "$(MLDSA_KUBERNETES_SOURCE)" "$(MLDSA_KIND_NODE_IMAGE)"
 
 $(KUBECTL_EVICT):
 	@echo Install kubectl-evict... >&2
 	@GOBIN=$(TOOLS_DIR) go install github.com/ueokande/kubectl-evict@latest
 
 .PHONY: test-e2e-local
-test-e2e-local: $(HELM) ## Create a kind cluster, deploy Kyverno, and run a conformance suite like CI (SUITE=<suite> [TEST=<regex>] [K8S=<version>] [VARIANT=<variant>])
+test-e2e-local: $(HELM) $(if $(filter tls-certificates/mldsa65-self-signed,$(SUITE)),kind-build-mldsa-node) ## Create a kind cluster, deploy Kyverno, and run a conformance suite like CI (SUITE=<suite> [TEST=<regex>] [K8S=<version>] [VARIANT=<variant>])
 	@VARIANT='$(VARIANT)' ./scripts/e2e/settings.sh '$(SUITE)' '$(K8S)'
 	@command -v chainsaw > /dev/null || { echo 'Install chainsaw first: https://kyverno.github.io/chainsaw/latest/quick-start/install/' >&2; exit 1; }
 	$(if $(filter true,$(call E2E_SETTING,install-kubectl-evict)),@$(MAKE) $(KUBECTL_EVICT))
@@ -1024,6 +1039,10 @@ verify-background-controller-rbac: helm-setup-dependency-charts ## Verify the ba
 verify-policyexceptions-namespace-guard: helm-setup-dependency-charts ## Verify the chart refuses to render with policyExceptions.enabled=true and an empty namespace, globally and per controller featuresOverride (no cluster needed)
 	@echo Verify policyExceptions namespace guard... >&2
 	@HELM=$(HELM) KUBE_VERSION=$(KUBE_VERSION) ./scripts/verify-policyexceptions-namespace-guard.sh
+
+.PHONY: verify-mldsa-helm-guards
+verify-mldsa-helm-guards: helm-setup-dependency-charts ## Verify ML-DSA certificate Kubernetes version guards and exceptions (no cluster needed)
+	@HELM=$(HELM) ./scripts/verify-mldsa-helm-guards.sh
 
 .PHONY: verify-policies-psa-version
 verify-policies-psa-version: $(HELM) ## Verify the policies chart renders the PSA behavior for each podSecurityVersion and the pss-psa-version CLI test policies are up to date (no cluster needed)

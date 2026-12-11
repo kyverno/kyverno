@@ -518,20 +518,60 @@ function exportMatrix(matrix) {
     return [l.slice(0, at), l.slice(at + 1)];
   }));
 }
-const LISTS = ['versions', 'beta-versions', 'stable-versions', 'smoke-versions'];
+
+function mldsaVersionsFilter() {
+  const lines = read('.github/workflows/kubernetes-matrix.yaml').split('\n');
+  const script = block(lines, lines.findIndex(l => l.trim() === 'run: |'));
+  const selector = script.split('\n').find(l => l.includes('echo "mldsa-versions='));
+  assert.ok(selector, 'the matrix exports mldsa-versions');
+  const match = selector.match(/jq -c '(.+)' <<< "\$NODES"/);
+  assert.ok(match, 'the output uses a jq selector over NODES');
+  return match[1];
+}
+
+function selectMldsaVersions(nodes) {
+  return JSON.parse(execFileSync('jq', ['-c', mldsaVersionsFilter()], {
+    input: JSON.stringify(nodes), encoding: 'utf8',
+  }));
+}
+
+const LISTS = ['versions', 'beta-versions', 'stable-versions', 'smoke-versions', 'mldsa-versions'];
 const hasJq = spawnSync('jq', ['--version']).status === 0;
+
+test('the workflow ML-DSA filter selects only the newest compatible version', { skip: hasJq ? false : 'needs jq' }, () => {
+  assert.deepEqual(selectMldsaVersions([
+    { version: 'v1.36.3' },
+    { version: 'v1.37.0' },
+    { version: 'v1.38.0-alpha.0' },
+    { version: 'v1.39.0' },
+  ]), ['v1.39.0']);
+});
+
+test('the workflow ML-DSA filter returns an empty list without a compatible version', { skip: hasJq ? false : 'needs jq' }, () => {
+  assert.deepEqual(selectMldsaVersions([
+    { version: 'v1.36.3' },
+    { version: 'v1.37.0' },
+  ]), []);
+});
 
 test('the label matches what a reduced run really runs', { skip: hasJq ? false : 'needs jq' }, async () => {
   const full = exportMatrix('full');
   const reduced = exportMatrix('reduced');
   const versions = JSON.parse(full.versions);
-  const all = list => versions.map(v => job(`Conformance tests / ${list} (${v})`));
+  const all = list => JSON.parse(full[list] || full.versions).map(v => job(list === 'mldsa-versions'
+    ? `Conformance tests / ${v} - self-signed ML-DSA-65`
+    : `Conformance tests / ${list} (${v})`));
   let labelled = 0;
   for (const list of LISTS) {
     for (const version of JSON.parse(full[list])) {
       // A full run in which only this job failed.
-      const jobs = LISTS.flatMap(l => JSON.parse(full[l]).map(v => job(`Conformance tests / ${l}-job (${v})`)));
-      jobs.find(j => j.name === `Conformance tests / ${list}-job (${version})`).conclusion = 'failure';
+      const jobs = LISTS.flatMap(l => JSON.parse(full[l]).map(v => job(l === 'mldsa-versions'
+        ? `Conformance tests / ${v} - self-signed ML-DSA-65`
+        : `Conformance tests / ${l}-job (${v})`)));
+      const failedJobName = list === 'mldsa-versions'
+        ? `Conformance tests / ${version} - self-signed ML-DSA-65`
+        : `Conformance tests / ${list}-job (${version})`;
+      jobs.find(j => j.name === failedJobName).conclusion = 'failure';
       const r = await plan({ failed: true, jobs: [...all('assert'), ...jobs] });
       const inReducedRun = JSON.parse(reduced[list]).includes(version);
       assert.equal(r.fullMatrix, !inReducedRun, `${list} ${version}`);

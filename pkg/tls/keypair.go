@@ -5,8 +5,10 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
+	cryptotls "crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
@@ -27,6 +29,12 @@ const (
 	ECDSA KeyAlgorithm = "ECDSA"
 	// Ed25519 uses Ed25519 keys
 	Ed25519 KeyAlgorithm = "Ed25519"
+	// MLDSA65 uses ML-DSA-65 keys (FIPS 204). Peers must support ML-DSA and TLS 1.3.
+	MLDSA65 KeyAlgorithm = "MLDSA65"
+	// KeyAlgorithmAnnotation records the algorithm of a Kyverno-managed serving certificate.
+	KeyAlgorithmAnnotation = "kyverno.io/tls-key-algorithm"
+	// CABundleAlgorithmAnnotation records the algorithm of certificates in a Kyverno-managed CA bundle.
+	CABundleAlgorithmAnnotation = "kyverno.io/tls-ca-bundle-algorithm"
 )
 
 // KeyAlgorithms maps string representations to KeyAlgorithm values
@@ -35,6 +43,7 @@ var KeyAlgorithms = map[string]KeyAlgorithm{
 	"":        RSA, // default
 	"ECDSA":   ECDSA,
 	"ED25519": Ed25519,
+	"MLDSA65": MLDSA65,
 }
 
 // certBackdate is how far a new CA's NotBefore is set in the past, to tolerate clock skew
@@ -48,11 +57,64 @@ func generatePrivateKey(algorithm KeyAlgorithm) (crypto.PrivateKey, error) {
 	case Ed25519:
 		_, privateKey, err := ed25519.GenerateKey(rand.Reader)
 		return privateKey, err
+	case MLDSA65:
+		return mldsa.GenerateKey(mldsa.MLDSA65())
 	case RSA, "":
 		return rsa.GenerateKey(rand.Reader, 2048)
 	default:
 		return nil, fmt.Errorf("unsupported key algorithm: %s", algorithm)
 	}
+}
+
+// MinTLSVersionForCertificate returns the TLS minimum required by the active
+// serving certificate. This is intentionally based on the certificate rather
+// than the requested key algorithm: during an algorithm migration, the old
+// serving certificate remains live until its replacement is ready.
+func MinTLSVersionForCertificate(cert *x509.Certificate) uint16 {
+	if isMLDSACertificate(cert) {
+		return cryptotls.VersionTLS13
+	}
+	return cryptotls.VersionTLS12
+}
+
+func isMLDSACertificate(cert *x509.Certificate) bool {
+	if cert == nil {
+		return false
+	}
+	_, ok := cert.PublicKey.(*mldsa.PublicKey)
+	return ok
+}
+
+// NewServerTLSConfig loads the active serving certificate for each ClientHello
+// and sets the TLS minimum from that certificate. This keeps ML-DSA certificates
+// on TLS 1.3 while a key-algorithm migration is in progress.
+func NewServerTLSConfig(provider func() ([]byte, []byte, error), cipherSuites []uint16) *cryptotls.Config {
+	config := &cryptotls.Config{
+		MinVersion:   cryptotls.VersionTLS12,
+		CipherSuites: cipherSuites,
+		NextProtos:   []string{"h2", "http/1.1"},
+	}
+	config.GetConfigForClient = func(*cryptotls.ClientHelloInfo) (*cryptotls.Config, error) {
+		certPEM, keyPEM, err := provider()
+		if err != nil {
+			return nil, err
+		}
+		pair, err := cryptotls.X509KeyPair(certPEM, keyPEM)
+		if err != nil {
+			return nil, err
+		}
+		leaf, err := x509.ParseCertificate(pair.Certificate[0])
+		if err != nil {
+			return nil, err
+		}
+		pair.Leaf = leaf
+		activeConfig := config.Clone()
+		activeConfig.GetConfigForClient = nil
+		activeConfig.Certificates = []cryptotls.Certificate{pair}
+		activeConfig.MinVersion = MinTLSVersionForCertificate(leaf)
+		return activeConfig, nil
+	}
+	return config
 }
 
 // getPublicKey extracts the public key from a private key
@@ -66,13 +128,18 @@ func getPublicKey(key crypto.PrivateKey) (crypto.PublicKey, error) {
 
 // getKeyAlgorithm returns the algorithm of an existing key
 func getKeyAlgorithm(key crypto.PrivateKey) KeyAlgorithm {
-	switch key.(type) {
+	switch key := key.(type) {
 	case *rsa.PrivateKey:
 		return RSA
 	case *ecdsa.PrivateKey:
 		return ECDSA
 	case ed25519.PrivateKey:
 		return Ed25519
+	case *mldsa.PrivateKey:
+		if key.PublicKey().Parameters() == mldsa.MLDSA65() {
+			return MLDSA65
+		}
+		return ""
 	default:
 		return ""
 	}

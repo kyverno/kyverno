@@ -1,0 +1,7 @@
+nodes: |
+  [
+    {"version": "v1.36.3", "image": "kindest/node:v1.36.3@sha256:cccc", "mutatingAdmissionPolicy": "v1"},
+    {"version": "v1.37.0", "image": "kindest/node:v1.37.0@sha256:dddd", "mutatingAdmissionPolicy": "v1"},
+    {"version": "v1.38.0-alpha.0", "image": "kindest/node:v1.38.0-alpha.0", "mutatingAdmissionPolicy": "v1"},
+    {"version": "v1.39.0", "image": "kindest/node:v1.39.0@sha256:ffff", "mutatingAdmissionPolicy": "v1"}
+  ]

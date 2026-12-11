@@ -126,7 +126,7 @@ func initMetricsFlags() {
 	flag.IntVar(&metricsPort, "metricsPort", 8000, "Expose prometheus metrics at the given port, default to 8000.")
 	flag.StringVar(&metricsCASecretName, "metricsCASecretName", "", "The secret name which contains the CA certificate for the metrics endpoint.")
 	flag.StringVar(&metricsTLSSecretName, "metricsTLSSecretName", "", "The secret name which contains the TLS certs for the metrics endpoint.")
-	flag.StringVar(&metricsKeyAlgorithm, "metricsKeyAlgorithm", "RSA", "Set this flag to the key algorithm used for self-signed TLS certificates for the metrics endpoint. Supported values: RSA, ECDSA, Ed25519.")
+	flag.StringVar(&metricsKeyAlgorithm, "metricsKeyAlgorithm", "RSA", "Set this flag to the key algorithm used for self-signed TLS certificates for the metrics endpoint. Supported values: RSA, ECDSA, Ed25519, MLDSA65 (requires TLS 1.3 and ML-DSA-capable peers).")
 	flag.DurationVar(&metricsRenewBefore, "metricsRenewBefore", 15*24*time.Hour, "The certificate renewal time before expiration for metrics TLS certificates.")
 	flag.StringVar(&metricsServerIP, "metricsServerIP", "", "IP address where metrics server runs. Used to add IP addresses to the metrics TLS certificate SANs. Only required if accessing metrics endpoint out-of-cluster by IP address.")
 	flag.BoolVar(&disableMetricsExport, "disableMetrics", false, "Set this flag to 'true' to disable metrics.")

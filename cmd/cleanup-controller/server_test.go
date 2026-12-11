@@ -36,6 +36,11 @@ type mockCertValidator struct {
 	err   error
 }
 
+type readyProbes struct{}
+
+func (readyProbes) IsReady(context.Context) bool { return true }
+func (readyProbes) IsLive(context.Context) bool  { return true }
+
 func (m mockCertValidator) ValidateCert(context.Context) (bool, error) {
 	return m.valid, m.err
 }
@@ -44,6 +49,14 @@ func (m mockCertValidator) ValidateCert(context.Context) (bool, error) {
 // success-only inner validation handler decorated by WithLegacyPolicyDenial() one layer up
 // (see server.go), so any denial observed here comes from the decorator, not the handler.
 func buildTestServer(t *testing.T, probes Probes) *httprouter.Router {
+	t.Helper()
+	srv := newTestServer(t, probes)
+	router, ok := srv.server.Handler.(*httprouter.Router)
+	require.True(t, ok, "server handler must be an httprouter.Router")
+	return router
+}
+
+func newTestServer(t *testing.T, probes Probes) *server {
 	t.Helper()
 	successOnly := func(_ context.Context, _ logr.Logger, request handlers.AdmissionRequest, _ time.Time) handlers.AdmissionResponse {
 		return handlers.AdmissionResponse{UID: request.UID, Allowed: true}
@@ -56,9 +69,7 @@ func buildTestServer(t *testing.T, probes Probes) *httprouter.Router {
 	)
 	srv, ok := s.(*server)
 	require.True(t, ok, "NewServer must return a *server")
-	router, ok := srv.server.Handler.(*httprouter.Router)
-	require.True(t, ok, "server handler must be an httprouter.Router")
-	return router
+	return srv
 }
 
 // TestServerLegacyPolicyDenial proves the cleanup-controller's validating route denies legacy
