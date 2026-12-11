@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -44,6 +45,28 @@ func (t rawTaggable) MediaType() (types.MediaType, error) { return t.mt, nil }
 type Registry struct {
 	Repo     name.Repository
 	BlobGets *atomic.Int64
+	// FailReferrers, while set, makes the registry answer every referrers API
+	// request with 503 Service Unavailable, to simulate a registry outage.
+	FailReferrers *atomic.Bool
+	// FailBlobs, while set, makes the registry answer every blob GET with 503
+	// Service Unavailable, to simulate a registry failing mid-download.
+	FailBlobs *atomic.Bool
+	// TruncateBlobs, while set, makes the registry send only half of every blob
+	// body it serves while declaring the full length, so the download is cut
+	// short and the client reads io.ErrUnexpectedEOF.
+	TruncateBlobs *atomic.Bool
+
+	fault *atomic.Pointer[func(*http.Request) int]
+}
+
+// SetFault installs f to run on every request: a non-zero status it returns is
+// sent instead of serving the request. A nil f removes the fault.
+func (r *Registry) SetFault(f func(*http.Request) int) {
+	if f == nil {
+		r.fault.Store(nil)
+		return
+	}
+	r.fault.Store(&f)
 }
 
 // NewRegistry starts an in-process OCI registry with referrers support on loopback HTTP.
@@ -51,10 +74,38 @@ type Registry struct {
 func NewRegistry(t *testing.T) *Registry {
 	t.Helper()
 	var blobGets atomic.Int64
+	var failReferrers, failBlobs, truncateBlobs atomic.Bool
+	var fault atomic.Pointer[func(*http.Request) int]
 	inner := registry.New(registry.WithReferrersSupport(true))
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if f := fault.Load(); f != nil {
+			if status := (*f)(r); status != 0 {
+				w.WriteHeader(status)
+				return
+			}
+		}
+		if failReferrers.Load() && strings.Contains(r.URL.Path, "/referrers/") {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/blobs/sha256:") {
 			blobGets.Add(1)
+			if failBlobs.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			if truncateBlobs.Load() {
+				rec := httptest.NewRecorder()
+				inner.ServeHTTP(rec, r)
+				for k, v := range rec.Header() {
+					w.Header()[k] = v
+				}
+				body := rec.Body.Bytes()
+				w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+				w.WriteHeader(rec.Code)
+				_, _ = w.Write(body[:len(body)/2])
+				return
+			}
 		}
 		inner.ServeHTTP(w, r)
 	}))
@@ -63,8 +114,12 @@ func NewRegistry(t *testing.T) *Registry {
 	repo, err := name.NewRepository(strings.TrimPrefix(srv.URL, "http://") + "/test/img")
 	require.NoError(t, err)
 	return &Registry{
-		Repo:     repo,
-		BlobGets: &blobGets,
+		Repo:          repo,
+		BlobGets:      &blobGets,
+		FailReferrers: &failReferrers,
+		FailBlobs:     &failBlobs,
+		TruncateBlobs: &truncateBlobs,
+		fault:         &fault,
 	}
 }
 
