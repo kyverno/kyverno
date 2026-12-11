@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"sync"
@@ -101,6 +102,12 @@ func (e *engineImpl) Evaluate(ctx context.Context, attr admission.Attributes, re
 		Resource: object,
 	}
 
+	// Use the target's namespace: the trigger request can be in a different one.
+	var namespace *corev1.Namespace
+	if ns := attr.GetNamespace(); ns != "" && e.nsResolver != nil {
+		namespace = e.nsResolver(ns)
+	}
+
 	// The request here is loop-invariant (attr is rebuilt per policy below,
 	// but the underlying admission request is not), so the `request` CEL
 	// activation value is built at most once for the whole loop instead of
@@ -120,7 +127,7 @@ func (e *engineImpl) Evaluate(ctx context.Context, attr admission.Attributes, re
 		if predicate != nil && !predicate(mpol.Policy) {
 			continue
 		}
-		r, patched := e.handlePolicy(ctx, mpol, attr, request, nil, requestMapFn, true, nil)
+		r, patched := e.handlePolicy(ctx, mpol, attr, request, namespace, requestMapFn, true, nil)
 		response.Policies = append(response.Policies, r)
 		if patched != nil {
 			response.PatchedResource = patched
@@ -211,10 +218,11 @@ func (e *engineImpl) Handle(ctx context.Context, request engine.EngineRequest, p
 	// is rebuilt per policy with the patched object), so the `request` CEL
 	// activation value - including its object/oldObject, which derive from
 	// this same original request via BuildNormalizedRequestMap's own
-	// ExtractResources call (not attr's per-policy patched object) - is
-	// built at most once for the whole loop, lazily: a request matching zero
-	// policies below never invokes the func, so it never pays the build
-	// cost. sync.OnceValues memoizes on first actual invocation.
+	// ExtractResources call - is built at most once until a policy patches the
+	// object, lazily: a request matching zero policies below never invokes the
+	// func, so it never pays the build cost. sync.OnceValues memoizes on first
+	// actual invocation. After a patch, withPatchedObject swaps in the patched
+	// request.object so it keeps matching object.
 	requestMapFn := sync.OnceValues(func() (map[string]any, error) {
 		return celcompiler.BuildNormalizedRequestMap(&request.Request)
 	})
@@ -227,6 +235,8 @@ func (e *engineImpl) Handle(ctx context.Context, request engine.EngineRequest, p
 		response.Policies = append(response.Policies, ruleResponse)
 		if patchedResource != nil {
 			response.PatchedResource = patchedResource
+			// request.object has to follow object, or a later policy reads two different resources
+			requestMapFn = withPatchedObject(requestMapFn, patchedResource)
 			// Update attr to use the patched resource for the next policy evaluation
 			attr = admission.NewAttributesRecord(
 				patchedResource,
@@ -245,6 +255,21 @@ func (e *engineImpl) Handle(ctx context.Context, request engine.EngineRequest, p
 	}
 	annotateTraces(response.Policies, response.Resource)
 	return response, nil
+}
+
+// withPatchedObject returns a request map builder whose request.object is the patched
+// resource and whose other fields are base's. The map is copied, never edited, because base's
+// result is shared with every consumer; the patched resource is aliased, like the original.
+func withPatchedObject(base func() (map[string]any, error), patched *unstructured.Unstructured) func() (map[string]any, error) {
+	return sync.OnceValues(func() (map[string]any, error) {
+		requestMap, err := base()
+		if err != nil || requestMap == nil {
+			return requestMap, err
+		}
+		requestMap = maps.Clone(requestMap)
+		requestMap["object"] = patched.Object
+		return requestMap, nil
+	})
 }
 
 // annotateTraces fills in the policy and resource header of every trace. handlePolicy cannot do
@@ -316,14 +341,17 @@ func (e *engineImpl) handlePolicy(ctx context.Context, mpol Policy, attr admissi
 		scope = trace.ScopeTrace{Applied: true, Reason: reason}
 	}
 	if mpol.ExtractionMode {
-		// Mutating a custom workload CRD correctly requires writing the
-		// patch back into the parent object at the extracted template's
-		// path, not the top level - not implemented yet. Skip rather than
-		// apply the policy's Pod-shaped ApplyConfiguration to the literal
-		// admitted object, which would produce a meaningless or broken
-		// patch. ValidatingPolicy/ImageValidatingPolicy extraction-mode
-		// targets are unaffected - this only concerns mutation.
-		const msg = "extraction mode: mutation for custom workload CRDs is not yet supported"
+		// A target is in extraction mode when autogen cannot place the
+		// policy's mutations at the workload's pod template: a custom workload
+		// CRD, or a built-in controller whose expressions the pod template
+		// rewrite cannot convert (an unconvertible mutation, or object read
+		// through an alias). Writing the patch back into the parent object at
+		// the extracted template's path is not implemented yet. Skip rather
+		// than apply the policy's Pod-shaped mutation to the literal admitted
+		// object, which would produce a meaningless or broken patch.
+		// ValidatingPolicy/ImageValidatingPolicy extraction-mode targets are
+		// unaffected - this only concerns mutation.
+		const msg = "extraction mode: the policy's mutations cannot be applied at this workload's pod template, so the workload is not mutated"
 		ruleResponse.Rules = append(ruleResponse.Rules, engineapi.RuleSkip("", engineapi.Mutation, msg, nil).WithStats(engineapi.NewExecutionStats(startTime, time.Now())))
 		if tracing {
 			ruleResponse.Trace = &trace.Decision{Scope: scope, Verdict: trace.VerdictTrace{Status: trace.VerdictSkip, Message: msg}}

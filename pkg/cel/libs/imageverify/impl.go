@@ -3,6 +3,7 @@ package imageverify
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 
 	"github.com/go-logr/logr"
@@ -83,7 +84,7 @@ type Runtime struct {
 // NewRuntimeForPolicy copies the policy's IvFuncs and attaches request-owned
 // state to the copy. This is needed because the same compiled policy can be used
 // by two admission requests, and those shouldn't replace stateful fields in IvFuncs
-// that belong to eachother
+// that belong to each other
 func NewRuntimeForPolicy(ctx context.Context, f *IvFuncs, imgCtx imagedataloader.ImageContext, cache imageverifycache.Client, results *ImageVerificationResults) Runtime {
 	newFuncs := *f
 	newFuncs.requestCtx = cosign.WithCandidateStore(ctx)
@@ -179,6 +180,7 @@ func (f *IvFuncs) verify_image_signature_string_stringarray(image ref.Val, attes
 		}
 		f.logger.V(4).Info("verifyImageSignatures called", "image", image, "attestorCount", len(attestors))
 
+		negScope, negScopeOK := negativeCacheScope(f.creds, f.policy)
 		if f.ivCache != nil {
 			if found, _, err := f.ivCache.Get(image, attestors, nil); err != nil {
 				f.logger.Error(err, "error occurred during image verify cache get", "image", image)
@@ -186,6 +188,19 @@ func (f *IvFuncs) verify_image_signature_string_stringarray(image ref.Val, attes
 				f.logger.V(4).Info("image signature verification cache hit", "image", image, "policy", f.policy.GetName())
 				f.verifications.Record(image, true)
 				return f.NativeToValue(len(attestors))
+			} else if negScopeOK {
+				if negFound, negCount, negDiags, err := f.ivCache.GetNegative(image, attestors, nil, negScope); err != nil {
+					f.logger.Error(err, "error occurred during image verify negative cache get", "image", image)
+				} else if negFound {
+					f.logger.V(4).Info("image signature verification negative cache hit", "image", image, "policy", f.policy.GetName())
+					for _, d := range negDiags {
+						f.diagnostics.record(image, d.Attestor, "", errors.New(d.Err))
+					}
+					if len(attestors) > 0 {
+						f.verifications.Record(image, false)
+					}
+					return f.NativeToValue(negCount)
+				}
 			}
 		}
 
@@ -196,11 +211,13 @@ func (f *IvFuncs) verify_image_signature_string_stringarray(image ref.Val, attes
 			return types.NewErr("failed to get imagedata: %v", err)
 		}
 
+		var negDiags []negDiag
 		for _, attestor := range attestors {
 			if attestor.IsCosign() {
 				f.logger.V(4).Info("verifying image signature", "image", image, "attestor", attestor.Name, "type", "cosign")
 				if err := f.cosignVerifier.VerifyImageSignature(ctx, img, &attestor); err != nil {
 					f.diagnostics.record(image, attestor.Name, "", err)
+					negDiags = append(negDiags, negDiag{attestor: attestor.Name, err: err})
 					f.logger.V(6).Info("image signature verification failed", "image", image, "attestor", attestor.Name, "type", "cosign", "error", err)
 				} else {
 					f.logger.V(4).Info("image signature verified", "image", image, "attestor", attestor.Name, "type", "cosign")
@@ -217,6 +234,7 @@ func (f *IvFuncs) verify_image_signature_string_stringarray(image ref.Val, attes
 				f.logger.V(4).Info("verifying image signature", "image", image, "attestor", attestor.Name, "type", "notary")
 				if err := f.notaryVerifier.VerifyImageSignature(ctx, img, certs, tsaCerts); err != nil {
 					f.diagnostics.record(image, attestor.Name, "", err)
+					negDiags = append(negDiags, negDiag{attestor: attestor.Name, err: err})
 					f.logger.V(6).Info("image signature verification failed", "image", image, "attestor", attestor.Name, "type", "notary", "error", err)
 				} else {
 					f.logger.V(4).Info("image signature verified", "image", image, "attestor", attestor.Name, "type", "notary")
@@ -225,13 +243,19 @@ func (f *IvFuncs) verify_image_signature_string_stringarray(image ref.Val, attes
 			}
 		}
 		f.logger.V(6).Info("verifyImageSignatures returning", "image", image, "verifiedCount", count)
-		if f.ivCache != nil && len(attestors) > 0 && count == len(attestors) {
-			if _, err := f.ivCache.Set(image, attestors, nil, nil); err != nil {
-				f.logger.Error(err, "error occurred during image verify cache set", "image", image)
+		if f.ivCache != nil && len(attestors) > 0 {
+			if count == len(attestors) {
+				if _, err := f.ivCache.Set(image, attestors, nil, nil); err != nil {
+					f.logger.Error(err, "error occurred during image verify cache set", "image", image)
+				}
+			} else if negScopeOK && !hasTransientDiag(negDiags) {
+				if _, err := f.ivCache.SetNegative(image, attestors, nil, negScope, count, toNegativeDiags(negDiags)); err != nil {
+					f.logger.Error(err, "error occurred during image verify negative cache set", "image", image)
+				}
 			}
 		}
 		if len(attestors) > 0 {
-			f.verifications.Record(image, count > 0)
+			f.verifications.Record(image, count == len(attestors))
 		}
 		return f.NativeToValue(count)
 	}
@@ -265,6 +289,7 @@ func (f *IvFuncs) verify_image_attestations_string_string_stringarray(args ...re
 		if !ok {
 			return types.NewErr("attestation not found in policy: %s", attestation)
 		}
+		negScope, negScopeOK := negativeCacheScope(f.creds, f.policy)
 		if f.ivCache != nil {
 			if found, payloads, err := f.ivCache.Get(image, attestors, &attest); err != nil {
 				f.logger.Error(err, "error occurred during image verify cache get", "image", image)
@@ -289,6 +314,19 @@ func (f *IvFuncs) verify_image_attestations_string_string_stringarray(args ...re
 					f.verifications.Record(image, true)
 					return f.NativeToValue(len(attestors))
 				}
+			} else if negScopeOK {
+				if negFound, negCount, negDiags, err := f.ivCache.GetNegative(image, attestors, &attest, negScope); err != nil {
+					f.logger.Error(err, "error occurred during image verify negative cache get", "image", image)
+				} else if negFound {
+					f.logger.V(4).Info("image attestation verification negative cache hit", "image", image, "attestation", attestation, "policy", f.policy.GetName())
+					for _, d := range negDiags {
+						f.diagnostics.record(image, d.Attestor, attestation, errors.New(d.Err))
+					}
+					if len(attestors) > 0 {
+						f.verifications.Record(image, false)
+					}
+					return f.NativeToValue(negCount)
+				}
 			}
 		}
 		img, err := f.imgCtx.Get(ctx, image, WithRequestContext(ctx, f.authOpts), f.nameOpts)
@@ -296,12 +334,14 @@ func (f *IvFuncs) verify_image_attestations_string_string_stringarray(args ...re
 			return types.NewErr("failed to get imagedata: %v", err)
 		}
 
+		var negDiags []negDiag
 		var verifiedReferrers []gcrv1.Descriptor
 		for _, attestor := range attestors {
 			if attestor.IsCosign() {
 				f.logger.V(4).Info("verifying attestation signature", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "cosign")
 				if err := f.cosignVerifier.VerifyAttestationSignature(ctx, img, &attest, &attestor); err != nil {
 					f.diagnostics.record(image, attestor.Name, attestation, err)
+					negDiags = append(negDiags, negDiag{attestor: attestor.Name, err: err})
 					f.logger.V(6).Info("attestation signature verification failed", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "cosign", "error", err)
 				} else {
 					f.logger.V(4).Info("attestation signature verified", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "cosign")
@@ -321,6 +361,7 @@ func (f *IvFuncs) verify_image_attestations_string_string_stringarray(args ...re
 				f.logger.V(4).Info("verifying attestation signature", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "notary")
 				if verified, err := f.notaryVerifier.VerifyAttestationSignature(ctx, img, attest.Referrer.Type, certs, tsaCerts); err != nil {
 					f.diagnostics.record(image, attestor.Name, attestation, err)
+					negDiags = append(negDiags, negDiag{attestor: attestor.Name, err: err})
 					f.logger.V(6).Info("attestation signature verification failed", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "notary", "error", err)
 				} else {
 					f.logger.V(4).Info("attestation signature verified", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "notary")
@@ -330,23 +371,29 @@ func (f *IvFuncs) verify_image_attestations_string_string_stringarray(args ...re
 			}
 		}
 		f.logger.V(6).Info("verifyAttestationSignatures returning", "image", image, "attestation", attestation, "verifiedCount", count)
-		if f.ivCache != nil && len(attestors) > 0 && count == len(attestors) {
-			// extract verified payloads (attestations) from the verified image
-			// so we can put it in the ivCache
-			payloads := intotoPayloadsFromImage(img, attest)
-			if attest.IsReferrer() {
-				payloads = verifiedReferrersPayload(attest, verifiedReferrers)
-			}
-			if len(payloads) == 0 {
-				// we couldn't capture payloads. don't set anything in the cache. the next admission request
-				// will verify from scratch
-				f.logger.Error(nil, "skipping cache write: failed to capture attestation payload after successful verification", "image", image, "attestation", attestation)
-			} else if _, err := f.ivCache.Set(image, attestors, &attest, payloads); err != nil {
-				f.logger.Error(err, "error occurred during image verify cache set", "image", image)
+		if f.ivCache != nil && len(attestors) > 0 {
+			if count == len(attestors) {
+				// extract verified payloads (attestations) from the verified image
+				// so we can put it in the ivCache
+				payloads := intotoPayloadsFromImage(img, attest)
+				if attest.IsReferrer() {
+					payloads = verifiedReferrersPayload(attest, verifiedReferrers)
+				}
+				if len(payloads) == 0 {
+					// we couldn't capture payloads. don't set anything in the cache. the next admission request
+					// will verify from scratch
+					f.logger.Error(nil, "skipping cache write: failed to capture attestation payload after successful verification", "image", image, "attestation", attestation)
+				} else if _, err := f.ivCache.Set(image, attestors, &attest, payloads); err != nil {
+					f.logger.Error(err, "error occurred during image verify cache set", "image", image)
+				}
+			} else if negScopeOK && !hasTransientDiag(negDiags) {
+				if _, err := f.ivCache.SetNegative(image, attestors, &attest, negScope, count, toNegativeDiags(negDiags)); err != nil {
+					f.logger.Error(err, "error occurred during image verify negative cache set", "image", image)
+				}
 			}
 		}
 		if len(attestors) > 0 {
-			f.verifications.Record(image, count > 0)
+			f.verifications.Record(image, count == len(attestors))
 		}
 		return f.NativeToValue(count)
 	}

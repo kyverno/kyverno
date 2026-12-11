@@ -68,6 +68,18 @@ type CompiledPolicy interface {
 	MutateDigest(context.Context, imagedataloader.ImageContext, imageverifycache.Client, *imageverify.ImageVerificationResults, admission.Attributes, interface{}, runtime.Object, unstructured.Unstructured, func() (map[string]any, error), config.Configuration, libs.Context) ([]jsonpatch.JsonPatchOperation, error)
 }
 
+// ActivationAwareCompiledPolicy is an optional extension of CompiledPolicy for policies
+// that support evaluating with a precomputed ActivationBuilder.
+type ActivationAwareCompiledPolicy interface {
+	CompiledPolicy
+	// EvaluateWithActivation evaluates the compiled policy using an optional precomputed
+	// ActivationBuilder. When activationBuilder is nil, standard activation is prepared.
+	EvaluateWithActivation(context.Context, imagedataloader.ImageContext, imageverifycache.Client, *imageverify.ImageVerificationResults, admission.Attributes, interface{}, runtime.Object, bool, engine.ActivationBuilder, func() (map[string]any, error), libs.Context) (*EvaluationResult, error)
+	// MutateDigestWithActivation computes image digest mutation patches using an optional
+	// precomputed ActivationBuilder. When activationBuilder is nil, standard activation is prepared.
+	MutateDigestWithActivation(context.Context, imagedataloader.ImageContext, imageverifycache.Client, *imageverify.ImageVerificationResults, admission.Attributes, interface{}, runtime.Object, unstructured.Unstructured, engine.ActivationBuilder, func() (map[string]any, error), config.Configuration, libs.Context) ([]jsonpatch.JsonPatchOperation, error)
+}
+
 type compiledPolicy struct {
 	namespace            string
 	failurePolicy        admissionregistrationv1.FailurePolicyType
@@ -96,8 +108,14 @@ func (c *compiledPolicy) Tracing() bool {
 	return c.trace
 }
 
+// Evaluate evaluates the policy against admission data using standard activation preparation.
 func (c *compiledPolicy) Evaluate(ctx context.Context, imgCtx imagedataloader.ImageContext, cache imageverifycache.Client, results *imageverify.ImageVerificationResults, attr admission.Attributes, request interface{}, namespace runtime.Object, isK8s bool, requestMapFn func() (map[string]any, error), context libs.Context) (*EvaluationResult, error) {
-	data, err := prepareK8sData(attr, request, namespace, isK8s, requestMapFn)
+	return c.EvaluateWithActivation(ctx, imgCtx, cache, results, attr, request, namespace, isK8s, nil, requestMapFn, context)
+}
+
+// EvaluateWithActivation evaluates the policy against admission data using an optional ActivationBuilder.
+func (c *compiledPolicy) EvaluateWithActivation(ctx context.Context, imgCtx imagedataloader.ImageContext, cache imageverifycache.Client, results *imageverify.ImageVerificationResults, attr admission.Attributes, request interface{}, namespace runtime.Object, isK8s bool, activationBuilder engine.ActivationBuilder, requestMapFn func() (map[string]any, error), context libs.Context) (*EvaluationResult, error) {
+	data, err := prepareK8sDataWithActivation(attr, request, namespace, isK8s, activationBuilder, requestMapFn)
 	if err != nil {
 		return nil, err
 	}
@@ -189,6 +207,11 @@ func (c *compiledPolicy) Evaluate(ctx context.Context, imgCtx imagedataloader.Im
 	}
 	// check if the resource matches an exception
 	if len(c.exceptions) > 0 {
+		// extraction mode matches exceptions against the workload, not the synthesized Pod
+		exceptionData, err := engine.ExceptionActivation(ctx, data)
+		if err != nil {
+			return failed(err)
+		}
 		matchedExceptions := make([]*policiesv1beta1.PolicyException, 0)
 		fullExemptionFound := false
 		for _, polex := range c.exceptions {
@@ -196,7 +219,7 @@ func (c *compiledPolicy) Evaluate(ctx context.Context, imgCtx imagedataloader.Im
 			if polex.IsExpired() {
 				continue
 			}
-			match, err := c.match(ctx, data, polex.MatchConditions, nil)
+			match, err := c.match(ctx, exceptionData, polex.MatchConditions, nil)
 			if err != nil {
 				if fullExemptionFound {
 					// exception already granted; a broken later exception must not negate it
@@ -445,8 +468,9 @@ func (c *compiledPolicy) EnforceRequired(images []string, verifications *imageve
 
 // MutateDigest pins the tag of every image matched by the policy's matchImageReferences
 // to its resolved digest, provided the image does not already carry a digest. It only
-// applies to images extracted from well-known container fields (containers, initContainers,
-// ephemeralContainers) of the resource, mirroring the built-in CEL image extractors.
+// applies to images extracted from the well-known fields of the resource (containers,
+// initContainers, ephemeralContainers and image volumes), mirroring the built-in CEL image
+// extractors.
 //
 // An image that cannot be resolved is an error, not a silent skip: the caller records it
 // against the policy and the webhook denies the request when the policy's validationActions
@@ -455,6 +479,7 @@ func (c *compiledPolicy) EnforceRequired(images []string, verifications *imageve
 // Resolution is per image. The returned patches cover every image that could be pinned even
 // when the returned error is non-nil, so one unresolvable image does not cost the others their
 // digest, matching how ClusterPolicy pins each image independently.
+// MutateDigest generates digest mutation patches using standard activation preparation.
 func (c *compiledPolicy) MutateDigest(
 	ctx context.Context,
 	imgCtx imagedataloader.ImageContext,
@@ -468,7 +493,25 @@ func (c *compiledPolicy) MutateDigest(
 	cfg config.Configuration,
 	libctx libs.Context,
 ) ([]jsonpatch.JsonPatchOperation, error) {
-	data, err := prepareK8sData(attr, request, namespace, isK8s(request), requestMapFn)
+	return c.MutateDigestWithActivation(ctx, imgCtx, cache, results, attr, request, namespace, resource, nil, requestMapFn, cfg, libctx)
+}
+
+// MutateDigestWithActivation generates digest mutation patches using an optional ActivationBuilder.
+func (c *compiledPolicy) MutateDigestWithActivation(
+	ctx context.Context,
+	imgCtx imagedataloader.ImageContext,
+	cache imageverifycache.Client,
+	results *imageverify.ImageVerificationResults,
+	attr admission.Attributes,
+	request interface{},
+	namespace runtime.Object,
+	resource unstructured.Unstructured,
+	activationBuilder engine.ActivationBuilder,
+	requestMapFn func() (map[string]any, error),
+	cfg config.Configuration,
+	libctx libs.Context,
+) ([]jsonpatch.JsonPatchOperation, error) {
+	data, err := prepareK8sDataWithActivation(attr, request, namespace, isK8s(request), activationBuilder, requestMapFn)
 	if err != nil {
 		return nil, err
 	}
@@ -484,6 +527,10 @@ func (c *compiledPolicy) MutateDigest(
 	if !matched {
 		return nil, nil
 	}
+	exceptionData, err := engine.ExceptionActivation(ctx, data)
+	if err != nil {
+		return nil, err
+	}
 	// skip mutation only for a full exemption (no Images / AllowedValues). Partial
 	// exceptions must not skip digest pinning for the whole resource — same rule as
 	// Evaluate, so validating and mutating paths stay aligned.
@@ -492,7 +539,7 @@ func (c *compiledPolicy) MutateDigest(
 		if polex.IsExpired() {
 			continue
 		}
-		match, err := c.match(ctx, data, polex.MatchConditions, nil)
+		match, err := c.match(ctx, exceptionData, polex.MatchConditions, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -504,9 +551,9 @@ func (c *compiledPolicy) MutateDigest(
 		}
 	}
 
-	// images are extracted from the well-known container fields directly (rather than
-	// through the policy's CEL image extractors) because we need the JSON pointer to the
-	// image reference within the resource in order to build a patch
+	// images are extracted from the well-known image fields directly (rather than through
+	// the policy's CEL image extractors) because we need the JSON pointer to the image
+	// reference within the resource in order to build a patch
 	imagesByCategory, err := apiutils.ExtractImagesFromResource(resource, cfg)
 	if err != nil {
 		return nil, err
@@ -610,6 +657,7 @@ func (p *compiledPolicy) match(
 // requestMapFn is a memoized request-map builder shared across every policy in the
 // admission request; pass nil to build the map from request instead (JSON mode,
 // ExtractionMode synthetic requests). The request map MUST be treated as immutable.
+// prepareK8sData assembles evaluation data using standard activation preparation.
 func prepareK8sData(
 	attr admission.Attributes,
 	request interface{},
@@ -617,13 +665,34 @@ func prepareK8sData(
 	isK8s bool,
 	requestMapFn func() (map[string]any, error),
 ) (map[string]any, error) {
+	return prepareK8sDataWithActivation(attr, request, namespace, isK8s, nil, requestMapFn)
+}
+
+// prepareK8sDataWithActivation assembles CEL activation data using an optional precomputed
+// ActivationBuilder. When activationBuilder is nil, it falls back to PrepareK8sActivation.
+func prepareK8sDataWithActivation(
+	attr admission.Attributes,
+	request interface{},
+	namespace runtime.Object,
+	isK8s bool,
+	activationBuilder engine.ActivationBuilder,
+	requestMapFn func() (map[string]any, error),
+) (map[string]any, error) {
 	if !isK8s {
 		return map[string]any{
 			engine.ObjectKey: request,
 		}, nil
 	}
-	admissionReq, _ := request.(*admissionv1.AdmissionRequest)
-	activation, err := engine.PrepareK8sActivation(attr, admissionReq, namespace, requestMapFn, engine.BuildRawRequestMap)
+	var (
+		activation engine.ActivationData
+		err        error
+	)
+	if activationBuilder != nil {
+		activation, err = activationBuilder()
+	} else {
+		admissionReq, _ := request.(*admissionv1.AdmissionRequest)
+		activation, err = engine.PrepareK8sActivation(attr, admissionReq, namespace, requestMapFn, engine.BuildRawRequestMap)
+	}
 	if err != nil {
 		return nil, err
 	}
