@@ -95,6 +95,13 @@ func TestAttestationToPayloadJSON(t *testing.T) {
 		{name: "missing payload field", predicateType: "spdx", input: fakePayload{data: []byte(`{}`)}, wantErr: true},
 		{name: "non-string payload", predicateType: "spdx", input: fakePayload{data: []byte(`{"payload": 1}`)}, wantErr: true},
 		{name: "invalid base64", predicateType: "spdx", input: fakePayload{data: []byte(`{"payload": "%%%"}`)}, wantErr: true},
+		{
+			name:          "typed decode rejects invalid link predicate",
+			predicateType: "link",
+			input: envelope(t, `{"_type":"https://in-toto.io/Statement/v0.1","predicateType":"https://in-toto.io/Link/v1",`+
+				`"subject":[{"name":"img","digest":{"sha256":"abc"}}],"predicate":{"name":"step","command":1}}`),
+			wantErr: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
