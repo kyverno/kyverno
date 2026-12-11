@@ -209,7 +209,7 @@ func TestPartialGenerationTracksCommittedWrites(t *testing.T) {
 					Type: kyvernov2.CELGenerate, Policy: policy.Name,
 					RuleContext: []kyvernov2.RuleContext{{Rule: "generate", Trigger: common.ResourceSpecFromUnstructured(*trigger)}},
 				}}
-				require.NoError(t, controller.ProcessUR(ur), "evaluation failure is stored through StatusControl")
+				require.NoError(t, controller.ProcessUR(context.Background(), ur), "evaluation failure is stored through StatusControl")
 				require.Equal(t, tc.wantWrites, client.writes)
 				tracked := len(wm.GetDownstreams(policy.Name))
 				if tc.wantError != "" {
@@ -372,7 +372,7 @@ func TestPartialGenerationRetryStatusRestoresPriorResources(t *testing.T) {
 			GeneratedResources: []kyverno.ResourceSpec{common.ResourceSpecFromUnstructured(*old)},
 		},
 	}
-	require.NoError(t, controller.ProcessUR(ur))
+	require.NoError(t, controller.ProcessUR(context.Background(), ur))
 	require.True(t, status.failed, "retry must retain its failure verdict")
 	require.Len(t, status.resources, 1)
 	require.Equal(t, "old", status.resources[0].Name)
@@ -455,7 +455,7 @@ func TestPartialGenerationSuccessfulRetryCleansStaleSameKind(t *testing.T) {
 			GeneratedResources: []kyverno.ResourceSpec{common.ResourceSpecFromUnstructured(*old)},
 		},
 	}
-	require.NoError(t, controller.ProcessUR(ur))
+	require.NoError(t, controller.ProcessUR(context.Background(), ur))
 	require.True(t, status.succeeded)
 	require.Equal(t, 1, client.deletes)
 	require.NotContains(t, client.objects, "ConfigMap/"+namespace+"/old")
@@ -625,7 +625,7 @@ func TestPartialGenerationSuccessfulEmptyRestoreCleansRecordedDownstream(t *test
 			GeneratedResources: []kyverno.ResourceSpec{common.ResourceSpecFromUnstructured(*old)},
 		},
 	}
-	require.NoError(t, controller.ProcessUR(ur))
+	require.NoError(t, controller.ProcessUR(context.Background(), ur))
 	require.True(t, status.succeeded, "empty completed restore must not leave a failed UR")
 	require.Empty(t, status.resources)
 	require.Empty(t, watchManager.GetDownstreams(policyName))
