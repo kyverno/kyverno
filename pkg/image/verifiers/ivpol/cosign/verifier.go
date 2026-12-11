@@ -97,6 +97,16 @@ func WithCandidateStore(ctx context.Context) context.Context {
 	return context.WithValue(ctx, candidateStoreKey{}, NewCandidateStore())
 }
 
+// WithFreshCandidateStore injects a brand-new CandidateStore into ctx even if
+// ctx already carries one, isolating shared singleflight executions from the
+// leader request's prior candidate history.
+func WithFreshCandidateStore(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, candidateStoreKey{}, NewCandidateStore())
+}
+
 // CandidateStoreFromContext extracts the CandidateStore from ctx, if present.
 func CandidateStoreFromContext(ctx context.Context) *CandidateStore {
 	if ctx == nil {
