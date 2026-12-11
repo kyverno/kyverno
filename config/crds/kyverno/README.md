@@ -11,7 +11,7 @@ Snapshot baseline: commit `22a7827fe` (upstream/main, 2026-10-23). Generator:
 `hack/controller-gen`, built from `hack/controller-gen/go.mod`
 (`sigs.k8s.io/controller-tools` v0.22.0, `-buildvcs=false`, hence the
 `controller-gen.kubebuilder.io/version: (devel)` header in every file). Go
-1.27.3. `Makefile`'s `CONTROLLER_GEN_VERSION` variable labels the Helm chart's
+1.27.5. `Makefile`'s `CONTROLLER_GEN_VERSION` variable labels the Helm chart's
 own version annotation only; it isn't the generator version and wasn't
 touched for this snapshot.
 
@@ -76,7 +76,7 @@ targets (`register-gen`, `deepcopy-gen`) install from
 `k8s.io/code-generator@v0.35.0`, which requires Go >= 1.25. On a host whose
 base `go` is older than that, `go install` silently builds those tools with
 whatever newer toolchain it switches to, which can then fail to parse this
-repo's own Go 1.27.3 stdlib. Build them with
-`GOTOOLCHAIN=go1.27.3 GOBIN=.tools go install k8s.io/code-generator/cmd/{register-gen,deepcopy-gen}@v0.35.0`
+repo's own Go 1.27.5 stdlib. Build them with
+`GOTOOLCHAIN=go1.27.5 GOBIN=.tools go install k8s.io/code-generator/cmd/{register-gen,deepcopy-gen}@v0.35.0`
 if `make codegen-api-all` errors with a `math/rand/v2` parse failure. CI's
-base Go is already 1.27.3 and is unaffected.
+base Go is already 1.27.5 and is unaffected.
