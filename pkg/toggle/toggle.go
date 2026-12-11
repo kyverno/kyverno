@@ -58,9 +58,9 @@ const (
 	defaultAllowHTTPInNamespacedPolicies     = false
 	// enable namespaced policies
 	EnableNamespacedPoliciesFlagName    = "enableNamespacedPolicies"
-	EnableNamespacedPoliciesDescription = "Set the flag to 'true' to enable namespaced policies (NamespacedValidatingPolicy, NamespacedMutatingPolicy, NamespacedGeneratingPolicy, NamespacedImageValidatingPolicy and NamespacedDeletingPolicy). Disabled by default because namespaced policies are authored by namespace tenants."
+	EnableNamespacedPoliciesDescription = "Set the flag to 'false' to disable namespaced policies (NamespacedValidatingPolicy, NamespacedMutatingPolicy, NamespacedGeneratingPolicy, NamespacedImageValidatingPolicy and NamespacedDeletingPolicy). Namespaced policies are authored by namespace tenants; a future release disables them by default."
 	enableNamespacedPoliciesEnvVar      = "FLAG_ENABLE_NAMESPACED_POLICIES"
-	defaultEnableNamespacedPolicies     = false
+	defaultEnableNamespacedPolicies     = true
 	// http blocklist / allowlist flag names
 	HTTPBlocklistFlagName    = "httpBlocklist"
 	HTTPBlocklistDescription = "Comma-separated list of CIDR ranges or hostnames blocked from CEL http.Get/Post and apiCall.service calls. Overrides the built-in defaults when set. Example: '169.254.169.254,metadata.google.internal'."

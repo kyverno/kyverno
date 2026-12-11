@@ -263,10 +263,10 @@ func Test_EnableNamespacedPolicies(t *testing.T) {
 		env   string
 		want  bool
 	}{
-		{name: "disabled by default", want: false},
-		{name: "enabled by env", env: "true", want: true},
-		{name: "flag overrides env", value: "false", env: "true", want: false},
-		{name: "enabled by flag", value: "true", want: true},
+		{name: "enabled by default", want: true},
+		{name: "disabled by env", env: "false", want: false},
+		{name: "flag overrides env", value: "true", env: "false", want: true},
+		{name: "disabled by flag", value: "false", want: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
