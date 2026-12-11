@@ -1,12 +1,13 @@
 package cosign
 
 import (
-	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 
@@ -36,12 +37,28 @@ type candidateStoreKey struct{}
 // CandidateStore stores verified attestation candidates keyed by ImageData and predicate type.
 type CandidateStore struct {
 	mu         sync.Mutex
-	candidates map[*imagedataloader.ImageData]map[string]verifiedCandidate
+	candidates map[*imagedataloader.ImageData]map[string][]verifiedCandidate
+	collecting map[*imagedataloader.ImageData]bool
+	pending    map[*imagedataloader.ImageData]map[string][]verifiedCandidate
 }
 
 func NewCandidateStore() *CandidateStore {
 	return &CandidateStore{
-		candidates: make(map[*imagedataloader.ImageData]map[string]verifiedCandidate),
+		candidates: make(map[*imagedataloader.ImageData]map[string][]verifiedCandidate),
+		collecting: make(map[*imagedataloader.ImageData]bool),
+		pending:    make(map[*imagedataloader.ImageData]map[string][]verifiedCandidate),
+	}
+}
+
+func (s *CandidateStore) ensureMapsLocked() {
+	if s.candidates == nil {
+		s.candidates = make(map[*imagedataloader.ImageData]map[string][]verifiedCandidate)
+	}
+	if s.collecting == nil {
+		s.collecting = make(map[*imagedataloader.ImageData]bool)
+	}
+	if s.pending == nil {
+		s.pending = make(map[*imagedataloader.ImageData]map[string][]verifiedCandidate)
 	}
 }
 
@@ -55,8 +72,15 @@ func (s *CandidateStore) Get(image *imagedataloader.ImageData, predicateType str
 		return verifiedCandidate{}, false
 	}
 	if preds, ok := s.candidates[image]; ok {
-		c, ok := preds[predicateType]
-		return c, ok
+		cands := preds[predicateType]
+		if len(cands) == 0 {
+			return verifiedCandidate{}, false
+		}
+		chosen, err := selectNewestAttestation(cands, predicateType)
+		if err != nil {
+			return verifiedCandidate{}, false
+		}
+		return chosen, true
 	}
 	return verifiedCandidate{}, false
 }
@@ -67,13 +91,11 @@ func (s *CandidateStore) Set(image *imagedataloader.ImageData, predicateType str
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.candidates == nil {
-		s.candidates = make(map[*imagedataloader.ImageData]map[string]verifiedCandidate)
-	}
+	s.ensureMapsLocked()
 	if s.candidates[image] == nil {
-		s.candidates[image] = make(map[string]verifiedCandidate)
+		s.candidates[image] = make(map[string][]verifiedCandidate)
 	}
-	s.candidates[image][predicateType] = candidate
+	s.candidates[image][predicateType] = []verifiedCandidate{candidate}
 }
 
 func (s *CandidateStore) Delete(image *imagedataloader.ImageData) {
@@ -83,6 +105,120 @@ func (s *CandidateStore) Delete(image *imagedataloader.ImageData) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.candidates, image)
+	delete(s.collecting, image)
+	delete(s.pending, image)
+}
+
+// BeginCollect marks image for deferred full-set candidate selection so concurrent
+// attestor verifications collect all candidates before Finalize selects and writes
+// the winning payload to ImageData.
+func (s *CandidateStore) BeginCollect(image *imagedataloader.ImageData) {
+	if s == nil || image == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureMapsLocked()
+	s.collecting[image] = true
+	delete(s.pending, image)
+}
+
+// IsCollecting reports whether BeginCollect is active for image.
+func (s *CandidateStore) IsCollecting(image *imagedataloader.ImageData) bool {
+	if s == nil || image == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.collecting[image]
+}
+
+// CollectCandidates appends verified candidates for (image, pType) into the pending
+// batch without mutating ImageData or committed candidates until Finalize is called.
+func (s *CandidateStore) CollectCandidates(image *imagedataloader.ImageData, pType string, cands ...verifiedCandidate) {
+	if s == nil || image == nil || len(cands) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureMapsLocked()
+	if s.pending[image] == nil {
+		s.pending[image] = make(map[string][]verifiedCandidate)
+	}
+	s.pending[image][pType] = append(s.pending[image][pType], cands...)
+}
+
+// Finalize selects the newest attestation across all collected candidates for image
+// in a deterministic full-set pass and updates ImageData only if every predicate succeeds.
+func (s *CandidateStore) Finalize(image *imagedataloader.ImageData) error {
+	if s == nil || image == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.collecting, image)
+	pendingPreds := s.pending[image]
+	delete(s.pending, image)
+	if len(pendingPreds) == 0 {
+		return nil
+	}
+
+	pTypes := make([]string, 0, len(pendingPreds))
+	for pType := range pendingPreds {
+		pTypes = append(pTypes, pType)
+	}
+	sort.Strings(pTypes)
+
+	type resolvedPredicate struct {
+		pType    string
+		combined []verifiedCandidate
+		chosen   verifiedCandidate
+	}
+	resolved := make([]resolvedPredicate, 0, len(pTypes))
+	for _, pType := range pTypes {
+		combined := append(slices.Clone(s.candidates[image][pType]), pendingPreds[pType]...)
+		chosen, err := selectNewestAttestation(combined, pType)
+		if err != nil {
+			return err
+		}
+		resolved = append(resolved, resolvedPredicate{
+			pType:    pType,
+			combined: combined,
+			chosen:   chosen,
+		})
+	}
+
+	s.ensureMapsLocked()
+	if s.candidates[image] == nil {
+		s.candidates[image] = make(map[string][]verifiedCandidate)
+	}
+	for _, r := range resolved {
+		s.candidates[image][r.pType] = r.combined
+		image.AddVerifiedIntotoPayloads(r.chosen.predicateType, r.chosen.payload)
+	}
+	return nil
+}
+
+// RecordCandidate atomically evaluates chosen together with all previously verified
+// candidates for (image, pType) under the store lock and records the resulting payload on image.
+func (s *CandidateStore) RecordCandidate(image *imagedataloader.ImageData, pType string, chosen verifiedCandidate) error {
+	if s == nil || image == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureMapsLocked()
+	combined := append(slices.Clone(s.candidates[image][pType]), chosen)
+	merged, err := selectNewestAttestation(combined, pType)
+	if err != nil {
+		return err
+	}
+	if s.candidates[image] == nil {
+		s.candidates[image] = make(map[string][]verifiedCandidate)
+	}
+	s.candidates[image][pType] = combined
+	image.AddVerifiedIntotoPayloads(merged.predicateType, merged.payload)
+	return nil
 }
 
 // WithCandidateStore injects a CandidateStore into the context to scope candidate
@@ -93,6 +229,16 @@ func WithCandidateStore(ctx context.Context) context.Context {
 	}
 	if CandidateStoreFromContext(ctx) != nil {
 		return ctx
+	}
+	return context.WithValue(ctx, candidateStoreKey{}, NewCandidateStore())
+}
+
+// WithFreshCandidateStore injects a brand-new CandidateStore into ctx even if
+// ctx already carries one, isolating shared singleflight executions from the
+// leader request's prior candidate history.
+func WithFreshCandidateStore(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	return context.WithValue(ctx, candidateStoreKey{}, NewCandidateStore())
 }
@@ -479,6 +625,14 @@ func (v *Verifier) VerifyAttestationSignature(ctx context.Context, image *imaged
 		return err
 	}
 
+	store := v.candidateStore(ctx, image)
+	if store.IsCollecting(image) {
+		for pType, candidates := range candidatesByPredicate {
+			store.CollectCandidates(image, pType, candidates...)
+		}
+		return nil
+	}
+
 	for pType, candidates := range candidatesByPredicate {
 		chosen, err := selectNewestAttestation(candidates, pType)
 		if err != nil {
@@ -486,27 +640,10 @@ func (v *Verifier) VerifyAttestationSignature(ctx context.Context, image *imaged
 			return err
 		}
 
-		store := v.candidateStore(ctx, image)
-		if prev, ok := store.Get(image, pType); ok {
-			if bytes.Equal(prev.payload, chosen.payload) {
-				// Byte-identical payload already stored across attestors/evaluations;
-				// preserve whichever candidate has verified timestamps.
-				if (!prev.hasBundle && chosen.hasBundle) || (!prev.hasStatement && chosen.hasStatement) {
-					store.Set(image, pType, chosen)
-				}
-				image.AddVerifiedIntotoPayloads(chosen.predicateType, chosen.payload)
-				continue
-			}
-			merged, err := selectNewestAttestation([]verifiedCandidate{prev, chosen}, pType)
-			if err != nil {
-				logger.Error(err, "image verification failed to merge newest attestation across attestors")
-				return err
-			}
-			chosen = merged
+		if err := store.RecordCandidate(image, pType, chosen); err != nil {
+			logger.Error(err, "image verification failed to merge newest attestation across attestors")
+			return err
 		}
-		store.Set(image, pType, chosen)
-
-		image.AddVerifiedIntotoPayloads(chosen.predicateType, chosen.payload)
 	}
 
 	return nil

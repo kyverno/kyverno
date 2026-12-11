@@ -22,15 +22,52 @@ func NewVerifier(logger logr.Logger) *Verifier {
 	}
 }
 
+type imageLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
 type Verifier struct {
-	log logr.Logger
+	log          logr.Logger
+	imageLocksMu sync.Mutex
+	imageLocks   map[*imagedataloader.ImageData]*imageLockEntry
+}
+
+func (v *Verifier) acquireImageLock(image *imagedataloader.ImageData) (*sync.Mutex, func()) {
+	if image == nil {
+		return &sync.Mutex{}, func() {}
+	}
+	v.imageLocksMu.Lock()
+	if v.imageLocks == nil {
+		v.imageLocks = make(map[*imagedataloader.ImageData]*imageLockEntry)
+	}
+	entry := v.imageLocks[image]
+	if entry == nil {
+		entry = &imageLockEntry{}
+		v.imageLocks[image] = entry
+	}
+	entry.refs++
+	v.imageLocksMu.Unlock()
+
+	release := func() {
+		v.imageLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(v.imageLocks, image)
+		}
+		v.imageLocksMu.Unlock()
+	}
+	return &entry.mu, release
 }
 
 func (v *Verifier) VerifyImageSignature(ctx context.Context, image *imagedataloader.ImageData, certsData, tsaCertsData string) error {
 	logger := v.log.WithValues("image", image.Image, "digest", image.Digest)
 	logger.V(2).Info("verifying notary image signature", "image", image.Image)
 
-	vInfo, err := getVerificationInfo(image, certsData, tsaCertsData)
+	imageMu, release := v.acquireImageLock(image)
+	defer release()
+
+	vInfo, err := getVerificationInfoWithLock(image, certsData, tsaCertsData, imageMu)
 	if err != nil {
 		err := errors.Wrapf(err, "failed to setup notation verification data")
 		logger.Error(err, "image verification failed")
@@ -67,13 +104,22 @@ func (v *Verifier) VerifyAttestationSignature(
 ) ([]gcrv1.Descriptor, error) {
 	logger := v.log.WithValues("image", image.Image, "digest", image.Digest) // TODO: use attestor and attestation names
 	logger.V(2).Info("verifying notary image signature", "image", image.Image)
-	vInfo, err := getVerificationInfo(image, certsData, tsaCertsData)
+
+	imageMu, release := v.acquireImageLock(image)
+	defer release()
+
+	vInfo, err := getVerificationInfoWithLock(image, certsData, tsaCertsData, imageMu)
 	if err != nil {
 		err := errors.Wrapf(err, "failed to setup notation verification data")
 		logger.Error(err, "image verification failed")
 		return nil, err
 	}
-	referrers, err := image.FetchReferrers(referrerType)
+	var referrers []gcrv1.Descriptor
+	func() {
+		imageMu.Lock()
+		defer imageMu.Unlock()
+		referrers, err = image.FetchReferrers(referrerType)
+	}()
 	if err != nil {
 		err := errors.Wrapf(err, "failed to fetch referrers")
 		logger.Error(err, "image attestation verification failed")
@@ -81,13 +127,17 @@ func (v *Verifier) VerifyAttestationSignature(
 	}
 	// The verifications share vInfo: notation's verifier, its revocation
 	// validators included, isn't modified after verifier.New, and the
-	// repository keeps no state of its own.
+	// repository serializes ImageData access via imageMu.
 	found, errs := referrerPool.firstVerified(ctx, len(referrers), func(ctx context.Context, i int) error {
 		return v.verifyReferrer(ctx, logger, image, vInfo, referrers[i])
 	})
 	if found >= 0 {
 		r := referrers[found]
-		image.AddVerifiedReferrer(r)
+		func() {
+			imageMu.Lock()
+			defer imageMu.Unlock()
+			image.AddVerifiedReferrer(r)
+		}()
 		return []gcrv1.Descriptor{r}, nil
 	}
 
