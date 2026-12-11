@@ -56,6 +56,10 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 		if isAutogen {
 			shouldDelete = true
 			reason = "skip generating ValidatingAdmissionPolicy: pod controllers autogen is enabled."
+		} else if hasResourceRuleWithoutOperations(pol.GetSpec().MatchConstraints) {
+			// the API server rejects a ValidatingAdmissionPolicy whose resource rules have no operations
+			shouldDelete = true
+			reason = "skip generating ValidatingAdmissionPolicy: a resource rule has no operations."
 		} else {
 			celexceptions, err = c.getCELExceptions(policy.GetName(), pol.GetKind(), pol.GetNamespace())
 			if err != nil {
