@@ -112,21 +112,30 @@ func runScaleDeploy() {
 		os.Exit(1)
 	}
 
-	depls, err := clientset.AppsV1().Deployments(namespace).List(context.Background(), metav1.ListOptions{LabelSelector: label})
-	if err != nil {
-		fmt.Printf("Failed to fetch deployments with the specified label (%v): %v\n", label, err)
+	// #nosec G115
+	if err := scaleDeployments(context.Background(), clientset, namespace, label, int32(replicas)); err != nil {
+		fmt.Printf("%v\n", err)
 		os.Exit(1)
 	}
+}
 
+func scaleDeployments(ctx context.Context, clientset kubernetes.Interface, namespace, label string, replicas int32) error {
+	depls, err := clientset.AppsV1().Deployments(namespace).List(ctx, metav1.ListOptions{LabelSelector: label})
+	if err != nil {
+		return fmt.Errorf("Failed to fetch deployments with the specified label (%v): %w", label, err)
+	}
+
+	var errs []error
 	for _, d := range depls.Items {
-		// #nosec G115
-		replicaI32 := int32(replicas)
-		d.Spec.Replicas = &replicaI32
-		_, err := clientset.AppsV1().Deployments(namespace).Update(context.Background(), &d, metav1.UpdateOptions{})
+		targetReplicas := replicas
+		d.Spec.Replicas = &targetReplicas
+		_, err := clientset.AppsV1().Deployments(namespace).Update(ctx, &d, metav1.UpdateOptions{})
 		if err != nil {
-			fmt.Printf("failed to scale deployment %v to zero: %v\n", d.Name, err)
+			errs = append(errs, fmt.Errorf("failed to scale deployment %s to %d: %w", d.Name, replicas, err))
 		}
 	}
+
+	return errors.Join(errs...)
 }
 
 func runCheckEndpoints() {
