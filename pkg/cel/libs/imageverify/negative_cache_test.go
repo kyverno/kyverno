@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -37,6 +38,8 @@ func Test_isTransientVerifyError(t *testing.T) {
 		{name: "404 not found", err: &transport.Error{StatusCode: http.StatusNotFound}, want: false},
 		{name: "context canceled", err: fmt.Errorf("wrapped: %w", context.Canceled), want: true},
 		{name: "context deadline exceeded", err: fmt.Errorf("wrapped: %w", context.DeadlineExceeded), want: true},
+		{name: "body cut short", err: fmt.Errorf("reading bundle layer: %w", io.ErrUnexpectedEOF), want: true},
+		{name: "body cut short, flattened", err: errors.New("failed to verify cosign signatures: unexpected EOF"), want: true},
 		{name: "net error", err: &net.OpError{Op: "dial", Err: errors.New("connection refused")}, want: true},
 		{name: "url error", err: &url.Error{Op: "Get", URL: "https://rekor.sigstore.dev", Err: errors.New("timeout")}, want: true},
 		{name: "401 unauthorized", err: &transport.Error{StatusCode: http.StatusUnauthorized}, want: true},

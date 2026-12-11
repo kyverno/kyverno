@@ -50,6 +50,18 @@ type Registry struct {
 	// FailBlobs, while set, makes the registry answer every blob GET with 503
 	// Service Unavailable, to simulate a registry failing mid-download.
 	FailBlobs *atomic.Bool
+
+	fault *atomic.Pointer[func(*http.Request) int]
+}
+
+// SetFault installs f to run on every request: a non-zero status it returns is
+// sent instead of serving the request. A nil f removes the fault.
+func (r *Registry) SetFault(f func(*http.Request) int) {
+	if f == nil {
+		r.fault.Store(nil)
+		return
+	}
+	r.fault.Store(&f)
 }
 
 // NewRegistry starts an in-process OCI registry with referrers support on loopback HTTP.
@@ -58,8 +70,15 @@ func NewRegistry(t *testing.T) *Registry {
 	t.Helper()
 	var blobGets atomic.Int64
 	var failReferrers, failBlobs atomic.Bool
+	var fault atomic.Pointer[func(*http.Request) int]
 	inner := registry.New(registry.WithReferrersSupport(true))
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if f := fault.Load(); f != nil {
+			if status := (*f)(r); status != 0 {
+				w.WriteHeader(status)
+				return
+			}
+		}
 		if failReferrers.Load() && strings.Contains(r.URL.Path, "/referrers/") {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
@@ -82,6 +101,7 @@ func NewRegistry(t *testing.T) *Registry {
 		BlobGets:      &blobGets,
 		FailReferrers: &failReferrers,
 		FailBlobs:     &failBlobs,
+		fault:         &fault,
 	}
 }
 
