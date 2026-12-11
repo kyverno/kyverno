@@ -1,0 +1,29 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: namespaced-policies-disabled
+spec:
+  concurrent: false
+  steps:
+    - name: namespaced policy writes are denied
+      try:
+        - create:
+            file: nvpol.yaml
+            expect:
+              - check:
+                  ($error != null): true
+        - script:
+            content: |
+              kubectl get namespacedvalidatingpolicies -A --no-headers 2>/dev/null | wc -l | tr -d ' \n'
+            check:
+              ($error == null): true
+              ($stdout): "0"
+    - name: namespaced kinds are not aggregated to admin
+      try:
+        - script:
+            content: |
+              kubectl get clusterrole -l app.kubernetes.io/component=rbac,rbac.authorization.k8s.io/aggregate-to-admin=true -o json | grep -c namespacedvalidatingpolicies | tr -d ' \n' || true
+            check:
+              ($error == null): true
+              ($stdout): "0"

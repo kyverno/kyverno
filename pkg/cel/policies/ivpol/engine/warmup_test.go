@@ -37,6 +37,8 @@ func warmUpFetchedNames(t *testing.T, rec *reconciler) map[string]bool {
 // objects must be compiled and visible to Fetch() synchronously, without waiting on any
 // workqueue-driven Reconcile call.
 func TestWarmUp_PopulatesPoliciesBeforeAnyReconcileEvent(t *testing.T) {
+	// exercises namespaced policies, which are disabled by default
+	setNamespacedPolicies(t, true)
 	cpol := autogennablePolicy("cluster-policy")
 	npol := &policiesv1beta1.NamespacedImageValidatingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "ns-policy", Namespace: "default"},

@@ -12,6 +12,7 @@ import (
 	policiesv1alpha1 "github.com/kyverno/api/api/policies.kyverno.io/v1alpha1"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	vpolengine "github.com/kyverno/kyverno/pkg/cel/policies/vpol/engine"
+	"github.com/kyverno/kyverno/pkg/toggle"
 	vpol "github.com/kyverno/kyverno/pkg/webhooks/resource/vpol"
 	"github.com/kyverno/kyverno/test/integration/framework"
 	"github.com/stretchr/testify/assert"
@@ -32,6 +33,12 @@ func TestMain(m *testing.M) {
 		"../../../config/crds/policies.kyverno.io",
 	)
 	if err != nil {
+		panic(err)
+	}
+
+	// The providers only register namespaced controllers when the toggle is on at construction.
+	if err := toggle.EnableNamespacedPolicies.Parse("true"); err != nil {
+		testEnv.Stop()
 		panic(err)
 	}
 

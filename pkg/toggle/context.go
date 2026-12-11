@@ -15,6 +15,7 @@ type Toggles interface {
 	GenerateMutatingAdmissionPolicy() bool
 	DumpMutatePatches() bool
 	AllowHTTPInNamespacedPolicies() bool
+	EnableNamespacedPolicies() bool
 }
 
 type defaultToggles struct{}
@@ -49,6 +50,10 @@ func (defaultToggles) DumpMutatePatches() bool {
 
 func (defaultToggles) AllowHTTPInNamespacedPolicies() bool {
 	return AllowHTTPInNamespacedPolicies.Enabled()
+}
+
+func (defaultToggles) EnableNamespacedPolicies() bool {
+	return EnableNamespacedPolicies.Enabled()
 }
 
 type contextKey struct{}

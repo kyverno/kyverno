@@ -60,6 +60,12 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	var policy policiesv1beta1.MutatingPolicyLike
 	var err error
 
+	if dropNamespaced(req) {
+		r.lock.Lock()
+		delete(r.policies, req.NamespacedName.String())
+		r.lock.Unlock()
+		return ctrl.Result{}, nil
+	}
 	if req.NamespacedName.Namespace != "" {
 		// Request has a namespace: this is always a NamespacedMutatingPolicy reconcile.
 		// Do NOT try MutatingPolicy first — for cluster-scoped resources, controller-runtime

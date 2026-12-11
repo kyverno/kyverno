@@ -10,6 +10,7 @@ import (
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/commands/jp"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/commands/legacypolicies"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/commands/migrate"
+	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/commands/namespacedpolicies"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/commands/oci"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/commands/test"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/commands/version"
@@ -34,6 +35,7 @@ func RootCommand(experimental bool) *cobra.Command {
 		jp.Command(),
 		legacypolicies.Command(),
 		migrate.Command(),
+		namespacedpolicies.Command(),
 		oci.Command(),
 		test.Command(),
 		version.Command(),

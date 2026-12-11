@@ -52,6 +52,12 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	r.reconcileLock.Lock()
 	defer r.reconcileLock.Unlock()
 	var policy policiesv1beta1.ValidatingPolicyLike
+	if dropNamespaced(req) {
+		r.lock.Lock()
+		defer r.lock.Unlock()
+		delete(r.policies, req.NamespacedName.String())
+		return ctrl.Result{}, nil
+	}
 	if req.NamespacedName.Namespace == "" {
 		var vp policiesv1beta1.ValidatingPolicy
 		err := r.client.Get(ctx, req.NamespacedName, &vp)

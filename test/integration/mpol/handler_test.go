@@ -14,6 +14,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/breaker"
 	mpolengine "github.com/kyverno/kyverno/pkg/cel/policies/mpol/engine"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
+	"github.com/kyverno/kyverno/pkg/toggle"
 	reportutils "github.com/kyverno/kyverno/pkg/utils/report"
 	mpol "github.com/kyverno/kyverno/pkg/webhooks/resource/mpol"
 	"github.com/kyverno/kyverno/test/integration/framework"
@@ -45,6 +46,12 @@ func TestMain(m *testing.M) {
 
 	// Use exception-enabled engine for all tests. When no PolicyExceptions exist,
 	// behavior is identical to the non-exception engine (ListForPolicy returns nil).
+	// The providers only register namespaced controllers when the toggle is on at construction.
+	if err := toggle.EnableNamespacedPolicies.Parse("true"); err != nil {
+		testEnv.Stop()
+		panic(err)
+	}
+
 	// Observe the real PolicyException watch through the suite manager's cache.
 	watchObserver = &indexedWatchClient{Client: testEnv.Mgr.GetClient()}
 	observedManager := &indexedWatchManager{Manager: testEnv.Mgr, observed: watchObserver}

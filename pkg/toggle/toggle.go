@@ -56,6 +56,11 @@ const (
 	AllowHTTPInNamespacedPoliciesDescription = "Set to 'true' to enable CEL http.Get/Post in namespaced policies. Disabled by default due to SSRF risk (CVE-2026-4789); enable only when combined with restrictive network policies."
 	allowHTTPInNamespacedPoliciesEnvVar      = "FLAG_ENABLE_HTTP_IN_NAMESPACED_POLICIES"
 	defaultAllowHTTPInNamespacedPolicies     = false
+	// enable namespaced policies
+	EnableNamespacedPoliciesFlagName    = "enableNamespacedPolicies"
+	EnableNamespacedPoliciesDescription = "Set the flag to 'false' to disable namespaced policies (NamespacedValidatingPolicy, NamespacedMutatingPolicy, NamespacedGeneratingPolicy, NamespacedImageValidatingPolicy and NamespacedDeletingPolicy). Namespaced policies are authored by namespace tenants; a future release disables them by default."
+	enableNamespacedPoliciesEnvVar      = "FLAG_ENABLE_NAMESPACED_POLICIES"
+	defaultEnableNamespacedPolicies     = true
 	// http blocklist / allowlist flag names
 	HTTPBlocklistFlagName    = "httpBlocklist"
 	HTTPBlocklistDescription = "Comma-separated list of CIDR ranges or hostnames blocked from CEL http.Get/Post and apiCall.service calls. Overrides the built-in defaults when set. Example: '169.254.169.254,metadata.google.internal'."
@@ -74,6 +79,7 @@ var (
 	GenerateMutatingAdmissionPolicy   = newToggle(defaultGenerateMutatingAdmissionPolicy, generateMutatingAdmissionPolicyEnvVar)
 	DumpMutatePatches                 = newToggle(defaultDumpMutatePatches, dumpMutatePatchesEnvVar)
 	AllowHTTPInNamespacedPolicies     = newToggle(defaultAllowHTTPInNamespacedPolicies, allowHTTPInNamespacedPoliciesEnvVar)
+	EnableNamespacedPolicies          = newToggle(defaultEnableNamespacedPolicies, enableNamespacedPoliciesEnvVar)
 	HTTPBlocklist                     = newStringSliceFlag(append([]string{}, defaultPolicyHTTPBlocklist...), httpBlocklistEnvVar)
 	HTTPAllowlist                     = newStringSliceFlag(nil, httpAllowlistEnvVar)
 )
