@@ -138,7 +138,7 @@ func TestHandleValidating_ExtractionMode_ExemptTemplateNextToPassingTemplate(t *
 					}},
 				},
 			}
-			provider, err := NewProvider(iveval.NewCompiler(nil), []policiesv1beta1.ImageValidatingPolicyLike{policy}, []*policiesv1beta1.PolicyException{polex})
+			provider, err := NewProvider(iveval.NewCompiler(nil), []policiesv1beta1.ImageValidatingPolicyLike{policy}, []*policiesv1beta1.PolicyException{polex}, engine.ExceptionScopeAll)
 			require.NoError(t, err)
 			eng := NewEngine(provider, nsResolver, matching.NewMatcher(), nil, nil, config.NewDefaultConfiguration(false)).(*engineImpl)
 			eng.newImageContext = func() (imagedataloader.ImageContext, error) {
