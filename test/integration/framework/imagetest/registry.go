@@ -44,6 +44,9 @@ func (t rawTaggable) MediaType() (types.MediaType, error) { return t.mt, nil }
 type Registry struct {
 	Repo     name.Repository
 	BlobGets *atomic.Int64
+	// FailReferrers, while set, makes the registry answer every referrers API
+	// request with 503 Service Unavailable, to simulate a registry outage.
+	FailReferrers *atomic.Bool
 }
 
 // NewRegistry starts an in-process OCI registry with referrers support on loopback HTTP.
@@ -51,8 +54,13 @@ type Registry struct {
 func NewRegistry(t *testing.T) *Registry {
 	t.Helper()
 	var blobGets atomic.Int64
+	var failReferrers atomic.Bool
 	inner := registry.New(registry.WithReferrersSupport(true))
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failReferrers.Load() && strings.Contains(r.URL.Path, "/referrers/") {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/blobs/sha256:") {
 			blobGets.Add(1)
 		}
@@ -63,8 +71,9 @@ func NewRegistry(t *testing.T) *Registry {
 	repo, err := name.NewRepository(strings.TrimPrefix(srv.URL, "http://") + "/test/img")
 	require.NoError(t, err)
 	return &Registry{
-		Repo:     repo,
-		BlobGets: &blobGets,
+		Repo:          repo,
+		BlobGets:      &blobGets,
+		FailReferrers: &failReferrers,
 	}
 }
 
