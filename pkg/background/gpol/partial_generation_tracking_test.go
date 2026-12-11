@@ -384,8 +384,8 @@ func TestServedVersionWatcherReconciliationDoesNotDeleteDesiredUID(t *testing.T)
 	require.Equal(t, 1, wm.refCount[newGVR])
 }
 
-// Even a failed watch setup must not discard an already acknowledged write
-// before policy deletion can clean it up in the same controller process.
+// A watcher that cannot reach the API server must not discard an already
+// acknowledged write before policy deletion can clean it up in the same controller process.
 func TestPartialWatcherStartupFailureRetainsCleanupIdentity(t *testing.T) {
 	const policyKey = "watch-failure-policy"
 	gvr := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
@@ -404,7 +404,7 @@ func TestPartialWatcherStartupFailureRetainsCleanupIdentity(t *testing.T) {
 		refCount:        map[schema.GroupVersionResource]int{},
 	}
 	defer wm.StopWatchers()
-	require.Error(t, wm.AddWatchers(policyKey, nil, []*unstructured.Unstructured{obj}, false), "empty resourceVersion must fail watch initialization")
+	require.NoError(t, wm.AddWatchers(policyKey, nil, []*unstructured.Unstructured{obj}, false), "a watcher starts from a list, so an empty stored resourceVersion must not fail it")
 	require.Equal(t, []schema.GroupVersionResource{gvr}, wm.policyRefs[policyKey])
 	require.Contains(t, wm.dynamicWatchers[gvr].metadataCache, obj.GetUID())
 	wm.RemoveWatchersForPolicy(policyKey, true)
