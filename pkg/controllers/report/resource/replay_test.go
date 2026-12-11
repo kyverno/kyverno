@@ -1,79 +1,61 @@
 package resource
 
 import (
-	"context"
-	"errors"
+	"sync"
 	"testing"
-	"time"
 
-	"github.com/go-logr/logr"
-	"github.com/kyverno/kyverno/pkg/clients/dclient"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
+	"gotest.tools/v3/assert"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	dynamicfake "k8s.io/client-go/dynamic/fake"
-	kubefake "k8s.io/client-go/kubernetes/fake"
-	metadatafake "k8s.io/client-go/metadata/fake"
-	clienttesting "k8s.io/client-go/testing"
 )
 
+type notified struct {
+	EventType EventType
+	UID       types.UID
+}
+
 // A watcher restart hands out the resources it already knows as Replayed, not Added, so the
-// background controller keeps them on the delayed path.
-func TestStartWatcher_RestartReplaysKnownResources(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	gvr := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
-	gvk := schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}
-	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{gvr: "ConfigMapList"})
-	// the watcher needs a resourceVersion to start from, which the fake clients do not set
-	dyn.PrependReactor("list", "*", func(clienttesting.Action) (bool, runtime.Object, error) {
-		list := &unstructured.UnstructuredList{Object: map[string]any{"apiVersion": "v1", "kind": "List"}}
-		list.SetResourceVersion("1")
-		list.Items = []unstructured.Unstructured{{Object: map[string]any{
-			"apiVersion": "v1", "kind": "ConfigMap",
-			"metadata": map[string]any{"name": "cm", "namespace": "default", "uid": "cm-uid"},
-		}}}
-		return true, list, nil
+// background controller keeps them on the delayed path. Resources created while the watcher
+// was down are new and go out as Added.
+func TestWatcherRestartReplaysKnownResources(t *testing.T) {
+	cluster := newFakeCluster()
+	cluster.setList("100", "a")
+	c := newTestController(t, cluster)
+
+	var mu sync.Mutex
+	var events []notified
+	c.AddEventHandler(func(eventType EventType, uid types.UID, _ schema.GroupVersionKind, _ Resource) {
+		mu.Lock()
+		defer mu.Unlock()
+		events = append(events, notified{eventType, uid})
 	})
-	meta := metadatafake.NewSimpleMetadataClient(metadatafake.NewTestScheme())
-	metaLists := 0
-	meta.PrependReactor("list", "*", func(clienttesting.Action) (bool, runtime.Object, error) {
-		metaLists++
-		if metaLists == 1 {
-			return true, nil, errors.New("list failed")
-		}
-		return true, &metav1.List{ListMeta: metav1.ListMeta{ResourceVersion: "1"}}, nil
-	})
-	dc, err := dclient.NewClient(ctx, dyn, kubefake.NewSimpleClientset(), time.Hour, false, nil)
-	require.NoError(t, err)
+	snapshot := func() []notified {
+		// the restart notifies under the controller lock, wait for it to be released
+		c.lock.RLock()
+		defer c.lock.RUnlock()
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]notified(nil), events...)
+	}
 
-	var events []EventType
-	c := &controller{client: dc, metaClient: meta, dynamicWatchers: map[schema.GroupVersionResource]*watcher{}}
-	c.eventHandlers = []EventHandler{func(e EventType, uid types.UID, _ schema.GroupVersionKind, _ Resource) {
-		assert.Equal(t, types.UID("cm-uid"), uid)
-		events = append(events, e)
-	}}
-	errChan := make(chan schema.GroupVersionResource, 1)
+	first := cluster.nextWatch(t)
+	assert.DeepEqual(t, snapshot(), []notified{{Added, "a"}})
+	old := currentWatcher(c, configMapsGVR)
 
-	w, err := c.startWatcher(ctx, logr.Discard(), gvr, gvk, errChan)
-	require.NoError(t, err)
-	t.Cleanup(w.watcher.Stop)
-	assert.Equal(t, []EventType{Added}, events, "a resource listed for the first time is new")
+	// b is created while nothing is watching, and the first list of the restart fails
+	cluster.setList("200", "a", "b")
+	cluster.failNextLists(1)
+	expireWatch(first)
 
-	c.dynamicWatchers[gvr] = w
-	// a restart whose LIST fails notifies nothing and keeps the known resources for the retry
-	_, err = c.startWatcher(ctx, logr.Discard(), gvr, gvk, errChan)
-	require.Error(t, err)
-	assert.Equal(t, []EventType{Added}, events, "a failed restart notifies nothing")
-	assert.Contains(t, c.dynamicWatchers[gvr].hashes, types.UID("cm-uid"), "a failed restart keeps the known resources")
-
-	restarted, err := c.startWatcher(ctx, logr.Discard(), gvr, gvk, errChan)
-	require.NoError(t, err)
-	t.Cleanup(restarted.watcher.Stop)
-	assert.Equal(t, []EventType{Added, Replayed}, events, "a restart replays the known resource")
+	cluster.nextWatch(t)
+	awaitReplaced(t, c, configMapsGVR, old)
+	assertCached(t, c, "a", true)
+	got := snapshot()
+	assert.Equal(t, len(got), 3, "a failed restart notifies nothing: %v", got)
+	assert.DeepEqual(t, got[0], notified{Added, "a"})
+	replayed := map[notified]bool{}
+	for _, e := range got[1:] {
+		replayed[e] = true
+	}
+	assert.DeepEqual(t, replayed, map[notified]bool{{Replayed, "a"}: true, {Added, "b"}: true})
 }

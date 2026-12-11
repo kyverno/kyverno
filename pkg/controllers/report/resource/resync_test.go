@@ -61,7 +61,7 @@ func TestWatchers_CRDRegisteredAfterPolicy(t *testing.T) {
 		}},
 	})
 	factory := kyvernoinformer.NewSharedInformerFactory(client, time.Second)
-	c := NewController(dc, factory.Policies().V1beta1().ValidatingPolicies(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil).(*controller)
+	c := NewController(dc, factory.Policies().V1beta1().ValidatingPolicies(), nil, nil, nil, nil, nil, nil, nil, nil, nil).(*controller)
 	t.Cleanup(c.stopDynamicWatchers)
 	factory.Start(ctx.Done())
 	factory.WaitForCacheSync(ctx.Done())

@@ -3,9 +3,9 @@ package resource
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -13,7 +13,6 @@ import (
 	policiesv1beta1informers "github.com/kyverno/kyverno/pkg/client/informers/externalversions/policies.kyverno.io/v1beta1"
 	policiesv1beta1listers "github.com/kyverno/kyverno/pkg/client/listers/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
-	metaclient "github.com/kyverno/kyverno/pkg/clients/metadata"
 	"github.com/kyverno/kyverno/pkg/controllers"
 	"github.com/kyverno/kyverno/pkg/controllers/report/utils"
 	controllerutils "github.com/kyverno/kyverno/pkg/utils/controller"
@@ -49,6 +48,10 @@ const (
 	maxRetries     = 5
 	// resyncKey is the queue key of a periodic re-evaluation
 	resyncKey = "resync"
+	// upper bound of the backoff between restarts of the same watcher
+	maxRestartDelay = time.Minute
+	// watchers often expire together, a slow list must not hold back the others
+	restartWorkers = 3
 )
 
 type Resource struct {
@@ -87,6 +90,15 @@ type watcher struct {
 	watcher watch.Interface
 	gvk     schema.GroupVersionKind
 	hashes  map[types.UID]Resource
+	// set once the watcher stopped on its own and was queued for a restart
+	expired atomic.Bool
+}
+
+// openedWatch is a fresh list and a watch opened from its resource version, ready to become a watcher
+type openedWatch struct {
+	hashes          map[types.UID]Resource
+	resourceVersion string
+	first           watch.Interface
 }
 
 type controller struct {
@@ -104,15 +116,19 @@ type controller struct {
 	mapV1Lister    admissionregistrationv1listers.MutatingAdmissionPolicyLister
 	mapLister      admissionregistrationv1beta1listers.MutatingAdmissionPolicyLister
 	mapAlphaLister admissionregistrationv1alpha1listers.MutatingAdmissionPolicyLister
-	metaClient     metaclient.UpstreamInterface
 
 	// queue
 	queue workqueue.TypedRateLimitingInterface[any]
+	// watchers that stopped on their own and need a fresh list
+	restartQueue workqueue.TypedRateLimitingInterface[schema.GroupVersionResource]
 
+	// serializes updateDynamicWatchers, which opens new watches without holding lock
+	reconcileLock   sync.Mutex
 	lock            sync.RWMutex
 	dynamicWatchers map[schema.GroupVersionResource]*watcher
+	// kinds to watch whose first list or watch failed, retried through restartQueue
+	pendingWatchers map[schema.GroupVersionResource]schema.GroupVersionKind
 	eventHandlers   []EventHandler
-	watchDeathChan  chan schema.GroupVersionResource
 }
 
 func NewController(
@@ -127,7 +143,6 @@ func NewController(
 	mapV1Informer admissionregistrationv1informers.MutatingAdmissionPolicyInformer,
 	mapInformer admissionregistrationv1beta1informers.MutatingAdmissionPolicyInformer,
 	mapAlphaInformer admissionregistrationv1alpha1informers.MutatingAdmissionPolicyInformer,
-	metaClient metaclient.UpstreamInterface,
 ) Controller {
 	c := controller{
 		client: client,
@@ -135,8 +150,8 @@ func NewController(
 			workqueue.DefaultTypedControllerRateLimiter[any](),
 			workqueue.TypedRateLimitingQueueConfig[any]{Name: ControllerName},
 		),
+		restartQueue:    workqueue.NewTypedRateLimitingQueue(newRestartRateLimiter()),
 		dynamicWatchers: map[schema.GroupVersionResource]*watcher{},
-		metaClient:      metaClient,
 	}
 	if vpolInformer != nil {
 		c.vpolLister = vpolInformer.Lister()
@@ -204,7 +219,6 @@ func NewController(
 			logger.Error(err, "failed to register event handlers")
 		}
 	}
-	c.watchDeathChan = make(chan schema.GroupVersionResource, 100)
 	return &c
 }
 
@@ -224,37 +238,103 @@ func (c *controller) Warmup(ctx context.Context) error {
 }
 
 func (c *controller) Run(ctx context.Context, workers int) {
-	adminCtx, adminCancel := context.WithCancel(context.Background())
-	defer adminCancel()
-	go func() {
-		for {
-			select {
-			case <-adminCtx.Done():
-				return
-			case gvr, ok := <-c.watchDeathChan:
-				if !ok {
-					return
-				}
-				c.lock.Lock()
-				if old, stillNeeded := c.dynamicWatchers[gvr]; stillNeeded {
-					for attempts := 0; attempts <= maxRetries; attempts++ {
-						w, err := c.startWatcher(ctx, logger, gvr, old.gvk, c.watchDeathChan)
-						if err != nil {
-							logger.Error(err, "failed to start watcher, sleeping 2 seconds then retrying")
-							time.Sleep(time.Second * 2)
-						} else {
-							c.dynamicWatchers[gvr] = w
-							break
-						}
-					}
-				}
-				c.lock.Unlock()
-			}
-		}
-	}()
-
+	for range restartWorkers {
+		go c.processRestarts(ctx)
+	}
 	controllerutils.Run(ctx, logger, ControllerName, time.Second, c.queue, workers, maxRetries, c.reconcile)
+	c.restartQueue.ShutDown()
 	c.stopDynamicWatchers()
+}
+
+func (c *controller) processRestarts(ctx context.Context) {
+	for {
+		gvr, shutdown := c.restartQueue.Get()
+		if shutdown {
+			return
+		}
+		if err := c.restartWatcher(ctx, gvr); err != nil {
+			logger.Error(err, "failed to restart watcher, will retry", "gvr", gvr)
+			c.restartQueue.AddRateLimited(gvr)
+		}
+		c.restartQueue.Done(gvr)
+	}
+}
+
+// restartWatcher replaces the watcher of a gvr with one started from a fresh list.
+// Events were missed while it was down, so resources deleted meanwhile are dropped.
+func (c *controller) restartWatcher(ctx context.Context, gvr schema.GroupVersionResource) error {
+	c.lock.RLock()
+	old, ok := c.dynamicWatchers[gvr]
+	gvk, pending := c.pendingWatchers[gvr]
+	c.lock.RUnlock()
+	if !ok && pending {
+		return c.startPendingWatcher(ctx, gvr, gvk)
+	}
+	// the item is keyed by gvr only: the watcher that expired may have been removed and the
+	// gvr watched again since, a healthy watcher must not be restarted
+	if !ok || !old.expired.Load() {
+		return nil
+	}
+	logger := logger.WithValues("gvr", gvr, "gvk", old.gvk)
+	// list and open the watch without holding the lock, a slow apiserver must not block cache readers
+	opened, err := c.openWatcher(ctx, logger, gvr)
+	if err != nil {
+		return err
+	}
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	if c.dynamicWatchers[gvr] != old {
+		// removed or replaced while we were listing
+		opened.first.Stop()
+		return nil
+	}
+	w, err := c.watchResources(ctx, logger, gvr, old.gvk, opened.hashes, opened.resourceVersion, opened.first)
+	if err != nil {
+		return err
+	}
+	old.watcher.Stop()
+	// resources known before the restart are replayed so they stay on the delayed path,
+	// only those created while the watcher was down are new
+	for uid, resource := range w.hashes {
+		eventType := Added
+		if _, known := old.hashes[uid]; known {
+			eventType = Replayed
+		}
+		c.notify(eventType, uid, old.gvk, resource)
+	}
+	for uid, resource := range old.hashes {
+		if _, exists := w.hashes[uid]; !exists {
+			c.notify(Deleted, uid, old.gvk, resource)
+		}
+	}
+	c.dynamicWatchers[gvr] = w
+	return nil
+}
+
+// startPendingWatcher retries a kind whose first list or watch failed when it was added,
+// so it gets watched without waiting for an unrelated policy change.
+func (c *controller) startPendingWatcher(ctx context.Context, gvr schema.GroupVersionResource, gvk schema.GroupVersionKind) error {
+	logger := logger.WithValues("gvr", gvr, "gvk", gvk)
+	opened, err := c.openWatcher(ctx, logger, gvr)
+	if err != nil {
+		return err
+	}
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	if pendingGVK, ok := c.pendingWatchers[gvr]; !ok || pendingGVK != gvk || c.dynamicWatchers[gvr] != nil {
+		// no longer wanted, or watched meanwhile
+		opened.first.Stop()
+		return nil
+	}
+	w, err := c.startWatcher(ctx, logger, gvr, gvk, opened)
+	if err != nil {
+		return err
+	}
+	delete(c.pendingWatchers, gvr)
+	c.dynamicWatchers[gvr] = w
+	// a watcher that dies soon after starting backs off from the shortest delay
+	c.restartQueue.Forget(gvr)
+	return nil
 }
 
 func (c *controller) GetResourceHash(uid types.UID) (Resource, schema.GroupVersionKind, schema.GroupVersionResource, bool) {
@@ -306,82 +386,137 @@ func (c *controller) AddEventHandler(eventHandler EventHandler) {
 	}
 }
 
-func (c *controller) startWatcher(ctx context.Context, logger logr.Logger, gvr schema.GroupVersionResource, gvk schema.GroupVersionKind, errChan chan schema.GroupVersionResource) (*watcher, error) {
+// openWatcher lists gvr and opens a watch from the list. It does network I/O, call it without the lock.
+func (c *controller) openWatcher(ctx context.Context, logger logr.Logger, gvr schema.GroupVersionResource) (*openedWatch, error) {
+	hashes, resourceVersion, err := c.listResources(ctx, logger, gvr)
+	if err != nil {
+		return nil, err
+	}
+	first, err := c.openWatch(ctx, logger, gvr, resourceVersion)
+	if err != nil {
+		return nil, err
+	}
+	return &openedWatch{hashes: hashes, resourceVersion: resourceVersion, first: first}, nil
+}
+
+// startWatcher turns an opened watch into a watcher and notifies its resources, the caller must hold the lock.
+func (c *controller) startWatcher(ctx context.Context, logger logr.Logger, gvr schema.GroupVersionResource, gvk schema.GroupVersionKind, opened *openedWatch) (*watcher, error) {
+	w, err := c.watchResources(ctx, logger, gvr, gvk, opened.hashes, opened.resourceVersion, opened.first)
+	if err != nil {
+		return nil, err
+	}
+	for uid, resource := range opened.hashes {
+		c.notify(Added, uid, gvk, resource)
+	}
+	return w, nil
+}
+
+func (c *controller) listResources(ctx context.Context, logger logr.Logger, gvr schema.GroupVersionResource) (map[types.UID]Resource, string, error) {
+	objs, err := c.client.GetDynamicInterface().Resource(gvr).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		if apierrors.IsForbidden(err) {
+			logger.Error(err, "reports-controller is missing RBAC to list/watch this resource - "+
+				"grant it via reportsController.rbac.clusterRole.extraResources in the Helm values",
+				"gvr", gvr)
+		} else {
+			logger.Error(err, "failed to list resources")
+		}
+		return nil, "", err
+	}
 	hashes := map[types.UID]Resource{}
-	var resourceVersion string
+	for _, obj := range objs.Items {
+		uid := obj.GetUID()
+		hash := reportutils.CalculateResourceHash(obj)
+		hashes[uid] = Resource{
+			Hash:      hash,
+			Namespace: obj.GetNamespace(),
+			Name:      obj.GetName(),
+		}
+	}
+	return hashes, objs.GetResourceVersion(), nil
+}
 
-	w, ok := c.dynamicWatchers[gvr]
-	// if we never started a watcher for this resource before, list the resources initially
-	if !ok {
-		objs, err := c.client.GetDynamicInterface().Resource(gvr).List(ctx, metav1.ListOptions{})
-		if err != nil {
-			if apierrors.IsForbidden(err) {
-				logger.Error(err, "reports-controller is missing RBAC to list/watch this resource - "+
-					"grant it via reportsController.rbac.clusterRole.extraResources in the Helm values",
-					"gvr", gvr)
-			} else {
-				logger.Error(err, "failed to list resources")
-			}
-			return nil, err
-		}
-		resourceVersion = objs.GetResourceVersion()
-		for _, obj := range objs.Items {
-			uid := obj.GetUID()
-			hash := reportutils.CalculateResourceHash(obj)
-			hashes[uid] = Resource{
-				Hash:      hash,
-				Namespace: obj.GetNamespace(),
-				Name:      obj.GetName(),
-			}
-		}
-		// we started watcher for this resource before, use the previously existing hashes
-	} else {
-		// fetch the metadata to get the resource version
-		metadata, err := c.metaClient.Resource(gvr).List(ctx, metav1.ListOptions{})
-		if err != nil {
-			return nil, err
-		}
-		resourceVersion = metadata.GetResourceVersion()
-		hashes = w.hashes
-	}
-	eventType := Added
-	if ok {
-		eventType = Replayed
-	}
-	for uid := range hashes {
-		c.notify(eventType, uid, gvk, hashes[uid])
-	}
+// openWatch opens a watch on gvr from resourceVersion with the options the retry watcher uses.
+// The retry watcher opens its first watch in the background and reports a rejection only by
+// closing, so callers establish it up front: a watcher that cannot watch is never swapped in.
+func (c *controller) openWatch(ctx context.Context, logger logr.Logger, gvr schema.GroupVersionResource, resourceVersion string) (watch.Interface, error) {
+	return c.watchWithOptions(ctx, logger, gvr, metav1.ListOptions{ResourceVersion: resourceVersion, AllowWatchBookmarks: true})
+}
 
+func (c *controller) watchWithOptions(ctx context.Context, logger logr.Logger, gvr schema.GroupVersionResource, options metav1.ListOptions) (watch.Interface, error) {
+	logger.V(3).Info("creating watcher...", "resourceVersion", options.ResourceVersion)
+	w, err := c.client.GetDynamicInterface().Resource(gvr).Watch(ctx, options)
+	if err != nil {
+		logger.Error(err, "failed to watch", "gvr", gvr)
+	}
+	return w, err
+}
+
+// watchResources starts watching gvr from resourceVersion, handing out first, a watch already
+// opened from it, before any new one. It does no network I/O, the caller must hold the lock and
+// notifies the listed resources once the watcher is running.
+func (c *controller) watchResources(ctx context.Context, logger logr.Logger, gvr schema.GroupVersionResource, gvk schema.GroupVersionKind, hashes map[types.UID]Resource, resourceVersion string, first watch.Interface) (*watcher, error) {
 	logger = logger.WithValues("resourceVersion", resourceVersion)
 	logger.V(2).Info("start watcher ...")
-	watchFunc := func(options metav1.ListOptions) (watch.Interface, error) {
-		logger.V(3).Info("creating watcher...")
-		watch, err := c.client.GetDynamicInterface().Resource(gvr).Watch(ctx, options)
-		if err != nil {
-			logger.Error(err, "failed to watch")
-		}
-		return watch, err
-	}
-	watchInterface, err := watchTools.NewRetryWatcherWithContext(ctx, resourceVersion, &cache.ListWatch{WatchFunc: watchFunc})
+	watchInterface, err := watchTools.NewRetryWatcherWithContext(ctx, resourceVersion, &cache.ListWatch{
+		WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
+			// the retry watcher calls this from a single goroutine
+			if opened := first; opened != nil {
+				first = nil
+				return opened, nil
+			}
+			return c.watchWithOptions(ctx, logger, gvr, options)
+		},
+	})
 	if err != nil {
+		first.Stop()
 		logger.Error(err, "failed to create watcher")
 		return nil, err
 	}
-	w = &watcher{
+	w := &watcher{
 		watcher: watchInterface,
 		gvk:     gvk,
 		hashes:  hashes,
 	}
 	go func(gvr schema.GroupVersionResource) {
+		started := time.Now()
 		defer logger.V(2).Info("watcher stopped")
+		defer func() {
+			// the retry watcher gives up for good on errors like an expired resource
+			// version, start over from a fresh list unless we stopped it ourselves
+			if ctx.Err() != nil {
+				return
+			}
+			// callers hold the lock from watchResources until w is published, so a watch
+			// that stops right away still finds w here once they release it
+			c.lock.RLock()
+			defer c.lock.RUnlock()
+			if c.dynamicWatchers[gvr] != w {
+				return
+			}
+			w.expired.Store(true)
+			// keep backing off watchers that die right after a restart,
+			// one that ran fine for a while starts over with a short delay
+			if time.Since(started) > maxRestartDelay {
+				c.restartQueue.Forget(gvr)
+			}
+			c.restartQueue.AddRateLimited(gvr)
+		}()
+		defer func() {
+			// a retry watcher stopped before its first receive never took the opened watch;
+			// the result channel is closed after its last receive, so first is no longer shared
+			if first != nil {
+				first.Stop()
+			}
+		}()
 		for event := range watchInterface.ResultChan() {
 			switch event.Type {
 			case watch.Added:
-				c.updateHash(Added, event.Object.(*unstructured.Unstructured), gvr)
+				c.updateHash(Added, event.Object.(*unstructured.Unstructured), gvr, w)
 			case watch.Modified:
-				c.updateHash(Modified, event.Object.(*unstructured.Unstructured), gvr)
+				c.updateHash(Modified, event.Object.(*unstructured.Unstructured), gvr, w)
 			case watch.Deleted:
-				c.deleteHash(event.Object.(*unstructured.Unstructured), gvr)
+				c.deleteHash(event.Object.(*unstructured.Unstructured), gvr, w)
 			case watch.Error:
 				errObject := apierrors.FromObject(event.Object)
 				statusErr, ok := errObject.(*apierrors.StatusError)
@@ -391,13 +526,6 @@ func (c *controller) startWatcher(ctx context.Context, logger logr.Logger, gvr s
 				}
 
 				logger.Error(statusErr, fmt.Sprintf("watch error for gvr: %s", gvr))
-				// status gone error will signal for a watcher restart to the admin goroutine
-				if statusErr.ErrStatus.Code == http.StatusGone {
-					logger.V(2).Info(fmt.Sprintf("watcher for gvr %s got resource version too old, restarting", gvr))
-					watchInterface.Stop()
-					errChan <- gvr
-					return
-				}
 			}
 		}
 	}(gvr)
@@ -416,8 +544,8 @@ func kindsFromPolicyAndAutogen(matchConstraints *admissionregistrationv1.MatchRe
 }
 
 func (c *controller) updateDynamicWatchers(ctx context.Context) error {
-	c.lock.Lock()
-	defer c.lock.Unlock()
+	c.reconcileLock.Lock()
+	defer c.reconcileLock.Unlock()
 	gvkToGvr := map[schema.GroupVersionKind]schema.GroupVersionResource{}
 	restMapper, err := restmapper.GetRESTMapper(c.client)
 	if err != nil {
@@ -595,6 +723,33 @@ func (c *controller) updateDynamicWatchers(ctx context.Context) error {
 			}
 		}
 	}
+	// list and open the new kinds without the lock, a slow apiserver must not block cache readers;
+	// only this function adds kinds and it runs once at a time, so none is added meanwhile
+	c.lock.RLock()
+	missing := map[schema.GroupVersionKind]schema.GroupVersionResource{}
+	for gvk, gvr := range gvkToGvr {
+		if c.dynamicWatchers[gvr] == nil {
+			missing[gvk] = gvr
+		}
+	}
+	c.lock.RUnlock()
+	opened := map[schema.GroupVersionResource]*openedWatch{}
+	failed := map[schema.GroupVersionResource]schema.GroupVersionKind{}
+	for gvk, gvr := range missing {
+		if opened[gvr] != nil {
+			continue
+		}
+		logger := logger.WithValues("gvr", gvr, "gvk", gvk)
+		if o, err := c.openWatcher(ctx, logger, gvr); err != nil {
+			logger.Error(err, "failed to start watcher, will retry")
+			failed[gvr] = gvk
+		} else {
+			delete(failed, gvr)
+			opened[gvr] = o
+		}
+	}
+	c.lock.Lock()
+	defer c.lock.Unlock()
 	dynamicWatchers := map[schema.GroupVersionResource]*watcher{}
 	for gvk, gvr := range gvkToGvr {
 		logger := logger.WithValues("gvr", gvr, "gvk", gvk)
@@ -602,13 +757,24 @@ func (c *controller) updateDynamicWatchers(ctx context.Context) error {
 		if c.dynamicWatchers[gvr] != nil {
 			dynamicWatchers[gvr] = c.dynamicWatchers[gvr]
 			delete(c.dynamicWatchers, gvr)
-		} else {
-			if w, err := c.startWatcher(ctx, logger, gvr, gvk, c.watchDeathChan); err != nil {
-				logger.Error(err, "failed to start watcher")
+		} else if o := opened[gvr]; o != nil {
+			delete(opened, gvr)
+			if w, err := c.startWatcher(ctx, logger, gvr, gvk, o); err != nil {
+				logger.Error(err, "failed to start watcher, will retry")
+				failed[gvr] = gvk
 			} else {
 				dynamicWatchers[gvr] = w
 			}
 		}
+	}
+	for _, o := range opened {
+		o.first.Stop()
+	}
+	// a kind that failed now is retried with backoff, as this reconcile is not run again
+	// until a policy changes; kinds no longer wanted drop out of the pending set
+	c.pendingWatchers = failed
+	for gvr := range failed {
+		c.restartQueue.AddRateLimited(gvr)
 	}
 	oldDynamicWatcher := c.dynamicWatchers
 	c.dynamicWatchers = dynamicWatchers
@@ -660,11 +826,12 @@ func (c *controller) notify(eventType EventType, uid types.UID, gvk schema.Group
 	}
 }
 
-func (c *controller) updateHash(eventType EventType, obj *unstructured.Unstructured, gvr schema.GroupVersionResource) {
+// updateHash and deleteHash drop events from a watcher that was stopped or replaced meanwhile.
+func (c *controller) updateHash(eventType EventType, obj *unstructured.Unstructured, gvr schema.GroupVersionResource, from *watcher) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 	watcher, exists := c.dynamicWatchers[gvr]
-	if exists {
+	if exists && watcher == from {
 		uid := obj.GetUID()
 		hash := reportutils.CalculateResourceHash(*obj)
 		if exists && hash != watcher.hashes[uid].Hash {
@@ -678,11 +845,11 @@ func (c *controller) updateHash(eventType EventType, obj *unstructured.Unstructu
 	}
 }
 
-func (c *controller) deleteHash(obj *unstructured.Unstructured, gvr schema.GroupVersionResource) {
+func (c *controller) deleteHash(obj *unstructured.Unstructured, gvr schema.GroupVersionResource, from *watcher) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 	watcher, exists := c.dynamicWatchers[gvr]
-	if exists {
+	if exists && watcher == from {
 		uid := obj.GetUID()
 		hash := watcher.hashes[uid]
 		delete(watcher.hashes, uid)
@@ -717,4 +884,9 @@ func convertOperationsForResourceController(ops []admissionregistrationv1alpha1.
 	result := make([]admissionregistrationv1beta1.OperationType, len(ops))
 	copy(result, ops)
 	return result
+}
+
+// newRestartRateLimiter backs off restarts of the same watcher from one second up to maxRestartDelay.
+func newRestartRateLimiter() workqueue.TypedRateLimiter[schema.GroupVersionResource] {
+	return workqueue.NewTypedItemExponentialFailureRateLimiter[schema.GroupVersionResource](time.Second, maxRestartDelay)
 }
