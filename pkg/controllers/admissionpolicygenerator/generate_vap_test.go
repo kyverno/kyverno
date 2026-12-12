@@ -133,25 +133,27 @@ func disallowPrivilegeEscalationVpol(statusAutogenConfigs map[string]policiesv1b
 	}
 }
 
-// TestHandleVAPGeneration_PodControllerAutogen checks that no ValidatingAdmissionPolicy is
-// generated for a policy with pod-controller autogen, including right after the policy is
-// created, before the policystatus controller has written status.autogen.
+// TestHandleVAPGeneration_PodControllerAutogen checks that ValidatingAdmissionPolicies
+// (both the base policy and pod-controller autogen variants) are generated when pod-controller
+// autogen is enabled, including right after the policy is created before status.autogen is written.
 func TestHandleVAPGeneration_PodControllerAutogen(t *testing.T) {
 	tests := []struct {
 		name           string
 		statusConfigs  map[string]policiesv1beta1.ValidatingPolicyAutogen
 		disableAutogen bool
-		wantGenerated  bool
+		wantAutogenVAP bool
 	}{{
-		name: "autogen in the spec, status.autogen not written yet",
+		name:           "autogen in the spec, status.autogen not written yet",
+		wantAutogenVAP: true,
 	}, {
-		name:          "autogen in the spec and in status.autogen",
-		statusConfigs: map[string]policiesv1beta1.ValidatingPolicyAutogen{"deployments": {}},
+		name:           "autogen in the spec and in status.autogen",
+		statusConfigs:  map[string]policiesv1beta1.ValidatingPolicyAutogen{"deployments": {}},
+		wantAutogenVAP: true,
 	}, {
 		// autogen is on by default for pod-shaped policies, so an empty controllers list turns it off
 		name:           "autogen turned off",
 		disableAutogen: true,
-		wantGenerated:  true,
+		wantAutogenVAP: false,
 	}}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -168,14 +170,17 @@ func TestHandleVAPGeneration_PodControllerAutogen(t *testing.T) {
 			_, bindingErr := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, "vpol-disallow-privilege-escalation-binding", metav1.GetOptions{})
 			updated, err := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, "disallow-privilege-escalation", metav1.GetOptions{})
 			require.NoError(t, err)
-			if tt.wantGenerated {
-				assert.NoError(t, vapErr, "a ValidatingAdmissionPolicy is expected")
-				assert.NoError(t, bindingErr, "a ValidatingAdmissionPolicyBinding is expected")
+			assert.NoError(t, vapErr, "a base ValidatingAdmissionPolicy is expected")
+			assert.NoError(t, bindingErr, "a base ValidatingAdmissionPolicyBinding is expected")
+			assert.True(t, updated.Status.Generated)
+
+			vaps, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().List(ctx, metav1.ListOptions{})
+			require.NoError(t, err)
+			if tt.wantAutogenVAP {
+				assert.Len(t, vaps.Items, 3, "expected base VAP plus defaults and cronjobs autogen VAPs")
 			} else {
-				assert.True(t, apierrors.IsNotFound(vapErr), "no ValidatingAdmissionPolicy expected: got err=%v", vapErr)
-				assert.True(t, apierrors.IsNotFound(bindingErr), "no ValidatingAdmissionPolicyBinding expected: got err=%v", bindingErr)
+				assert.Len(t, vaps.Items, 1, "expected only the base VAP when autogen is disabled")
 			}
-			assert.Equal(t, tt.wantGenerated, updated.Status.Generated)
 		})
 	}
 }

@@ -55,9 +55,12 @@ func (c *controller) deleteGeneratedVAP(ctx context.Context, policyName string, 
 	}); err != nil {
 		return err
 	}
-	return deleteIfGenerated(ctx, constructBindingName(vapName), owner, c.getValidatingAdmissionPolicyBinding, func(ctx context.Context, name string, opts metav1.DeleteOptions) error {
+	if err := deleteIfGenerated(ctx, constructBindingName(vapName), owner, c.getValidatingAdmissionPolicyBinding, func(ctx context.Context, name string, opts metav1.DeleteOptions) error {
 		return c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, name, opts)
-	})
+	}); err != nil {
+		return err
+	}
+	return c.deleteAutogenVAPs(ctx, policyName, owner)
 }
 
 // deleteGeneratedMAP deletes the MutatingAdmissionPolicy and binding generated for a MutatingPolicy,
