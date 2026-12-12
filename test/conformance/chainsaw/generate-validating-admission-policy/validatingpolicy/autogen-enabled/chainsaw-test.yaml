@@ -12,11 +12,11 @@ spec:
         file: policy.yaml
     - assert:
         file: policy-assert.yaml
-  - name: check validatingadmissionpolicy not generated
+  - name: check validatingadmissionpolicy generated
     try:
-    - error:
+    - assert:
         file: validatingadmissionpolicy.yaml
-  - name: check validatingadmissionpolicybinding not generated
+  - name: check validatingadmissionpolicybinding generated
     try:
-    - error:
+    - assert:
         file: validatingadmissionpolicybinding.yaml
