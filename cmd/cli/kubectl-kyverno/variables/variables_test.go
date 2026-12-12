@@ -195,7 +195,9 @@ func TestVariables_ComputeVariables(t *testing.T) {
 				nil,
 			},
 			want: map[string]interface{}{
-				"request.operation": "UPDATE",
+				"request": map[string]interface{}{
+					"operation": "UPDATE",
+				},
 			},
 			wantErr: false,
 		}, {
@@ -334,6 +336,39 @@ func TestVariables_ComputeVariables(t *testing.T) {
 								"request": map[string]interface{}{
 									"operation": "DELETE",
 								},
+							},
+						}},
+					}},
+				},
+				nil,
+			},
+			args: args{
+				"test-policy",
+				"test-pod",
+				"Pod",
+				nil,
+				nil,
+			},
+			want: map[string]interface{}{
+				"request": map[string]interface{}{
+					"operation": "DELETE",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "conflicting flat and nested keys in resource values resolve deterministically",
+			fields: fields{
+				&v1alpha1.ValuesSpec{
+					Policies: []v1alpha1.Policy{{
+						Name: "test-policy",
+						Resources: []v1alpha1.Resource{{
+							Name: "test-pod",
+							Values: map[string]interface{}{
+								"request": map[string]interface{}{
+									"operation": "DELETE",
+								},
+								"request.operation": "UPDATE",
 							},
 						}},
 					}},

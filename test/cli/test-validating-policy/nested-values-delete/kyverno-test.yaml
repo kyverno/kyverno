@@ -14,3 +14,37 @@ results:
   - test-pod
   result: pass
 variables: values-nested-delete.yaml
+---
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: dotted-values-delete
+policies:
+- policy.yaml
+resources:
+- resource.yaml
+results:
+- isValidatingPolicy: true
+  kind: Pod
+  policy: allow-only-delete
+  resources:
+  - test-pod
+  result: pass
+variables: values-dotted-delete.yaml
+---
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: conflict-values-delete
+policies:
+- policy.yaml
+resources:
+- resource.yaml
+results:
+- isValidatingPolicy: true
+  kind: Pod
+  policy: allow-only-delete
+  resources:
+  - test-pod
+  result: pass
+variables: values-conflict.yaml

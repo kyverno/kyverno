@@ -178,7 +178,7 @@ func (v Variables) ComputeVariables(s *store.Store, policy, resource, kind strin
 				if r.Name != resource {
 					continue
 				}
-				for k, val := range r.Values {
+				for k, val := range unflatten(r.Values) {
 					applyVariableOverride(resourceValues, k, val)
 				}
 			}
