@@ -295,3 +295,67 @@ func Test_ImageVolumes(t *testing.T) {
 		assert.Empty(t, images["imageVolumes"])
 	})
 }
+
+// Containers in workload templates may have no image, a null image or a blank one, as the API
+// server accepts all three there. They are skipped for every kind and container list, and the
+// containers with an image are still read.
+func Test_ContainersWithoutImage(t *testing.T) {
+	podSpec := func() map[string]any {
+		list := func(image string) []any {
+			return []any{
+				map[string]any{"name": "app", "image": image},
+				map[string]any{"name": "no-image"},
+				map[string]any{"name": "null-image", "image": nil},
+				map[string]any{"name": "empty-image", "image": ""},
+				map[string]any{"name": "blank-image", "image": "  "},
+			}
+		}
+		return map[string]any{
+			"containers":          list("kyverno/app"),
+			"initContainers":      list("kyverno/init"),
+			"ephemeralContainers": list("kyverno/debug"),
+		}
+	}
+	template := func(spec map[string]any) map[string]any {
+		return map[string]any{"spec": map[string]any{"template": map[string]any{"spec": spec}}}
+	}
+	tests := []struct {
+		name   string
+		gvr    metav1.GroupVersionResource
+		object map[string]any
+	}{
+		{"pod", pods, map[string]any{"spec": podSpec()}},
+		{"deployment", deployments, template(podSpec())},
+		{"statefulset", statefulsets, template(podSpec())},
+		{"daemonset", daemonsets, template(podSpec())},
+		{"replicaset", replicasets, template(podSpec())},
+		{"replicationcontroller", replicationcontrollers, template(podSpec())},
+		{"job", jobs, template(podSpec())},
+		{"cronjob", cronjobs, map[string]any{"spec": map[string]any{"jobTemplate": template(podSpec())}}},
+	}
+	base, err := NewBaseEnv()
+	assert.NoError(t, err)
+	env, err := base.Extend(
+		cel.Variable(ObjectKey, types.DynType),
+		cel.Variable(OldObjectKey, types.DynType),
+	)
+	assert.NoError(t, err)
+	for _, tt := range tests {
+		for _, deleting := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s deleting=%v", tt.name, deleting), func(t *testing.T) {
+				gvr := tt.gvr
+				extractors, errs := CompileImageExtractors(field.NewPath("spec", "images"), env, &gvr)
+				assert.Nil(t, errs)
+				data := map[string]any{ObjectKey: tt.object, OldObjectKey: nil}
+				if deleting {
+					data[ObjectKey], data[OldObjectKey] = nil, tt.object
+				}
+				images, err := ExtractImages(context.Background(), data, extractors)
+				assert.NoError(t, err)
+				assert.Equal(t, []string{"kyverno/app"}, images["containers"])
+				assert.Equal(t, []string{"kyverno/init"}, images["initContainers"])
+				assert.Equal(t, []string{"kyverno/debug"}, images["ephemeralContainers"])
+			})
+		}
+	}
+}
