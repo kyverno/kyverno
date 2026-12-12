@@ -233,16 +233,6 @@ func WithCandidateStore(ctx context.Context) context.Context {
 	return context.WithValue(ctx, candidateStoreKey{}, NewCandidateStore())
 }
 
-// WithFreshCandidateStore injects a brand-new CandidateStore into ctx even if
-// ctx already carries one, isolating shared singleflight executions from the
-// leader request's prior candidate history.
-func WithFreshCandidateStore(ctx context.Context) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return context.WithValue(ctx, candidateStoreKey{}, NewCandidateStore())
-}
-
 // CandidateStoreFromContext extracts the CandidateStore from ctx, if present.
 func CandidateStoreFromContext(ctx context.Context) *CandidateStore {
 	if ctx == nil {
@@ -625,6 +615,16 @@ func (v *Verifier) VerifyAttestationSignature(ctx context.Context, image *imaged
 		return err
 	}
 
+	chosenByPredicate := make(map[string]verifiedCandidate, len(candidatesByPredicate))
+	for pType, candidates := range candidatesByPredicate {
+		chosen, err := selectNewestAttestation(candidates, pType)
+		if err != nil {
+			logger.Error(err, "image verification failed to select newest attestation")
+			return err
+		}
+		chosenByPredicate[pType] = chosen
+	}
+
 	store := v.candidateStore(ctx, image)
 	if store.IsCollecting(image) {
 		for pType, candidates := range candidatesByPredicate {
@@ -633,13 +633,7 @@ func (v *Verifier) VerifyAttestationSignature(ctx context.Context, image *imaged
 		return nil
 	}
 
-	for pType, candidates := range candidatesByPredicate {
-		chosen, err := selectNewestAttestation(candidates, pType)
-		if err != nil {
-			logger.Error(err, "image verification failed to select newest attestation")
-			return err
-		}
-
+	for pType, chosen := range chosenByPredicate {
 		if err := store.RecordCandidate(image, pType, chosen); err != nil {
 			logger.Error(err, "image verification failed to merge newest attestation across attestors")
 			return err
