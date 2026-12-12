@@ -9,6 +9,7 @@ import (
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	vpolautogen "github.com/kyverno/kyverno/pkg/cel/policies/vpol/autogen"
+	policiesv1beta1listers "github.com/kyverno/kyverno/pkg/client/listers/policies.kyverno.io/v1beta1"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -19,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/ptr"
 )
@@ -650,4 +652,55 @@ func TestReconcileAutogenVAP_CopiesSelectorsAndHandlesBuildError(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to build autogen validatingadmissionpolicy")
 	})
+}
+
+func TestHandleVAPGeneration_ExpandedExceptionExceedsLimit(t *testing.T) {
+	ctx := context.Background()
+	vpol := disallowPrivilegeEscalationVpol(nil)
+	vpol.UID = types.UID("vpol-expand-limit-uid")
+	vpol.Status.Generated = true
+
+	// Un-rewritten expression is under 100,000 code points, but CronJob expansion
+	// ("object.spec." -> "object.spec.jobTemplate.spec.template.spec.") pushes it over the limit.
+	borderlineExpr := "object.spec.serviceAccountName == '" + strings.Repeat("a", 99955) + "'"
+	polex := &policiesv1beta1.PolicyException{
+		ObjectMeta: metav1.ObjectMeta{Name: "borderline-polex"},
+		Spec: policiesv1beta1.PolicyExceptionSpec{
+			PolicyRefs: []policiesv1beta1.PolicyRef{
+				{Name: vpol.Name, Kind: "ValidatingPolicy"},
+			},
+			MatchConditions: []admissionregistrationv1.MatchCondition{
+				{Name: "borderline", Expression: borderlineExpr},
+			},
+		},
+	}
+
+	staleBase := &admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "vpol-" + vpol.Name},
+	}
+	staleAutogen := &admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            autogenVAPName(vpol.Name, "cronjobs"),
+			UID:             types.UID("stale-cron-uid"),
+			OwnerReferences: []metav1.OwnerReference{{Name: vpol.Name, UID: vpol.UID}},
+		},
+	}
+
+	c, kubeClient, kyvernoClient := newVAPTestController(t, vpol, staleBase, staleAutogen)
+	c.polexEnabled = true
+	c.exceptionNamespace = "*"
+	polexIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	require.NoError(t, polexIndexer.Add(polex))
+	c.celpolexLister = policiesv1beta1listers.NewPolicyExceptionLister(polexIndexer)
+
+	vpol.Kind = "ValidatingPolicy"
+	require.NoError(t, c.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(vpol)))
+
+	vaps, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, vaps.Items, "oversized expanded exception must route through shouldDelete and remove stale VAPs")
+
+	updated, err := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.False(t, updated.Status.Generated)
 }
