@@ -89,7 +89,7 @@ func NewCELGenerateController(
 	}
 }
 
-func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
+func (c *CELGenerateController) ProcessUR(parentCtx context.Context, ur *kyvernov2.UpdateRequest) error {
 	logger := c.log.WithValues("name", ur.GetName(), "policy", ur.Spec.GetPolicyKey())
 	generatedResources := make([]kyverno.ResourceSpec, 0)
 	logger.V(2).Info("start processing UR", "ur", ur.Name, "resourceVersion", ur.GetResourceVersion())
@@ -98,14 +98,18 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 	// One cost budget for the whole update request, established outside the loop. Inside
 	// it, every iteration would start from a fresh context and so get its own ceiling,
 	// which bounds each rule context rather than the request that contains them.
-	ctx, releaseBudget := requestbudget.EnsureBackground(context.TODO())
+	// Use the parent context so the reconcile timeout is propagated.
+	ctx, releaseBudget := requestbudget.EnsureBackground(parentCtx)
 	defer releaseBudget()
 	for i := 0; i < len(ur.Spec.RuleContext); i++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if ur.Spec.RuleContext[i].DeleteDownstream {
-			c.watchManager.DeleteDownstreams(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger)
+			c.watchManager.DeleteDownstreamsWithContext(ctx, ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger)
 			continue
 		}
-		trigger, err := common.GetTrigger(c.client, ur.Spec, i, c.log)
+		trigger, err := common.GetTriggerWithContext(ctx, c.client, ur.Spec, i, c.log)
 		if err != nil || trigger == nil {
 			logger.V(4).Info("the trigger resource does not exist or is pending creation")
 			failures = append(failures, fmt.Errorf("gpol %s failed: failed to fetch trigger resource: %v", ur.Spec.GetPolicyKey(), err))
@@ -170,7 +174,7 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 		isSync := policy.Policy.GetSpec().SynchronizationEnabled()
 		// Covers engine.Handle's write and the SyncWatchers call below that
 		// catches the watcher cache up; keyed like the labels the engine stamps.
-		endGenerate := c.watchManager.BeginGenerate(ur.Spec.GetPolicyKey(), trigger.GetUID())
+		endGenerate := c.watchManager.BeginGenerateWithContext(ctx, ur.Spec.GetPolicyKey(), trigger.GetUID())
 		gpolResponse, err := c.engine.Handle(ctx, request, policy, ur.Spec.RuleContext[i].CacheRestore)
 		if err != nil {
 			endGenerate()
@@ -187,7 +191,7 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 					// (match constraints or match conditions), delete the
 					// downstream resources previously generated for it.
 					logger.V(2).Info("trigger no longer matches the policy, deleting downstream resources", "gpol", ur.Spec.GetPolicyKey(), "trigger", ur.Spec.RuleContext[i].Trigger.String())
-					c.watchManager.DeleteDownstreams(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger)
+					c.watchManager.DeleteDownstreamsWithContext(ctx, ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger)
 				}
 				continue
 			}
@@ -217,7 +221,7 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 					})
 				}
 				if isSync && len(resourcesToTrack) > 0 {
-					if err := c.watchManager.AddWatchers(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger, resourcesToTrack, policy.Policy.GetSpec().UseServerSideApply); err != nil {
+					if err := c.watchManager.AddWatchersWithContext(ctx, ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger, resourcesToTrack, policy.Policy.GetSpec().UseServerSideApply); err != nil {
 						logger.Error(err, "failed to track partially generated resources", "gpol", ur.Spec.GetPolicyKey())
 						failures = append(failures, fmt.Errorf("gpol %s failed to track acknowledged downstreams: %w", ur.Spec.GetPolicyKey(), err))
 					}
@@ -247,7 +251,7 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 					// ProcessUR returns.
 					watchersSynced := true
 					if len(resourcesToSync) > 0 {
-						if err := c.watchManager.SyncWatchers(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger, resourcesToSync, policy.Policy.GetSpec().UseServerSideApply); err != nil {
+						if err := c.watchManager.SyncWatchersWithContext(ctx, ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger, resourcesToSync, policy.Policy.GetSpec().UseServerSideApply); err != nil {
 							logger.Error(err, "failed to sync watchers for generated resources", "gpol", ur.Spec.GetPolicyKey())
 							watchersSynced = false
 							failures = append(failures, fmt.Errorf("gpol %s failed to sync downstream watchers: %w", ur.Spec.GetPolicyKey(), err))
@@ -259,7 +263,7 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 						// Trigger updates reconcile the watcher cache. CREATE retries
 						// must use the UID-verified cleanup below instead; a stale cache
 						// entry could otherwise delete a same-name replacement.
-						c.watchManager.CleanupStaleDownstreams(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger, resourcesToSync)
+						c.watchManager.CleanupStaleDownstreamsWithContext(ctx, ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger, resourcesToSync)
 					}
 				}
 				// A fully successful restore can generate zero objects. In that
@@ -273,7 +277,7 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 					}
 				}
 			}
-			if err := c.audit(context.TODO(), engineResponse, generatedResources); err != nil {
+			if err := c.audit(ctx, engineResponse, generatedResources); err != nil {
 				logger.Error(err, "failed to audit gpol", "gpol", ur.Spec.GetPolicyKey())
 			}
 			if len(engineResponse.PolicyResponse.Rules) > 0 &&
@@ -283,7 +287,7 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 		}
 		endGenerate()
 		if c.needsReports(*trigger) && len(reportableEngineResponses) > 0 {
-			if err := c.createReports(context.TODO(), *trigger, reportableEngineResponses...); err != nil {
+			if err := c.createReports(ctx, *trigger, reportableEngineResponses...); err != nil {
 				c.log.Error(err, "failed to create report")
 			}
 		}
@@ -293,6 +297,9 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 		// previously acknowledged write. Preserve its UID in failed status,
 		// but never register an unverified object for synchronization/cleanup.
 		generatedResources = c.preserveUnverifiedFailedStatus(ctx, ur.Status.GeneratedResources, generatedResources)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return updateURStatus(c.statusControl, *ur, multierr.Combine(failures...), generatedResources)
 }

@@ -9,14 +9,18 @@ import (
 
 	kyvernov2 "github.com/kyverno/kyverno/api/kyverno/v2"
 	"github.com/kyverno/kyverno/pkg/client/clientset/versioned/fake"
+	versionedinformers "github.com/kyverno/kyverno/pkg/client/informers/externalversions"
 	"github.com/kyverno/kyverno/pkg/config"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/util/workqueue"
+	"k8s.io/utils/clock"
+	clocktesting "k8s.io/utils/clock/testing"
 )
 
 // TestReconcileURStatus_RetryOnAPIFailure tests that when the API server Get()
@@ -316,6 +320,21 @@ func TestHandleErr_NilError(t *testing.T) {
 	assert.Equal(t, 0, c.queue.NumRequeues(key))
 }
 
+func TestHandleErr_DeadlineExceptionKeepsOrdinaryRetryLimit(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	informer := versionedinformers.NewSharedInformerFactory(client, 0).Kyverno().V2().UpdateRequests()
+	c := NewController(client, nil, informer, nil, nil, nil, nil, nil, nil, nil, nil, nil).(*controller)
+	t.Cleanup(c.queue.ShutDown)
+	key := "default/retry-control"
+	for i := 0; i < maxRetries; i++ {
+		c.handleErr(errors.New("ordinary failure"), key)
+	}
+	c.handleErr(fmt.Errorf("API timed out: %w", context.DeadlineExceeded), key)
+	require.Equal(t, maxRetries+1, c.queue.NumRequeues(key), "wrapped deadlines must remain retryable")
+	c.handleErr(errors.New("ordinary failure"), key)
+	require.Zero(t, c.queue.NumRequeues(key), "ordinary failures must retain their existing retry limit")
+}
+
 func TestUpdateUR_SkipsCompletedState(t *testing.T) {
 	c := &controller{
 		queue: newTestQueue(),
@@ -473,11 +492,129 @@ func TestProcessUR_UnsupportedTypeFails(t *testing.T) {
 		kyvernoClient: fakeClient,
 	}
 
-	err := c.processUR(ur)
+	err := c.processUR(context.Background(), ur)
 	assert.NoError(t, err)
 
 	updated, getErr := fakeClient.KyvernoV2().UpdateRequests(config.KyvernoNamespace()).Get(context.TODO(), ur.GetName(), metav1.GetOptions{})
 	assert.NoError(t, getErr)
 	assert.Equal(t, kyvernov2.Failed, updated.Status.State)
 	assert.Contains(t, updated.Status.Message, "unsupported update request type")
+}
+
+// TestDefaultRetryBackoff_ExponentialGrowth verifies that defaultRetryBackoff
+// produces exponentially increasing delays capped at the configured maximum.
+func TestDefaultRetryBackoff_ExponentialGrowth(t *testing.T) {
+	tests := []struct {
+		retryCount int
+		wantMin    time.Duration
+		wantMax    time.Duration
+	}{
+		{retryCount: 0, wantMin: 300 * time.Millisecond, wantMax: 300 * time.Millisecond},
+		{retryCount: 1, wantMin: 300 * time.Millisecond, wantMax: 300 * time.Millisecond},
+		{retryCount: 2, wantMin: 600 * time.Millisecond, wantMax: 600 * time.Millisecond},
+		{retryCount: 3, wantMin: 1200 * time.Millisecond, wantMax: 1200 * time.Millisecond},
+		{retryCount: 4, wantMin: 2400 * time.Millisecond, wantMax: 2400 * time.Millisecond},
+		{retryCount: 5, wantMin: 4800 * time.Millisecond, wantMax: 4800 * time.Millisecond},
+		{retryCount: 6, wantMin: 9600 * time.Millisecond, wantMax: 9600 * time.Millisecond},
+		// At retry 7, 300ms * 2^6 = 19.2s > 10s cap
+		{retryCount: 7, wantMin: 10 * time.Second, wantMax: 10 * time.Second},
+		{retryCount: 100, wantMin: 10 * time.Second, wantMax: 10 * time.Second},
+	}
+
+	for _, tc := range tests {
+		t.Run(fmt.Sprintf("retry_%d", tc.retryCount), func(t *testing.T) {
+			got := defaultRetryBackoff(tc.retryCount)
+			assert.GreaterOrEqual(t, got, tc.wantMin, "delay should be at least %v", tc.wantMin)
+			assert.LessOrEqual(t, got, tc.wantMax, "delay should be at most %v", tc.wantMax)
+		})
+	}
+}
+
+// TestDefaultRetryBackoff_MonotonicallyIncreasing verifies that the delay
+// does not decrease as the persisted retry count grows.
+func TestDefaultRetryBackoff_MonotonicallyIncreasing(t *testing.T) {
+	prev := defaultRetryBackoff(0)
+	for i := 1; i <= 20; i++ {
+		cur := defaultRetryBackoff(i)
+		assert.GreaterOrEqual(t, cur, prev,
+			"backoff at retry %d (%v) must be >= retry %d (%v)", i, cur, i-1, prev)
+		prev = cur
+	}
+}
+
+// newConfiguredTestController constructs the real production queue through
+// NewController so tests detect regressions in constructor wiring.
+func newConfiguredTestController(t *testing.T) *controller {
+	t.Helper()
+	client := fake.NewSimpleClientset()
+	informer := versionedinformers.NewSharedInformerFactory(client, 0).Kyverno().V2().UpdateRequests()
+	c := NewController(client, nil, informer, nil, nil, nil, nil, nil, nil, nil, nil, nil).(*controller)
+	t.Cleanup(c.queue.ShutDown)
+	return c
+}
+
+func TestControllerReconcileTimeout(t *testing.T) {
+	c := newConfiguredTestController(t)
+	assert.Equal(t, 2*time.Minute, c.reconcileTimeout,
+		"NewController must configure the 2-minute reconciliation deadline")
+}
+
+// observedQueueClock exposes timer registration so advancing fake time cannot
+// race the delaying queue's asynchronous scheduling loop.
+type observedQueueClock struct {
+	*clocktesting.FakeClock
+	deadlines chan time.Time
+}
+
+func (c *observedQueueClock) NewTimer(d time.Duration) clock.Timer {
+	timer := c.FakeClock.NewTimer(d)
+	c.deadlines <- c.Now().Add(d)
+	return timer
+}
+
+// awaitQueueDeadline correlates timer observations with one retry. Heartbeat
+// wakes may register the same prior deadline more than once.
+func awaitQueueDeadline(t *testing.T, clk *observedQueueClock, want time.Time) {
+	t.Helper()
+	watchdog := time.NewTimer(5 * time.Second)
+	defer watchdog.Stop()
+	for {
+		select {
+		case got := <-clk.deadlines:
+			if got.Equal(want) {
+				return
+			}
+			require.True(t, got.Before(want), "retry timer exceeds the configured deadline: got %s, want %s", got, want)
+		case <-watchdog.C:
+			t.Fatalf("retry timer for %s was not registered", want)
+		}
+	}
+}
+
+func TestQueueUsesPerItemExponentialRateLimiter(t *testing.T) {
+	clk := &observedQueueClock{FakeClock: clocktesting.NewFakeClock(time.Now()), deadlines: make(chan time.Time, 100)}
+	client := fake.NewSimpleClientset()
+	informer := versionedinformers.NewSharedInformerFactory(client, 0).Kyverno().V2().UpdateRequests()
+	c := newController(client, nil, informer, nil, nil, nil, nil, nil, nil, nil, nil, nil, clk).(*controller)
+	t.Cleanup(c.queue.ShutDown)
+	requeue := func(key string, delay time.Duration) {
+		t.Helper()
+		started := clk.Now()
+		c.handleErr(errors.New("temporary API failure"), key)
+		awaitQueueDeadline(t, clk, started.Add(delay))
+		require.Zero(t, c.queue.Len(), "failed key must not be immediately runnable")
+		clk.Step(delay)
+		require.Eventually(t, func() bool { return c.queue.Len() == 1 }, time.Second, time.Millisecond)
+		got, quit := c.queue.Get()
+		require.False(t, quit)
+		require.Equal(t, key, got)
+		c.queue.Done(got)
+	}
+	for _, delay := range []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 30 * time.Second, 30 * time.Second} {
+		requeue("first", delay)
+	}
+	requeue("second", 500*time.Millisecond)
+	c.handleErr(nil, "first")
+	require.Zero(t, c.queue.NumRequeues("first"))
+	requeue("first", 500*time.Millisecond)
 }

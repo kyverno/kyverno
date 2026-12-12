@@ -12,6 +12,10 @@ import (
 // dropLegacyUpdateRequest deletes a mutate/generate UpdateRequest left behind by a
 // release that still executed kyverno.io/v1 policies; 1.20 never processes them.
 func (c *controller) dropLegacyUpdateRequest(ur *kyvernov2.UpdateRequest) error {
+	return c.dropLegacyUpdateRequestWithContext(context.Background(), ur)
+}
+
+func (c *controller) dropLegacyUpdateRequestWithContext(ctx context.Context, ur *kyvernov2.UpdateRequest) error {
 	deleteDownstream := false
 	for _, rc := range ur.Spec.RuleContext {
 		deleteDownstream = deleteDownstream || rc.DeleteDownstream
@@ -23,7 +27,7 @@ func (c *controller) dropLegacyUpdateRequest(ur *kyvernov2.UpdateRequest) error 
 		"retryCount", ur.Status.RetryCount, "deleteDownstream", deleteDownstream,
 		"generatedResources", len(ur.Status.GeneratedResources))
 	err := c.kyvernoClient.KyvernoV2().UpdateRequests(config.KyvernoNamespace()).Delete(
-		context.TODO(), ur.GetName(), metav1.DeleteOptions{})
+		ctx, ur.GetName(), metav1.DeleteOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
