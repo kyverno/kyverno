@@ -67,6 +67,9 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 			if ok, msg := admissionpolicy.CanGenerateNativePolicy(celexceptions); !ok {
 				shouldDelete = true
 				reason = "skip generating ValidatingAdmissionPolicy: " + msg
+			} else if ok, msg := canGenerateAutogenVAPs(autogenConfigs, celexceptions); !ok {
+				shouldDelete = true
+				reason = "skip generating ValidatingAdmissionPolicy: " + msg
 			}
 		}
 	} else {
