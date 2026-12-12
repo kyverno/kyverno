@@ -45,7 +45,6 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 
 	var celexceptions []policiesv1beta1.PolicyException
 	var autogenConfigs map[string]policiesv1beta1.ValidatingPolicyAutogen
-	var hasExtract bool
 	var reason string
 	if wantVap {
 		// Read autogen from the spec: status.autogen is written later by the
@@ -54,8 +53,7 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 		if err != nil {
 			return fmt.Errorf("failed to compute autogen configs for %s: %w", pol.GetName(), err)
 		}
-		_, hasExtract = autogenConfigs[vpolautogen.ExtractionReplacementsRef]
-		if hasExtract {
+		if _, hasExtract := autogenConfigs[vpolautogen.ExtractionReplacementsRef]; hasExtract {
 			shouldDelete = true
 			reason = "skip generating ValidatingAdmissionPolicy: extraction-mode autogen targets require Kyverno webhook."
 		} else {
@@ -100,7 +98,7 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 				return err
 			}
 		}
-		return c.deleteAutogenVAPs(ctx, pol.GetName(), pol.GetUID())
+		return c.deleteAutogenVAPs(ctx, pol.GetUID())
 	}
 
 	// Expiry is armed before these permission checks, which return an error so the workqueue retains a retry.

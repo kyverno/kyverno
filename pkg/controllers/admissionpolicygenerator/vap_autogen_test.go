@@ -526,7 +526,7 @@ func TestPruneStaleAutogenVAPs_FindsOwnedChildrenWithoutLabel(t *testing.T) {
 	}
 
 	c, kubeClient, _ := newVAPTestController(t, vpol, unlabeledVAP, unlabeledBinding, nonAutogenVAP)
-	require.NoError(t, c.deleteAutogenVAPs(ctx, vpol.Name, vpol.UID))
+	require.NoError(t, c.deleteAutogenVAPs(ctx, vpol.UID))
 
 	_, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, vapName, metav1.GetOptions{})
 	assert.True(t, apierrors.IsNotFound(err), "unlabeled owned autogen VAP must be deleted")
@@ -655,52 +655,84 @@ func TestReconcileAutogenVAP_CopiesSelectorsAndHandlesBuildError(t *testing.T) {
 }
 
 func TestHandleVAPGeneration_ExpandedExceptionExceedsLimit(t *testing.T) {
-	ctx := context.Background()
-	vpol := disallowPrivilegeEscalationVpol(nil)
-	vpol.UID = types.UID("vpol-expand-limit-uid")
-	vpol.Status.Generated = true
-
-	// Un-rewritten expression is under 100,000 code points, but CronJob expansion
-	// ("object.spec." -> "object.spec.jobTemplate.spec.template.spec.") pushes it over the limit.
-	borderlineExpr := "object.spec.serviceAccountName == '" + strings.Repeat("a", 99955) + "'"
-	polex := &policiesv1beta1.PolicyException{
-		ObjectMeta: metav1.ObjectMeta{Name: "borderline-polex"},
-		Spec: policiesv1beta1.PolicyExceptionSpec{
-			PolicyRefs: []policiesv1beta1.PolicyRef{
-				{Name: vpol.Name, Kind: "ValidatingPolicy"},
-			},
-			MatchConditions: []admissionregistrationv1.MatchCondition{
-				{Name: "borderline", Expression: borderlineExpr},
-			},
+	tests := []struct {
+		name          string
+		repeatCount   int
+		wantGenerated bool
+	}{
+		{
+			name:          "exactly 100000 code points after CronJob rewrite and negation is accepted",
+			repeatCount:   99930,
+			wantGenerated: true,
+		},
+		{
+			name:          "100001 code points after CronJob rewrite and negation routes through shouldDelete",
+			repeatCount:   99931,
+			wantGenerated: false,
 		},
 	}
 
-	staleBase := &admissionregistrationv1.ValidatingAdmissionPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "vpol-" + vpol.Name},
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			vpol := disallowPrivilegeEscalationVpol(nil)
+			vpol.Kind = "ValidatingPolicy"
+			vpol.UID = types.UID("vpol-expand-limit-uid")
+			vpol.Status.Generated = true
+
+			borderlineExpr := "object.spec.serviceAccountName == '" + strings.Repeat("a", tt.repeatCount) + "'"
+			polex := &policiesv1beta1.PolicyException{
+				ObjectMeta: metav1.ObjectMeta{Name: "borderline-polex"},
+				Spec: policiesv1beta1.PolicyExceptionSpec{
+					PolicyRefs: []policiesv1beta1.PolicyRef{
+						{Name: vpol.Name, Kind: "ValidatingPolicy"},
+					},
+					MatchConditions: []admissionregistrationv1.MatchCondition{
+						{Name: "borderline", Expression: borderlineExpr},
+					},
+				},
+			}
+
+			var existing []runtime.Object
+			if !tt.wantGenerated {
+				existing = append(existing,
+					&admissionregistrationv1.ValidatingAdmissionPolicy{
+						ObjectMeta: metav1.ObjectMeta{Name: "vpol-" + vpol.Name},
+					},
+					&admissionregistrationv1.ValidatingAdmissionPolicy{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:            autogenVAPName(vpol.Name, "cronjobs"),
+							UID:             types.UID("stale-cron-uid"),
+							OwnerReferences: []metav1.OwnerReference{{Name: vpol.Name, UID: vpol.UID}},
+						},
+					},
+				)
+			}
+
+			c, kubeClient, kyvernoClient := newVAPTestController(t, vpol, existing...)
+			c.polexEnabled = true
+			c.exceptionNamespace = "*"
+			polexIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			require.NoError(t, polexIndexer.Add(polex))
+			c.celpolexLister = policiesv1beta1listers.NewPolicyExceptionLister(polexIndexer)
+
+			require.NoError(t, c.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(vpol)))
+
+			vaps, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().List(ctx, metav1.ListOptions{})
+			require.NoError(t, err)
+			bindings, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().List(ctx, metav1.ListOptions{})
+			require.NoError(t, err)
+			updated, err := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+
+			assert.Equal(t, tt.wantGenerated, updated.Status.Generated)
+			if tt.wantGenerated {
+				assert.Len(t, vaps.Items, 3, "expected base VAP plus defaults and cronjobs autogen VAPs")
+				assert.Len(t, bindings.Items, 3, "expected base binding plus defaults and cronjobs autogen bindings")
+			} else {
+				assert.Empty(t, vaps.Items, "oversized expanded exception must route through shouldDelete and remove stale VAPs")
+				assert.Empty(t, bindings.Items, "oversized expanded exception must not leave stale bindings")
+			}
+		})
 	}
-	staleAutogen := &admissionregistrationv1.ValidatingAdmissionPolicy{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            autogenVAPName(vpol.Name, "cronjobs"),
-			UID:             types.UID("stale-cron-uid"),
-			OwnerReferences: []metav1.OwnerReference{{Name: vpol.Name, UID: vpol.UID}},
-		},
-	}
-
-	c, kubeClient, kyvernoClient := newVAPTestController(t, vpol, staleBase, staleAutogen)
-	c.polexEnabled = true
-	c.exceptionNamespace = "*"
-	polexIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
-	require.NoError(t, polexIndexer.Add(polex))
-	c.celpolexLister = policiesv1beta1listers.NewPolicyExceptionLister(polexIndexer)
-
-	vpol.Kind = "ValidatingPolicy"
-	require.NoError(t, c.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(vpol)))
-
-	vaps, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().List(ctx, metav1.ListOptions{})
-	require.NoError(t, err)
-	assert.Empty(t, vaps.Items, "oversized expanded exception must route through shouldDelete and remove stale VAPs")
-
-	updated, err := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
-	require.NoError(t, err)
-	assert.False(t, updated.Status.Generated)
 }

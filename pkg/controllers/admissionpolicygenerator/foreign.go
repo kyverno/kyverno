@@ -60,7 +60,7 @@ func (c *controller) deleteGeneratedVAP(ctx context.Context, policyName string, 
 	}); err != nil {
 		return err
 	}
-	return c.deleteAutogenVAPs(ctx, policyName, owner)
+	return c.deleteAutogenVAPs(ctx, owner)
 }
 
 // deleteGeneratedMAP deletes the MutatingAdmissionPolicy and binding generated for a MutatingPolicy,
