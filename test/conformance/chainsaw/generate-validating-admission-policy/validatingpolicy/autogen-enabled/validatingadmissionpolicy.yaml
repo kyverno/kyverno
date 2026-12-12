@@ -8,4 +8,78 @@ metadata:
   - apiVersion: policies.kyverno.io/v1beta1
     kind: ValidatingPolicy
     name: disallow-privilege-escalation
-spec: {}
+spec:
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - ""
+      apiVersions:
+      - v1
+      operations:
+      - CREATE
+      - UPDATE
+      resources:
+      - pods
+  validations:
+  - expression: >-
+      object.spec.containers.all(container, has(container.securityContext) &&
+      has(container.securityContext.allowPrivilegeEscalation) &&
+      container.securityContext.allowPrivilegeEscalation == false)
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kyverno
+    policies.kyverno.io/autogen-source: disallow-privilege-escalation
+  name: autogen-vpol-disallow-privilege-escalation-defaults
+  ownerReferences:
+  - apiVersion: policies.kyverno.io/v1beta1
+    kind: ValidatingPolicy
+    name: disallow-privilege-escalation
+spec:
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - apps
+      apiVersions:
+      - v1
+      operations:
+      - CREATE
+      - UPDATE
+      resources:
+      - deployments
+  validations:
+  - expression: >-
+      object.spec.template.spec.containers.all(container, has(container.securityContext) &&
+      has(container.securityContext.allowPrivilegeEscalation) &&
+      container.securityContext.allowPrivilegeEscalation == false)
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kyverno
+    policies.kyverno.io/autogen-source: disallow-privilege-escalation
+  name: autogen-vpol-disallow-privilege-escalation-cronjobs
+  ownerReferences:
+  - apiVersion: policies.kyverno.io/v1beta1
+    kind: ValidatingPolicy
+    name: disallow-privilege-escalation
+spec:
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - batch
+      apiVersions:
+      - v1
+      operations:
+      - CREATE
+      - UPDATE
+      resources:
+      - cronjobs
+  validations:
+  - expression: >-
+      object.spec.jobTemplate.spec.template.spec.containers.all(container, has(container.securityContext) &&
+      has(container.securityContext.allowPrivilegeEscalation) &&
+      container.securityContext.allowPrivilegeEscalation == false)

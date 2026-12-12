@@ -11,7 +11,7 @@ func (c *controller) addVAP(obj *admissionregistrationv1.ValidatingAdmissionPoli
 }
 
 func (c *controller) updateVAP(old, obj *admissionregistrationv1.ValidatingAdmissionPolicy) {
-	if datautils.DeepEqual(old.Spec, obj.Spec) {
+	if datautils.DeepEqual(old.Spec, obj.Spec) && old.Labels[autogenSourceLabel] == obj.Labels[autogenSourceLabel] {
 		return
 	}
 	c.enqueueVAP(obj)
@@ -38,7 +38,7 @@ func (c *controller) addVAPbinding(obj *admissionregistrationv1.ValidatingAdmiss
 }
 
 func (c *controller) updateVAPbinding(old, obj *admissionregistrationv1.ValidatingAdmissionPolicyBinding) {
-	if datautils.DeepEqual(old.Spec, obj.Spec) {
+	if datautils.DeepEqual(old.Spec, obj.Spec) && old.Labels[autogenSourceLabel] == obj.Labels[autogenSourceLabel] {
 		return
 	}
 	c.enqueueVAPbinding(obj)
