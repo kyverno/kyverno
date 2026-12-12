@@ -80,8 +80,8 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 	observedVAPbinding, vapBindingErr := c.getValidatingAdmissionPolicyBinding(vapBindingName)
 
 	if shouldDelete {
-		// Mark status.generated=false before deleting VAPs so the webhook controller
-		// restores pod-controller coverage before the native VAPs are removed.
+		// Mark status.generated=false first so the webhook controller is immediately
+		// notified via its informer to restore webhook coverage for this policy.
 		if err := c.updatePolicyStatus(ctx, policy, false, reason); err != nil {
 			return err
 		}

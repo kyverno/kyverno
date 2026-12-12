@@ -185,6 +185,9 @@ func (c *controller) reconcileAutogenVAP(
 			return fmt.Errorf("failed to create autogen validatingadmissionpolicy %s: %w", vapName, err)
 		}
 	} else {
+		if !isOwnedBy(observedVAP, pol.GetUID()) {
+			return fmt.Errorf("refusing to update autogen validatingadmissionpolicy %s: resource is not owned by ValidatingPolicy %s (UID %s)", vapName, pol.GetName(), pol.GetUID())
+		}
 		if _, err := controllerutils.Update(ctx, observedVAP, c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies(), func(observed *admissionregistrationv1.ValidatingAdmissionPolicy) error {
 			if observed.Labels == nil {
 				observed.Labels = make(map[string]string)
@@ -210,6 +213,9 @@ func (c *controller) reconcileAutogenVAP(
 			return fmt.Errorf("failed to create autogen validatingadmissionpolicybinding %s: %w", vapBindingName, err)
 		}
 	} else {
+		if !isOwnedBy(observedVAPbinding, pol.GetUID()) {
+			return fmt.Errorf("refusing to update autogen validatingadmissionpolicybinding %s: resource is not owned by ValidatingPolicy %s (UID %s)", vapBindingName, pol.GetName(), pol.GetUID())
+		}
 		if _, err := controllerutils.Update(ctx, observedVAPbinding, c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings(), func(observed *admissionregistrationv1.ValidatingAdmissionPolicyBinding) error {
 			if observed.Labels == nil {
 				observed.Labels = make(map[string]string)
@@ -262,15 +268,18 @@ func (c *controller) deleteAutogenVAPs(ctx context.Context, policyName string, o
 
 // pruneStaleAutogenVAPs deletes autogen VAPs (and their bindings) that are not in activeNames.
 // Passing nil for activeNames deletes all autogen VAPs owned by the policy.
-// Discovery is label-based so pruning stays correct if the autogen config key set ever expands.
+// Discovery uses ownerReference UID + deterministic "autogen-vpol-" prefix over the in-memory
+// informer cache so cleanup still finds owned children even if mutable labels were altered or removed.
 func (c *controller) pruneStaleAutogenVAPs(ctx context.Context, policyName string, owner types.UID, activeNames map[string]struct{}) error {
-	selector := labels.SelectorFromSet(labels.Set{autogenSourceLabel: labelValue(policyName)})
 	if c.vapLister != nil {
-		vaps, err := c.vapLister.List(selector)
+		vaps, err := c.vapLister.List(labels.Everything())
 		if err != nil {
 			return fmt.Errorf("failed to list validatingadmissionpolicies: %w", err)
 		}
 		for _, vap := range vaps {
+			if !strings.HasPrefix(vap.Name, "autogen-vpol-") {
+				continue
+			}
 			if !isOwnedBy(vap, owner) {
 				logger.V(2).Info("skipping deletion of autogen ValidatingAdmissionPolicy not owned by policy", "name", vap.Name)
 				continue
@@ -288,11 +297,14 @@ func (c *controller) pruneStaleAutogenVAPs(ctx context.Context, policyName strin
 	}
 
 	if c.vapbindingLister != nil {
-		vapbindings, err := c.vapbindingLister.List(selector)
+		vapbindings, err := c.vapbindingLister.List(labels.Everything())
 		if err != nil {
 			return fmt.Errorf("failed to list validatingadmissionpolicybindings: %w", err)
 		}
 		for _, binding := range vapbindings {
+			if !strings.HasPrefix(binding.Name, "autogen-vpol-") {
+				continue
+			}
 			if !isOwnedBy(binding, owner) {
 				logger.V(2).Info("skipping deletion of autogen ValidatingAdmissionPolicyBinding not owned by policy", "name", binding.Name)
 				continue

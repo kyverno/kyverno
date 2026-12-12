@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	vpolautogen "github.com/kyverno/kyverno/pkg/cel/policies/vpol/autogen"
@@ -12,8 +13,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/util/workqueue"
@@ -344,10 +347,18 @@ func TestHandleAutogenVAPs_ErrorPaths(t *testing.T) {
 				} else {
 					objs = append(objs,
 						&admissionregistrationv1.ValidatingAdmissionPolicy{
-							ObjectMeta: metav1.ObjectMeta{Name: vapName, ResourceVersion: "1"},
+							ObjectMeta: metav1.ObjectMeta{
+								Name:            vapName,
+								ResourceVersion: "1",
+								OwnerReferences: []metav1.OwnerReference{{Name: vpol.Name, UID: vpol.UID}},
+							},
 						},
 						&admissionregistrationv1.ValidatingAdmissionPolicyBinding{
-							ObjectMeta: metav1.ObjectMeta{Name: constructBindingName(vapName), ResourceVersion: "1"},
+							ObjectMeta: metav1.ObjectMeta{
+								Name:            constructBindingName(vapName),
+								ResourceVersion: "1",
+								OwnerReferences: []metav1.OwnerReference{{Name: vpol.Name, UID: vpol.UID}},
+							},
 						},
 					)
 				}
@@ -367,33 +378,276 @@ func TestHandleAutogenVAPs_ErrorPaths(t *testing.T) {
 
 func TestUpdateVAPAndBinding_ReenqueuesOnAutogenLabelChange(t *testing.T) {
 	vpol := disallowPrivilegeEscalationVpol(nil)
-	c, _, _ := newVAPTestController(t, vpol)
-	c.queue = workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[any]())
-	defer c.queue.ShutDown()
 
-	oldVAP := &admissionregistrationv1.ValidatingAdmissionPolicy{
+	t.Run("VAP label drift enqueues parent ValidatingPolicy", func(t *testing.T) {
+		c, _, _ := newVAPTestController(t, vpol)
+		c.queue = workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[any]())
+		defer c.queue.ShutDown()
+		require.Equal(t, 0, c.queue.Len())
+
+		oldVAP := &admissionregistrationv1.ValidatingAdmissionPolicy{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "autogen-vpol-test",
+				Labels:          map[string]string{autogenSourceLabel: vpol.Name},
+				OwnerReferences: []metav1.OwnerReference{{Kind: "ValidatingPolicy", Name: vpol.Name}},
+			},
+		}
+		newVAP := oldVAP.DeepCopy()
+		delete(newVAP.Labels, autogenSourceLabel)
+
+		c.updateVAP(oldVAP, newVAP)
+		assert.Equal(t, 1, c.queue.Len(), "removing autogenSourceLabel on VAP must enqueue parent ValidatingPolicy")
+	})
+
+	t.Run("VAPBinding label drift enqueues parent ValidatingPolicy", func(t *testing.T) {
+		c, _, _ := newVAPTestController(t, vpol)
+		c.queue = workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[any]())
+		defer c.queue.ShutDown()
+		require.Equal(t, 0, c.queue.Len())
+
+		oldBinding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "autogen-vpol-test-binding",
+				Labels:          map[string]string{autogenSourceLabel: vpol.Name},
+				OwnerReferences: []metav1.OwnerReference{{Kind: "ValidatingPolicy", Name: vpol.Name}},
+			},
+		}
+		newBinding := oldBinding.DeepCopy()
+		delete(newBinding.Labels, autogenSourceLabel)
+
+		c.updateVAPbinding(oldBinding, newBinding)
+		assert.Equal(t, 1, c.queue.Len(), "removing autogenSourceLabel on VAPBinding must enqueue parent ValidatingPolicy")
+	})
+}
+
+func TestHandleAutogenVAPs_RejectsForeignOwnerCollision(t *testing.T) {
+	tests := []struct {
+		name           string
+		foreignBinding bool
+	}{
+		{name: "rejects foreign-owned VAP at deterministic name", foreignBinding: false},
+		{name: "rejects foreign-owned VAPBinding at deterministic name", foreignBinding: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			vpol := disallowPrivilegeEscalationVpol(nil)
+			vpol.UID = types.UID("vpol-owner-uid")
+			vpol.Spec.AutogenConfiguration.PodControllers.Controllers = []string{"deployments"}
+
+			autogenConfigs, err := vpolautogen.Autogen(vpol)
+			require.NoError(t, err)
+			var configKey string
+			for k := range autogenConfigs {
+				configKey = k
+			}
+			vapName := autogenVAPName(vpol.Name, configKey)
+
+			foreignUID := types.UID("foreign-owner-uid")
+			var objs []runtime.Object
+			if tt.foreignBinding {
+				objs = append(objs,
+					&admissionregistrationv1.ValidatingAdmissionPolicy{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:            vapName,
+							ResourceVersion: "1",
+							OwnerReferences: []metav1.OwnerReference{{Name: vpol.Name, UID: vpol.UID}},
+						},
+					},
+					&admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:            constructBindingName(vapName),
+							ResourceVersion: "1",
+							OwnerReferences: []metav1.OwnerReference{{Name: "other-policy", UID: foreignUID}},
+						},
+					},
+				)
+			} else {
+				objs = append(objs, &admissionregistrationv1.ValidatingAdmissionPolicy{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:            vapName,
+						ResourceVersion: "1",
+						OwnerReferences: []metav1.OwnerReference{{Name: "other-policy", UID: foreignUID}},
+					},
+				})
+			}
+
+			c, kubeClient, _ := newVAPTestController(t, vpol, objs...)
+			err = c.handleAutogenVAPs(ctx, vpol, autogenConfigs, nil)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "not owned by ValidatingPolicy")
+
+			// Verify foreign owner was not overwritten.
+			if tt.foreignBinding {
+				b, getErr := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, constructBindingName(vapName), metav1.GetOptions{})
+				require.NoError(t, getErr)
+				assert.True(t, isOwnedBy(b, foreignUID))
+			} else {
+				v, getErr := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, vapName, metav1.GetOptions{})
+				require.NoError(t, getErr)
+				assert.True(t, isOwnedBy(v, foreignUID))
+			}
+		})
+	}
+}
+
+func TestPruneStaleAutogenVAPs_FindsOwnedChildrenWithoutLabel(t *testing.T) {
+	ctx := context.Background()
+	vpol := disallowPrivilegeEscalationVpol(nil)
+	vpol.UID = types.UID("vpol-unlabeled-uid")
+	vpol.Spec.AutogenConfiguration.ValidatingAdmissionPolicy.Enabled = ptr.To(false)
+
+	vapName := autogenVAPName(vpol.Name, "defaults")
+	// Owned autogen VAP and binding with autogenSourceLabel intentionally stripped.
+	unlabeledVAP := &admissionregistrationv1.ValidatingAdmissionPolicy{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:            "autogen-vpol-test",
-			Labels:          map[string]string{autogenSourceLabel: vpol.Name},
-			OwnerReferences: []metav1.OwnerReference{{Kind: "ValidatingPolicy", Name: vpol.Name}},
+			Name:            vapName,
+			UID:             types.UID("unlabeled-vap-uid"),
+			OwnerReferences: []metav1.OwnerReference{{Name: vpol.Name, UID: vpol.UID}},
 		},
 	}
-	newVAP := oldVAP.DeepCopy()
-	delete(newVAP.Labels, autogenSourceLabel)
-
-	c.updateVAP(oldVAP, newVAP)
-	assert.Equal(t, 1, c.queue.Len(), "removing autogenSourceLabel on VAP must enqueue parent ValidatingPolicy")
-
-	oldBinding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+	unlabeledBinding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:            "autogen-vpol-test-binding",
-			Labels:          map[string]string{autogenSourceLabel: vpol.Name},
-			OwnerReferences: []metav1.OwnerReference{{Kind: "ValidatingPolicy", Name: vpol.Name}},
+			Name:            constructBindingName(vapName),
+			UID:             types.UID("unlabeled-binding-uid"),
+			OwnerReferences: []metav1.OwnerReference{{Name: vpol.Name, UID: vpol.UID}},
 		},
 	}
-	newBinding := oldBinding.DeepCopy()
-	delete(newBinding.Labels, autogenSourceLabel)
+	// Non-autogen VAP owned by the same policy must not be touched by pruneStaleAutogenVAPs.
+	nonAutogenVAP := &admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "custom-other-vap",
+			UID:             types.UID("other-vap-uid"),
+			OwnerReferences: []metav1.OwnerReference{{Name: vpol.Name, UID: vpol.UID}},
+		},
+	}
 
-	c.updateVAPbinding(oldBinding, newBinding)
-	assert.Equal(t, 1, c.queue.Len(), "queue deduplicates parent key while enqueuing binding label drift")
+	c, kubeClient, _ := newVAPTestController(t, vpol, unlabeledVAP, unlabeledBinding, nonAutogenVAP)
+	require.NoError(t, c.deleteAutogenVAPs(ctx, vpol.Name, vpol.UID))
+
+	_, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, vapName, metav1.GetOptions{})
+	assert.True(t, apierrors.IsNotFound(err), "unlabeled owned autogen VAP must be deleted")
+
+	_, err = kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, constructBindingName(vapName), metav1.GetOptions{})
+	assert.True(t, apierrors.IsNotFound(err), "unlabeled owned autogen VAPBinding must be deleted")
+
+	_, err = kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, nonAutogenVAP.Name, metav1.GetOptions{})
+	assert.NoError(t, err, "non-autogen VAP must remain untouched")
+}
+
+func TestHandleVAPGeneration_AutogenFailureAndStatusConflict(t *testing.T) {
+	tests := []struct {
+		name           string
+		statusConflict bool
+		shouldDelete   bool
+	}{
+		{name: "autogen binding failure resets Generated=false and schedules retry"},
+		{name: "autogen binding failure with status conflict propagates conflict error", statusConflict: true},
+		{name: "shouldDelete status failure propagates error", shouldDelete: true, statusConflict: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			vpol := disallowPrivilegeEscalationVpol(nil)
+			vpol.UID = types.UID("vpol-entry-err-uid")
+			vpol.Status.Generated = true
+			if tt.shouldDelete {
+				vpol.Spec.AutogenConfiguration.ValidatingAdmissionPolicy.Enabled = ptr.To(false)
+			}
+
+			c, kubeClient, kyvernoClient := newVAPTestController(t, vpol)
+			queue := &delayRecorder{delays: map[any]time.Duration{}, allCalls: map[any][]time.Duration{}}
+			c.queue = queue
+
+			if !tt.shouldDelete {
+				kubeClient.PrependReactor("create", "validatingadmissionpolicybindings", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					createAction := action.(k8stesting.CreateAction)
+					b := createAction.GetObject().(*admissionregistrationv1.ValidatingAdmissionPolicyBinding)
+					if strings.HasPrefix(b.Name, "autogen-vpol-") {
+						return true, nil, errors.New("autogen binding create failed")
+					}
+					return false, nil, nil
+				})
+			}
+
+			if tt.statusConflict {
+				conflictErr := apierrors.NewConflict(schema.GroupResource{Group: "policies.kyverno.io", Resource: "validatingpolicies"}, vpol.Name, errors.New("status conflict"))
+				kyvernoClient.PrependReactor("update", "validatingpolicies", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					if action.GetSubresource() == "status" {
+						return true, nil, conflictErr
+					}
+					return false, nil, nil
+				})
+			}
+
+			err := c.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(vpol))
+			require.Error(t, err)
+			if tt.statusConflict {
+				assert.True(t, apierrors.IsConflict(err), "expected conflict error to be unwrapped, got %v", err)
+			} else {
+				assert.Contains(t, err.Error(), "autogen binding create failed")
+				updated, getErr := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
+				require.NoError(t, getErr)
+				assert.False(t, updated.Status.Generated, "status.generated must be reset to false on autogen failure")
+			}
+			assert.Contains(t, queue.allCalls["ValidatingPolicy/"+vpol.Name], 10*time.Second, "expected delayed retry to be scheduled")
+		})
+	}
+}
+
+func TestReconcileAutogenVAP_CopiesSelectorsAndHandlesBuildError(t *testing.T) {
+	ctx := context.Background()
+	vpol := disallowPrivilegeEscalationVpol(nil)
+	vpol.UID = types.UID("vpol-sel-uid")
+	vpol.Spec.MatchConstraints.ObjectSelector = &metav1.LabelSelector{
+		MatchLabels: map[string]string{"tier": "backend"},
+	}
+	vpol.Spec.MatchConstraints.ExcludeResourceRules = []admissionregistrationv1.NamedRuleWithOperations{
+		{
+			RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+				Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Delete},
+				Rule: admissionregistrationv1.Rule{
+					APIGroups:   []string{""},
+					APIVersions: []string{"v1"},
+					Resources:   []string{"pods"},
+				},
+			},
+		},
+	}
+
+	autogenSpec := vpol.Spec.DeepCopy()
+	autogenSpec.MatchConstraints.ObjectSelector = nil
+	autogenSpec.MatchConstraints.ExcludeResourceRules = nil
+	autogenCfg := policiesv1beta1.ValidatingPolicyAutogen{
+		Spec: autogenSpec,
+	}
+
+	t.Run("copies ObjectSelector and ExcludeResourceRules and passes through non-CEL exception", func(t *testing.T) {
+		c, kubeClient, _ := newVAPTestController(t, vpol)
+		nonCELEx := engineapi.NewCELPolicyException(nil)
+		vapName := autogenVAPName(vpol.Name, "defaults")
+		require.NoError(t, c.reconcileAutogenVAP(ctx, vpol, vapName, "defaults", autogenCfg, []engineapi.GenericException{nonCELEx}))
+
+		got, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, vapName, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, vpol.Spec.MatchConstraints.ObjectSelector, got.Spec.MatchConstraints.ObjectSelector)
+		assert.Equal(t, vpol.Spec.MatchConstraints.ExcludeResourceRules, got.Spec.MatchConstraints.ExcludeResourceRules)
+	})
+
+	t.Run("returns error when BuildValidatingAdmissionPolicy fails on oversized exception", func(t *testing.T) {
+		c, _, _ := newVAPTestController(t, vpol)
+		hugePolex := &policiesv1beta1.PolicyException{
+			ObjectMeta: metav1.ObjectMeta{Name: "huge-polex"},
+			Spec: policiesv1beta1.PolicyExceptionSpec{
+				MatchConditions: []admissionregistrationv1.MatchCondition{
+					{Name: "huge", Expression: strings.Repeat("a", 100001)},
+				},
+			},
+		}
+		err := c.reconcileAutogenVAP(ctx, vpol, autogenVAPName(vpol.Name, "defaults"), "defaults", autogenCfg, []engineapi.GenericException{engineapi.NewCELPolicyException(hugePolex)})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to build autogen validatingadmissionpolicy")
+	})
 }
