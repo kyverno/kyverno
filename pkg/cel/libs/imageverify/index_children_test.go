@@ -131,9 +131,15 @@ func newIndexTest(t *testing.T, withBuildKit bool) *indexTest {
 // attach adds an SBOM referrer with payload to subject.
 func (it *indexTest) attach(t *testing.T, subject gcrv1.Descriptor, payload string) {
 	t.Helper()
+	it.attachType(t, subject, sbomType, payload)
+}
+
+// attachType adds a referrer of artifactType with payload to subject.
+func (it *indexTest) attachType(t *testing.T, subject gcrv1.Descriptor, artifactType, payload string) {
+	t.Helper()
 	img, err := mutate.AppendLayers(empty.Image, static.NewLayer([]byte(payload), ggcrtypes.MediaType("application/json")))
 	require.NoError(t, err)
-	img = mutate.ConfigMediaType(mutate.MediaType(img, ggcrtypes.OCIManifestSchema1), sbomType)
+	img = mutate.ConfigMediaType(mutate.MediaType(img, ggcrtypes.OCIManifestSchema1), ggcrtypes.MediaType(artifactType))
 	referrer, ok := mutate.Subject(img, subject).(gcrv1.Image)
 	require.True(t, ok)
 	digest, err := referrer.Digest()
@@ -186,6 +192,68 @@ func Test_index_children_attestation_missing_platform_denies(t *testing.T) {
 	f := it.runtime(t, true)
 	assert.Equal(t, int64(0), it.verifyAttestations(f))
 	assert.Contains(t, strings.Join(f.diagnostics.entries, "\n"), "platform image "+it.children[1].Digest.String())
+}
+
+// Test_index_children_release_layout mirrors how AICR publishes release
+// images: SLSA provenance on the index and on every platform manifest, and the
+// SBOM and VEX on the platform manifests only. A tag must be denied when any
+// platform is missing any required attestation.
+func Test_index_children_release_layout(t *testing.T) {
+	t.Parallel()
+	const (
+		provenanceType = "application/vnd.in-toto+json; predicate=slsa-provenance"
+		vexType        = "application/vnd.in-toto+json; predicate=openvex"
+	)
+	artifactTypes := map[string]string{"provenance": provenanceType, "sbom": sbomType, "vex": vexType}
+	tests := []struct {
+		name string
+		// missing maps an attestation name to the platform index that lacks it.
+		missing map[string]int
+	}{
+		{name: "every platform has all evidence"},
+		{name: "arm64 missing SBOM", missing: map[string]int{"sbom": 1}},
+		{name: "amd64 missing VEX", missing: map[string]int{"vex": 0}},
+		{name: "arm64 missing provenance", missing: map[string]int{"provenance": 1}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			it := newIndexTest(t, true)
+			pol := it.base.policy.(*v1beta1.ImageValidatingPolicy).DeepCopy()
+			pol.Spec.Attestations = nil
+			for _, name := range []string{"provenance", "sbom", "vex"} {
+				pol.Spec.Attestations = append(pol.Spec.Attestations, v1beta1.Attestation{Name: name, Referrer: &v1beta1.Referrer{Type: artifactTypes[name]}})
+			}
+			it.base.policy = pol
+			it.base.attestationList = attestationMap(pol)
+
+			it.attachType(t, it.indexDescriptor(t), provenanceType, `{"signed":true}`)
+			for i, child := range it.children[:2] {
+				for name, artifactType := range artifactTypes {
+					if platform, ok := tt.missing[name]; ok && platform == i {
+						continue
+					}
+					it.attachType(t, child, artifactType, `{"signed":true}`)
+				}
+			}
+
+			f := it.runtime(t, true)
+			for name := range artifactTypes {
+				got := f.verify_image_attestations_string_string_stringarray(f.NativeToValue(it.image), f.NativeToValue(name), f.NativeToValue(it.attestors)).Value()
+				platform, missing := tt.missing[name]
+				switch {
+				case !missing:
+					assert.Equal(t, int64(1), got, "%s should verify", name)
+				case name == "provenance":
+					// Provenance on the index verifies before the platform images are checked.
+					assert.Equal(t, int64(1), got, "index provenance satisfies the rule")
+				default:
+					assert.Equal(t, int64(0), got, "%s is missing on platform %d, so the tag must be denied", name, platform)
+					assert.Contains(t, strings.Join(f.diagnostics.entries, "\n"), "platform image "+it.children[platform].Digest.String())
+				}
+			}
+		})
+	}
 }
 
 func Test_index_children_attestation_on_index_skips_children(t *testing.T) {
