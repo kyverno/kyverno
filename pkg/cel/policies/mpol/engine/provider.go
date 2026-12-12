@@ -86,7 +86,7 @@ func NewKubeProvider(
 	typeConverter := patch.NewTypeConverterManager(nil, c)
 	go typeConverter.Run(ctx)
 
-	reconciler := newReconciler(mgr.GetClient(), compiler, polexLister, polexEnabled)
+	reconciler := newReconciler(mgr.GetClient(), compiler, contextProvider, polexLister, polexEnabled)
 	for _, opt := range opts {
 		opt(reconciler)
 	}
