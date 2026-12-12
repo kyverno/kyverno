@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	imagedatacache "github.com/kyverno/kyverno/pkg/image/datacache"
+	imageverifycache "github.com/kyverno/kyverno/pkg/image/verification/cache"
 	"github.com/kyverno/kyverno/pkg/leaderelection"
 	"github.com/kyverno/kyverno/pkg/logging"
 	"github.com/kyverno/kyverno/pkg/toggle"
@@ -64,10 +66,18 @@ var (
 	// cleanupServer port and host for listening address
 	cleanupServerHost string
 	cleanupServerPort int
+	// image verify payload limit
+	imageVerifyPayloadLimit int64
 	// image verify cache
 	imageVerifyCacheEnabled     bool
 	imageVerifyCacheTTLDuration time.Duration
+	imageVerifyNegativeCacheTTL time.Duration
 	imageVerifyCacheMaxSize     int64
+	// image data cache
+	imageDataCacheEnabled        bool
+	imageDataCacheMaxSize        int64
+	imageDataCacheTTLDuration    time.Duration
+	imageDataCacheTagTTLDuration time.Duration
 	// global context
 	enableGlobalContext bool
 	// reporting
@@ -136,7 +146,7 @@ func initKubeconfigFlags(qps float64, burst int, eventsQPS float64, eventsBurst 
 }
 
 func initPolicyExceptionsFlags() {
-	flag.StringVar(&exceptionNamespace, "exceptionNamespace", "", "Configure the namespace to accept PolicyExceptions. If it is set to '*', exceptions are allowed in all namespaces.")
+	flag.StringVar(&exceptionNamespace, "exceptionNamespace", "", "Configure the namespace to accept PolicyExceptions from. Unset ('') accepts none, so PolicyExceptions are ignored. A concrete namespace accepts exceptions from that namespace only, and is also the central namespace that may except any policy. '*' allows a PolicyException from any namespace to apply to a cluster-scoped policy; a namespaced policy still only accepts exceptions from its own namespace.")
 	flag.BoolVar(&enablePolicyException, "enablePolicyException", false, "Enable PolicyException feature.")
 }
 
@@ -160,12 +170,21 @@ func initRegistryClientFlags() {
 	flag.BoolVar(&allowInsecureRegistry, "allowInsecureRegistry", false, "Whether to allow insecure connections to registries. Don't use this for anything but testing.")
 	flag.StringVar(&imagePullSecrets, "imagePullSecrets", "", "Secret resource names for image registry access credentials.")
 	flag.StringVar(&registryCredentialHelpers, "registryCredentialHelpers", "", "Credential helpers to enable (default,google,amazon,azure,github). No helpers are added when this flag is empty.")
+	flag.Int64Var(&imageVerifyPayloadLimit, "imageVerifyPayloadLimit", 0, "Maximum decompressed size in bytes of a sigstore bundle or attestation payload read during image validating policy verification. Raise it to verify payloads larger than the 10000000 byte default, such as large SBOM attestations. 0 keeps the default.")
 }
 
 func initImageVerifyCacheFlags() {
 	flag.BoolVar(&imageVerifyCacheEnabled, "imageVerifyCacheEnabled", true, "Enable a TTL cache for verified images.")
-	flag.Int64Var(&imageVerifyCacheMaxSize, "imageVerifyCacheMaxSize", 1000, "Maximum number of keys that can be stored in the TTL cache. Keys are a combination of policy elements along with the image reference. Default is 1000. 0 sets the value to default.")
+	flag.Int64Var(&imageVerifyCacheMaxSize, "imageVerifyCacheMaxSize", imageverifycache.DefaultMaxSize, "Maximum size of the TTL cache in bytes. Each entry is charged the size of the attestation payloads it stores plus a small fixed overhead, so actual memory use is somewhat higher than this value. Default is 10485760 (10 MiB). 0 sets the value to default.")
 	flag.DurationVar(&imageVerifyCacheTTLDuration, "imageVerifyCacheTTLDuration", 60*time.Minute, "Maximum TTL value for a cache expressed as duration. Default is 60m. 0 sets the value to default.")
+	flag.DurationVar(&imageVerifyNegativeCacheTTL, "imageVerifyNegativeCacheTTL", 0, "TTL for caching deterministic negative image verification verdicts (for example, unsigned images). 0 disables negative caching.")
+}
+
+func initImageDataCacheFlags() {
+	flag.BoolVar(&imageDataCacheEnabled, "imageDataCacheEnabled", false, "Enable a TTL cache for the image metadata fetched by image.GetMetadata in CEL policies, shared across evaluations. ImageValidatingPolicy lookups are not cached.")
+	flag.Int64Var(&imageDataCacheMaxSize, "imageDataCacheMaxSize", imagedatacache.DefaultMaxSize, "Maximum size of the image data cache in bytes, counted as the JSON size of the cached metadata; actual memory use is somewhat higher. Default is 10485760 (10 MiB). 0 sets the value to default.")
+	flag.DurationVar(&imageDataCacheTTLDuration, "imageDataCacheTTLDuration", imagedatacache.DefaultTTL, "TTL of the cached metadata of an image digest. Default is 60m. 0 disables caching of digest references.")
+	flag.DurationVar(&imageDataCacheTagTTLDuration, "imageDataCacheTagTTLDuration", imagedatacache.DefaultTagTTL, "How long a tag keeps resolving to the same cached digest. Default is 60s. 0 disables caching of tag references.")
 }
 
 func initLeaderElectionFlags() {
@@ -275,6 +294,10 @@ func initFlags(config Configuration, opts ...Option) {
 	if config.UsesImageVerifyCache() {
 		initImageVerifyCacheFlags()
 	}
+	// image data cache
+	if config.UsesImageDataCache() {
+		initImageDataCacheFlags()
+	}
 	// leader election
 	if config.UsesLeaderElection() {
 		initLeaderElectionFlags()
@@ -297,6 +320,9 @@ func initFlags(config Configuration, opts ...Option) {
 }
 
 func showWarnings(config Configuration, logger logr.Logger) {
+	if enablePolicyException && exceptionNamespace == "" {
+		logger.Error(nil, "--exceptionNamespace is not set: PolicyExceptions are ignored. Set it to the namespace that owns exceptions; '*' allows a PolicyException from any namespace to apply to a cluster-scoped policy")
+	}
 }
 
 func ParseFlags(config Configuration, opts ...Option) {

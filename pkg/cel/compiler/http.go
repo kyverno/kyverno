@@ -2,6 +2,7 @@ package compiler
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/google/cel-go/cel"
@@ -159,7 +160,8 @@ func expressionsUseIdent(ident string, expressions ...string) bool {
 		}
 		nav := celast.NavigateAST(ast.NativeRep())
 		matches := celast.MatchDescendants(nav, func(e celast.NavigableExpr) bool {
-			return e.Kind() == celast.IdentKind && e.AsIdent() == ident
+			// the parser keeps the leading dot of a root-qualified name such as .http
+			return e.Kind() == celast.IdentKind && strings.TrimPrefix(e.AsIdent(), ".") == ident
 		})
 		if len(matches) > 0 {
 			return true

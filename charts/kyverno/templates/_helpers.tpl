@@ -62,9 +62,6 @@
 {{- with .forceFailurePolicyIgnore -}}
   {{- $flags = append $flags (print "--forceFailurePolicyIgnore=" .enabled) -}}
 {{- end -}}
-{{- with .blockLegacyPolicyAPIs -}}
-  {{- $flags = append $flags (print "--blockLegacyPolicyAPIs=" .enabled) -}}
-{{- end -}}
 {{- with .generateValidatingAdmissionPolicy -}}
   {{- $flags = append $flags (print "--generateValidatingAdmissionPolicy=" .enabled) -}}
 {{- end -}}
@@ -89,6 +86,9 @@
   {{- end -}}
 {{- end -}}
 {{- with .policyExceptions -}}
+  {{- if and .enabled (not .namespace) -}}
+    {{- fail "policyExceptions.namespace must be set when policyExceptions.enabled is true (check features and every <controller>.featuresOverride): use the namespace that owns exceptions, or '*' to allow a PolicyException from any namespace to apply to a cluster-scoped policy (namespaced policies still only accept exceptions from their own namespace)" -}}
+  {{- end -}}
   {{- $flags = append $flags (print "--enablePolicyException=" .enabled) -}}
   {{- with .namespace -}}
     {{- $flags = append $flags (print "--exceptionNamespace=" .) -}}
@@ -96,6 +96,9 @@
 {{- end -}}
 {{- with .protectManagedResources -}}
   {{- $flags = append $flags (print "--protectManagedResources=" .enabled) -}}
+{{- end -}}
+{{- with .protectGenerationLabels -}}
+  {{- $flags = append $flags (print "--protectGenerationLabels=" .enabled) -}}
 {{- end -}}
 {{- with .registryClient -}}
   {{- $flags = append $flags (print "--allowInsecureRegistry=" .allowInsecure) -}}

@@ -14,4 +14,5 @@
 | Reviewer                 | GitHub ID                                         | Domain Ownership                                                   | Affiliation               |
 |--------------------------|---------------------------------------------------|--------------------------------------------------------------------|---------------------------|
 | Ammar Yasser             | [@aerosouund](https://github.com/aerosouund)      | CEL, Reporting                                                     | Nirmata                   |
+| Rohan Raj                | [@Rohanraj123](https://github.com/Rohanraj123)    | CLI, Legacy Policy Deprecation                                     | Nirmata                   |
 

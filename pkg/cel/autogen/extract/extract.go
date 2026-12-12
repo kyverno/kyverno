@@ -1,6 +1,10 @@
 package extract
 
-import "fmt"
+import (
+	"fmt"
+	"maps"
+	"slices"
+)
 
 // Extracted is a single pod-template-shaped subtree found inside a custom
 // workload resource, together with the path it was found at (for
@@ -13,7 +17,8 @@ type Extracted struct {
 // ExtractPodTemplates walks obj's spec looking for every subtree that is
 // structurally shaped like a corev1.PodTemplateSpec: an object with an
 // optional "metadata" object and a "spec.containers" list where every
-// container has a non-empty string "name" and a string "image". It does not
+// container has a non-empty string "name" and, when it sets one, a string
+// "image". It does not
 // know about any specific CRD - it works the same way for JobSet,
 // PyTorchJob, a Deployment, or anything else, because CRD authors
 // overwhelmingly embed the real Kubernetes PodTemplateSpec type verbatim.
@@ -26,6 +31,10 @@ type Extracted struct {
 //
 // Once a match is found at a node, ExtractPodTemplates does not descend
 // further into it - a pod template does not contain a nested pod template.
+//
+// The result order is stable: list items are visited by index and map keys
+// in sorted order. Callers stop at the first failing template, so a random
+// order would make the reported template change from one call to the next.
 func ExtractPodTemplates(obj map[string]any) []Extracted {
 	spec, ok := obj["spec"].(map[string]any)
 	if !ok {
@@ -43,8 +52,8 @@ func walk(node any, path string, out *[]Extracted) {
 			*out = append(*out, Extracted{Template: v, Path: path})
 			return
 		}
-		for key, val := range v {
-			walk(val, joinPath(path, key), out)
+		for _, key := range slices.Sorted(maps.Keys(v)) {
+			walk(v[key], joinPath(path, key), out)
 		}
 	case []any:
 		for i, val := range v {
@@ -85,8 +94,16 @@ func isPodTemplateSpec(v map[string]any) bool {
 		if !ok || name == "" {
 			return false
 		}
-		if _, ok := container["image"].(string); !ok {
-			return false
+		// image is optional: the generated schema of an embedded PodTemplateSpec
+		// does not require it, and some operators leave it out of the template
+		// because they set it elsewhere (the Flink operator takes it from
+		// spec.image). Requiring it would skip the whole template, so no policy
+		// would be evaluated against its other containers either. A value of the
+		// wrong type still rules the node out as a pod template.
+		if image, ok := container["image"]; ok {
+			if _, ok := image.(string); !ok {
+				return false
+			}
 		}
 	}
 	return true

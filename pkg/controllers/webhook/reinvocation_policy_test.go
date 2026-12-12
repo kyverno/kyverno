@@ -66,7 +66,7 @@ func TestBuildForJSONPoliciesMutationPreservesWebhookConfiguration(t *testing.T)
 		celExpressionCache: NewExpressionCache(),
 	}
 	result := &admissionregistrationv1.MutatingWebhookConfiguration{}
-	err := c.buildForJSONPoliciesMutation(
+	_, err := c.buildForJSONPoliciesMutation(
 		config.NewDefaultConfiguration(false),
 		nil,
 		result,
@@ -132,7 +132,8 @@ func TestBuildForJSONPoliciesMutationKeepsImageVerificationWebhooksOnDefaultRein
 		celExpressionCache: NewExpressionCache(),
 	}
 	result := &admissionregistrationv1.MutatingWebhookConfiguration{}
-	require.NoError(t, c.buildForJSONPoliciesMutation(config.NewDefaultConfiguration(false), nil, result))
+	_, err := c.buildForJSONPoliciesMutation(config.NewDefaultConfiguration(false), nil, result)
+	require.NoError(t, err)
 
 	var mpolWebhook, ivpolWebhook *admissionregistrationv1.MutatingWebhook
 	for i := range result.Webhooks {
