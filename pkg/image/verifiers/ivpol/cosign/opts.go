@@ -178,21 +178,21 @@ func checkOptions(ctx context.Context, att *v1beta1.Cosign, baseROpts []remote.O
 			return nil, fmt.Errorf("failed to resolve trusted material: %w", err)
 		}
 		opts.TrustedMaterial = tr
-		// cosign ignores RootCerts once TrustedMaterial is set, so a certChain on
-		// a certificate attestor would no longer be enforced. Keep it enforced by
-		// requiring signing certificates to chain to both the inline root and
-		// certChain.
-		if att.Certificate != nil && att.Certificate.CertificateChain != nil && att.Certificate.CertificateChain.Value != "" {
-			chainPEM := []byte(att.Certificate.CertificateChain.Value)
-			if n := countPEMCertBlocks(chainPEM); n > maxIntermediateCerts+1 {
-				return nil, fmt.Errorf("certificate chain too long (%d), maximum allowed is %d", n, maxIntermediateCerts+1)
-			}
-			chainRoots, err := certPoolFromBytes(chainPEM)
-			if err != nil {
-				return nil, fmt.Errorf("failed to load certificates: %w", err)
-			}
-			opts.TrustedMaterial = certChainConstrainedMaterial{TrustedMaterial: tr, chainRoots: chainRoots}
+	}
+
+	// cosign ignores RootCerts once TrustedMaterial is set, so a certificate
+	// attestor's certChain would no longer be enforced next to an inline
+	// trustedRoot, whether or not the transparency log is ignored. Keep it
+	// enforced by requiring signing certificates to chain to both. This runs
+	// before the TSA block below so a timestamping authority wraps the
+	// constrained material.
+	if opts.TrustedMaterial != nil && att.TrustedRoot != nil && att.TrustedRoot.Value != "" &&
+		att.Certificate != nil && att.Certificate.CertificateChain != nil && att.Certificate.CertificateChain.Value != "" {
+		constrained, err := newCertChainConstrainedMaterial(opts.TrustedMaterial, []byte(att.Certificate.CertificateChain.Value))
+		if err != nil {
+			return nil, err
 		}
+		opts.TrustedMaterial = constrained
 	}
 
 	if att.CTLog != nil {

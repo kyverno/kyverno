@@ -2,6 +2,10 @@ package cosign
 
 import (
 	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/json"
@@ -20,15 +24,41 @@ import (
 // no transparency or CT log.
 func inlineRootJSON(t *testing.T, cas ...*x509.Certificate) string {
 	t.Helper()
+	var authorities []*root.FulcioCertificateAuthority
+	for _, ca := range cas {
+		authorities = append(authorities, &root.FulcioCertificateAuthority{Root: ca})
+	}
+	return inlineRootJSONFromCAs(t, false, authorities...)
+}
+
+// inlineRootJSONFromCAs returns a trusted root as JSON with the given Fulcio
+// CAs, valid from two hours ago, and with a transparency and CT log only when
+// withLogs is set.
+func inlineRootJSONFromCAs(t *testing.T, withLogs bool, cas ...*root.FulcioCertificateAuthority) string {
+	t.Helper()
 	var authorities []root.CertificateAuthority
 	for _, ca := range cas {
-		authorities = append(authorities, &root.FulcioCertificateAuthority{
-			Root:                ca,
+		ca.ValidityPeriodStart = time.Now().Add(-2 * time.Hour)
+		ca.ValidityPeriodEnd = time.Now().Add(24 * time.Hour)
+		authorities = append(authorities, ca)
+	}
+	var tlogs, ctlogs map[string]*root.TransparencyLog
+	if withLogs {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		require.NoError(t, err)
+		tlog := &root.TransparencyLog{
+			BaseURL:             "https://rekor.example.com",
+			ID:                  []byte("test-log-id"),
 			ValidityPeriodStart: time.Now().Add(-2 * time.Hour),
 			ValidityPeriodEnd:   time.Now().Add(24 * time.Hour),
-		})
+			HashFunc:            crypto.SHA256,
+			PublicKey:           &key.PublicKey,
+			SignatureHashFunc:   crypto.SHA256,
+		}
+		tlogs = map[string]*root.TransparencyLog{"rekor": tlog}
+		ctlogs = map[string]*root.TransparencyLog{"ctlog": tlog}
 	}
-	tr, err := root.NewTrustedRoot(root.TrustedRootMediaType01, authorities, nil, nil, nil)
+	tr, err := root.NewTrustedRoot(root.TrustedRootMediaType01, authorities, ctlogs, nil, tlogs)
 	require.NoError(t, err)
 	b, err := json.Marshal(tr)
 	require.NoError(t, err)
@@ -134,4 +164,66 @@ func TestCheckOptions_EmptyCertificateAttestorRejected(t *testing.T) {
 	_, err := checkOptions(context.TODO(), fastPathCertAttestor("", "", inlineRootJSON(t, ca.cert)), baseROpts, baseNOpts, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "certificate attestor requires a certificate or certChain")
+}
+
+// TestCheckOptions_CertChainPathIsChecked pins that certChain is checked as a
+// path to its own root, not as a set of trust anchors: a leaf issued by an
+// intermediate listed in certChain is accepted only if that intermediate
+// chains to the root listed next to it. A certChain holding only the root
+// still works when the intermediate comes from the trusted root.
+func TestCheckOptions_CertChainPathIsChecked(t *testing.T) {
+	rootX := newTestCA(t)
+	interCert, interKey := generateIntermediateCA(t, rootX.cert, rootX.key)
+	leaf, _ := generateLeafCert(t, interCert, interKey)
+	unrelated := newTestCA(t)
+	trustedRoot := inlineRootJSONFromCAs(t, false, &root.FulcioCertificateAuthority{
+		Root:          rootX.cert,
+		Intermediates: []*x509.Certificate{interCert},
+	})
+
+	tests := []struct {
+		name      string
+		certChain string
+		wantErr   bool
+	}{
+		{name: "intermediate and its own root", certChain: certPEM(interCert, rootX.cert)},
+		{name: "root only, intermediate from the trusted root", certChain: certPEM(rootX.cert)},
+		{name: "intermediate listed with an unrelated root", certChain: certPEM(interCert, unrelated.cert), wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			baseROpts, baseNOpts := baseOpts()
+			opts, err := checkOptions(context.TODO(), fastPathCertAttestor("", tt.certChain, trustedRoot), baseROpts, baseNOpts, nil)
+			require.NoError(t, err)
+			_, err = cosign.ValidateAndUnpackCert(leaf, opts)
+			if tt.wantErr {
+				assert.ErrorContains(t, err, "leaf certificate verification failed")
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+// TestCheckOptions_CertChainEnforcedWithInlineTrustedRoot_TlogRequired pins
+// that certChain is enforced next to an inline trustedRoot on the path that
+// keeps the transparency log too, not only on the tlog-ignored fast path.
+func TestCheckOptions_CertChainEnforcedWithInlineTrustedRoot_TlogRequired(t *testing.T) {
+	inlineOnly, both := newTestCA(t), newTestCA(t)
+	trustedRoot := inlineRootJSONFromCAs(t, true,
+		&root.FulcioCertificateAuthority{Root: inlineOnly.cert},
+		&root.FulcioCertificateAuthority{Root: both.cert},
+	)
+	att := fastPathCertAttestor("", certPEM(both.cert), trustedRoot)
+	att.CTLog = &v1beta1.CTLog{URL: "https://rekor.example.com", InsecureIgnoreSCT: true}
+
+	baseROpts, baseNOpts := baseOpts()
+	opts, err := checkOptions(context.TODO(), att, baseROpts, baseNOpts, nil)
+	require.NoError(t, err)
+	require.False(t, opts.IgnoreTlog)
+
+	_, err = cosign.ValidateAndUnpackCert(both.leaf(t), opts)
+	assert.NoError(t, err)
+	_, err = cosign.ValidateAndUnpackCert(inlineOnly.leaf(t), opts)
+	assert.Error(t, err, "a certificate that chains only to the inline root must not satisfy certChain")
 }
