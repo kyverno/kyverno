@@ -301,6 +301,7 @@ func Test_ImageVolumes(t *testing.T) {
 // containers with an image are still read.
 func Test_ContainersWithoutImage(t *testing.T) {
 	podSpec := func() map[string]any {
+		// a usable image comes before and after the skipped containers
 		list := func(image string) []any {
 			return []any{
 				map[string]any{"name": "app", "image": image},
@@ -308,6 +309,8 @@ func Test_ContainersWithoutImage(t *testing.T) {
 				map[string]any{"name": "null-image", "image": nil},
 				map[string]any{"name": "empty-image", "image": ""},
 				map[string]any{"name": "blank-image", "image": "  "},
+				map[string]any{"name": "non-string-image", "image": 42},
+				map[string]any{"name": "last", "image": image + "-last"},
 			}
 		}
 		return map[string]any{
@@ -352,9 +355,9 @@ func Test_ContainersWithoutImage(t *testing.T) {
 				}
 				images, err := ExtractImages(context.Background(), data, extractors)
 				assert.NoError(t, err)
-				assert.Equal(t, []string{"kyverno/app"}, images["containers"])
-				assert.Equal(t, []string{"kyverno/init"}, images["initContainers"])
-				assert.Equal(t, []string{"kyverno/debug"}, images["ephemeralContainers"])
+				assert.Equal(t, []string{"kyverno/app", "kyverno/app-last"}, images["containers"])
+				assert.Equal(t, []string{"kyverno/init", "kyverno/init-last"}, images["initContainers"])
+				assert.Equal(t, []string{"kyverno/debug", "kyverno/debug-last"}, images["ephemeralContainers"])
 			})
 		}
 	}
