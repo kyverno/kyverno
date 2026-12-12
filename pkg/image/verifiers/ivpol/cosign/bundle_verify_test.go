@@ -505,9 +505,9 @@ func Test_V2Attestation_Keyed_IgnoreTlog(t *testing.T) {
 
 		var rekorCalls atomic.Int32
 		rekorSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			rekorCalls.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			if strings.HasSuffix(r.URL.Path, "/api/v1/log/entries/retrieve") || strings.HasSuffix(r.URL.Path, "/api/v1/index/retrieve") {
+				rekorCalls.Add(1)
 				_, _ = w.Write([]byte("[]"))
 				return
 			}
@@ -538,7 +538,7 @@ func Test_V2Attestation_Keyed_IgnoreTlog(t *testing.T) {
 					InsecureIgnoreTlog: false,
 					InsecureIgnoreSCT:  false,
 				},
-				wantErrContains: "no matching attestations",
+				wantErrContains: "signature not found in transparency log",
 				wantRekorCalls:  true,
 			},
 			{
@@ -548,7 +548,7 @@ func Test_V2Attestation_Keyed_IgnoreTlog(t *testing.T) {
 					InsecureIgnoreTlog: false,
 					InsecureIgnoreSCT:  true,
 				},
-				wantErrContains: "no matching attestations",
+				wantErrContains: "signature not found in transparency log",
 				wantRekorCalls:  true,
 			},
 		} {
