@@ -2,6 +2,7 @@ package variables
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/apis/v1alpha1"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/store"
@@ -89,12 +90,82 @@ func (v Variables) GlobalOperation() string {
 	return ""
 }
 
+func cloneValue(v interface{}) interface{} {
+	m, ok := v.(map[string]interface{})
+	if !ok {
+		return v
+	}
+	cloned := make(map[string]interface{}, len(m))
+	for k, val := range m {
+		cloned[k] = cloneValue(val)
+	}
+	return cloned
+}
+
+func mergeNestedMaps(dst, src map[string]interface{}) {
+	for k, v := range src {
+		if srcMap, ok := v.(map[string]interface{}); ok {
+			if dstMap, ok := dst[k].(map[string]interface{}); ok {
+				mergeNestedMaps(dstMap, srcMap)
+				continue
+			}
+		}
+		dst[k] = cloneValue(v)
+	}
+}
+
+func applyVariableOverride(dst map[string]interface{}, key string, val interface{}) {
+	if !strings.Contains(key, ".") {
+		if valMap, ok := val.(map[string]interface{}); ok {
+			// Clear any stale flat dotted keys under this prefix so nested overrides take precedence.
+			prefix := key + "."
+			for existingKey := range dst {
+				if strings.HasPrefix(existingKey, prefix) {
+					delete(dst, existingKey)
+				}
+			}
+			if existingMap, ok := dst[key].(map[string]interface{}); ok {
+				mergeNestedMaps(existingMap, valMap)
+				return
+			}
+			dst[key] = cloneValue(valMap)
+			return
+		}
+		dst[key] = val
+		return
+	}
+
+	parts := strings.Split(key, ".")
+	if existingRoot, ok := dst[parts[0]].(map[string]interface{}); ok {
+		cur := existingRoot
+		for i := 1; i < len(parts)-1; i++ {
+			next, exists := cur[parts[i]]
+			if !exists {
+				created := make(map[string]interface{})
+				cur[parts[i]] = created
+				cur = created
+				continue
+			}
+			nextMap, ok := next.(map[string]interface{})
+			if !ok {
+				// Preserve existing non-map scalar value.
+				return
+			}
+			cur = nextMap
+		}
+		cur[parts[len(parts)-1]] = val
+		return
+	}
+
+	dst[key] = val
+}
+
 func (v Variables) ComputeVariables(s *store.Store, policy, resource, kind string, kindMap sets.Set[string], variables ...string) (map[string]interface{}, error) {
 	resourceValues := map[string]interface{}{}
 	// first apply global values
 	if v.values != nil {
-		for k, v := range v.values.GlobalValues {
-			resourceValues[k] = v
+		for k, val := range v.values.GlobalValues {
+			resourceValues[k] = cloneValue(val)
 		}
 	}
 	// apply resource values
@@ -107,15 +178,15 @@ func (v Variables) ComputeVariables(s *store.Store, policy, resource, kind strin
 				if r.Name != resource {
 					continue
 				}
-				for k, v := range r.Values {
-					resourceValues[k] = v
+				for k, val := range r.Values {
+					applyVariableOverride(resourceValues, k, val)
 				}
 			}
 		}
 	}
 	// apply variable
-	for k, v := range v.variables {
-		resourceValues[k] = v
+	for k, val := range v.variables {
+		applyVariableOverride(resourceValues, k, val)
 	}
 	// make sure `request.operation` is set
 	hasOperation := false

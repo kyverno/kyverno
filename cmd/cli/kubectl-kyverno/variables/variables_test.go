@@ -256,6 +256,104 @@ func TestVariables_ComputeVariables(t *testing.T) {
 			},
 			wantErr: false,
 		},
+		{
+			name: "resource value overrides nested globalValues operation",
+			fields: fields{
+				&v1alpha1.ValuesSpec{
+					GlobalValues: map[string]interface{}{
+						"request": map[string]interface{}{
+							"operation": "UPDATE",
+						},
+					},
+					Policies: []v1alpha1.Policy{{
+						Name: "test-policy",
+						Resources: []v1alpha1.Resource{{
+							Name: "test-pod",
+							Values: map[string]interface{}{
+								"request.operation": "DELETE",
+							},
+						}},
+					}},
+				},
+				nil,
+			},
+			args: args{
+				"test-policy",
+				"test-pod",
+				"Pod",
+				nil,
+				nil,
+			},
+			want: map[string]interface{}{
+				"request": map[string]interface{}{
+					"operation": "DELETE",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "set variable overrides nested globalValues operation",
+			fields: fields{
+				&v1alpha1.ValuesSpec{
+					GlobalValues: map[string]interface{}{
+						"request": map[string]interface{}{
+							"operation": "UPDATE",
+						},
+					},
+				},
+				map[string]string{
+					"request.operation": "DELETE",
+				},
+			},
+			args: args{
+				"test-policy",
+				"test-pod",
+				"Pod",
+				nil,
+				nil,
+			},
+			want: map[string]interface{}{
+				"request": map[string]interface{}{
+					"operation": "DELETE",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "nested resource value overrides flat globalValues operation",
+			fields: fields{
+				&v1alpha1.ValuesSpec{
+					GlobalValues: map[string]interface{}{
+						"request.operation": "UPDATE",
+					},
+					Policies: []v1alpha1.Policy{{
+						Name: "test-policy",
+						Resources: []v1alpha1.Resource{{
+							Name: "test-pod",
+							Values: map[string]interface{}{
+								"request": map[string]interface{}{
+									"operation": "DELETE",
+								},
+							},
+						}},
+					}},
+				},
+				nil,
+			},
+			args: args{
+				"test-policy",
+				"test-pod",
+				"Pod",
+				nil,
+				nil,
+			},
+			want: map[string]interface{}{
+				"request": map[string]interface{}{
+					"operation": "DELETE",
+				},
+			},
+			wantErr: false,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
