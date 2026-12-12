@@ -227,3 +227,46 @@ func TestCheckOptions_CertChainEnforcedWithInlineTrustedRoot_TlogRequired(t *tes
 	_, err = cosign.ValidateAndUnpackCert(inlineOnly.leaf(t), opts)
 	assert.Error(t, err, "a certificate that chains only to the inline root must not satisfy certChain")
 }
+
+// TestCheckOptions_CertChainOnlyLengthLimit pins the chain-length guard in
+// newCertChainConstrainedMaterial. A certChain-only attestor skips the length
+// checks in the certificate branch, so with an inline trustedRoot this guard is
+// the only one in front of the PEM parse, on both the fast and the slow path.
+func TestCheckOptions_CertChainOnlyLengthLimit(t *testing.T) {
+	ca := newTestCA(t)
+	fastRoot := inlineRootJSON(t, ca.cert)
+	slowRoot := inlineRootJSONFromCAs(t, true, &root.FulcioCertificateAuthority{Root: ca.cert})
+	chain := func(n int) string { return string(repeatPEMBlock(certToPEM(ca.cert), n)) }
+
+	tests := []struct {
+		name    string
+		slow    bool
+		certs   int
+		wantErr bool
+	}{
+		{name: "fast path at limit", certs: maxIntermediateCerts + 1},
+		{name: "fast path over limit", certs: maxIntermediateCerts + 2, wantErr: true},
+		{name: "slow path at limit", slow: true, certs: maxIntermediateCerts + 1},
+		{name: "slow path over limit", slow: true, certs: maxIntermediateCerts + 2, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			att := fastPathCertAttestor("", chain(tt.certs), fastRoot)
+			if tt.slow {
+				att.TrustedRoot.Value = slowRoot
+				att.CTLog = &v1beta1.CTLog{URL: "https://rekor.example.com", InsecureIgnoreSCT: true}
+			}
+			baseROpts, baseNOpts := baseOpts()
+			opts, err := checkOptions(context.TODO(), att, baseROpts, baseNOpts, nil)
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "certificate chain too long")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.slow, !opts.IgnoreTlog)
+			_, isConstrained := opts.TrustedMaterial.(certChainConstrainedMaterial)
+			assert.True(t, isConstrained, "certChain must constrain the inline root")
+		})
+	}
+}
