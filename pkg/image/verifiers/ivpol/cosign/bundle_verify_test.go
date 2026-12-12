@@ -3,6 +3,7 @@ package cosign
 import (
 	"context"
 	"fmt"
+	"os"
 	"runtime"
 	"strings"
 	"testing"
@@ -365,5 +366,53 @@ func Test_V3Bundle_MultipleAttestors_PreservesNewestAcrossEvaluationOrder(t *tes
 		pred, ok := payloadMap["predicate"].(map[string]any)
 		require.True(t, ok)
 		assert.Equal(t, "new", pred["version"], "newest attestation should remain selected even after >512 images are evaluated")
+	}
+}
+
+// Test_V3Bundle_KeyAttestor_InlineTrustedRoot_TlogIgnored covers #17562 end to
+// end for a key attestor: with an inline trustedRoot and the transparency log
+// ignored, the inline root is resolved on the fast path, signed timestamps stay
+// off for the key attestor (the bundle carries none), and the bundle verifies
+// with the matching key but not with any other key.
+func Test_V3Bundle_KeyAttestor_InlineTrustedRoot_TlogIgnored(t *testing.T) {
+	trustedRootJSON, err := os.ReadFile("testdata/github-trusted-root.json")
+	require.NoError(t, err)
+
+	repo, _ := newBundleRegistry(t)
+	subject := pushSubject(t, repo, "subject")
+	img := fetchTestImage(t, repo.Tag("subject").String())
+
+	bundleJSON, pubPEM := signV3Bundle(t, subject.Digest.Hex, "https://example.com/predicate")
+	pushReferrer(t, repo, subject, bundleJSON, testBundleMediaType, testBundleMediaType)
+
+	tests := []struct {
+		name    string
+		key     string
+		wantErr bool
+	}{
+		{name: "matching key verifies", key: pubPEM},
+		{name: "wrong key fails", key: otherPublicKey(t), wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			att := keyAttestorFor(tt.key)
+			att.TrustedRoot = &v1beta1.StringOrExpression{Value: string(trustedRootJSON)}
+			attestor := &v1beta1.Attestor{Name: "test", Cosign: att}
+			v := NewVerifier(nil, logr.Discard())
+
+			cOpts, bundles, _, err := v.buildCheckOptsWithBundleDetection(context.TODO(), att, img)
+			require.NoError(t, err)
+			assert.True(t, cOpts.NewBundleFormat)
+			assert.NotEmpty(t, bundles)
+			assert.NotNil(t, cOpts.TrustedMaterial, "inline trustedRoot must be honored with the tlog ignored")
+			assert.False(t, cOpts.UseSignedTimestamps, "a key attestor must not require signed timestamps")
+
+			err = v.VerifyImageSignature(context.TODO(), img, attestor)
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
 	}
 }
