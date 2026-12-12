@@ -63,6 +63,40 @@ func Test_unflatten(t *testing.T) {
 			},
 		},
 		{
+			name: "existing scalar preserved on dotted collision",
+			in: map[string]interface{}{
+				"a":   "scalar",
+				"a.b": "nested",
+			},
+			want: map[string]interface{}{
+				"a": "scalar",
+			},
+		},
+		{
+			name: "existing intermediate scalar preserved on deep dotted collision",
+			in: map[string]interface{}{
+				"a": map[string]interface{}{
+					"b": 123,
+				},
+				"a.b.c": "nested",
+			},
+			want: map[string]interface{}{
+				"a": map[string]interface{}{
+					"b": 123,
+				},
+			},
+		},
+		{
+			name: "existing nil preserved on dotted collision",
+			in: map[string]interface{}{
+				"a":   nil,
+				"a.b": "nested",
+			},
+			want: map[string]interface{}{
+				"a": nil,
+			},
+		},
+		{
 			name: "nil input",
 			in:   nil,
 			want: nil,
