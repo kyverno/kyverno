@@ -97,6 +97,18 @@ func Test_unflatten(t *testing.T) {
 			},
 		},
 		{
+			name: "dotted keys collision preserved deterministically",
+			in: map[string]interface{}{
+				"a.b":   "scalar",
+				"a.b.c": "value",
+			},
+			want: map[string]interface{}{
+				"a": map[string]interface{}{
+					"b": "scalar",
+				},
+			},
+		},
+		{
 			name: "nil input",
 			in:   nil,
 			want: nil,

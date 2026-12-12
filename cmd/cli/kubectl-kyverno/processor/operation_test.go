@@ -124,6 +124,30 @@ func TestResolveOperation(t *testing.T) {
 		p := &PolicyProcessor{Variables: vars}
 		assert.Equal(t, "UPDATE", p.resolveOperation())
 	})
+	t.Run("nested CONNECT returns empty string", func(t *testing.T) {
+		vars, err := variables.New(nil, nil, "", "", &v1alpha1.ValuesSpec{
+			GlobalValues: map[string]interface{}{
+				"request": map[string]interface{}{
+					"operation": "CONNECT",
+				},
+			},
+		})
+		assert.NoError(t, err)
+		p := &PolicyProcessor{Variables: vars}
+		assert.Equal(t, "", p.resolveOperation())
+	})
+	t.Run("nested invalid operation returns empty string", func(t *testing.T) {
+		vars, err := variables.New(nil, nil, "", "", &v1alpha1.ValuesSpec{
+			GlobalValues: map[string]interface{}{
+				"request": map[string]interface{}{
+					"operation": "INVALID_OP",
+				},
+			},
+		})
+		assert.NoError(t, err)
+		p := &PolicyProcessor{Variables: vars}
+		assert.Equal(t, "", p.resolveOperation())
+	})
 	t.Run("empty without variables", func(t *testing.T) {
 		p := &PolicyProcessor{}
 		assert.Equal(t, "", p.resolveOperation())
