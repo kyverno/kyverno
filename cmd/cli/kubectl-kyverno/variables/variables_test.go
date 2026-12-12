@@ -275,3 +275,59 @@ func TestVariables_ComputeVariables(t *testing.T) {
 		})
 	}
 }
+
+func TestVariables_GlobalOperation(t *testing.T) {
+	tests := []struct {
+		name   string
+		values *v1alpha1.ValuesSpec
+		want   string
+	}{
+		{
+			name:   "nil values",
+			values: nil,
+			want:   "",
+		},
+		{
+			name: "nested request operation",
+			values: &v1alpha1.ValuesSpec{
+				GlobalValues: map[string]interface{}{
+					"request": map[string]interface{}{
+						"operation": "UPDATE",
+					},
+				},
+			},
+			want: "UPDATE",
+		},
+		{
+			name: "flat request.operation fallback",
+			values: &v1alpha1.ValuesSpec{
+				GlobalValues: map[string]interface{}{
+					"request.operation": "DELETE",
+				},
+			},
+			want: "DELETE",
+		},
+		{
+			name: "nested takes precedence over flat",
+			values: &v1alpha1.ValuesSpec{
+				GlobalValues: map[string]interface{}{
+					"request": map[string]interface{}{
+						"operation": "UPDATE",
+					},
+					"request.operation": "DELETE",
+				},
+			},
+			want: "UPDATE",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v := Variables{
+				values: tt.values,
+			}
+			if got := v.GlobalOperation(); got != tt.want {
+				t.Errorf("Variables.GlobalOperation() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}

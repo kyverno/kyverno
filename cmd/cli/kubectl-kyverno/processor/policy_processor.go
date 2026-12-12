@@ -793,7 +793,20 @@ func (p *PolicyProcessor) makePolicyContext(
 		resourceValues = vals
 	}
 	// TODO: this is kind of buggy, we should read that from the json context
-	switch resourceValues["request.operation"] {
+	var op string
+	// Try nested first
+	if reqMap, ok := resourceValues["request"].(map[string]interface{}); ok {
+		if nestedOp, ok := reqMap["operation"].(string); ok {
+			op = nestedOp
+		}
+	}
+	// Fallback to flat
+	if op == "" {
+		if flatOp, ok := resourceValues["request.operation"].(string); ok {
+			op = flatOp
+		}
+	}
+	switch op {
 	case "DELETE":
 		operation = kyvernov1.Delete
 	case "UPDATE":

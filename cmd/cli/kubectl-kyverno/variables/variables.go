@@ -76,10 +76,15 @@ func (v Variables) GlobalOperation() string {
 	if v.values == nil {
 		return ""
 	}
-	if op, ok := v.values.GlobalValues["request.operation"]; ok {
-		if s, ok := op.(string); ok {
-			return s
+	// Try nested first
+	if reqMap, ok := v.values.GlobalValues["request"].(map[string]interface{}); ok {
+		if op, ok := reqMap["operation"].(string); ok {
+			return op
 		}
+	}
+	// Fallback to flat
+	if op, ok := v.values.GlobalValues["request.operation"].(string); ok {
+		return op
 	}
 	return ""
 }
@@ -113,8 +118,18 @@ func (v Variables) ComputeVariables(s *store.Store, policy, resource, kind strin
 		resourceValues[k] = v
 	}
 	// make sure `request.operation` is set
-	if _, ok := resourceValues["request.operation"]; !ok {
-		resourceValues["request.operation"] = "CREATE"
+	hasOperation := false
+	// Try nested first
+	if reqMap, ok := resourceValues["request"].(map[string]interface{}); ok {
+		if _, ok := reqMap["operation"].(string); ok {
+			hasOperation = true
+		}
+	}
+	// Fallback to flat
+	if !hasOperation {
+		if _, ok := resourceValues["request.operation"]; !ok {
+			resourceValues["request.operation"] = "CREATE"
+		}
 	}
 	// skipping the variable check for non matching kind
 	// TODO remove dependency to store
