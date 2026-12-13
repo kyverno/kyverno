@@ -507,6 +507,46 @@ func TestVariables_ComputeVariables(t *testing.T) {
 			},
 			wantErr: false,
 		},
+		{
+			name: "flat globalValues operation normalized into nested resource request map",
+			fields: fields{
+				&v1alpha1.ValuesSpec{
+					GlobalValues: map[string]interface{}{
+						"request.operation": "UPDATE",
+					},
+					Policies: []v1alpha1.Policy{{
+						Name: "test-policy",
+						Resources: []v1alpha1.Resource{{
+							Name: "test-pod",
+							Values: map[string]interface{}{
+								"request": map[string]interface{}{
+									"userInfo": map[string]interface{}{
+										"username": "alice",
+									},
+								},
+							},
+						}},
+					}},
+				},
+				nil,
+			},
+			args: args{
+				"test-policy",
+				"test-pod",
+				"Pod",
+				nil,
+				nil,
+			},
+			want: map[string]interface{}{
+				"request": map[string]interface{}{
+					"operation": "UPDATE",
+					"userInfo": map[string]interface{}{
+						"username": "alice",
+					},
+				},
+			},
+			wantErr: false,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
