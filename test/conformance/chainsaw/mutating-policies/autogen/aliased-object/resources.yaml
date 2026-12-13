@@ -1,0 +1,146 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web-pod
+  namespace: autogen-aliased
+spec:
+  containers:
+  - name: web
+    image: public.ecr.aws/docker/library/nginx
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: autogen-aliased
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+      - name: web
+        image: public.ecr.aws/docker/library/nginx
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: web-cron
+  namespace: autogen-aliased
+spec:
+  schedule: "*/5 * * * *"
+  suspend: true
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            app: web
+        spec:
+          restartPolicy: Never
+          containers:
+          - name: web
+            image: public.ecr.aws/docker/library/nginx
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web-pod
+  namespace: autogen-aliased-audit
+spec:
+  containers:
+  - name: web
+    image: public.ecr.aws/docker/library/nginx
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: autogen-aliased-audit
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+      - name: web
+        image: public.ecr.aws/docker/library/nginx
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: web-cron
+  namespace: autogen-aliased-audit
+spec:
+  schedule: "*/5 * * * *"
+  suspend: true
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            app: web
+        spec:
+          restartPolicy: Never
+          containers:
+          - name: web
+            image: public.ecr.aws/docker/library/nginx
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web-pod
+  namespace: autogen-direct
+spec:
+  containers:
+  - name: web
+    image: public.ecr.aws/docker/library/nginx
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: autogen-direct
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+      - name: web
+        image: public.ecr.aws/docker/library/nginx
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: web-cron
+  namespace: autogen-direct
+spec:
+  schedule: "*/5 * * * *"
+  suspend: true
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            app: web
+        spec:
+          restartPolicy: Never
+          containers:
+          - name: web
+            image: public.ecr.aws/docker/library/nginx

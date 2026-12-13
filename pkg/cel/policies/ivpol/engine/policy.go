@@ -20,8 +20,11 @@ type Policy struct {
 	// discovered by structural extraction at evaluation time (custom
 	// workload CRDs like JobSet) rather than by matching the literal
 	// admitted object directly. Digest-pinning mutation is not supported
-	// for these targets yet - see HandleMutating.
+	// for these targets unless PinTemplates is set - see HandleMutating.
 	ExtractionMode bool
+	// PinTemplates is true for an extraction target whose policy reads object through an alias.
+	// Its built-in controllers would otherwise be rewritten, so they keep digest pinning.
+	PinTemplates bool
 }
 
 func (p Policy) compilationError() error {
