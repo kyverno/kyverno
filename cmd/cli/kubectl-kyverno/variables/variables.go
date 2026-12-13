@@ -157,7 +157,7 @@ func (v Variables) ComputeVariables(s *store.Store, policy, resource, kind strin
 	}
 	// make sure `request.operation` is set
 	if _, ok := extractOperation(resourceValues); !ok {
-		resourceValues["request.operation"] = "CREATE"
+		applyOperationOverride(resourceValues, "CREATE")
 	}
 	// skipping the variable check for non matching kind
 	// TODO remove dependency to store

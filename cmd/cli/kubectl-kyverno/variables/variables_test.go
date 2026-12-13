@@ -426,6 +426,87 @@ func TestVariables_ComputeVariables(t *testing.T) {
 			},
 			wantErr: false,
 		},
+		{
+			name: "nested nil operation falls back to CREATE without duplicate flat key",
+			fields: fields{
+				&v1alpha1.ValuesSpec{
+					GlobalValues: map[string]interface{}{
+						"request": map[string]interface{}{
+							"operation": nil,
+							"namespace": "default",
+						},
+					},
+				},
+				nil,
+			},
+			args: args{
+				"test-policy",
+				"test-pod",
+				"Pod",
+				nil,
+				nil,
+			},
+			want: map[string]interface{}{
+				"request": map[string]interface{}{
+					"operation": "CREATE",
+					"namespace": "default",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "nested non-string operation falls back to CREATE without duplicate flat key",
+			fields: fields{
+				&v1alpha1.ValuesSpec{
+					GlobalValues: map[string]interface{}{
+						"request": map[string]interface{}{
+							"operation": 123,
+						},
+					},
+				},
+				nil,
+			},
+			args: args{
+				"test-policy",
+				"test-pod",
+				"Pod",
+				nil,
+				nil,
+			},
+			want: map[string]interface{}{
+				"request": map[string]interface{}{
+					"operation": "CREATE",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "nested nil operation falls back to flat operation",
+			fields: fields{
+				&v1alpha1.ValuesSpec{
+					GlobalValues: map[string]interface{}{
+						"request": map[string]interface{}{
+							"operation": nil,
+						},
+						"request.operation": "UPDATE",
+					},
+				},
+				nil,
+			},
+			args: args{
+				"test-policy",
+				"test-pod",
+				"Pod",
+				nil,
+				nil,
+			},
+			want: map[string]interface{}{
+				"request": map[string]interface{}{
+					"operation": "UPDATE",
+				},
+			},
+			wantErr: false,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -488,6 +569,29 @@ func TestVariables_GlobalOperation(t *testing.T) {
 				},
 			},
 			want: "UPDATE",
+		},
+		{
+			name: "nested nil falls back to flat",
+			values: &v1alpha1.ValuesSpec{
+				GlobalValues: map[string]interface{}{
+					"request": map[string]interface{}{
+						"operation": nil,
+					},
+					"request.operation": "DELETE",
+				},
+			},
+			want: "DELETE",
+		},
+		{
+			name: "nested non-string returns empty string when flat unset",
+			values: &v1alpha1.ValuesSpec{
+				GlobalValues: map[string]interface{}{
+					"request": map[string]interface{}{
+						"operation": 123,
+					},
+				},
+			},
+			want: "",
 		},
 	}
 	for _, tt := range tests {
