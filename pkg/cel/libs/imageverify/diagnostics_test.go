@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"unicode/utf8"
 
@@ -19,11 +20,11 @@ import (
 
 type diagnosticVerifier struct {
 	err   error
-	calls int
+	calls atomic.Int32
 }
 
 func (v *diagnosticVerifier) VerifyImageSignature(_ context.Context, _ *imagedataloader.ImageData, a *policiesv1beta1.Attestor) error {
-	v.calls++
+	v.calls.Add(1)
 	if a.Name == "valid" {
 		return nil
 	}
@@ -117,7 +118,7 @@ func TestCosignVerificationDiagnosticsCounts(t *testing.T) {
 							require.Contains(t, r.VerificationDiagnostics(), `attestation "proof"`)
 						}
 					}
-					require.Equal(t, 4, verifier.calls)
+					require.Equal(t, int32(4), verifier.calls.Load())
 					verified, attempted := results.Status("ghcr.io/example/app@sha256:b31bfb4d0213f254d361e0079deaaebefa4f82ba7aa76ef82e90b4935ad5b105")
 					require.False(t, verified, "partial verification must not record verified")
 					require.True(t, attempted)
@@ -186,7 +187,7 @@ func TestCosignVerificationDiagnosticsFailureUncached(t *testing.T) {
 		require.Equal(t, int64(0), out.Value())
 		require.Contains(t, r.VerificationDiagnostics(), "context canceled")
 	}
-	require.Equal(t, 2, verifier.calls, "a failed verification must be retried on the next evaluation")
+	require.Equal(t, int32(2), verifier.calls.Load(), "a failed verification must be retried on the next evaluation")
 	verified, attempted := results.Status("ghcr.io/example/app@sha256:b31bfb4d0213f254d361e0079deaaebefa4f82ba7aa76ef82e90b4935ad5b105")
 	require.True(t, attempted)
 	require.False(t, verified)

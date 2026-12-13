@@ -71,6 +71,9 @@ func isTransientVerifyError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, errAttestorPanic) {
+		return true
+	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}

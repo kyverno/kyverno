@@ -19,14 +19,25 @@ func GetImageValidatingMetrics() ImageValidatingMetrics {
 	return metricsConfig.IVPOLMetrics()
 }
 
+type ImageVerifyCacheResult string
+
+const (
+	ImageVerifyCacheHit         ImageVerifyCacheResult = "hit"
+	ImageVerifyCacheNegativeHit ImageVerifyCacheResult = "negative_hit"
+	ImageVerifyCacheMiss        ImageVerifyCacheResult = "miss"
+	ImageVerifyCacheError       ImageVerifyCacheResult = "error"
+)
+
 type ImageValidatingMetrics interface {
 	RecordDuration(ctx context.Context, seconds float64, status, ruleExecutionCause string, policy v1beta1.ImageValidatingPolicyLike, resource *unstructured.Unstructured, operation string)
 	RecordResult(ctx context.Context, status, ruleExecutionCause string, policy v1beta1.ImageValidatingPolicyLike, resource *unstructured.Unstructured, operation string)
+	RecordCacheRequest(ctx context.Context, operation string, result ImageVerifyCacheResult)
 }
 
 type imageValidatingMetrics struct {
-	durationHistogram metric.Float64Histogram
-	resultCounter     metric.Int64Counter
+	durationHistogram   metric.Float64Histogram
+	resultCounter       metric.Int64Counter
+	cacheRequestCounter metric.Int64Counter
 
 	logger logr.Logger
 }
@@ -48,6 +59,14 @@ func (m *imageValidatingMetrics) init(meter metric.Meter) {
 	)
 	if err != nil {
 		m.logger.Error(err, "failed to register metric kyverno_image_validating_policy_results")
+	}
+
+	m.cacheRequestCounter, err = meter.Int64Counter(
+		"kyverno_image_verify_cache_requests",
+		metric.WithDescription("can be used to track image verification cache lookups by operation (signature, attestation) and result (hit, negative_hit, miss, error)."),
+	)
+	if err != nil {
+		m.logger.Error(err, "failed to register metric kyverno_image_verify_cache_requests")
 	}
 }
 
@@ -90,5 +109,15 @@ func (m *imageValidatingMetrics) RecordResult(ctx context.Context, status, ruleE
 		attribute.String("resource_request_operation", strings.ToLower(operation)),
 		attribute.String("execution_cause", ruleExecutionCause),
 		attribute.String("result", status),
+	))
+}
+
+func (m *imageValidatingMetrics) RecordCacheRequest(ctx context.Context, operation string, result ImageVerifyCacheResult) {
+	if m == nil || m.cacheRequestCounter == nil {
+		return
+	}
+	m.cacheRequestCounter.Add(ctx, 1, metric.WithAttributes(
+		attribute.String("operation", operation),
+		attribute.String("result", string(result)),
 	))
 }
