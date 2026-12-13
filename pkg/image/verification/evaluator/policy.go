@@ -326,7 +326,12 @@ func (c *compiledPolicy) EvaluateWithActivation(ctx context.Context, imgCtx imag
 
 	// when we get here, we will be initialized with the global opts from the compiled policy
 	// or from the credentials configured on the policy itself. the latter replaces the first
-	result, err := c.checkDigests(imgList)
+	needDigest := imgList
+	if c.verifyDigest {
+		unchanged := unchangedImages(ctx, attr, data, c.imageExtractors.ForResource(gvr))
+		needDigest = slices.DeleteFunc(slices.Clone(imgList), unchanged.Has)
+	}
+	result, err := c.checkDigests(needDigest)
 	if err != nil {
 		return failed(err)
 	}
@@ -559,15 +564,23 @@ func (c *compiledPolicy) MutateDigestWithActivation(
 		return nil, err
 	}
 
+	previous, err := previousImages(attr, cfg)
+	if err != nil {
+		return nil, err
+	}
+
 	var patches []jsonpatch.JsonPatchOperation
 	var errs []error
-	for _, infos := range imagesByCategory {
-		for _, info := range infos {
+	for category, infos := range imagesByCategory {
+		for key, info := range infos {
 			if info.Digest != "" {
 				// already pinned to a digest, nothing to do
 				continue
 			}
 			image := info.String()
+			if before, ok := previous[category][key]; ok && before.String() == image {
+				continue
+			}
 			if apply, err := matching.MatchImage(ctx, image, c.matchImageReferences...); err != nil {
 				return nil, err
 			} else if !apply {
