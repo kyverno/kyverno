@@ -316,6 +316,10 @@ func TestEvaluateAutogenJSONPatchFailuresReadThePodTemplate(t *testing.T) {
 		name:       "move without from is invalid and does not read the pod template",
 		expression: `[JSONPatch{op: "move", path: "/metadata/labels/moved"}]`,
 		check:      requireRejectedWithoutTemplateCopy,
+	}, {
+		name:       "move with an empty from is invalid and does not read the pod template",
+		expression: `[JSONPatch{op: "move", from: "", path: "/metadata/labels/moved"}]`,
+		check:      requireRejectedWithoutTemplateCopy,
 	}} {
 		for _, workload := range jsonPatchWorkloads {
 			t.Run(workload.controller+"/"+tt.name, func(t *testing.T) {
@@ -350,6 +354,8 @@ func requireRejectedWithoutTemplateCopy(t *testing.T, workload jsonPatchWorkload
 	t.Helper()
 	require.Error(t, res.Error)
 	if res.PatchedResource != nil {
-		assert.NotContains(t, nested(t, res.PatchedResource.Object, append(append([]string{}, workload.template...), "metadata")...), "labels/copied")
+		labels := nested(t, res.PatchedResource.Object, append(append([]string{}, workload.template...), "metadata", "labels")...)
+		assert.NotContains(t, labels, "copied")
+		assert.NotContains(t, labels, "moved")
 	}
 }
