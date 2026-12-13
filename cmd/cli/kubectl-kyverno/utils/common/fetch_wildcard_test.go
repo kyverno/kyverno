@@ -17,6 +17,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apiserver/pkg/admission"
+	"k8s.io/apiserver/pkg/admission/plugin/webhook/predicates/rules"
 	fakediscovery "k8s.io/client-go/discovery/fake"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	clienttesting "k8s.io/client-go/testing"
@@ -391,8 +393,8 @@ func TestGetFromClusterReusesParentListsAcrossSubresources(t *testing.T) {
 				if len(dynClient.Actions()) != 1 {
 					t.Fatalf("expected 1 concurrent dynamic list action, got %d", len(dynClient.Actions()))
 				}
-				if client.listedKinds["Widget"] != 0 {
-					t.Fatalf("expected subresources to reuse concurrently loaded parent list, got %d sequential list calls", client.listedKinds["Widget"])
+				if client.listedKinds["Widget"] != 1 {
+					t.Fatalf("expected one parent list shared by subresources, got %d sequential list calls", client.listedKinds["Widget"])
 				}
 			}
 		})
@@ -430,5 +432,58 @@ func TestGetFromClusterWildcardConcurrentManyKinds(t *testing.T) {
 	}
 	if len(dynClient.Actions()) != totalKinds {
 		t.Fatalf("got %d concurrent dynamic list actions, want %d", len(dynClient.Actions()), totalKinds)
+	}
+}
+
+func TestWildcardSelectionMatchesAdmissionRuntime(t *testing.T) {
+	gv := schema.GroupVersion{Group: "alpha.example.com", Version: "v1"}
+	gvr := gv.WithResource("widgets")
+	lists := []*metav1.APIResourceList{{GroupVersion: gv.String(), APIResources: []metav1.APIResource{
+		{Name: "widgets", Kind: "Widget", Namespaced: true, Verbs: metav1.Verbs{"list"}},
+		{Name: "widgets/status", Kind: "Widget", Namespaced: true, Verbs: metav1.Verbs{"get"}},
+	}}}
+	for _, selector := range []string{"widgets", "widgets/*", "*", "*/*", "*/status"} {
+		t.Run(selector, func(t *testing.T) {
+			rule := admissionregistrationv1.RuleWithOperations{Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create}, Rule: admissionregistrationv1.Rule{APIGroups: []string{gv.Group}, APIVersions: []string{gv.Version}, Resources: []string{selector}}}
+			fetcher, _, _ := newWildcardTestFetcher(t, lists, admissionregistrationv1.NamedRuleWithOperations{RuleWithOperations: rule}, 1)
+			resources, err := fetcher.getFromCluster()
+			if err != nil {
+				t.Fatal(err)
+			}
+			found := map[string]bool{}
+			for _, resource := range resources {
+				found[resource.GetAnnotations()["test.kyverno.io/subresource"]] = true
+			}
+			for _, sub := range []string{"", "status"} {
+				attr := admission.NewAttributesRecord(nil, nil, gv.WithKind("Widget"), "default", "shared", gvr, sub, admission.Create, nil, false, nil)
+				matcher := rules.Matcher{Rule: rule, Attr: attr}
+				if want := matcher.Matches(); found[sub] != want {
+					t.Errorf("subresource %q: selected %v, runtime matcher %v", sub, found[sub], want)
+				}
+			}
+		})
+	}
+}
+
+func TestFailedConcurrentParentListDoesNotSuppressSubresource(t *testing.T) {
+	gv := schema.GroupVersion{Group: "alpha.example.com", Version: "v1"}
+	lists := []*metav1.APIResourceList{{GroupVersion: gv.String(), APIResources: []metav1.APIResource{
+		{Name: "widgets", Kind: "Widget", Namespaced: true, Verbs: metav1.Verbs{"list"}},
+		{Name: "widgets/status", Kind: "Widget", Namespaced: true, Verbs: metav1.Verbs{"get"}},
+	}}}
+	rule := admissionregistrationv1.NamedRuleWithOperations{RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+		Rule: admissionregistrationv1.Rule{APIGroups: []string{gv.Group}, APIVersions: []string{gv.Version}, Resources: []string{"widgets", "widgets/status"}},
+	}}
+	fetcher, client, dyn := newWildcardTestFetcher(t, lists, rule, 2)
+	fetcher.ResourceOptions.ContinueOnError = true
+	dyn.PrependReactor("list", "widgets", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, fmt.Errorf("ordinary list failed")
+	})
+	resources, err := fetcher.getFromCluster()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resources) != 1 || resources[0].GetAnnotations()["test.kyverno.io/subresource"] != "status" || client.requestedSubresources["status"] != 1 {
+		t.Fatalf("expected status after a failed ordinary list; resources %v, GET calls %v", resources, client.requestedSubresources)
 	}
 }

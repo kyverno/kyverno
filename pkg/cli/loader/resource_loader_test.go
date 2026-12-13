@@ -2,6 +2,7 @@ package loader
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -125,7 +126,8 @@ func TestClusterLoader_Tasks(t *testing.T) {
 			client: client,
 		}
 
-		tasks := loader.createLoadingTasks()
+		tasks, err := loader.createLoadingTasks()
+		assert.NoError(t, err)
 		assert.Len(t, tasks, 1)
 		assert.Equal(t, "test", tasks[0].Namespace)
 	})
@@ -297,4 +299,54 @@ func TestClusterLoader_StalledTaskTimeoutWithContinueOnError(t *testing.T) {
 	_, err = cl.LoadResources(ctx)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestClusterLoaderListErrorModes(t *testing.T) {
+	gvk := schema.GroupVersionKind{Group: "alpha.example.com", Version: "v1", Kind: "Widget"}
+	gvr := gvk.GroupVersion().WithResource("widgets")
+	for _, tc := range []struct {
+		name      string
+		continued bool
+		failure   error
+		wantErr   bool
+	}{
+		{"strict", false, errors.New("list denied"), true},
+		{"continue", true, errors.New("list denied"), false},
+		{"cancelled", true, fmt.Errorf("wrapped: %w", context.Canceled), true},
+		{"deadline", true, fmt.Errorf("wrapped: %w", context.DeadlineExceeded), true},
+		{"empty success", false, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{gvr: "WidgetList"})
+			if tc.failure != nil {
+				dyn.PrependReactor("list", "widgets", func(clienttesting.Action) (bool, runtime.Object, error) { return true, nil, tc.failure })
+			}
+			delegate := &fakediscovery.FakeDiscovery{Fake: &clienttesting.Fake{Resources: []*metav1.APIResourceList{{GroupVersion: gvk.GroupVersion().String(), APIResources: []metav1.APIResource{{Name: "widgets", Kind: "Widget", Namespaced: true}}}}}}
+			client := dclient.NewFakeClientWithDisco(dyn, nil, dclient.NewServerResourcesDiscovery(delegate))
+			loader, err := NewClusterLoader(client, ResourceOptions{ResourceTypes: []schema.GroupVersionKind{gvk}, Concurrency: 2, BatchSize: 100, ContinueOnError: tc.continued})
+			require.NoError(t, err)
+			defer loader.Close(nil)
+			result, err := loader.LoadResources(t.Context())
+			if tc.wantErr {
+				require.ErrorIs(t, err, tc.failure)
+				return
+			}
+			require.NoError(t, err)
+			require.Empty(t, result.Resources)
+			if tc.failure != nil {
+				require.Len(t, result.Report.Errors, 1)
+			} else {
+				require.Empty(t, result.Report.Errors)
+			}
+		})
+	}
+}
+
+func TestClusterLoaderMissingMappingReturnsError(t *testing.T) {
+	client, _ := dclient.NewFakeClient(runtime.NewScheme(), nil)
+	loader, err := NewClusterLoader(client, ResourceOptions{ResourceTypes: []schema.GroupVersionKind{{Group: "missing.example.com", Version: "v1", Kind: "Missing"}}, Concurrency: 2, BatchSize: 100})
+	require.NoError(t, err)
+	defer loader.Close(nil)
+	_, err = loader.LoadResources(t.Context())
+	require.Error(t, err)
 }

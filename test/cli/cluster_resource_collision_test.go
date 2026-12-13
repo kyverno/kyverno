@@ -55,7 +55,10 @@ func TestApplyClusterResourceCollisions(t *testing.T) {
 			return
 		case "/api/v1":
 			write(metav1.APIResourceList{
-				GroupVersion: "v1", APIResources: []metav1.APIResource{{Name: "namespaces", Kind: "Namespace", Verbs: []string{"get", "list", "watch"}}},
+				GroupVersion: "v1", APIResources: []metav1.APIResource{
+					{Name: "namespaces", Kind: "Namespace", Verbs: []string{"get", "list", "watch"}},
+					{Name: "configmaps", Kind: "ConfigMap", Namespaced: true, Verbs: []string{"get", "list"}},
+				},
 			})
 			return
 		case "/api/v1/namespaces":
@@ -67,6 +70,9 @@ func TestApplyClusterResourceCollisions(t *testing.T) {
 			write(map[string]any{"apiVersion": "v1", "kind": "NamespaceList", "metadata": map[string]any{"resourceVersion": "1"}, "items": []any{
 				map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "default", "resourceVersion": "1"}},
 			}})
+			return
+		case "/api/v1/namespaces/default/configmaps/params":
+			write(map[string]any{"apiVersion": "v1", "kind": "ConfigMap", "metadata": map[string]any{"name": "params", "namespace": "default"}, "data": map[string]any{"allowed": "yes"}})
 			return
 		case "/api/v1/namespaces/default", "/api/v1/namespaces/other":
 			write(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": filepath.Base(r.URL.Path), "resourceVersion": "1"}})
@@ -192,6 +198,64 @@ func TestApplyClusterResourceCollisions(t *testing.T) {
 			}
 		}
 	}
+
+	t.Run("native-namespace-parameter-scope", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, parameterNamespace string
+			wantError                bool
+		}{
+			{name: "implicit namespace rejected", wantError: true},
+			{name: "explicit namespace accepted", parameterNamespace: "    namespace: default\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				policy := fmt.Sprintf(`apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: validate-namespaces
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [namespaces]
+  validations:
+  - expression: "params.data.allowed == 'yes'"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: validate-namespaces-binding
+spec:
+  policyName: validate-namespaces
+  validationActions: [Deny]
+  paramRef:
+    name: params
+%s    parameterNotFoundAction: Deny
+`, tc.parameterNamespace)
+				path := filepath.Join(t.TempDir(), "policy.yaml")
+				if err := os.WriteFile(path, []byte(policy), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, binary, "apply", path, "--cluster", "--cluster-wide-resources", "--kubeconfig", kubeconfig, "--remove-color") // #nosec G204
+				output, err := cmd.CombinedOutput()
+				if tc.wantError {
+					var exitErr *exec.ExitError
+					if !errors.As(err, &exitErr) || exitErr.ExitCode() == 0 || !strings.Contains(string(output), "can't use namespaced paramRef to match cluster-scoped resources") {
+						t.Fatalf("expected a visible parameter scope error and nonzero exit, got %v\n%s", err, output)
+					}
+				} else if err != nil || !strings.Contains(string(output), "pass: 1, fail: 0") {
+					t.Fatalf("expected successful evaluation with explicit parameter namespace, got %v\n%s", err, output)
+				}
+			})
+		}
+	})
 
 	t.Run("generate-exceptions-subresource-endpoint", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)

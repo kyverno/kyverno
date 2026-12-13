@@ -182,7 +182,7 @@ func TestGetFromClusterPreservesSubresourceEndpoints(t *testing.T) {
 						},
 					},
 					Namespace: "default", Out: io.Discard,
-					ResourceOptions: loader.ResourceOptions{Concurrency: concurrency, BatchSize: 100, Namespace: "default"},
+					ResourceOptions: loader.ResourceOptions{Concurrency: concurrency, BatchSize: 100, Namespace: "default", ContinueOnError: true},
 					Policies: []engineapi.GenericPolicy{engineapi.NewValidatingPolicy(&policiesv1beta1.ValidatingPolicy{
 						Spec: policiesv1beta1.ValidatingPolicySpec{MatchConstraints: constraints},
 					})},
@@ -322,18 +322,91 @@ func TestListResourcesPropagatesRequestTimeouts(t *testing.T) {
 					},
 				},
 			}
-			for _, requestErr := range []error{fmt.Errorf("request timed out: %w", context.DeadlineExceeded), errors.New("API request failed")} {
-				fetcher := &ResourceFetcher{Client: subresourceLoadingClient{
+			for _, requestErr := range []error{fmt.Errorf("request timed out: %w", context.DeadlineExceeded), fmt.Errorf("request canceled: %w", context.Canceled), errors.New("API request failed")} {
+				fetcher := &ResourceFetcher{ResourceOptions: loader.ResourceOptions{ContinueOnError: true}, Client: subresourceLoadingClient{
 					failListKind: tc.failList, failGetName: tc.failGet, requestError: requestErr,
 				}}
 				result, err := fetcher.listResources(t.Context(), info)
-				if errors.Is(requestErr, context.DeadlineExceeded) {
+				if errors.Is(requestErr, context.DeadlineExceeded) || errors.Is(requestErr, context.Canceled) {
 					if !errors.Is(err, requestErr) || len(result) != 0 {
-						t.Fatalf("expected deadline error with no partial results, got %v, %v", err, result)
+						t.Fatalf("expected context error with no partial results, got %v, %v", err, result)
 					}
 				} else if err != nil || len(result) != 1 {
 					t.Fatalf("expected one surviving endpoint, got %v, %v", err, result)
 				}
+			}
+		})
+	}
+}
+
+type typedSubresourceClient struct {
+	groupCollisionClient
+	apiVersion string
+	kind       string
+}
+
+func (c typedSubresourceClient) GetResource(ctx context.Context, apiVersion, kind, namespace, name string, subresources ...string) (*unstructured.Unstructured, error) {
+	resource, err := c.groupCollisionClient.GetResource(ctx, apiVersion, kind, namespace, name, subresources...)
+	if err == nil {
+		resource.SetAPIVersion(c.apiVersion)
+		resource.SetKind(c.kind)
+	}
+	return resource, err
+}
+
+func TestSubresourceResponseTypeAndEndpoint(t *testing.T) {
+	gv := schema.GroupVersion{Group: "alpha.example.com", Version: "v1"}
+	fallback := gv.WithKind("Widget")
+	parent := gv.WithResource("widgets")
+	info := &resourceTypeInfo{subresourceMap: map[subresourceKey]v1alpha1.Subresource{
+		{GroupVersionKind: fallback, parent: parent, name: "status"}: {
+			ParentResource: metav1.APIResource{Group: gv.Group, Version: gv.Version, Kind: "Widget", Name: "widgets"},
+			Subresource:    metav1.APIResource{Name: "widgets/status", Kind: "Widget"},
+		},
+	}}
+	for _, tc := range []struct{ name, apiVersion, kind, wantAPIVersion, wantKind string }{
+		{"missing", "", "", "alpha.example.com/v1", "Widget"},
+		{"core", "v1", "ConfigMap", "v1", "ConfigMap"},
+		{"different group", "autoscaling/v1", "Scale", "autoscaling/v1", "Scale"},
+		{"missing kind", "v1", "", "v1", "Widget"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requests := map[*unstructured.Unstructured]ResourceRequestInfo{}
+			fetcher := &ResourceFetcher{Namespace: "default", Client: typedSubresourceClient{apiVersion: tc.apiVersion, kind: tc.kind}, RequestInfo: requests}
+			resources, err := fetcher.listResources(t.Context(), info)
+			if err != nil || len(resources) != 1 {
+				t.Fatalf("resources: %v, error: %v", resources, err)
+			}
+			for _, resource := range resources {
+				if resource.GetAPIVersion() != tc.wantAPIVersion || resource.GetKind() != tc.wantKind {
+					t.Errorf("got %s %s", resource.GetAPIVersion(), resource.GetKind())
+				}
+				if request := requests[resource]; request.ParentResource != parent || request.Subresource != "status" {
+					t.Errorf("unexpected endpoint: %+v", request)
+				}
+			}
+		})
+	}
+}
+
+func TestSequentialLoadErrorsRespectContinueOnError(t *testing.T) {
+	gvk := schema.GroupVersionKind{Group: "alpha.example.com", Version: "v1", Kind: "Widget"}
+	info := &resourceTypeInfo{gvkMap: map[schema.GroupVersionKind]bool{gvk: true}}
+	for _, continued := range []bool{false, true} {
+		t.Run(fmt.Sprintf("continue=%t", continued), func(t *testing.T) {
+			var warnings strings.Builder
+			fetcher := ResourceFetcher{
+				Client:          subresourceLoadingClient{failListKind: "Widget"},
+				ResourceOptions: loader.ResourceOptions{ContinueOnError: continued},
+				WarningOut:      &warnings,
+			}
+			resources, err := fetcher.listResources(t.Context(), info)
+			if continued {
+				if err != nil || len(resources) != 0 || !strings.Contains(warnings.String(), "incomplete") {
+					t.Fatalf("expected warning and empty partial result, got %v, %v, %q", resources, err, warnings.String())
+				}
+			} else if err == nil {
+				t.Fatal("strict loading must return the list error")
 			}
 		})
 	}

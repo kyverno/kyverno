@@ -124,6 +124,10 @@ func (groupCollisionClient) GetResource(
 			},
 		},
 	}
+	if strings.Join(subresources, "/") == "scale" {
+		resource.SetAPIVersion("autoscaling/v1")
+		resource.SetKind("Scale")
+	}
 	resource.SetAnnotations(map[string]string{
 		"test.kyverno.io/subresource": strings.Join(subresources, "/"),
 		"test.kyverno.io/parent-kind": kind,

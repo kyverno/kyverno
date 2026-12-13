@@ -397,3 +397,32 @@ func TestWorkerPool_BlockedSubmitUnblocksOnCancelAndClose(t *testing.T) {
 		}
 	})
 }
+
+func TestWorkerPreservesAndFillsListItemTypeMetadata(t *testing.T) {
+	for _, gvk := range []schema.GroupVersionKind{{Group: "alpha.example.com", Version: "v1", Kind: "Widget"}, {Group: "beta.example.com", Version: "v1", Kind: "Widget"}} {
+		t.Run(gvk.Group, func(t *testing.T) {
+			client := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{gvk.GroupVersion().WithResource("widgets"): "WidgetList"})
+			page := 0
+			client.PrependReactor("list", "widgets", func(action kubeTesting.Action) (bool, runtime.Object, error) {
+				page++
+				if page == 1 {
+					list := &unstructured.UnstructuredList{Items: []unstructured.Unstructured{{Object: map[string]interface{}{"metadata": map[string]interface{}{"name": "missing"}}}}}
+					list.SetContinue("next")
+					return true, list, nil
+				}
+				return true, &unstructured.UnstructuredList{Items: []unstructured.Unstructured{{Object: map[string]interface{}{"apiVersion": "v1", "kind": "ConfigMap", "metadata": map[string]interface{}{"name": "core"}}}}}, nil
+			})
+			pool := &WorkerPool{}
+			result := pool.processTask(context.Background(), LoadTask{GVK: gvk, Client: client.Resource(gvk.GroupVersion().WithResource("widgets"))})
+			if result.Error != nil || len(result.Resources) != 2 {
+				t.Fatalf("unexpected result: %+v", result)
+			}
+			if got := result.Resources[0].GroupVersionKind(); got != gvk {
+				t.Errorf("missing metadata: got %v, want %v", got, gvk)
+			}
+			if got := result.Resources[1].GroupVersionKind(); got != (schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}) {
+				t.Errorf("explicit metadata changed: %v", got)
+			}
+		})
+	}
+}

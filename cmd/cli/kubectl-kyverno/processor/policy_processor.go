@@ -209,8 +209,7 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 				}
 				mutateResponse, err := admissionpolicy.Mutate(data, resource, originalResource, gvr, p.NamespaceSelectorMap, p.Client, &user, !p.Cluster, false, subresource, nativeOperation)
 				if err != nil {
-					log.Log.Error(err, "failed to apply MAP", "policy", mapPolicy.Name)
-					continue
+					return nil, fmt.Errorf("failed to apply MAP %s: %w", mapPolicy.Name, err)
 				}
 				if mutateResponse.IsEmpty() {
 					continue
@@ -497,7 +496,10 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 			for _, param := range p.ParameterResources {
 				policyData.AddParam(param)
 			}
-			validateResponse, _ := admissionpolicy.Validate(policyData, resource, originalResource, gvr, p.NamespaceSelectorMap, p.Client, &user, !p.Cluster, subresource, nativeOperation)
+			validateResponse, err := admissionpolicy.Validate(policyData, resource, originalResource, gvr, p.NamespaceSelectorMap, p.Client, &user, !p.Cluster, subresource, nativeOperation)
+			if err != nil {
+				return nil, fmt.Errorf("failed to apply VAP %s: %w", policy.Name, err)
+			}
 			validateResponse = validateResponse.WithRequestEndpoint(gvr, subresource)
 			vapResponses = append(vapResponses, validateResponse)
 			p.Rc.addValidatingAdmissionResponse(validateResponse)

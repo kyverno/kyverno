@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -122,7 +123,6 @@ func (rf *ResourceFetcher) getFromCluster() ([]*unstructured.Unstructured, error
 		return nil, err
 	}
 	resourceMap := make(map[string]*unstructured.Unstructured)
-	var preloadedParents map[schema.GroupVersionKind][]unstructured.Unstructured
 	// Load ordinary resources concurrently even when subresources also match.
 	// The concurrent loader accepts GVKs only and cannot address subresource endpoints.
 	if rf.ResourceOptions.Concurrency > 1 && len(info.gvkMap) > 0 {
@@ -139,21 +139,10 @@ func (rf *ResourceFetcher) getFromCluster() ([]*unstructured.Unstructured, error
 		if err != nil {
 			return nil, err
 		}
-		if len(info.subresourceMap) > 0 {
-			preloadedParents = make(map[schema.GroupVersionKind][]unstructured.Unstructured, len(info.gvkMap))
-			for gvk := range info.gvkMap {
-				preloadedParents[gvk] = []unstructured.Unstructured{}
-			}
-		}
 		for _, resource := range resourceList {
 			gvk := resource.GroupVersionKind()
 			key := fmt.Sprintf("%s::%s::%s", gvk, resource.GetNamespace(), resource.GetName())
 			copied := resource.DeepCopy()
-			if preloadedParents != nil {
-				if _, exists := resourceMap[key]; !exists {
-					preloadedParents[gvk] = append(preloadedParents[gvk], *copied)
-				}
-			}
 			resourceMap[key] = copied
 		}
 		// Only subresources remain for the sequential loader. Keep their endpoint
@@ -163,7 +152,7 @@ func (rf *ResourceFetcher) getFromCluster() ([]*unstructured.Unstructured, error
 	if len(info.gvkMap) > 0 || len(info.subresourceMap) > 0 {
 		start := time.Now()
 		log.Log.V(3).Info("Loading resources sequentially...")
-		sequentialResources, err := rf.listResourcesWithPreloaded(context.Background(), info, preloadedParents)
+		sequentialResources, err := rf.listResources(context.Background(), info)
 		if err != nil {
 			return nil, err
 		}
@@ -570,19 +559,8 @@ func (rf *ResourceFetcher) listResources(
 	ctx context.Context,
 	info *resourceTypeInfo,
 ) (map[string]*unstructured.Unstructured, error) {
-	return rf.listResourcesWithPreloaded(ctx, info, nil)
-}
-
-func (rf *ResourceFetcher) listResourcesWithPreloaded(
-	ctx context.Context,
-	info *resourceTypeInfo,
-	preloadedParents map[schema.GroupVersionKind][]unstructured.Unstructured,
-) (map[string]*unstructured.Unstructured, error) {
 	result := make(map[string]*unstructured.Unstructured)
-	parentLists := make(map[schema.GroupVersionKind][]unstructured.Unstructured, len(info.gvkMap)+len(preloadedParents))
-	for gvk, items := range preloadedParents {
-		parentLists[gvk] = items
-	}
+	parentLists := make(map[schema.GroupVersionKind][]unstructured.Unstructured, len(info.gvkMap))
 
 	// list standard resources
 	for gvk := range info.gvkMap {
@@ -599,16 +577,23 @@ func (rf *ResourceFetcher) listResourcesWithPreloaded(
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			if errors.Is(err, context.DeadlineExceeded) {
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 				return nil, err
 			}
-			log.Log.V(3).Info("failed to list resource", "gvk", gvk, "error", err)
+			if err := rf.handleLoadError(fmt.Errorf("list %s: %w", gvk, err)); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		parentLists[gvk] = resourceList.Items
 		for _, resource := range resourceList.Items {
 			key := fmt.Sprintf("%s::%s::%s", gvk.String(), resource.GetNamespace(), resource.GetName())
-			resource.SetGroupVersionKind(gvk)
+			if resource.GetAPIVersion() == "" {
+				resource.SetAPIVersion(gvk.GroupVersion().String())
+			}
+			if resource.GetKind() == "" {
+				resource.SetKind(gvk.Kind)
+			}
 			result[key] = resource.DeepCopy()
 		}
 	}
@@ -636,10 +621,12 @@ func (rf *ResourceFetcher) listResourcesWithPreloaded(
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
-				if errors.Is(err, context.DeadlineExceeded) {
+				if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 					return nil, err
 				}
-				log.Log.V(3).Info("failed to list parent resource", "gv", parentGV, "kind", subresource.ParentResource.Kind, "error", err)
+				if err := rf.handleLoadError(fmt.Errorf("list parent %s: %w", parentGVK, err)); err != nil {
+					return nil, err
+				}
 				continue
 			}
 			parents = resourceList.Items
@@ -662,15 +649,22 @@ func (rf *ResourceFetcher) listResourcesWithPreloaded(
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
-				if errors.Is(err, context.DeadlineExceeded) {
+				if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 					return nil, err
 				}
-				log.Log.V(3).Info("failed to get subresource", "parent", parent.GetName(), "subresource", subresourceName, "error", err)
+				if err := rf.handleLoadError(fmt.Errorf("get %s/%s: %w", parent.GetName(), subresourceName, err)); err != nil {
+					return nil, err
+				}
 				continue
 			}
 
 			resourceKey := fmt.Sprintf("%s::%s::%s::%s::%s", subGVK.String(), key.parent.String(), subresourceName, resource.GetNamespace(), resource.GetName())
-			resource.SetGroupVersionKind(subGVK)
+			if resource.GetAPIVersion() == "" {
+				resource.SetAPIVersion(subGVK.GroupVersion().String())
+			}
+			if resource.GetKind() == "" {
+				resource.SetKind(subGVK.Kind)
+			}
 			loaded := resource.DeepCopy()
 			result[resourceKey] = loaded
 			if rf.RequestInfo != nil {
@@ -683,6 +677,18 @@ func (rf *ResourceFetcher) listResourcesWithPreloaded(
 		}
 	}
 	return result, ctx.Err()
+}
+
+func (rf *ResourceFetcher) handleLoadError(err error) error {
+	if !rf.ResourceOptions.ContinueOnError {
+		return err
+	}
+	out := rf.WarningOut
+	if out == nil {
+		out = os.Stderr
+	}
+	fmt.Fprintf(out, "Warning: cluster scan is incomplete: %v\n", err)
+	return nil
 }
 
 // GetResourcesWithTest with gets matched resources by the given policies

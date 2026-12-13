@@ -1,7 +1,11 @@
 package common
 
 import (
+	"context"
+
 	"testing"
+
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/apis/v1alpha1"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
@@ -19,6 +23,18 @@ type discoveryGroupCollisionClient struct {
 // Discovery exposes the real resource discovery implementation over fake API responses.
 func (c discoveryGroupCollisionClient) Discovery() dclient.IDiscovery {
 	return c.discovery
+}
+
+// discoveryFallbackClient omits response type metadata to exercise discovery fallback.
+type discoveryFallbackClient struct{ discoveryGroupCollisionClient }
+
+func (c discoveryFallbackClient) GetResource(ctx context.Context, apiVersion, kind, namespace, name string, subresources ...string) (*unstructured.Unstructured, error) {
+	resource, err := c.groupCollisionClient.GetResource(ctx, apiVersion, kind, namespace, name, subresources...)
+	if err == nil {
+		resource.SetAPIVersion("")
+		resource.SetKind("")
+	}
+	return resource, err
 }
 
 // TestDiscoveredSubresourcesPreserveGroupVersion covers inherited and explicit identities from discovery through loading.
@@ -93,9 +109,9 @@ func TestDiscoveredSubresourcesPreserveGroupVersion(t *testing.T) {
 						}},
 					},
 				}
-				fetcher.Client = discoveryGroupCollisionClient{
+				fetcher.Client = discoveryFallbackClient{discoveryGroupCollisionClient{
 					discovery: dclient.NewServerResourcesDiscovery(delegate),
-				}
+				}}
 				fetcher.addToresourceTypeInfo(parentGV.String()+"/Widget/status", info)
 			}
 

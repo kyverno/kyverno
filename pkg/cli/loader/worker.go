@@ -119,6 +119,12 @@ func (wp *WorkerPool) processTask(ctx context.Context, task LoadTask) LoadTaskRe
 		}
 
 		for i := range list.Items {
+			if list.Items[i].GetAPIVersion() == "" {
+				list.Items[i].SetAPIVersion(task.GVK.GroupVersion().String())
+			}
+			if list.Items[i].GetKind() == "" {
+				list.Items[i].SetKind(task.GVK.Kind)
+			}
 			allResources = append(allResources, &list.Items[i])
 		}
 

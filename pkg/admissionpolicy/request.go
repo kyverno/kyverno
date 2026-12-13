@@ -25,7 +25,7 @@ func newAdmissionAttributes(resource unstructured.Unstructured, oldResource *uns
 		object = resource.DeepCopyObject()
 	}
 	attrNamespace := metaSrc.GetNamespace()
-	if metaGVK := metaSrc.GroupVersionKind(); metaGVK.Kind == "Namespace" && metaGVK.Version == "v1" && metaGVK.Group == "" {
+	if metaGVK := metaSrc.GroupVersionKind(); metaGVK.Kind == "Namespace" && metaGVK.Version == "v1" && metaGVK.Group == "" && (operation != admission.Create || subresource != "") {
 		attrNamespace = metaSrc.GetName()
 	}
 	return admission.NewAttributesRecord(object, oldObject, metaSrc.GroupVersionKind(), attrNamespace, metaSrc.GetName(), gvr, subresource, operation, nil, false, ResolveUser(user))

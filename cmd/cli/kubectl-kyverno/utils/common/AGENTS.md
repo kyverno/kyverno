@@ -18,7 +18,7 @@ nonmatches. Keep scanning the served endpoints in the same policy.
 Each sequential list and get request has its own five-minute timeout. Release each
 request context immediately; there is no shared total deadline for a large scan.
 Propagate cancellation and deadline failures.
-Individual API errors still skip the failed endpoint and retain successful results.
+Individual API errors abort in strict mode; with `--continue-on-error` they emit a warning and skip the failed endpoint. Successful parent LISTs are cached across subresources, while concurrent ordinary results are not reused because they do not carry per-endpoint success status.
 
 ## Identity rules
 
