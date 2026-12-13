@@ -1,6 +1,8 @@
 package cosign
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"io"
@@ -165,4 +167,32 @@ func Test_V3Bundle_BundleLayerTruncated_ReportsFetchError(t *testing.T) {
 
 	reg.TruncateBlobs.Store(false)
 	require.NoError(t, v.VerifyImageSignature(context.TODO(), img, attestor), "the image verifies once the full body is served")
+}
+
+// Test_TruncatedGzipBundle_IsNotAFetchError publishes, in full and with its
+// correct digest, a valid gzip bundle whose eight-byte trailer was cut off. The
+// decoder reports io.ErrUnexpectedEOF for it as it does for a download cut
+// short, but every byte was served, so the failure must stay deterministic and
+// not be reported as a fetch error.
+func Test_TruncatedGzipBundle_IsNotAFetchError(t *testing.T) {
+	reg := imagetest.NewRegistry(t)
+	subject := pushSubject(t, reg.Repo, "subject")
+	img := fetchTestImage(t, reg.Repo.Tag("subject").String())
+
+	bundleJSON, pubPEM := signV3Bundle(t, subject.Digest.Hex, "https://example.com/predicate")
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	_, err := gw.Write(bundleJSON)
+	require.NoError(t, err)
+	require.NoError(t, gw.Close())
+	truncated := buf.Bytes()[:buf.Len()-8]
+	pushReferrer(t, reg.Repo, subject, truncated, testBundleMediaType, testBundleMediaType)
+
+	v := NewVerifier(nil, logr.Discard())
+	attestor := &v1beta1.Attestor{Name: "test", Cosign: keyAttestorFor(pubPEM)}
+
+	err = v.VerifyImageSignature(context.TODO(), img, attestor)
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "could not be read")
+	assert.False(t, errors.Is(err, io.ErrUnexpectedEOF), "a decoder EOF on a complete body is not a fetch error, got: %v", err)
 }

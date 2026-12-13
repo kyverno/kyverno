@@ -242,7 +242,7 @@ func (v *Verifier) loadBundles(ref name.Reference, registryClientOpts []ociremot
 		if len(layers) != 1 {
 			continue
 		}
-		bundle, err := parseBundleLayer(layers[0])
+		bundle, err := parseBundleLayer(downloadTrackingLayer{layers[0]})
 		if err != nil {
 			// A referrer refused for size carries the bundle media type, so it was
 			// meant to be a bundle: say so at a level the operator actually sees,
@@ -267,16 +267,48 @@ func (v *Verifier) loadBundles(ref name.Reference, registryClientOpts []ociremot
 // isLayerFetchError reports whether reading a bundle layer failed because the
 // download failed (a registry or network error, or a body cut short), as
 // opposed to a layer that was downloaded but is malformed, which no retry fixes.
+// A body cut short and a complete but truncated gzip stream both surface as
+// io.ErrUnexpectedEOF, so the download itself is told apart by errLayerDownload,
+// which downloadTrackingLayer adds to every error the download returns.
 func isLayerFetchError(err error) bool {
 	var transportErr *transport.Error
 	var netErr net.Error
 	var urlErr *url.Error
-	return stderrors.As(err, &transportErr) ||
+	return stderrors.Is(err, errLayerDownload) ||
+		stderrors.As(err, &transportErr) ||
 		stderrors.As(err, &netErr) ||
 		stderrors.As(err, &urlErr) ||
-		stderrors.Is(err, io.ErrUnexpectedEOF) ||
 		stderrors.Is(err, context.Canceled) ||
 		stderrors.Is(err, context.DeadlineExceeded)
+}
+
+// errLayerDownload marks an error returned while downloading a layer, as
+// opposed to one the decompressor raised on content it had in full.
+var errLayerDownload = stderrors.New("layer download failed")
+
+// downloadTrackingLayer marks every error from fetching or reading the layer's
+// compressed body with errLayerDownload. A clean end of the body (io.EOF) is
+// left alone, so a decoder that then runs out of input still reports plain
+// io.ErrUnexpectedEOF, while a body cut short keeps the marker through the
+// decoder, which passes non-EOF read errors through.
+type downloadTrackingLayer struct{ v1.Layer }
+
+func (l downloadTrackingLayer) Compressed() (io.ReadCloser, error) {
+	rc, err := l.Layer.Compressed()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errLayerDownload, err)
+	}
+	return downloadTrackingReader{rc}, nil
+}
+
+type downloadTrackingReader struct{ io.ReadCloser }
+
+func (r downloadTrackingReader) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	if err != nil && err != io.EOF { //nolint:errorlint // io.EOF is returned unwrapped by contract
+		err = fmt.Errorf("%w: %w", errLayerDownload, err)
+	}
+	return n, err
 }
 
 // parseBundleLayer applies cosign ociremote.Bundle's acceptance predicate to a
