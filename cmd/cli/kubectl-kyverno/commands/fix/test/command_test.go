@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -128,4 +129,131 @@ results:
 		assert.Contains(t, output, "Done.")
 		assert.NotContains(t, output, "\x1b[")
 	})
+}
+
+func TestCommand_SaveWithLoadError(t *testing.T) {
+	const (
+		// uses the deprecated name field, so it needs to be fixed
+		fixable = `apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+name: fixable
+policies:
+- policy.yaml
+resources:
+- resource.yaml
+`
+		// has an unknown field, so it fails to load
+		broken = `apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: broken
+typoField: oops
+`
+		valid = `apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: valid
+policies:
+- policy.yaml
+resources:
+- resource.yaml
+`
+	)
+	tests := []struct {
+		name      string
+		content   string
+		args      []string
+		wantSaved bool
+	}{{
+		name:    "broken document between two others",
+		content: fixable + "---\n" + broken + "---\n" + valid,
+		args:    []string{"--save"},
+	}, {
+		name:    "only a broken document with force",
+		content: broken,
+		args:    []string{"--save", "--force"},
+	}, {
+		name:    "only a broken document without force",
+		content: broken,
+		args:    []string{"--save"},
+	}, {
+		name:      "all documents load",
+		content:   fixable + "---\n" + valid,
+		args:      []string{"--save"},
+		wantSaved: true,
+	}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "kyverno-test.yaml")
+			assert.NoError(t, os.WriteFile(path, []byte(tt.content), 0o600))
+
+			cmd := Command()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&out)
+			cmd.SetArgs(append([]string{dir, "--remove-color"}, tt.args...))
+			assert.NoError(t, cmd.Execute())
+
+			got, err := os.ReadFile(path)
+			assert.NoError(t, err)
+			if tt.wantSaved {
+				assert.Contains(t, string(got), "name: fixable")
+				assert.Contains(t, string(got), "name: valid")
+				assert.NotEqual(t, tt.content, string(got))
+				assert.NotContains(t, out.String(), "not saved")
+			} else {
+				assert.Equal(t, tt.content, string(got))
+				assert.Contains(t, out.String(), "not saved")
+				assert.NotContains(t, out.String(), "Saving test file")
+			}
+		})
+	}
+}
+
+func TestCommand_SaveWithLoadErrorInOtherFile(t *testing.T) {
+	const (
+		broken = `apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: broken
+typoField: oops
+`
+		fixable = `apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+name: fixable
+policies:
+- policy.yaml
+resources:
+- resource.yaml
+`
+		fixed = `apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: fixable
+policies:
+- policy.yaml
+resources:
+- resource.yaml
+`
+	)
+	brokenDir, fixableDir := t.TempDir(), t.TempDir()
+	brokenPath := filepath.Join(brokenDir, "kyverno-test.yaml")
+	fixablePath := filepath.Join(fixableDir, "kyverno-test.yaml")
+	assert.NoError(t, os.WriteFile(brokenPath, []byte(broken), 0o600))
+	assert.NoError(t, os.WriteFile(fixablePath, []byte(fixable), 0o600))
+
+	cmd := Command()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{brokenDir, fixableDir, "--save", "--remove-color"})
+	assert.NoError(t, cmd.Execute())
+
+	got, err := os.ReadFile(brokenPath)
+	assert.NoError(t, err)
+	assert.Equal(t, broken, string(got))
+	got, err = os.ReadFile(fixablePath)
+	assert.NoError(t, err)
+	assert.Equal(t, fixed, string(got))
 }
