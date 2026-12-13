@@ -5,9 +5,28 @@ import (
 
 	"github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/admissionregistration/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+func TestValidateRejectsDuplicateKeysInGenerationTemplate(t *testing.T) {
+	policy := &v1beta1.GeneratingPolicy{
+		Spec: v1beta1.GeneratingPolicySpec{
+			MatchConstraints: &v1.MatchResources{
+				ResourceRules: []v1.NamedRuleWithOperations{{RuleWithOperations: v1.RuleWithOperations{Rule: v1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}}}}},
+			},
+			Generation: []v1beta1.Generation{{Template: &v1beta1.GenerationTemplate{
+				Interpolate: v1beta1.InterpolationModeCEL,
+				Value:       "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: first\n  name: (( 'second' ))\n",
+			}}},
+		},
+	}
+	_, err := Validate(policy)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "spec.generate[0].template.value")
+	assert.Contains(t, err.Error(), `mapping key "name" already defined`)
+}
 
 func TestValidate(t *testing.T) {
 	tests := []struct {
