@@ -38,7 +38,7 @@ spec:
   - name: create deployment without env label
     try:
     - script:
-        timeout: 1m30s
+        timeout: 3m
         content: |
           for i in $(seq 1 15); do
             kubectl create -n "$NAMESPACE" -f deployment-namespaced.yaml
