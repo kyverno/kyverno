@@ -158,3 +158,16 @@ func BuildProjectionWarning(paths []string) DeprecationWarning {
 		),
 	}
 }
+
+// BuildJMESPathFunctionWarning returns a field-level deprecation warning when a
+// JMESPath expression uses a deprecated function (such as sha1 or md5).
+func BuildJMESPathFunctionWarning(field, fn, replacement string) DeprecationWarning {
+	return DeprecationWarning{
+		Field:       field,
+		Replacement: replacement,
+		Message: fmt.Sprintf(
+			"%s uses deprecated JMESPath function %s(), which will be removed in a future release; use %s() instead",
+			field, fn, replacement,
+		),
+	}
+}
