@@ -43,12 +43,31 @@ func discoverResources(logger logr.Logger, discoveryClient discovery.DiscoveryIn
 }
 
 func HasResourcePermissions(logger logr.Logger, resource schema.GroupVersionResource, s checker.AuthChecker) bool {
-	can, err := checker.Check(context.TODO(), s, resource.Group, resource.Version, resource.Resource, "", "", "watch", "list", "delete")
+	can, _, err := checkResourcePermissions(context.TODO(), resource, s)
 	if err != nil {
 		logger.Error(err, "failed to check permissions")
 		return false
 	}
 	return can
+}
+
+func checkResourcePermissions(ctx context.Context, resource schema.GroupVersionResource, s checker.AuthChecker) (allowed, cacheable bool, err error) {
+	cacheable = true
+	for _, verb := range []string{"watch", "list", "delete"} {
+		result, err := s.Check(ctx, resource.Group, resource.Version, resource.Resource, "", "", "", verb)
+		if err != nil {
+			return false, false, err
+		}
+		// An incomplete evaluation can still yield a decision for this request.
+		// Retry it next reconciliation instead of retaining it for the full TTL.
+		if result.EvaluationError != "" {
+			cacheable = false
+		}
+		if !result.Allowed {
+			return false, cacheable, nil
+		}
+	}
+	return true, cacheable, nil
 }
 
 func parseDeletionTime(metaObj metav1.Object, deletionTime *time.Time, ttlValue string) error {
