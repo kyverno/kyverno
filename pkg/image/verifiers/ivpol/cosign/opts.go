@@ -141,7 +141,7 @@ func checkOptions(ctx context.Context, att *v1beta1.Cosign, baseROpts []remote.O
 			// Fulcio roots) in a single mutex acquisition, so no concurrent
 			// goroutine can reinitialize the singleton with a different mirror
 			// between the init step and the reads.
-			trust, err = initTUFAndFetch(ctx, att.TUF)
+			trust, err = initTUFAndFetchWithCTLog(ctx, att.TUF, att.CTLog)
 			if err != nil {
 				return nil, err
 			}
@@ -368,6 +368,15 @@ func canonicalExtensionOID(key string) (string, bool) {
 // support TAP-15 succinct_roles (hash-bin delegations), and falls back
 // to trusted_root.json when individual TUF targets are missing.
 func initTUFAndFetch(ctx context.Context, t *v1beta1.TUF) (*sigstoreTrustMaterial, error) {
+	return initTUFAndFetchWithCTLog(ctx, t, nil)
+}
+
+// initTUFAndFetchWithCTLog behaves like initTUFAndFetch while skipping Rekor
+// and CTLog key resolution when ctlog explicitly ignores those logs.
+func initTUFAndFetchWithCTLog(ctx context.Context, t *v1beta1.TUF, ctlog *v1beta1.CTLog) (*sigstoreTrustMaterial, error) {
+	ignoreTlog := ctlog != nil && ctlog.InsecureIgnoreTlog
+	ignoreSCT := ctlog != nil && ctlog.InsecureIgnoreSCT
+
 	// Step 1: read optional root bytes — pure I/O, no TUF lock needed.
 	var rootBytes []byte
 	mirror := tuf.DefaultRemoteRoot
@@ -408,23 +417,28 @@ func initTUFAndFetch(ctx context.Context, t *v1beta1.TUF) (*sigstoreTrustMateria
 		}
 		m.trustedRoot = tr
 
-		// Fetch Rekor public keys — may fail for private TUF mirrors
-		// that don't serve individual targets; fall back to trusted root.
-		var err error
-		m.rekorPubKeys, err = getRekorPubsFn(ctx)
-		if err != nil {
-			m.rekorPubKeys, err = rekorPubsFromTrustedRoot(m.trustedRoot)
+		if !ignoreTlog {
+			// Fetch Rekor public keys — may fail for private TUF mirrors
+			// that don't serve individual targets; fall back to trusted root.
+			var err error
+			m.rekorPubKeys, err = getRekorPubsFn(ctx)
 			if err != nil {
-				return fmt.Errorf("getting Rekor public keys: %w", err)
+				m.rekorPubKeys, err = rekorPubsFromTrustedRoot(m.trustedRoot)
+				if err != nil {
+					return fmt.Errorf("getting Rekor public keys: %w", err)
+				}
 			}
 		}
 
-		// Fetch CTLog public keys — same caveat as Rekor.
-		m.ctlogPubKeys, err = getCTLogPubsFn(ctx)
-		if err != nil {
-			m.ctlogPubKeys, err = ctLogPubsFromTrustedRoot(m.trustedRoot)
+		if !ignoreSCT {
+			// Fetch CTLog public keys — same caveat as Rekor.
+			var err error
+			m.ctlogPubKeys, err = getCTLogPubsFn(ctx)
 			if err != nil {
-				return fmt.Errorf("getting CTLog public keys: %w", err)
+				m.ctlogPubKeys, err = ctLogPubsFromTrustedRoot(m.trustedRoot)
+				if err != nil {
+					return fmt.Errorf("getting CTLog public keys: %w", err)
+				}
 			}
 		}
 
