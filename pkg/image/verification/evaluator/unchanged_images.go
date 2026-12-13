@@ -1,13 +1,13 @@
 package evaluator
 
 import (
-	"context"
-	"maps"
+	"strconv"
+	"strings"
 
-	engine "github.com/kyverno/kyverno/pkg/cel/compiler"
 	"github.com/kyverno/kyverno/pkg/config"
 	apiutils "github.com/kyverno/kyverno/pkg/utils/api"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apiserver/pkg/admission"
 )
@@ -17,41 +17,70 @@ import (
 // request never asked for. Such images are neither pinned nor required to have a digest. They are
 // still verified like any other.
 
-// previousImages returns the standard image fields of the object an UPDATE replaces, keyed by
-// category and container name like those of the new object. It is nil for other operations.
-func previousImages(attr admission.Attributes, cfg config.Configuration) (map[string]map[string]apiutils.ImageInfo, error) {
-	if attr == nil || attr.GetOperation() != admission.Update {
-		return nil, nil
-	}
-	old, ok := attr.GetOldObject().(*unstructured.Unstructured)
-	if !ok || old == nil || len(old.Object) == 0 {
-		return nil, nil
-	}
-	return apiutils.ExtractImagesFromResource(*old, cfg)
+// imageField is one of the well-known image fields of an object.
+type imageField struct {
+	pointer string
+	image   string
 }
 
-// unchangedImages returns the images that extractors read from the object an UPDATE replaces. It
-// is empty for other operations, and when they cannot be read from that object, so that every
-// image then needs a digest.
-func unchangedImages(ctx context.Context, attr admission.Attributes, data map[string]any, extractors map[string]engine.ImageExtractor) sets.Set[string] {
-	unchanged := sets.New[string]()
-	if attr == nil || attr.GetOperation() != admission.Update || data[engine.OldObjectKey] == nil {
-		return unchanged
+// imageFields returns the well-known image fields of object, keyed by category and the name of the
+// container or volume, which unlike a list index survives reordering.
+func imageFields(object runtime.Object) map[string]imageField {
+	u, ok := object.(*unstructured.Unstructured)
+	if !ok || u == nil || len(u.Object) == 0 {
+		return nil
 	}
-	before := maps.Clone(data)
-	before[engine.ObjectKey] = data[engine.OldObjectKey]
-	// extractors can read the same object through request.object
-	if request, ok := data[engine.RequestKey].(map[string]any); ok {
-		request = maps.Clone(request)
-		request["object"] = data[engine.OldObjectKey]
-		before[engine.RequestKey] = request
-	}
-	images, err := engine.ExtractImages(ctx, before, extractors)
+	// the configuration only affects how references are normalized, and they are read raw here
+	extracted, err := apiutils.ExtractImagesFromResource(*u, config.NewDefaultConfiguration(false))
 	if err != nil {
-		return unchanged
+		return nil
 	}
-	for _, list := range images {
-		unchanged.Insert(list...)
+	fields := map[string]imageField{}
+	for category, infos := range extracted {
+		for _, info := range infos {
+			var value any = u.Object
+			name := ""
+			for _, part := range strings.Split(strings.TrimPrefix(info.Pointer, "/"), "/") {
+				switch node := value.(type) {
+				case map[string]any:
+					value = node[part]
+				case []any:
+					i, err := strconv.Atoi(part)
+					if err != nil || i >= len(node) {
+						return nil
+					}
+					value = node[i]
+					if item, ok := value.(map[string]any); ok {
+						name, _ = item["name"].(string)
+					}
+				}
+			}
+			if image, ok := value.(string); ok {
+				fields[category+"/"+name] = imageField{pointer: info.Pointer, image: image}
+			}
+		}
 	}
-	return unchanged
+	return fields
+}
+
+// unchangedImages compares the well-known image fields of an UPDATE with those of the object it
+// replaces. It returns the pointers of the fields still holding the image they held, and the images
+// that only such fields hold: one also held by a new or changed field is not exempt from anything.
+// Both are empty for other operations.
+func unchangedImages(attr admission.Attributes) (pointers, images sets.Set[string]) {
+	pointers, images = sets.New[string](), sets.New[string]()
+	if attr == nil || attr.GetOperation() != admission.Update {
+		return pointers, images
+	}
+	before := imageFields(attr.GetOldObject())
+	changed := sets.New[string]()
+	for key, field := range imageFields(attr.GetObject()) {
+		if old, ok := before[key]; ok && old.image == field.image {
+			pointers.Insert(field.pointer)
+			images.Insert(field.image)
+		} else {
+			changed.Insert(field.image)
+		}
+	}
+	return pointers, images.Difference(changed)
 }
