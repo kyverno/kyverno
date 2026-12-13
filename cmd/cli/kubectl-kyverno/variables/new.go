@@ -21,10 +21,6 @@ func New(out io.Writer, fs billy.Filesystem, resourcePath string, path string, v
 		if deprecations.CheckValues(out, path, v) {
 			return nil, fmt.Errorf("values file %s uses a deprecated schema — please migrate to the latest format", path)
 		}
-		// Normalize dot-paths so flat and nested formats behave consistently.
-		if v.GlobalValues != nil {
-			v.GlobalValues = unflatten(v.GlobalValues)
-		}
 		vals = &v.ValuesSpec
 	}
 	variables := Variables{

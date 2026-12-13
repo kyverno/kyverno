@@ -195,9 +195,7 @@ func TestVariables_ComputeVariables(t *testing.T) {
 				nil,
 			},
 			want: map[string]interface{}{
-				"request": map[string]interface{}{
-					"operation": "UPDATE",
-				},
+				"request.operation": "UPDATE",
 			},
 			wantErr: false,
 		}, {
@@ -383,6 +381,45 @@ func TestVariables_ComputeVariables(t *testing.T) {
 				nil,
 			},
 			want: map[string]interface{}{
+				"request": map[string]interface{}{
+					"operation": "DELETE",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "unrelated dotted keys remain flat",
+			fields: fields{
+				&v1alpha1.ValuesSpec{
+					GlobalValues: map[string]interface{}{
+						"a.b": "global-val",
+						"request": map[string]interface{}{
+							"operation": "UPDATE",
+						},
+					},
+					Policies: []v1alpha1.Policy{{
+						Name: "test-policy",
+						Resources: []v1alpha1.Resource{{
+							Name: "test-pod",
+							Values: map[string]interface{}{
+								"c.d":               "resource-val",
+								"request.operation": "DELETE",
+							},
+						}},
+					}},
+				},
+				nil,
+			},
+			args: args{
+				"test-policy",
+				"test-pod",
+				"Pod",
+				nil,
+				nil,
+			},
+			want: map[string]interface{}{
+				"a.b": "global-val",
+				"c.d": "resource-val",
 				"request": map[string]interface{}{
 					"operation": "DELETE",
 				},

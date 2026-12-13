@@ -2,7 +2,7 @@ package variables
 
 import (
 	"fmt"
-	"strings"
+	"maps"
 
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/apis/v1alpha1"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/store"
@@ -77,87 +77,35 @@ func (v Variables) GlobalOperation() string {
 	if v.values == nil {
 		return ""
 	}
-	// Try nested first
-	if reqMap, ok := v.values.GlobalValues["request"].(map[string]interface{}); ok {
+	op, _ := extractOperation(v.values.GlobalValues)
+	return op
+}
+
+// extractOperation extracts `request.operation` from a values map,
+// checking the nested `request.operation` path before the flat key.
+func extractOperation(values map[string]interface{}) (string, bool) {
+	if reqMap, ok := values["request"].(map[string]interface{}); ok {
 		if op, ok := reqMap["operation"].(string); ok {
-			return op
+			return op, true
 		}
 	}
-	// Fallback to flat
-	if op, ok := v.values.GlobalValues["request.operation"].(string); ok {
-		return op
+	if op, ok := values["request.operation"].(string); ok {
+		return op, true
 	}
-	return ""
+	return "", false
 }
 
-func cloneValue(v interface{}) interface{} {
-	m, ok := v.(map[string]interface{})
-	if !ok {
-		return v
-	}
-	cloned := make(map[string]interface{}, len(m))
-	for k, val := range m {
-		cloned[k] = cloneValue(val)
-	}
-	return cloned
-}
-
-func mergeNestedMaps(dst, src map[string]interface{}) {
-	for k, v := range src {
-		if srcMap, ok := v.(map[string]interface{}); ok {
-			if dstMap, ok := dst[k].(map[string]interface{}); ok {
-				mergeNestedMaps(dstMap, srcMap)
-				continue
-			}
-		}
-		dst[k] = cloneValue(v)
-	}
-}
-
-func applyVariableOverride(dst map[string]interface{}, key string, val interface{}) {
-	if !strings.Contains(key, ".") {
-		if valMap, ok := val.(map[string]interface{}); ok {
-			// Clear any stale flat dotted keys under this prefix so nested overrides take precedence.
-			prefix := key + "."
-			for existingKey := range dst {
-				if strings.HasPrefix(existingKey, prefix) {
-					delete(dst, existingKey)
-				}
-			}
-			if existingMap, ok := dst[key].(map[string]interface{}); ok {
-				mergeNestedMaps(existingMap, valMap)
-				return
-			}
-			dst[key] = cloneValue(valMap)
-			return
-		}
-		dst[key] = val
+// applyOperationOverride updates the effective `request.operation` in dst,
+// keeping nested and flat representations consistent without mutating caller maps.
+func applyOperationOverride(dst map[string]interface{}, op string) {
+	if reqMap, ok := dst["request"].(map[string]interface{}); ok {
+		cloned := maps.Clone(reqMap)
+		cloned["operation"] = op
+		dst["request"] = cloned
+		delete(dst, "request.operation")
 		return
 	}
-
-	parts := strings.Split(key, ".")
-	if existingRoot, ok := dst[parts[0]].(map[string]interface{}); ok {
-		cur := existingRoot
-		for i := 1; i < len(parts)-1; i++ {
-			next, exists := cur[parts[i]]
-			if !exists {
-				created := make(map[string]interface{})
-				cur[parts[i]] = created
-				cur = created
-				continue
-			}
-			nextMap, ok := next.(map[string]interface{})
-			if !ok {
-				// Preserve existing non-map scalar value.
-				return
-			}
-			cur = nextMap
-		}
-		cur[parts[len(parts)-1]] = val
-		return
-	}
-
-	dst[key] = val
+	dst["request.operation"] = op
 }
 
 func (v Variables) ComputeVariables(s *store.Store, policy, resource, kind string, kindMap sets.Set[string], variables ...string) (map[string]interface{}, error) {
@@ -165,7 +113,10 @@ func (v Variables) ComputeVariables(s *store.Store, policy, resource, kind strin
 	// first apply global values
 	if v.values != nil {
 		for k, val := range v.values.GlobalValues {
-			resourceValues[k] = cloneValue(val)
+			resourceValues[k] = val
+		}
+		if op, ok := extractOperation(v.values.GlobalValues); ok {
+			applyOperationOverride(resourceValues, op)
 		}
 	}
 	// apply resource values
@@ -178,29 +129,35 @@ func (v Variables) ComputeVariables(s *store.Store, policy, resource, kind strin
 				if r.Name != resource {
 					continue
 				}
-				for k, val := range unflatten(r.Values) {
-					applyVariableOverride(resourceValues, k, val)
+				for k, val := range r.Values {
+					if k == "request" {
+						if newReq, ok := val.(map[string]interface{}); ok {
+							if existingReq, ok := resourceValues["request"].(map[string]interface{}); ok {
+								merged := maps.Clone(existingReq)
+								maps.Copy(merged, newReq)
+								resourceValues["request"] = merged
+								continue
+							}
+						}
+					}
+					resourceValues[k] = val
+				}
+				if op, ok := extractOperation(r.Values); ok {
+					applyOperationOverride(resourceValues, op)
 				}
 			}
 		}
 	}
 	// apply variable
 	for k, val := range v.variables {
-		applyVariableOverride(resourceValues, k, val)
+		resourceValues[k] = val
+	}
+	if op, ok := v.variables["request.operation"]; ok {
+		applyOperationOverride(resourceValues, op)
 	}
 	// make sure `request.operation` is set
-	hasOperation := false
-	// Try nested first
-	if reqMap, ok := resourceValues["request"].(map[string]interface{}); ok {
-		if _, ok := reqMap["operation"].(string); ok {
-			hasOperation = true
-		}
-	}
-	// Fallback to flat
-	if !hasOperation {
-		if _, ok := resourceValues["request.operation"]; !ok {
-			resourceValues["request.operation"] = "CREATE"
-		}
+	if _, ok := extractOperation(resourceValues); !ok {
+		resourceValues["request.operation"] = "CREATE"
 	}
 	// skipping the variable check for non matching kind
 	// TODO remove dependency to store
