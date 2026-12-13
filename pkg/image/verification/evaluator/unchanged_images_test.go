@@ -113,26 +113,57 @@ func TestUpdateKeepsUnchangedImages(t *testing.T) {
 	}
 }
 
-// Image volumes are matched by volume name too, so reordering them is not a change.
-func TestUpdateKeepsReorderedImageVolumes(t *testing.T) {
-	volume := func(name string) any {
-		return map[string]any{"name": name, "image": map[string]any{"reference": "example.com/" + name + ":v1"}}
+// Image volumes are compared by volume name, as containers are by theirs.
+func TestUpdateImageVolumes(t *testing.T) {
+	volume := func(name, image string) any {
+		return map[string]any{"name": name, "image": map[string]any{"reference": "example.com/" + image}}
 	}
-	job := func(volumes ...any) *unstructured.Unstructured {
+	job := func(volumes []any) *unstructured.Unstructured {
 		object := updateTestJob(updateTestContainer("a", "example.com/a:v1"))
 		require.NoError(t, unstructured.SetNestedSlice(object.Object, volumes, "spec", "template", "spec", "volumes"))
 		return object
 	}
-	object := job(volume("y"), volume("x"))
-	request, attr := updateTestRequest(t, object, job(volume("x"), volume("y")))
+	x, y := volume("x", "x:v1"), volume("y", "y:v1")
+	volumes := "/spec/template/spec/volumes/"
 	compiled := updateTestPolicy(t, policiesv1beta1.ImageValidatingPolicySpec{})
+	for _, tc := range []struct {
+		name    string
+		old     []any
+		new     []any
+		patched []string
+	}{
+		{name: "reordered", old: []any{x, y}, new: []any{y, x}},
+		{name: "new reference", old: []any{x, y}, new: []any{x, volume("y", "y:v2")}, patched: []string{volumes + "1/image/reference"}},
+		{name: "added volume reusing a reference", old: []any{x}, new: []any{x, volume("z", "x:v1")}, patched: []string{volumes + "1/image/reference"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			object := job(tc.new)
+			request, attr := updateTestRequest(t, object, job(tc.old))
 
-	patches, err := compiled.MutateDigest(context.Background(), mutationImages{}, nil, nil, attr, request, nil, *object, nil, config.NewDefaultConfiguration(false), nil)
-	require.NoError(t, err)
-	require.Empty(t, patches)
-	result, err := compiled.Evaluate(context.Background(), mutationImages{}, nil, nil, attr, request, nil, true, nil, nil)
-	require.NoError(t, err)
-	require.True(t, result.Result, result.Message)
+			patches, err := compiled.MutateDigest(context.Background(), mutationImages{}, nil, nil, attr, request, nil, *object, nil, config.NewDefaultConfiguration(false), nil)
+			require.NoError(t, err)
+			var patched []string
+			for _, patch := range patches {
+				patched = append(patched, patch.Path)
+			}
+			require.Equal(t, tc.patched, patched)
+
+			result, err := compiled.Evaluate(context.Background(), mutationImages{}, nil, nil, attr, request, nil, true, nil, nil)
+			require.NoError(t, err)
+			require.NoError(t, result.Error)
+			require.Equal(t, tc.patched == nil, result.Result, result.Message)
+		})
+	}
+}
+
+// A malformed image elsewhere in the object does not cost the unchanged ones their exemption.
+func TestUpdateExemptsImagesBesideAMalformedOne(t *testing.T) {
+	object := updateTestJob(updateTestContainer("a", "example.com/a:v1"), updateTestContainer("bad", "UPPER//bad"))
+	_, attr := updateTestRequest(t, object, object.DeepCopy())
+	pointers, images := unchangedImages(attr)
+	require.True(t, pointers.Has("/spec/template/spec/containers/0/image"))
+	require.True(t, images.Has("example.com/a:v1"))
 }
 
 // The exemption is only from the digest requirement: validations still decide, and images the

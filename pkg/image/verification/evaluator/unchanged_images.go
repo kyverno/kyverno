@@ -1,11 +1,10 @@
 package evaluator
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 
-	"github.com/kyverno/kyverno/pkg/config"
-	apiutils "github.com/kyverno/kyverno/pkg/utils/api"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -23,40 +22,53 @@ type imageField struct {
 	image   string
 }
 
-// imageFields returns the well-known image fields of object, keyed by category and the name of the
-// container or volume, which unlike a list index survives reordering.
+// podSpecPaths is where each kind with well-known image fields keeps its pod spec, as
+// pkg/utils/api has it.
+var podSpecPaths = map[string][]string{
+	"Pod":                   {"spec"},
+	"DaemonSet":             {"spec", "template", "spec"},
+	"Deployment":            {"spec", "template", "spec"},
+	"Job":                   {"spec", "template", "spec"},
+	"ReplicaSet":            {"spec", "template", "spec"},
+	"ReplicationController": {"spec", "template", "spec"},
+	"StatefulSet":           {"spec", "template", "spec"},
+	"CronJob":               {"spec", "jobTemplate", "spec", "template", "spec"},
+}
+
+// imageFields returns the well-known image fields of object, keyed by list and the name of the
+// container or volume, which unlike a list index survives reordering. The images are not parsed,
+// so one that is malformed does not hide the others.
 func imageFields(object runtime.Object) map[string]imageField {
 	u, ok := object.(*unstructured.Unstructured)
-	if !ok || u == nil || len(u.Object) == 0 {
+	if !ok || u == nil {
 		return nil
 	}
-	// the configuration only affects how references are normalized, and they are read raw here
-	extracted, err := apiutils.ExtractImagesFromResource(*u, config.NewDefaultConfiguration(false))
-	if err != nil {
+	path, ok := podSpecPaths[u.GetKind()]
+	if !ok {
 		return nil
 	}
 	fields := map[string]imageField{}
-	for category, infos := range extracted {
-		for _, info := range infos {
-			var value any = u.Object
-			name := ""
-			for _, part := range strings.Split(strings.TrimPrefix(info.Pointer, "/"), "/") {
-				switch node := value.(type) {
-				case map[string]any:
-					value = node[part]
-				case []any:
-					i, err := strconv.Atoi(part)
-					if err != nil || i >= len(node) {
-						return nil
-					}
-					value = node[i]
-					if item, ok := value.(map[string]any); ok {
-						name, _ = item["name"].(string)
-					}
-				}
+	for list, imagePath := range map[string][]string{
+		"initContainers":      {"image"},
+		"containers":          {"image"},
+		"ephemeralContainers": {"image"},
+		"volumes":             {"image", "reference"},
+	} {
+		value, _, _ := unstructured.NestedFieldNoCopy(u.Object, append(slices.Clone(path), list)...)
+		items, _ := value.([]any)
+		for i, item := range items {
+			entry, ok := item.(map[string]any)
+			if !ok {
+				continue
 			}
-			if image, ok := value.(string); ok {
-				fields[category+"/"+name] = imageField{pointer: info.Pointer, image: image}
+			image, ok, _ := unstructured.NestedString(entry, imagePath...)
+			if !ok {
+				continue
+			}
+			name, _ := entry["name"].(string)
+			fields[list+"/"+name] = imageField{
+				pointer: "/" + strings.Join(path, "/") + "/" + list + "/" + strconv.Itoa(i) + "/" + strings.Join(imagePath, "/"),
+				image:   image,
 			}
 		}
 	}
