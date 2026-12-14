@@ -374,9 +374,10 @@ func (pc *policyController) triggerMatches(
 
 	// check if the resource's namespace matches the namespace selector.
 	// Like admission, the selector never skips a cluster-scoped object other
-	// than a core Namespace.
+	// than a namespaces resource, which admission identifies by resource name
+	// alone.
 	baseResource, _, _ := strings.Cut(gvr.Resource, "/")
-	isNamespace := gvr.Group == "" && baseResource == "namespaces"
+	isNamespace := baseResource == "namespaces"
 	if nsSelector != nil && (isNamespace || resource.GetNamespace() != "") {
 		var labels map[string]string
 		var nsName string

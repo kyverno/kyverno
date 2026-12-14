@@ -896,6 +896,8 @@ func TestGetGpolTriggers_NamespaceSelectorClusterScoped(t *testing.T) {
 	nodeGVR := schema.GroupVersionResource{Version: "v1", Resource: "nodes"}
 	// A custom cluster-scoped kind that is also called Namespace.
 	tenantGVR := schema.GroupVersionResource{Group: "example.com", Version: "v1", Resource: "tenantnamespaces"}
+	// A custom cluster-scoped resource whose plural is namespaces.
+	otherNamespaceGVR := schema.GroupVersionResource{Group: "example.org", Version: "v1", Resource: "namespaces"}
 
 	mapper := restmapper.NewDiscoveryRESTMapper([]*restmapper.APIGroupResources{
 		{
@@ -922,6 +924,16 @@ func TestGetGpolTriggers_NamespaceSelectorClusterScoped(t *testing.T) {
 				"v1": {{Name: "tenantnamespaces", Namespaced: false, Kind: "Namespace"}},
 			},
 		},
+		{
+			Group: metav1.APIGroup{
+				Name:             "example.org",
+				Versions:         []metav1.GroupVersionForDiscovery{{GroupVersion: "example.org/v1", Version: "v1"}},
+				PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "example.org/v1", Version: "v1"},
+			},
+			VersionedResources: map[string][]metav1.APIResource{
+				"v1": {{Name: "namespaces", Namespaced: false, Kind: "Namespace"}},
+			},
+		},
 	})
 
 	object := func(kind, namespace, name string, labels map[string]any) *unstructured.Unstructured {
@@ -937,10 +949,11 @@ func TestGetGpolTriggers_NamespaceSelectorClusterScoped(t *testing.T) {
 	client, err := dclient.NewFakeClient(
 		runtime.NewScheme(),
 		map[schema.GroupVersionResource]string{
-			configMapGVR: "ConfigMapList",
-			namespaceGVR: "NamespaceList",
-			nodeGVR:      "NodeList",
-			tenantGVR:    "NamespaceList",
+			configMapGVR:      "ConfigMapList",
+			namespaceGVR:      "NamespaceList",
+			nodeGVR:           "NodeList",
+			tenantGVR:         "NamespaceList",
+			otherNamespaceGVR: "NamespaceList",
 		},
 		object("Namespace", "", "team-a", map[string]any{"team": "a"}),
 		object("Namespace", "", "team-b", map[string]any{"team": "b"}),
@@ -949,17 +962,22 @@ func TestGetGpolTriggers_NamespaceSelectorClusterScoped(t *testing.T) {
 		object("Node", "", "node-1", nil),
 	)
 	require.NoError(t, err)
-	discovery := dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{configMapGVR, namespaceGVR, nodeGVR, tenantGVR})
+	discovery := dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{configMapGVR, namespaceGVR, nodeGVR, tenantGVR, otherNamespaceGVR})
 	discovery.AddGVRToGVKMapping(configMapGVR, configMapGVR.GroupVersion().WithKind("ConfigMap"))
 	discovery.AddGVRToGVKMapping(namespaceGVR, namespaceGVR.GroupVersion().WithKind("Namespace"))
 	discovery.AddGVRToGVKMapping(nodeGVR, nodeGVR.GroupVersion().WithKind("Node"))
 	discovery.AddGVRToGVKMapping(tenantGVR, tenantGVR.GroupVersion().WithKind("Namespace"))
+	discovery.AddGVRToGVKMapping(otherNamespaceGVR, otherNamespaceGVR.GroupVersion().WithKind("Namespace"))
 	client.SetDiscovery(discovery)
 	// The fake tracker guesses "namespaces" from the kind, so create the
 	// custom object through the discovery-backed client instead.
 	tenant := object("Namespace", "", "tenant-1", map[string]any{"team": "a"})
 	tenant.SetAPIVersion("example.com/v1")
 	_, err = client.CreateResource(context.Background(), "example.com/v1", "Namespace", "", tenant, false)
+	require.NoError(t, err)
+	other := object("Namespace", "", "other-1", map[string]any{"team": "a"})
+	other.SetAPIVersion("example.org/v1")
+	_, err = client.CreateResource(context.Background(), "example.org/v1", "Namespace", "", other, false)
 	require.NoError(t, err)
 
 	pc := &policyController{client: client, restMapper: mapper, log: logr.Discard()}
@@ -1001,6 +1019,12 @@ func TestGetGpolTriggers_NamespaceSelectorClusterScoped(t *testing.T) {
 			group:     "example.com",
 			resources: []string{"tenantnamespaces"},
 			wantNames: []string{"tenant-1"},
+		},
+		{
+			name:      "selector applies to any namespaces resource, as in admission",
+			selector:  &metav1.LabelSelector{MatchLabels: map[string]string{"team": "c"}},
+			group:     "example.org",
+			resources: []string{"namespaces"},
 		},
 	}
 	for _, tc := range tests {
