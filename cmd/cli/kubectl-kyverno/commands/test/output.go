@@ -188,64 +188,80 @@ func printTestResult(
 			trigger = responses.TriggerByOperation[test.Operation]
 		}
 		var resources []string
+		seenResources := make(map[string]struct{})
+		addResource := func(resource string) {
+			if _, found := seenResources[resource]; !found {
+				seenResources[resource] = struct{}{}
+				resources = append(resources, resource)
+			}
+		}
 		// The test specifies certain resources to check, results will be checked for those resources only
-		if test.Resources != nil {
-			for _, r := range test.Resources {
-				for _, m := range []map[string][]engineapi.EngineResponse{responses.Target, trigger} {
-					for resourceGVKAndName := range m {
-						if r == resourceGVKAndName {
-							resources = append(resources, resourceGVKAndName)
-							continue
+		for _, r := range test.Resources {
+			matched := false
+			for _, m := range []map[string][]engineapi.EngineResponse{responses.Target, trigger} {
+				for resourceGVKAndName := range m {
+					if r == resourceGVKAndName {
+						addResource(resourceGVKAndName)
+						matched = true
+						continue
+					}
+					nameParts := strings.SplitN(resourceGVKAndName, ",", 4)
+					nsAndName := strings.Split(r, "/")
+					if len(nsAndName) == 1 {
+						if r == nameParts[len(nameParts)-1] {
+							addResource(resourceGVKAndName)
+							matched = true
 						}
-						nameParts := strings.SplitN(resourceGVKAndName, ",", 4)
-						nsAndName := strings.Split(r, "/")
-						if len(nsAndName) == 1 {
-							if r == nameParts[len(nameParts)-1] {
-								resources = append(resources, resourceGVKAndName)
-							}
-						}
-						if len(nsAndName) == 2 && len(nameParts) >= 2 {
-							if nsAndName[0] == nameParts[len(nameParts)-2] && nsAndName[1] == nameParts[len(nameParts)-1] {
-								resources = append(resources, resourceGVKAndName)
-							}
+					}
+					if len(nsAndName) == 2 && len(nameParts) >= 2 {
+						if nsAndName[0] == nameParts[len(nameParts)-2] && nsAndName[1] == nameParts[len(nameParts)-1] {
+							addResource(resourceGVKAndName)
+							matched = true
 						}
 					}
 				}
 			}
-			for _, resourceSpec := range test.ResourceSpecs {
-				for _, m := range []map[string][]engineapi.EngineResponse{responses.Target, trigger} {
-					for resourceGVKAndName := range m {
-						nameParts := strings.SplitN(resourceGVKAndName, ",", 4)
-						if len(nameParts) < 4 {
-							continue
-						}
-						if resourceSpec.Group == "" {
-							if resourceSpec.Version != nameParts[0] {
-								continue
-							}
-						} else {
-							if resourceSpec.Group+"/"+resourceSpec.Version != nameParts[0] {
-								continue
-							}
-						}
-						if resourceSpec.Namespace != nameParts[2] {
-							continue
-						}
-						if resourceSpec.Name == nameParts[3] {
-							resources = append(resources, resourceGVKAndName)
-						}
+			if !matched {
+				// Keep an explicit missing target so the normal Not found path
+				// reports it even when another selector matched a resource.
+				addResource(r)
+			}
+		}
+		for _, resourceSpec := range test.ResourceSpecs {
+			apiVersion := resourceSpec.Version
+			if resourceSpec.Group != "" {
+				apiVersion = resourceSpec.Group + "/" + resourceSpec.Version
+			}
+			matched := false
+			for _, m := range []map[string][]engineapi.EngineResponse{responses.Target, trigger} {
+				for resourceGVKAndName := range m {
+					nameParts := strings.SplitN(resourceGVKAndName, ",", 4)
+					if len(nameParts) < 4 || nameParts[0] != apiVersion || nameParts[2] != resourceSpec.Namespace || nameParts[3] != resourceSpec.Name {
+						continue
 					}
+					if resourceSpec.Kind != "" && resourceSpec.Kind != nameParts[1] {
+						continue
+					}
+					addResource(resourceGVKAndName)
+					matched = true
 				}
+			}
+			if !matched {
+				kind := resourceSpec.Kind
+				if kind == "" {
+					kind = test.Kind
+				}
+				addResource(strings.Join([]string{apiVersion, kind, resourceSpec.Namespace, resourceSpec.Name}, ","))
 			}
 		}
 
 		// The test specifies no resources, check all results
-		if len(resources) == 0 {
+		if len(test.Resources) == 0 && len(test.ResourceSpecs) == 0 {
 			for r := range responses.Target {
-				resources = append(resources, r)
+				addResource(r)
 			}
 			for r := range trigger {
-				resources = append(resources, r)
+				addResource(r)
 			}
 		}
 
