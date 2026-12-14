@@ -39,7 +39,6 @@ fail() { echo "[verify-policies-autogen] FAIL: $*" >&2; exit 1; }
 # line endings, so carriage returns are dropped from the output.
 render() {
   "${HELM}" template verify "${CHART_DIR}" \
-    --set policyType=ValidatingPolicy \
     --set podSecurityStandard=restricted \
     --kube-version 1.34.0 \
     --set podSecurityUserNamespaces=true \
@@ -103,6 +102,8 @@ check "" ""
 check "none" "\[\]"
 check "Deployment,StatefulSet" '\["deployments","statefulsets"\]'
 check "Deployment, Job,CronJob" '\["deployments","jobs","cronjobs"\]'
+check "DaemonSet,ReplicaSet" '\["daemonsets","replicasets"\]'
+check "Deployment,ReplicationController" '\["deployments"\]'
 check_fails "Deploymnt"
 check_fails "Deployment,Foo"
 check_fails ","
