@@ -1,0 +1,13 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: mutate-digest-update-existing
+  namespace: default
+spec:
+  suspend: true
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: test
+          image: ghcr.io/kyverno/test-verify-image:signed-keyless
