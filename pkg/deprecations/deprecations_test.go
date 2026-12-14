@@ -242,7 +242,7 @@ func TestBuildJMESPathFunctionWarning(t *testing.T) {
 			replacement: "sha256",
 			want: DeprecationWarning{
 				Field:       "spec.projections[0].jmesPath",
-				Replacement: "sha256",
+				Replacement: "",
 				Message:     "spec.projections[0].jmesPath uses deprecated JMESPath function sha1(), which will be removed in a future release; use sha256() instead",
 			},
 		},
@@ -253,7 +253,7 @@ func TestBuildJMESPathFunctionWarning(t *testing.T) {
 			replacement: "sha256",
 			want: DeprecationWarning{
 				Field:       "spec.projections[1].jmesPath",
-				Replacement: "sha256",
+				Replacement: "",
 				Message:     "spec.projections[1].jmesPath uses deprecated JMESPath function md5(), which will be removed in a future release; use sha256() instead",
 			},
 		},

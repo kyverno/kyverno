@@ -224,14 +224,13 @@ func TestValidateDeprecatedJMESPathFunctions(t *testing.T) {
 			assert.NilError(t, err)
 
 			for _, want := range tt.wantWarnings {
-				found := false
+				count := 0
 				for _, w := range warnings {
 					if w == want {
-						found = true
-						break
+						count++
 					}
 				}
-				assert.Assert(t, found, "expected warning %q in %v", want, warnings)
+				assert.Equal(t, 1, count, "expected warning %q exactly once in %v", want, warnings)
 			}
 
 			for _, w := range warnings {
