@@ -1378,6 +1378,8 @@ func TestCheckOptions_TUFPrivateMirror_LogsIgnored(t *testing.T) {
 	_, privateRootJSON := newPrivateSigstore(t)
 	privateRoot, err := root.NewTrustedRootFromJSON([]byte(privateRootJSON))
 	require.NoError(t, err)
+	noFulcioRoot, err := root.NewTrustedRootFromJSON([]byte(`{"mediaType":"application/vnd.dev.sigstore.trustedroot+json;version=0.1"}`))
+	require.NoError(t, err)
 	fullRoot := newTestTrustedRoot(t)
 
 	stubMirror := func(t *testing.T, tr *root.TrustedRoot) (*atomic.Int32, *atomic.Int32) {
@@ -1502,5 +1504,20 @@ func TestCheckOptions_TUFPrivateMirror_LogsIgnored(t *testing.T) {
 		assert.NotNil(t, opts.RekorClient)
 		assert.NotNil(t, opts.RekorPubKeys)
 		assert.Nil(t, opts.CTLogPubKeys)
+	})
+
+	t.Run("tlog and SCT ignored, fails closed when TUF root has no Fulcio CAs", func(t *testing.T) {
+		rekorCalls, ctlogCalls := stubMirror(t, noFulcioRoot)
+		baseROpts, baseNOpts := baseOpts()
+		att := &v1beta1.Cosign{
+			Keyless: keyless,
+			TUF:     &v1beta1.TUF{Mirror: "https://tuf-repo.github.com"},
+			CTLog:   &v1beta1.CTLog{InsecureIgnoreTlog: true, InsecureIgnoreSCT: true},
+		}
+
+		_, err := checkOptions(context.TODO(), att, baseROpts, baseNOpts, nil)
+		require.ErrorContains(t, err, "failed to fetch Fulcio material and trusted root fallback also failed")
+		assert.Zero(t, rekorCalls.Load())
+		assert.Zero(t, ctlogCalls.Load())
 	})
 }
