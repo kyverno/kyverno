@@ -389,3 +389,26 @@ func TestExtractResourceFilters(t *testing.T) {
 		})
 	}
 }
+
+func TestMatchesAnyAndMatchesAnySpec(t *testing.T) {
+	patterns := []string{"demo-*", "draft-*"}
+	if !MatchesAny(patterns, "demo-blue") {
+		t.Error("expected MatchesAny to match demo-blue")
+	}
+	if !MatchesAny(patterns, "draft-gray") {
+		t.Error("expected MatchesAny to match draft-gray")
+	}
+	if MatchesAny(patterns, "other-red") {
+		t.Error("expected MatchesAny not to match other-red")
+	}
+
+	if !MatchesAnySpec(patterns, v1alpha1.TestResourceSpec{Name: "draft-gray", Namespace: "default"}) {
+		t.Error("expected MatchesAnySpec to match draft-gray")
+	}
+	if !MatchesAnySpec([]string{"prod/app-*", "staging-*"}, v1alpha1.TestResourceSpec{Name: "app-1", Namespace: "prod"}) {
+		t.Error("expected MatchesAnySpec to match namespace/name pattern")
+	}
+	if MatchesAnySpec(patterns, v1alpha1.TestResourceSpec{Name: "other-red", Namespace: "default"}) {
+		t.Error("expected MatchesAnySpec not to match other-red")
+	}
+}

@@ -359,13 +359,13 @@ func filterTestResults(results []v1alpha1.TestResult, f filter.Filter, resourceF
 		if len(resourceFilters) > 0 && (len(res.Resources) > 0 || len(res.ResourceSpecs) > 0) {
 			var narrowedResources []string
 			for _, r := range res.Resources {
-				if filter.MatchesAll(resourceFilters, r) {
+				if filter.MatchesAny(resourceFilters, r) {
 					narrowedResources = append(narrowedResources, r)
 				}
 			}
 			var narrowedSpecs []v1alpha1.TestResourceSpec
 			for _, spec := range res.ResourceSpecs {
-				if filter.MatchesAllSpec(resourceFilters, spec) {
+				if filter.MatchesAnySpec(resourceFilters, spec) {
 					narrowedSpecs = append(narrowedSpecs, spec)
 				}
 			}
