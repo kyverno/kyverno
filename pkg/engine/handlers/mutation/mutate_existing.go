@@ -2,6 +2,7 @@ package mutation
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"github.com/go-logr/logr"
@@ -119,6 +120,17 @@ func (h mutateExistingHandler) Process(
 		} else {
 			mutateResp = mutate.Mutate(&rule, policyContext.JSONContext(), target.unstructured, logger)
 		}
+		if mutateResp.Status == engineapi.RuleStatusPass {
+			if err := checkTargetIdentityUnchanged(target.unstructured, mutateResp.PatchedResource); err != nil {
+				rr := engineapi.RuleError(rule.Name, engineapi.Mutation, "mutate existing target identity changed", err, rule.ReportProperties)
+				responses = append(responses, *rr)
+				continue
+			}
+			// Pin uid and resourceVersion to the loaded target so a patch cannot drop the
+			// update preconditions and overwrite a newer or recreated object.
+			mutateResp.PatchedResource.SetUID(target.unstructured.GetUID())
+			mutateResp.PatchedResource.SetResourceVersion(target.unstructured.GetResourceVersion())
+		}
 		if ruleResponse := buildRuleResponse(&rule, mutateResp, target.resourceInfo); ruleResponse != nil {
 			responses = append(responses, *ruleResponse)
 		}
@@ -127,4 +139,19 @@ func (h mutateExistingHandler) Process(
 	// The actual mutation will be applied to targets by the background controller via UpdateRequest.
 	// This prevents the trigger resource from being mutated during admission.
 	return resource, responses
+}
+
+// checkTargetIdentityUnchanged rejects a mutate-existing patch that changes the target's
+// apiVersion, kind, namespace or name. The background controller writes to the patched
+// identity, so a changed identity would redirect the write to a different object.
+func checkTargetIdentityUnchanged(loaded, patched unstructured.Unstructured) error {
+	if loaded.GetAPIVersion() == patched.GetAPIVersion() &&
+		loaded.GetKind() == patched.GetKind() &&
+		loaded.GetNamespace() == patched.GetNamespace() &&
+		loaded.GetName() == patched.GetName() {
+		return nil
+	}
+	return fmt.Errorf("the patch changes it from %s/%s %s/%s to %s/%s %s/%s",
+		loaded.GetAPIVersion(), loaded.GetKind(), loaded.GetNamespace(), loaded.GetName(),
+		patched.GetAPIVersion(), patched.GetKind(), patched.GetNamespace(), patched.GetName())
 }

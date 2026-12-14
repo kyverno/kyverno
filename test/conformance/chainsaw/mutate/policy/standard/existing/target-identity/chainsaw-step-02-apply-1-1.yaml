@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: trigger
+  namespace: pol-mutate-existing-target-identity-a
+data:
+  foo: bar
