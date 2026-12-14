@@ -658,12 +658,15 @@ func (c *compiledPolicy) MutateDigestWithActivation(
 			patched[patch.Path] = fmt.Sprint(patch.Value)
 		}
 		standard := len(patches)
-		keep, err := c.pinExtractedImages(ctx, data, bind, custom, resource, handled, patched, pin)
+		keepStandard, keepExtracted, err := c.pinExtractedImages(ctx, data, bind, custom, resource, handled, patched, pin)
 		if err != nil {
 			errs = append(errs, err)
 		}
-		if !keep {
+		if !keepExtracted {
 			patches = patches[:standard]
+		}
+		if !keepStandard {
+			patches = nil
 		}
 	}
 	return patches, multierr.Combine(errs...)

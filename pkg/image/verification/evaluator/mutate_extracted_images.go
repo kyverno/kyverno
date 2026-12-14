@@ -33,6 +33,20 @@ func withoutDigests(images []string) []string {
 	return out
 }
 
+// lists reports whether images holds each of want at least as often.
+func lists(images, want []string) bool {
+	count := map[string]int{}
+	for _, image := range images {
+		count[image]++
+	}
+	for _, image := range want {
+		if count[image]--; count[image] < 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // maxProbes bounds the fields pinned in one resource, and maxExtractions the search for them:
 // each extraction runs over the whole resource.
 const (
@@ -77,7 +91,9 @@ func walkStrings(pointer string, value any, set func(string), visit func(string,
 // extraction fails is left alone too, as the digest it was given is made up and a library looking
 // it up can fail for that reason only.
 //
-// The result is false if, with every digest written, an extractor would list an image more or less
+// keepPatched is false if the patches already made would take an image off an extractor's list, in
+// which case no patch at all should be kept, as validation would no longer see that image.
+// keepPinned is false if, with every digest written, an extractor would list an image more or less
 // often than before, in which case none of the patches made here should be kept.
 //
 // patched holds the values of the fields pinned already, and handled the fields not to try. bind,
@@ -91,7 +107,7 @@ func (c *compiledPolicy) pinExtractedImages(
 	handled sets.Set[string],
 	patched map[string]string,
 	pin func(pointer, image string, safe func(pinned string) bool) bool,
-) (bool, error) {
+) (keepPatched, keepPinned bool, _ error) {
 	object := resource.DeepCopy().Object
 	probed := maps.Clone(data)
 	probed[engine.ObjectKey] = object
@@ -133,6 +149,11 @@ func (c *compiledPolicy) pinExtractedImages(
 		return engine.ExtractImages(ctx, probed, extractors)
 	}
 
+	// what the extractors list without any patch; if they fail here there is nothing to lose
+	var original map[string][]string
+	if len(patched) != 0 {
+		original, _ = extract()
+	}
 	// extract from the resource as the earlier patches leave it, which is what validation sees
 	walk(func(pointer, _ string, set func(string)) error {
 		if pinned, ok := patched[pointer]; ok {
@@ -143,7 +164,13 @@ func (c *compiledPolicy) pinExtractedImages(
 
 	baseline, err := extract()
 	if err != nil {
-		return true, fmt.Errorf("failed to extract images: %w", err)
+		return true, true, fmt.Errorf("failed to extract images: %w", err)
+	}
+	for name, images := range original {
+		if !lists(withoutDigests(baseline[name]), withoutDigests(images)) {
+			logging.WithName("ivpol/mutate").V(2).Info("not pinning images, the extractor would no longer list one with its digest", "extractor", name)
+			return false, false, nil
+		}
 	}
 	wanted := sets.New[string]()
 	expected := map[string][]string{}
@@ -154,14 +181,14 @@ func (c *compiledPolicy) pinExtractedImages(
 				continue
 			}
 			if apply, err := matching.MatchImage(ctx, image, c.matchImageReferences...); err != nil {
-				return true, err
+				return true, true, err
 			} else if apply {
 				wanted.Insert(image)
 			}
 		}
 	}
 	if wanted.Len() == 0 {
-		return true, nil
+		return true, true, nil
 	}
 	sameImages := func(found map[string][]string) bool {
 		for name, images := range found {
@@ -273,7 +300,7 @@ func (c *compiledPolicy) pinExtractedImages(
 	}
 	located := locate(candidates)
 	if len(done) == 0 {
-		return true, located
+		return true, true, located
 	}
 	// counted only now: distinct() lists an image twice while just one of its fields is pinned
 	for _, d := range done {
@@ -281,13 +308,13 @@ func (c *compiledPolicy) pinExtractedImages(
 	}
 	found, err := extract()
 	if err != nil {
-		return false, located
+		return true, false, located
 	}
 	for name, images := range found {
 		if !slices.Equal(withoutDigests(images), expected[name]) {
 			logging.WithName("ivpol/mutate").V(2).Info("not pinning extracted images, the extractor would list them differently", "extractor", name)
-			return false, located
+			return true, false, located
 		}
 	}
-	return true, located
+	return true, true, located
 }

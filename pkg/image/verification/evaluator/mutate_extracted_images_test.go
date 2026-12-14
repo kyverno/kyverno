@@ -375,3 +375,34 @@ func TestMutateDigestKeepsImagesSelected(t *testing.T) {
 		})
 	}
 }
+
+// The patches to the well-known fields are kept or withheld by what the extractors list: they stay
+// when only an extracted field's pin is withdrawn, and go when they would take an image off a list.
+func TestMutateDigestRollback(t *testing.T) {
+	annotation := "object.metadata.annotations.extra"
+	for _, tc := range []struct {
+		name      string
+		extractor string
+		want      map[string]any
+	}{{
+		name:      "extracted image listed twice once pinned",
+		extractor: annotation + ".contains('@') ? [" + annotation + ", " + annotation + "] : [" + annotation + "]",
+		want:      map[string]any{"/spec/containers/0/image": "example.com/app:v1@" + imageVolumeDigest},
+	}, {
+		name:      "container image dropped once pinned",
+		extractor: "object.spec.containers.map(c, c.image).filter(i, !i.contains('@'))",
+		want:      map[string]any{},
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := mutateTask(t, mutationImages{}, map[string]any{
+				"apiVersion": "v1",
+				"kind":       "Pod",
+				"metadata":   map[string]any{"name": "build", "namespace": "default", "annotations": map[string]any{"extra": "example.com/extra:v1"}},
+				"spec":       map[string]any{"containers": []any{step("example.com/app:v1")}},
+			}, tc.extractor)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
