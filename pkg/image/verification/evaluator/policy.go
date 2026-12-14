@@ -326,7 +326,7 @@ func (c *compiledPolicy) EvaluateWithActivation(ctx context.Context, imgCtx imag
 
 	// when we get here, we will be initialized with the global opts from the compiled policy
 	// or from the credentials configured on the policy itself. the latter replaces the first
-	result, err := c.checkDigests(imgList)
+	result, err := c.checkDigests(c.needDigest(attr, filteredImages))
 	if err != nil {
 		return failed(err)
 	}
@@ -420,6 +420,24 @@ func (c *compiledPolicy) EvaluateWithActivation(ctx context.Context, imgCtx imag
 	}
 	// required is enforced by the caller via EnforceRequired, not here
 	return &EvaluationResult{Result: true, AuditAnnotations: auditAnnotations, MatchedImages: imgList, Trace: decision()}, nil
+}
+
+// needDigest returns the images that must carry a digest: all of them, except those an UPDATE
+// left unchanged in the well-known fields. What the policy's own extractors read cannot be traced
+// to a field, so it is never exempt.
+func (c *compiledPolicy) needDigest(attr admission.Attributes, images map[string][]string) []string {
+	_, unchanged := unchangedImages(attr)
+	custom := c.imageExtractors.ForResource(nil)
+	var need []string
+	for category, list := range images {
+		_, own := custom[category]
+		for _, image := range list {
+			if own || !unchanged.Has(image) {
+				need = append(need, image)
+			}
+		}
+	}
+	return need
 }
 
 func (c *compiledPolicy) checkDigests(imgList []string) (*EvaluationResult, error) {
@@ -559,12 +577,17 @@ func (c *compiledPolicy) MutateDigestWithActivation(
 		return nil, err
 	}
 
+	unchanged, _ := unchangedImages(attr)
+
 	var patches []jsonpatch.JsonPatchOperation
 	var errs []error
 	for _, infos := range imagesByCategory {
 		for _, info := range infos {
 			if info.Digest != "" {
 				// already pinned to a digest, nothing to do
+				continue
+			}
+			if unchanged.Has(info.Pointer) {
 				continue
 			}
 			image := info.String()
