@@ -22,7 +22,8 @@ func GenerateEvents(logger logr.Logger, eventGen event.Interface, config config.
 func generateSuccessEvents(log logr.Logger, ers ...engineapi.EngineResponse) (eventInfos []event.Info) {
 	for _, er := range ers {
 		logger := log.WithValues("policy", er.Policy().GetName(), "kind", er.Resource.GetKind(), "namespace", er.Resource.GetNamespace(), "name", er.Resource.GetName())
-		if !er.IsFailed() {
+		// errored, skipped and empty (e.g. non-matching policy) responses are not successes
+		if er.IsSuccessful() && !er.IsSkipped() && !er.IsEmpty() {
 			logger.V(4).Info("generating event on policy for success rules")
 			e := event.NewPolicyAppliedEvent(event.PolicyController, er)
 			eventInfos = append(eventInfos, e)
