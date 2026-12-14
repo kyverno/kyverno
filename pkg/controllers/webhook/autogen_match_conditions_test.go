@@ -28,10 +28,12 @@ func TestBuildWebhookRules_PodPolicyMatchConditionsOnDelete(t *testing.T) {
 	const (
 		notAdmin     = "request.userInfo.username != 'admin'"
 		labelledOnly = "has(object.metadata.labels) && 'team' in object.metadata.labels"
+		// autogen rewrites the label path per controller, so only the pod variant is true for a pod
+		oldLabelledOnly = "has(oldObject.metadata.labels) && 'team' in oldObject.metadata.labels"
 	)
 	pod := &corev1.Pod{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
-		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"},
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default", Labels: map[string]string{"team": "a"}},
 	}
 	tests := []struct {
 		name          string
@@ -46,6 +48,9 @@ func TestBuildWebhookRules_PodPolicyMatchConditionsOnDelete(t *testing.T) {
 		{name: "create by an excluded user", failurePolicy: admissionregistrationv1.Fail, condition: notAdmin, operation: admission.Create, user: "admin"},
 		{name: "delete by a selected user", failurePolicy: admissionregistrationv1.Fail, condition: notAdmin, operation: admission.Delete, user: "alice", wantMatch: true},
 		{name: "delete by an excluded user", failurePolicy: admissionregistrationv1.Fail, condition: notAdmin, operation: admission.Delete, user: "admin"},
+		// with the object-based precondition these errored, so Ignore skipped Kyverno for a selected pod
+		{name: "delete of a selected pod", failurePolicy: admissionregistrationv1.Fail, condition: oldLabelledOnly, operation: admission.Delete, user: "alice", wantMatch: true},
+		{name: "delete of a selected pod with failurePolicy Ignore", failurePolicy: admissionregistrationv1.Ignore, condition: oldLabelledOnly, operation: admission.Delete, user: "alice", wantMatch: true},
 		// The policy's own condition can't read object on DELETE, with or without autogen. Only
 		// that condition errors: the precondition must not add an error of its own.
 		{name: "delete with a condition that reads object", failurePolicy: admissionregistrationv1.Fail, condition: labelledOnly, operation: admission.Delete, user: "alice", wantErr: "no such key: metadata"},
@@ -67,7 +72,7 @@ func TestBuildWebhookRules_PodPolicyMatchConditionsOnDelete(t *testing.T) {
 					MatchConditions: []admissionregistrationv1.MatchCondition{{Name: "condition", Expression: tt.condition}},
 				},
 			}
-			webhooks := buildWebhookRules(config.NewDefaultConfiguration(false), "", config.ValidatingPolicyWebhookName, "/vpol", 0, nil,
+			webhooks := buildWebhookRules(config.NewDefaultConfiguration(false), "", config.ValidatingPolicyWebhookName, "/vpol", 0, 0, nil,
 				[]engineapi.GenericPolicy{engineapi.NewValidatingPolicy(vpol)}, NewExpressionCache())
 			require.Len(t, webhooks, 1)
 			require.Len(t, webhooks[0].MatchConditions, 3, "pod, defaults and cronjobs variants")
