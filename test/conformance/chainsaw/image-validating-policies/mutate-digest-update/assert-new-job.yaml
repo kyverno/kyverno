@@ -1,0 +1,9 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: mutate-digest-update-new
+  namespace: default
+spec:
+  template:
+    spec:
+      (contains(containers[0].image, '@sha256:')): true
