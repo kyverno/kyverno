@@ -350,15 +350,9 @@ func (v *Verifier) VerifyAttestationSignature(ctx context.Context, image *imaged
 	}
 
 	checkedTypes := []string{}
-<<<<<<< HEAD
 	found := false
 	for _, s := range sigs {
-		payload, gotType, err := policy.AttestationToPayloadJSON(ctx, attestation.InToto.Type, s)
-=======
-	candidatesByPredicate := make(map[string][]verifiedCandidate)
-	for i, s := range sigs {
 		payload, gotType, err := attestationToPayloadJSON(attestation.InToto.Type, s)
->>>>>>> 1a484e9a3 (chore(ivpol): remove dependency on the cosign CLI options package (#19204))
 		if err != nil {
 			return fmt.Errorf("converting to consumable policy validation: %w", err)
 		}
