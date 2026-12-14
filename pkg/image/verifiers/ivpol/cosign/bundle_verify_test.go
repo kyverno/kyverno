@@ -416,3 +416,38 @@ func Test_V3Bundle_KeyAttestor_InlineTrustedRoot_TlogIgnored(t *testing.T) {
 		})
 	}
 }
+
+// Test_V3Bundle_CertChainOnlyAttestor_InlineTrustedRoot_NoSignedTimestamps pins
+// that a certChain-only certificate attestor is not treated as keyless. It
+// leaves SigVerifier nil, but its leaf is checked against certChain rather than
+// a Fulcio validity window, so a detected v0.3 bundle must not be made to carry
+// an RFC 3161 timestamp when the tlog is ignored and an inline root is set.
+func Test_V3Bundle_CertChainOnlyAttestor_InlineTrustedRoot_NoSignedTimestamps(t *testing.T) {
+	trustedRootJSON, err := os.ReadFile("testdata/github-trusted-root.json")
+	require.NoError(t, err)
+
+	repo, _ := newBundleRegistry(t)
+	subject := pushSubject(t, repo, "subject")
+	img := fetchTestImage(t, repo.Tag("subject").String())
+
+	bundleJSON, _ := signV3Bundle(t, subject.Digest.Hex, "https://example.com/predicate")
+	pushReferrer(t, repo, subject, bundleJSON, testBundleMediaType, testBundleMediaType)
+
+	caCert, _ := generateRootCA(t)
+	att := &v1beta1.Cosign{
+		Certificate: &v1beta1.Certificate{
+			CertificateChain: &v1beta1.StringOrExpression{Value: string(certToPEM(caCert))},
+		},
+		CTLog:       &v1beta1.CTLog{InsecureIgnoreTlog: true, InsecureIgnoreSCT: true},
+		TrustedRoot: &v1beta1.StringOrExpression{Value: string(trustedRootJSON)},
+	}
+	v := NewVerifier(nil, logr.Discard())
+
+	cOpts, bundles, _, err := v.buildCheckOptsWithBundleDetection(context.TODO(), att, img)
+	require.NoError(t, err)
+	assert.True(t, cOpts.NewBundleFormat)
+	assert.NotEmpty(t, bundles)
+	require.NotNil(t, cOpts.TrustedMaterial, "inline trustedRoot must be honored with the tlog ignored")
+	require.Nil(t, cOpts.SigVerifier, "a certChain-only attestor sets no SigVerifier")
+	assert.False(t, cOpts.UseSignedTimestamps, "a certChain-only attestor must not require signed timestamps")
+}

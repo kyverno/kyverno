@@ -2,7 +2,6 @@ package cosign
 
 import (
 	"context"
-	"crypto"
 	"os"
 	"testing"
 
@@ -10,7 +9,6 @@ import (
 	"github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/sdk/extensions/imagedataloader"
 	"github.com/sigstore/sigstore-go/pkg/root"
-	"github.com/sigstore/sigstore/pkg/signature"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -419,14 +417,11 @@ func TestShouldUseSignedTimestamps(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, trustedMaterial)
 
-	keyVerifier, err := decodePEM([]byte(testPublicKey), crypto.SHA256)
-	require.NoError(t, err)
-
 	tests := []struct {
 		name                string
 		ignoreTlog          bool
 		useSignedTimestamps bool
-		sigVerifier         signature.Verifier
+		keyless             bool
 		trustedMaterial     root.TrustedMaterial
 		wantUseSignedStamps bool
 	}{
@@ -434,6 +429,7 @@ func TestShouldUseSignedTimestamps(t *testing.T) {
 			name:                "bundle detected, tlog ignored, trusted material present -> enable signed timestamps",
 			ignoreTlog:          true,
 			useSignedTimestamps: false,
+			keyless:             true,
 			trustedMaterial:     trustedMaterial,
 			wantUseSignedStamps: true,
 		},
@@ -441,6 +437,7 @@ func TestShouldUseSignedTimestamps(t *testing.T) {
 			name:                "tlog not ignored -> keep default (current time) verification",
 			ignoreTlog:          false,
 			useSignedTimestamps: false,
+			keyless:             true,
 			trustedMaterial:     trustedMaterial,
 			wantUseSignedStamps: false,
 		},
@@ -448,6 +445,7 @@ func TestShouldUseSignedTimestamps(t *testing.T) {
 			name:                "trusted material nil (skipSigstoreInfra fast path) -> do not enable",
 			ignoreTlog:          true,
 			useSignedTimestamps: false,
+			keyless:             true,
 			trustedMaterial:     nil,
 			wantUseSignedStamps: false,
 		},
@@ -455,18 +453,19 @@ func TestShouldUseSignedTimestamps(t *testing.T) {
 			name:                "already using signed timestamps -> no-op",
 			ignoreTlog:          true,
 			useSignedTimestamps: true,
+			keyless:             true,
 			trustedMaterial:     trustedMaterial,
 			wantUseSignedStamps: false,
 		},
 		{
-			// key and certificate attestors set SigVerifier, and cosign then uses
-			// WithNoObserverTimestamps() rather than WithCurrentTime(), so there is no
-			// certificate validity window to work around. Enabling signed timestamps
-			// here would require an RFC 3161 timestamp the bundle need not carry.
-			name:                "sig verifier set (key/cert attestor) with inline trusted root -> do not enable",
+			// Key and certificate attestors verify against their own key or certChain,
+			// not a Fulcio validity window. Enabling signed timestamps here would
+			// require an RFC 3161 timestamp the bundle need not carry. This covers a
+			// certChain-only certificate attestor too, which leaves SigVerifier nil.
+			name:                "key or certificate attestor with inline trusted root -> do not enable",
 			ignoreTlog:          true,
 			useSignedTimestamps: false,
-			sigVerifier:         keyVerifier,
+			keyless:             false,
 			trustedMaterial:     trustedMaterial,
 			wantUseSignedStamps: false,
 		},
@@ -474,7 +473,7 @@ func TestShouldUseSignedTimestamps(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := shouldUseSignedTimestamps(tc.ignoreTlog, tc.useSignedTimestamps, tc.sigVerifier, tc.trustedMaterial)
+			got := shouldUseSignedTimestamps(tc.ignoreTlog, tc.useSignedTimestamps, tc.keyless, tc.trustedMaterial)
 			assert.Equal(t, tc.wantUseSignedStamps, got)
 		})
 	}
