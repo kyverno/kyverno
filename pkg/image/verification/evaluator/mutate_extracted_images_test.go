@@ -28,6 +28,11 @@ func mutateTask(t *testing.T, images imagedataloader.ImageContext, task map[stri
 
 func compileTaskPolicy(t *testing.T, extractors ...string) CompiledPolicy {
 	t.Helper()
+	return compileTaskPolicyWith(t, func(*policiesv1beta1.ImageValidatingPolicySpec) {}, extractors...)
+}
+
+func compileTaskPolicyWith(t *testing.T, edit func(*policiesv1beta1.ImageValidatingPolicySpec), extractors ...string) CompiledPolicy {
+	t.Helper()
 	policy := &policiesv1beta1.ImageValidatingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "ivpol-mutate-extracted"},
 		Spec: policiesv1beta1.ImageValidatingPolicySpec{
@@ -41,6 +46,7 @@ func compileTaskPolicy(t *testing.T, extractors ...string) CompiledPolicy {
 			Expression: expression,
 		})
 	}
+	edit(&policy.Spec)
 	compiled, errs := NewCompiler(nil).Compile(policy, nil)
 	require.Empty(t, errs)
 	return compiled
@@ -348,4 +354,24 @@ func TestMutateDigestKeepsImageCounts(t *testing.T) {
 		image+".contains('@') ? ["+image+", "+image+"] : ["+image+"]")
 	require.NoError(t, err)
 	require.Empty(t, got)
+}
+
+// Validation selects images and applies the policy on the resource as pinned, so a digest that
+// would end either leaves the tag for validation to reject.
+func TestMutateDigestKeepsImagesSelected(t *testing.T) {
+	for name, edit := range map[string]func(*policiesv1beta1.ImageValidatingPolicySpec){
+		"exact image reference": func(spec *policiesv1beta1.ImageValidatingPolicySpec) {
+			spec.MatchImageReferences = []policiesv1beta1.MatchImageReference{{Glob: "example.com/app:v1"}}
+		},
+		"match condition": func(spec *policiesv1beta1.ImageValidatingPolicySpec) {
+			spec.MatchConditions = []admissionregistrationv1.MatchCondition{{Name: "tagged", Expression: "object.spec.steps[0].image.endsWith(':v1')"}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			got, err := mutateTaskWith(t, compileTaskPolicyWith(t, edit, stepImages), mutationImages{}, nil, task(nil, step("example.com/app:v1")))
+			require.NoError(t, err)
+			require.Empty(t, got)
+		})
+	}
 }

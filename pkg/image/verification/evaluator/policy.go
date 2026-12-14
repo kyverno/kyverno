@@ -501,6 +501,36 @@ func (c *compiledPolicy) EnforceRequired(images []string, verifications *imageve
 	return nil
 }
 
+// applies reports whether the policy is evaluated on data: its match conditions hold and no
+// exception exempts the whole resource.
+func (c *compiledPolicy) applies(ctx context.Context, data map[string]any) (bool, error) {
+	matched, err := c.match(ctx, data, c.matchConditions, nil)
+	if err != nil || !matched {
+		return false, err
+	}
+	exceptionData, err := engine.ExceptionActivation(ctx, data)
+	if err != nil {
+		return false, err
+	}
+	// only a full exemption (no Images / AllowedValues) counts. Partial exceptions must not skip
+	// digest pinning for the whole resource — same rule as Evaluate, so validating and mutating
+	// paths stay aligned.
+	for _, polex := range c.exceptions {
+		// Recheck on every admission: the compiled policy may outlive this exception.
+		if polex.IsExpired() {
+			continue
+		}
+		match, err := c.match(ctx, exceptionData, polex.MatchConditions, nil)
+		if err != nil {
+			return false, err
+		}
+		if match && len(polex.Exception.Spec.Images) == 0 && len(polex.Exception.Spec.AllowedValues) == 0 {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // MutateDigest pins the tag of every image matched by the policy's matchImageReferences
 // to its resolved digest, provided the image does not already carry a digest. It only
 // applies to images extracted from the well-known fields of the resource (containers,
@@ -555,35 +585,8 @@ func (c *compiledPolicy) MutateDigestWithActivation(
 	if libctx != nil {
 		data["http"] = http.Context{ContextInterface: libs.NewMockAwareHTTPContext(engine.NewLazyCELHTTPContext(c.namespace), libctx.GetHTTPMocks())}
 	}
-	matched, err := c.match(ctx, data, c.matchConditions, nil)
-	if err != nil {
+	if applies, err := c.applies(ctx, data); err != nil || !applies {
 		return nil, err
-	}
-	if !matched {
-		return nil, nil
-	}
-	exceptionData, err := engine.ExceptionActivation(ctx, data)
-	if err != nil {
-		return nil, err
-	}
-	// skip mutation only for a full exemption (no Images / AllowedValues). Partial
-	// exceptions must not skip digest pinning for the whole resource — same rule as
-	// Evaluate, so validating and mutating paths stay aligned.
-	for _, polex := range c.exceptions {
-		// Recheck on every admission: the compiled policy may outlive this exception.
-		if polex.IsExpired() {
-			continue
-		}
-		match, err := c.match(ctx, exceptionData, polex.MatchConditions, nil)
-		if err != nil {
-			return nil, err
-		}
-		if match {
-			if len(polex.Exception.Spec.Images) > 0 || len(polex.Exception.Spec.AllowedValues) > 0 {
-				continue
-			}
-			return nil, nil
-		}
 	}
 
 	// images in the well-known image fields are read directly, which gives the JSON pointer

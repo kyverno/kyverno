@@ -72,7 +72,8 @@ func walkStrings(pointer string, value any, set func(string), visit func(string,
 // read it, read every field pinned before it, and return the same images as before apart from
 // digests, both with the stand-ins and with the digests that will be written. This leaves alone a
 // field the extractors do not read, and one that pinning would take out of verification, alone or
-// together with others. An image an extractor computes has no field to patch. A field whose
+// together with others. With the real digests, the policy must also still apply to the resource and
+// matchImageReferences still select the image, or validation would skip it. An image an extractor computes has no field to patch. A field whose
 // extraction fails is left alone too, as the digest it was given is made up and a library looking
 // it up can fail for that reason only.
 //
@@ -245,11 +246,18 @@ func (c *compiledPolicy) pinExtractedImages(
 				d.set(d.pinned)
 			}
 			found, err := extract()
+			verified := err == nil && sameImages(found)
+			if verified {
+				verified, err = c.applies(ctx, probed)
+			}
+			if verified {
+				verified, err = matching.MatchImage(ctx, pinned, c.matchImageReferences...)
+			}
 			for _, d := range done {
 				d.set(d.mark)
 			}
 			f.set(f.mark)
-			if err != nil || !sameImages(found) {
+			if err != nil || !verified {
 				logging.WithName("ivpol/mutate").V(2).Info("not pinning image, it would not be verified with its digest", "field", f.pointer)
 				return false
 			}
