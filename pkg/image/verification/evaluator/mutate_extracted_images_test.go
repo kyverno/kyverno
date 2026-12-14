@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
@@ -28,10 +29,10 @@ func mutateTask(t *testing.T, images imagedataloader.ImageContext, task map[stri
 
 func compileTaskPolicy(t *testing.T, extractors ...string) CompiledPolicy {
 	t.Helper()
-	return compileTaskPolicyWith(t, func(*policiesv1beta1.ImageValidatingPolicySpec) {}, extractors...)
+	return compileTaskPolicyWith(t, func(*policiesv1beta1.ImageValidatingPolicySpec) {}, nil, extractors...)
 }
 
-func compileTaskPolicyWith(t *testing.T, edit func(*policiesv1beta1.ImageValidatingPolicySpec), extractors ...string) CompiledPolicy {
+func compileTaskPolicyWith(t *testing.T, edit func(*policiesv1beta1.ImageValidatingPolicySpec), exceptions []*policiesv1beta1.PolicyException, extractors ...string) CompiledPolicy {
 	t.Helper()
 	policy := &policiesv1beta1.ImageValidatingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "ivpol-mutate-extracted"},
@@ -47,7 +48,7 @@ func compileTaskPolicyWith(t *testing.T, edit func(*policiesv1beta1.ImageValidat
 		})
 	}
 	edit(&policy.Spec)
-	compiled, errs := NewCompiler(nil).Compile(policy, nil)
+	compiled, errs := NewCompiler(nil).Compile(policy, exceptions)
 	require.Empty(t, errs)
 	return compiled
 }
@@ -369,7 +370,7 @@ func TestMutateDigestKeepsImagesSelected(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			got, err := mutateTaskWith(t, compileTaskPolicyWith(t, edit, stepImages), mutationImages{}, nil, task(nil, step("example.com/app:v1")))
+			got, err := mutateTaskWith(t, compileTaskPolicyWith(t, edit, nil, stepImages), mutationImages{}, nil, task(nil, step("example.com/app:v1")))
 			require.NoError(t, err)
 			require.Empty(t, got)
 		})
@@ -401,6 +402,33 @@ func TestMutateDigestRollback(t *testing.T) {
 				"metadata":   map[string]any{"name": "build", "namespace": "default", "annotations": map[string]any{"extra": "example.com/extra:v1"}},
 				"spec":       map[string]any{"containers": []any{step("example.com/app:v1")}},
 			}, tc.extractor)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// An exception that comes to match only once the image has a digest would exempt the resource from
+// validation, so it keeps the tag. A partial or expired one does not stop the pin.
+func TestMutateDigestExceptionsOnTheResolvedImage(t *testing.T) {
+	expired := metav1.NewTime(time.Now().Add(-time.Hour))
+	pinned := map[string]any{"/spec/steps/0/image": "example.com/app:v1@" + imageVolumeDigest}
+	for name, tc := range map[string]struct {
+		spec policiesv1beta1.PolicyExceptionSpec
+		want map[string]any
+	}{
+		"full":    {want: map[string]any{}},
+		"partial": {spec: policiesv1beta1.PolicyExceptionSpec{Images: []string{"example.com/other:v1"}}, want: pinned},
+		"expired": {spec: policiesv1beta1.PolicyExceptionSpec{ExpiresAt: &expired}, want: pinned},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			spec := tc.spec
+			spec.PolicyRefs = []policiesv1beta1.PolicyRef{{Name: "ivpol-mutate-extracted", Kind: "ImageValidatingPolicy"}}
+			spec.MatchConditions = []admissionregistrationv1.MatchCondition{{Name: "digest", Expression: "object.spec.steps[0].image.contains('@')"}}
+			compiled := compileTaskPolicyWith(t, func(*policiesv1beta1.ImageValidatingPolicySpec) {},
+				[]*policiesv1beta1.PolicyException{{Spec: spec}}, stepImages)
+			got, err := mutateTaskWith(t, compiled, mutationImages{}, nil, task(nil, step("example.com/app:v1")))
 			require.NoError(t, err)
 			require.Equal(t, tc.want, got)
 		})
