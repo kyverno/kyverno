@@ -14,6 +14,7 @@ import (
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/command"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/output/color"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/output/table"
+	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/test/filter"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	"github.com/kyverno/kyverno/pkg/openreports"
 	"go.yaml.in/yaml/v3"
@@ -178,6 +179,7 @@ func printTestResult(
 	fs billy.Filesystem,
 	resourcePath string,
 	removeColor bool,
+	resourceFilters ...string,
 ) error {
 	testCount := 1
 	for _, test := range tests {
@@ -188,25 +190,33 @@ func printTestResult(
 			trigger = responses.TriggerByOperation[test.Operation]
 		}
 		var resources []string
+		seen := make(map[string]struct{})
+		appendResource := func(key string) {
+			if _, ok := seen[key]; ok {
+				return
+			}
+			seen[key] = struct{}{}
+			resources = append(resources, key)
+		}
 		// The test specifies certain resources to check, results will be checked for those resources only
-		if test.Resources != nil {
+		if len(test.Resources) > 0 || len(test.ResourceSpecs) > 0 {
 			for _, r := range test.Resources {
 				for _, m := range []map[string][]engineapi.EngineResponse{responses.Target, trigger} {
 					for resourceGVKAndName := range m {
 						if r == resourceGVKAndName {
-							resources = append(resources, resourceGVKAndName)
+							appendResource(resourceGVKAndName)
 							continue
 						}
 						nameParts := strings.SplitN(resourceGVKAndName, ",", 4)
 						nsAndName := strings.Split(r, "/")
 						if len(nsAndName) == 1 {
 							if r == nameParts[len(nameParts)-1] {
-								resources = append(resources, resourceGVKAndName)
+								appendResource(resourceGVKAndName)
 							}
 						}
 						if len(nsAndName) == 2 && len(nameParts) >= 2 {
 							if nsAndName[0] == nameParts[len(nameParts)-2] && nsAndName[1] == nameParts[len(nameParts)-1] {
-								resources = append(resources, resourceGVKAndName)
+								appendResource(resourceGVKAndName)
 							}
 						}
 					}
@@ -232,20 +242,22 @@ func printTestResult(
 							continue
 						}
 						if resourceSpec.Name == nameParts[3] {
-							resources = append(resources, resourceGVKAndName)
+							appendResource(resourceGVKAndName)
 						}
 					}
 				}
 			}
-		}
-
-		// The test specifies no resources, check all results
-		if len(resources) == 0 {
+		} else {
+			// The test specifies no resources, check all matching results
 			for r := range responses.Target {
-				resources = append(resources, r)
+				if matchesResourceKeyFilters(resourceFilters, r) {
+					appendResource(r)
+				}
 			}
 			for r := range trigger {
-				resources = append(resources, r)
+				if matchesResourceKeyFilters(resourceFilters, r) {
+					appendResource(r)
+				}
 			}
 		}
 
@@ -672,4 +684,28 @@ func escapeXML(s string) string {
 
 func escapeCDATA(s string) string {
 	return strings.ReplaceAll(s, "]]>", "]]]]><![CDATA[>")
+}
+
+// matchesResourceKeyFilters reports whether a serialized resource key
+// (e.g. "apiVersion,kind,namespace,name") satisfies every pattern in
+// resourceFilters when a test result does not declare explicit resources.
+func matchesResourceKeyFilters(resourceFilters []string, resourceGVKAndName string) bool {
+	if len(resourceFilters) == 0 {
+		return true
+	}
+	nameParts := strings.SplitN(resourceGVKAndName, ",", 4)
+	name := nameParts[len(nameParts)-1]
+	ns := ""
+	if len(nameParts) >= 2 {
+		ns = nameParts[len(nameParts)-2]
+	}
+	for _, pattern := range resourceFilters {
+		matched := filter.MatchesAll([]string{pattern}, resourceGVKAndName) ||
+			filter.MatchesAll([]string{pattern}, name) ||
+			(ns != "" && filter.MatchesAll([]string{pattern}, ns+"/"+name))
+		if !matched {
+			return false
+		}
+	}
+	return true
 }

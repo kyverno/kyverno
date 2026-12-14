@@ -187,6 +187,33 @@ func Test_resource_Apply(t *testing.T) {
 			TestResultData: v1alpha1.TestResultData{Resources: append([]string{}, "bad-deployment-01")},
 		},
 		want: false,
+	}, {
+		name:  "resourceSpecs match by name",
+		value: "demo-*",
+		result: v1alpha1.TestResult{
+			TestResultData: v1alpha1.TestResultData{
+				ResourceSpecs: []v1alpha1.TestResourceSpec{{Name: "demo-blue", Namespace: "default"}},
+			},
+		},
+		want: true,
+	}, {
+		name:  "resourceSpecs match by namespace/name",
+		value: "default/demo-*",
+		result: v1alpha1.TestResult{
+			TestResultData: v1alpha1.TestResultData{
+				ResourceSpecs: []v1alpha1.TestResourceSpec{{Name: "demo-blue", Namespace: "default"}},
+			},
+		},
+		want: true,
+	}, {
+		name:  "resourceSpecs no match",
+		value: "demo-*",
+		result: v1alpha1.TestResult{
+			TestResultData: v1alpha1.TestResultData{
+				ResourceSpecs: []v1alpha1.TestResourceSpec{{Name: "draft-gray", Namespace: "default"}},
+			},
+		},
+		want: false,
 	}}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -348,6 +375,10 @@ func TestExtractResourceFilters(t *testing.T) {
 		name:      "skip *",
 		input:     "resource=*",
 		resources: nil,
+	}, {
+		name:      "skip * and keep subsequent resource filters",
+		input:     "resource=*,resource=demo-*",
+		resources: []string{"demo-*"},
 	}}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
