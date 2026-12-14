@@ -2,6 +2,7 @@ package evaluator
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
@@ -257,4 +258,42 @@ func TestMutateDigestExtractedImageResolutionFailure(t *testing.T) {
 	require.Equal(t, map[string]any{
 		"/spec/steps/1/image": "example.com/app:v1@" + imageVolumeDigest,
 	}, got)
+}
+
+// An extractor sees the resource as the patches to the well-known fields leave it, so an image it
+// reads only then is pinned as well.
+func TestMutateDigestExtractsAfterStandardPatches(t *testing.T) {
+	compiled := compileTaskPolicy(t, "object.spec.containers[0].image.contains('@') ? [string(object.metadata.annotations.extra)] : []")
+	pod := unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata":   map[string]any{"name": "build", "namespace": "default", "annotations": map[string]any{"extra": "example.com/extra:v1"}},
+		"spec":       map[string]any{"containers": []any{step("example.com/app:v1")}},
+	}}
+	got, err := mutateTaskWith(t, compiled, mutationImages{}, nil, pod.Object)
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{
+		"/spec/containers/0/image":    "example.com/app:v1@" + imageVolumeDigest,
+		"/metadata/annotations/extra": "example.com/extra:v1@" + imageVolumeDigest,
+	}, got)
+}
+
+// The stand-in digest ends in a digit and the mock digest in "a": only the real value shows that
+// pinning takes this image out of the extractor.
+func TestMutateDigestChecksTheResolvedDigest(t *testing.T) {
+	got, err := mutateTask(t, mutationImages{}, task(nil, step("example.com/app:v1")),
+		"object.spec.steps.map(s, s.image).filter(i, !i.endsWith('a'))")
+	require.NoError(t, err)
+	require.Empty(t, got)
+}
+
+// Copies of an image that no extractor reads do not use up the budget of the one that is read.
+func TestMutateDigestIgnoresUnreadCopies(t *testing.T) {
+	annotations := map[string]any{}
+	for i := range maxProbes {
+		annotations[fmt.Sprintf("copy-%03d", i)] = "example.com/app:v1"
+	}
+	got, err := mutateTask(t, mutationImages{}, task(annotations, step("example.com/app:v1")), stepImages)
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{"/spec/steps/0/image": "example.com/app:v1@" + imageVolumeDigest}, got)
 }

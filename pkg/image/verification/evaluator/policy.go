@@ -600,8 +600,8 @@ func (c *compiledPolicy) MutateDigestWithActivation(
 	var errs []error
 	// handled holds the fields that already have a patch or a resolution error
 	handled := sets.New[string]()
-	// pin reports whether the field got a patch
-	pin := func(pointer, image string) bool {
+	// pin reports whether the field got a patch; safe, if not nil, can veto the value
+	pin := func(pointer, image string, safe func(pinned string) bool) bool {
 		handled.Insert(pointer)
 		data, err := imgCtx.Get(ctx, image, imageverify.WithRequestContext(ctx, c.authOpts), c.nameOpts)
 		if err != nil {
@@ -613,10 +613,14 @@ func (c *compiledPolicy) MutateDigestWithActivation(
 			errs = append(errs, fmt.Errorf("failed to resolve digest for image %s: %w", image, err))
 			return false
 		}
+		pinned := image + "@" + data.Digest
+		if safe != nil && !safe(pinned) {
+			return false
+		}
 		patches = append(patches, jsonpatch.JsonPatchOperation{
 			Operation: "replace",
 			Path:      pointer,
-			Value:     image + "@" + data.Digest,
+			Value:     pinned,
 		})
 		return true
 	}
@@ -635,7 +639,7 @@ func (c *compiledPolicy) MutateDigestWithActivation(
 			} else if !apply {
 				continue
 			}
-			pin(info.Pointer, image)
+			pin(info.Pointer, image, nil)
 		}
 	}
 	// the profile without a resource type holds only the policy's own extractors
@@ -646,9 +650,9 @@ func (c *compiledPolicy) MutateDigestWithActivation(
 			c.bindLibraries(ctx, libctx, data)
 			bind = func(data map[string]any) { c.bindVariables(ctx, data, nil) }
 		}
-		patched := sets.New[string]()
+		patched := map[string]string{}
 		for _, patch := range patches {
-			patched.Insert(patch.Path)
+			patched[patch.Path] = fmt.Sprint(patch.Value)
 		}
 		if err := c.pinExtractedImages(ctx, data, bind, custom, resource, handled, patched, pin); err != nil {
 			errs = append(errs, err)
