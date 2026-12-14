@@ -135,3 +135,110 @@ func Test_Validate_BadExpressionReportsFieldPath(t *testing.T) {
 	assert.Assert(t, err != nil)
 	assert.Assert(t, strings.Contains(err.Error(), "spec.projections[0].expression"), "error should name the projection's field path, got: %v", err)
 }
+
+func TestValidateDeprecatedJMESPathFunctions(t *testing.T) {
+	tests := []struct {
+		name           string
+		resource       []byte
+		wantWarnings   []string
+		notWantSubstrs []string
+	}{
+		{
+			name: "sha1 and md5 emit warnings with projection field index",
+			resource: []byte(`{
+				"apiVersion": "kyverno.io/v2beta1",
+				"kind": "GlobalContextEntry",
+				"metadata": {"name": "test-deprecated-hashes"},
+				"spec": {
+					"kubernetesResource": {"group": "", "version": "v1", "resource": "pods"},
+					"projections": [
+						{"name": "p0", "jmesPath": "sha1([0].metadata.name)"},
+						{"name": "p1", "jmesPath": "md5([0].metadata.name)"}
+					]
+				}
+			}`),
+			wantWarnings: []string{
+				"spec.projections[0].jmesPath uses deprecated JMESPath function sha1(), which will be removed in a future release; use sha256() instead",
+				"spec.projections[1].jmesPath uses deprecated JMESPath function md5(), which will be removed in a future release; use sha256() instead",
+			},
+		},
+		{
+			name: "repeated deprecated function call emits single warning per function",
+			resource: []byte(`{
+				"apiVersion": "kyverno.io/v2beta1",
+				"kind": "GlobalContextEntry",
+				"metadata": {"name": "test-repeated-sha1"},
+				"spec": {
+					"kubernetesResource": {"group": "", "version": "v1", "resource": "pods"},
+					"projections": [
+						{"name": "p0", "jmesPath": "join('-', [sha1([0].metadata.name), sha1([0].metadata.namespace)])"}
+					]
+				}
+			}`),
+			wantWarnings: []string{
+				"spec.projections[0].jmesPath uses deprecated JMESPath function sha1(), which will be removed in a future release; use sha256() instead",
+			},
+		},
+		{
+			name: "nondeprecated sha256 control emits no function warning",
+			resource: []byte(`{
+				"apiVersion": "kyverno.io/v2beta1",
+				"kind": "GlobalContextEntry",
+				"metadata": {"name": "test-sha256-control"},
+				"spec": {
+					"kubernetesResource": {"group": "", "version": "v1", "resource": "pods"},
+					"projections": [
+						{"name": "p0", "jmesPath": "sha256([0].metadata.name)"}
+					]
+				}
+			}`),
+			notWantSubstrs: []string{
+				"uses deprecated JMESPath function",
+			},
+		},
+		{
+			name: "quoted text mentioning sha1 or md5 emits no function warning",
+			resource: []byte(`{
+				"apiVersion": "kyverno.io/v2beta1",
+				"kind": "GlobalContextEntry",
+				"metadata": {"name": "test-quoted-control"},
+				"spec": {
+					"kubernetesResource": {"group": "", "version": "v1", "resource": "pods"},
+					"projections": [
+						{"name": "p0", "jmesPath": "contains([0].metadata.name, 'sha1(x) md5(y)')"}
+					]
+				}
+			}`),
+			notWantSubstrs: []string{
+				"uses deprecated JMESPath function",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gctx, err := admissionutils.UnmarshalGlobalContextEntry(tt.resource)
+			assert.NilError(t, err)
+
+			warnings, err := Validate(context.Background(), logging.GlobalLogger(), gctx)
+			assert.NilError(t, err)
+
+			for _, want := range tt.wantWarnings {
+				found := false
+				for _, w := range warnings {
+					if w == want {
+						found = true
+						break
+					}
+				}
+				assert.Assert(t, found, "expected warning %q in %v", want, warnings)
+			}
+
+			for _, w := range warnings {
+				for _, bad := range tt.notWantSubstrs {
+					assert.Assert(t, !strings.Contains(w, bad), "unexpected warning %q containing %q", w, bad)
+				}
+			}
+		})
+	}
+}

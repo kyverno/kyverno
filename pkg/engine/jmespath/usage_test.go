@@ -80,3 +80,25 @@ func TestUsedFunctionNames(t *testing.T) {
 		})
 	}
 }
+
+func TestDeprecatedFunctionReplacement(t *testing.T) {
+	tests := []struct {
+		fn              string
+		wantReplacement string
+		wantDeprecated  bool
+	}{
+		{fn: "sha1", wantReplacement: "sha256", wantDeprecated: true},
+		{fn: "md5", wantReplacement: "sha256", wantDeprecated: true},
+		{fn: "sha256", wantReplacement: "", wantDeprecated: false},
+		{fn: "add", wantReplacement: "", wantDeprecated: false},
+		{fn: "", wantReplacement: "", wantDeprecated: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.fn, func(t *testing.T) {
+			got, ok := DeprecatedFunctionReplacement(tt.fn)
+			assert.Equal(t, tt.wantDeprecated, ok)
+			assert.Equal(t, tt.wantReplacement, got)
+		})
+	}
+}

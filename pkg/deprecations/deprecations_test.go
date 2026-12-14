@@ -225,3 +225,46 @@ func TestNormalizeFieldPath(t *testing.T) {
 func ptr[T any](v T) *T {
 	return &v
 }
+
+func TestBuildJMESPathFunctionWarning(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name        string
+		field       string
+		fn          string
+		replacement string
+		want        DeprecationWarning
+	}{
+		{
+			name:        "sha1 replacement",
+			field:       "spec.projections[0].jmesPath",
+			fn:          "sha1",
+			replacement: "sha256",
+			want: DeprecationWarning{
+				Field:       "spec.projections[0].jmesPath",
+				Replacement: "sha256",
+				Message:     "spec.projections[0].jmesPath uses deprecated JMESPath function sha1(), which will be removed in a future release; use sha256() instead",
+			},
+		},
+		{
+			name:        "md5 replacement",
+			field:       "spec.projections[1].jmesPath",
+			fn:          "md5",
+			replacement: "sha256",
+			want: DeprecationWarning{
+				Field:       "spec.projections[1].jmesPath",
+				Replacement: "sha256",
+				Message:     "spec.projections[1].jmesPath uses deprecated JMESPath function md5(), which will be removed in a future release; use sha256() instead",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := BuildJMESPathFunctionWarning(tt.field, tt.fn, tt.replacement)
+			if got != tt.want {
+				t.Errorf("BuildJMESPathFunctionWarning(%q, %q, %q) = %+v, want %+v", tt.field, tt.fn, tt.replacement, got, tt.want)
+			}
+		})
+	}
+}
