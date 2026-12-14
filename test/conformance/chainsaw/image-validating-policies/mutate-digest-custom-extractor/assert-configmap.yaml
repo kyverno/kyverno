@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mutate-digest-custom
+  namespace: default
+# the signed image was pinned to the digest it was verified at
+(starts_with(metadata.annotations."example.com/image", 'ghcr.io/kyverno/test-verify-image:signed@sha256:')): true
