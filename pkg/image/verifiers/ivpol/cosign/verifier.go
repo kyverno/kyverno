@@ -20,7 +20,6 @@ import (
 	"github.com/sigstore/cosign/v3/pkg/oci"
 	ociremote "github.com/sigstore/cosign/v3/pkg/oci/remote"
 	ocistatic "github.com/sigstore/cosign/v3/pkg/oci/static"
-	"github.com/sigstore/cosign/v3/pkg/policy"
 	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
 	sgbundle "github.com/sigstore/sigstore-go/pkg/bundle"
 	"github.com/sigstore/sigstore-go/pkg/root"
@@ -353,7 +352,7 @@ func (v *Verifier) VerifyAttestationSignature(ctx context.Context, image *imaged
 	checkedTypes := []string{}
 	found := false
 	for _, s := range sigs {
-		payload, gotType, err := policy.AttestationToPayloadJSON(ctx, attestation.InToto.Type, s)
+		payload, gotType, err := attestationToPayloadJSON(attestation.InToto.Type, s)
 		if err != nil {
 			return fmt.Errorf("converting to consumable policy validation: %w", err)
 		}
