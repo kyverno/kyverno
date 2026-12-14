@@ -1,0 +1,21 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: apply-report-json-namespaced
+spec:
+  steps:
+    - name: namespaced-report-is-json
+      try:
+        - command:
+            entrypoint: kyverno
+            args: [apply, policy.yaml, --resource, resource.yaml, --policy-report, --output-format, json]
+            check:
+              ($error): null
+              ($stderr): ''
+              (json_parse($stdout).kind): Report
+              (json_parse($stdout).metadata.namespace): team-a
+              (json_parse($stdout).summary.pass): 1
+              (json_parse($stdout).results[0].policy): team-a/require-owner-label
+              (json_parse($stdout).results[0].result): pass
+              (json_parse($stdout).results[0].resources[0].name): demo
