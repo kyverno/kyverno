@@ -1026,6 +1026,13 @@ func TestGetGpolTriggers_NamespaceSelectorClusterScoped(t *testing.T) {
 			group:     "example.org",
 			resources: []string{"namespaces"},
 		},
+		{
+			name:      "selector keeps a matching namespaces resource from another group",
+			selector:  &metav1.LabelSelector{MatchLabels: map[string]string{"team": "a"}},
+			group:     "example.org",
+			resources: []string{"namespaces"},
+			wantNames: []string{"other-1"},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
