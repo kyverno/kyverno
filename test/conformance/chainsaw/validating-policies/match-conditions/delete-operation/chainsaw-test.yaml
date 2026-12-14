@@ -1,0 +1,58 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: delete-operation
+spec:
+  steps:
+  # resources come first so that cleanup, which runs in reverse, removes the policies before the pods
+  - name: create resources
+    try:
+    - apply:
+        file: resources.yaml
+  - name: create policies
+    try:
+    - apply:
+        file: policies.yaml
+  - name: wait-fail-policy-ready
+    use:
+      template: ../../../_step-templates/validating-policy-ready.yaml
+      with:
+        bindings:
+        - name: name
+          value: vpol-delete-match-fail
+  - name: wait-ignore-policy-ready
+    use:
+      template: ../../../_step-templates/validating-policy-ready.yaml
+      with:
+        bindings:
+        - name: name
+          value: vpol-delete-match-ignore
+  - name: delete with failurePolicy fail
+    try:
+    - script:
+        content: |
+          set -eu
+          ns=vpol-delete-match-fail
+          # the condition excludes this user, so the webhook must be skipped
+          kubectl delete pod protected -n $ns --as=excluded-user --dry-run=server
+          # this user is selected, so Kyverno must be called and deny
+          if out=$(kubectl delete pod protected -n $ns --as=selected-user --dry-run=server 2>&1); then
+            echo "delete was allowed: $out"; exit 1
+          fi
+          echo "$out"
+          echo "$out" | grep -q "protected pods cannot be deleted"
+  - name: delete with failurePolicy ignore
+    try:
+    - script:
+        content: |
+          set -eu
+          ns=vpol-delete-match-ignore
+          # the condition excludes this user, so the webhook must be skipped
+          kubectl delete pod protected -n $ns --as=excluded-user --dry-run=server
+          # this user is selected, so Kyverno must be called and deny
+          if out=$(kubectl delete pod protected -n $ns --as=selected-user --dry-run=server 2>&1); then
+            echo "delete was allowed: $out"; exit 1
+          fi
+          echo "$out"
+          echo "$out" | grep -q "protected pods cannot be deleted"
