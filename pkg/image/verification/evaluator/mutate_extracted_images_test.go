@@ -48,11 +48,17 @@ func compileTaskPolicy(t *testing.T, extractors ...string) CompiledPolicy {
 
 func mutateTaskWith(t *testing.T, compiled CompiledPolicy, images imagedataloader.ImageContext, libctx libs.Context, task map[string]any) (map[string]any, error) {
 	t.Helper()
+	return mutateRequest(t, compiled, images, libctx, task, task, nil)
+}
+
+// mutateRequest admits task, sent as raw in the request, as a create, or as an update of old.
+func mutateRequest(t *testing.T, compiled CompiledPolicy, images imagedataloader.ImageContext, libctx libs.Context, task, rawTask, old map[string]any) (map[string]any, error) {
+	t.Helper()
 	resource := unstructured.Unstructured{Object: task}
 	original := resource.DeepCopy()
 	gvk := schema.GroupVersionKind{Group: "tekton.dev", Version: "v1", Kind: "Task"}
 	gvr := metav1.GroupVersionResource{Group: "tekton.dev", Version: "v1", Resource: "tasks"}
-	raw, err := resource.MarshalJSON()
+	raw, err := (&unstructured.Unstructured{Object: rawTask}).MarshalJSON()
 	require.NoError(t, err)
 	request := &admissionv1.AdmissionRequest{
 		Operation:       admissionv1.Create,
@@ -63,7 +69,16 @@ func mutateTaskWith(t *testing.T, compiled CompiledPolicy, images imagedataloade
 		Namespace:       "default",
 		Object:          runtime.RawExtension{Raw: raw},
 	}
-	attr := admission.NewAttributesRecord(&resource, nil, gvk, "default", "build", schema.GroupVersionResource(gvr), "", admission.Create, nil, false, nil)
+	operation := admission.Create
+	var oldObject runtime.Object
+	if old != nil {
+		operation = admission.Update
+		request.Operation = admissionv1.Update
+		oldObject = &unstructured.Unstructured{Object: old}
+		request.OldObject.Raw, err = (&unstructured.Unstructured{Object: old}).MarshalJSON()
+		require.NoError(t, err)
+	}
+	attr := admission.NewAttributesRecord(&resource, oldObject, gvk, "default", "build", schema.GroupVersionResource(gvr), "", operation, nil, false, nil)
 
 	patches, err := compiled.MutateDigest(context.Background(), images, nil, nil, attr, request, nil, resource, nil, config.NewDefaultConfiguration(false), libctx)
 	require.Equal(t, original.Object, resource.Object, "the admitted object must not be modified")
@@ -296,4 +311,41 @@ func TestMutateDigestIgnoresUnreadCopies(t *testing.T) {
 	got, err := mutateTask(t, mutationImages{}, task(annotations, step("example.com/app:v1")), stepImages)
 	require.NoError(t, err)
 	require.Equal(t, map[string]any{"/spec/steps/0/image": "example.com/app:v1@" + imageVolumeDigest}, got)
+}
+
+// request.object is what the request carried, which validation sees too: it is not replaced by the
+// resource being patched.
+func TestMutateDigestKeepsRawRequestObject(t *testing.T) {
+	compiled := compileTaskPolicy(t, "has(request.object.metadata.namespace) ? [] : request.object.spec.steps.map(s, s.image)")
+	raw := task(nil, step("example.com/app:v1"))
+	delete(raw["metadata"].(map[string]any), "namespace")
+	got, err := mutateRequest(t, compiled, mutationImages{}, nil, task(nil, step("example.com/app:v1")), raw, nil)
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{"/spec/steps/0/image": "example.com/app:v1@" + imageVolumeDigest}, got)
+}
+
+// An image read from the old object is not traced to the field of the new one holding the same
+// string.
+func TestMutateDigestDoesNotPatchForOldObject(t *testing.T) {
+	for name, extractor := range map[string]string{
+		"oldObject":         "oldObject.spec.steps.map(s, s.image)",
+		"request.oldObject": "request.oldObject.spec.steps.map(s, s.image)",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			object := task(nil, step("example.com/app:v1"))
+			got, err := mutateRequest(t, compileTaskPolicy(t, extractor), mutationImages{}, nil, object, object, task(nil, step("example.com/app:v1")))
+			require.NoError(t, err)
+			require.Empty(t, got)
+		})
+	}
+}
+
+// Pinning must not change how many times an extractor lists an image.
+func TestMutateDigestKeepsImageCounts(t *testing.T) {
+	image := "object.spec.steps[0].image"
+	got, err := mutateTask(t, mutationImages{}, task(nil, step("example.com/app:v1")),
+		image+".contains('@') ? ["+image+", "+image+"] : ["+image+"]")
+	require.NoError(t, err)
+	require.Empty(t, got)
 }

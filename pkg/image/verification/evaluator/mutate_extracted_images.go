@@ -12,6 +12,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/cel/matching"
 	"github.com/kyverno/kyverno/pkg/logging"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
 )
 
@@ -21,13 +22,14 @@ var probePrefix = "@sha256:" + strings.Repeat("0", 48)
 
 func probeDigest(field int) string { return fmt.Sprintf("%s%016d", probePrefix, field) }
 
-// withoutDigests returns the set of images with their digests, real or stand-in, removed.
-func withoutDigests(images []string) sets.Set[string] {
-	out := sets.New[string]()
+// withoutDigests returns the images, sorted, with their digests, real or stand-in, removed.
+func withoutDigests(images []string) []string {
+	out := make([]string, 0, len(images))
 	for _, image := range images {
 		image, _, _ = strings.Cut(image, "@")
-		out.Insert(image)
+		out = append(out, image)
 	}
+	slices.Sort(out)
 	return out
 }
 
@@ -74,6 +76,9 @@ func walkStrings(pointer string, value any, set func(string), visit func(string,
 // extraction fails is left alone too, as the digest it was given is made up and a library looking
 // it up can fail for that reason only.
 //
+// The result is false if, with every digest written, an extractor would list an image more or less
+// often than before, in which case none of the patches made here should be kept.
+//
 // patched holds the values of the fields pinned already, and handled the fields not to try. bind,
 // if not nil, adds the variables to the data of each extraction.
 func (c *compiledPolicy) pinExtractedImages(
@@ -85,15 +90,39 @@ func (c *compiledPolicy) pinExtractedImages(
 	handled sets.Set[string],
 	patched map[string]string,
 	pin func(pointer, image string, safe func(pinned string) bool) bool,
-) error {
+) (bool, error) {
 	object := resource.DeepCopy().Object
 	probed := maps.Clone(data)
 	probed[engine.ObjectKey] = object
-	// extractors can read the same object through request.object
+	// extractors can read the object through request.object too, which validation leaves as it came
+	// in the request, so it gets a copy of its own that is given the same values field by field
+	type mirrored struct {
+		value string
+		set   func(string)
+	}
+	mirror := map[string]mirrored{}
 	if request, ok := data[engine.RequestKey].(map[string]any); ok && request["object"] != nil {
+		raw := runtime.DeepCopyJSONValue(request["object"])
 		request = maps.Clone(request)
-		request["object"] = object
+		request["object"] = raw
 		probed[engine.RequestKey] = request
+		_ = walkStrings("", raw, nil, func(pointer, value string, set func(string)) error {
+			mirror[pointer] = mirrored{value, set}
+			return nil
+		})
+	}
+	// walk visits the strings of object with a setter that keeps request.object in step
+	walk := func(visit func(string, string, func(string)) error) {
+		_ = walkStrings("", object, nil, func(pointer, value string, set func(string)) error {
+			if other, ok := mirror[pointer]; ok && other.value == value {
+				own := set
+				set = func(s string) {
+					own(s)
+					other.set(s)
+				}
+			}
+			return visit(pointer, value, set)
+		})
 	}
 	extract := func() (map[string][]string, error) {
 		// variables are cached once read, so each extraction needs its own
@@ -104,7 +133,7 @@ func (c *compiledPolicy) pinExtractedImages(
 	}
 
 	// extract from the resource as the earlier patches leave it, which is what validation sees
-	_ = walkStrings("", object, nil, func(pointer, _ string, set func(string)) error {
+	walk(func(pointer, _ string, set func(string)) error {
 		if pinned, ok := patched[pointer]; ok {
 			set(pinned)
 		}
@@ -113,10 +142,10 @@ func (c *compiledPolicy) pinExtractedImages(
 
 	baseline, err := extract()
 	if err != nil {
-		return fmt.Errorf("failed to extract images: %w", err)
+		return true, fmt.Errorf("failed to extract images: %w", err)
 	}
 	wanted := sets.New[string]()
-	expected := map[string]sets.Set[string]{}
+	expected := map[string][]string{}
 	for name, images := range baseline {
 		expected[name] = withoutDigests(images)
 		for _, image := range images {
@@ -124,18 +153,18 @@ func (c *compiledPolicy) pinExtractedImages(
 				continue
 			}
 			if apply, err := matching.MatchImage(ctx, image, c.matchImageReferences...); err != nil {
-				return err
+				return true, err
 			} else if apply {
 				wanted.Insert(image)
 			}
 		}
 	}
 	if wanted.Len() == 0 {
-		return nil
+		return true, nil
 	}
 	sameImages := func(found map[string][]string) bool {
 		for name, images := range found {
-			if !withoutDigests(images).Equal(expected[name]) {
+			if !sets.New(withoutDigests(images)...).Equal(sets.New(expected[name]...)) {
 				return false
 			}
 		}
@@ -149,7 +178,7 @@ func (c *compiledPolicy) pinExtractedImages(
 		mark, pinned string
 	}
 	var candidates, done []field
-	_ = walkStrings("", object, nil, func(pointer, value string, set func(string)) error {
+	walk(func(pointer, value string, set func(string)) error {
 		if wanted.Has(value) && !handled.Has(pointer) {
 			candidates = append(candidates, field{pointer: pointer, image: value, set: set})
 		}
@@ -234,5 +263,23 @@ func (c *compiledPolicy) pinExtractedImages(
 		done = append(done, f)
 		return nil
 	}
-	return locate(candidates)
+	located := locate(candidates)
+	if len(done) == 0 {
+		return true, located
+	}
+	// counted only now: distinct() lists an image twice while just one of its fields is pinned
+	for _, d := range done {
+		d.set(d.pinned)
+	}
+	found, err := extract()
+	if err != nil {
+		return false, located
+	}
+	for name, images := range found {
+		if !slices.Equal(withoutDigests(images), expected[name]) {
+			logging.WithName("ivpol/mutate").V(2).Info("not pinning extracted images, the extractor would list them differently", "extractor", name)
+			return false, located
+		}
+	}
+	return true, located
 }
