@@ -687,7 +687,7 @@ func escapeCDATA(s string) string {
 }
 
 // matchesResourceKeyFilters reports whether a serialized resource key
-// (e.g. "apiVersion,kind,namespace,name") satisfies every pattern in
+// (e.g. "apiVersion,kind,namespace,name") matches any pattern in
 // resourceFilters when a test result does not declare explicit resources.
 func matchesResourceKeyFilters(resourceFilters []string, resourceGVKAndName string) bool {
 	if len(resourceFilters) == 0 {
@@ -699,13 +699,7 @@ func matchesResourceKeyFilters(resourceFilters []string, resourceGVKAndName stri
 	if len(nameParts) >= 2 {
 		ns = nameParts[len(nameParts)-2]
 	}
-	for _, pattern := range resourceFilters {
-		matched := filter.MatchesAll([]string{pattern}, resourceGVKAndName) ||
-			filter.MatchesAll([]string{pattern}, name) ||
-			(ns != "" && filter.MatchesAll([]string{pattern}, ns+"/"+name))
-		if !matched {
-			return false
-		}
-	}
-	return true
+	return filter.MatchesAny(resourceFilters, resourceGVKAndName) ||
+		filter.MatchesAny(resourceFilters, name) ||
+		(ns != "" && filter.MatchesAny(resourceFilters, ns+"/"+name))
 }

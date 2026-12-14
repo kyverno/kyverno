@@ -73,24 +73,24 @@ func MatchesResourceSpec(pattern string, spec v1alpha1.TestResourceSpec) bool {
 	return false
 }
 
-// MatchesAll reports whether value matches every wildcard pattern in patterns.
-func MatchesAll(patterns []string, value string) bool {
+// MatchesAny reports whether value matches any wildcard pattern in patterns.
+func MatchesAny(patterns []string, value string) bool {
 	for _, p := range patterns {
-		if !wildcard.Match(p, value) {
-			return false
+		if wildcard.Match(p, value) {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
-// MatchesAllSpec reports whether spec matches every wildcard pattern in patterns.
-func MatchesAllSpec(patterns []string, spec v1alpha1.TestResourceSpec) bool {
+// MatchesAnySpec reports whether spec matches any wildcard pattern in patterns.
+func MatchesAnySpec(patterns []string, spec v1alpha1.TestResourceSpec) bool {
 	for _, p := range patterns {
-		if !MatchesResourceSpec(p, spec) {
-			return false
+		if MatchesResourceSpec(p, spec) {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 type composite struct {
