@@ -37,43 +37,53 @@ func NewExpressionCache() *expressionCache {
 func (c *expressionCache) GetOrCompile(condition admissionregistrationv1.MatchCondition) *compiledExpression {
 	hash := c.hashMatchCondition(condition)
 
-	c.mu.RLock()
-	if cached, exists := c.cache[hash]; exists {
+	for {
+		c.mu.RLock()
+		if cached, exists := c.cache[hash]; exists {
+			c.mu.RUnlock()
+			return cached
+		}
+		// Snapshot under the same lock: the compiler reads the map, and AddExpression
+		// writes to it concurrently.
+		preexisting := maps.Clone(c.preexistingExpressions)
 		c.mu.RUnlock()
-		return cached
+
+		isPreexisting := preexisting[condition.Expression]
+		errors := compiler.CompileMatchConditionsWithKubernetesEnv([]admissionregistrationv1.MatchCondition{condition}, preexisting)
+
+		compiled := &compiledExpression{
+			expression: condition.Expression,
+			hash:       hash,
+			errors:     errors,
+			isValid:    len(errors) == 0,
+			compiledAt: time.Now(),
+			isStored:   isPreexisting,
+		}
+
+		if result, ok := c.publish(compiled); ok {
+			return result
+		}
 	}
-	// Snapshot under the same lock: the compiler reads the map, and AddExpression
-	// writes to it concurrently.
-	preexisting := maps.Clone(c.preexistingExpressions)
-	c.mu.RUnlock()
-
-	isPreexisting := preexisting[condition.Expression]
-	errors := compiler.CompileMatchConditionsWithKubernetesEnv([]admissionregistrationv1.MatchCondition{condition}, preexisting)
-
-	compiled := &compiledExpression{
-		expression: condition.Expression,
-		hash:       hash,
-		errors:     errors,
-		isValid:    len(errors) == 0,
-		compiledAt: time.Now(),
-		isStored:   isPreexisting,
-	}
-
-	return c.publish(compiled)
 }
 
-// publish stores a result compiled outside the lock. If AddExpression cached the
-// condition meanwhile, that entry was compiled in the stored-expression environment
-// and must not be overwritten by a result from the stricter new-expression one.
-func (c *expressionCache) publish(compiled *compiledExpression) *compiledExpression {
+// publish stores a result compiled outside the lock against a snapshot in which the
+// expression's stored status was compiled.isStored. It returns false if that status
+// changed meanwhile (AddExpression registered the same expression, possibly under a
+// different condition name), so the caller recompiles from a fresh snapshot instead
+// of caching a result from the stricter new-expression environment. If AddExpression
+// cached this exact condition meanwhile, that entry is returned and kept.
+func (c *expressionCache) publish(compiled *compiledExpression) (*compiledExpression, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if existing, exists := c.cache[compiled.hash]; exists {
-		return existing
+		return existing, true
+	}
+	if c.preexistingExpressions[compiled.expression] != compiled.isStored {
+		return nil, false
 	}
 	c.cache[compiled.hash] = compiled
 	c.preexistingExpressions[compiled.expression] = true
-	return compiled
+	return compiled, true
 }
 
 func (c *expressionCache) FilterValidMatchConditions(conditions []admissionregistrationv1.MatchCondition) []admissionregistrationv1.MatchCondition {

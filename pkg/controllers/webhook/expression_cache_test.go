@@ -75,7 +75,35 @@ func TestExpressionCachePublishKeepsEntryAddedMeanwhile(t *testing.T) {
 		hash:       cache.hashMatchCondition(condition),
 		isValid:    false,
 	}
-	assert.Same(t, added, cache.publish(stale))
+	got, ok := cache.publish(stale)
+	assert.True(t, ok)
+	assert.Same(t, added, got)
 	assert.Same(t, added, cache.GetOrCompile(condition))
 	assert.True(t, cache.GetOrCompile(condition).isValid)
+}
+
+// AddExpression registering the same expression under another condition name after
+// the snapshot changes its stored status, so the stale result must be rejected.
+func TestExpressionCachePublishRejectsStaleStoredStatus(t *testing.T) {
+	t.Parallel()
+	cache := NewExpressionCache()
+	expression := "request.userInfo.username != 'foo'"
+	renamed := admissionregistrationv1.MatchCondition{Name: "renamed", Expression: expression}
+	condition := admissionregistrationv1.MatchCondition{Name: "cond", Expression: expression}
+
+	cache.AddExpression(renamed)
+
+	stale := &compiledExpression{
+		expression: expression,
+		hash:       cache.hashMatchCondition(condition),
+		isValid:    false,
+		isStored:   false,
+	}
+	got, ok := cache.publish(stale)
+	assert.False(t, ok)
+	assert.Nil(t, got)
+
+	recompiled := cache.GetOrCompile(condition)
+	assert.True(t, recompiled.isStored)
+	assert.True(t, recompiled.isValid)
 }
