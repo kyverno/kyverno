@@ -164,6 +164,10 @@ func TestRewriteExceptions_AliasedObject(t *testing.T) {
 		{name: "request.oldObject is null when the request has none", config: AutogenDefaults, expr: "cel.bind(p, request.oldObject, p == null)", object: deployment("x"), want: true},
 		{name: "raw request.oldObject differs from oldObject, untrusted raw", config: AutogenDefaults, expr: "cel.bind(r, request, r.oldObject.spec.containers.all(c, c.image.startsWith('ghcr.io/trusted/')))", object: deployment("x"), old: deployment("ghcr.io/trusted/a:1"), reqOld: deployment("docker.io/evil/a:1"), want: false},
 		{name: "raw request.oldObject differs from oldObject, trusted raw", config: AutogenDefaults, expr: "cel.bind(r, request, r.oldObject.spec.containers.all(c, c.image.startsWith('ghcr.io/trusted/')))", object: deployment("x"), old: deployment("docker.io/evil/a:1"), reqOld: deployment("ghcr.io/trusted/a:1"), want: true},
+		{name: "an empty request.oldObject map stays empty", config: AutogenDefaults, expr: "cel.bind(p, request.oldObject, size(p) == 0)", object: deployment("x"), reqOld: map[string]any(nil), want: true},
+		{name: "an empty request.object map stays empty", config: AutogenCronjobs, expr: "cel.bind(r, request, size(r.object) == 0 && r.oldObject.spec.containers.size() == 1)", object: cronjob("x"), old: cronjob("x"), reqObject: map[string]any(nil), want: true},
+		{name: "an empty object map stays empty", config: AutogenDefaults, expr: "cel.bind(p, object, size(p) == 0)", object: map[string]any{}, want: true},
+		{name: "an object without a pod template has no spec", config: AutogenDefaults, expr: "cel.bind(p, object, !has(p.spec))", object: map[string]any{"metadata": map[string]any{"name": "web"}}, want: true},
 		{name: "mixed alias and direct request read, cronjob", config: AutogenCronjobs, expr: "cel.bind(p, object, true) && request.object.spec.?containers.orValue([]).all(c, c.image.startsWith('ghcr.io/trusted/'))", object: cronjob("docker.io/evil/a:1"), want: false},
 		{name: "trailing comment", config: AutogenDefaults, expr: "cel.bind(p, object, p.spec.containers.size() == 1) // one container", object: deployment("x"), want: true},
 	}
