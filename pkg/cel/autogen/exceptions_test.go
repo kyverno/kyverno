@@ -137,7 +137,10 @@ func TestRewriteExceptions_AliasedObject(t *testing.T) {
 		expr   string
 		object any
 		old    any
-		want   bool
+		// reqObject and reqOld replace request.object and request.oldObject when set
+		reqObject any
+		reqOld    any
+		want      bool
 	}{
 		{name: "trusted deployment", config: AutogenDefaults, expr: "cel.bind(p, object, " + trusted + ")", object: deployment("ghcr.io/trusted/a:1"), want: true},
 		{name: "untrusted deployment", config: AutogenDefaults, expr: "cel.bind(p, object, " + trusted + ")", object: deployment("docker.io/evil/a:1"), want: false},
@@ -152,6 +155,13 @@ func TestRewriteExceptions_AliasedObject(t *testing.T) {
 		{name: "request alias, trusted", config: AutogenDefaults, expr: "cel.bind(r, request, r.object.spec.containers.all(c, c.image.startsWith('ghcr.io/trusted/')))", object: deployment("ghcr.io/trusted/a:1"), want: true},
 		{name: "request alias keeps other fields", config: AutogenDefaults, expr: "cel.bind(r, request, r.operation == 'CREATE' && r.object.metadata.name == 'web')", object: deployment("x"), want: true},
 		{name: "mixed alias and direct request read", config: AutogenDefaults, expr: "cel.bind(p, object, true) && request.object.spec.?containers.orValue([]).all(c, c.image.startsWith('ghcr.io/trusted/'))", object: deployment("docker.io/evil/a:1"), want: false},
+		{name: "update: request.oldObject alias sees the old object", config: AutogenDefaults, expr: "cel.bind(p, request.oldObject, " + trusted + ")", object: deployment("docker.io/evil/a:1"), old: deployment("ghcr.io/trusted/a:1"), want: true},
+		{name: "update: request.oldObject alias, untrusted old", config: AutogenDefaults, expr: "cel.bind(p, request.oldObject, " + trusted + ")", object: deployment("ghcr.io/trusted/a:1"), old: deployment("docker.io/evil/a:1"), want: false},
+		{name: "update: mixed alias and direct request.oldObject read", config: AutogenDefaults, expr: "cel.bind(p, object, true) && request.oldObject.spec.?containers.orValue([]).all(c, c.image.startsWith('ghcr.io/trusted/'))", object: deployment("ghcr.io/trusted/a:1"), old: deployment("docker.io/evil/a:1"), want: false},
+		{name: "update: mixed alias and direct request.oldObject read, cronjob", config: AutogenCronjobs, expr: "cel.bind(p, object, true) && request.oldObject.spec.?containers.orValue([]).all(c, c.image.startsWith('ghcr.io/trusted/'))", object: cronjob("ghcr.io/trusted/a:1"), old: cronjob("docker.io/evil/a:1"), want: false},
+		{name: "update: request alias, cronjob", config: AutogenCronjobs, expr: "cel.bind(r, request, r.oldObject.spec.containers.all(c, c.image.startsWith('ghcr.io/trusted/')))", object: cronjob("docker.io/evil/a:1"), old: cronjob("ghcr.io/trusted/a:1"), want: true},
+		{name: "request views come from the raw request.object", config: AutogenDefaults, expr: "cel.bind(p, request.object, " + trusted + ")", object: deployment("docker.io/evil/a:1"), reqObject: deployment("ghcr.io/trusted/a:1"), want: true},
+		{name: "request.oldObject is null when the request has none", config: AutogenDefaults, expr: "cel.bind(p, request.oldObject, p == null)", object: deployment("x"), want: true},
 		{name: "mixed alias and direct request read, cronjob", config: AutogenCronjobs, expr: "cel.bind(p, object, true) && request.object.spec.?containers.orValue([]).all(c, c.image.startsWith('ghcr.io/trusted/'))", object: cronjob("docker.io/evil/a:1"), want: false},
 		{name: "trailing comment", config: AutogenDefaults, expr: "cel.bind(p, object, p.spec.containers.size() == 1) // one container", object: deployment("x"), want: true},
 	}
@@ -172,9 +182,18 @@ func TestRewriteExceptions_AliasedObject(t *testing.T) {
 			require.NoError(t, issues.Err())
 			prg, err := env.Program(ast)
 			require.NoError(t, err)
+			request := map[string]any{"operation": "CREATE"}
+			for key, v := range map[string]any{"object": tt.object, "oldObject": tt.old} {
+				if override := map[string]any{"object": tt.reqObject, "oldObject": tt.reqOld}[key]; override != nil {
+					v = override
+				}
+				if v != nil {
+					request[key] = v
+				}
+			}
 			val, _, err := prg.Eval(map[string]any{
 				"object": tt.object, "oldObject": tt.old,
-				"request": map[string]any{"operation": "CREATE", "object": tt.object, "oldObject": tt.old},
+				"request": request,
 			})
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, val.Value())

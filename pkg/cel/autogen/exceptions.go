@@ -72,18 +72,22 @@ var admissionRequestFields = []string{
 
 // podView evaluates expr with object, oldObject and request bound to the controller as a Pod
 // policy sees it: spec is the pod template's spec at specPath and metadata stays the controller's,
-// as in the rewrite of direct reads. request.object and request.oldObject get the same views, so
-// a direct request.object.spec read in the same expression needs no text rewrite. Only
-// apiVersion, kind, metadata and spec of the controller are carried over.
+// as in the rewrite of direct reads. request.object and request.oldObject get the same views, built
+// from the raw request.object and request.oldObject rather than the normalized top-level ones, so a
+// direct request.object.spec read in the same expression needs no text rewrite. Only apiVersion,
+// kind, metadata and spec of the controller are carried over.
 func podView(expr, specPath string) string {
-	view := func(root string) string {
-		return fmt.Sprintf("%[1]s == null ? dyn(null) : dyn({'apiVersion': %[1]s.apiVersion, 'kind': %[1]s.kind, 'metadata': %[1]s.metadata, 'spec': %[1]s.%[2]s})", root, specPath)
+	view := func(source string) string {
+		return fmt.Sprintf("cel.bind(o, %[1]s, o == null ? dyn(null) : dyn({'apiVersion': o.apiVersion, 'kind': o.kind, 'metadata': o.metadata, 'spec': o.%[2]s}))", source, specPath)
 	}
 	var fields strings.Builder
 	for _, f := range admissionRequestFields {
 		fmt.Fprintf(&fields, "?'%[1]s': request.?%[1]s.optMap(v, dyn(v)), ", f)
 	}
+	// a request without an object or oldObject, as on DELETE or CREATE, reads as null
+	req := fmt.Sprintf("request == null ? dyn(null) : dyn({%s'object': %s, 'oldObject': %s})",
+		fields.String(), view("request.?object.orValue(null)"), view("request.?oldObject.orValue(null)"))
 	// the line break ends a trailing // comment in expr
-	return fmt.Sprintf("cel.bind(oldObject, %s, cel.bind(object, %s, cel.bind(request, request == null ? dyn(null) : dyn({%s'object': object, 'oldObject': oldObject}), %s\n)))",
-		view("oldObject"), view("object"), fields.String(), expr)
+	return fmt.Sprintf("cel.bind(request, %s, cel.bind(oldObject, %s, cel.bind(object, %s, %s\n)))",
+		req, view("oldObject"), view("object"), expr)
 }
