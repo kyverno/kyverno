@@ -3,6 +3,7 @@ package webhook
 import (
 	"crypto/sha256"
 	"fmt"
+	"maps"
 	"sync"
 	"time"
 
@@ -41,13 +42,13 @@ func (c *expressionCache) GetOrCompile(condition admissionregistrationv1.MatchCo
 		c.mu.RUnlock()
 		return cached
 	}
+	// Snapshot under the same lock: the compiler reads the map, and AddExpression
+	// writes to it concurrently.
+	preexisting := maps.Clone(c.preexistingExpressions)
 	c.mu.RUnlock()
 
-	c.mu.RLock()
-	isPreexisting := c.preexistingExpressions[condition.Expression]
-	c.mu.RUnlock()
-
-	errors := compiler.CompileMatchConditionsWithKubernetesEnv([]admissionregistrationv1.MatchCondition{condition}, c.preexistingExpressions)
+	isPreexisting := preexisting[condition.Expression]
+	errors := compiler.CompileMatchConditionsWithKubernetesEnv([]admissionregistrationv1.MatchCondition{condition}, preexisting)
 
 	compiled := &compiledExpression{
 		expression: condition.Expression,

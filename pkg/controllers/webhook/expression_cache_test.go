@@ -1,0 +1,60 @@
+package webhook
+
+import (
+	"fmt"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+)
+
+// Reproduces https://github.com/kyverno/kyverno/issues/17463: GetOrCompile (leader
+// reconcile) must not read preexistingExpressions while AddExpression (informer
+// callbacks) writes to it. Fails with -race, or with a fatal concurrent map error.
+func TestExpressionCacheConcurrentGetOrCompileAndAddExpression(t *testing.T) {
+	t.Parallel()
+	cache := NewExpressionCache()
+	condition := func(i int) admissionregistrationv1.MatchCondition {
+		return admissionregistrationv1.MatchCondition{
+			Name:       fmt.Sprintf("cond-%d", i),
+			Expression: fmt.Sprintf("request.userInfo.username != 'user-%d'", i),
+		}
+	}
+	const n = 200
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < n; i++ {
+			cache.AddExpression(condition(i))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := n; i < 2*n; i++ {
+			cache.GetOrCompile(condition(i))
+		}
+	}()
+	wg.Wait()
+}
+
+func TestExpressionCacheGetOrCompile(t *testing.T) {
+	t.Parallel()
+	cache := NewExpressionCache()
+	valid := admissionregistrationv1.MatchCondition{Name: "valid", Expression: "request.userInfo.username != 'foo'"}
+	invalid := admissionregistrationv1.MatchCondition{Name: "invalid", Expression: "this is not cel"}
+
+	got := cache.GetOrCompile(valid)
+	assert.True(t, got.isValid)
+	assert.False(t, got.isStored)
+	assert.Same(t, got, cache.GetOrCompile(valid))
+
+	assert.False(t, cache.GetOrCompile(invalid).isValid)
+
+	cache.AddExpression(valid)
+	cache.RemoveExpression(valid)
+	got = cache.GetOrCompile(valid)
+	assert.True(t, got.isValid)
+	assert.True(t, got.isStored)
+}
