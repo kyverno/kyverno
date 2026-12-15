@@ -212,9 +212,17 @@ func TestRewriteExceptions_AliasedObject(t *testing.T) {
 		// a JSON mode policy's environment declares object but not oldObject or request
 		jsonEnv, err := cel.NewEnv(ext.Bindings(), cel.OptionalTypes(), cel.Variable("object", cel.DynType))
 		require.NoError(t, err)
-		out, err := RewriteExceptions([]*policiesv1beta1.PolicyException{newTestException("cel.bind(p, object, "+trusted+")", "", "")}, AutogenDefaults)
-		require.NoError(t, err)
-		_, issues := jsonEnv.Compile(out[0].Spec.MatchConditions[0].Expression)
-		require.NoError(t, issues.Err())
+		for name, expr := range map[string]string{
+			"plain":                      "cel.bind(p, object, " + trusted + ")",
+			"request in a comment":       "cel.bind(p, object, " + trusted + ") // request",
+			"oldObject in a comment":     "cel.bind(p, object, " + trusted + ") // oldObject",
+			"request in a string":        "cel.bind(p, object, " + trusted + ") && 'request' != 'oldObject'",
+			"oldObject in a long string": "cel.bind(p, object, " + trusted + ") && 'the oldObject and request roots' != ''",
+		} {
+			out, err := RewriteExceptions([]*policiesv1beta1.PolicyException{newTestException(expr, "", "")}, AutogenDefaults)
+			require.NoError(t, err, name)
+			_, issues := jsonEnv.Compile(out[0].Spec.MatchConditions[0].Expression)
+			require.NoError(t, issues.Err(), name)
+		}
 	})
 }
