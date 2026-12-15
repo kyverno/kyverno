@@ -1,0 +1,12 @@
+apiVersion: policies.kyverno.io/v1beta1
+kind: PolicyException
+metadata:
+  name: trusted-images
+  namespace: default
+spec:
+  policyRefs:
+  - name: deny-privileged
+    kind: ValidatingPolicy
+  matchConditions:
+  - name: only-trusted-images
+    expression: "cel.bind(p, object, p.spec.?containers.orValue([]).all(c, c.image.startsWith('ghcr.io/trusted/')))"
