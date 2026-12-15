@@ -44,6 +44,8 @@ type fakeCluster struct {
 	list          *unstructured.UnstructuredList
 	failLists     int
 	rejectWatches int
+	stallWatches  int
+	watchContexts []context.Context
 	listGate      chan struct{}
 	listing       chan struct{}
 	watches       chan startedWatch
@@ -117,6 +119,22 @@ func (r heldResource) List(ctx context.Context, opts metav1.ListOptions) (*unstr
 	return r.NamespaceableResourceInterface.List(ctx, opts)
 }
 
+// Watch records the context of every watch and leaves stalled ones unanswered until it is done.
+func (r heldResource) Watch(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
+	r.cluster.mu.Lock()
+	r.cluster.watchContexts = append(r.cluster.watchContexts, ctx)
+	stall := r.cluster.stallWatches > 0
+	if stall {
+		r.cluster.stallWatches--
+	}
+	r.cluster.mu.Unlock()
+	if stall {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return r.NamespaceableResourceInterface.Watch(ctx, opts)
+}
+
 func (c *fakeCluster) setList(resourceVersion string, names ...string) {
 	list := &unstructured.UnstructuredList{}
 	list.SetResourceVersion(resourceVersion)
@@ -148,6 +166,18 @@ func (c *fakeCluster) rejectNextWatches(n int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.rejectWatches = n
+}
+
+func (c *fakeCluster) stallNextWatches(n int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.stallWatches = n
+}
+
+func (c *fakeCluster) lastWatchContext() context.Context {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.watchContexts[len(c.watchContexts)-1]
 }
 
 // holdLists blocks every list until the returned channel is closed.
@@ -186,7 +216,8 @@ func newTestController(t *testing.T, cluster *fakeCluster) *controller {
 		restartQueue: workqueue.NewTypedRateLimitingQueue(
 			workqueue.NewTypedItemExponentialFailureRateLimiter[schema.GroupVersionResource](10*time.Millisecond, 100*time.Millisecond),
 		),
-		dynamicWatchers: map[schema.GroupVersionResource]*watcher{},
+		watchOpenTimeout: watchOpenTimeout,
+		dynamicWatchers:  map[schema.GroupVersionResource]*watcher{},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(func() {
@@ -367,6 +398,129 @@ func TestWatcherRestartSkipsWatcherThatDidNotExpire(t *testing.T) {
 		t.Fatalf("a healthy watcher was restarted from resource version %s", w.resourceVersion)
 	default:
 	}
+}
+
+func TestSkippedRestartForgetsBackoff(t *testing.T) {
+	cluster := newFakeCluster()
+	cluster.setList("100", "a")
+	c := newTestController(t, cluster)
+	cluster.nextWatch(t)
+
+	// the workers find a healthy watcher and skip the restart
+	c.restartQueue.AddRateLimited(configMapsGVR)
+	deadline := time.Now().Add(10 * time.Second)
+	for c.restartQueue.NumRequeues(configMapsGVR) != 0 {
+		assert.Assert(t, time.Now().Before(deadline), "a healthy watcher inherited the backoff of a skipped restart")
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestRestartDroppedWhileListingForgetsBackoffUnlessNeeded(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		// change is applied under the lock while the restart is listing
+		change func(*controller)
+		want   int
+	}{{
+		name:   "removed",
+		change: func(c *controller) { delete(c.dynamicWatchers, configMapsGVR) },
+		want:   0,
+	}, {
+		name: "replaced by a watcher that expired too",
+		change: func(c *controller) {
+			w := &watcher{watcher: watch.NewRaceFreeFake(), gvk: configMapGVK}
+			w.expired.Store(true)
+			c.dynamicWatchers[configMapsGVR] = w
+		},
+		want: 1,
+	}, {
+		name: "pending again",
+		change: func(c *controller) {
+			delete(c.dynamicWatchers, configMapsGVR)
+			c.pendingWatchers = map[schema.GroupVersionResource]schema.GroupVersionKind{configMapsGVR: configMapGVK}
+		},
+		want: 1,
+	}} {
+		t.Run(tt.name, func(t *testing.T) {
+			cluster := newFakeCluster()
+			cluster.setList("100", "a")
+			c := newTestController(t, cluster)
+			cluster.nextWatch(t)
+			// stop the workers and count one failure, so only the restart below changes the backoff
+			c.restartQueue.ShutDown()
+			c.restartQueue.AddRateLimited(configMapsGVR)
+			old := currentWatcher(c, configMapsGVR)
+			defer old.watcher.Stop()
+			old.expired.Store(true)
+
+			gate := cluster.holdLists()
+			done := make(chan error, 1)
+			go func() { done <- c.restartWatcher(context.Background(), configMapsGVR) }()
+			cluster.awaitListing(t)
+			c.lock.Lock()
+			tt.change(c)
+			c.lock.Unlock()
+			close(gate)
+			assert.NilError(t, <-done)
+			assert.Equal(t, c.restartQueue.NumRequeues(configMapsGVR), tt.want)
+		})
+	}
+}
+
+func TestWatcherRestartGivesUpOnStalledWatch(t *testing.T) {
+	cluster := newFakeCluster()
+	cluster.setList("100", "a")
+	c := newTestController(t, cluster)
+	cluster.nextWatch(t)
+	old := currentWatcher(c, configMapsGVR)
+	c.watchOpenTimeout = 50 * time.Millisecond
+
+	// listing works but the watch request is never answered
+	old.expired.Store(true)
+	cluster.setList("200", "b")
+	cluster.stallNextWatches(1)
+	done := make(chan error, 1)
+	go func() { done <- c.restartWatcher(context.Background(), configMapsGVR) }()
+	select {
+	case err := <-done:
+		assert.ErrorContains(t, err, "watch did not open within")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the restart is stuck opening a watch")
+	}
+	assert.Assert(t, currentWatcher(c, configMapsGVR) == old, "a stalled restart keeps the old watcher")
+	assertCached(t, c, "a", true)
+}
+
+func TestStalledReconnectIsRetried(t *testing.T) {
+	cluster := newFakeCluster()
+	cluster.setList("100", "a")
+	c := newTestController(t, cluster)
+	first := cluster.nextWatch(t)
+	current := currentWatcher(c, configMapsGVR)
+	c.watchOpenTimeout = 50 * time.Millisecond
+
+	// the stream ends normally and the first reconnect is never answered
+	cluster.stallNextWatches(1)
+	first.watcher.Stop()
+	second := cluster.nextWatch(t)
+	assert.Equal(t, second.resourceVersion, "100")
+	assert.Assert(t, currentWatcher(c, configMapsGVR) == current, "a reconnect keeps the watcher")
+}
+
+func TestOpenedWatchOutlivesOpenTimeout(t *testing.T) {
+	cluster := newFakeCluster()
+	cluster.setList("100", "a")
+	c := newTestController(t, cluster)
+	cluster.nextWatch(t)
+	c.watchOpenTimeout = 200 * time.Millisecond
+
+	w, err := c.openWatch(context.Background(), logr.Discard(), configMapsGVR, "100")
+	assert.NilError(t, err)
+	ctx := cluster.lastWatchContext()
+	time.Sleep(2 * c.watchOpenTimeout)
+	assert.NilError(t, ctx.Err(), "the open timeout ended a healthy watch")
+	w.Stop()
+	assert.ErrorIs(t, ctx.Err(), context.Canceled, "stopping the watch releases its context")
 }
 
 func TestWatcherRestartDoesNotBlockCacheWhileListing(t *testing.T) {

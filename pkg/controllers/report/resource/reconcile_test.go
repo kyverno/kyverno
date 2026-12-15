@@ -257,6 +257,7 @@ func TestPendingStartIsDroppedWhenKindIsRemoved(t *testing.T) {
 
 	releaseGate()
 	require.NoError(t, <-done)
+	assert.Zero(t, r.c.restartQueue.NumRequeues(jobsetsGVR), "a kind no longer wanted keeps no backoff")
 	select {
 	case w := <-r.jobsetWatches:
 		assert.True(t, w.IsStopped(), "the watch opened for a kind no longer wanted is stopped")

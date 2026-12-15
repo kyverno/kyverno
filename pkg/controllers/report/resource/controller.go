@@ -53,6 +53,8 @@ const (
 	maxRestartDelay = time.Minute
 	// watchers often expire together, a slow list must not hold back the others
 	restartWorkers = 3
+	// how long the apiserver may take to answer a watch request before it is retried
+	watchOpenTimeout = 30 * time.Second
 )
 
 type Resource struct {
@@ -102,6 +104,17 @@ type openedWatch struct {
 	first           watch.Interface
 }
 
+// cancelableWatch releases the context of its request when it is stopped
+type cancelableWatch struct {
+	watch.Interface
+	cancel context.CancelFunc
+}
+
+func (w *cancelableWatch) Stop() {
+	w.Interface.Stop()
+	w.cancel()
+}
+
 type controller struct {
 	// clients
 	client dclient.Interface
@@ -122,6 +135,8 @@ type controller struct {
 	queue workqueue.TypedRateLimitingInterface[any]
 	// watchers that stopped on their own and need a fresh list
 	restartQueue workqueue.TypedRateLimitingInterface[schema.GroupVersionResource]
+	// bounds opening a watch, not how long it stays open
+	watchOpenTimeout time.Duration
 
 	// serializes updateDynamicWatchers, which opens new watches without holding lock
 	reconcileLock   sync.Mutex
@@ -151,8 +166,9 @@ func NewController(
 			workqueue.DefaultTypedControllerRateLimiter[any](),
 			workqueue.TypedRateLimitingQueueConfig[any]{Name: ControllerName},
 		),
-		restartQueue:    workqueue.NewTypedRateLimitingQueue(newRestartRateLimiter()),
-		dynamicWatchers: map[schema.GroupVersionResource]*watcher{},
+		restartQueue:     workqueue.NewTypedRateLimitingQueue(newRestartRateLimiter()),
+		watchOpenTimeout: watchOpenTimeout,
+		dynamicWatchers:  map[schema.GroupVersionResource]*watcher{},
 	}
 	if vpolInformer != nil {
 		c.vpolLister = vpolInformer.Lister()
@@ -274,6 +290,8 @@ func (c *controller) restartWatcher(ctx context.Context, gvr schema.GroupVersion
 	// the item is keyed by gvr only: the watcher that expired may have been removed and the
 	// gvr watched again since, a healthy watcher must not be restarted
 	if !ok || !old.expired.Load() {
+		// nor inherit the backoff of the one it replaced
+		c.restartQueue.Forget(gvr)
 		return nil
 	}
 	logger := logger.WithValues("gvr", gvr, "gvk", old.gvk)
@@ -287,6 +305,7 @@ func (c *controller) restartWatcher(ctx context.Context, gvr schema.GroupVersion
 	if c.dynamicWatchers[gvr] != old {
 		// removed or replaced while we were listing
 		opened.first.Stop()
+		c.forgetStaleBackoff(gvr)
 		return nil
 	}
 	w, err := c.watchResources(ctx, logger, gvr, old.gvk, opened.hashes, opened.resourceVersion, opened.first)
@@ -312,6 +331,18 @@ func (c *controller) restartWatcher(ctx context.Context, gvr schema.GroupVersion
 	return nil
 }
 
+// forgetStaleBackoff resets the backoff of a gvr whose restart was dropped, unless its current
+// watcher or pending start still needs it. The caller must hold the lock.
+func (c *controller) forgetStaleBackoff(gvr schema.GroupVersionResource) {
+	if _, pending := c.pendingWatchers[gvr]; pending {
+		return
+	}
+	if w := c.dynamicWatchers[gvr]; w != nil && w.expired.Load() {
+		return
+	}
+	c.restartQueue.Forget(gvr)
+}
+
 // startPendingWatcher retries a kind whose first list or watch failed when it was added,
 // so it gets watched without waiting for an unrelated policy change.
 func (c *controller) startPendingWatcher(ctx context.Context, gvr schema.GroupVersionResource, gvk schema.GroupVersionKind) error {
@@ -325,6 +356,7 @@ func (c *controller) startPendingWatcher(ctx context.Context, gvr schema.GroupVe
 	if pendingGVK, ok := c.pendingWatchers[gvr]; !ok || pendingGVK != gvk || c.dynamicWatchers[gvr] != nil {
 		// no longer wanted, or watched meanwhile
 		opened.first.Stop()
+		c.forgetStaleBackoff(gvr)
 		return nil
 	}
 	w, err := c.startWatcher(ctx, logger, gvr, gvk, opened)
@@ -445,13 +477,26 @@ func (c *controller) openWatch(ctx context.Context, logger logr.Logger, gvr sche
 	return c.watchWithOptions(ctx, logger, gvr, metav1.ListOptions{ResourceVersion: resourceVersion, AllowWatchBookmarks: true})
 }
 
+// watchWithOptions waits for the apiserver to answer the watch request. That wait is bounded, so an
+// unanswered request can be retried; how long the opened watch lasts is not.
 func (c *controller) watchWithOptions(ctx context.Context, logger logr.Logger, gvr schema.GroupVersionResource, options metav1.ListOptions) (watch.Interface, error) {
 	logger.V(3).Info("creating watcher...", "resourceVersion", options.ResourceVersion)
+	// a context deadline would also end the opened watch, so cancel by hand until it is open
+	ctx, cancel := context.WithCancel(ctx)
+	timer := time.AfterFunc(c.watchOpenTimeout, cancel)
 	w, err := c.client.GetDynamicInterface().Resource(gvr).Watch(ctx, options)
-	if err != nil {
-		logger.Error(err, "failed to watch", "gvr", gvr)
+	if !timer.Stop() {
+		if err == nil {
+			w.Stop()
+		}
+		err = fmt.Errorf("watch did not open within %s", c.watchOpenTimeout)
 	}
-	return w, err
+	if err != nil {
+		cancel()
+		logger.Error(err, "failed to watch", "gvr", gvr)
+		return nil, err
+	}
+	return &cancelableWatch{Interface: w, cancel: cancel}, nil
 }
 
 // watchResources starts watching gvr from resourceVersion, handing out first, a watch already
