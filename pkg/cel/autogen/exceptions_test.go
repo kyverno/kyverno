@@ -162,6 +162,8 @@ func TestRewriteExceptions_AliasedObject(t *testing.T) {
 		{name: "update: request alias, cronjob", config: AutogenCronjobs, expr: "cel.bind(r, request, r.oldObject.spec.containers.all(c, c.image.startsWith('ghcr.io/trusted/')))", object: cronjob("docker.io/evil/a:1"), old: cronjob("ghcr.io/trusted/a:1"), want: true},
 		{name: "request views come from the raw request.object", config: AutogenDefaults, expr: "cel.bind(p, request.object, " + trusted + ")", object: deployment("docker.io/evil/a:1"), reqObject: deployment("ghcr.io/trusted/a:1"), want: true},
 		{name: "request.oldObject is null when the request has none", config: AutogenDefaults, expr: "cel.bind(p, request.oldObject, p == null)", object: deployment("x"), want: true},
+		{name: "raw request.oldObject differs from oldObject, untrusted raw", config: AutogenDefaults, expr: "cel.bind(r, request, r.oldObject.spec.containers.all(c, c.image.startsWith('ghcr.io/trusted/')))", object: deployment("x"), old: deployment("ghcr.io/trusted/a:1"), reqOld: deployment("docker.io/evil/a:1"), want: false},
+		{name: "raw request.oldObject differs from oldObject, trusted raw", config: AutogenDefaults, expr: "cel.bind(r, request, r.oldObject.spec.containers.all(c, c.image.startsWith('ghcr.io/trusted/')))", object: deployment("x"), old: deployment("docker.io/evil/a:1"), reqOld: deployment("ghcr.io/trusted/a:1"), want: true},
 		{name: "mixed alias and direct request read, cronjob", config: AutogenCronjobs, expr: "cel.bind(p, object, true) && request.object.spec.?containers.orValue([]).all(c, c.image.startsWith('ghcr.io/trusted/'))", object: cronjob("docker.io/evil/a:1"), want: false},
 		{name: "trailing comment", config: AutogenDefaults, expr: "cel.bind(p, object, p.spec.containers.size() == 1) // one container", object: deployment("x"), want: true},
 	}
@@ -204,5 +206,15 @@ func TestRewriteExceptions_AliasedObject(t *testing.T) {
 		out, err := RewriteExceptions([]*policiesv1beta1.PolicyException{newTestException("object.spec.containers.size() == 1", "", "")}, AutogenDefaults)
 		require.NoError(t, err)
 		assert.Equal(t, "object.spec.template.spec.containers.size() == 1", out[0].Spec.MatchConditions[0].Expression)
+	})
+
+	t.Run("only the variables the expression mentions are bound", func(t *testing.T) {
+		// a JSON mode policy's environment declares object but not oldObject or request
+		jsonEnv, err := cel.NewEnv(ext.Bindings(), cel.OptionalTypes(), cel.Variable("object", cel.DynType))
+		require.NoError(t, err)
+		out, err := RewriteExceptions([]*policiesv1beta1.PolicyException{newTestException("cel.bind(p, object, "+trusted+")", "", "")}, AutogenDefaults)
+		require.NoError(t, err)
+		_, issues := jsonEnv.Compile(out[0].Spec.MatchConditions[0].Expression)
+		require.NoError(t, issues.Err())
 	})
 }

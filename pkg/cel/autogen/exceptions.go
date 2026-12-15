@@ -76,6 +76,9 @@ var admissionRequestFields = []string{
 // from the raw request.object and request.oldObject rather than the normalized top-level ones, so a
 // direct request.object.spec read in the same expression needs no text rewrite. Only apiVersion,
 // kind, metadata and spec of the controller are carried over.
+//
+// Only the variables expr mentions are bound: an environment such as a JSON mode policy's declares
+// object but not oldObject or request, and a binding of an undeclared variable does not compile.
 func podView(expr, specPath string) string {
 	view := func(source string) string {
 		return fmt.Sprintf("cel.bind(o, %[1]s, o == null ? dyn(null) : dyn({'apiVersion': o.apiVersion, 'kind': o.kind, 'metadata': o.metadata, 'spec': o.%[2]s}))", source, specPath)
@@ -85,9 +88,18 @@ func podView(expr, specPath string) string {
 		fmt.Fprintf(&fields, "?'%[1]s': request.?%[1]s.optMap(v, dyn(v)), ", f)
 	}
 	// a request without an object or oldObject, as on DELETE or CREATE, reads as null
-	req := fmt.Sprintf("request == null ? dyn(null) : dyn({%s'object': %s, 'oldObject': %s})",
-		fields.String(), view("request.?object.orValue(null)"), view("request.?oldObject.orValue(null)"))
+	bindings := []struct{ name, value string }{
+		{"request", fmt.Sprintf("request == null ? dyn(null) : dyn({%s'object': %s, 'oldObject': %s})",
+			fields.String(), view("request.?object.orValue(null)"), view("request.?oldObject.orValue(null)"))},
+		{"oldObject", view("oldObject")},
+		{"object", view("object")},
+	}
 	// the line break ends a trailing // comment in expr
-	return fmt.Sprintf("cel.bind(request, %s, cel.bind(oldObject, %s, cel.bind(object, %s, %s\n)))",
-		req, view("oldObject"), view("object"), expr)
+	out := expr + "\n"
+	for _, b := range slices.Backward(bindings) {
+		if strings.Contains(expr, b.name) {
+			out = fmt.Sprintf("cel.bind(%s, %s, %s)", b.name, b.value, out)
+		}
+	}
+	return out
 }
