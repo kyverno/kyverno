@@ -58,3 +58,24 @@ func TestExpressionCacheGetOrCompile(t *testing.T) {
 	assert.True(t, got.isValid)
 	assert.True(t, got.isStored)
 }
+
+// A result compiled outside the lock must not overwrite an entry that AddExpression
+// cached in the meantime.
+func TestExpressionCachePublishKeepsEntryAddedMeanwhile(t *testing.T) {
+	t.Parallel()
+	cache := NewExpressionCache()
+	condition := admissionregistrationv1.MatchCondition{Name: "cond", Expression: "request.userInfo.username != 'foo'"}
+
+	cache.AddExpression(condition)
+	added := cache.GetOrCompile(condition)
+	assert.True(t, added.isStored)
+
+	stale := &compiledExpression{
+		expression: condition.Expression,
+		hash:       cache.hashMatchCondition(condition),
+		isValid:    false,
+	}
+	assert.Same(t, added, cache.publish(stale))
+	assert.Same(t, added, cache.GetOrCompile(condition))
+	assert.True(t, cache.GetOrCompile(condition).isValid)
+}

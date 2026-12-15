@@ -59,11 +59,20 @@ func (c *expressionCache) GetOrCompile(condition admissionregistrationv1.MatchCo
 		isStored:   isPreexisting,
 	}
 
-	c.mu.Lock()
-	c.cache[hash] = compiled
-	c.preexistingExpressions[condition.Expression] = true
-	c.mu.Unlock()
+	return c.publish(compiled)
+}
 
+// publish stores a result compiled outside the lock. If AddExpression cached the
+// condition meanwhile, that entry was compiled in the stored-expression environment
+// and must not be overwritten by a result from the stricter new-expression one.
+func (c *expressionCache) publish(compiled *compiledExpression) *compiledExpression {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if existing, exists := c.cache[compiled.hash]; exists {
+		return existing
+	}
+	c.cache[compiled.hash] = compiled
+	c.preexistingExpressions[compiled.expression] = true
 	return compiled
 }
 
