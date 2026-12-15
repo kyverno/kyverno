@@ -12,13 +12,16 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/google/go-containerregistry/pkg/name"
 	gcrv1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	imageverifycache "github.com/kyverno/kyverno/pkg/image/verification/cache"
 	"github.com/kyverno/kyverno/pkg/image/verifiers/ivpol/cosign"
 	"github.com/kyverno/sdk/extensions/imagedataloader"
 	"github.com/sigstore/cosign/v3/pkg/oci/mutate"
@@ -97,10 +100,12 @@ type fakeCosignAttestations struct {
 	cosignImageVerifier
 	mu         sync.Mutex
 	predicates map[string]map[string]any
+	calls      int
 }
 
 func (f *fakeCosignAttestations) VerifyAttestationSignature(_ context.Context, img *imagedataloader.ImageData, attest *v1beta1.Attestation, attestor *v1beta1.Attestor) error {
 	f.mu.Lock()
+	f.calls++
 	predicate, ok := f.predicates[img.Digest]
 	f.mu.Unlock()
 	if by, set := predicate["by"]; !ok || (set && by != attestor.Name) {
@@ -148,20 +153,41 @@ func Test_cosign_attestation_fallback_and_payload(t *testing.T) {
 	assert.Equal(t, int64(1), it.verifyAttestationsForArch(it.runtime(t, true), "arm64"))
 }
 
-// When one attestor falls back to the platform images and a later one verifies
-// the index for the same predicate type, extractPayload still returns the first
-// platform image's payload.
-func Test_cosign_fallback_payload_survives_a_later_index_check(t *testing.T) {
+// When one attestor falls back to the platform images and another verifies the
+// index for the same predicate type, extractPayload returns the first platform
+// image's payload, in either attestor order, and again from the cache.
+func Test_cosign_fallback_payload_survives_an_index_check(t *testing.T) {
 	t.Parallel()
-	it := newCosignIndexTest(t)
-	it.attest(it.indexDescriptor(t), map[string]any{"by": "b", "on": "index"})
-	it.attest(it.children[0], map[string]any{"by": "a", "arch": "amd64"})
-	it.attest(it.children[1], map[string]any{"by": "a", "arch": "arm64"})
-	a, b := it.attestors[0], it.attestors[0]
-	a.Name, b.Name = "a", "b"
-	attestors := []v1beta1.Attestor{a, b}
+	for _, order := range [][]string{{"platforms", "index"}, {"index", "platforms"}} {
+		t.Run(strings.Join(order, "-then-"), func(t *testing.T) {
+			t.Parallel()
+			it := newCosignIndexTest(t)
+			it.attest(it.indexDescriptor(t), map[string]any{"by": "index", "on": "index"})
+			it.attest(it.children[0], map[string]any{"by": "platforms", "arch": "amd64"})
+			it.attest(it.children[1], map[string]any{"by": "platforms", "arch": "arm64"})
+			it.image = it.repo.Digest(it.index.String()).String()
+			var attestors []v1beta1.Attestor
+			for _, name := range order {
+				a := it.attestors[0]
+				a.Name = name
+				attestors = append(attestors, a)
+			}
+			want := map[string]any{"by": "platforms", "arch": "amd64"}
+			cache, err := imageverifycache.New(imageverifycache.WithMaxSize(0), imageverifycache.WithTTLDuration(time.Hour))
+			require.NoError(t, err)
+			verify := func(f *IvFuncs) any {
+				return f.verify_image_attestations_string_string_stringarray(f.NativeToValue(it.image), f.NativeToValue("sbom"), f.NativeToValue(attestors)).Value()
+			}
 
-	f := it.runtime(t, true)
-	require.Equal(t, int64(2), f.verify_image_attestations_string_string_stringarray(f.NativeToValue(it.image), f.NativeToValue("sbom"), f.NativeToValue(attestors)).Value())
-	assert.Equal(t, map[string]any{"by": "a", "arch": "amd64"}, it.extractPayload(f))
+			cold := it.runtimeWithCache(t, cache)
+			require.Equal(t, int64(2), verify(cold))
+			assert.Equal(t, want, it.extractPayload(cold), "cold")
+
+			warm := it.runtimeWithCache(t, cache)
+			calls := it.attestations.calls
+			require.Equal(t, int64(2), verify(warm))
+			require.Equal(t, calls, it.attestations.calls, "the second call is a cache hit")
+			assert.Equal(t, want, it.extractPayload(warm), "from the cache")
+		})
+	}
 }

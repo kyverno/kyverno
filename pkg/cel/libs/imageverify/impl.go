@@ -548,7 +548,10 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 			}
 		}
 	}
-	if count < len(attestors) && ctx.Err() == nil && cacheableFailure(img, mode) {
+	// A partial result isn't cached: a hit restores the count but not the
+	// payloads the verified attestors exposed, so extractPayload() would fail on
+	// a later evaluation where it succeeded on this one.
+	if count == 0 && ctx.Err() == nil && cacheableFailure(img, mode) {
 		f.cacheFailure(cacheKey, attestors, &attest, count, failures)
 	}
 	if mode.record && len(attestors) > 0 {

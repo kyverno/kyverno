@@ -396,3 +396,22 @@ func Test_trace_records_error_and_next_call(t *testing.T) {
 	assert.Empty(t, calls[1].Error)
 	assert.Equal(t, trace.VerdictPass, calls[1].Status())
 }
+
+// A partial attestation result isn't cached as a failure: a hit would restore the
+// count but not the payload, so extractPayload would fail on a later evaluation.
+func Test_partial_attestation_result_is_not_cached_as_failure(t *testing.T) {
+	t.Parallel()
+	it := newIndexTest(t, false)
+	it.attach(t, it.children[0], `{"signed":true,"by":"a","arch":"amd64"}`)
+	it.attach(t, it.children[1], `{"signed":true,"by":"a","arch":"arm64"}`)
+	it.image = it.repo.Digest(it.index.String()).String()
+	attestors := []v1beta1.Attestor{notaryAttestor("a"), notaryAttestor("b")}
+	cache, err := imageverifycache.New(imageverifycache.WithMaxSize(0), imageverifycache.WithTTLDuration(time.Hour), imageverifycache.WithNegativeTTLDuration(time.Hour))
+	require.NoError(t, err)
+
+	for _, run := range []string{"first", "second"} {
+		f := it.runtimeWithCache(t, cache)
+		require.Equal(t, int64(1), it.verifyAttestationsWith(f, attestors, ""), run)
+		assert.Equal(t, map[string]any{"signed": true, "by": "a", "arch": "amd64"}, it.extractPayload(f), run)
+	}
+}

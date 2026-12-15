@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	gcrv1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
@@ -78,14 +79,57 @@ func newWideIndexTest(t *testing.T, count int, notary notaryImageVerifier) *inde
 	return it
 }
 
+// heldNotary is a notary fake whose platform image checks stay running until the
+// test releases them, so the test sees how many run at once.
+type heldNotary struct {
+	fakeNotary
+	started chan struct{}
+	release chan struct{}
+	mu      sync.Mutex
+	active  int
+	peak    int
+}
+
+func (n *heldNotary) VerifyImageSignature(_ context.Context, img *imagedataloader.ImageData, _, _ string) error {
+	if img.ImageIndex != nil {
+		return errors.New("no signature")
+	}
+	n.mu.Lock()
+	n.active++
+	n.peak = max(n.peak, n.active)
+	n.mu.Unlock()
+	n.started <- struct{}{}
+	<-n.release
+	n.mu.Lock()
+	n.active--
+	n.mu.Unlock()
+	return nil
+}
+
 func Test_platform_images_verify_at_most_four_at_a_time(t *testing.T) {
 	t.Parallel()
-	notary := newGatedNotary(maxIndexChildConcurrency, false)
-	it := newWideIndexTest(t, 2*maxIndexChildConcurrency, &indexDigestFails{notary})
+	const count = 2 * maxIndexChildConcurrency
+	notary := &heldNotary{started: make(chan struct{}, count), release: make(chan struct{})}
+	it := newWideIndexTest(t, count, notary)
+	f := it.runtime(t, true)
+	done := make(chan any)
+	go func() { done <- it.verifySignatures(f) }()
 
-	assert.Equal(t, int64(1), it.verifySignatures(it.runtime(t, true)))
-	assert.Equal(t, maxIndexChildConcurrency, notary.peak, "the limit is reached and not exceeded")
-	assert.Equal(t, 2*maxIndexChildConcurrency, notary.finished, "every platform image is verified")
+	for range maxIndexChildConcurrency {
+		<-notary.started
+	}
+	// The checks that started are held, so with the limit no other check can
+	// start. This wait can't fail with the limit in place; it gives a check
+	// that the limit would have held back time to start and show up.
+	select {
+	case <-notary.started:
+		t.Fatalf("more than %d platform images were verified at once", maxIndexChildConcurrency)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(notary.release)
+	assert.Equal(t, int64(1), <-done)
+	assert.Equal(t, maxIndexChildConcurrency, notary.peak)
+	assert.Len(t, notary.started, count-maxIndexChildConcurrency, "every other platform image is verified after a slot frees")
 }
 
 // After a platform image fails, the platform images still queued don't start.
