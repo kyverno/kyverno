@@ -193,6 +193,6 @@ func printResults(out io.Writer, results []kindResult, total int) {
 			fmt.Fprintf(out, "      ... and %d more\n", result.Count-len(result.Names))
 		}
 	}
-	fmt.Fprintf(out, "namespaced policies are disabled by default and are no longer enforced; to keep enforcing them, set %s\n", enableSettingHint)
+	fmt.Fprintf(out, "namespaced policies are disabled by this configuration and would no longer be enforced; to keep enforcing them, set %s\n", enableSettingHint)
 	fmt.Fprintf(out, "to acknowledge they are not enforced and proceed anyway, set %s\n", acknowledgeSettingHint)
 }
