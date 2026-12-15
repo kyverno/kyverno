@@ -697,3 +697,20 @@ func TestRegistryResponseHeaderTimeoutAppliesToAllPaths(t *testing.T) {
 		assert.Contains(t, err.Error(), "404")
 	})
 }
+
+func TestSetupRegistryClientAppliesResponseHeaderTimeout(t *testing.T) {
+	// DefaultTransport is process-global, so this test must not run in parallel.
+	setupRegistryTimeoutTest(t)
+
+	prevTimeout := registryResponseHeaderTimeout
+	t.Cleanup(func() { registryResponseHeaderTimeout = prevTimeout })
+	registryResponseHeaderTimeout = 15 * time.Second
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	cfg, lister := setupRegistryClient(ctx, logr.Discard(), kubefake.NewSimpleClientset())
+	require.NotNil(t, cfg)
+	require.NotNil(t, lister)
+	assert.Equal(t, 15*time.Second, regcreds.DefaultTransport.ResponseHeaderTimeout)
+}
