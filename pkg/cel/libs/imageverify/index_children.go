@@ -214,8 +214,15 @@ func (f *IvFuncs) verifyForArch(
 	// digest for every attestor, or a single image matching arch. Otherwise it
 	// is recorded per platform image digest, and the image counts as verified
 	// once checks pass for all of them.
+	if len(attestors) == 0 || len(refs) == 0 {
+		return count, nil
+	}
+	// Bind the results to the digest the image resolves to now, so passes on
+	// the platform images of an index the tag no longer points to are dropped.
+	if img, err := f.getImage(ctx, image); err == nil {
+		f.verifications.Resolve(image, resolvedRef(image, img))
+	}
 	switch {
-	case len(attestors) == 0 || len(refs) == 0:
 	case count != len(attestors):
 		f.verifications.Record(image, false)
 	case !isIndex || viaIndex == len(attestors):

@@ -219,3 +219,108 @@ func Test_tag_result_is_cached_by_digest(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, found, "the entry is keyed by the index digest")
 }
+
+func notaryAttestor(name string) v1beta1.Attestor {
+	return v1beta1.Attestor{Name: name, Notary: &v1beta1.Notary{Certs: &v1beta1.StringOrExpression{Value: name}}}
+}
+
+func (it *indexTest) verifyAttestationsWith(f *IvFuncs, attestors []v1beta1.Attestor, arch string) any {
+	if arch == "" {
+		return f.verify_image_attestations_string_string_stringarray(f.NativeToValue(it.image), f.NativeToValue("sbom"), f.NativeToValue(attestors)).Value()
+	}
+	return f.verify_image_attestations_string_string_stringarray_string(f.NativeToValue(it.image), f.NativeToValue("sbom"), f.NativeToValue(attestors), f.NativeToValue(arch)).Value()
+}
+
+func (it *indexTest) extractPayload(f *IvFuncs) any {
+	return f.payload_string_string(f.NativeToValue(it.image), f.NativeToValue("sbom")).Value()
+}
+
+// The fallback exposes only the referrers the current attestor verified on the
+// first platform image, not ones an earlier check verified on it.
+func Test_fallback_exposes_only_this_attestors_referrers(t *testing.T) {
+	t.Parallel()
+	it := newIndexTest(t, false)
+	it.attach(t, it.children[0], `{"signed":true,"by":"a"}`)
+	it.attach(t, it.children[0], `{"signed":true,"by":"b","arch":"amd64"}`)
+	it.attach(t, it.children[1], `{"signed":true,"by":"b","arch":"arm64"}`)
+	f := it.runtime(t, true)
+
+	require.Equal(t, int64(1), it.verifyAttestationsWith(f, []v1beta1.Attestor{notaryAttestor("a")}, "amd64"), "attestor a verifies the amd64 platform image")
+	require.Equal(t, int64(1), it.verifyAttestationsWith(f, []v1beta1.Attestor{notaryAttestor("b")}, ""))
+	assert.Equal(t, map[string]any{"signed": true, "by": "b", "arch": "amd64"}, it.extractPayload(f))
+}
+
+// When one attestor verifies the index and a later one falls back to the
+// platform images, extractPayload returns the first platform image's payload,
+// also after a cache hit.
+func Test_fallback_payload_comes_before_index_payload(t *testing.T) {
+	t.Parallel()
+	it := newIndexTest(t, false)
+	it.attach(t, it.indexDescriptor(t), `{"signed":true,"by":"a","on":"index"}`)
+	it.attach(t, it.children[0], `{"signed":true,"by":"b","arch":"amd64"}`)
+	it.attach(t, it.children[1], `{"signed":true,"by":"b","arch":"arm64"}`)
+	it.image = it.repo.Digest(it.index.String()).String()
+	attestors := []v1beta1.Attestor{notaryAttestor("a"), notaryAttestor("b")}
+	want := map[string]any{"signed": true, "by": "b", "arch": "amd64"}
+	cache, err := imageverifycache.New(imageverifycache.WithMaxSize(0), imageverifycache.WithTTLDuration(time.Hour))
+	require.NoError(t, err)
+
+	f := it.runtimeWithCache(t, cache)
+	require.Equal(t, int64(2), it.verifyAttestationsWith(f, attestors, ""))
+	assert.Equal(t, want, it.extractPayload(f))
+
+	second := it.runtimeWithCache(t, cache)
+	calls := it.notary.calls
+	require.Equal(t, int64(2), it.verifyAttestationsWith(second, attestors, ""))
+	require.Equal(t, calls, it.notary.calls, "the second call is a cache hit")
+	assert.Equal(t, want, it.extractPayload(second))
+}
+
+// moveTag points tag v1 at a new index whose platform images carry no attestation.
+func (it *indexTest) moveTag(t *testing.T) {
+	t.Helper()
+	var idx gcrv1.ImageIndex = empty.Index
+	for _, arch := range []string{"amd64", "arm64"} {
+		img, err := random.Image(64, 1)
+		require.NoError(t, err)
+		idx = mutate.AppendManifests(idx, mutate.IndexAddendum{Add: img, Descriptor: gcrv1.Descriptor{Platform: &gcrv1.Platform{OS: "linux", Architecture: arch}}})
+	}
+	require.NoError(t, remote.WriteIndex(it.repo.Tag("v1"), idx))
+}
+
+// Results for required are bound to the digest the tag resolved to, so a pass
+// on the old index doesn't count once a later policy sees the tag moved.
+func Test_required_result_is_dropped_when_the_tag_moves(t *testing.T) {
+	t.Parallel()
+	it := newIndexTest(t, false)
+	for _, child := range it.children {
+		it.attach(t, child, `{"signed":true}`)
+	}
+	results := NewImageVerificationResults()
+	require.Equal(t, int64(1), it.verifyAttestations(newResultsRuntime(t, it, results)))
+	verified, _ := results.Status(it.image)
+	require.True(t, verified)
+
+	it.moveTag(t)
+	require.Equal(t, int64(0), it.verifyAttestations(newResultsRuntime(t, it, results)))
+	verified, attempted := results.Status(it.image)
+	assert.True(t, attempted)
+	assert.False(t, verified, "the pass was for the old index")
+}
+
+func Test_arch_results_are_dropped_when_the_tag_moves(t *testing.T) {
+	t.Parallel()
+	it := newIndexTest(t, false)
+	it.attach(t, it.children[0], amd64Payload)
+	it.attach(t, it.children[1], arm64Payload)
+	results := NewImageVerificationResults()
+	require.Equal(t, int64(1), it.verifyAttestationsForArch(newResultsRuntime(t, it, results), "amd64"))
+	require.Equal(t, int64(1), it.verifyAttestationsForArch(newResultsRuntime(t, it, results), "arm64"))
+	verified, _ := results.Status(it.image)
+	require.True(t, verified)
+
+	it.moveTag(t)
+	require.Equal(t, int64(0), it.verifyAttestationsForArch(newResultsRuntime(t, it, results), "amd64"))
+	verified, _ = results.Status(it.image)
+	assert.False(t, verified, "the platform passes were for the old index")
+}

@@ -22,10 +22,16 @@ import "sync"
 // A check with an arch argument covers only some platform images of an index,
 // so its passes are kept per platform image digest. Once checks pass for every
 // platform image of the index, the image counts as verified.
+//
+// A tag can move between the policies of one request. Results are bound to the
+// digest the image resolved to (see Resolve), and are dropped when a later check
+// resolves it to a different digest, so a pass on the old image or index can't
+// count for the new one.
 type ImageVerificationResults struct {
 	mu        sync.RWMutex
 	verified  map[string]bool
 	platforms map[string]*platformResults
+	resolved  map[string]string
 }
 
 // platformResults tracks which platform images of one index passed.
@@ -61,6 +67,25 @@ func (r *ImageVerificationResults) RecordPlatforms(image string, all, passed []s
 	for _, digest := range passed {
 		p.passed[digest] = true
 	}
+}
+
+// Resolve binds image's results to resolved, the digest reference it resolved
+// to for the check about to be recorded. When image resolved to a different
+// digest before, its earlier results are dropped. An empty resolved is ignored.
+func (r *ImageVerificationResults) Resolve(image, resolved string) {
+	if r == nil || resolved == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.resolved == nil {
+		r.resolved = make(map[string]string)
+	}
+	if prev, ok := r.resolved[image]; ok && prev != resolved {
+		delete(r.verified, image)
+		delete(r.platforms, image)
+	}
+	r.resolved[image] = resolved
 }
 
 // Record notes the outcome of a verification attempt for image. Callers must only

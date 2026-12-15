@@ -77,12 +77,13 @@ func Test_verifications_redacted_for_secrets(t *testing.T) {
 	text := out.String()
 	assert.NotContains(t, text, "ghcr.io/nvidia/aicr")
 	assert.NotContains(t, text, "no signed referrer")
-	assert.Contains(t, text, `verifyAttestationSignatures("(redacted)", "sbom", [aicr])`)
+	assert.Contains(t, text, `verifyAttestationSignatures("(redacted)", "(redacted)", [aicr])`)
 	assert.Contains(t, text, "platformImage linux/amd64 (redacted), attestor aicr: pass")
 
 	entry, ok := LogValues(d)[7].(LogEntry)
 	require.True(t, ok)
 	assert.Equal(t, redacted, entry.Verifications[0].Image)
+	assert.Equal(t, redacted, entry.Verifications[0].Attestation)
 	assert.Equal(t, redacted, entry.Verifications[1].Arch)
 	assert.Equal(t, redacted, entry.Verifications[1].Steps[0].Detail)
 	assert.Equal(t, "ghcr.io/nvidia/aicr:v1", d.Verifications[0].Image, "the decision itself is unchanged")
@@ -98,4 +99,20 @@ func Test_VerificationTrace_Status(t *testing.T) {
 	assert.Empty(t, VerificationTrace{Function: "extractPayload"}.Status())
 	assert.Equal(t, VerdictFail, VerificationTrace{Attestors: []string{"a", "b"}, Verified: 1}.Status())
 	assert.Equal(t, VerdictFail, VerificationTrace{}.Status(), "no attestors verifies nothing")
+}
+
+func Test_VerificationTrace_Call_keeps_empty_attestor_list(t *testing.T) {
+	t.Parallel()
+	assert.Equal(t, `verifyImageSignatures("img", [])`, VerificationTrace{Function: "verifyImageSignatures", Image: "img"}.Call())
+	assert.Equal(t, `verifyAttestationSignatures("img", "sbom", [], "arm64")`, VerificationTrace{Function: "verifyAttestationSignatures", Image: "img", Attestation: "sbom", Arch: "arm64"}.Call())
+	assert.Equal(t, `extractPayload("img", "sbom")`, VerificationTrace{Function: "extractPayload", Image: "img", Attestation: "sbom"}.Call())
+}
+
+func Test_verifications_render_omitted_steps(t *testing.T) {
+	t.Parallel()
+	d := verificationDecision()
+	d.Verifications[0].StepsOmitted = 3
+	var out bytes.Buffer
+	Render(&out, d)
+	assert.Contains(t, out.String(), "(3 more steps not shown)")
 }

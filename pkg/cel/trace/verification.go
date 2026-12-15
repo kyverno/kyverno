@@ -52,6 +52,8 @@ type VerificationTrace struct {
 	// Error is set when the call returned an error instead of a result.
 	Error string             `json:"error,omitempty"`
 	Steps []VerificationStep `json:"steps,omitempty"`
+	// StepsOmitted is how many steps were left out of Steps to bound the trace.
+	StepsOmitted int `json:"stepsOmitted,omitempty"`
 }
 
 // VerificationStep is one check a verification call made.
@@ -86,7 +88,8 @@ func (v VerificationTrace) Call() string {
 	if v.Attestation != "" {
 		args = append(args, fmt.Sprintf("%q", v.Attestation))
 	}
-	if len(v.Attestors) > 0 {
+	// The verification functions always take an attestor list, even an empty one.
+	if v.Function != "extractPayload" {
 		args = append(args, "["+strings.Join(v.Attestors, ", ")+"]")
 	}
 	if v.Arch != "" {
@@ -138,6 +141,9 @@ func renderVerifications(w io.Writer, d *Decision, r redaction) {
 		row(w, "VERIFY", v.Status(), line)
 		for _, s := range v.Steps {
 			fmt.Fprintf(w, "%-10s %-8s   %s\n", "", "", s.String())
+		}
+		if v.StepsOmitted > 0 {
+			fmt.Fprintf(w, "%-10s %-8s   (%d more steps not shown)\n", "", "", v.StepsOmitted)
 		}
 	}
 	if d.VerificationsOmitted > 0 {

@@ -14,8 +14,10 @@ const (
 	// maxTracedCalls and maxTracedSteps bound a trace, which is logged by the admission controller.
 	maxTracedCalls = 64
 	maxTracedSteps = 64
-	// maxStepDetail bounds the error text of one step.
+	// maxStepDetail bounds the error text of one step, in bytes, including the ellipsis that marks
+	// a cut.
 	maxStepDetail = 1024
+	ellipsis      = "..."
 )
 
 // verificationTracer records the verification calls of one bound runtime for a decision trace.
@@ -79,6 +81,7 @@ func (f *IvFuncs) traceStep(step trace.VerificationStep) {
 	}
 	c := &t.calls[t.open]
 	if len(c.Steps) >= maxTracedSteps {
+		c.StepsOmitted++
 		return
 	}
 	if step.Image == c.Image {
@@ -112,9 +115,9 @@ func boundDetail(s string) string {
 	if len(s) <= maxStepDetail {
 		return s
 	}
-	s = s[:maxStepDetail]
+	s = s[:maxStepDetail-len(ellipsis)]
 	for !utf8.ValidString(s) {
 		s = s[:len(s)-1]
 	}
-	return strings.Clone(s) + "..."
+	return strings.Clone(s) + ellipsis
 }

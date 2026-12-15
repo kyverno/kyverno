@@ -54,8 +54,9 @@ func (s *signedDigests) VerifyImageSignature(_ context.Context, img *imagedatalo
 	return errors.New("no signature")
 }
 
-// VerifyAttestationSignature verifies the first referrer whose payload has "signed": true.
-func (s *signedDigests) VerifyAttestationSignature(_ context.Context, img *imagedataloader.ImageData, referrerType, _, _ string) ([]gcrv1.Descriptor, error) {
+// VerifyAttestationSignature verifies the first referrer whose payload has
+// "signed": true, and, when the payload has "by", whose "by" is the attestor's certs.
+func (s *signedDigests) VerifyAttestationSignature(_ context.Context, img *imagedataloader.ImageData, referrerType, certs, _ string) ([]gcrv1.Descriptor, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls++
@@ -69,7 +70,13 @@ func (s *signedDigests) VerifyAttestationSignature(_ context.Context, img *image
 			continue
 		}
 		var payload map[string]any
-		if json.Unmarshal(data, &payload) == nil && payload["signed"] == true {
+		if json.Unmarshal(data, &payload) != nil {
+			continue
+		}
+		if by, ok := payload["by"]; ok && by != certs {
+			continue
+		}
+		if payload["signed"] == true {
 			img.AddVerifiedReferrer(r)
 			return []gcrv1.Descriptor{r}, nil
 		}

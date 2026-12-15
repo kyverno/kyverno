@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/go-logr/logr"
 	"github.com/google/cel-go/common/types"
@@ -284,7 +285,7 @@ func (f *IvFuncs) verifySignatures(ctx context.Context, image string, attestors 
 			f.logger.V(4).Info("image signature verification cache hit", "image", image, "policy", f.policy.GetName())
 			f.traceStep(trace.VerificationStep{Path: trace.VerifyPathCache, Image: image, Result: trace.StepPass, Detail: "verified recently"})
 			if mode.record {
-				f.verifications.Record(image, true)
+				f.record(image, cacheKey, true)
 			}
 			return len(attestors), nil
 		}
@@ -342,7 +343,7 @@ func (f *IvFuncs) verifySignatures(ctx context.Context, image string, attestors 
 		f.cacheFailure(cacheKey, attestors, nil, count, failures)
 	}
 	if mode.record && len(attestors) > 0 {
-		f.verifications.Record(image, count == len(attestors))
+		f.record(image, resolvedRef(image, img), count == len(attestors))
 	}
 	return count, nil
 }
@@ -447,7 +448,7 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 				f.logger.V(4).Info("image attestation verification cache hit", "image", image, "policy", f.policy.GetName())
 				f.traceStep(trace.VerificationStep{Path: trace.VerifyPathCache, Image: image, Result: trace.StepPass, Detail: "verified recently"})
 				if mode.record {
-					f.verifications.Record(image, true)
+					f.record(image, cacheKey, true)
 				}
 				return len(attestors), nil
 			}
@@ -465,6 +466,7 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 	count := 0
 	var failures []negDiag
 	var verifiedReferrers []gcrv1.Descriptor
+	fellBack := false
 	for _, attestor := range attestors {
 		if !attestor.IsCosign() && !attestor.IsNotary() {
 			continue
@@ -476,14 +478,31 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 		verified, err := f.verifyAttestation(ctx, img, &attest, attestor)
 		f.traceDigestStep(image, img, attestor.Name, err)
 		if err != nil && mode.indexFallback {
+			// childReferrers holds the referrers this attestor verified on each
+			// platform image, not ones other checks verified on it before.
+			var mu sync.Mutex
+			childReferrers := map[*imagedataloader.ImageData][]gcrv1.Descriptor{}
 			children, attempted, childErr := f.verifyIndexChildren(ctx, img, attestor.Name, func(ctx context.Context, child *imagedataloader.ImageData) error {
-				_, err := f.verifyAttestation(ctx, child, &attest, attestor)
+				referrers, err := f.verifyAttestation(ctx, child, &attest, attestor)
+				if err == nil {
+					mu.Lock()
+					childReferrers[child] = referrers
+					mu.Unlock()
+				}
 				return err
 			})
 			if attempted {
 				if childErr == nil {
 					f.logger.V(4).Info("attestation signature verified on every platform image of the index", "image", image, "attestation", attestation, "attestor", attestor.Name)
-					verified, err = exposeChildPayload(img, children[0], attest), nil
+					// extractPayload() returns the first platform image's payload,
+					// even when an earlier attestor verified the index itself.
+					exposed := exposeChildPayload(img, children[0], attest, childReferrers[children[0]], !fellBack)
+					if !fellBack {
+						verifiedReferrers = append(exposed, verifiedReferrers...)
+					} else {
+						verifiedReferrers = append(verifiedReferrers, exposed...)
+					}
+					verified, err, fellBack = nil, nil, true
 					f.markPlatformImagePayload(key)
 				} else {
 					err = fmt.Errorf("%w; platform images: %w", err, childErr)
@@ -525,7 +544,7 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 		f.cacheFailure(cacheKey, attestors, &attest, count, failures)
 	}
 	if mode.record && len(attestors) > 0 {
-		f.verifications.Record(image, count == len(attestors))
+		f.record(image, resolvedRef(image, img), count == len(attestors))
 	}
 	return count, nil
 }
@@ -746,19 +765,41 @@ func (f *IvFuncs) verifyAttestation(ctx context.Context, img *imagedataloader.Im
 // the image the policy named. The caller passes the first platform image in
 // index order, so the choice is deterministic. Platform images share a
 // repository, so a referrer verified on one is fetchable through the index.
-// It returns the referrers it recorded.
-func exposeChildPayload(index, child *imagedataloader.ImageData, attest v1beta1.Attestation) []gcrv1.Descriptor {
+// referrers are the referrers the current attestor verified on child. When
+// first is set, the payload goes before any the index already has, so
+// extractPayload() returns it. It returns the referrers it recorded.
+func exposeChildPayload(index, child *imagedataloader.ImageData, attest v1beta1.Attestation, referrers []gcrv1.Descriptor, first bool) []gcrv1.Descriptor {
 	if attest.IsReferrer() {
-		referrers := child.VerifiedReferrers(attest.Referrer.Type)
 		for _, desc := range referrers {
 			index.AddVerifiedReferrer(desc)
 		}
-		return referrers
+		if first {
+			index.SetVerifiedReferrers(attest.Referrer.Type, append(slices.Clone(referrers), index.VerifiedReferrers(attest.Referrer.Type)...))
+		}
+		return slices.Clone(referrers)
+	}
+	if !first {
+		return nil
 	}
 	for predicateType, data := range intotoPayloadsFromImage(child, attest) {
 		index.AddVerifiedIntotoPayloads(predicateType, data)
 	}
 	return nil
+}
+
+// record records the result of a check of image, which resolved to the digest
+// reference resolved, for EnforceRequired.
+func (f *IvFuncs) record(image, resolved string, verified bool) {
+	f.verifications.Resolve(image, resolved)
+	f.verifications.Record(image, verified)
+}
+
+// resolvedRef returns the digest reference image resolved to, as fetched in img.
+func resolvedRef(image string, img *imagedataloader.ImageData) string {
+	if img != nil && img.ResolvedImage != "" {
+		return img.ResolvedImage
+	}
+	return image
 }
 
 // rememberAttestors and markPlatformImagePayload tolerate an IvFuncs built
@@ -828,7 +869,7 @@ func (f *IvFuncs) cachedFailure(cacheKey, image string, attestors []v1beta1.Atte
 	}
 	f.traceStep(trace.VerificationStep{Path: trace.VerifyPathFailureCache, Image: cacheKey, Result: trace.StepFail, Detail: strings.Join(reasons, "; ")})
 	if mode.record {
-		f.verifications.Record(image, false)
+		f.record(image, cacheKey, false)
 	}
 	return true, count
 }

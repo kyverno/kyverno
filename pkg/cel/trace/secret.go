@@ -380,6 +380,7 @@ func (r redaction) verifications(traces []VerificationTrace) []VerificationTrace
 	shown := make([]VerificationTrace, len(traces))
 	for i, v := range traces {
 		v.Image = redactNonEmpty(v.Image)
+		v.Attestation = redactNonEmpty(v.Attestation)
 		v.Arch = redactNonEmpty(v.Arch)
 		v.Error = redactNonEmpty(v.Error)
 		if v.Steps != nil {

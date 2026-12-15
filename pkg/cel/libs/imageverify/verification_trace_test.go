@@ -156,6 +156,20 @@ func Test_boundDetail(t *testing.T) {
 	t.Parallel()
 	assert.Equal(t, "short", boundDetail("short"))
 	long := boundDetail(strings.Repeat("é", maxStepDetail))
-	assert.LessOrEqual(t, len(long), maxStepDetail+len("..."))
+	assert.LessOrEqual(t, len(long), maxStepDetail, "the ellipsis counts toward the bound")
 	assert.True(t, strings.HasSuffix(long, "..."))
+	assert.Len(t, boundDetail(strings.Repeat("a", maxStepDetail+10)), maxStepDetail)
+}
+
+func Test_trace_counts_omitted_steps(t *testing.T) {
+	t.Parallel()
+	f := &IvFuncs{tracer: &verificationTracer{open: -1}}
+	done := f.traceCall("verifyImageSignatures", "img", "", "", nil)
+	for range maxTracedSteps + 2 {
+		f.traceStep(trace.VerificationStep{Path: trace.VerifyPathPlatformImage})
+	}
+	done(0, nil)
+	require.Len(t, f.tracer.calls, 1)
+	assert.Len(t, f.tracer.calls[0].Steps, maxTracedSteps)
+	assert.Equal(t, 2, f.tracer.calls[0].StepsOmitted)
 }
