@@ -17,6 +17,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/config"
 	imagecredentials "github.com/kyverno/kyverno/pkg/image/verification/credentials"
 	"github.com/kyverno/kyverno/pkg/logging"
+	"github.com/kyverno/kyverno/pkg/registryconfig"
 	"github.com/kyverno/kyverno/pkg/sigstoretuf"
 	kubeutils "github.com/kyverno/kyverno/pkg/utils/kube"
 	"github.com/sigstore/cosign/v3/pkg/blob"
@@ -467,7 +468,13 @@ func sourceRemoteOpts(secretLister corev1listers.SecretLister, src *v1beta1.Sour
 		// signaturePullSecrets name needs.
 		namespace := kubeutils.CredentialNamespace(secretLister, config.KyvernoNamespace())
 		kc := imagecredentials.NewSecretsKeychain(secretLister, namespace, logging.GlobalLogger(), signaturePullSecrets...)
-		opts = append(opts, remote.WithAuthFromKeychain(kc))
+		opts = append(opts,
+			// drop the image's multi-auth transport, which would overwrite Authorization with image creds.
+			// the image registry's multi-auth transport will still exist here, but option structs work
+			// on a last caller wins basis,
+			remote.WithTransport(registryconfig.Global().Transport()),
+			remote.WithAuthFromKeychain(kc),
+		)
 	}
 	return opts, nil
 }

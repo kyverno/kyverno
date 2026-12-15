@@ -23,42 +23,52 @@ func imageVolumesExpression(podSpec string) string {
 		"type(v.image.reference) == string && v.image.reference.trim() != '').map(v, v.image.reference))"
 }
 
+// containerImagesExpression reads the image of every container in the list named field of the pod
+// spec at podSpec. Kubernetes requires a container image only on Pods: workload templates may
+// leave it to config management, and CLI input can carry nulls. Containers with no image, a null
+// image or a blank one are skipped, as pkg/utils/api skips them, instead of failing the
+// extraction for the whole resource.
+func containerImagesExpression(podSpec, field string) string {
+	return "(object != null ? object : oldObject)." + podSpec + ".?" + field + ".orValue([]).filter(e, " +
+		"has(e.image) && e.image != null && type(e.image) == string && e.image.trim() != '').map(e, e.image)"
+}
+
 var (
 	podImageExtractors = []v1beta1.ImageExtractor{{
 		Name:       "containers",
-		Expression: "(object != null ? object : oldObject).spec.?containers.orValue([]).map(e, e.image)",
+		Expression: containerImagesExpression("spec", "containers"),
 	}, {
 		Name:       "initContainers",
-		Expression: "(object != null ? object : oldObject).spec.?initContainers.orValue([]).map(e, e.image)",
+		Expression: containerImagesExpression("spec", "initContainers"),
 	}, {
 		Name:       "ephemeralContainers",
-		Expression: "(object != null ? object : oldObject).spec.?ephemeralContainers.orValue([]).map(e, e.image)",
+		Expression: containerImagesExpression("spec", "ephemeralContainers"),
 	}, {
 		Name:       "imageVolumes",
 		Expression: imageVolumesExpression("spec"),
 	}}
 	podControllerImageExtractors = []v1beta1.ImageExtractor{{
 		Name:       "containers",
-		Expression: "(object != null ? object : oldObject).spec.template.spec.?containers.orValue([]).map(e, e.image)",
+		Expression: containerImagesExpression("spec.template.spec", "containers"),
 	}, {
 		Name:       "initContainers",
-		Expression: "(object != null ? object : oldObject).spec.template.spec.?initContainers.orValue([]).map(e, e.image)",
+		Expression: containerImagesExpression("spec.template.spec", "initContainers"),
 	}, {
 		Name:       "ephemeralContainers",
-		Expression: "(object != null ? object : oldObject).spec.template.spec.?ephemeralContainers.orValue([]).map(e, e.image)",
+		Expression: containerImagesExpression("spec.template.spec", "ephemeralContainers"),
 	}, {
 		Name:       "imageVolumes",
 		Expression: imageVolumesExpression("spec.template.spec"),
 	}}
 	cronJobImageExtractors = []v1beta1.ImageExtractor{{
 		Name:       "containers",
-		Expression: "(object != null ? object : oldObject).spec.jobTemplate.spec.template.spec.?containers.orValue([]).map(e, e.image)",
+		Expression: containerImagesExpression("spec.jobTemplate.spec.template.spec", "containers"),
 	}, {
 		Name:       "initContainers",
-		Expression: "(object != null ? object : oldObject).spec.jobTemplate.spec.template.spec.?initContainers.orValue([]).map(e, e.image)",
+		Expression: containerImagesExpression("spec.jobTemplate.spec.template.spec", "initContainers"),
 	}, {
 		Name:       "ephemeralContainers",
-		Expression: "(object != null ? object : oldObject).spec.jobTemplate.spec.template.spec.?ephemeralContainers.orValue([]).map(e, e.image)",
+		Expression: containerImagesExpression("spec.jobTemplate.spec.template.spec", "ephemeralContainers"),
 	}, {
 		Name:       "imageVolumes",
 		Expression: imageVolumesExpression("spec.jobTemplate.spec.template.spec"),
