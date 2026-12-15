@@ -38,25 +38,30 @@ func TestDClient_ConstructionDoesNotPanicWithWildcardMutateExisting(t *testing.T
 // `kyverno test` command does when one object is listed as both a resource and a target
 // resource, builds the client instead of panicking.
 func TestDClient_DuplicateObjects(t *testing.T) {
-	cm := func() runtime.Object {
+	cm := func(marker string) runtime.Object {
 		u := &unstructured.Unstructured{}
 		u.SetAPIVersion("v1")
 		u.SetKind("ConfigMap")
 		u.SetNamespace("default")
 		u.SetName("cm1")
+		u.Object["data"] = map[string]interface{}{"marker": marker}
 		return u
 	}
 
 	var err error
 	var client dclient.Interface
 	require.NotPanics(t, func() {
-		client, err = fakeCluster{}.DClient([]runtime.Object{cm(), cm()})
+		client, err = fakeCluster{}.DClient([]runtime.Object{cm("first"), cm("second")})
 		require.NoError(t, err)
 	}, "DClient() must not panic when the same object is loaded twice")
 
 	obj, err := client.GetResource(context.Background(), "v1", "ConfigMap", "default", "cm1")
 	require.NoError(t, err)
 	assert.Equal(t, "cm1", obj.GetName())
+	marker, found, err := unstructured.NestedString(obj.Object, "data", "marker")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, "first", marker, "the first loaded object should win")
 }
 
 // TestDClient_ListNamespacesSucceeds verifies that after DClient() is built
