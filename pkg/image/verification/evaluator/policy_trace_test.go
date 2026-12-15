@@ -358,9 +358,9 @@ func TestEvaluateWithTrace_JSONPayload(t *testing.T) {
 			ivpols := []*CompiledImageValidatingPolicy{{Policy: tt.policy}}
 			// both runs use a fake image context, so the matched image is never fetched from a
 			// registry; Evaluate itself is evaluateWith(false) with a real one
-			untraced, err := evaluateWith(context.Background(), countingImages{gets: &atomic.Int32{}}, ivpols, payload, nil, nil, nil, false)
+			untraced, err := evaluateWith(context.Background(), countingImagesContext(), ivpols, payload, nil, nil, nil, false)
 			require.NoError(t, err)
-			traced, err := evaluateWith(context.Background(), countingImages{gets: &atomic.Int32{}}, ivpols, payload, nil, nil, nil, true)
+			traced, err := evaluateWith(context.Background(), countingImagesContext(), ivpols, payload, nil, nil, nil, true)
 			require.NoError(t, err)
 
 			u, tr := untraced[tt.policy.Name], traced[tt.policy.Name]
@@ -390,11 +390,11 @@ func TestEvaluateWithTrace_MatchConditionSkip(t *testing.T) {
 	ivpols := []*CompiledImageValidatingPolicy{{Policy: policy}}
 	payload := map[string]any{"app": "ghcr.io/x/app:1.0"}
 
-	untraced, err := evaluateWith(context.Background(), countingImages{gets: &atomic.Int32{}}, ivpols, payload, nil, nil, nil, false)
+	untraced, err := evaluateWith(context.Background(), countingImagesContext(), ivpols, payload, nil, nil, nil, false)
 	require.NoError(t, err)
 	assert.Nil(t, untraced[policy.Name], "tracing off: a skip is still a nil result")
 
-	traced, err := evaluateWith(context.Background(), countingImages{gets: &atomic.Int32{}}, ivpols, payload, nil, nil, nil, true)
+	traced, err := evaluateWith(context.Background(), countingImagesContext(), ivpols, payload, nil, nil, nil, true)
 	require.NoError(t, err)
 	got := traced[policy.Name]
 	require.NotNil(t, got)
@@ -409,12 +409,12 @@ func TestEvaluateWithTrace_ErrorKeepsThePartialTrace(t *testing.T) {
 	ivpols := []*CompiledImageValidatingPolicy{{Policy: policy}}
 	payload := map[string]any{"app": "ghcr.io/x/app:1.0"}
 
-	untraced, untracedErr := evaluateWith(context.Background(), countingImages{gets: &atomic.Int32{}}, ivpols, payload, nil, nil, nil, false)
+	untraced, untracedErr := evaluateWith(context.Background(), countingImagesContext(), ivpols, payload, nil, nil, nil, false)
 	require.Error(t, untracedErr)
 	assert.Contains(t, untracedErr.Error(), "no such key: missing", "the validation's own error, not a registry one")
 	assert.Nil(t, untraced, "tracing off: unchanged, no results and the error")
 
-	traced, tracedErr := evaluateWith(context.Background(), countingImages{gets: &atomic.Int32{}}, ivpols, payload, nil, nil, nil, true)
+	traced, tracedErr := evaluateWith(context.Background(), countingImagesContext(), ivpols, payload, nil, nil, nil, true)
 	require.Error(t, tracedErr)
 	assert.Equal(t, untracedErr.Error(), tracedErr.Error(), "the same error is returned")
 	got := traced[policy.Name]
@@ -478,4 +478,33 @@ func TestEvaluateWithTrace_AttestorExpressionsRedactVerifications(t *testing.T) 
 			}
 		})
 	}
+}
+
+// countingImagesContext returns a newImageContext for evaluateWith that never reaches a registry.
+func countingImagesContext() func() (imagedataloader.ImageContext, error) {
+	return func() (imagedataloader.ImageContext, error) {
+		return countingImages{gets: &atomic.Int32{}}, nil
+	}
+}
+
+// Each policy gets its own image context, so a payload one policy verified, recorded on the
+// image's ImageData, can't be read by another. The verification results required reads stay
+// shared.
+func TestEvaluateWith_ImageContextPerPolicy(t *testing.T) {
+	first := jsonTracePolicy("first", false, admissionregistrationv1.Validation{Expression: "true"})
+	second := jsonTracePolicy("second", false, admissionregistrationv1.Validation{Expression: "true"})
+	ivpols := []*CompiledImageValidatingPolicy{{Policy: first}, {Policy: second}}
+	payload := map[string]any{"app": "ghcr.io/x/app:1.0"}
+
+	var contexts []*countingImages
+	newImageContext := func() (imagedataloader.ImageContext, error) {
+		c := &countingImages{gets: &atomic.Int32{}}
+		contexts = append(contexts, c)
+		return c, nil
+	}
+	results, err := evaluateWith(context.Background(), newImageContext, ivpols, payload, nil, nil, nil, false)
+	require.NoError(t, err)
+	require.Len(t, results, 2)
+	require.Len(t, contexts, 2, "one image context per policy")
+	assert.NotSame(t, contexts[0], contexts[1])
 }
