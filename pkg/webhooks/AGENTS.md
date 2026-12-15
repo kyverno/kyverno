@@ -18,9 +18,10 @@ by its own handler package under `pkg/webhooks/resource/`:
   `/mpol/*policies` / `/nmpol/*policies`.
 - `pkg/webhooks/resource/gpol` — `GeneratingPolicy`/`NamespacedGeneratingPolicy`, served at
   `/gpol/*policies` / `/ngpol/*policies`. For non-dry-run requests it calls `h.urGenerator.Apply`
-  (`pkg/webhooks/updaterequest/generator.go`) to queue background generation as an `UpdateRequest`;
-  a dry-run request returns immediately with no `UpdateRequest` created
-  (`admissionutils.IsDryRun(request.AdmissionRequest)` guard). See
+  (`pkg/webhooks/updaterequest/generator.go`) to queue background generation as an `UpdateRequest`.
+  Two cases create no `UpdateRequest`: a dry-run request returns immediately
+  (`admissionutils.IsDryRun(request.AdmissionRequest)` guard), and an `UPDATE` whose `object` and
+  `oldObject` are semantically equal is skipped (`isNoOpUpdate` in `handler.go`). See
   [pkg/background/AGENTS.md](../background/AGENTS.md) for what happens after the `UpdateRequest` is
   created.
 
