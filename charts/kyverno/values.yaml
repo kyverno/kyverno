@@ -431,6 +431,9 @@ config:
   # @default -- 2Mi
   maxContextSize: ~
 
+  # -- Exact usernames trusted to set Kyverno generation labels on CREATE (for example, downstream controllers that copy parent labels onto child resources). Only list cluster-trusted controller service accounts, never tenant accounts.
+  generateLabelTrustedUsernames: []
+
   # -- Resource types to be skipped by the Kyverno policy engine.
   # Make sure to surround each entry in quotes so that it doesn't get parsed as a nested YAML list.
   # These are joined together without spaces, run through `tpl`, and the result is set in the config map.

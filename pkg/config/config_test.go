@@ -252,3 +252,45 @@ func TestConfiguration_Unload_ResetsUpdateRequestThresholdAndMatchConditions(t *
 	assert.Equal(t, int64(UpdateRequestThreshold), cfg.GetUpdateRequestThreshold())
 	assert.Nil(t, cfg.GetMatchConditions())
 }
+
+func TestConfiguration_GetGenerateLabelTrustedUsernames(t *testing.T) {
+	cfg := NewDefaultConfiguration(false)
+	assert.Equal(t, 0, cfg.GetGenerateLabelTrustedUsernames().Len())
+
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "kyverno", Namespace: "kyverno"},
+		Data: map[string]string{
+			"generateLabelTrustedUsernames": " system:serviceaccount:custom-ns:controller-a , , system:serviceaccount:ops:controller-b , system:serviceaccount:custom-ns:controller-a ",
+		},
+	}
+	cfg.Load(cm)
+	trusted := cfg.GetGenerateLabelTrustedUsernames()
+	assert.Equal(t, 2, trusted.Len())
+	assert.True(t, trusted.Has("system:serviceaccount:custom-ns:controller-a"))
+	assert.True(t, trusted.Has("system:serviceaccount:ops:controller-b"))
+
+	// Mutating returned set must not mutate internal configuration state
+	trusted.Insert("system:serviceaccount:attacker:spoof")
+	assert.False(t, cfg.GetGenerateLabelTrustedUsernames().Has("system:serviceaccount:attacker:spoof"))
+
+	// Reloading with nil Data resets to empty
+	cfg.Load(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "kyverno", Namespace: "kyverno"},
+		Data:       nil,
+	})
+	assert.Equal(t, 0, cfg.GetGenerateLabelTrustedUsernames().Len())
+
+	// Reloading without the key resets to empty
+	cfg.Load(cm)
+	cfg.Load(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "kyverno", Namespace: "kyverno"},
+		Data:       map[string]string{},
+	})
+	assert.Equal(t, 0, cfg.GetGenerateLabelTrustedUsernames().Len())
+
+	// Reload and then unload via Load(nil) resets to empty
+	cfg.Load(cm)
+	assert.Equal(t, 2, cfg.GetGenerateLabelTrustedUsernames().Len())
+	cfg.Load(nil)
+	assert.Equal(t, 0, cfg.GetGenerateLabelTrustedUsernames().Len())
+}

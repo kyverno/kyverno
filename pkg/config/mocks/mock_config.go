@@ -80,6 +80,20 @@ func (mr *MockConfigurationMockRecorder) GetEnableUpdateRequestCleanup() *gomock
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetEnableUpdateRequestCleanup", reflect.TypeOf((*MockConfiguration)(nil).GetEnableUpdateRequestCleanup))
 }
 
+// GetGenerateLabelTrustedUsernames mocks base method.
+func (m *MockConfiguration) GetGenerateLabelTrustedUsernames() sets.Set[string] {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetGenerateLabelTrustedUsernames")
+	ret0, _ := ret[0].(sets.Set[string])
+	return ret0
+}
+
+// GetGenerateLabelTrustedUsernames indicates an expected call of GetGenerateLabelTrustedUsernames.
+func (mr *MockConfigurationMockRecorder) GetGenerateLabelTrustedUsernames() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetGenerateLabelTrustedUsernames", reflect.TypeOf((*MockConfiguration)(nil).GetGenerateLabelTrustedUsernames))
+}
+
 // GetGenerateSuccessEvents mocks base method.
 func (m *MockConfiguration) GetGenerateSuccessEvents() bool {
 	m.ctrl.T.Helper()
