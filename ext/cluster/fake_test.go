@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -31,6 +32,31 @@ func TestDClient_ConstructionDoesNotPanicWithWildcardMutateExisting(t *testing.T
 	}, "DClient() must not panic when registering Namespace objects")
 
 	assert.NotNil(t, client)
+}
+
+// TestDClient_DuplicateObjects verifies that loading the same object twice, which the
+// `kyverno test` command does when one object is listed as both a resource and a target
+// resource, builds the client instead of panicking.
+func TestDClient_DuplicateObjects(t *testing.T) {
+	cm := func() runtime.Object {
+		u := &unstructured.Unstructured{}
+		u.SetAPIVersion("v1")
+		u.SetKind("ConfigMap")
+		u.SetNamespace("default")
+		u.SetName("cm1")
+		return u
+	}
+
+	var err error
+	var client dclient.Interface
+	require.NotPanics(t, func() {
+		client, err = fakeCluster{}.DClient([]runtime.Object{cm(), cm()})
+		require.NoError(t, err)
+	}, "DClient() must not panic when the same object is loaded twice")
+
+	obj, err := client.GetResource(context.Background(), "v1", "ConfigMap", "default", "cm1")
+	require.NoError(t, err)
+	assert.Equal(t, "cm1", obj.GetName())
 }
 
 // TestDClient_ListNamespacesSucceeds verifies that after DClient() is built
