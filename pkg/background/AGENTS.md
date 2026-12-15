@@ -60,12 +60,12 @@ logged, never reflected in UR status.
 
 ## Trigger resolution prefers live state, but the admission payload isn't fully off-limits
 
-This applies to CEL `gpol` and `mpol`. Both call `common.GetResource`
-(`pkg/background/common/resource.go`) to look up the trigger live by UID. `gpol` also calls
-`common.GetTrigger`, while `mpol`'s `resolveTrigger` (`pkg/background/mpol/processor.go`) verifies
-`DELETE` triggers by re-querying the live cluster and verifies `CREATE`/`UPDATE` triggers against the live
-object before rebuilding `request.object` from it (matching `generateName` creates by listing and comparing
-against the payload, and failing/retrying if no matching live trigger is found).
+This applies to CEL `gpol` and `mpol`. `gpol` calls `common.GetResource` and `common.GetTrigger`
+(`pkg/background/common/resource.go`). `mpol`'s `resolveTrigger` (`pkg/background/mpol/processor.go`)
+calls `common.GetResource` to look up `CREATE`/`UPDATE` triggers that have a name or UID by UID (and
+verifies the live object against the payload), calls `p.client.GetResource` to verify `DELETE` triggers,
+and calls `p.client.ListResource` to match `generateName` `CREATE`s against the payload (failing/retrying
+if no matching live trigger is found).
 
 `common.GetResource` looks up the trigger resource **live, by UID** — if the UID isn't found among live resources,
 it refuses to fall back to the UR's recorded admission-request payload and errors instead

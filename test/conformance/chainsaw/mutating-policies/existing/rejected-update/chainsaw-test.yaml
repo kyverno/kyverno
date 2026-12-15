@@ -47,6 +47,19 @@ spec:
         expect:
         - check:
             ($error != null): true
+  - name: wait for rejected update request to fail trigger verification
+    try:
+    - assert:
+        resource:
+          apiVersion: kyverno.io/v2
+          kind: UpdateRequest
+          metadata:
+            namespace: kyverno
+          spec:
+            policy: copy-trigger-label-mpol
+          status:
+            (retryCount >= `1`): true
+            (contains(message || '', 'does not match admission request payload')): true
   - name: verify target configmap is not mutated by rejected update
     try:
     - assert:

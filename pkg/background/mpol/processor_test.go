@@ -1986,7 +1986,11 @@ func TestProcess_RejectedUpdateFailsWithoutMutation(t *testing.T) {
 		assert.NoError(t, err)
 		assert.False(t, sc.failedCalled, "unexpected failure: %s", sc.failedMsg)
 		assert.True(t, sc.successCalled)
-		assert.Len(t, eng.capturedRequests, 1)
+		if assert.Len(t, eng.capturedRequests, 1) {
+			var evaluatedTrigger unstructured.Unstructured
+			assert.NoError(t, json.Unmarshal(eng.capturedRequests[0].Object.Raw, &evaluatedTrigger))
+			assert.Equal(t, "2", evaluatedTrigger.GetResourceVersion(), "request.object must come from the live trigger, not the saved admission payload")
+		}
 
 		updatedCM, err := fakeClient.GetResource(context.Background(), "v1", "ConfigMap", "default", "target-cm")
 		assert.NoError(t, err)
@@ -2662,7 +2666,7 @@ func TestGetTargetsFromExpression_VerifiesLiveRequestObject(t *testing.T) {
 			MatchConditions: []admissionregistrationv1.MatchCondition{
 				{
 					Name:       "check-live-request-object",
-					Expression: "request.object.metadata.labels['target'] == 'live-cm'",
+					Expression: "request.object.metadata.resourceVersion == '2'",
 				},
 			},
 			TargetMatchConstraints: &policiesv1beta1.TargetMatchConstraints{
