@@ -458,16 +458,15 @@ func TestEvaluateWithTrace_AttestorExpressionsRedactVerifications(t *testing.T) 
 			detail := d.Verifications[0].Steps[0].Detail
 			require.NotEmpty(t, detail, "the failed verification has a detail")
 
-			// The verdict message of a failed policy is the admission response's
-			// message, which already carries the verification diagnostics, so it
-			// is left out of what the trace must hide.
-			shown := *d
-			shown.Verdict.Message = ""
+			if tc.fails {
+				// the admission response keeps the diagnostics; only the trace hides them
+				require.Contains(t, result.Message, detail)
+			}
 			var out bytes.Buffer
-			trace.Render(&out, &shown)
-			data, err := json.Marshal(&shown)
+			trace.Render(&out, d)
+			data, err := json.Marshal(d)
 			require.NoError(t, err)
-			logged := fmt.Sprint(trace.LogValues(&shown))
+			logged := fmt.Sprint(trace.LogValues(d))
 			for name, text := range map[string]string{"rendered": out.String(), "json": string(data), "logged": logged} {
 				if tc.expressions {
 					assert.NotContains(t, text, detail, name)

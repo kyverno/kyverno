@@ -307,9 +307,17 @@ func (r redaction) errorText(in Inputs, err string) string {
 // the evaluation, which can quote a value as errorText says, and may come from any expression of
 // the decision, so it is hidden when anything in the decision may read a Secret. Any other
 // message is the policy's own, which is returned to the requester anyway, and is kept.
+//
+// The verification diagnostics a failed ImageValidatingPolicy appends to its message can quote
+// the arguments of its verification calls, so they are hidden when those calls are (see
+// verifications). The admission response still carries them; only the trace, which also goes to
+// the decision log, hides them.
 func (r redaction) message(v VerdictTrace) string {
 	if v.Status == VerdictError && v.Message != "" && r.any {
 		return redacted
+	}
+	if r.verifyCalls && v.Diagnostics != "" && strings.HasSuffix(v.Message, v.Diagnostics) {
+		return strings.TrimSuffix(v.Message, v.Diagnostics) + "; verification details: " + redacted
 	}
 	return v.Message
 }

@@ -158,3 +158,39 @@ func Test_verifications_render_omitted_steps(t *testing.T) {
 	Render(&out, d)
 	assert.Contains(t, out.String(), "(3 more steps not shown)")
 }
+
+// The verification diagnostics of a failed verdict quote the calls' arguments, such as an
+// unmatched arch, so they are hidden with the calls. The policy's own message is kept.
+func Test_verdict_diagnostics_redacted_with_verifications(t *testing.T) {
+	t.Parallel()
+	diagnostics := `; verification details: image "img": image has no platform matching "secret-arch"`
+	for _, tc := range []struct {
+		name   string
+		decide func(d *Decision)
+		hidden bool
+	}{
+		{name: "no Secret", decide: func(*Decision) {}},
+		{name: "Secret resource", decide: func(d *Decision) { d.ResourceKind = "Secret" }, hidden: true},
+		{name: "attestor expressions", decide: func(d *Decision) { d.AttestorExpressions = true }, hidden: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := verificationDecision()
+			d.Verdict = VerdictTrace{Status: VerdictFail, Message: "arch check failed" + diagnostics, Diagnostics: diagnostics}
+			tc.decide(d)
+			var out bytes.Buffer
+			Render(&out, d)
+			data, err := json.Marshal(d)
+			require.NoError(t, err)
+			for name, text := range map[string]string{"rendered": out.String(), "json": string(data)} {
+				assert.Contains(t, text, "arch check failed", name)
+				if tc.hidden {
+					assert.NotContains(t, text, "secret-arch", name)
+					assert.Contains(t, text, "verification details: (redacted)", name)
+				} else {
+					assert.Contains(t, text, "secret-arch", name)
+				}
+			}
+		})
+	}
+}

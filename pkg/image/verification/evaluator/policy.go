@@ -426,7 +426,7 @@ func (c *compiledPolicy) EvaluateWithActivation(ctx context.Context, imgCtx imag
 			}
 			message += diagnostics
 			ran(i, trace.VerdictFail)
-			verdict.Status, verdict.Message = trace.VerdictFail, message
+			verdict.Status, verdict.Message, verdict.Diagnostics = trace.VerdictFail, message, diagnostics
 			auditAnnotations, err := c.evaluateAuditAnnotations(ctx, data)
 			if err != nil {
 				return failed(err)

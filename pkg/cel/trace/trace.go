@@ -257,6 +257,9 @@ type VerdictTrace struct {
 	Status string `json:"status,omitempty"`
 	ExpressionTrace
 	Message string `json:"message,omitempty"`
+	// Diagnostics is the end of Message that an ImageValidatingPolicy appended from its image
+	// verification calls. It can quote their arguments, so it is redacted with them.
+	Diagnostics string `json:"-"`
 }
 
 // Decision is the trace of how one policy reached its result for one resource. In JSON (see
