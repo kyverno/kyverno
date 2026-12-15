@@ -124,8 +124,9 @@ func TestCompiledCredentialGETUsesRequestContext(t *testing.T) {
 			_, err = remote.Get(name.MustParseReference("192.0.2.1/image:latest"), options...)
 			finished <- err
 		}()
+		var requestCtx context.Context
 		select {
-		case requestCtx := <-client.started:
+		case requestCtx = <-client.started:
 			deadline, bounded := requestCtx.Deadline()
 			assert.True(t, bounded)
 			remaining := time.Until(deadline)
@@ -136,6 +137,12 @@ func TestCompiledCredentialGETUsesRequestContext(t *testing.T) {
 			t.Fatal("live Secret GET did not start")
 		}
 		cancel()
+		select {
+		case <-requestCtx.Done():
+			assert.ErrorIs(t, requestCtx.Err(), context.Canceled)
+		case <-time.After(time.Second):
+			t.Fatal("live Secret GET context ignored request cancellation")
+		}
 		select {
 		case err := <-finished:
 			// the cancelled secret lookup is skipped, so the fetch goes on anonymously
