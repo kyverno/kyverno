@@ -317,10 +317,19 @@ func (r redaction) message(v VerdictTrace) string {
 		return redacted
 	}
 	if r.verifyCalls && v.Diagnostics != "" && strings.HasSuffix(v.Message, v.Diagnostics) {
-		return strings.TrimSuffix(v.Message, v.Diagnostics) + "; verification details: " + redacted
+		// keep the label that introduces the diagnostics, when they have one
+		label := ""
+		if strings.HasPrefix(v.Diagnostics, verificationDetailsLabel) {
+			label = verificationDetailsLabel
+		}
+		return strings.TrimSuffix(v.Message, v.Diagnostics) + label + redacted
 	}
 	return v.Message
 }
+
+// verificationDetailsLabel introduces the verification diagnostics an ImageValidatingPolicy
+// appends to a failed validation's message.
+const verificationDetailsLabel = "; verification details: "
 
 // expressions returns every expression traced in d.
 func expressions(d *Decision) []ExpressionTrace {

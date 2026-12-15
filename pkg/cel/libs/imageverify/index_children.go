@@ -26,6 +26,11 @@ const maxIndexChildConcurrency = 4
 // untrusted registry can't make admission verify an unbounded number of images.
 const maxPlatformImages = 32
 
+// maxIndexEntries bounds how many entries of an index Kyverno reads, counting
+// the attestation manifests and other entries that aren't platform images, so
+// Kyverno doesn't copy a very large index from an untrusted registry.
+const maxIndexEntries = 4 * maxPlatformImages
+
 // noPlatformLabel names an index entry without a platform in traces.
 const noPlatformLabel = "(no platform)"
 
@@ -51,6 +56,13 @@ func platformImages(img *imagedataloader.ImageData) ([]gcrv1.Descriptor, error) 
 	if img == nil || img.ImageIndex == nil {
 		return nil, nil
 	}
+	// The loader keeps the index as decoded JSON. Count its entries before
+	// copying them into descriptors.
+	if parsed, ok := img.ImageIndex.(map[string]any); ok {
+		if entries, ok := parsed["manifests"].([]any); ok && len(entries) > maxIndexEntries {
+			return nil, fmt.Errorf("image index has %d entries, more than the %d Kyverno reads", len(entries), maxIndexEntries)
+		}
+	}
 	raw, err := json.Marshal(img.ImageIndex)
 	if err != nil {
 		return nil, err
@@ -58,6 +70,9 @@ func platformImages(img *imagedataloader.ImageData) ([]gcrv1.Descriptor, error) 
 	var index gcrv1.IndexManifest
 	if err := json.Unmarshal(raw, &index); err != nil {
 		return nil, err
+	}
+	if len(index.Manifests) > maxIndexEntries {
+		return nil, fmt.Errorf("image index has %d entries, more than the %d Kyverno reads", len(index.Manifests), maxIndexEntries)
 	}
 	var images []gcrv1.Descriptor
 	for _, desc := range index.Manifests {

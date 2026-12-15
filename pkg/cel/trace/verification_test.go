@@ -194,3 +194,21 @@ func Test_verdict_diagnostics_redacted_with_verifications(t *testing.T) {
 		})
 	}
 }
+
+// The required check's error names images and platform digests, so it is hidden with the
+// verification calls. The message that says required failed is kept.
+func Test_required_error_redacted_with_verifications(t *testing.T) {
+	t.Parallel()
+	err := "image ghcr.io/example/app:v1 is not verified: checks with an arch argument didn't cover platform images sha256:34"
+	d := verificationDecision()
+	d.AttestorExpressions = true
+	d.Verdict = VerdictTrace{Status: VerdictFail, Message: "every validation passed, but validationConfigurations.required failed: " + err, Diagnostics: err}
+	var out bytes.Buffer
+	Render(&out, d)
+	data, jerr := json.Marshal(d)
+	require.NoError(t, jerr)
+	for name, text := range map[string]string{"rendered": out.String(), "json": string(data)} {
+		assert.NotContains(t, text, "sha256:34", name)
+		assert.Contains(t, text, "validationConfigurations.required failed: (redacted)", name)
+	}
+}

@@ -415,3 +415,24 @@ func Test_partial_attestation_result_is_not_cached_as_failure(t *testing.T) {
 		assert.Equal(t, map[string]any{"signed": true, "by": "a", "arch": "amd64"}, it.extractPayload(f), run)
 	}
 }
+
+// An index with more entries than Kyverno reads fails before its entries are
+// copied, even when most of them aren't platform images.
+func Test_index_with_too_many_entries_fails(t *testing.T) {
+	t.Parallel()
+	it := newIndexTest(t, false)
+	img, err := random.Image(8, 1)
+	require.NoError(t, err)
+	var idx gcrv1.ImageIndex = mutate.AppendManifests(empty.Index, mutate.IndexAddendum{Add: img, Descriptor: gcrv1.Descriptor{Platform: &gcrv1.Platform{OS: "linux", Architecture: "amd64"}}})
+	for range maxIndexEntries {
+		att, err := random.Image(8, 1)
+		require.NoError(t, err)
+		idx = mutate.AppendManifests(idx, mutate.IndexAddendum{Add: att, Descriptor: gcrv1.Descriptor{Platform: &gcrv1.Platform{OS: unknownPlatform, Architecture: unknownPlatform}}})
+	}
+	require.NoError(t, remote.WriteIndex(it.repo.Tag("entries"), idx))
+	it.image = it.repo.Tag("entries").String()
+
+	f := it.runtime(t, true)
+	assert.Equal(t, int64(0), it.verifySignatures(f))
+	assert.Contains(t, strings.Join(f.diagnostics.entries, "\n"), fmt.Sprintf("more than the %d Kyverno reads", maxIndexEntries))
+}

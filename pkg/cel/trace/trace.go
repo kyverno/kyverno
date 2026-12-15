@@ -258,7 +258,8 @@ type VerdictTrace struct {
 	ExpressionTrace
 	Message string `json:"message,omitempty"`
 	// Diagnostics is the end of Message that an ImageValidatingPolicy appended from its image
-	// verification calls. It can quote their arguments, so it is redacted with them.
+	// verification calls or its required check. It can quote their arguments, so it is redacted
+	// with them.
 	Diagnostics string `json:"-"`
 }
 
