@@ -259,6 +259,63 @@ func TestDClient_CustomResourceNonStandardPluralGetSucceeds(t *testing.T) {
 		"resource.Get should find the instance under the CRD-declared plural, not the heuristic guess")
 }
 
+// TestDClient_UnstructuredCRDDuplicateRetainsCRDRegistration verifies that when a CRD
+// is loaded once as an unstructured object (for example from resources) and again as a
+// typed object (from cluster resources), the duplicate does not hide the CRD's declared
+// GVR from registration.
+func TestDClient_UnstructuredCRDDuplicateRetainsCRDRegistration(t *testing.T) {
+	crd := &apiextensionsv1.CustomResourceDefinition{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: "apiextensions.k8s.io/v1",
+			Kind:       "CustomResourceDefinition",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "teleportrolesv8.resources.teleport.dev",
+		},
+		Spec: apiextensionsv1.CustomResourceDefinitionSpec{
+			Group: "resources.teleport.dev",
+			Scope: apiextensionsv1.NamespaceScoped,
+			Names: apiextensionsv1.CustomResourceDefinitionNames{
+				Plural:   "teleportrolesv8",
+				Singular: "teleportrolev8",
+				Kind:     "TeleportRoleV8",
+			},
+			Versions: []apiextensionsv1.CustomResourceDefinitionVersion{
+				{Name: "v1", Served: true, Storage: true},
+			},
+		},
+	}
+	unstructuredCRD, err := runtime.DefaultUnstructuredConverter.ToUnstructured(crd)
+	require.NoError(t, err)
+
+	role := &unstructured.Unstructured{}
+	role.SetAPIVersion("resources.teleport.dev/v1")
+	role.SetKind("TeleportRoleV8")
+	role.SetName("my-team-dev-role")
+	role.SetNamespace("teleport")
+
+	cluster := fakeCluster{}
+	client, err := cluster.DClient([]runtime.Object{
+		&unstructured.Unstructured{Object: unstructuredCRD},
+		crd,
+		role,
+	})
+	require.NoError(t, err)
+
+	list, err := client.GetDynamicInterface().
+		Resource(schema.GroupVersionResource{
+			Group:    "resources.teleport.dev",
+			Version:  "v1",
+			Resource: "teleportrolesv8",
+		}).
+		Namespace("teleport").
+		List(context.Background(), metav1.ListOptions{})
+
+	require.NoError(t, err)
+	assert.Len(t, list.Items, 1,
+		"the typed CRD's declared plural should still be registered when an unstructured duplicate is loaded first")
+}
+
 // TestDClient_CRDListDoesNotPanic verifies the list behavior works for custom resources.
 func TestDClient_CRDListDoesNotPanic(t *testing.T) {
 	crd := &apiextensionsv1.CustomResourceDefinition{
