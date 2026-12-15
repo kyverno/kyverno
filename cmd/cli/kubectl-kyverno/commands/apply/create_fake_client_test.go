@@ -126,11 +126,12 @@ func TestCreateFakeClientFromResources_ClusterScopedResource(t *testing.T) {
 func TestCreateFakeClientFromResources_DuplicateObjectAcrossInputs(t *testing.T) {
 	// the same object can arrive as both a resource and a target resource, for example a
 	// mutate-existing policy whose trigger is also its target
-	cm := makeUnstructured("v1", "ConfigMap", "default", "cm1")
+	resourceCM := makeUnstructuredWithData(t, "v1", "ConfigMap", "default", "cm1", map[string]interface{}{"marker": "first"})
+	targetCM := makeUnstructuredWithData(t, "v1", "ConfigMap", "default", "cm1", map[string]interface{}{"marker": "second"})
 
 	client, err := createFakeClientFromResources(
-		[]*unstructured.Unstructured{cm},
-		[]*unstructured.Unstructured{cm},
+		[]*unstructured.Unstructured{resourceCM},
+		[]*unstructured.Unstructured{targetCM},
 		nil,
 	)
 	require.NoError(t, err)
@@ -139,6 +140,10 @@ func TestCreateFakeClientFromResources_DuplicateObjectAcrossInputs(t *testing.T)
 	obj, err := client.GetResource(context.Background(), "v1", "ConfigMap", "default", "cm1")
 	require.NoError(t, err)
 	assert.Equal(t, "cm1", obj.GetName())
+	marker, found, err := unstructured.NestedString(obj.Object, "data", "marker")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, "first", marker, "the resource copy should win over the target resource copy")
 }
 
 func TestCreateFakeClientFromResources_DeduplicatesGVRRegistration(t *testing.T) {
