@@ -19,6 +19,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	admissionregistrationv1listers "k8s.io/client-go/listers/admissionregistration/v1"
 	"k8s.io/client-go/tools/cache"
@@ -221,13 +222,22 @@ func TestReconcile_ValidatingPolicy_PerPolicyVAPGeneration(t *testing.T) {
 
 			var existingKubeObjects []runtime.Object
 			if tt.existingVAP {
+				vpol.UID = types.UID("vpol-per-policy-uid")
 				vpol.Status.Generated = true
 				existingKubeObjects = append(existingKubeObjects,
 					&admissionregistrationv1.ValidatingAdmissionPolicy{
-						ObjectMeta: metav1.ObjectMeta{Name: "vpol-" + vpol.Name},
+						ObjectMeta: metav1.ObjectMeta{
+							Name:            "vpol-" + vpol.Name,
+							UID:             types.UID("existing-vap-uid"),
+							OwnerReferences: []metav1.OwnerReference{{Name: vpol.Name, UID: vpol.UID}},
+						},
 					},
 					&admissionregistrationv1.ValidatingAdmissionPolicyBinding{
-						ObjectMeta: metav1.ObjectMeta{Name: "vpol-" + vpol.Name + "-binding"},
+						ObjectMeta: metav1.ObjectMeta{
+							Name:            "vpol-" + vpol.Name + "-binding",
+							UID:             types.UID("existing-binding-uid"),
+							OwnerReferences: []metav1.OwnerReference{{Name: vpol.Name, UID: vpol.UID}},
+						},
 					},
 				)
 			}

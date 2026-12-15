@@ -45,6 +45,60 @@ const autogenSourceLabel = "policies.kyverno.io/autogen-source"
 // within 63 characters.
 const maxAutogenVAPNameLength = 63 - len("-binding")
 
+var errForeignOwnership = errors.New("resource is not owned by ValidatingPolicy")
+
+// hasUnresolvedAutogenController reports whether a pod-controller autogen target
+// configured on pol cannot be resolved at reconcile time (e.g. an uninstalled CRD).
+func hasUnresolvedAutogenController(pol *policiesv1beta1.ValidatingPolicy) (string, bool) {
+	if pol.Spec.AutogenConfiguration == nil || pol.Spec.AutogenConfiguration.PodControllers == nil {
+		return "", false
+	}
+	pc := pol.Spec.AutogenConfiguration.PodControllers
+	if pc.Enabled != nil && !*pc.Enabled {
+		return "", false
+	}
+	if !celautogen.CanAutoGen(pol.Spec.MatchConstraints) {
+		return "", false
+	}
+	for _, ctrl := range pc.Controllers {
+		if celautogen.ResolveConfig(ctrl) == nil {
+			return ctrl, true
+		}
+	}
+	return "", false
+}
+
+// checkAutogenOwnership verifies that any cached autogen VAP or binding for autogenConfigs
+// is owned by the given policy UID, returning the colliding resource name if foreign-owned.
+func (c *controller) checkAutogenOwnership(
+	policyName string,
+	owner types.UID,
+	autogenConfigs map[string]policiesv1beta1.ValidatingPolicyAutogen,
+) (string, error) {
+	for _, configKey := range slices.Sorted(maps.Keys(autogenConfigs)) {
+		if configKey == vpolautogen.ExtractionReplacementsRef || autogenConfigs[configKey].Spec == nil || autogenConfigs[configKey].Spec.MatchConstraints == nil {
+			continue
+		}
+		vapName := autogenVAPName(policyName, configKey)
+		if existingVAP, err := c.getValidatingAdmissionPolicy(vapName); err != nil {
+			if !apierrors.IsNotFound(err) {
+				return "", fmt.Errorf("failed to get autogen validatingadmissionpolicy %s: %w", vapName, err)
+			}
+		} else if !isOwnedBy(existingVAP, owner) {
+			return vapName, nil
+		}
+		vapBindingName := constructBindingName(vapName)
+		if existingBinding, err := c.getValidatingAdmissionPolicyBinding(vapBindingName); err != nil {
+			if !apierrors.IsNotFound(err) {
+				return "", fmt.Errorf("failed to get autogen validatingadmissionpolicybinding %s: %w", vapBindingName, err)
+			}
+		} else if !isOwnedBy(existingBinding, owner) {
+			return vapBindingName, nil
+		}
+	}
+	return "", nil
+}
+
 // labelValue bounds a string to 63 characters for use as a Kubernetes label value.
 func labelValue(s string) string {
 	if len(s) <= 63 {
@@ -53,6 +107,9 @@ func labelValue(s string) string {
 	hash := sha256.Sum256([]byte(s))
 	hashStr := hex.EncodeToString(hash[:])[:10]
 	prefix := strings.TrimRight(s[:63-len(hashStr)-1], "-.")
+	if prefix == "" {
+		return hashStr
+	}
 	return prefix + "-" + hashStr
 }
 
@@ -172,17 +229,8 @@ func (c *controller) reconcileAutogenVAP(
 		if pol.Spec.MatchConstraints.MatchPolicy != nil {
 			autogenSpec.MatchConstraints.MatchPolicy = ptr.To(*pol.Spec.MatchConstraints.MatchPolicy)
 		}
-		if pol.Spec.MatchConstraints.ObjectSelector != nil {
-			autogenSpec.MatchConstraints.ObjectSelector = pol.Spec.MatchConstraints.ObjectSelector.DeepCopy()
-		}
 		if pol.Spec.MatchConstraints.NamespaceSelector != nil {
 			autogenSpec.MatchConstraints.NamespaceSelector = pol.Spec.MatchConstraints.NamespaceSelector.DeepCopy()
-		}
-		if len(pol.Spec.MatchConstraints.ExcludeResourceRules) > 0 {
-			autogenSpec.MatchConstraints.ExcludeResourceRules = make([]admissionregistrationv1.NamedRuleWithOperations, len(pol.Spec.MatchConstraints.ExcludeResourceRules))
-			for i := range pol.Spec.MatchConstraints.ExcludeResourceRules {
-				autogenSpec.MatchConstraints.ExcludeResourceRules[i] = *pol.Spec.MatchConstraints.ExcludeResourceRules[i].DeepCopy()
-			}
 		}
 	}
 	// Preserve validation actions and effective failure policy from the parent policy.
@@ -227,7 +275,7 @@ func (c *controller) reconcileAutogenVAP(
 
 	updateVAP := func(existing *admissionregistrationv1.ValidatingAdmissionPolicy, recordOnOwned bool) error {
 		if !isOwnedBy(existing, pol.GetUID()) {
-			return fmt.Errorf("refusing to update autogen validatingadmissionpolicy %s: resource is not owned by ValidatingPolicy %s (UID %s)", vapName, pol.GetName(), pol.GetUID())
+			return fmt.Errorf("refusing to update autogen validatingadmissionpolicy %s: %w %s (UID %s)", vapName, errForeignOwnership, pol.GetName(), pol.GetUID())
 		}
 		if recordOnOwned && created != nil {
 			created.vaps = append(created.vaps, createdAutogenRef{name: existing.Name, uid: existing.UID})
@@ -242,6 +290,20 @@ func (c *controller) reconcileAutogenVAP(
 			return fmt.Errorf("failed to update autogen validatingadmissionpolicy %s: %w", vapName, err)
 		}
 		return nil
+	}
+
+	if observedVAP.ResourceVersion != "" {
+		liveVAP, getErr := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, vapName, metav1.GetOptions{})
+		if getErr != nil {
+			if !apierrors.IsNotFound(getErr) {
+				return fmt.Errorf("failed to get validatingadmissionpolicy %s: %w", vapName, getErr)
+			}
+			observedVAP = &admissionregistrationv1.ValidatingAdmissionPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: vapName},
+			}
+		} else {
+			observedVAP = liveVAP
+		}
 	}
 
 	if observedVAP.ResourceVersion == "" {
@@ -277,7 +339,7 @@ func (c *controller) reconcileAutogenVAP(
 
 	updateBinding := func(existing *admissionregistrationv1.ValidatingAdmissionPolicyBinding, recordOnOwned bool) error {
 		if !isOwnedBy(existing, pol.GetUID()) {
-			return fmt.Errorf("refusing to update autogen validatingadmissionpolicybinding %s: resource is not owned by ValidatingPolicy %s (UID %s)", vapBindingName, pol.GetName(), pol.GetUID())
+			return fmt.Errorf("refusing to update autogen validatingadmissionpolicybinding %s: %w %s (UID %s)", vapBindingName, errForeignOwnership, pol.GetName(), pol.GetUID())
 		}
 		if recordOnOwned && created != nil {
 			created.bindings = append(created.bindings, createdAutogenRef{name: existing.Name, uid: existing.UID})
@@ -296,6 +358,20 @@ func (c *controller) reconcileAutogenVAP(
 			return fmt.Errorf("failed to update autogen validatingadmissionpolicybinding %s: %w", vapBindingName, err)
 		}
 		return nil
+	}
+
+	if observedVAPbinding.ResourceVersion != "" {
+		liveBinding, getErr := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, vapBindingName, metav1.GetOptions{})
+		if getErr != nil {
+			if !apierrors.IsNotFound(getErr) {
+				return fmt.Errorf("failed to get validatingadmissionpolicybinding %s: %w", vapBindingName, getErr)
+			}
+			observedVAPbinding = &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: vapBindingName},
+			}
+		} else {
+			observedVAPbinding = liveBinding
+		}
 	}
 
 	if observedVAPbinding.ResourceVersion == "" {
@@ -366,6 +442,10 @@ func (c *controller) deleteAutogenVAPs(ctx context.Context, owner types.UID) err
 
 // cleanupFailedAutogenVAPs removes the base VAP/binding and all owned autogen VAPs/bindings
 // after handleAutogenVAPs fails so the policy is enforced solely by Kyverno's webhook.
+func ignoreGoneDeleteError(err error, opts metav1.DeleteOptions) bool {
+	return apierrors.IsNotFound(err) || (opts.Preconditions != nil && apierrors.IsConflict(err))
+}
+
 func (c *controller) cleanupFailedAutogenVAPs(
 	ctx context.Context,
 	baseVAP createdAutogenRef,
@@ -381,17 +461,14 @@ func (c *controller) cleanupFailedAutogenVAPs(
 		}
 		return opts
 	}
-	ignoreGone := func(err error, opts metav1.DeleteOptions) bool {
-		return apierrors.IsNotFound(err) || (opts.Preconditions != nil && apierrors.IsConflict(err))
-	}
 
 	var errs []error
 	baseVAPOpts := deleteOptions(baseVAP.uid)
-	if err := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies().Delete(ctx, baseVAP.name, baseVAPOpts); err != nil && !ignoreGone(err, baseVAPOpts) {
+	if err := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies().Delete(ctx, baseVAP.name, baseVAPOpts); err != nil && !ignoreGoneDeleteError(err, baseVAPOpts) {
 		errs = append(errs, fmt.Errorf("failed to delete base validatingadmissionpolicy %s: %w", baseVAP.name, err))
 	}
 	baseBindingOpts := deleteOptions(baseBinding.uid)
-	if err := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, baseBinding.name, baseBindingOpts); err != nil && !ignoreGone(err, baseBindingOpts) {
+	if err := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, baseBinding.name, baseBindingOpts); err != nil && !ignoreGoneDeleteError(err, baseBindingOpts) {
 		errs = append(errs, fmt.Errorf("failed to delete base validatingadmissionpolicybinding %s: %w", baseBinding.name, err))
 	}
 	if err := c.deleteAutogenVAPs(ctx, owner); err != nil {
@@ -399,13 +476,13 @@ func (c *controller) cleanupFailedAutogenVAPs(
 	}
 	for _, ref := range created.vaps {
 		opts := deleteOptions(ref.uid)
-		if err := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies().Delete(ctx, ref.name, opts); err != nil && !ignoreGone(err, opts) {
+		if err := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies().Delete(ctx, ref.name, opts); err != nil && !ignoreGoneDeleteError(err, opts) {
 			errs = append(errs, fmt.Errorf("failed to delete autogen validatingadmissionpolicy %s: %w", ref.name, err))
 		}
 	}
 	for _, ref := range created.bindings {
 		opts := deleteOptions(ref.uid)
-		if err := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, ref.name, opts); err != nil && !ignoreGone(err, opts) {
+		if err := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, ref.name, opts); err != nil && !ignoreGoneDeleteError(err, opts) {
 			errs = append(errs, fmt.Errorf("failed to delete autogen validatingadmissionpolicybinding %s: %w", ref.name, err))
 		}
 	}
@@ -417,26 +494,23 @@ func (c *controller) cleanupFailedAutogenVAPs(
 // Discovery uses ownerReference UID + deterministic "autogen-vpol-" prefix over the in-memory
 // informer cache so cleanup still finds owned children even if mutable labels were altered or removed.
 func (c *controller) pruneStaleAutogenVAPs(ctx context.Context, owner types.UID, activeNames map[string]struct{}) error {
+	var errs []error
 	if c.vapLister != nil {
 		vaps, err := c.vapLister.List(labels.Everything())
 		if err != nil {
 			return fmt.Errorf("failed to list validatingadmissionpolicies: %w", err)
 		}
 		for _, vap := range vaps {
-			if !strings.HasPrefix(vap.Name, "autogen-vpol-") {
-				continue
-			}
-			if !isOwnedBy(vap, owner) {
+			if !strings.HasPrefix(vap.Name, "autogen-vpol-") || !isOwnedBy(vap, owner) {
 				continue
 			}
 			if _, active := activeNames[vap.Name]; active {
 				continue
 			}
 			uid := vap.GetUID()
-			if err := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies().Delete(ctx, vap.Name, metav1.DeleteOptions{
-				Preconditions: &metav1.Preconditions{UID: &uid},
-			}); err != nil && !apierrors.IsNotFound(err) {
-				return fmt.Errorf("failed to delete stale autogen validatingadmissionpolicy %s: %w", vap.Name, err)
+			opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}
+			if err := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies().Delete(ctx, vap.Name, opts); err != nil && !ignoreGoneDeleteError(err, opts) {
+				errs = append(errs, fmt.Errorf("failed to delete stale autogen validatingadmissionpolicy %s: %w", vap.Name, err))
 			}
 		}
 	}
@@ -444,13 +518,11 @@ func (c *controller) pruneStaleAutogenVAPs(ctx context.Context, owner types.UID,
 	if c.vapbindingLister != nil {
 		vapbindings, err := c.vapbindingLister.List(labels.Everything())
 		if err != nil {
-			return fmt.Errorf("failed to list validatingadmissionpolicybindings: %w", err)
+			errs = append(errs, fmt.Errorf("failed to list validatingadmissionpolicybindings: %w", err))
+			return errors.Join(errs...)
 		}
 		for _, binding := range vapbindings {
-			if !strings.HasPrefix(binding.Name, "autogen-vpol-") {
-				continue
-			}
-			if !isOwnedBy(binding, owner) {
+			if !strings.HasPrefix(binding.Name, "autogen-vpol-") || !isOwnedBy(binding, owner) {
 				continue
 			}
 			vapName := strings.TrimSuffix(binding.Name, "-binding")
@@ -458,13 +530,12 @@ func (c *controller) pruneStaleAutogenVAPs(ctx context.Context, owner types.UID,
 				continue
 			}
 			uid := binding.GetUID()
-			if err := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, binding.Name, metav1.DeleteOptions{
-				Preconditions: &metav1.Preconditions{UID: &uid},
-			}); err != nil && !apierrors.IsNotFound(err) {
-				return fmt.Errorf("failed to delete stale autogen validatingadmissionpolicybinding %s: %w", binding.Name, err)
+			opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}
+			if err := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, binding.Name, opts); err != nil && !ignoreGoneDeleteError(err, opts) {
+				errs = append(errs, fmt.Errorf("failed to delete stale autogen validatingadmissionpolicybinding %s: %w", binding.Name, err))
 			}
 		}
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
