@@ -189,6 +189,7 @@ func (c *compiledPolicy) EvaluateWithActivation(ctx context.Context, imgCtx imag
 			Images:               imagesTrace,
 			Verifications:        verifications,
 			VerificationsOmitted: omitted,
+			AttestorExpressions:  slices.ContainsFunc(c.attestors, (*variables.CompiledAttestor).UsesExpressions),
 			Validations:          validations,
 			Verdict:              verdict,
 		}

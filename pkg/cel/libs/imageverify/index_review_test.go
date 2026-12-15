@@ -7,12 +7,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/cel-go/common/types"
 	gcrv1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/random"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	"github.com/kyverno/kyverno/pkg/cel/trace"
 	imageverifycache "github.com/kyverno/kyverno/pkg/image/verification/cache"
 	"github.com/kyverno/kyverno/pkg/toggle"
 	"github.com/kyverno/sdk/extensions/imagedataloader"
@@ -323,4 +325,74 @@ func Test_arch_results_are_dropped_when_the_tag_moves(t *testing.T) {
 	require.Equal(t, int64(0), it.verifyAttestationsForArch(newResultsRuntime(t, it, results), "amd64"))
 	verified, _ = results.Status(it.image)
 	assert.False(t, verified, "the platform passes were for the old index")
+}
+
+// An arch check that finds no matching platform still binds the digest, so a
+// pass on the index the tag pointed to before doesn't count.
+func Test_arch_check_without_match_binds_the_new_digest(t *testing.T) {
+	t.Parallel()
+	it := newIndexTest(t, false)
+	for _, child := range it.children {
+		it.attach(t, child, `{"signed":true}`)
+	}
+	results := NewImageVerificationResults()
+	require.Equal(t, int64(1), it.verifyAttestations(newResultsRuntime(t, it, results)))
+
+	img, err := random.Image(8, 1)
+	require.NoError(t, err)
+	idx := mutate.AppendManifests(empty.Index, mutate.IndexAddendum{Add: img, Descriptor: gcrv1.Descriptor{Platform: &gcrv1.Platform{OS: "linux", Architecture: "amd64"}}})
+	require.NoError(t, remote.WriteIndex(it.repo.Tag("v1"), idx))
+	require.Equal(t, int64(0), it.verifyAttestationsForArch(newResultsRuntime(t, it, results), "s390x"))
+	verified, _ := results.Status(it.image)
+	assert.False(t, verified)
+}
+
+// Evidence on the outer index digest verifies an index that nests an index,
+// also for a check with arch. Only the fallback rejects it.
+func Test_arch_check_accepts_nested_index_with_outer_evidence(t *testing.T) {
+	t.Parallel()
+	it := newIndexTest(t, false)
+	nested, err := random.Index(8, 1, 1)
+	require.NoError(t, err)
+	img, err := random.Image(8, 1)
+	require.NoError(t, err)
+	idx := mutate.AppendManifests(empty.Index,
+		mutate.IndexAddendum{Add: img, Descriptor: gcrv1.Descriptor{Platform: &gcrv1.Platform{OS: "linux", Architecture: "amd64"}}},
+		mutate.IndexAddendum{Add: nested},
+	)
+	require.NoError(t, remote.WriteIndex(it.repo.Tag("nested"), idx))
+	it.image = it.repo.Tag("nested").String()
+	digest, err := idx.Digest()
+	require.NoError(t, err)
+
+	verify := func(f *IvFuncs) any {
+		return f.verify_image_signature_string_stringarray_string(f.NativeToValue(it.image), f.NativeToValue(it.attestors), f.NativeToValue("amd64")).Value()
+	}
+	f := it.runtime(t, true)
+	assert.Equal(t, int64(0), verify(f), "without evidence on the outer index")
+	assert.Contains(t, strings.Join(f.diagnostics.entries, "\n"), "nests image index")
+
+	it.notary.digest[digest.String()] = true
+	assert.Equal(t, int64(1), verify(it.runtime(t, true)), "the outer index is signed")
+}
+
+// A call that returns an error is traced with it, and the next call on the same
+// runtime gets its own trace without it.
+func Test_trace_records_error_and_next_call(t *testing.T) {
+	t.Parallel()
+	it := newIndexTest(t, false)
+	it.notary.digest[it.index.String()] = true
+	r := traced(it.runtime(t, true))
+	f := r.functions
+
+	val := f.verify_image_attestations_string_string_stringarray(f.NativeToValue(it.image), f.NativeToValue("missing"), f.NativeToValue(it.attestors))
+	require.True(t, types.IsError(val))
+	require.Equal(t, int64(1), it.verifySignatures(f))
+
+	calls, _ := r.VerificationTrace()
+	require.Len(t, calls, 2)
+	assert.Contains(t, calls[0].Error, "attestation not found in policy: missing")
+	assert.Equal(t, trace.VerdictError, calls[0].Status())
+	assert.Empty(t, calls[1].Error)
+	assert.Equal(t, trace.VerdictPass, calls[1].Status())
 }

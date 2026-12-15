@@ -116,3 +116,25 @@ func TestImageVerificationResults_NilReceiverIsSafe(t *testing.T) {
 		assert.False(t, attempted)
 	})
 }
+
+// Checks of one image that see different digests leave it unverified, whatever
+// order they are recorded in.
+func TestImageVerificationResults_conflicting_digests(t *testing.T) {
+	t.Parallel()
+	const img = "ghcr.io/kyverno/app:v1"
+	for _, order := range [][2]string{{"ghcr.io/kyverno/app@sha256:a", "ghcr.io/kyverno/app@sha256:b"}, {"ghcr.io/kyverno/app@sha256:b", "ghcr.io/kyverno/app@sha256:a"}} {
+		l := NewImageVerificationResults()
+		l.RecordResolved(img, order[0], true)
+		l.RecordPlatformsResolved(img, order[1], []string{"sha256:c"}, []string{"sha256:c"})
+		verified, attempted := l.Status(img)
+		assert.False(t, verified)
+		assert.True(t, attempted)
+		assert.Empty(t, l.UnverifiedPlatforms(img))
+	}
+
+	l := NewImageVerificationResults()
+	l.RecordResolved(img, "ghcr.io/kyverno/app@sha256:a", false)
+	l.RecordResolved(img, "ghcr.io/kyverno/app@sha256:a", true)
+	verified, _ := l.Status(img)
+	assert.True(t, verified, "the same digest keeps its results")
+}

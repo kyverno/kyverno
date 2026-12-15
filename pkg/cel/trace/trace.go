@@ -281,8 +281,12 @@ type Decision struct {
 	// index, or the platforms matching an arch argument. Empty for other policy kinds.
 	Verifications []VerificationTrace `json:"verifications,omitempty"`
 	// VerificationsOmitted counts the calls left out of Verifications to bound its size.
-	VerificationsOmitted int          `json:"verificationsOmitted,omitempty"`
-	Verdict              VerdictTrace `json:"verdict"`
+	VerificationsOmitted int `json:"verificationsOmitted,omitempty"`
+	// AttestorExpressions is set when an attestor's key or certificates come from a CEL
+	// expression. That expression isn't traced and may read a Secret, which a verification error
+	// can quote, so the verification calls are redacted.
+	AttestorExpressions bool         `json:"-"`
+	Verdict             VerdictTrace `json:"verdict"`
 	// Mutations holds one entry per mutation expression that actually ran, in order. Unlike
 	// Verdict (vpol's single deciding validation), a MutatingPolicy has no one expression that
 	// "decides" the outcome -- every mutation that runs contributes to the result, so this is a

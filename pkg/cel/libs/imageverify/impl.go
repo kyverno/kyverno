@@ -467,6 +467,10 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 	var failures []negDiag
 	var verifiedReferrers []gcrv1.Descriptor
 	fellBack := false
+	// fallbackPayloads is the in-toto payload of the first platform image, set by
+	// the first attestor that falls back. A later attestor that verifies the index
+	// records the index payload in the same slot, so it is restored after the loop.
+	var fallbackPayloads map[string][]byte
 	for _, attestor := range attestors {
 		if !attestor.IsCosign() && !attestor.IsNotary() {
 			continue
@@ -499,6 +503,7 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 					exposed := exposeChildPayload(img, children[0], attest, childReferrers[children[0]], !fellBack)
 					if !fellBack {
 						verifiedReferrers = append(exposed, verifiedReferrers...)
+						fallbackPayloads = intotoPayloadsFromImage(children[0], attest)
 					} else {
 						verifiedReferrers = append(verifiedReferrers, exposed...)
 					}
@@ -518,6 +523,9 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 			verifiedReferrers = append(verifiedReferrers, verified...)
 			count += 1
 		}
+	}
+	for predicateType, data := range fallbackPayloads {
+		img.AddVerifiedIntotoPayloads(predicateType, data)
 	}
 	f.logger.V(6).Info("verifyAttestationSignatures returning", "image", image, "attestation", attestation, "verifiedCount", count)
 	if f.ivCache != nil && len(attestors) > 0 && count == len(attestors) {
@@ -790,8 +798,7 @@ func exposeChildPayload(index, child *imagedataloader.ImageData, attest v1beta1.
 // record records the result of a check of image, which resolved to the digest
 // reference resolved, for EnforceRequired.
 func (f *IvFuncs) record(image, resolved string, verified bool) {
-	f.verifications.Resolve(image, resolved)
-	f.verifications.Record(image, verified)
+	f.verifications.RecordResolved(image, resolved, verified)
 }
 
 // resolvedRef returns the digest reference image resolved to, as fetched in img.

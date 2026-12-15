@@ -248,6 +248,9 @@ type redaction struct {
 	variables map[string]struct{}
 	// any is set when anything in the decision may read a Secret.
 	any bool
+	// verifyCalls is set when the verification calls may quote Secret data: when any is set, or
+	// when an attestor's key or certificates come from an expression, which isn't traced.
+	verifyCalls bool
 }
 
 func newRedaction(d *Decision) redaction {
@@ -265,6 +268,7 @@ func newRedaction(d *Decision) redaction {
 	r.any = r.all || len(r.variables) > 0 || slices.ContainsFunc(expressions(d), func(et ExpressionTrace) bool {
 		return r.reads(et.Inputs)
 	})
+	r.verifyCalls = r.any || d.AttestorExpressions
 	return r
 }
 
@@ -368,13 +372,13 @@ func (r redaction) decision(d *Decision) *Decision {
 }
 
 // verifications returns traces with the values a verification call got from the resource hidden
-// when anything in the decision may read a Secret. A trace doesn't record which expression made
-// the call, so it can't be narrowed further. The image, arch, error, and the step images and
-// details can all quote such a value. The function, the policy's attestation and attestor
-// names, the paths, platforms, and results are kept, so the trace still shows how each call was
-// decided.
+// when anything in the decision may read a Secret, or an attestor's material comes from an
+// expression. A trace doesn't record which expression made the call, so it can't be narrowed
+// further. The image, attestation, attestor names, arch, error, and the step images, attestors,
+// and details are all CEL arguments or can quote such a value. The function, the paths,
+// platforms, and results are kept, so the trace still shows how each call was decided.
 func (r redaction) verifications(traces []VerificationTrace) []VerificationTrace {
-	if traces == nil || !r.any {
+	if traces == nil || !r.verifyCalls {
 		return traces
 	}
 	shown := make([]VerificationTrace, len(traces))
@@ -382,11 +386,19 @@ func (r redaction) verifications(traces []VerificationTrace) []VerificationTrace
 		v.Image = redactNonEmpty(v.Image)
 		v.Attestation = redactNonEmpty(v.Attestation)
 		v.Arch = redactNonEmpty(v.Arch)
+		if v.Attestors != nil {
+			attestors := make([]string, len(v.Attestors))
+			for j, a := range v.Attestors {
+				attestors[j] = redactNonEmpty(a)
+			}
+			v.Attestors = attestors
+		}
 		v.Error = redactNonEmpty(v.Error)
 		if v.Steps != nil {
 			steps := make([]VerificationStep, len(v.Steps))
 			for j, s := range v.Steps {
 				s.Image = redactNonEmpty(s.Image)
+				s.Attestor = redactNonEmpty(s.Attestor)
 				s.Detail = redactNonEmpty(s.Detail)
 				steps[j] = s
 			}

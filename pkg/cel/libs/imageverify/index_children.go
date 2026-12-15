@@ -3,6 +3,7 @@ package imageverify
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -27,6 +28,11 @@ const maxPlatformImages = 32
 
 // noPlatformLabel names an index entry without a platform in traces.
 const noPlatformLabel = "(no platform)"
+
+// errNestedIndex is returned for an index that nests another index. Only the
+// platform-image fallback rejects such an index: evidence on the outer index
+// digest still verifies it.
+var errNestedIndex = errors.New("image index nests image index")
 
 // unknownPlatform marks the attestation manifests BuildKit adds to an index.
 const unknownPlatform = "unknown"
@@ -56,7 +62,7 @@ func platformImages(img *imagedataloader.ImageData) ([]gcrv1.Descriptor, error) 
 	var images []gcrv1.Descriptor
 	for _, desc := range index.Manifests {
 		if desc.MediaType.IsIndex() {
-			return nil, fmt.Errorf("image index nests image index %s, whose platform images Kyverno doesn't verify", desc.Digest)
+			return nil, fmt.Errorf("%w %s, whose platform images Kyverno doesn't verify", errNestedIndex, desc.Digest)
 		}
 		if describesPlatformImage(desc) {
 			images = append(images, desc)
@@ -177,11 +183,23 @@ func (f *IvFuncs) verifyForArch(
 	verify func(ref string, attestors []v1beta1.Attestor) (int, error),
 ) (int, error) {
 	refs, digests, matchedDigests, isIndex, err := f.platformRefs(ctx, image, arch)
+	// An index that nests an index can still verify by evidence on the index
+	// digest; only its platform images aren't checked.
+	var nested error
 	if err != nil {
-		return 0, err
+		if !isIndex || !errors.Is(err, errNestedIndex) {
+			return 0, err
+		}
+		nested = err
+	}
+	// Bind the results to the digest the image resolves to now, even when
+	// nothing is recorded, so results for a digest the tag no longer points to
+	// don't count.
+	if img, err := f.getImage(ctx, image); err == nil {
+		f.verifications.Resolve(image, resolvedRef(image, img))
 	}
 	count, viaIndex := 0, 0
-	if len(refs) == 0 {
+	if len(refs) == 0 && nested == nil {
 		f.diagnostics.record(image, "", "", fmt.Errorf("image has no platform matching %q", arch))
 	} else {
 		for _, attestor := range attestors {
@@ -194,6 +212,10 @@ func (f *IvFuncs) verifyForArch(
 					viaIndex++
 					continue
 				}
+			}
+			if nested != nil {
+				f.diagnostics.record(image, attestor.Name, "", nested)
+				continue
 			}
 			verified := true
 			for _, ref := range refs {
@@ -214,13 +236,8 @@ func (f *IvFuncs) verifyForArch(
 	// digest for every attestor, or a single image matching arch. Otherwise it
 	// is recorded per platform image digest, and the image counts as verified
 	// once checks pass for all of them.
-	if len(attestors) == 0 || len(refs) == 0 {
+	if len(attestors) == 0 || (len(refs) == 0 && nested == nil) {
 		return count, nil
-	}
-	// Bind the results to the digest the image resolves to now, so passes on
-	// the platform images of an index the tag no longer points to are dropped.
-	if img, err := f.getImage(ctx, image); err == nil {
-		f.verifications.Resolve(image, resolvedRef(image, img))
 	}
 	switch {
 	case count != len(attestors):
@@ -242,6 +259,10 @@ func (f *IvFuncs) verifyForArch(
 func (f *IvFuncs) payloadForArch(ctx context.Context, image, attestation, arch string) (any, error) {
 	refs, _, _, isIndex, err := f.platformRefs(ctx, image, arch)
 	if err != nil {
+		if isIndex && errors.Is(err, errNestedIndex) {
+			// Only a payload verified on the index digest itself can be returned.
+			return f.payload(ctx, image, attestation)
+		}
 		return nil, err
 	}
 	if len(refs) == 0 {

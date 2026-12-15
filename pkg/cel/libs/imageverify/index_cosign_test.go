@@ -91,19 +91,19 @@ func (it *cosignIndexTest) sign(t *testing.T, desc gcrv1.Descriptor) {
 // fakeCosignAttestations stands in for the cosign verifier's attestation check,
 // which needs a Rekor bundle the in-memory registry can't provide. Like the
 // real verifier, it records the verified in-toto payload on the ImageData. It
-// verifies an image whose digest has a predicate, and uses the real verifier
-// for signatures.
+// verifies an image whose digest has a predicate, if the predicate's "by" is
+// unset or names the attestor, and uses the real verifier for signatures.
 type fakeCosignAttestations struct {
 	cosignImageVerifier
 	mu         sync.Mutex
 	predicates map[string]map[string]any
 }
 
-func (f *fakeCosignAttestations) VerifyAttestationSignature(_ context.Context, img *imagedataloader.ImageData, attest *v1beta1.Attestation, _ *v1beta1.Attestor) error {
+func (f *fakeCosignAttestations) VerifyAttestationSignature(_ context.Context, img *imagedataloader.ImageData, attest *v1beta1.Attestation, attestor *v1beta1.Attestor) error {
 	f.mu.Lock()
 	predicate, ok := f.predicates[img.Digest]
 	f.mu.Unlock()
-	if !ok {
+	if by, set := predicate["by"]; !ok || (set && by != attestor.Name) {
 		return errors.New("no matching attestations")
 	}
 	data, err := json.Marshal(predicate)
@@ -146,4 +146,22 @@ func Test_cosign_attestation_fallback_and_payload(t *testing.T) {
 	assert.Equal(t, map[string]any{"arch": "amd64"}, it.extractPayload(f), "without arch, the first platform image's payload")
 	assert.Equal(t, map[string]any{"arch": "arm64"}, it.payloadForArch(f, "arm64"))
 	assert.Equal(t, int64(1), it.verifyAttestationsForArch(it.runtime(t, true), "arm64"))
+}
+
+// When one attestor falls back to the platform images and a later one verifies
+// the index for the same predicate type, extractPayload still returns the first
+// platform image's payload.
+func Test_cosign_fallback_payload_survives_a_later_index_check(t *testing.T) {
+	t.Parallel()
+	it := newCosignIndexTest(t)
+	it.attest(it.indexDescriptor(t), map[string]any{"by": "b", "on": "index"})
+	it.attest(it.children[0], map[string]any{"by": "a", "arch": "amd64"})
+	it.attest(it.children[1], map[string]any{"by": "a", "arch": "arm64"})
+	a, b := it.attestors[0], it.attestors[0]
+	a.Name, b.Name = "a", "b"
+	attestors := []v1beta1.Attestor{a, b}
+
+	f := it.runtime(t, true)
+	require.Equal(t, int64(2), f.verify_image_attestations_string_string_stringarray(f.NativeToValue(it.image), f.NativeToValue("sbom"), f.NativeToValue(attestors)).Value())
+	assert.Equal(t, map[string]any{"by": "a", "arch": "amd64"}, it.extractPayload(f))
 }

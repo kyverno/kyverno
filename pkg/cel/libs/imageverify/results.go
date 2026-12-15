@@ -23,15 +23,16 @@ import "sync"
 // so its passes are kept per platform image digest. Once checks pass for every
 // platform image of the index, the image counts as verified.
 //
-// A tag can move between the policies of one request. Results are bound to the
-// digest the image resolved to (see Resolve), and are dropped when a later check
-// resolves it to a different digest, so a pass on the old image or index can't
-// count for the new one.
+// A tag can move between the policies of one request, and policies can run
+// concurrently. Each result is bound to the digest the image resolved to for
+// that check. When checks of one image in a request see different digests, the
+// image counts as checked and not verified, whatever order they finish in.
 type ImageVerificationResults struct {
 	mu        sync.RWMutex
 	verified  map[string]bool
 	platforms map[string]*platformResults
 	resolved  map[string]string
+	conflict  map[string]bool
 }
 
 // platformResults tracks which platform images of one index passed.
@@ -53,6 +54,10 @@ func (r *ImageVerificationResults) RecordPlatforms(image string, all, passed []s
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.recordPlatforms(image, all, passed)
+}
+
+func (r *ImageVerificationResults) recordPlatforms(image string, all, passed []string) {
 	if r.platforms == nil {
 		r.platforms = make(map[string]*platformResults)
 	}
@@ -69,21 +74,58 @@ func (r *ImageVerificationResults) RecordPlatforms(image string, all, passed []s
 	}
 }
 
-// Resolve binds image's results to resolved, the digest reference it resolved
-// to for the check about to be recorded. When image resolved to a different
-// digest before, its earlier results are dropped. An empty resolved is ignored.
-func (r *ImageVerificationResults) Resolve(image, resolved string) {
-	if r == nil || resolved == "" {
+// RecordResolved records verified for image, like Record, when a check of
+// image resolved it to the digest reference resolved.
+func (r *ImageVerificationResults) RecordResolved(image, resolved string, verified bool) {
+	if r == nil {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.bind(image, resolved)
+	r.record(image, verified)
+}
+
+// RecordPlatformsResolved records platform passes for image, like
+// RecordPlatforms, when a check of image resolved it to the digest reference
+// resolved.
+func (r *ImageVerificationResults) RecordPlatformsResolved(image, resolved string, all, passed []string) {
+	if r == nil || len(all) == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.bind(image, resolved)
+	r.recordPlatforms(image, all, passed)
+}
+
+// Resolve notes that a check of image resolved it to the digest reference
+// resolved, without recording a result.
+func (r *ImageVerificationResults) Resolve(image, resolved string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.bind(image, resolved)
+}
+
+// bind notes that image resolved to resolved. When an earlier check resolved it
+// to a different digest, image is marked as conflicting. An empty resolved is
+// ignored. The caller holds r.mu.
+func (r *ImageVerificationResults) bind(image, resolved string) {
+	if resolved == "" {
+		return
+	}
 	if r.resolved == nil {
 		r.resolved = make(map[string]string)
 	}
 	if prev, ok := r.resolved[image]; ok && prev != resolved {
-		delete(r.verified, image)
-		delete(r.platforms, image)
+		if r.conflict == nil {
+			r.conflict = make(map[string]bool)
+		}
+		r.conflict[image] = true
+		return
 	}
 	r.resolved[image] = resolved
 }
@@ -97,6 +139,10 @@ func (r *ImageVerificationResults) Record(image string, verified bool) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.record(image, verified)
+}
+
+func (r *ImageVerificationResults) record(image string, verified bool) {
 	if r.verified == nil {
 		r.verified = make(map[string]bool)
 	}
@@ -113,6 +159,9 @@ func (r *ImageVerificationResults) Status(image string) (verified bool, attempte
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	if r.conflict[image] {
+		return false, true
+	}
 	v, ok := r.verified[image]
 	if v {
 		return true, true
@@ -138,7 +187,7 @@ func (r *ImageVerificationResults) UnverifiedPlatforms(image string) []string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	p := r.platforms[image]
-	if p == nil {
+	if p == nil || r.conflict[image] {
 		return nil
 	}
 	var missing []string

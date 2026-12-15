@@ -1,0 +1,93 @@
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: multi-arch
+policies:
+- sbom.yaml
+- sbom-amd64.yaml
+- sbom-arm64.yaml
+- sbom-amd64-required.yaml
+- vex-amd64.yaml
+- vex-arm64.yaml
+resources:
+- pods.yaml
+results:
+- isImageValidatingPolicy: true
+  kind: Pod
+  policy: multiarch-sbom
+  resources:
+  - platform-missing
+  - unsigned
+  result: fail
+- isImageValidatingPolicy: true
+  kind: Pod
+  policy: multiarch-sbom
+  resources:
+  - index-signed
+  - platforms-signed
+  result: pass
+- isImageValidatingPolicy: true
+  kind: Pod
+  policy: multiarch-sbom-amd64
+  resources:
+  - unsigned
+  result: fail
+- isImageValidatingPolicy: true
+  kind: Pod
+  policy: multiarch-sbom-amd64
+  resources:
+  - index-signed
+  - platform-missing
+  - platforms-signed
+  result: pass
+- isImageValidatingPolicy: true
+  kind: Pod
+  policy: multiarch-sbom-amd64-required
+  resources:
+  - platform-missing
+  - unsigned
+  result: fail
+- isImageValidatingPolicy: true
+  kind: Pod
+  policy: multiarch-sbom-amd64-required
+  resources:
+  - index-signed
+  - platforms-signed
+  result: pass
+- isImageValidatingPolicy: true
+  kind: Pod
+  policy: multiarch-sbom-arm64
+  resources:
+  - platform-missing
+  - unsigned
+  result: fail
+- isImageValidatingPolicy: true
+  kind: Pod
+  policy: multiarch-sbom-arm64
+  resources:
+  - index-signed
+  - platforms-signed
+  result: pass
+- isImageValidatingPolicy: true
+  kind: Pod
+  policy: multiarch-vex-amd64
+  resources:
+  - index-signed
+  - unsigned
+  result: fail
+- isImageValidatingPolicy: true
+  kind: Pod
+  policy: multiarch-vex-amd64
+  resources:
+  - platform-missing
+  - platforms-signed
+  result: pass
+- isImageValidatingPolicy: true
+  kind: Pod
+  policy: multiarch-vex-arm64
+  resources:
+  - index-signed
+  - platform-missing
+  - platforms-signed
+  - unsigned
+  result: fail

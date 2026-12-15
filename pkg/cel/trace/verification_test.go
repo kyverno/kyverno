@@ -77,13 +77,15 @@ func Test_verifications_redacted_for_secrets(t *testing.T) {
 	text := out.String()
 	assert.NotContains(t, text, "ghcr.io/nvidia/aicr")
 	assert.NotContains(t, text, "no signed referrer")
-	assert.Contains(t, text, `verifyAttestationSignatures("(redacted)", "(redacted)", [aicr])`)
-	assert.Contains(t, text, "platformImage linux/amd64 (redacted), attestor aicr: pass")
+	assert.Contains(t, text, `verifyAttestationSignatures("(redacted)", "(redacted)", [(redacted)])`)
+	assert.Contains(t, text, "platformImage linux/amd64 (redacted), attestor (redacted): pass")
 
 	entry, ok := LogValues(d)[7].(LogEntry)
 	require.True(t, ok)
 	assert.Equal(t, redacted, entry.Verifications[0].Image)
 	assert.Equal(t, redacted, entry.Verifications[0].Attestation)
+	assert.Equal(t, []string{redacted}, entry.Verifications[0].Attestors, "an attestor name can be a CEL argument")
+	assert.Equal(t, redacted, entry.Verifications[0].Steps[0].Attestor)
 	assert.Equal(t, redacted, entry.Verifications[1].Arch)
 	assert.Equal(t, redacted, entry.Verifications[1].Steps[0].Detail)
 	assert.Equal(t, "ghcr.io/nvidia/aicr:v1", d.Verifications[0].Image, "the decision itself is unchanged")
@@ -91,6 +93,46 @@ func Test_verifications_redacted_for_secrets(t *testing.T) {
 	data, err := json.Marshal(d)
 	require.NoError(t, err)
 	assert.NotContains(t, string(data), "ghcr.io/nvidia/aicr")
+}
+
+// An attestor's key or certificates can come from an expression that reads a Secret, which a
+// verification error can quote. That expression isn't traced, so only the verification calls are
+// hidden.
+func Test_verifications_redacted_for_attestor_expressions(t *testing.T) {
+	t.Parallel()
+	d := verificationDecision()
+	d.AttestorExpressions = true
+	d.Verifications[0].Error = "failed to parse certificate: secret-value"
+
+	var out bytes.Buffer
+	Render(&out, d)
+	text := out.String()
+	assert.NotContains(t, text, "secret-value")
+	assert.NotContains(t, text, "ghcr.io/nvidia/aicr")
+
+	data, err := json.Marshal(d)
+	require.NoError(t, err)
+	assert.NotContains(t, string(data), "secret-value")
+	assert.NotContains(t, string(data), "attestorExpressions", "the flag isn't part of the trace")
+}
+
+// A call that returns an error renders as ERROR with the error, and doesn't affect the next call.
+func Test_Render_verification_error(t *testing.T) {
+	t.Parallel()
+	d := &Decision{
+		PolicyName: "aicr",
+		PolicyKind: "ImageValidatingPolicy",
+		Verifications: []VerificationTrace{
+			{Function: "verifyImageSignatures", Image: "img", Attestors: []string{"a"}, Error: "failed to get imagedata: boom"},
+			{Function: "verifyImageSignatures", Image: "img", Attestors: []string{"a"}, Verified: 1},
+		},
+		Verdict: VerdictTrace{Status: VerdictPass},
+	}
+	var out bytes.Buffer
+	Render(&out, d)
+	text := out.String()
+	assert.Contains(t, text, `VERIFY     ERROR    verifyImageSignatures("img", [a])  ->  failed to get imagedata: boom`)
+	assert.Contains(t, text, `VERIFY     PASS     verifyImageSignatures("img", [a])  ->  1 of 1 attestors verified`)
 }
 
 func Test_VerificationTrace_Status(t *testing.T) {
