@@ -135,7 +135,7 @@ func TestRewriteExceptions_AliasedObject(t *testing.T) {
 		name   string
 		config string
 		expr   string
-		object map[string]any
+		object any
 		old    any
 		want   bool
 	}{
@@ -146,7 +146,13 @@ func TestRewriteExceptions_AliasedObject(t *testing.T) {
 		{name: "strict container read", config: AutogenDefaults, expr: "cel.bind(p, object, p.spec.containers.all(c, c.image.startsWith('ghcr.io/trusted/')))", object: deployment("docker.io/evil/a:1"), want: false},
 		{name: "metadata stays the controller's", config: AutogenDefaults, expr: "cel.bind(p, object, p.metadata.name == 'web')", object: deployment("x"), want: true},
 		{name: "oldObject alias on update", config: AutogenDefaults, expr: "cel.bind(p, oldObject, p.spec.containers.size() == 1)", object: deployment("x"), old: deployment("x"), want: true},
-		{name: "oldObject is null on create", config: AutogenDefaults, expr: "cel.bind(p, object, p.spec.containers.size() == 1)", object: deployment("x"), want: true},
+		{name: "oldObject is null on create", config: AutogenDefaults, expr: "cel.bind(p, oldObject, p == null || p.spec.containers.size() == 1)", object: deployment("x"), want: true},
+		{name: "object is null on delete", config: AutogenDefaults, expr: "cel.bind(p, object, p == null)", old: deployment("x"), want: true},
+		{name: "request alias", config: AutogenDefaults, expr: "cel.bind(p, request.object, " + trusted + ")", object: deployment("docker.io/evil/a:1"), want: false},
+		{name: "request alias, trusted", config: AutogenDefaults, expr: "cel.bind(r, request, r.object.spec.containers.all(c, c.image.startsWith('ghcr.io/trusted/')))", object: deployment("ghcr.io/trusted/a:1"), want: true},
+		{name: "request alias keeps other fields", config: AutogenDefaults, expr: "cel.bind(r, request, r.operation == 'CREATE' && r.object.metadata.name == 'web')", object: deployment("x"), want: true},
+		{name: "mixed alias and direct request read", config: AutogenDefaults, expr: "cel.bind(p, object, true) && request.object.spec.?containers.orValue([]).all(c, c.image.startsWith('ghcr.io/trusted/'))", object: deployment("docker.io/evil/a:1"), want: false},
+		{name: "mixed alias and direct request read, cronjob", config: AutogenCronjobs, expr: "cel.bind(p, object, true) && request.object.spec.?containers.orValue([]).all(c, c.image.startsWith('ghcr.io/trusted/'))", object: cronjob("docker.io/evil/a:1"), want: false},
 		{name: "trailing comment", config: AutogenDefaults, expr: "cel.bind(p, object, p.spec.containers.size() == 1) // one container", object: deployment("x"), want: true},
 	}
 	env, err := cel.NewEnv(
@@ -154,6 +160,7 @@ func TestRewriteExceptions_AliasedObject(t *testing.T) {
 		cel.OptionalTypes(),
 		cel.Variable("object", cel.DynType),
 		cel.Variable("oldObject", cel.DynType),
+		cel.Variable("request", cel.DynType),
 	)
 	require.NoError(t, err)
 	for _, tt := range tests {
@@ -165,7 +172,10 @@ func TestRewriteExceptions_AliasedObject(t *testing.T) {
 			require.NoError(t, issues.Err())
 			prg, err := env.Program(ast)
 			require.NoError(t, err)
-			val, _, err := prg.Eval(map[string]any{"object": tt.object, "oldObject": tt.old})
+			val, _, err := prg.Eval(map[string]any{
+				"object": tt.object, "oldObject": tt.old,
+				"request": map[string]any{"operation": "CREATE", "object": tt.object, "oldObject": tt.old},
+			})
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, val.Value())
 		})
