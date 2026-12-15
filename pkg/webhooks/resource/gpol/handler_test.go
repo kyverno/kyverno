@@ -3,6 +3,7 @@ package gpol
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -11,14 +12,17 @@ import (
 	"github.com/julienschmidt/httprouter"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	kyvernov2 "github.com/kyverno/kyverno/api/kyverno/v2"
+	policiesv1beta1listers "github.com/kyverno/kyverno/pkg/client/listers/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/webhooks/handlers"
 	"github.com/stretchr/testify/assert"
 	admissionv1 "k8s.io/api/admission/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/ptr"
 )
 
@@ -150,4 +154,244 @@ func TestGenerate_BackgroundRequestAllowedWhenDisabled(t *testing.T) {
 
 	time.Sleep(200 * time.Millisecond)
 	assert.Equal(t, int32(1), mock.called.Load(), "background request must be processed when explicitly disabled")
+}
+
+type recordingURGenerator struct {
+	mu       sync.Mutex
+	requests []kyvernov2.UpdateRequestSpec
+}
+
+func (m *recordingURGenerator) Apply(_ context.Context, spec kyvernov2.UpdateRequestSpec) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.requests = append(m.requests, spec)
+	return nil
+}
+
+func (m *recordingURGenerator) Requests() []kyvernov2.UpdateRequestSpec {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]kyvernov2.UpdateRequestSpec(nil), m.requests...)
+}
+
+func TestIsNoOpUpdate(t *testing.T) {
+	object := unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "Namespace",
+			"metadata": map[string]interface{}{
+				"name":            "test",
+				"uid":             "d4ba2952-e07b-46e0-9f33-bf5304e4466e",
+				"resourceVersion": "31796",
+			},
+		},
+	}
+
+	changedObject := unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "Namespace",
+			"metadata": map[string]interface{}{
+				"name":            "test",
+				"uid":             "d4ba2952-e07b-46e0-9f33-bf5304e4466e",
+				"resourceVersion": "31797",
+			},
+		},
+	}
+
+	tests := []struct {
+		name       string
+		operation  admissionv1.Operation
+		trigger    unstructured.Unstructured
+		oldTrigger unstructured.Unstructured
+		expected   bool
+	}{
+		{
+			name:       "identical update",
+			operation:  admissionv1.Update,
+			trigger:    object,
+			oldTrigger: object,
+			expected:   true,
+		},
+		{
+			name:       "changed update",
+			operation:  admissionv1.Update,
+			trigger:    changedObject,
+			oldTrigger: object,
+			expected:   false,
+		},
+		{
+			name:       "create",
+			operation:  admissionv1.Create,
+			trigger:    object,
+			oldTrigger: object,
+			expected:   false,
+		},
+		{
+			name:       "update with empty old object",
+			operation:  admissionv1.Update,
+			trigger:    object,
+			oldTrigger: unstructured.Unstructured{},
+			expected:   false,
+		},
+		{
+			name:       "update with empty new object",
+			operation:  admissionv1.Update,
+			trigger:    unstructured.Unstructured{},
+			oldTrigger: object,
+			expected:   false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.expected, isNoOpUpdate(tt.operation, tt.trigger, tt.oldTrigger))
+		})
+	}
+}
+
+func testSynchronizedGeneratingPolicy(name string) *policiesv1beta1.GeneratingPolicy {
+	return &policiesv1beta1.GeneratingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec: policiesv1beta1.GeneratingPolicySpec{
+			EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+				SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{
+					Enabled: ptr.To(true),
+				},
+			},
+		},
+	}
+}
+
+func testSynchronizedNamespacedGeneratingPolicy(namespace, name string) *policiesv1beta1.NamespacedGeneratingPolicy {
+	return &policiesv1beta1.NamespacedGeneratingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
+		Spec: policiesv1beta1.GeneratingPolicySpec{
+			EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+				SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{
+					Enabled: ptr.To(true),
+				},
+			},
+		},
+	}
+}
+
+func testUpdateRequest(namespace, current, previous string) handlers.AdmissionRequest {
+	return handlers.AdmissionRequest{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			UID:       types.UID("test-uid"),
+			Operation: admissionv1.Update,
+			Namespace: namespace,
+			Resource:  metav1.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"},
+			Object:    runtime.RawExtension{Raw: []byte(current)},
+			OldObject: runtime.RawExtension{Raw: []byte(previous)},
+			UserInfo:  authenticationv1.UserInfo{Username: "test-user"},
+		},
+	}
+}
+
+func TestGeneratePolicies_UpdateHandling(t *testing.T) {
+	const namespace = "default"
+	const unchanged = `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"test","namespace":"default"},"data":{"key":"value"}}`
+	const changed = `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"test","namespace":"default"},"data":{"key":"changed"}}`
+
+	tests := []struct {
+		name         string
+		current      string
+		previous     string
+		wantRequests int
+	}{
+		{
+			name:         "no-op update is skipped",
+			current:      unchanged,
+			previous:     unchanged,
+			wantRequests: 0,
+		},
+		{
+			name:         "changed update creates a synchronized request",
+			current:      changed,
+			previous:     unchanged,
+			wantRequests: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{
+				cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
+			})
+			assert.NoError(t, indexer.Add(testSynchronizedGeneratingPolicy("test-policy")))
+			generator := &recordingURGenerator{}
+			h := New(generator, policiesv1beta1listers.NewGeneratingPolicyLister(indexer), nil, "")
+
+			req := testUpdateRequest(namespace, tt.current, tt.previous)
+			h.generatePolicies(context.Background(), logr.Discard(), req, []string{"test-policy"})
+
+			requests := generator.Requests()
+			if !assert.Len(t, requests, tt.wantRequests) {
+				return
+			}
+			if tt.wantRequests == 1 {
+				assert.Equal(t, kyvernov2.CELGenerate, requests[0].Type)
+				assert.Equal(t, "test-policy", requests[0].Policy)
+				assert.Len(t, requests[0].RuleContext, 1)
+				assert.True(t, requests[0].RuleContext[0].Synchronize)
+				assert.False(t, requests[0].RuleContext[0].DeleteDownstream)
+				assert.Equal(t, "test", requests[0].RuleContext[0].Trigger.Name)
+			}
+		})
+	}
+}
+
+func TestGenerateNamespacedPolicies_UpdateHandling(t *testing.T) {
+	const namespace = "tenant-a"
+	const unchanged = `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"test","namespace":"tenant-a"},"data":{"key":"value"}}`
+	const changed = `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"test","namespace":"tenant-a"},"data":{"key":"changed"}}`
+
+	tests := []struct {
+		name         string
+		current      string
+		previous     string
+		wantRequests int
+	}{
+		{
+			name:         "no-op update is skipped",
+			current:      unchanged,
+			previous:     unchanged,
+			wantRequests: 0,
+		},
+		{
+			name:         "changed update creates a synchronized request",
+			current:      changed,
+			previous:     unchanged,
+			wantRequests: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{
+				cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
+			})
+			assert.NoError(t, indexer.Add(testSynchronizedNamespacedGeneratingPolicy(namespace, "test-policy")))
+			generator := &recordingURGenerator{}
+			h := New(generator, nil, policiesv1beta1listers.NewNamespacedGeneratingPolicyLister(indexer), "")
+
+			req := testUpdateRequest(namespace, tt.current, tt.previous)
+			h.generateNamespacedPolicies(context.Background(), logr.Discard(), req, []string{"test-policy"}, namespace)
+
+			requests := generator.Requests()
+			if !assert.Len(t, requests, tt.wantRequests) {
+				return
+			}
+			if tt.wantRequests == 1 {
+				assert.Equal(t, kyvernov2.CELGenerate, requests[0].Type)
+				assert.Equal(t, "tenant-a/test-policy", requests[0].Policy)
+				assert.Len(t, requests[0].RuleContext, 1)
+				assert.True(t, requests[0].RuleContext[0].Synchronize)
+				assert.False(t, requests[0].RuleContext[0].DeleteDownstream)
+				assert.Equal(t, "test", requests[0].RuleContext[0].Trigger.Name)
+			}
+		})
+	}
 }
