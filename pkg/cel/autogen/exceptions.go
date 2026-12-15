@@ -3,6 +3,7 @@ package autogen
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 )
@@ -62,13 +63,27 @@ func RewriteExceptions(exceptions []*policiesv1beta1.PolicyException, config str
 	return out, nil
 }
 
-// podView evaluates expr with object and oldObject bound to the controller as a Pod policy sees
-// it: spec is the pod template's spec at specPath and metadata stays the controller's, as in the
-// rewrite of direct reads. Only apiVersion, kind, metadata and spec are carried over.
+// admissionRequestFields are the fields of the admission request an exception can read, other
+// than object and oldObject. Each is kept only when the request has it.
+var admissionRequestFields = []string{
+	"kind", "resource", "subResource", "requestKind", "requestResource", "requestSubResource",
+	"name", "namespace", "operation", "userInfo", "dryRun", "options",
+}
+
+// podView evaluates expr with object, oldObject and request bound to the controller as a Pod
+// policy sees it: spec is the pod template's spec at specPath and metadata stays the controller's,
+// as in the rewrite of direct reads. request.object and request.oldObject get the same views, so
+// a direct request.object.spec read in the same expression needs no text rewrite. Only
+// apiVersion, kind, metadata and spec of the controller are carried over.
 func podView(expr, specPath string) string {
 	view := func(root string) string {
 		return fmt.Sprintf("%[1]s == null ? dyn(null) : dyn({'apiVersion': %[1]s.apiVersion, 'kind': %[1]s.kind, 'metadata': %[1]s.metadata, 'spec': %[1]s.%[2]s})", root, specPath)
 	}
+	var fields strings.Builder
+	for _, f := range admissionRequestFields {
+		fmt.Fprintf(&fields, "?'%[1]s': request.?%[1]s.optMap(v, dyn(v)), ", f)
+	}
 	// the line break ends a trailing // comment in expr
-	return fmt.Sprintf("cel.bind(oldObject, %s, cel.bind(object, %s, %s\n))", view("oldObject"), view("object"), expr)
+	return fmt.Sprintf("cel.bind(oldObject, %s, cel.bind(object, %s, cel.bind(request, request == null ? dyn(null) : dyn({%s'object': object, 'oldObject': oldObject}), %s\n)))",
+		view("oldObject"), view("object"), fields.String(), expr)
 }

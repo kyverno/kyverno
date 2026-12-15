@@ -10,10 +10,10 @@ resources:
 - resources.yaml
 results:
 - isValidatingPolicy: true
-  kind: Pod
+  kind: CronJob
   policy: deny-privileged
   resources:
-  - evil-pod
+  - evil-cronjob
   result: fail
 - isValidatingPolicy: true
   kind: Deployment
@@ -22,20 +22,20 @@ results:
   - evil-deployment
   result: fail
 - isValidatingPolicy: true
-  kind: Deployment
+  kind: Pod
   policy: deny-privileged
   resources:
-  - trusted-deployment
-  result: skip
-- isValidatingPolicy: true
-  kind: CronJob
-  policy: deny-privileged
-  resources:
-  - evil-cronjob
+  - evil-pod
   result: fail
 - isValidatingPolicy: true
   kind: CronJob
   policy: deny-privileged
   resources:
   - trusted-cronjob
+  result: skip
+- isValidatingPolicy: true
+  kind: Deployment
+  policy: deny-privileged
+  resources:
+  - trusted-deployment
   result: skip
