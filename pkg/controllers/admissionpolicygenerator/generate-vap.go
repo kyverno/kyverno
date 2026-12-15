@@ -158,9 +158,35 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 		genericExceptions = append(genericExceptions, engineapi.NewCELPolicyException(&exception))
 	}
 
-	teardownForeignBase := func(cause error, baseVAPRef, baseBindingRef createdAutogenRef) error {
+	teardownForeignBase := func(cause error, baseVAPRef, baseBindingRef createdAutogenRef, checkOwnedBinding bool) error {
 		if updateErr := c.updatePolicyStatus(ctx, policy, false, cause.Error()); updateErr != nil {
 			return fmt.Errorf("failed to handle base VAP ownership: %w, failed to update policy status: %w", cause, updateErr)
+		}
+		// Never delete a base VAP without a verified owner and UID precondition; if the
+		// caller passed a name-only ref (cache miss) or omitted the binding ref (foreign VAP),
+		// verify ownership via a live Get first.
+		if baseVAPRef.name != "" && baseVAPRef.uid == "" {
+			liveVAP, getErr := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, baseVAPRef.name, metav1.GetOptions{})
+			if getErr != nil {
+				if !apierrors.IsNotFound(getErr) {
+					return fmt.Errorf("failed to handle base VAP ownership: %w, failed to verify base validatingadmissionpolicy %s: %w", cause, baseVAPRef.name, getErr)
+				}
+				baseVAPRef = createdAutogenRef{}
+			} else if isOwnedBy(liveVAP, pol.GetUID()) && liveVAP.GetUID() != "" {
+				baseVAPRef.uid = liveVAP.GetUID()
+			} else {
+				baseVAPRef = createdAutogenRef{}
+			}
+		}
+		if checkOwnedBinding && baseBindingRef.name == "" {
+			liveBinding, getErr := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, vapBindingName, metav1.GetOptions{})
+			if getErr != nil {
+				if !apierrors.IsNotFound(getErr) {
+					return fmt.Errorf("failed to handle base VAP ownership: %w, failed to verify base validatingadmissionpolicybinding %s: %w", cause, vapBindingName, getErr)
+				}
+			} else if isOwnedBy(liveBinding, pol.GetUID()) && liveBinding.GetUID() != "" {
+				baseBindingRef = createdAutogenRef{name: liveBinding.GetName(), uid: liveBinding.GetUID()}
+			}
 		}
 		if cleanupErr := c.cleanupFailedAutogenVAPs(ctx, baseVAPRef, baseBindingRef, pol.GetUID(), createdAutogenResources{}); cleanupErr != nil {
 			return fmt.Errorf("failed to handle base VAP ownership: %w, failed to clean up generated VAPs: %w", cause, cleanupErr)
@@ -187,7 +213,7 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 				ObjectMeta: metav1.ObjectMeta{Name: vapName},
 			}
 		} else if !isOwnedBy(liveVAP, pol.GetUID()) {
-			return teardownForeignBase(fmt.Errorf("refusing to update validatingadmissionpolicy %s: %w %s (UID %s)", vapName, errForeignOwnership, pol.GetName(), pol.GetUID()), createdAutogenRef{}, createdAutogenRef{})
+			return teardownForeignBase(fmt.Errorf("refusing to update validatingadmissionpolicy %s: %w %s (UID %s)", vapName, errForeignOwnership, pol.GetName(), pol.GetUID()), createdAutogenRef{}, createdAutogenRef{}, true)
 		} else {
 			observedVAP = liveVAP
 		}
@@ -211,7 +237,7 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 				ObjectMeta: metav1.ObjectMeta{Name: vapBindingName},
 			}
 		} else if !isOwnedBy(liveBinding, pol.GetUID()) {
-			return teardownForeignBase(fmt.Errorf("refusing to update validatingadmissionpolicybinding %s: %w %s (UID %s)", vapBindingName, errForeignOwnership, pol.GetName(), pol.GetUID()), createdAutogenRef{name: vapName, uid: observedVAP.GetUID()}, createdAutogenRef{})
+			return teardownForeignBase(fmt.Errorf("refusing to update validatingadmissionpolicybinding %s: %w %s (UID %s)", vapBindingName, errForeignOwnership, pol.GetName(), pol.GetUID()), createdAutogenRef{name: vapName, uid: observedVAP.GetUID()}, createdAutogenRef{}, false)
 		} else {
 			observedVAPbinding = liveBinding
 		}
@@ -262,7 +288,7 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 			updatedVAP, updErr := updateBaseVAP(existing)
 			if updErr != nil {
 				if errors.Is(updErr, errForeignOwnership) {
-					return teardownForeignBase(updErr, createdAutogenRef{}, createdAutogenRef{})
+					return teardownForeignBase(updErr, createdAutogenRef{}, createdAutogenRef{}, true)
 				}
 				return updErr
 			}
@@ -312,7 +338,7 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 			updatedBinding, updErr := updateBaseBinding(existing)
 			if updErr != nil {
 				if errors.Is(updErr, errForeignOwnership) {
-					return teardownForeignBase(updErr, createdAutogenRef{name: vapName, uid: observedVAP.GetUID()}, createdAutogenRef{})
+					return teardownForeignBase(updErr, createdAutogenRef{name: vapName, uid: observedVAP.GetUID()}, createdAutogenRef{}, false)
 				}
 				return updErr
 			}
@@ -335,8 +361,9 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 		createdAutogen, err := c.handleAutogenVAPs(ctx, buildVpol, autogenConfigs, genericExceptions)
 		if err != nil {
 			// Preserve working native enforcement on transient errors when the policy is
-			// already generated; tear down only on initial generation or permanent ownership failure.
-			if !pol.Status.Generated || errors.Is(err, errForeignOwnership) {
+			// already generated and all required autogen children exist; tear down on initial
+			// generation, permanent ownership failure, or when a new autogen target is missing.
+			if !pol.Status.Generated || errors.Is(err, errForeignOwnership) || errors.Is(err, errMissingAutogenChild) || c.hasMissingAutogenChild(ctx, buildVpol, autogenConfigs) {
 				// Mark status.generated=false first so the webhook controller restores
 				// webhook coverage before we remove the base and autogen VAPs.
 				if updateErr := c.updatePolicyStatus(ctx, policy, false, err.Error()); updateErr != nil {
