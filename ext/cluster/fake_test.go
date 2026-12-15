@@ -270,7 +270,8 @@ func TestDClient_UnstructuredCRDDuplicateRetainsCRDRegistration(t *testing.T) {
 			Kind:       "CustomResourceDefinition",
 		},
 		ObjectMeta: metav1.ObjectMeta{
-			Name: "teleportrolesv8.resources.teleport.dev",
+			Name:        "teleportrolesv8.resources.teleport.dev",
+			Annotations: map[string]string{"source": "typed"},
 		},
 		Spec: apiextensionsv1.CustomResourceDefinitionSpec{
 			Group: "resources.teleport.dev",
@@ -287,6 +288,8 @@ func TestDClient_UnstructuredCRDDuplicateRetainsCRDRegistration(t *testing.T) {
 	}
 	unstructuredCRD, err := runtime.DefaultUnstructuredConverter.ToUnstructured(crd)
 	require.NoError(t, err)
+	unstructuredCopy := &unstructured.Unstructured{Object: unstructuredCRD}
+	unstructuredCopy.SetAnnotations(map[string]string{"source": "unstructured"})
 
 	role := &unstructured.Unstructured{}
 	role.SetAPIVersion("resources.teleport.dev/v1")
@@ -296,7 +299,7 @@ func TestDClient_UnstructuredCRDDuplicateRetainsCRDRegistration(t *testing.T) {
 
 	cluster := fakeCluster{}
 	client, err := cluster.DClient([]runtime.Object{
-		&unstructured.Unstructured{Object: unstructuredCRD},
+		unstructuredCopy,
 		crd,
 		role,
 	})
@@ -314,6 +317,70 @@ func TestDClient_UnstructuredCRDDuplicateRetainsCRDRegistration(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, list.Items, 1,
 		"the typed CRD's declared plural should still be registered when an unstructured duplicate is loaded first")
+}
+
+// TestNormalizeCRDsKeepsFirstCopyAsTypedCRD verifies that normalization
+// converts the unstructured copy and that deduplication after it keeps the
+// first copy (its annotations) as a typed CustomResourceDefinition.
+func TestNormalizeCRDsKeepsFirstCopyAsTypedCRD(t *testing.T) {
+	crd := &apiextensionsv1.CustomResourceDefinition{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: "apiextensions.k8s.io/v1",
+			Kind:       "CustomResourceDefinition",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "teleportrolesv8.resources.teleport.dev",
+			Annotations: map[string]string{"source": "typed"},
+		},
+		Spec: apiextensionsv1.CustomResourceDefinitionSpec{
+			Group: "resources.teleport.dev",
+			Scope: apiextensionsv1.NamespaceScoped,
+			Names: apiextensionsv1.CustomResourceDefinitionNames{
+				Plural:   "teleportrolesv8",
+				Singular: "teleportrolev8",
+				Kind:     "TeleportRoleV8",
+			},
+			Versions: []apiextensionsv1.CustomResourceDefinitionVersion{
+				{Name: "v1", Served: true, Storage: true},
+			},
+		},
+	}
+	unstructuredCRD, err := runtime.DefaultUnstructuredConverter.ToUnstructured(crd)
+	require.NoError(t, err)
+	unstructuredCopy := &unstructured.Unstructured{Object: unstructuredCRD}
+	unstructuredCopy.SetAnnotations(map[string]string{"source": "unstructured"})
+
+	normalized := normalizeCRDs([]runtime.Object{unstructuredCopy, crd})
+	require.Len(t, normalized, 2)
+
+	first, ok := normalized[0].(*apiextensionsv1.CustomResourceDefinition)
+	require.True(t, ok, "the unstructured CRD should be normalized to its typed form")
+	assert.Equal(t, "unstructured", first.GetAnnotations()["source"],
+		"normalization should preserve the first copy's annotations")
+
+	deduped := dclient.RemoveDuplicateObjects(normalized)
+	require.Len(t, deduped, 1)
+	kept, ok := deduped[0].(*apiextensionsv1.CustomResourceDefinition)
+	require.True(t, ok, "deduplication should keep the typed CRD")
+	assert.Equal(t, "unstructured", kept.GetAnnotations()["source"],
+		"deduplication should keep the first loaded copy")
+}
+
+// TestNormalizeCRDsKeepsOriginalWhenConversionFails verifies that a CRD-shaped
+// unstructured object that cannot be converted is returned unchanged rather
+// than dropped.
+func TestNormalizeCRDsKeepsOriginalWhenConversionFails(t *testing.T) {
+	bad := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "apiextensions.k8s.io/v1",
+		"kind":       "CustomResourceDefinition",
+		"metadata":   map[string]interface{}{"name": "bad.example.com"},
+		"spec":       "not-an-object",
+	}}
+
+	normalized := normalizeCRDs([]runtime.Object{bad})
+	require.Len(t, normalized, 1)
+	assert.Same(t, bad, normalized[0],
+		"an object that cannot be converted should be kept as it was")
 }
 
 // TestDClient_CRDListDoesNotPanic verifies the list behavior works for custom resources.
