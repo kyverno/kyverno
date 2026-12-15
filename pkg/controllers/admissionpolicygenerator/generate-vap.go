@@ -41,12 +41,17 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 	}()
 	pol := policy.AsValidatingPolicy()
 	wantVap := pol.GetSpec().GenerateValidatingAdmissionPolicyEnabled()
-	shouldDelete := !wantVap
+	admissionEnabled := pol.GetSpec().AdmissionEnabled()
+	shouldDelete := !wantVap || !admissionEnabled
 
 	var celexceptions []policiesv1beta1.PolicyException
 	var autogenConfigs map[string]policiesv1beta1.ValidatingPolicyAutogen
 	var reason string
-	if wantVap {
+	if !wantVap {
+		reason = "skip generating ValidatingAdmissionPolicy: not enabled."
+	} else if !admissionEnabled {
+		reason = "skip generating ValidatingAdmissionPolicy: admission evaluation is disabled."
+	} else {
 		// Read autogen from the spec: status.autogen is written later by the
 		// policystatus controller and can still be empty on a new policy.
 		autogenConfigs, err = vpolautogen.Autogen(pol)
@@ -70,8 +75,6 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 				reason = "skip generating ValidatingAdmissionPolicy: " + msg
 			}
 		}
-	} else {
-		reason = "skip generating ValidatingAdmissionPolicy: not enabled."
 	}
 
 	vapName := "vpol-" + policy.GetName()
