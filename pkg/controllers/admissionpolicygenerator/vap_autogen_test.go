@@ -237,7 +237,8 @@ func TestHandleAutogenVAPs_UpdateRewritesExceptionsPreservingMetadata(t *testing
 	}
 
 	c, kubeClient, _ := newVAPTestController(t, vpol, existingVAP, existingBinding, orphanBinding, foreignVAP)
-	require.NoError(t, c.handleAutogenVAPs(ctx, vpol, autogenConfigs, []engineapi.GenericException{engineapi.NewCELPolicyException(polex)}))
+	_, err = c.handleAutogenVAPs(ctx, vpol, autogenConfigs, []engineapi.GenericException{engineapi.NewCELPolicyException(polex)})
+	require.NoError(t, err)
 
 	updatedVAP, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, vapName, metav1.GetOptions{})
 	require.NoError(t, err)
@@ -371,7 +372,7 @@ func TestHandleAutogenVAPs_ErrorPaths(t *testing.T) {
 				return true, nil, errors.New("injected api error")
 			})
 
-			err = c.handleAutogenVAPs(ctx, vpol, autogenConfigs, nil)
+			_, err = c.handleAutogenVAPs(ctx, vpol, autogenConfigs, nil)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "injected api error")
 		})
@@ -476,7 +477,7 @@ func TestHandleAutogenVAPs_RejectsForeignOwnerCollision(t *testing.T) {
 			}
 
 			c, kubeClient, _ := newVAPTestController(t, vpol, objs...)
-			err = c.handleAutogenVAPs(ctx, vpol, autogenConfigs, nil)
+			_, err = c.handleAutogenVAPs(ctx, vpol, autogenConfigs, nil)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "not owned by ValidatingPolicy")
 
@@ -630,7 +631,7 @@ func TestReconcileAutogenVAP_CopiesSelectorsAndHandlesBuildError(t *testing.T) {
 		c, kubeClient, _ := newVAPTestController(t, vpol)
 		nonCELEx := engineapi.NewCELPolicyException(nil)
 		vapName := autogenVAPName(vpol.Name, "defaults")
-		require.NoError(t, c.reconcileAutogenVAP(ctx, vpol, vapName, "defaults", autogenCfg, []engineapi.GenericException{nonCELEx}))
+		require.NoError(t, c.reconcileAutogenVAP(ctx, vpol, vapName, "defaults", autogenCfg, []engineapi.GenericException{nonCELEx}, nil))
 
 		got, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, vapName, metav1.GetOptions{})
 		require.NoError(t, err)
@@ -648,7 +649,7 @@ func TestReconcileAutogenVAP_CopiesSelectorsAndHandlesBuildError(t *testing.T) {
 				},
 			},
 		}
-		err := c.reconcileAutogenVAP(ctx, vpol, autogenVAPName(vpol.Name, "defaults"), "defaults", autogenCfg, []engineapi.GenericException{engineapi.NewCELPolicyException(hugePolex)})
+		err := c.reconcileAutogenVAP(ctx, vpol, autogenVAPName(vpol.Name, "defaults"), "defaults", autogenCfg, []engineapi.GenericException{engineapi.NewCELPolicyException(hugePolex)}, nil)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to build autogen validatingadmissionpolicy")
 	})
@@ -735,4 +736,387 @@ func TestHandleVAPGeneration_ExpandedExceptionExceedsLimit(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHandleVAPGeneration_StaleCacheAlreadyExistsFallsBackToUpdate(t *testing.T) {
+	t.Run("owned autogen VAP and binding missing from cache update in place without flipping generated=false", func(t *testing.T) {
+		ctx := context.Background()
+		vpol := disallowPrivilegeEscalationVpol(nil)
+		vpol.UID = types.UID("vpol-stale-cache-uid")
+		vpol.Spec.FailurePolicy = ptr.To(admissionregistrationv1.Ignore)
+		vpol.Status.Generated = true
+
+		// Controller starts with empty VAP/binding informer caches, simulating informer lag.
+		c, kubeClient, kyvernoClient := newVAPTestController(t, vpol)
+
+		// Pre-create owned autogen VAPs and bindings directly in the API server so Create returns AlreadyExists.
+		for _, configKey := range []string{"cronjobs", "defaults"} {
+			vapName := autogenVAPName(vpol.Name, configKey)
+			_, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().Create(ctx, &admissionregistrationv1.ValidatingAdmissionPolicy{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            vapName,
+					UID:             types.UID("uid-vap-" + configKey),
+					ResourceVersion: "1",
+					OwnerReferences: []metav1.OwnerReference{{Name: vpol.Name, UID: vpol.UID}},
+				},
+			}, metav1.CreateOptions{})
+			require.NoError(t, err)
+			_, err = kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Create(ctx, &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            constructBindingName(vapName),
+					UID:             types.UID("uid-binding-" + configKey),
+					ResourceVersion: "1",
+					OwnerReferences: []metav1.OwnerReference{{Name: vpol.Name, UID: vpol.UID}},
+				},
+			}, metav1.CreateOptions{})
+			require.NoError(t, err)
+		}
+
+		require.NoError(t, c.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(vpol)))
+
+		updated, err := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.True(t, updated.Status.Generated)
+
+		// Verify status.generated was never flipped to false during reconcile.
+		for _, action := range kyvernoClient.Actions() {
+			if updateAction, ok := action.(k8stesting.UpdateAction); ok && action.GetSubresource() == "status" {
+				polObj, ok := updateAction.GetObject().(*policiesv1beta1.ValidatingPolicy)
+				require.True(t, ok)
+				assert.True(t, polObj.Status.Generated, "stale cache AlreadyExists must not flip status.generated=false")
+			}
+		}
+
+		// Verify the pre-existing autogen VAPs and bindings were updated with current spec and labels.
+		for _, configKey := range []string{"cronjobs", "defaults"} {
+			vapName := autogenVAPName(vpol.Name, configKey)
+			vap, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, vapName, metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, labelValue(vpol.Name), vap.Labels[autogenSourceLabel])
+			require.NotNil(t, vap.Spec.FailurePolicy)
+			assert.Equal(t, admissionregistrationv1.Ignore, *vap.Spec.FailurePolicy)
+
+			binding, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, constructBindingName(vapName), metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, vapName, binding.Spec.PolicyName)
+			assert.Equal(t, labelValue(vpol.Name), binding.Labels[autogenSourceLabel])
+		}
+	})
+
+	t.Run("foreign autogen VAP or binding missing from cache is refused and cleans up owned VAPs", func(t *testing.T) {
+		for _, foreignBinding := range []bool{false, true} {
+			name := "foreign VAP"
+			if foreignBinding {
+				name = "foreign binding"
+			}
+			t.Run(name, func(t *testing.T) {
+				ctx := context.Background()
+				vpol := disallowPrivilegeEscalationVpol(nil)
+				vpol.UID = types.UID("vpol-stale-foreign-uid")
+				vpol.Status.Generated = true
+				foreignUID := types.UID("foreign-owner-uid")
+
+				// Informer cache is empty; foreign object exists only in API server.
+				c, kubeClient, kyvernoClient := newVAPTestController(t, vpol)
+				defaultsVAPName := autogenVAPName(vpol.Name, "defaults")
+				if foreignBinding {
+					_, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Create(ctx, &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:            constructBindingName(defaultsVAPName),
+							UID:             types.UID("foreign-binding-uid"),
+							ResourceVersion: "1",
+							OwnerReferences: []metav1.OwnerReference{{Name: "other", UID: foreignUID}},
+						},
+					}, metav1.CreateOptions{})
+					require.NoError(t, err)
+				} else {
+					_, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().Create(ctx, &admissionregistrationv1.ValidatingAdmissionPolicy{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:            defaultsVAPName,
+							UID:             types.UID("foreign-vap-uid"),
+							ResourceVersion: "1",
+							OwnerReferences: []metav1.OwnerReference{{Name: "other", UID: foreignUID}},
+						},
+					}, metav1.CreateOptions{})
+					require.NoError(t, err)
+				}
+
+				err := c.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(vpol))
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "not owned by ValidatingPolicy")
+
+				updated, err := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
+				require.NoError(t, err)
+				assert.False(t, updated.Status.Generated)
+
+				// Base VAP/binding and any newly created owned autogen VAPs/bindings must be cleaned up.
+				vaps, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().List(ctx, metav1.ListOptions{})
+				require.NoError(t, err)
+				bindings, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().List(ctx, metav1.ListOptions{})
+				require.NoError(t, err)
+
+				if foreignBinding {
+					assert.Empty(t, vaps.Items, "base and owned autogen VAPs must be cleaned up on foreign binding collision")
+					require.Len(t, bindings.Items, 1)
+					assert.Equal(t, constructBindingName(defaultsVAPName), bindings.Items[0].Name)
+					assert.True(t, isOwnedBy(&bindings.Items[0], foreignUID))
+				} else {
+					require.Len(t, vaps.Items, 1)
+					assert.Equal(t, defaultsVAPName, vaps.Items[0].Name)
+					assert.True(t, isOwnedBy(&vaps.Items[0], foreignUID))
+					assert.Empty(t, bindings.Items, "base and owned autogen bindings must be cleaned up on foreign VAP collision")
+				}
+			})
+		}
+	})
+}
+
+func TestHandleVAPGeneration_AutogenFailureCleansUpBaseAndPartialAutogen(t *testing.T) {
+	ctx := context.Background()
+	vpol := disallowPrivilegeEscalationVpol(nil)
+	vpol.UID = types.UID("vpol-partial-fail-uid")
+	vpol.Status.Generated = true
+	foreignUID := types.UID("foreign-defaults-uid")
+
+	defaultsVAPName := autogenVAPName(vpol.Name, "defaults")
+	foreignDefaultsVAP := &admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            defaultsVAPName,
+			UID:             types.UID("foreign-defaults-vap-uid"),
+			ResourceVersion: "1",
+			OwnerReferences: []metav1.OwnerReference{{Name: "other-policy", UID: foreignUID}},
+		},
+	}
+
+	c, kubeClient, kyvernoClient := newVAPTestController(t, vpol, foreignDefaultsVAP)
+
+	// Simulate Kubernetes API server assigning UIDs on Create so delete preconditions are exercised.
+	kubeClient.PrependReactor("create", "validatingadmissionpolicies", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		obj := action.(k8stesting.CreateAction).GetObject().(*admissionregistrationv1.ValidatingAdmissionPolicy)
+		if obj.UID == "" {
+			obj.UID = types.UID("created-vap-" + obj.Name)
+		}
+		return false, nil, nil
+	})
+	kubeClient.PrependReactor("create", "validatingadmissionpolicybindings", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		obj := action.(k8stesting.CreateAction).GetObject().(*admissionregistrationv1.ValidatingAdmissionPolicyBinding)
+		if obj.UID == "" {
+			obj.UID = types.UID("created-binding-" + obj.Name)
+		}
+		return false, nil, nil
+	})
+
+	var eventOrder []string
+	deletedVAPPreconditions := make(map[string]types.UID)
+	deletedBindingPreconditions := make(map[string]types.UID)
+	kyvernoClient.PrependReactor("update", "validatingpolicies", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() == "status" {
+			eventOrder = append(eventOrder, "status-update")
+		}
+		return false, nil, nil
+	})
+	kubeClient.PrependReactor("delete", "validatingadmissionpolicies", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		eventOrder = append(eventOrder, "delete-vap")
+		delAction := action.(k8stesting.DeleteAction)
+		if opts := delAction.GetDeleteOptions(); opts.Preconditions != nil && opts.Preconditions.UID != nil {
+			deletedVAPPreconditions[delAction.GetName()] = *opts.Preconditions.UID
+		}
+		return false, nil, nil
+	})
+	kubeClient.PrependReactor("delete", "validatingadmissionpolicybindings", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		eventOrder = append(eventOrder, "delete-binding")
+		delAction := action.(k8stesting.DeleteAction)
+		if opts := delAction.GetDeleteOptions(); opts.Preconditions != nil && opts.Preconditions.UID != nil {
+			deletedBindingPreconditions[delAction.GetName()] = *opts.Preconditions.UID
+		}
+		return false, nil, nil
+	})
+
+	err := c.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(vpol))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not owned by ValidatingPolicy")
+
+	// status.generated=false must be written before deleting VAPs/bindings.
+	require.NotEmpty(t, eventOrder)
+	assert.Equal(t, "status-update", eventOrder[0], "status.generated=false must happen before VAP/binding cleanup")
+
+	// Base and newly created autogen VAP/binding deletes must carry UID preconditions.
+	baseVAPName := "vpol-" + vpol.Name
+	cronVAPName := autogenVAPName(vpol.Name, "cronjobs")
+	assert.Equal(t, types.UID("created-vap-"+baseVAPName), deletedVAPPreconditions[baseVAPName])
+	assert.Equal(t, types.UID("created-vap-"+cronVAPName), deletedVAPPreconditions[cronVAPName])
+	assert.Equal(t, types.UID("created-binding-"+constructBindingName(baseVAPName)), deletedBindingPreconditions[constructBindingName(baseVAPName)])
+	assert.Equal(t, types.UID("created-binding-"+constructBindingName(cronVAPName)), deletedBindingPreconditions[constructBindingName(cronVAPName)])
+
+	updated, err := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.False(t, updated.Status.Generated)
+
+	// Only the foreign-owned defaults VAP should remain; base VAP/binding and cronjobs autogen VAP/binding must be gone.
+	vaps, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, vaps.Items, 1)
+	assert.Equal(t, defaultsVAPName, vaps.Items[0].Name)
+	assert.True(t, isOwnedBy(&vaps.Items[0], foreignUID))
+
+	bindings, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, bindings.Items)
+}
+
+func TestHandleVAPGeneration_AlreadyExistsGetErrorAndCleanupErrors(t *testing.T) {
+	t.Run("AlreadyExists followed by live Get error propagates error", func(t *testing.T) {
+		tests := []struct {
+			name       string
+			resource   string
+			wantErrSub string
+		}{
+			{
+				name:       "VAP live Get error",
+				resource:   "validatingadmissionpolicies",
+				wantErrSub: "failed to get existing autogen validatingadmissionpolicy",
+			},
+			{
+				name:       "binding live Get error",
+				resource:   "validatingadmissionpolicybindings",
+				wantErrSub: "failed to get existing autogen validatingadmissionpolicybinding",
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				ctx := context.Background()
+				vpol := disallowPrivilegeEscalationVpol(nil)
+				vpol.UID = types.UID("vpol-get-err-uid")
+				c, kubeClient, _ := newVAPTestController(t, vpol)
+
+				kubeClient.PrependReactor("create", tt.resource, func(action k8stesting.Action) (bool, runtime.Object, error) {
+					createAction := action.(k8stesting.CreateAction)
+					var name string
+					switch o := createAction.GetObject().(type) {
+					case *admissionregistrationv1.ValidatingAdmissionPolicy:
+						name = o.Name
+					case *admissionregistrationv1.ValidatingAdmissionPolicyBinding:
+						name = o.Name
+					}
+					if strings.HasPrefix(name, "autogen-vpol-") {
+						return true, nil, apierrors.NewAlreadyExists(schema.GroupResource{Group: "admissionregistration.k8s.io", Resource: tt.resource}, name)
+					}
+					return false, nil, nil
+				})
+				kubeClient.PrependReactor("get", tt.resource, func(action k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, errors.New("injected live get error")
+				})
+
+				err := c.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(vpol))
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErrSub)
+				assert.Contains(t, err.Error(), "injected live get error")
+			})
+		}
+	})
+
+	t.Run("cleanup errors after autogen failure are wrapped and returned", func(t *testing.T) {
+		tests := []struct {
+			name       string
+			resource   string
+			targetName func(polName string) string
+			wantErrSub string
+		}{
+			{
+				name:       "base VAP delete error",
+				resource:   "validatingadmissionpolicies",
+				targetName: func(polName string) string { return "vpol-" + polName },
+				wantErrSub: "failed to delete base validatingadmissionpolicy",
+			},
+			{
+				name:       "base binding delete error",
+				resource:   "validatingadmissionpolicybindings",
+				targetName: func(polName string) string { return constructBindingName("vpol-" + polName) },
+				wantErrSub: "failed to delete base validatingadmissionpolicybinding",
+			},
+			{
+				name:       "created autogen VAP delete error",
+				resource:   "validatingadmissionpolicies",
+				targetName: func(polName string) string { return autogenVAPName(polName, "cronjobs") },
+				wantErrSub: "failed to delete autogen validatingadmissionpolicy",
+			},
+			{
+				name:       "created autogen binding delete error",
+				resource:   "validatingadmissionpolicybindings",
+				targetName: func(polName string) string { return constructBindingName(autogenVAPName(polName, "cronjobs")) },
+				wantErrSub: "failed to delete autogen validatingadmissionpolicybinding",
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				ctx := context.Background()
+				vpol := disallowPrivilegeEscalationVpol(nil)
+				vpol.UID = types.UID("vpol-cleanup-err-uid")
+				foreignDefaultsVAP := &admissionregistrationv1.ValidatingAdmissionPolicy{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:            autogenVAPName(vpol.Name, "defaults"),
+						UID:             types.UID("foreign-defaults-uid"),
+						ResourceVersion: "1",
+						OwnerReferences: []metav1.OwnerReference{{Name: "other", UID: types.UID("other-uid")}},
+					},
+				}
+
+				c, kubeClient, _ := newVAPTestController(t, vpol, foreignDefaultsVAP)
+				target := tt.targetName(vpol.Name)
+				kubeClient.PrependReactor("delete", tt.resource, func(action k8stesting.Action) (bool, runtime.Object, error) {
+					if action.(k8stesting.DeleteAction).GetName() == target {
+						return true, nil, errors.New("injected delete error")
+					}
+					return false, nil, nil
+				})
+
+				err := c.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(vpol))
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "failed to clean up generated VAPs")
+				assert.Contains(t, err.Error(), tt.wantErrSub)
+				assert.Contains(t, err.Error(), "injected delete error")
+			})
+		}
+	})
+
+	t.Run("AlreadyExists owned live Get followed by Update error still cleans up uncached resource", func(t *testing.T) {
+		ctx := context.Background()
+		vpol := disallowPrivilegeEscalationVpol(nil)
+		vpol.UID = types.UID("vpol-update-fail-uid")
+		c, kubeClient, kyvernoClient := newVAPTestController(t, vpol)
+
+		cronVAPName := autogenVAPName(vpol.Name, "cronjobs")
+		_, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().Create(ctx, &admissionregistrationv1.ValidatingAdmissionPolicy{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            cronVAPName,
+				UID:             types.UID("owned-uncached-cron-uid"),
+				ResourceVersion: "1",
+				OwnerReferences: []metav1.OwnerReference{{Name: vpol.Name, UID: vpol.UID}},
+			},
+		}, metav1.CreateOptions{})
+		require.NoError(t, err)
+
+		kubeClient.PrependReactor("update", "validatingadmissionpolicies", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			upd := action.(k8stesting.UpdateAction).GetObject().(*admissionregistrationv1.ValidatingAdmissionPolicy)
+			if upd.Name == cronVAPName {
+				return true, nil, errors.New("injected update error")
+			}
+			return false, nil, nil
+		})
+
+		err = c.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(vpol))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "injected update error")
+
+		updated, err := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.False(t, updated.Status.Generated)
+
+		vaps, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().List(ctx, metav1.ListOptions{})
+		require.NoError(t, err)
+		assert.Empty(t, vaps.Items, "uncached owned autogen VAP must be cleaned up when fallback Update fails")
+		bindings, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().List(ctx, metav1.ListOptions{})
+		require.NoError(t, err)
+		assert.Empty(t, bindings.Items)
+	})
 }
