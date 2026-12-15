@@ -5,7 +5,10 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/google/cel-go/common/ast"
+
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	"k8s.io/apimachinery/pkg/util/sets"
 )
 
 // RewriteExceptions rewrites PolicyException match conditions and validations using the same
@@ -94,12 +97,33 @@ func podView(expr, specPath string) string {
 		{"oldObject", view("oldObject")},
 		{"object", view("object")},
 	}
+	identifiers := identifiersOf(expr)
 	// the line break ends a trailing // comment in expr
 	out := expr + "\n"
 	for _, b := range slices.Backward(bindings) {
-		if strings.Contains(expr, b.name) {
+		if identifiers.Has(b.name) {
 			out = fmt.Sprintf("cel.bind(%s, %s, %s)", b.name, b.value, out)
 		}
 	}
 	return out
+}
+
+// identifiersOf returns the identifiers expr uses, so that a name inside a comment or a string
+// literal does not count. A name that does not parse is reported as unused.
+func identifiersOf(expr string) sets.Set[string] {
+	names := sets.New[string]()
+	env, err := variableParserEnv()
+	if err != nil {
+		return names
+	}
+	parsed, issues := env.Parse(expr)
+	if issues != nil && issues.Err() != nil {
+		return names
+	}
+	ast.PreOrderVisit(parsed.NativeRep().Expr(), ast.NewExprVisitor(func(e ast.Expr) {
+		if e.Kind() == ast.IdentKind {
+			names.Insert(strings.TrimPrefix(e.AsIdent(), "."))
+		}
+	}))
+	return names
 }
