@@ -112,11 +112,21 @@ func Test_platform_images_verify_at_most_four_at_a_time(t *testing.T) {
 	notary := &heldNotary{started: make(chan struct{}, count), release: make(chan struct{})}
 	it := newWideIndexTest(t, count, notary)
 	f := it.runtime(t, true)
-	done := make(chan any)
+	done := make(chan any, 1)
 	go func() { done <- it.verifySignatures(f) }()
+	// Release the held checks however the test ends, so no goroutine is left blocked.
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(notary.release) }) }
+	t.Cleanup(release)
 
-	for range maxIndexChildConcurrency {
-		<-notary.started
+	for i := range maxIndexChildConcurrency {
+		select {
+		case <-notary.started:
+		case v := <-done:
+			t.Fatalf("verification returned %v after %d platform images started", v, i)
+		case <-time.After(10 * time.Second):
+			t.Fatalf("only %d platform images started", i)
+		}
 	}
 	// The checks that started are held, so with the limit no other check can
 	// start. This wait can't fail with the limit in place; it gives a check
@@ -126,8 +136,13 @@ func Test_platform_images_verify_at_most_four_at_a_time(t *testing.T) {
 		t.Fatalf("more than %d platform images were verified at once", maxIndexChildConcurrency)
 	case <-time.After(100 * time.Millisecond):
 	}
-	close(notary.release)
-	assert.Equal(t, int64(1), <-done)
+	release()
+	select {
+	case v := <-done:
+		assert.Equal(t, int64(1), v)
+	case <-time.After(10 * time.Second):
+		t.Fatal("verification didn't finish after the checks were released")
+	}
 	assert.Equal(t, maxIndexChildConcurrency, notary.peak)
 	assert.Len(t, notary.started, count-maxIndexChildConcurrency, "every other platform image is verified after a slot frees")
 }
