@@ -951,3 +951,34 @@ func (p providerAdapter) Get(ctx context.Context, namespace, name string) (dpole
 	}
 	return dpolengine.Policy{}, fmt.Errorf("not found")
 }
+
+func Test_UpdateDeletingPolicyStatus_SetsReady(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+
+	dpol := &policiesv1beta1.DeletingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-dpol"},
+	}
+	ndpol := &policiesv1beta1.NamespacedDeletingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-ndpol", Namespace: "default"},
+	}
+
+	fakeClient := versionedfake.NewSimpleClientset(dpol, ndpol)
+	c := &controller{kyvernoClient: fakeClient}
+
+	err := c.updateDeletingPolicyStatus(ctx, dpol, now)
+	assert.NoError(t, err)
+	updatedDpol, err := fakeClient.PoliciesV1beta1().DeletingPolicies().Get(ctx, "test-dpol", metav1.GetOptions{})
+	assert.NoError(t, err)
+	if assert.NotNil(t, updatedDpol.Status.ConditionStatus.Ready) {
+		assert.True(t, *updatedDpol.Status.ConditionStatus.Ready)
+	}
+
+	err = c.updateDeletingPolicyStatus(ctx, ndpol, now)
+	assert.NoError(t, err)
+	updatedNdpol, err := fakeClient.PoliciesV1beta1().NamespacedDeletingPolicies("default").Get(ctx, "test-ndpol", metav1.GetOptions{})
+	assert.NoError(t, err)
+	if assert.NotNil(t, updatedNdpol.Status.ConditionStatus.Ready) {
+		assert.True(t, *updatedNdpol.Status.ConditionStatus.Ready)
+	}
+}

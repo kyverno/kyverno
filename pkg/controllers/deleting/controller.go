@@ -387,7 +387,11 @@ func (c *controller) updateDeletingPolicyStatus(ctx context.Context, policy v1be
 	switch p := policy.(type) {
 	case *v1beta1.DeletingPolicy:
 		err := controllerutils.UpdateStatus(ctx, p, c.kyvernoClient.PoliciesV1beta1().DeletingPolicies(), func(p *v1beta1.DeletingPolicy) error {
+			ready := true
 			p.Status = v1beta1.DeletingPolicyStatus{
+				ConditionStatus: v1beta1.ConditionStatus{
+					Ready: &ready,
+				},
 				LastExecutionTime: metav1.NewTime(time),
 			}
 			return nil
@@ -400,7 +404,11 @@ func (c *controller) updateDeletingPolicyStatus(ctx context.Context, policy v1be
 		logging.Info("updated deleting policy status", "name", p.GetName(), "namespace", p.GetNamespace(), "status", p.Status)
 	case *v1beta1.NamespacedDeletingPolicy:
 		err := controllerutils.UpdateStatus(ctx, p, c.kyvernoClient.PoliciesV1beta1().NamespacedDeletingPolicies(p.GetNamespace()), func(p *v1beta1.NamespacedDeletingPolicy) error {
+			ready := true
 			p.Status = v1beta1.DeletingPolicyStatus{
+				ConditionStatus: v1beta1.ConditionStatus{
+					Ready: &ready,
+				},
 				LastExecutionTime: metav1.NewTime(time),
 			}
 			return nil
