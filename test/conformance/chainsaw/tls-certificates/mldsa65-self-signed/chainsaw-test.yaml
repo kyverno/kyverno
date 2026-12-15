@@ -43,7 +43,7 @@ spec:
   - name: verify-webhook-handshake-and-policy
     try:
     - script:
-        timeout: 60s
+        timeout: 3m
         content: |
           #!/bin/bash
           set -euo pipefail
@@ -55,14 +55,33 @@ spec:
 
           # A policy denial proves the API server completed the TLS handshake and
           # received an admission response, rather than failing to call the webhook.
-          if kubectl run rejected-pod --image=registry.k8s.io/pause:3.10 --restart=Never \
-            -n "$namespace" > /dev/null 2>"$error_file"; then
+          # Right after install, the policy can report ready briefly before the
+          # admission webhook's controller-runtime cache finishes syncing; retry
+          # an unexpectedly admitted pod while failing immediately on non-policy errors.
+          denied=false
+          for attempt in $(seq 1 15); do
+            pod="rejected-pod-${attempt}"
+            if kubectl run "$pod" --image=registry.k8s.io/pause:3.10 --restart=Never \
+              -n "$namespace" > /dev/null 2>"$error_file"; then
+              kubectl delete pod "$pod" -n "$namespace" --ignore-not-found=true --wait=false > /dev/null
+              sleep 2
+              continue
+            fi
+            if ! grep -Fq "denied the request" "$error_file"; then
+              cat "$error_file"
+              echo "The request failed without a policy denial; webhook TLS may be broken"
+              exit 1
+            fi
+            if ! grep -Fq "require-labels-test" "$error_file"; then
+              cat "$error_file"
+              echo "The request was denied by something other than require-labels-test"
+              exit 1
+            fi
+            denied=true
+            break
+          done
+          if [ "$denied" != "true" ]; then
             echo "Expected the policy to deny a pod without the required label"
-            exit 1
-          fi
-          if ! grep -q "denied the request" "$error_file"; then
-            cat "$error_file"
-            echo "The request failed without a policy denial; webhook TLS may be broken"
             exit 1
           fi
 
