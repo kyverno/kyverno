@@ -63,8 +63,9 @@ logged, never reflected in UR status.
 This applies to CEL `gpol` and `mpol`. Both call `common.GetResource`
 (`pkg/background/common/resource.go`) to look up the trigger live by UID. `gpol` also calls
 `common.GetTrigger`, while `mpol`'s `resolveTrigger` (`pkg/background/mpol/processor.go`) verifies
-`DELETE` triggers by re-querying the live cluster and rebuilds `request.object` from the live
-object for `CREATE`/`UPDATE` triggers (skipping unidentifiable `CREATE` triggers without name or UID).
+`DELETE` triggers by re-querying the live cluster and verifies `CREATE`/`UPDATE` triggers against the live
+object before rebuilding `request.object` from it (matching `generateName` creates by listing and comparing
+against the payload, and failing/retrying if no matching live trigger is found).
 
 `common.GetResource` looks up the trigger resource **live, by UID** — if the UID isn't found among live resources,
 it refuses to fall back to the UR's recorded admission-request payload and errors instead

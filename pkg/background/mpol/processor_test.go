@@ -1788,14 +1788,16 @@ func (e *compiledPolicyEngine) GetCompiledPolicy(string) (mpolengine.Policy, err
 	return e.policy, nil
 }
 
-func TestProcess_RejectedUpdateUsesLiveTrigger(t *testing.T) {
+func TestProcess_RejectedUpdateFailsWithoutMutation(t *testing.T) {
 	livePod := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "v1",
 		"kind":       "Pod",
 		"metadata": map[string]any{
-			"name":      "trigger-pod",
-			"namespace": "default",
-			"uid":       "pod-uid-1",
+			"name":            "trigger-pod",
+			"namespace":       "default",
+			"uid":             "pod-uid-1",
+			"resourceVersion": "2",
+			"managedFields":   []any{map[string]any{"manager": "kubectl"}},
 			"labels": map[string]any{
 				"copy": "safe",
 			},
@@ -1805,9 +1807,10 @@ func TestProcess_RejectedUpdateUsesLiveTrigger(t *testing.T) {
 		"apiVersion": "v1",
 		"kind":       "Pod",
 		"metadata": map[string]any{
-			"name":      "trigger-pod",
-			"namespace": "default",
-			"uid":       "pod-uid-1",
+			"name":            "trigger-pod",
+			"namespace":       "default",
+			"uid":             "pod-uid-1",
+			"resourceVersion": "1",
 			"labels": map[string]any{
 				"copy": "rejected",
 			},
@@ -1889,48 +1892,106 @@ func TestProcess_RejectedUpdateUsesLiveTrigger(t *testing.T) {
 		},
 	}
 
-	sc := &fakeStatusControl{}
-	p := NewProcessor(
-		fakeClient,
-		fake.NewSimpleClientset(mpol),
-		eng,
-		restMapper,
-		&libs.FakeContextProvider{},
-		sc,
-		event.NewFake(),
-		config.NewDefaultConfiguration(false),
-	)
+	t.Run("rejected-update-fails-and-does-not-mutate", func(t *testing.T) {
+		sc := &fakeStatusControl{}
+		p := NewProcessor(
+			fakeClient,
+			fake.NewSimpleClientset(mpol),
+			eng,
+			restMapper,
+			&libs.FakeContextProvider{},
+			sc,
+			event.NewFake(),
+			config.NewDefaultConfiguration(false),
+		)
 
-	ur := &kyvernov2.UpdateRequest{
-		ObjectMeta: metav1.ObjectMeta{Name: "ur-rejected-update", Namespace: "kyverno"},
-		Spec: kyvernov2.UpdateRequestSpec{
-			Policy: "copy-label",
-			Context: kyvernov2.UpdateRequestSpecContext{
-				AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
-					Operation: admissionv1.Update,
-					AdmissionRequest: &admissionv1.AdmissionRequest{
+		ur := &kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-rejected-update", Namespace: "kyverno"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Policy: "copy-label",
+				Context: kyvernov2.UpdateRequestSpecContext{
+					AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
 						Operation: admissionv1.Update,
-						Namespace: "default",
-						Name:      "trigger-pod",
-						Object:    runtime.RawExtension{Raw: rejectedRaw},
+						AdmissionRequest: &admissionv1.AdmissionRequest{
+							Operation: admissionv1.Update,
+							Namespace: "default",
+							Name:      "trigger-pod",
+							Object:    runtime.RawExtension{Raw: rejectedRaw},
+						},
 					},
 				},
 			},
-		},
-	}
+		}
 
-	err = p.Process(ur)
-	assert.NoError(t, err)
-	assert.False(t, sc.failedCalled, "unexpected failure: %s", sc.failedMsg)
-	if assert.Len(t, eng.capturedRequests, 1) {
-		var evaluatedTrigger unstructured.Unstructured
-		assert.NoError(t, json.Unmarshal(eng.capturedRequests[0].Object.Raw, &evaluatedTrigger))
-		assert.Equal(t, "safe", evaluatedTrigger.GetLabels()["copy"], "request.object must come from the live trigger, not the rejected admission payload")
-	}
+		err = p.Process(ur)
+		assert.NoError(t, err)
+		assert.True(t, sc.failedCalled, "expected UR to fail/retry when live object differs from rejected UPDATE payload")
+		assert.Contains(t, sc.failedMsg, "does not match admission request payload")
+		assert.Empty(t, eng.capturedRequests, "engine must not evaluate when UPDATE payload was not persisted")
 
-	updatedCM, err := fakeClient.GetResource(context.Background(), "v1", "ConfigMap", "default", "target-cm")
-	assert.NoError(t, err)
-	assert.Equal(t, "safe", updatedCM.GetLabels()["copied"])
+		unchangedCM, err := fakeClient.GetResource(context.Background(), "v1", "ConfigMap", "default", "target-cm")
+		assert.NoError(t, err)
+		assert.Empty(t, unchangedCM.GetLabels()["copied"])
+	})
+
+	t.Run("accepted-update-ignoring-resourceVersion-and-managedFields-succeeds", func(t *testing.T) {
+		acceptedPod := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"metadata": map[string]any{
+				"name":            "trigger-pod",
+				"namespace":       "default",
+				"uid":             "pod-uid-1",
+				"resourceVersion": "1",
+				"labels": map[string]any{
+					"copy": "safe",
+				},
+			},
+		}}
+		acceptedRaw, err := json.Marshal(acceptedPod.Object)
+		assert.NoError(t, err)
+
+		eng.capturedRequests = nil
+		sc := &fakeStatusControl{}
+		p := NewProcessor(
+			fakeClient,
+			fake.NewSimpleClientset(mpol),
+			eng,
+			restMapper,
+			&libs.FakeContextProvider{},
+			sc,
+			event.NewFake(),
+			config.NewDefaultConfiguration(false),
+		)
+
+		ur := &kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-accepted-update", Namespace: "kyverno"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Policy: "copy-label",
+				Context: kyvernov2.UpdateRequestSpecContext{
+					AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+						Operation: admissionv1.Update,
+						AdmissionRequest: &admissionv1.AdmissionRequest{
+							Operation: admissionv1.Update,
+							Namespace: "default",
+							Name:      "trigger-pod",
+							Object:    runtime.RawExtension{Raw: acceptedRaw},
+						},
+					},
+				},
+			},
+		}
+
+		err = p.Process(ur)
+		assert.NoError(t, err)
+		assert.False(t, sc.failedCalled, "unexpected failure: %s", sc.failedMsg)
+		assert.True(t, sc.successCalled)
+		assert.Len(t, eng.capturedRequests, 1)
+
+		updatedCM, err := fakeClient.GetResource(context.Background(), "v1", "ConfigMap", "default", "target-cm")
+		assert.NoError(t, err)
+		assert.Equal(t, "safe", updatedCM.GetLabels()["copied"])
+	})
 }
 
 func TestProcess_StaleUIDRejectsStaticAndExpressionTargets(t *testing.T) {
@@ -2087,6 +2148,17 @@ func TestProcess_RejectedCreateAndDeleteFailForStaticTargets(t *testing.T) {
 	}
 
 	t.Run("rejected-create", func(t *testing.T) {
+		createPod := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"metadata": map[string]any{
+				"name":      "trigger-pod",
+				"namespace": "default",
+			},
+		}}
+		createRaw, err := json.Marshal(createPod.Object)
+		assert.NoError(t, err)
+
 		fakeClient, err := dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{
 			{Group: "", Version: "v1", Resource: "pods"}:       "PodList",
 			{Group: "", Version: "v1", Resource: "configmaps"}: "ConfigMapList",
@@ -2109,7 +2181,7 @@ func TestProcess_RejectedCreateAndDeleteFailForStaticTargets(t *testing.T) {
 							Operation: admissionv1.Create,
 							Namespace: "default",
 							Name:      "trigger-pod",
-							Object:    runtime.RawExtension{Raw: podRaw},
+							Object:    runtime.RawExtension{Raw: createRaw},
 						},
 					},
 				},
@@ -2118,6 +2190,56 @@ func TestProcess_RejectedCreateAndDeleteFailForStaticTargets(t *testing.T) {
 
 		assert.NoError(t, p.Process(ur))
 		assert.True(t, sc.failedCalled)
+		assert.Empty(t, eng.capturedRequests)
+	})
+
+	t.Run("rejected-create-already-exists", func(t *testing.T) {
+		createPod := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"metadata": map[string]any{
+				"name":      "trigger-pod",
+				"namespace": "default",
+				"labels": map[string]any{
+					"env": "new-rejected",
+				},
+			},
+		}}
+		createRaw, err := json.Marshal(createPod.Object)
+		assert.NoError(t, err)
+
+		fakeClient, err := dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			{Group: "", Version: "v1", Resource: "pods"}:       "PodList",
+			{Group: "", Version: "v1", Resource: "configmaps"}: "ConfigMapList",
+		}, livePod, targetCM)
+		assert.NoError(t, err)
+		fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "pods"}}))
+
+		eng := &capturingRequestEngine{}
+		sc := &fakeStatusControl{}
+		p := NewProcessor(fakeClient, fake.NewSimpleClientset(mpol), eng, restMapper, &libs.FakeContextProvider{}, sc, event.NewFake(), nil)
+
+		ur := &kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-rejected-create-exists", Namespace: "kyverno"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Policy: "copy-label",
+				Context: kyvernov2.UpdateRequestSpecContext{
+					AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+						Operation: admissionv1.Create,
+						AdmissionRequest: &admissionv1.AdmissionRequest{
+							Operation: admissionv1.Create,
+							Namespace: "default",
+							Name:      "trigger-pod",
+							Object:    runtime.RawExtension{Raw: createRaw},
+						},
+					},
+				},
+			},
+		}
+
+		assert.NoError(t, p.Process(ur))
+		assert.True(t, sc.failedCalled)
+		assert.Contains(t, sc.failedMsg, "does not match admission request payload")
 		assert.Empty(t, eng.capturedRequests)
 	})
 
@@ -2157,7 +2279,73 @@ func TestProcess_RejectedCreateAndDeleteFailForStaticTargets(t *testing.T) {
 		assert.Empty(t, eng.capturedRequests)
 	})
 
-	t.Run("unidentifiable-createname-skips-without-retry", func(t *testing.T) {
+	t.Run("generateName-create-persisted-succeeds", func(t *testing.T) {
+		generateNamePod := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"metadata": map[string]any{
+				"generateName": "rs-pod-",
+				"namespace":    "default",
+				"labels": map[string]any{
+					"app": "web",
+				},
+			},
+		}}
+		persistedPod := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"metadata": map[string]any{
+				"name":              "rs-pod-abc12",
+				"generateName":      "rs-pod-",
+				"namespace":         "default",
+				"uid":               "pod-uid-gen",
+				"resourceVersion":   "1",
+				"creationTimestamp": "2026-01-01T00:00:00Z",
+				"labels": map[string]any{
+					"app": "web",
+				},
+			},
+		}}
+		genRaw, err := json.Marshal(generateNamePod.Object)
+		assert.NoError(t, err)
+
+		fakeClient, err := dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			{Group: "", Version: "v1", Resource: "pods"}:       "PodList",
+			{Group: "", Version: "v1", Resource: "configmaps"}: "ConfigMapList",
+		}, persistedPod, targetCM)
+		assert.NoError(t, err)
+		fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "pods"}}))
+
+		eng := &capturingRequestEngine{}
+		sc := &fakeStatusControl{}
+		p := NewProcessor(fakeClient, fake.NewSimpleClientset(mpol), eng, restMapper, &libs.FakeContextProvider{}, sc, event.NewFake(), nil)
+
+		ur := &kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-createname-ok", Namespace: "kyverno"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Policy: "copy-label",
+				Context: kyvernov2.UpdateRequestSpecContext{
+					AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+						Operation: admissionv1.Create,
+						AdmissionRequest: &admissionv1.AdmissionRequest{
+							Operation: admissionv1.Create,
+							Namespace: "default",
+							Object:    runtime.RawExtension{Raw: genRaw},
+						},
+					},
+				},
+			},
+		}
+
+		assert.NoError(t, p.Process(ur))
+		assert.False(t, sc.failedCalled, "unexpected failure: %s", sc.failedMsg)
+		assert.True(t, sc.successCalled)
+		if assert.Len(t, eng.capturedRequests, 1) {
+			assert.Equal(t, "rs-pod-abc12", eng.capturedRequests[0].Name)
+		}
+	})
+
+	t.Run("generateName-create-rejected-fails-for-retry", func(t *testing.T) {
 		generateNamePod := &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "v1",
 			"kind":       "Pod",
@@ -2181,7 +2369,7 @@ func TestProcess_RejectedCreateAndDeleteFailForStaticTargets(t *testing.T) {
 		p := NewProcessor(fakeClient, fake.NewSimpleClientset(mpol), eng, restMapper, &libs.FakeContextProvider{}, sc, event.NewFake(), nil)
 
 		ur := &kyvernov2.UpdateRequest{
-			ObjectMeta: metav1.ObjectMeta{Name: "ur-createname", Namespace: "kyverno"},
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-createname-missing", Namespace: "kyverno"},
 			Spec: kyvernov2.UpdateRequestSpec{
 				Policy: "copy-label",
 				Context: kyvernov2.UpdateRequestSpecContext{
@@ -2198,8 +2386,51 @@ func TestProcess_RejectedCreateAndDeleteFailForStaticTargets(t *testing.T) {
 		}
 
 		assert.NoError(t, p.Process(ur))
-		assert.False(t, sc.failedCalled, "unidentifiable generateName trigger must not be marked Failed to avoid infinite retry")
-		assert.True(t, sc.successCalled, "unidentifiable generateName trigger should complete without evaluation")
+		assert.True(t, sc.failedCalled, "unmatched generateName trigger should fail/retry instead of skipping")
+		assert.Empty(t, eng.capturedRequests)
+	})
+
+	t.Run("unidentifiable-trigger-without-name-uid-generatename-fails", func(t *testing.T) {
+		emptyPod := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"metadata": map[string]any{
+				"namespace": "default",
+			},
+		}}
+		emptyRaw, err := json.Marshal(emptyPod.Object)
+		assert.NoError(t, err)
+
+		fakeClient, err := dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			{Group: "", Version: "v1", Resource: "pods"}:       "PodList",
+			{Group: "", Version: "v1", Resource: "configmaps"}: "ConfigMapList",
+		}, targetCM)
+		assert.NoError(t, err)
+		fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "pods"}}))
+
+		eng := &capturingRequestEngine{}
+		sc := &fakeStatusControl{}
+		p := NewProcessor(fakeClient, fake.NewSimpleClientset(mpol), eng, restMapper, &libs.FakeContextProvider{}, sc, event.NewFake(), nil)
+
+		ur := &kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-unidentifiable", Namespace: "kyverno"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Policy: "copy-label",
+				Context: kyvernov2.UpdateRequestSpecContext{
+					AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+						Operation: admissionv1.Create,
+						AdmissionRequest: &admissionv1.AdmissionRequest{
+							Operation: admissionv1.Create,
+							Namespace: "default",
+							Object:    runtime.RawExtension{Raw: emptyRaw},
+						},
+					},
+				},
+			},
+		}
+
+		assert.NoError(t, p.Process(ur))
+		assert.True(t, sc.failedCalled)
 		assert.Empty(t, eng.capturedRequests)
 	})
 }
@@ -2357,7 +2588,7 @@ func TestProcess_DeleteLiveObjectBranches(t *testing.T) {
 	})
 }
 
-func TestGetTargetsFromExpression_UsesLiveRequestObject(t *testing.T) {
+func TestGetTargetsFromExpression_VerifiesLiveRequestObject(t *testing.T) {
 	oldLibCtx := libs.LibraryContext
 	libCtx := libs.NewFakeContextProvider()
 	libs.LibraryContext = libCtx
@@ -2369,9 +2600,24 @@ func TestGetTargetsFromExpression_UsesLiveRequestObject(t *testing.T) {
 		"apiVersion": "v1",
 		"kind":       "ConfigMap",
 		"metadata": map[string]any{
-			"name":      "trigger-cm",
-			"namespace": "default",
-			"uid":       "cm-uid-1",
+			"name":            "trigger-cm",
+			"namespace":       "default",
+			"uid":             "cm-uid-1",
+			"resourceVersion": "2",
+			"managedFields":   []any{map[string]any{"manager": "kubectl"}},
+			"labels": map[string]any{
+				"target": "live-cm",
+			},
+		},
+	}}
+	matchingPayloadCM := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata": map[string]any{
+			"name":            "trigger-cm",
+			"namespace":       "default",
+			"uid":             "cm-uid-1",
+			"resourceVersion": "1",
 			"labels": map[string]any{
 				"target": "live-cm",
 			},
@@ -2399,6 +2645,8 @@ func TestGetTargetsFromExpression_UsesLiveRequestObject(t *testing.T) {
 	}}
 	assert.NoError(t, libCtx.AddResource(schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}, targetObj))
 
+	matchingRaw, err := json.Marshal(matchingPayloadCM.Object)
+	assert.NoError(t, err)
 	rejectedRaw, err := json.Marshal(rejectedCM.Object)
 	assert.NoError(t, err)
 
@@ -2442,7 +2690,7 @@ func TestGetTargetsFromExpression_UsesLiveRequestObject(t *testing.T) {
 		nil,
 	)
 
-	ur := &kyvernov2.UpdateRequest{
+	rejectedUR := &kyvernov2.UpdateRequest{
 		Spec: kyvernov2.UpdateRequestSpec{
 			Policy: "mypol",
 			Context: kyvernov2.UpdateRequestSpecContext{
@@ -2459,7 +2707,28 @@ func TestGetTargetsFromExpression_UsesLiveRequestObject(t *testing.T) {
 		},
 	}
 
-	targets, err := p.getTargetsFromExpression(context.Background(), ur, mpol)
+	_, err = p.getTargetsFromExpression(context.Background(), rejectedUR, mpol)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "does not match admission request payload")
+
+	matchingUR := &kyvernov2.UpdateRequest{
+		Spec: kyvernov2.UpdateRequestSpec{
+			Policy: "mypol",
+			Context: kyvernov2.UpdateRequestSpecContext{
+				AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+					Operation: admissionv1.Update,
+					AdmissionRequest: &admissionv1.AdmissionRequest{
+						Operation: admissionv1.Update,
+						Namespace: "default",
+						Name:      "trigger-cm",
+						Object:    runtime.RawExtension{Raw: matchingRaw},
+					},
+				},
+			},
+		},
+	}
+
+	targets, err := p.getTargetsFromExpression(context.Background(), matchingUR, mpol)
 	assert.NoError(t, err)
 	if assert.NotNil(t, targets) && assert.Len(t, targets.Items, 1) {
 		assert.Equal(t, "live-cm", targets.Items[0].GetName())

@@ -47,7 +47,7 @@ spec:
         expect:
         - check:
             ($error != null): true
-  - name: verify target configmap receives the live trigger label
+  - name: verify target configmap is not mutated by rejected update
     try:
     - assert:
         resource:
@@ -57,5 +57,5 @@ spec:
             name: target-cm
             namespace: test-mpol-rejected-update
             labels:
-              env: safe
+              env: initial
 
