@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 
 	"github.com/go-logr/logr"
 	"github.com/google/cel-go/common/types"
@@ -17,6 +19,7 @@ import (
 	"github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/cel/compiler"
 	"github.com/kyverno/kyverno/pkg/cel/matching"
+	"github.com/kyverno/kyverno/pkg/cel/trace"
 	"github.com/kyverno/kyverno/pkg/config"
 	imageverifycache "github.com/kyverno/kyverno/pkg/image/verification/cache"
 	imagecredentials "github.com/kyverno/kyverno/pkg/image/verification/credentials"
@@ -65,6 +68,20 @@ type IvFuncs struct {
 
 	// same, but for referrer attestors
 	pendingReferrerRestores map[string][]gcrv1.Descriptor
+
+	// verifiedAttestors records, per image and attestation, the attestors a
+	// verify call used, so extractPayload() with an arch can verify that
+	// platform image with the same attestors.
+	verifiedAttestors map[string][]v1beta1.Attestor
+
+	// platformImagePayload marks, per image and attestation, a payload that was
+	// verified on a platform image rather than on the index itself, so it is
+	// never returned for a different platform.
+	platformImagePayload map[string]bool
+
+	// tracer records each verification call and the path it took for a decision
+	// trace. It is nil unless the policy was compiled for tracing.
+	tracer *verificationTracer
 }
 
 // cosignImageVerifier exists only so tests can swap in a fake verifier;
@@ -99,7 +116,10 @@ func NewRuntimeForPolicy(ctx context.Context, f *IvFuncs, imgCtx imagedataloader
 	newFuncs.verifications = results
 	newFuncs.pendingIntotoRestores = map[string]map[string][]byte{}
 	newFuncs.pendingReferrerRestores = map[string][]gcrv1.Descriptor{}
+	newFuncs.verifiedAttestors = map[string][]v1beta1.Attestor{}
+	newFuncs.platformImagePayload = map[string]bool{}
 	newFuncs.diagnostics = &verificationDiagnostics{}
+	newFuncs.tracer = nil
 	// Clone before use so we don't mutate the original ivfuncs by adding to it keychains
 	// from the resource we are evaluating now (it lives per compiled policy)
 	keychains := slices.Clone(f.keychains)
@@ -174,259 +194,330 @@ func NewIvFuncs(
 	}, nil
 }
 
+// getImage fetches the ImageData of image with the policy's and the resource's
+// credentials, within the request's context.
+func (f *IvFuncs) getImage(ctx context.Context, image string) (*imagedataloader.ImageData, error) {
+	opts, nameOpts, err := registryconfig.RemoteOptions(ctx, image, f.nameOpts, f.transport, f.keychains...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse image reference: %w", err)
+	}
+	return f.imgCtx.Get(ctx, image, WithRequestContext(ctx, opts), nameOpts)
+}
+
 // pendingKey builds the request-scoped lookup key used by the
 // pendingIntotoRestores map.
 func pendingKey(image, attestation string) string {
 	return image + "\x00" + attestation
 }
 
+// verifyMode controls how a verification runs beyond the image and attestors it checks.
+type verifyMode struct {
+	// indexFallback verifies the platform images of an image index when the
+	// index digest has no matching signature or attestation.
+	indexFallback bool
+	// record records the result for the image, which EnforceRequired reads.
+	record bool
+}
+
+// policyCall is how a CEL call without an arch verifies the image the policy named.
+var policyCall = verifyMode{indexFallback: true, record: true}
+
 func (f *IvFuncs) verify_image_signature_string_stringarray(image ref.Val, attestors ref.Val) ref.Val {
-	ctx := f.requestContext()
-	if image, err := utils.ConvertToNative[string](image); err != nil {
+	return f.verifyImageSignatureCall(image, attestors, "")
+}
+
+func (f *IvFuncs) verify_image_signature_string_stringarray_string(image ref.Val, attestors ref.Val, arch ref.Val) ref.Val {
+	a, err := utils.ConvertToNative[string](arch)
+	if err != nil {
 		return types.WrapErr(err)
-	} else if attestors, err := utils.ConvertToNative[[]v1beta1.Attestor](attestors); err != nil {
-		return types.WrapErr(err)
-	} else {
-		attestors, scopeErrs := imagecredentials.ScopeAttestors(f.policy, attestors)
-		if len(scopeErrs) != 0 {
-			return types.WrapErr(scopeErrs.ToAggregate())
-		}
-		count := 0
-		if match, err := matching.MatchImage(ctx, image, f.imgRules...); err != nil {
-			return types.WrapErr(err)
-		} else if !match {
-			f.logger.V(4).Info("skipping image, no matchImageReferences match", "image", image)
-			return f.NativeToValue(count)
-		}
-		f.logger.V(4).Info("verifyImageSignatures called", "image", image, "attestorCount", len(attestors))
-
-		negScope, negScopeOK := negativeCacheScope(f.creds, f.policy)
-		if f.ivCache != nil {
-			if found, _, err := f.ivCache.Get(image, attestors, nil); err != nil {
-				f.logger.Error(err, "error occurred during image verify cache get", "image", image)
-			} else if found {
-				f.logger.V(4).Info("image signature verification cache hit", "image", image, "policy", f.policy.GetName())
-				f.verifications.Record(image, true)
-				return f.NativeToValue(len(attestors))
-			} else if negScopeOK {
-				if negFound, negCount, negDiags, err := f.ivCache.GetNegative(image, attestors, nil, negScope); err != nil {
-					f.logger.Error(err, "error occurred during image verify negative cache get", "image", image)
-				} else if negFound {
-					f.logger.V(4).Info("image signature verification negative cache hit", "image", image, "policy", f.policy.GetName())
-					for _, d := range negDiags {
-						f.diagnostics.record(image, d.Attestor, "", errors.New(d.Err))
-					}
-					if len(attestors) > 0 {
-						f.verifications.Record(image, false)
-					}
-					return f.NativeToValue(negCount)
-				}
-			}
-		}
-
-		opts, nameOpts, err := registryconfig.RemoteOptions(ctx, image, f.nameOpts, f.transport, f.keychains...)
-		if err != nil {
-			return types.NewErr("failed to parse image reference: %v", err)
-		}
-
-		// Fetch image data once before the loop: the image reference and
-		// credentials are the same for every attestor.
-		img, err := f.imgCtx.Get(ctx, image, WithRequestContext(ctx, opts), nameOpts)
-		if err != nil {
-			return types.NewErr("failed to get imagedata: %v", err)
-		}
-
-		var negDiags []negDiag
-		for _, attestor := range attestors {
-			if attestor.IsCosign() {
-				f.logger.V(4).Info("verifying image signature", "image", image, "attestor", attestor.Name, "type", "cosign")
-				if err := f.cosignVerifier.VerifyImageSignature(ctx, img, &attestor); err != nil {
-					f.diagnostics.record(image, attestor.Name, "", err)
-					negDiags = append(negDiags, negDiag{attestor: attestor.Name, err: err})
-					f.logger.V(6).Info("image signature verification failed", "image", image, "attestor", attestor.Name, "type", "cosign", "error", err)
-				} else {
-					f.logger.V(4).Info("image signature verified", "image", image, "attestor", attestor.Name, "type", "cosign")
-					count += 1
-				}
-			} else if attestor.IsNotary() {
-				var certs, tsaCerts string
-				if attestor.Notary.Certs != nil {
-					certs = attestor.Notary.Certs.Value
-				}
-				if attestor.Notary.TSACerts != nil {
-					tsaCerts = attestor.Notary.TSACerts.Value
-				}
-				f.logger.V(4).Info("verifying image signature", "image", image, "attestor", attestor.Name, "type", "notary")
-				if err := f.notaryVerifier.VerifyImageSignature(ctx, img, certs, tsaCerts); err != nil {
-					f.diagnostics.record(image, attestor.Name, "", err)
-					negDiags = append(negDiags, negDiag{attestor: attestor.Name, err: err})
-					f.logger.V(6).Info("image signature verification failed", "image", image, "attestor", attestor.Name, "type", "notary", "error", err)
-				} else {
-					f.logger.V(4).Info("image signature verified", "image", image, "attestor", attestor.Name, "type", "notary")
-					count += 1
-				}
-			}
-		}
-		f.logger.V(6).Info("verifyImageSignatures returning", "image", image, "verifiedCount", count)
-		if f.ivCache != nil && len(attestors) > 0 {
-			if count == len(attestors) {
-				if _, err := f.ivCache.Set(image, attestors, nil, nil); err != nil {
-					f.logger.Error(err, "error occurred during image verify cache set", "image", image)
-				}
-			} else if negScopeOK && !hasTransientDiag(negDiags) {
-				if _, err := f.ivCache.SetNegative(image, attestors, nil, negScope, count, toNegativeDiags(negDiags)); err != nil {
-					f.logger.Error(err, "error occurred during image verify negative cache set", "image", image)
-				}
-			}
-		}
-		if len(attestors) > 0 {
-			f.verifications.Record(image, count == len(attestors))
-		}
-		return f.NativeToValue(count)
 	}
+	return f.verifyImageSignatureCall(image, attestors, a)
+}
+
+func (f *IvFuncs) verifyImageSignatureCall(imageVal ref.Val, attestorsVal ref.Val, arch string) ref.Val {
+	ctx := f.requestContext()
+	image, err := utils.ConvertToNative[string](imageVal)
+	if err != nil {
+		return types.WrapErr(err)
+	}
+	attestors, err := utils.ConvertToNative[[]v1beta1.Attestor](attestorsVal)
+	if err != nil {
+		return types.WrapErr(err)
+	}
+	attestors, scopeErrs := imagecredentials.ScopeAttestors(f.policy, attestors)
+	if len(scopeErrs) != 0 {
+		return types.WrapErr(scopeErrs.ToAggregate())
+	}
+	if match, err := matching.MatchImage(ctx, image, f.imgRules...); err != nil {
+		return types.WrapErr(err)
+	} else if !match {
+		f.logger.V(4).Info("skipping image, no matchImageReferences match", "image", image)
+		return f.NativeToValue(0)
+	}
+	done := f.traceCall("verifyImageSignatures", image, "", arch, attestors)
+	var count int
+	if arch == "" {
+		count, err = f.verifySignatures(ctx, image, attestors, policyCall)
+	} else {
+		count, err = f.verifyForArch(ctx, image, arch, attestors, func(ref string, attestors []v1beta1.Attestor) (int, error) {
+			return f.verifySignatures(ctx, ref, attestors, verifyMode{})
+		})
+	}
+	done(count, err)
+	if err != nil {
+		return types.NewErr("%s", err.Error())
+	}
+	return f.NativeToValue(count)
+}
+
+// verifySignatures returns how many of attestors verify the image signature of image.
+func (f *IvFuncs) verifySignatures(ctx context.Context, image string, attestors []v1beta1.Attestor, mode verifyMode) (int, error) {
+	f.logger.V(4).Info("verifyImageSignatures called", "image", image, "attestorCount", len(attestors))
+	if f.ivCache != nil {
+		if found, _, err := f.ivCache.Get(image, attestors, nil); err != nil {
+			f.logger.Error(err, "error occurred during image verify cache get", "image", image)
+		} else if found {
+			f.logger.V(4).Info("image signature verification cache hit", "image", image, "policy", f.policy.GetName())
+			f.traceStep(trace.VerificationStep{Path: trace.VerifyPathCache, Image: image, Result: trace.StepPass, Detail: "verified recently"})
+			if mode.record {
+				f.verifications.Record(image, true)
+			}
+			return len(attestors), nil
+		}
+	}
+	if found, n := f.cachedFailure(image, attestors, nil, "", mode); found {
+		return n, nil
+	}
+
+	// Fetch image data once before the loop: the image reference and
+	// credentials are the same for every attestor.
+	img, err := f.getImage(ctx, image)
+	if err != nil {
+		return 0, fmt.Errorf("failed to get imagedata: %v", err)
+	}
+
+	count := 0
+	var failures []negDiag
+	for _, attestor := range attestors {
+		if !attestor.IsCosign() && !attestor.IsNotary() {
+			continue
+		}
+		f.logger.V(4).Info("verifying image signature", "image", image, "attestor", attestor.Name, "type", attestorType(attestor))
+		err := f.verifySignature(ctx, img, attestor)
+		f.traceDigestStep(image, img, attestor.Name, err)
+		if err != nil && mode.indexFallback {
+			_, attempted, childErr := f.verifyIndexChildren(ctx, img, attestor.Name, func(ctx context.Context, child *imagedataloader.ImageData) error {
+				return f.verifySignature(ctx, child, attestor)
+			})
+			if attempted {
+				if childErr == nil {
+					f.logger.V(4).Info("image signature verified on every platform image of the index", "image", image, "attestor", attestor.Name)
+					err = nil
+				} else {
+					err = fmt.Errorf("%w; platform images: %w", err, childErr)
+				}
+			}
+		}
+		if err != nil {
+			failures = append(failures, negDiag{attestor: attestor.Name, err: err})
+			f.diagnostics.record(image, attestor.Name, "", err)
+			f.logger.V(6).Info("image signature verification failed", "image", image, "attestor", attestor.Name, "type", attestorType(attestor), "error", err)
+		} else {
+			f.logger.V(4).Info("image signature verified", "image", image, "attestor", attestor.Name, "type", attestorType(attestor))
+			count += 1
+		}
+	}
+	f.logger.V(6).Info("verifyImageSignatures returning", "image", image, "verifiedCount", count)
+	if f.ivCache != nil && len(attestors) > 0 && count == len(attestors) {
+		if _, err := f.ivCache.Set(image, attestors, nil, nil); err != nil {
+			f.logger.Error(err, "error occurred during image verify cache set", "image", image)
+		}
+	}
+	if count < len(attestors) && ctx.Err() == nil && cacheableFailure(img, mode) {
+		f.cacheFailure(image, attestors, nil, count, failures)
+	}
+	if mode.record && len(attestors) > 0 {
+		f.verifications.Record(image, count == len(attestors))
+	}
+	return count, nil
 }
 
 func (f *IvFuncs) verify_image_attestations_string_string_stringarray(args ...ref.Val) ref.Val {
-	ctx := f.requestContext()
 	if len(args) != 3 {
 		return types.NewErr("function usage: <image> <attestation> <attestor list>")
 	}
-	if image, err := utils.ConvertToNative[string](args[0]); err != nil {
-		return types.WrapErr(err)
-	} else if attestation, err := utils.ConvertToNative[string](args[1]); err != nil {
-		return types.WrapErr(err)
-	} else if attestors, err := utils.ConvertToNative[[]v1beta1.Attestor](args[2]); err != nil {
-		return types.WrapErr(err)
-	} else {
-		attestors, scopeErrs := imagecredentials.ScopeAttestors(f.policy, attestors)
-		if len(scopeErrs) != 0 {
-			return types.WrapErr(scopeErrs.ToAggregate())
-		}
-		count := 0
-		if match, err := matching.MatchImage(ctx, image, f.imgRules...); err != nil {
-			return types.WrapErr(err)
-		} else if !match {
-			f.logger.V(4).Info("skipping image, no matchImageReferences match", "image", image)
-			return f.NativeToValue(count)
-		}
-		f.logger.V(4).Info("verifyAttestationSignatures called", "image", image, "attestation", attestation, "attestorCount", len(attestors))
-		attest, ok := f.attestationList[attestation]
-		if !ok {
-			return types.NewErr("attestation not found in policy: %s", attestation)
-		}
-		negScope, negScopeOK := negativeCacheScope(f.creds, f.policy)
-		if f.ivCache != nil {
-			if found, payloads, err := f.ivCache.Get(image, attestors, &attest); err != nil {
-				f.logger.Error(err, "error occurred during image verify cache get", "image", image)
-			} else if found {
-				usable := len(payloads) > 0
-				var referrers []gcrv1.Descriptor
-				if attest.IsReferrer() {
-					referrers, usable = decodeVerifiedReferrers(payloads[attest.Referrer.Type], attest.Referrer.Type)
-				}
-				if !usable {
-					// there are verified payloads in the cache but they are unusable. fetch the image from the start
-					f.logger.V(4).Info("cache hit has no payload to restore, falling back to re-verification", "image", image, "attestation", attestation)
-				} else {
-					// store payloads in case a subsequent call to extractPayload is gonna
-					// happen in that admission request
-					if len(referrers) > 0 {
-						f.pendingReferrerRestores[pendingKey(image, attestation)] = referrers
-					} else if len(payloads) > 0 {
-						f.pendingIntotoRestores[pendingKey(image, attestation)] = payloads
-					}
-					f.logger.V(4).Info("image attestation verification cache hit", "image", image, "policy", f.policy.GetName())
-					f.verifications.Record(image, true)
-					return f.NativeToValue(len(attestors))
-				}
-			} else if negScopeOK {
-				if negFound, negCount, negDiags, err := f.ivCache.GetNegative(image, attestors, &attest, negScope); err != nil {
-					f.logger.Error(err, "error occurred during image verify negative cache get", "image", image)
-				} else if negFound {
-					f.logger.V(4).Info("image attestation verification negative cache hit", "image", image, "attestation", attestation, "policy", f.policy.GetName())
-					for _, d := range negDiags {
-						f.diagnostics.record(image, d.Attestor, attestation, errors.New(d.Err))
-					}
-					if len(attestors) > 0 {
-						f.verifications.Record(image, false)
-					}
-					return f.NativeToValue(negCount)
-				}
-			}
-		}
-		opts, nameOpts, err := registryconfig.RemoteOptions(ctx, image, f.nameOpts, f.transport, f.keychains...)
-		if err != nil {
-			return types.NewErr("failed to parse image reference: %v", err)
-		}
+	return f.verifyAttestationCall(args[0], args[1], args[2], "")
+}
 
-		img, err := f.imgCtx.Get(ctx, image, WithRequestContext(ctx, opts), nameOpts)
-		if err != nil {
-			return types.NewErr("failed to get imagedata: %v", err)
-		}
-
-		var negDiags []negDiag
-		var verifiedReferrers []gcrv1.Descriptor
-		for _, attestor := range attestors {
-			if attestor.IsCosign() {
-				f.logger.V(4).Info("verifying attestation signature", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "cosign")
-				if err := f.cosignVerifier.VerifyAttestationSignature(ctx, img, &attest, &attestor); err != nil {
-					f.diagnostics.record(image, attestor.Name, attestation, err)
-					negDiags = append(negDiags, negDiag{attestor: attestor.Name, err: err})
-					f.logger.V(6).Info("attestation signature verification failed", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "cosign", "error", err)
-				} else {
-					f.logger.V(4).Info("attestation signature verified", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "cosign")
-					count += 1
-				}
-			} else if attestor.IsNotary() {
-				if attest.Referrer == nil {
-					return types.NewErr("notary verifier only supports oci 1.1 referrers as attestations")
-				}
-				var certs, tsaCerts string
-				if attestor.Notary.Certs != nil {
-					certs = attestor.Notary.Certs.Value
-				}
-				if attestor.Notary.TSACerts != nil {
-					tsaCerts = attestor.Notary.TSACerts.Value
-				}
-				f.logger.V(4).Info("verifying attestation signature", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "notary")
-				if verified, err := f.notaryVerifier.VerifyAttestationSignature(ctx, img, attest.Referrer.Type, certs, tsaCerts); err != nil {
-					f.diagnostics.record(image, attestor.Name, attestation, err)
-					negDiags = append(negDiags, negDiag{attestor: attestor.Name, err: err})
-					f.logger.V(6).Info("attestation signature verification failed", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "notary", "error", err)
-				} else {
-					f.logger.V(4).Info("attestation signature verified", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", "notary")
-					verifiedReferrers = append(verifiedReferrers, verified...)
-					count += 1
-				}
-			}
-		}
-		f.logger.V(6).Info("verifyAttestationSignatures returning", "image", image, "attestation", attestation, "verifiedCount", count)
-		if f.ivCache != nil && len(attestors) > 0 {
-			if count == len(attestors) {
-				// extract verified payloads (attestations) from the verified image
-				// so we can put it in the ivCache
-				payloads := intotoPayloadsFromImage(img, attest)
-				if attest.IsReferrer() {
-					payloads = verifiedReferrersPayload(attest, verifiedReferrers)
-				}
-				if len(payloads) == 0 {
-					// we couldn't capture payloads. don't set anything in the cache. the next admission request
-					// will verify from scratch
-					f.logger.Error(nil, "skipping cache write: failed to capture attestation payload after successful verification", "image", image, "attestation", attestation)
-				} else if _, err := f.ivCache.Set(image, attestors, &attest, payloads); err != nil {
-					f.logger.Error(err, "error occurred during image verify cache set", "image", image)
-				}
-			} else if negScopeOK && !hasTransientDiag(negDiags) {
-				if _, err := f.ivCache.SetNegative(image, attestors, &attest, negScope, count, toNegativeDiags(negDiags)); err != nil {
-					f.logger.Error(err, "error occurred during image verify negative cache set", "image", image)
-				}
-			}
-		}
-		if len(attestors) > 0 {
-			f.verifications.Record(image, count == len(attestors))
-		}
-		return f.NativeToValue(count)
+func (f *IvFuncs) verify_image_attestations_string_string_stringarray_string(args ...ref.Val) ref.Val {
+	if len(args) != 4 {
+		return types.NewErr("function usage: <image> <attestation> <attestor list> <arch>")
 	}
+	arch, err := utils.ConvertToNative[string](args[3])
+	if err != nil {
+		return types.WrapErr(err)
+	}
+	return f.verifyAttestationCall(args[0], args[1], args[2], arch)
+}
+
+func (f *IvFuncs) verifyAttestationCall(imageVal, attestationVal, attestorsVal ref.Val, arch string) ref.Val {
+	ctx := f.requestContext()
+	image, err := utils.ConvertToNative[string](imageVal)
+	if err != nil {
+		return types.WrapErr(err)
+	}
+	attestation, err := utils.ConvertToNative[string](attestationVal)
+	if err != nil {
+		return types.WrapErr(err)
+	}
+	attestors, err := utils.ConvertToNative[[]v1beta1.Attestor](attestorsVal)
+	if err != nil {
+		return types.WrapErr(err)
+	}
+	attestors, scopeErrs := imagecredentials.ScopeAttestors(f.policy, attestors)
+	if len(scopeErrs) != 0 {
+		return types.WrapErr(scopeErrs.ToAggregate())
+	}
+	if match, err := matching.MatchImage(ctx, image, f.imgRules...); err != nil {
+		return types.WrapErr(err)
+	} else if !match {
+		f.logger.V(4).Info("skipping image, no matchImageReferences match", "image", image)
+		return f.NativeToValue(0)
+	}
+	// extractPayload() with an arch may verify that platform image later in the
+	// request, with the attestors the policy used here.
+	f.rememberAttestors(pendingKey(image, attestation), attestors)
+	done := f.traceCall("verifyAttestationSignatures", image, attestation, arch, attestors)
+	var count int
+	if arch == "" {
+		count, err = f.verifyAttestations(ctx, image, attestation, attestors, policyCall)
+	} else {
+		count, err = f.verifyForArch(ctx, image, arch, attestors, func(ref string, attestors []v1beta1.Attestor) (int, error) {
+			return f.verifyAttestations(ctx, ref, attestation, attestors, verifyMode{})
+		})
+	}
+	done(count, err)
+	if err != nil {
+		return types.NewErr("%s", err.Error())
+	}
+	return f.NativeToValue(count)
+}
+
+// verifyAttestations returns how many of attestors verify attestation on image.
+func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation string, attestors []v1beta1.Attestor, mode verifyMode) (int, error) {
+	f.logger.V(4).Info("verifyAttestationSignatures called", "image", image, "attestation", attestation, "attestorCount", len(attestors))
+	attest, ok := f.attestationList[attestation]
+	if !ok {
+		return 0, fmt.Errorf("attestation not found in policy: %s", attestation)
+	}
+	key := pendingKey(image, attestation)
+	if f.ivCache != nil {
+		if found, payloads, err := f.ivCache.Get(image, attestors, &attest); err != nil {
+			f.logger.Error(err, "error occurred during image verify cache get", "image", image)
+		} else if found {
+			if _, ok := payloads[platformImagePayloadKey]; ok {
+				f.markPlatformImagePayload(key)
+				delete(payloads, platformImagePayloadKey)
+			}
+			usable := len(payloads) > 0
+			var referrers []gcrv1.Descriptor
+			if attest.IsReferrer() {
+				referrers, usable = decodeVerifiedReferrers(payloads[attest.Referrer.Type], attest.Referrer.Type)
+			}
+			if !usable {
+				// there are verified payloads in the cache but they are unusable. fetch the image from the start
+				f.logger.V(4).Info("cache hit has no payload to restore, falling back to re-verification", "image", image, "attestation", attestation)
+			} else {
+				// store payloads in case a subsequent call to extractPayload is gonna
+				// happen in that admission request
+				if len(referrers) > 0 {
+					f.pendingReferrerRestores[key] = referrers
+				} else if len(payloads) > 0 {
+					f.pendingIntotoRestores[key] = payloads
+				}
+				f.logger.V(4).Info("image attestation verification cache hit", "image", image, "policy", f.policy.GetName())
+				f.traceStep(trace.VerificationStep{Path: trace.VerifyPathCache, Image: image, Result: trace.StepPass, Detail: "verified recently"})
+				if mode.record {
+					f.verifications.Record(image, true)
+				}
+				return len(attestors), nil
+			}
+		}
+	}
+	if found, n := f.cachedFailure(image, attestors, &attest, attestation, mode); found {
+		return n, nil
+	}
+	img, err := f.getImage(ctx, image)
+	if err != nil {
+		return 0, fmt.Errorf("failed to get imagedata: %v", err)
+	}
+
+	count := 0
+	var failures []negDiag
+	var verifiedReferrers []gcrv1.Descriptor
+	for _, attestor := range attestors {
+		if !attestor.IsCosign() && !attestor.IsNotary() {
+			continue
+		}
+		if attestor.IsNotary() && attest.Referrer == nil {
+			return 0, errors.New("notary verifier only supports oci 1.1 referrers as attestations")
+		}
+		f.logger.V(4).Info("verifying attestation signature", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", attestorType(attestor))
+		verified, err := f.verifyAttestation(ctx, img, &attest, attestor)
+		f.traceDigestStep(image, img, attestor.Name, err)
+		if err != nil && mode.indexFallback {
+			children, attempted, childErr := f.verifyIndexChildren(ctx, img, attestor.Name, func(ctx context.Context, child *imagedataloader.ImageData) error {
+				_, err := f.verifyAttestation(ctx, child, &attest, attestor)
+				return err
+			})
+			if attempted {
+				if childErr == nil {
+					f.logger.V(4).Info("attestation signature verified on every platform image of the index", "image", image, "attestation", attestation, "attestor", attestor.Name)
+					verified, err = exposeChildPayload(img, children[0], attest), nil
+					f.markPlatformImagePayload(key)
+				} else {
+					err = fmt.Errorf("%w; platform images: %w", err, childErr)
+				}
+			}
+		}
+		if err != nil {
+			failures = append(failures, negDiag{attestor: attestor.Name, err: err})
+			f.diagnostics.record(image, attestor.Name, attestation, err)
+			f.logger.V(6).Info("attestation signature verification failed", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", attestorType(attestor), "error", err)
+		} else {
+			f.logger.V(4).Info("attestation signature verified", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", attestorType(attestor))
+			verifiedReferrers = append(verifiedReferrers, verified...)
+			count += 1
+		}
+	}
+	f.logger.V(6).Info("verifyAttestationSignatures returning", "image", image, "attestation", attestation, "verifiedCount", count)
+	if f.ivCache != nil && len(attestors) > 0 && count == len(attestors) {
+		// extract verified payloads (attestations) from the verified image
+		// so we can put it in the ivCache
+		payloads := intotoPayloadsFromImage(img, attest)
+		if attest.IsReferrer() {
+			payloads = verifiedReferrersPayload(attest, verifiedReferrers)
+		}
+		if len(payloads) == 0 {
+			// we couldn't capture payloads. don't set anything in the cache. the next admission request
+			// will verify from scratch
+			f.logger.Error(nil, "skipping cache write: failed to capture attestation payload after successful verification", "image", image, "attestation", attestation)
+		} else {
+			if f.platformImagePayload[key] {
+				payloads[platformImagePayloadKey] = []byte{1}
+			}
+			if _, err := f.ivCache.Set(image, attestors, &attest, payloads); err != nil {
+				f.logger.Error(err, "error occurred during image verify cache set", "image", image)
+			}
+		}
+	}
+	if count < len(attestors) && ctx.Err() == nil && cacheableFailure(img, mode) {
+		f.cacheFailure(image, attestors, &attest, count, failures)
+	}
+	if mode.record && len(attestors) > 0 {
+		f.verifications.Record(image, count == len(attestors))
+	}
+	return count, nil
 }
 
 // intotoPayloadsFromImage reads verified intoto payloads from ImageData after a
@@ -491,50 +582,77 @@ func decodeVerifiedReferrers(data []byte, artifactType string) ([]gcrv1.Descript
 }
 
 func (f *IvFuncs) payload_string_string(image ref.Val, attestation ref.Val) ref.Val {
-	ctx := f.requestContext()
-	if image, err := utils.ConvertToNative[string](image); err != nil {
+	return f.payloadCall(image, attestation, "")
+}
+
+func (f *IvFuncs) payload_string_string_string(image ref.Val, attestation ref.Val, arch ref.Val) ref.Val {
+	a, err := utils.ConvertToNative[string](arch)
+	if err != nil {
 		return types.WrapErr(err)
-	} else if attestation, err := utils.ConvertToNative[string](attestation); err != nil {
-		return types.WrapErr(err)
-	} else {
-		attest, ok := f.attestationList[attestation]
-		if !ok {
-			return types.NewErr("attestation not found in policy: %s", attestation)
-		}
-		opts, nameOpts, err := registryconfig.RemoteOptions(ctx, image, f.nameOpts, f.transport, f.keychains...)
-		if err != nil {
-			return types.NewErr("failed to parse image reference: %v", err)
-		}
-
-		img, err := f.imgCtx.Get(ctx, image, WithRequestContext(ctx, opts), nameOpts)
-		if err != nil {
-			return types.NewErr("failed to get imagedata: %v", err)
-		}
-		key := pendingKey(image, attestation)
-
-		// Complete a deferred restore from a same-request cache hit: only
-		// now, since extractPayload() was actually called, apply the cached
-		// payload to this fresh ImageData.
-		if payloads, ok := f.pendingIntotoRestores[key]; ok {
-			for predicateType, data := range payloads {
-				img.AddVerifiedIntotoPayloads(predicateType, data)
-			}
-			delete(f.pendingIntotoRestores, key)
-		}
-		if referrers, ok := f.pendingReferrerRestores[key]; ok {
-			for _, desc := range referrers {
-				img.AddVerifiedReferrer(desc)
-			}
-			delete(f.pendingReferrerRestores, key)
-		}
-
-		payload, err := img.GetPayload(attest)
-		if err != nil {
-			return types.NewErr("failed to get payload: %v", err)
-		}
-
-		return f.NativeToValue(payload)
 	}
+	return f.payloadCall(image, attestation, a)
+}
+
+func (f *IvFuncs) payloadCall(imageVal, attestationVal ref.Val, arch string) ref.Val {
+	ctx := f.requestContext()
+	image, err := utils.ConvertToNative[string](imageVal)
+	if err != nil {
+		return types.WrapErr(err)
+	}
+	attestation, err := utils.ConvertToNative[string](attestationVal)
+	if err != nil {
+		return types.WrapErr(err)
+	}
+	done := f.traceCall("extractPayload", image, attestation, arch, nil)
+	var payload any
+	if arch == "" {
+		payload, err = f.payload(ctx, image, attestation)
+	} else {
+		payload, err = f.payloadForArch(ctx, image, attestation, arch)
+	}
+	done(0, err)
+	if err != nil {
+		return types.NewErr("%s", err.Error())
+	}
+	return f.NativeToValue(payload)
+}
+
+// payload returns the payload of attestation verified on image in this request.
+func (f *IvFuncs) payload(ctx context.Context, image, attestation string) (any, error) {
+	attest, ok := f.attestationList[attestation]
+	if !ok {
+		return nil, fmt.Errorf("attestation not found in policy: %s", attestation)
+	}
+	img, err := f.getImage(ctx, image)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get imagedata: %v", err)
+	}
+	key := pendingKey(image, attestation)
+
+	// Complete a deferred restore from a same-request cache hit: only
+	// now, since extractPayload() was actually called, apply the cached
+	// payload to this fresh ImageData.
+	if payloads, ok := f.pendingIntotoRestores[key]; ok {
+		for predicateType, data := range payloads {
+			img.AddVerifiedIntotoPayloads(predicateType, data)
+		}
+		delete(f.pendingIntotoRestores, key)
+	}
+	if referrers, ok := f.pendingReferrerRestores[key]; ok {
+		for _, desc := range referrers {
+			img.AddVerifiedReferrer(desc)
+		}
+		delete(f.pendingReferrerRestores, key)
+	}
+
+	payload, err := img.GetPayload(attest)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get payload: %v", err)
+	}
+	if f.platformImagePayload[key] {
+		f.traceStep(trace.VerificationStep{Path: trace.VerifyPathPayload, Detail: "verified on the platform images; this is the first platform's payload, pass an arch to choose one"})
+	}
+	return payload, nil
 }
 
 func (f *IvFuncs) get_image_data_string(image ref.Val) ref.Val {
@@ -542,12 +660,7 @@ func (f *IvFuncs) get_image_data_string(image ref.Val) ref.Val {
 	if image, err := utils.ConvertToNative[string](image); err != nil {
 		return types.WrapErr(err)
 	} else {
-		opts, nameOpts, err := registryconfig.RemoteOptions(ctx, image, f.nameOpts, f.transport, f.keychains...)
-		if err != nil {
-			return types.NewErr("failed to parse image reference: %v", err)
-		}
-
-		img, err := f.imgCtx.Get(ctx, image, WithRequestContext(ctx, opts), nameOpts)
+		img, err := f.getImage(ctx, image)
 		if err != nil {
 			return types.NewErr("failed to get imagedata: %v", err)
 		}
@@ -559,4 +672,156 @@ func (f *IvFuncs) get_image_data_string(image ref.Val) ref.Val {
 		}
 		return f.NativeToValue(data)
 	}
+}
+
+// traceDigestStep records the check of image by its own digest: an index or a single image.
+func (f *IvFuncs) traceDigestStep(image string, img *imagedataloader.ImageData, attestor string, err error) {
+	if !f.tracing() {
+		return
+	}
+	path := trace.VerifyPathImage
+	if img.ImageIndex != nil {
+		path = trace.VerifyPathIndex
+	}
+	result, detail := stepResult(err)
+	f.traceStep(trace.VerificationStep{Path: path, Image: image, Attestor: attestor, Result: result, Detail: detail})
+}
+
+func attestorType(attestor v1beta1.Attestor) string {
+	if attestor.IsCosign() {
+		return "cosign"
+	}
+	return "notary"
+}
+
+// verifySignature verifies the image signature of img with a cosign or notary attestor.
+func (f *IvFuncs) verifySignature(ctx context.Context, img *imagedataloader.ImageData, attestor v1beta1.Attestor) error {
+	if attestor.IsCosign() {
+		return f.cosignVerifier.VerifyImageSignature(ctx, img, &attestor)
+	}
+	if attestor.IsNotary() {
+		var certs, tsaCerts string
+		if attestor.Notary.Certs != nil {
+			certs = attestor.Notary.Certs.Value
+		}
+		if attestor.Notary.TSACerts != nil {
+			tsaCerts = attestor.Notary.TSACerts.Value
+		}
+		return f.notaryVerifier.VerifyImageSignature(ctx, img, certs, tsaCerts)
+	}
+	return errors.New("unsupported attestor")
+}
+
+// verifyAttestation verifies attest on img with a cosign or notary attestor.
+// For notary it returns the referrers it verified.
+func (f *IvFuncs) verifyAttestation(ctx context.Context, img *imagedataloader.ImageData, attest *v1beta1.Attestation, attestor v1beta1.Attestor) ([]gcrv1.Descriptor, error) {
+	if attestor.IsCosign() {
+		return nil, f.cosignVerifier.VerifyAttestationSignature(ctx, img, attest, &attestor)
+	}
+	if attestor.IsNotary() {
+		var certs, tsaCerts string
+		if attestor.Notary.Certs != nil {
+			certs = attestor.Notary.Certs.Value
+		}
+		if attestor.Notary.TSACerts != nil {
+			tsaCerts = attestor.Notary.TSACerts.Value
+		}
+		return f.notaryVerifier.VerifyAttestationSignature(ctx, img, attest.Referrer.Type, certs, tsaCerts)
+	}
+	return nil, errors.New("unsupported attestor")
+}
+
+// exposeChildPayload records the payload verified on a platform image on the
+// index's ImageData, so extractPayload() and the verification cache see it for
+// the image the policy named. The caller passes the first platform image in
+// index order, so the choice is deterministic. Platform images share a
+// repository, so a referrer verified on one is fetchable through the index.
+// It returns the referrers it recorded.
+func exposeChildPayload(index, child *imagedataloader.ImageData, attest v1beta1.Attestation) []gcrv1.Descriptor {
+	if attest.IsReferrer() {
+		referrers := child.VerifiedReferrers(attest.Referrer.Type)
+		for _, desc := range referrers {
+			index.AddVerifiedReferrer(desc)
+		}
+		return referrers
+	}
+	for predicateType, data := range intotoPayloadsFromImage(child, attest) {
+		index.AddVerifiedIntotoPayloads(predicateType, data)
+	}
+	return nil
+}
+
+// rememberAttestors and markPlatformImagePayload tolerate an IvFuncs built
+// without NewRuntimeForPolicy, as some tests do.
+func (f *IvFuncs) rememberAttestors(key string, attestors []v1beta1.Attestor) {
+	if f.verifiedAttestors == nil {
+		f.verifiedAttestors = map[string][]v1beta1.Attestor{}
+	}
+	f.verifiedAttestors[key] = attestors
+}
+
+func (f *IvFuncs) markPlatformImagePayload(key string) {
+	if f.platformImagePayload == nil {
+		f.platformImagePayload = map[string]bool{}
+	}
+	f.platformImagePayload[key] = true
+}
+
+// cachedFailure reports whether the negative cache holds a recent failed
+// verification of image (see --imageVerifyNegativeCacheTTL), and how many
+// attestors verified then. On a hit it restores the recorded failures as
+// diagnostics, so a denial still says why, and records the result like a fresh
+// verification would.
+func (f *IvFuncs) cachedFailure(image string, attestors []v1beta1.Attestor, attest *v1beta1.Attestation, attestation string, mode verifyMode) (bool, int) {
+	if f.ivCache == nil || len(attestors) == 0 {
+		return false, 0
+	}
+	scope, ok := negativeCacheScope(f.creds, f.policy)
+	if !ok {
+		return false, 0
+	}
+	found, count, diags, err := f.ivCache.GetNegative(image, attestors, attest, scope)
+	if err != nil {
+		f.logger.Error(err, "error occurred during image verify negative cache get", "image", image)
+		return false, 0
+	}
+	if !found {
+		return false, 0
+	}
+	f.logger.V(4).Info("image verification negative cache hit", "image", image, "attestation", attestation, "policy", f.policy.GetName())
+	reasons := make([]string, 0, len(diags))
+	for _, d := range diags {
+		f.diagnostics.record(image, d.Attestor, attestation, errors.New(d.Err))
+		reasons = append(reasons, fmt.Sprintf("attestor %q: %s", d.Attestor, d.Err))
+	}
+	f.traceStep(trace.VerificationStep{Path: trace.VerifyPathFailureCache, Image: image, Result: trace.StepFail, Detail: strings.Join(reasons, "; ")})
+	if mode.record {
+		f.verifications.Record(image, false)
+	}
+	return true, count
+}
+
+// cacheFailure records in the negative cache that only count of attestors
+// verified image, with the failures of the others. A failure that may not
+// recur, such as a timeout or a registry error, is not cached.
+func (f *IvFuncs) cacheFailure(image string, attestors []v1beta1.Attestor, attest *v1beta1.Attestation, count int, failures []negDiag) {
+	if f.ivCache == nil || len(attestors) == 0 || hasTransientDiag(failures) {
+		return
+	}
+	scope, ok := negativeCacheScope(f.creds, f.policy)
+	if !ok {
+		return
+	}
+	if _, err := f.ivCache.SetNegative(image, attestors, attest, scope, count, toNegativeDiags(failures)); err != nil {
+		f.logger.Error(err, "error occurred during image verify negative cache set", "image", image)
+	}
+}
+
+// cacheableFailure reports whether a failure is the result of a full
+// verification of img, so it can be cached. A check of an index digest without
+// the platform-image fallback, as an arch call makes first, is not: caching it
+// under the same key would make a later call without arch deny the image without
+// checking its platform images.
+func cacheableFailure(img *imagedataloader.ImageData, mode verifyMode) bool {
+	return mode.indexFallback || img == nil || img.ImageIndex == nil
 }

@@ -355,6 +355,7 @@ func (r redaction) decision(d *Decision) *Decision {
 			shown.Mutations[i] = m
 		}
 	}
+	shown.Verifications = r.verifications(d.Verifications)
 	if d.Generations != nil {
 		shown.Generations = make([]GenerationTrace, len(d.Generations))
 		for i, g := range d.Generations {
@@ -364,6 +365,42 @@ func (r redaction) decision(d *Decision) *Decision {
 		}
 	}
 	return &shown
+}
+
+// verifications returns traces with the values a verification call got from the resource hidden
+// when anything in the decision may read a Secret. A trace doesn't record which expression made
+// the call, so it can't be narrowed further. The image, arch, error, and the step images and
+// details can all quote such a value. The function, the policy's attestation and attestor
+// names, the paths, platforms, and results are kept, so the trace still shows how each call was
+// decided.
+func (r redaction) verifications(traces []VerificationTrace) []VerificationTrace {
+	if traces == nil || !r.any {
+		return traces
+	}
+	shown := make([]VerificationTrace, len(traces))
+	for i, v := range traces {
+		v.Image = redactNonEmpty(v.Image)
+		v.Arch = redactNonEmpty(v.Arch)
+		v.Error = redactNonEmpty(v.Error)
+		if v.Steps != nil {
+			steps := make([]VerificationStep, len(v.Steps))
+			for j, s := range v.Steps {
+				s.Image = redactNonEmpty(s.Image)
+				s.Detail = redactNonEmpty(s.Detail)
+				steps[j] = s
+			}
+			v.Steps = steps
+		}
+		shown[i] = v
+	}
+	return shown
+}
+
+func redactNonEmpty(s string) string {
+	if s == "" {
+		return s
+	}
+	return redacted
 }
 
 func (r redaction) named(traces []NamedExpressionTrace) []NamedExpressionTrace {

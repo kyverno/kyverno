@@ -18,13 +18,49 @@ import "sync"
 // monotonic so a later no-op check can't clear an earlier genuine verification.
 // Both success and failure are recorded, to tell "never checked" apart from
 // "checked and failed".
+//
+// A check with an arch argument covers only some platform images of an index,
+// so its passes are kept per platform image digest. Once checks pass for every
+// platform image of the index, the image counts as verified.
 type ImageVerificationResults struct {
-	mu       sync.RWMutex
-	verified map[string]bool
+	mu        sync.RWMutex
+	verified  map[string]bool
+	platforms map[string]*platformResults
+}
+
+// platformResults tracks which platform images of one index passed.
+type platformResults struct {
+	all    []string
+	passed map[string]bool
 }
 
 func NewImageVerificationResults() *ImageVerificationResults {
 	return &ImageVerificationResults{verified: make(map[string]bool)}
+}
+
+// RecordPlatforms notes that every platform image in passed verified for image,
+// an index whose platform images are all. Callers must only report platform
+// images whose cryptographic checks genuinely passed for every attestor.
+func (r *ImageVerificationResults) RecordPlatforms(image string, all, passed []string) {
+	if r == nil || len(all) == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.platforms == nil {
+		r.platforms = make(map[string]*platformResults)
+	}
+	p := r.platforms[image]
+	if p == nil {
+		p = &platformResults{passed: make(map[string]bool)}
+		r.platforms[image] = p
+	}
+	// The platform images of a tag can change between lookups. Keep the latest
+	// list, so a pass on a platform image the index no longer has doesn't count.
+	p.all = all
+	for _, digest := range passed {
+		p.passed[digest] = true
+	}
 }
 
 // Record notes the outcome of a verification attempt for image. Callers must only
@@ -53,5 +89,41 @@ func (r *ImageVerificationResults) Status(image string) (verified bool, attempte
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	v, ok := r.verified[image]
+	if v {
+		return true, true
+	}
+	if p := r.platforms[image]; p != nil {
+		for _, digest := range p.all {
+			if !p.passed[digest] {
+				return false, true
+			}
+		}
+		return true, true
+	}
 	return v, ok
+}
+
+// UnverifiedPlatforms returns the digests of image's platform images that no
+// check with an arch argument verified, when such checks verified only some of
+// them. It returns nothing otherwise.
+func (r *ImageVerificationResults) UnverifiedPlatforms(image string) []string {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	p := r.platforms[image]
+	if p == nil {
+		return nil
+	}
+	var missing []string
+	for _, digest := range p.all {
+		if !p.passed[digest] {
+			missing = append(missing, digest)
+		}
+	}
+	if len(missing) == len(p.all) {
+		return nil
+	}
+	return missing
 }

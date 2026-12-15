@@ -275,8 +275,14 @@ type Decision struct {
 	// any after a failure as VerdictNotRun. Verdict still carries the deciding one in full.
 	Validations []ValidationTrace `json:"validations,omitempty"`
 	// Images is what an ImageValidatingPolicy found to check; nil for every other policy kind.
-	Images  *ImagesTrace `json:"images,omitempty"`
-	Verdict VerdictTrace `json:"verdict"`
+	Images *ImagesTrace `json:"images,omitempty"`
+	// Verifications lists the image verification calls an ImageValidatingPolicy made, and the
+	// path each one took: the cache, the index or image digest, the platform images of an
+	// index, or the platforms matching an arch argument. Empty for other policy kinds.
+	Verifications []VerificationTrace `json:"verifications,omitempty"`
+	// VerificationsOmitted counts the calls left out of Verifications to bound its size.
+	VerificationsOmitted int          `json:"verificationsOmitted,omitempty"`
+	Verdict              VerdictTrace `json:"verdict"`
 	// Mutations holds one entry per mutation expression that actually ran, in order. Unlike
 	// Verdict (vpol's single deciding validation), a MutatingPolicy has no one expression that
 	// "decides" the outcome -- every mutation that runs contributes to the result, so this is a
