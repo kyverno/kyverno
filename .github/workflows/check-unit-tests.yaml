@@ -38,6 +38,8 @@ jobs:
         scripts/e2e/settings_test.sh
     - name: GitHub App token key tests
       run: .github/actions/workflow/app-token/normalize-key_test.sh
+    - name: Certificate SPKI parser tests
+      run: python3 -B scripts/check_cert_spki_test.py
     - name: Record initial disk headroom
       run: |
         echo '### Disk before Go setup' >> "$GITHUB_STEP_SUMMARY"
