@@ -82,8 +82,11 @@ var admissionRequestFields = []string{
 // Only the variables expr mentions are bound: an environment such as a JSON mode policy's declares
 // object but not oldObject or request, and a binding of an undeclared variable does not compile.
 func podView(expr, specPath string) string {
+	// An empty side stays as it is, null or the empty map an MutatingPolicy request holds for a missing
+	// object, and the fields are read optionally, so that a view never fails where a direct read of
+	// the same object would not.
 	view := func(source string) string {
-		return fmt.Sprintf("cel.bind(o, %[1]s, o == null ? dyn(null) : dyn({'apiVersion': o.apiVersion, 'kind': o.kind, 'metadata': o.metadata, 'spec': o.%[2]s}))", source, specPath)
+		return fmt.Sprintf("cel.bind(o, %[1]s, o == null ? dyn(null) : (size(o) == 0 ? dyn(o) : dyn({?'apiVersion': o.?apiVersion.optMap(v, dyn(v)), ?'kind': o.?kind.optMap(v, dyn(v)), ?'metadata': o.?metadata.optMap(v, dyn(v)), ?'spec': o.?%[2]s.optMap(v, dyn(v))})))", source, specPath)
 	}
 	var fields strings.Builder
 	for _, f := range admissionRequestFields {
