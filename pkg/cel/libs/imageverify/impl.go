@@ -273,8 +273,12 @@ func (f *IvFuncs) verifyImageSignatureCall(imageVal ref.Val, attestorsVal ref.Va
 // verifySignatures returns how many of attestors verify the image signature of image.
 func (f *IvFuncs) verifySignatures(ctx context.Context, image string, attestors []v1beta1.Attestor, mode verifyMode) (int, error) {
 	f.logger.V(4).Info("verifyImageSignatures called", "image", image, "attestorCount", len(attestors))
+	cacheKey, img, err := f.cacheRef(ctx, image)
+	if err != nil {
+		return 0, err
+	}
 	if f.ivCache != nil {
-		if found, _, err := f.ivCache.Get(image, attestors, nil); err != nil {
+		if found, _, err := f.ivCache.Get(cacheKey, attestors, nil); err != nil {
 			f.logger.Error(err, "error occurred during image verify cache get", "image", image)
 		} else if found {
 			f.logger.V(4).Info("image signature verification cache hit", "image", image, "policy", f.policy.GetName())
@@ -285,15 +289,16 @@ func (f *IvFuncs) verifySignatures(ctx context.Context, image string, attestors 
 			return len(attestors), nil
 		}
 	}
-	if found, n := f.cachedFailure(image, attestors, nil, "", mode); found {
+	if found, n := f.cachedFailure(cacheKey, image, attestors, nil, "", mode); found {
 		return n, nil
 	}
 
 	// Fetch image data once before the loop: the image reference and
 	// credentials are the same for every attestor.
-	img, err := f.getImage(ctx, image)
-	if err != nil {
-		return 0, fmt.Errorf("failed to get imagedata: %v", err)
+	if img == nil {
+		if img, err = f.getImage(ctx, image); err != nil {
+			return 0, fmt.Errorf("failed to get imagedata: %v", err)
+		}
 	}
 
 	count := 0
@@ -329,12 +334,12 @@ func (f *IvFuncs) verifySignatures(ctx context.Context, image string, attestors 
 	}
 	f.logger.V(6).Info("verifyImageSignatures returning", "image", image, "verifiedCount", count)
 	if f.ivCache != nil && len(attestors) > 0 && count == len(attestors) {
-		if _, err := f.ivCache.Set(image, attestors, nil, nil); err != nil {
+		if _, err := f.ivCache.Set(cacheKey, attestors, nil, nil); err != nil {
 			f.logger.Error(err, "error occurred during image verify cache set", "image", image)
 		}
 	}
 	if count < len(attestors) && ctx.Err() == nil && cacheableFailure(img, mode) {
-		f.cacheFailure(image, attestors, nil, count, failures)
+		f.cacheFailure(cacheKey, attestors, nil, count, failures)
 	}
 	if mode.record && len(attestors) > 0 {
 		f.verifications.Record(image, count == len(attestors))
@@ -411,8 +416,12 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 		return 0, fmt.Errorf("attestation not found in policy: %s", attestation)
 	}
 	key := pendingKey(image, attestation)
+	cacheKey, img, err := f.cacheRef(ctx, image)
+	if err != nil {
+		return 0, err
+	}
 	if f.ivCache != nil {
-		if found, payloads, err := f.ivCache.Get(image, attestors, &attest); err != nil {
+		if found, payloads, err := f.ivCache.Get(cacheKey, attestors, &attest); err != nil {
 			f.logger.Error(err, "error occurred during image verify cache get", "image", image)
 		} else if found {
 			if _, ok := payloads[platformImagePayloadKey]; ok {
@@ -444,12 +453,13 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 			}
 		}
 	}
-	if found, n := f.cachedFailure(image, attestors, &attest, attestation, mode); found {
+	if found, n := f.cachedFailure(cacheKey, image, attestors, &attest, attestation, mode); found {
 		return n, nil
 	}
-	img, err := f.getImage(ctx, image)
-	if err != nil {
-		return 0, fmt.Errorf("failed to get imagedata: %v", err)
+	if img == nil {
+		if img, err = f.getImage(ctx, image); err != nil {
+			return 0, fmt.Errorf("failed to get imagedata: %v", err)
+		}
 	}
 
 	count := 0
@@ -506,13 +516,13 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 			if f.platformImagePayload[key] {
 				payloads[platformImagePayloadKey] = []byte{1}
 			}
-			if _, err := f.ivCache.Set(image, attestors, &attest, payloads); err != nil {
+			if _, err := f.ivCache.Set(cacheKey, attestors, &attest, payloads); err != nil {
 				f.logger.Error(err, "error occurred during image verify cache set", "image", image)
 			}
 		}
 	}
 	if count < len(attestors) && ctx.Err() == nil && cacheableFailure(img, mode) {
-		f.cacheFailure(image, attestors, &attest, count, failures)
+		f.cacheFailure(cacheKey, attestors, &attest, count, failures)
 	}
 	if mode.record && len(attestors) > 0 {
 		f.verifications.Record(image, count == len(attestors))
@@ -767,12 +777,34 @@ func (f *IvFuncs) markPlatformImagePayload(key string) {
 	f.platformImagePayload[key] = true
 }
 
+// cacheRef returns the reference the verification cache keys image by. The
+// cache keeps only digest references, since a tag can move. So for a tag it
+// resolves the tag to the digest it points to now, and returns the ImageData it
+// fetched to do so, for the verification to reuse. It returns image and no
+// ImageData when there is no cache or image is already a digest reference.
+func (f *IvFuncs) cacheRef(ctx context.Context, image string) (string, *imagedataloader.ImageData, error) {
+	if f.ivCache == nil {
+		return image, nil, nil
+	}
+	if _, err := name.NewDigest(image, f.nameOpts...); err == nil {
+		return image, nil, nil
+	}
+	img, err := f.getImage(ctx, image)
+	if err != nil {
+		return "", nil, fmt.Errorf("failed to get imagedata: %v", err)
+	}
+	if img.ResolvedImage == "" {
+		return image, img, nil
+	}
+	return img.ResolvedImage, img, nil
+}
+
 // cachedFailure reports whether the negative cache holds a recent failed
-// verification of image (see --imageVerifyNegativeCacheTTL), and how many
-// attestors verified then. On a hit it restores the recorded failures as
+// verification of image under cacheKey (see --imageVerifyNegativeCacheTTL), and
+// how many attestors verified then. On a hit it restores the recorded failures as
 // diagnostics, so a denial still says why, and records the result like a fresh
 // verification would.
-func (f *IvFuncs) cachedFailure(image string, attestors []v1beta1.Attestor, attest *v1beta1.Attestation, attestation string, mode verifyMode) (bool, int) {
+func (f *IvFuncs) cachedFailure(cacheKey, image string, attestors []v1beta1.Attestor, attest *v1beta1.Attestation, attestation string, mode verifyMode) (bool, int) {
 	if f.ivCache == nil || len(attestors) == 0 {
 		return false, 0
 	}
@@ -780,7 +812,7 @@ func (f *IvFuncs) cachedFailure(image string, attestors []v1beta1.Attestor, atte
 	if !ok {
 		return false, 0
 	}
-	found, count, diags, err := f.ivCache.GetNegative(image, attestors, attest, scope)
+	found, count, diags, err := f.ivCache.GetNegative(cacheKey, attestors, attest, scope)
 	if err != nil {
 		f.logger.Error(err, "error occurred during image verify negative cache get", "image", image)
 		return false, 0
@@ -794,7 +826,7 @@ func (f *IvFuncs) cachedFailure(image string, attestors []v1beta1.Attestor, atte
 		f.diagnostics.record(image, d.Attestor, attestation, errors.New(d.Err))
 		reasons = append(reasons, fmt.Sprintf("attestor %q: %s", d.Attestor, d.Err))
 	}
-	f.traceStep(trace.VerificationStep{Path: trace.VerifyPathFailureCache, Image: image, Result: trace.StepFail, Detail: strings.Join(reasons, "; ")})
+	f.traceStep(trace.VerificationStep{Path: trace.VerifyPathFailureCache, Image: cacheKey, Result: trace.StepFail, Detail: strings.Join(reasons, "; ")})
 	if mode.record {
 		f.verifications.Record(image, false)
 	}

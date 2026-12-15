@@ -12,6 +12,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/random"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	imageverifycache "github.com/kyverno/kyverno/pkg/image/verification/cache"
 	"github.com/kyverno/kyverno/pkg/toggle"
 	"github.com/kyverno/sdk/extensions/imagedataloader"
@@ -196,4 +197,25 @@ func Test_index_with_too_many_platform_images_fails(t *testing.T) {
 	f := it.runtime(t, true)
 	assert.Equal(t, int64(0), it.verifySignatures(f))
 	assert.Contains(t, strings.Join(f.diagnostics.entries, "\n"), fmt.Sprintf("more than the %d Kyverno verifies", maxPlatformImages))
+}
+
+// A tag is cached under the digest it resolves to, so a later Pod with the same
+// tag skips verifying the platform images again.
+func Test_tag_result_is_cached_by_digest(t *testing.T) {
+	t.Parallel()
+	it := newIndexTest(t, false)
+	for _, child := range it.children {
+		it.attach(t, child, `{"signed":true}`)
+	}
+	cache, err := imageverifycache.New(imageverifycache.WithMaxSize(0), imageverifycache.WithTTLDuration(time.Hour))
+	require.NoError(t, err)
+
+	require.Equal(t, int64(1), it.verifyAttestations(it.runtimeWithCache(t, cache)))
+	calls := it.notary.calls
+	require.Equal(t, int64(1), it.verifyAttestations(it.runtimeWithCache(t, cache)))
+	assert.Equal(t, calls, it.notary.calls, "the second call is a cache hit")
+
+	found, _, err := cache.Get(it.repo.Digest(it.index.String()).String(), it.attestors, &v1beta1.Attestation{Name: "sbom", Referrer: &v1beta1.Referrer{Type: sbomType}})
+	require.NoError(t, err)
+	assert.True(t, found, "the entry is keyed by the index digest")
 }
