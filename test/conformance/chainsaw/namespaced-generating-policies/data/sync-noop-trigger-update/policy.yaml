@@ -12,7 +12,10 @@ spec:
     - apiGroups:   [""]
       apiVersions: ["v1"]
       operations:  ["CREATE"]
-      resources:   ["namespaces"]
+      resources:   ["configmaps"]
+  matchConditions:
+  - name: only-trigger
+    expression: "object.metadata.name == 'noop-trigger'"
   variables:
     - name: configmap
       expression: >-

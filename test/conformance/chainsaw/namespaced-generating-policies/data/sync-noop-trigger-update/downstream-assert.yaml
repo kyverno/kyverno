@@ -4,4 +4,4 @@ metadata:
   name: noop-downstream-ns
   namespace: noop-sync-policy-ns
 data:
-  owner: noop-sync-trigger-ns
+  owner: noop-trigger

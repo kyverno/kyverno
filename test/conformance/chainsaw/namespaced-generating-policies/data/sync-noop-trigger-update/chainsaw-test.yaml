@@ -35,7 +35,7 @@ spec:
   - name: create the trigger
     try:
     - apply:
-        file: trigger-namespace.yaml
+        file: trigger.yaml
   - name: check that the configmap is generated
     try:
     - assert:
@@ -47,9 +47,9 @@ spec:
         content: |
           set -e
           ns=noop-sync-policy-ns
-          trigger=noop-sync-trigger-ns
+          trigger=noop-trigger
           uid1=$(kubectl get configmap noop-downstream-ns -n "$ns" -o jsonpath='{.metadata.uid}')
-          kubectl patch namespace "$trigger" --type merge -p '{}'
+          kubectl patch configmap "$trigger" -n "$ns" --type merge -p '{}'
           sleep 10
           uid2=$(kubectl get configmap noop-downstream-ns -n "$ns" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
           if [ -z "$uid2" ]; then
