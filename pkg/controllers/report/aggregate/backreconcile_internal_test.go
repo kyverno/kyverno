@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/go-logr/logr"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
@@ -26,7 +29,58 @@ import (
 	metafake "k8s.io/client-go/metadata/fake"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/workqueue"
 )
+
+func TestBackReconcileRecoversAfterRetryExhaustion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		report := &v1alpha2.PolicyReport{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "default",
+				Name:      "stale",
+				Labels:    map[string]string{kyverno.LabelAppManagedBy: kyverno.ValueKyvernoApp},
+			},
+			Results: []v1alpha2.PolicyReportResult{
+				{Source: reportutils.SourceValidatingPolicy, Policy: "deleted-policy"},
+			},
+		}
+		client := versionedfake.NewSimpleClientset(report)
+		var gets atomic.Int32
+		client.PrependReactor("get", "policyreports", func(k8stesting.Action) (bool, runtime.Object, error) {
+			if gets.Add(1) <= maxRetries+1 {
+				return true, nil, apierrors.NewServiceUnavailable("API unavailable")
+			}
+			return false, nil, nil
+		})
+		scheme := metafake.NewTestScheme()
+		metav1.AddMetaToScheme(scheme)
+		c := &controller{
+			client:      client,
+			ephrIndexer: newEphemeralReportIndexer(t),
+			metaClient:  metafake.NewSimpleMetadataClient(scheme),
+			frontQueue:  workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[any]()),
+			backQueue:   workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[any]()),
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go c.Run(ctx, 1)
+		const key = "default/stale"
+		c.backQueue.Add(key)
+
+		// Let the initial attempt and all rate-limited retries fail.
+		time.Sleep(backRetryDelay)
+		synctest.Wait()
+		require.Equal(t, maxRetries+1, int(gets.Load()))
+		require.Zero(t, c.backQueue.NumRequeues(key))
+
+		// No new events arrive. The delayed retry should remove the stale report.
+		time.Sleep(backRetryDelay)
+		synctest.Wait()
+		require.Equal(t, maxRetries+2, int(gets.Load()))
+		_, err := client.Tracker().Get(v1alpha2.SchemeGroupVersion.WithResource("policyreports"), "default", "stale")
+		require.True(t, apierrors.IsNotFound(err), "expected stale report to be deleted, got %v", err)
+	})
+}
 
 // TestBackReconcile_NoEphemeralReports_NoWrite proves decision C1: when a
 // permanent report already matches what merging its own (ephemeral-report-free)

@@ -50,6 +50,7 @@ const (
 	Workers        = 10
 	ControllerName = "aggregate-report-controller"
 	maxRetries     = 10
+	backRetryDelay = time.Minute
 	enqueueDelay   = 10 * time.Second
 	deletionGrace  = time.Minute * 2
 )
@@ -466,7 +467,8 @@ func (c *controller) legacyPoliciesPresent(ctx context.Context) (bool, error) {
 
 func cachedPolicyExists[T any](lister interface {
 	List(labels.Selector) ([]*T, error)
-}) bool {
+},
+) bool {
 	if lister == nil {
 		return false
 	}
@@ -543,7 +545,7 @@ func (c *controller) Run(ctx context.Context, workers int) {
 		controllerutils.Run(ctx, logger, ControllerName, time.Second, c.frontQueue, workers, maxRetries, c.frontReconcile)
 	})
 	group.StartWithContext(ctx, func(ctx context.Context) {
-		controllerutils.Run(ctx, logger, ControllerName, time.Second, c.backQueue, workers, maxRetries, c.backReconcile)
+		controllerutils.Run(ctx, logger, ControllerName, time.Second, c.backQueue, workers, maxRetries, c.backReconcileWithRecovery)
 	})
 	group.Wait()
 }
@@ -881,6 +883,16 @@ func (c *controller) frontReconcile(ctx context.Context, logger logr.Logger, _, 
 	// else try again later
 	c.frontQueue.AddAfter(controllerutils.MetaObjectToName(reportMeta), enqueueDelay)
 	return nil
+}
+
+// Once the worker exhausts its retries, it forgets the key. Schedule another
+// attempt for this report alone since policy resyncs no longer requeue it.
+func (c *controller) backReconcileWithRecovery(ctx context.Context, logger logr.Logger, key, namespace, name string) error {
+	err := c.backReconcile(ctx, logger, key, namespace, name)
+	if err != nil && !apierrors.IsNotFound(err) && ctx.Err() == nil && c.backQueue.NumRequeues(key) >= maxRetries {
+		c.backQueue.AddAfter(key, backRetryDelay)
+	}
+	return err
 }
 
 func (c *controller) backReconcile(ctx context.Context, logger logr.Logger, _, namespace, name string) (err error) {
