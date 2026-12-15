@@ -123,6 +123,24 @@ func TestCreateFakeClientFromResources_ClusterScopedResource(t *testing.T) {
 	assert.Equal(t, "my-role", role.GetName())
 }
 
+func TestCreateFakeClientFromResources_DuplicateObjectAcrossInputs(t *testing.T) {
+	// the same object can arrive as both a resource and a target resource, for example a
+	// mutate-existing policy whose trigger is also its target
+	cm := makeUnstructured("v1", "ConfigMap", "default", "cm1")
+
+	client, err := createFakeClientFromResources(
+		[]*unstructured.Unstructured{cm},
+		[]*unstructured.Unstructured{cm},
+		nil,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, client)
+
+	obj, err := client.GetResource(context.Background(), "v1", "ConfigMap", "default", "cm1")
+	require.NoError(t, err)
+	assert.Equal(t, "cm1", obj.GetName())
+}
+
 func TestCreateFakeClientFromResources_DeduplicatesGVRRegistration(t *testing.T) {
 	// Multiple resources of the same kind must not cause duplicate GVR registration
 	// (which would panic in the fake dynamic client).

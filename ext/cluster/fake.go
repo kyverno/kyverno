@@ -62,6 +62,7 @@ func (c fakeCluster) OpenAPIClient(version string) (openapi.Client, error) {
 }
 
 func (c fakeCluster) DClient(objects []runtime.Object) (dclient.Interface, error) {
+	objects = dclient.RemoveDuplicateObjects(objects)
 	s := runtime.NewScheme()
 	gvr := make(map[schema.GroupVersionResource]string)
 	list := []schema.GroupVersionResource{}
