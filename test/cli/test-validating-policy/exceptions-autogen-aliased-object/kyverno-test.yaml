@@ -1,0 +1,41 @@
+apiVersion: cli.kyverno.io/v1alpha1
+exceptions:
+- exception.yaml
+kind: Test
+metadata:
+  name: exceptions-autogen-aliased-object
+policies:
+- policy.yaml
+resources:
+- resources.yaml
+results:
+- isValidatingPolicy: true
+  kind: Pod
+  policy: deny-privileged
+  resources:
+  - evil-pod
+  result: fail
+- isValidatingPolicy: true
+  kind: Deployment
+  policy: deny-privileged
+  resources:
+  - evil-deployment
+  result: fail
+- isValidatingPolicy: true
+  kind: Deployment
+  policy: deny-privileged
+  resources:
+  - trusted-deployment
+  result: skip
+- isValidatingPolicy: true
+  kind: CronJob
+  policy: deny-privileged
+  resources:
+  - evil-cronjob
+  result: fail
+- isValidatingPolicy: true
+  kind: CronJob
+  policy: deny-privileged
+  resources:
+  - trusted-cronjob
+  result: skip

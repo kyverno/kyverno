@@ -3,6 +3,8 @@ package autogen
 import (
 	"testing"
 
+	"github.com/google/cel-go/cel"
+	"github.com/google/cel-go/ext"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -105,4 +107,73 @@ func TestRewriteExceptions_NilInput(t *testing.T) {
 	got, err = RewriteExceptions([]*policiesv1beta1.PolicyException{}, AutogenDefaults)
 	require.NoError(t, err)
 	assert.Nil(t, got)
+}
+
+// An exception that reads object through an alias is not rewritten as text, so it runs against a
+// Pod-shaped view of the controller and sees the pod template's spec.
+func TestRewriteExceptions_AliasedObject(t *testing.T) {
+	const trusted = "p.spec.?containers.orValue([]).all(c, c.image.startsWith('ghcr.io/trusted/'))"
+	deployment := func(image string) map[string]any {
+		return map[string]any{
+			"apiVersion": "apps/v1", "kind": "Deployment",
+			"metadata": map[string]any{"name": "web"},
+			"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
+				"containers": []any{map[string]any{"name": "c", "image": image}},
+			}}},
+		}
+	}
+	cronjob := func(image string) map[string]any {
+		return map[string]any{
+			"apiVersion": "batch/v1", "kind": "CronJob",
+			"metadata": map[string]any{"name": "job"},
+			"spec": map[string]any{"jobTemplate": map[string]any{"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
+				"containers": []any{map[string]any{"name": "c", "image": image}},
+			}}}}},
+		}
+	}
+	tests := []struct {
+		name   string
+		config string
+		expr   string
+		object map[string]any
+		old    any
+		want   bool
+	}{
+		{name: "trusted deployment", config: AutogenDefaults, expr: "cel.bind(p, object, " + trusted + ")", object: deployment("ghcr.io/trusted/a:1"), want: true},
+		{name: "untrusted deployment", config: AutogenDefaults, expr: "cel.bind(p, object, " + trusted + ")", object: deployment("docker.io/evil/a:1"), want: false},
+		{name: "trusted cronjob", config: AutogenCronjobs, expr: "cel.bind(p, object, " + trusted + ")", object: cronjob("ghcr.io/trusted/a:1"), want: true},
+		{name: "untrusted cronjob", config: AutogenCronjobs, expr: "cel.bind(p, object, " + trusted + ")", object: cronjob("docker.io/evil/a:1"), want: false},
+		{name: "strict container read", config: AutogenDefaults, expr: "cel.bind(p, object, p.spec.containers.all(c, c.image.startsWith('ghcr.io/trusted/')))", object: deployment("docker.io/evil/a:1"), want: false},
+		{name: "metadata stays the controller's", config: AutogenDefaults, expr: "cel.bind(p, object, p.metadata.name == 'web')", object: deployment("x"), want: true},
+		{name: "oldObject alias on update", config: AutogenDefaults, expr: "cel.bind(p, oldObject, p.spec.containers.size() == 1)", object: deployment("x"), old: deployment("x"), want: true},
+		{name: "oldObject is null on create", config: AutogenDefaults, expr: "cel.bind(p, object, p.spec.containers.size() == 1)", object: deployment("x"), want: true},
+		{name: "trailing comment", config: AutogenDefaults, expr: "cel.bind(p, object, p.spec.containers.size() == 1) // one container", object: deployment("x"), want: true},
+	}
+	env, err := cel.NewEnv(
+		ext.Bindings(),
+		cel.OptionalTypes(),
+		cel.Variable("object", cel.DynType),
+		cel.Variable("oldObject", cel.DynType),
+	)
+	require.NoError(t, err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.True(t, ReadsAliasedObject(tt.expr), "the expression must take the alias path")
+			out, err := RewriteExceptions([]*policiesv1beta1.PolicyException{newTestException(tt.expr, "", "")}, tt.config)
+			require.NoError(t, err)
+			ast, issues := env.Compile(out[0].Spec.MatchConditions[0].Expression)
+			require.NoError(t, issues.Err())
+			prg, err := env.Program(ast)
+			require.NoError(t, err)
+			val, _, err := prg.Eval(map[string]any{"object": tt.object, "oldObject": tt.old})
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, val.Value())
+		})
+	}
+
+	t.Run("a direct read is still rewritten as text", func(t *testing.T) {
+		out, err := RewriteExceptions([]*policiesv1beta1.PolicyException{newTestException("object.spec.containers.size() == 1", "", "")}, AutogenDefaults)
+		require.NoError(t, err)
+		assert.Equal(t, "object.spec.template.spec.containers.size() == 1", out[0].Spec.MatchConditions[0].Expression)
+	})
 }
