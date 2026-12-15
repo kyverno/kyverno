@@ -58,6 +58,7 @@ func LogValues(d *Decision) []any {
 	if d == nil {
 		return nil
 	}
+	d = hideAttestorErrors(d)
 	l := logFormat{newRedaction(d)}
 	entry := LogEntry{
 		APIVersion: APIVersion,

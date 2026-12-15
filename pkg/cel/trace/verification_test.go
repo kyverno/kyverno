@@ -3,6 +3,7 @@ package trace
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -210,5 +211,47 @@ func Test_required_error_redacted_with_verifications(t *testing.T) {
 	for name, text := range map[string]string{"rendered": out.String(), "json": string(data)} {
 		assert.NotContains(t, text, "sha256:34", name)
 		assert.Contains(t, text, "validationConfigurations.required failed: (redacted)", name)
+	}
+}
+
+// When an attestor's key comes from an expression, the error of a verification call can quote
+// what that expression read, and it ends the expression that made the call. Every error surface
+// of the trace hides it, while the status still shows the validation ended in an error.
+func Test_errors_redacted_for_attestor_expressions(t *testing.T) {
+	t.Parallel()
+	const leak = "failed to load key: secret-value"
+	for _, attestorExpressions := range []bool{false, true} {
+		d := &Decision{
+			PolicyName:          "ivpol",
+			PolicyKind:          "ImageValidatingPolicy",
+			AttestorExpressions: attestorExpressions,
+			Validations: []ValidationTrace{
+				{Index: 0, Status: VerdictPass, ExpressionTrace: ExpressionTrace{Source: "true", Result: "true"}},
+				{Index: 1, Status: VerdictError, ExpressionTrace: ExpressionTrace{
+					Source: "verifyImageSignatures(image, [attestors.a]) > 0",
+					Result: leak,
+					Nodes:  []NodeTrace{{Expression: "verifyImageSignatures(image, [attestors.a])", Error: leak}},
+				}},
+			},
+			Verdict: VerdictTrace{Status: VerdictError, Message: leak, ExpressionTrace: ExpressionTrace{
+				Source: "verifyImageSignatures(image, [attestors.a]) > 0",
+				Result: leak,
+				Nodes:  []NodeTrace{{Expression: "verifyImageSignatures(image, [attestors.a])", Error: leak}},
+			}},
+		}
+		var out bytes.Buffer
+		Render(&out, d)
+		data, err := json.Marshal(d)
+		require.NoError(t, err)
+		logged := fmt.Sprint(LogValues(d))
+		for name, text := range map[string]string{"rendered": out.String(), "json": string(data), "logged": logged} {
+			if attestorExpressions {
+				assert.NotContains(t, text, "secret-value", name)
+				assert.Contains(t, text, VerdictError, name)
+			} else {
+				assert.Contains(t, text, "secret-value", name)
+			}
+		}
+		assert.Equal(t, leak, d.Verdict.Message, "the decision itself is unchanged")
 	}
 }

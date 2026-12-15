@@ -24,6 +24,7 @@ func Render(w io.Writer, d *Decision) {
 	if d == nil {
 		return
 	}
+	d = hideAttestorErrors(d)
 	r := newRedaction(d)
 	if d.PolicyName != "" {
 		fmt.Fprintf(w, "Policy:   %s (%s)\n", d.PolicyName, d.PolicyKind)

@@ -458,3 +458,43 @@ func (r redaction) expression(et ExpressionTrace) ExpressionTrace {
 	}
 	return et
 }
+
+// hideAttestorErrors returns d with the errors of its expressions hidden when an attestor's key or
+// certificates come from an expression (AttestorExpressions). That expression isn't traced and may
+// read a Secret, and when it fails, the verification call that evaluated it returns its error,
+// which then ends the expression that made the call. A trace doesn't say which expression made a
+// call, so every error is hidden: the verdict message of an ERROR verdict, the result of an
+// expression that ended in an error, and the error of each evaluated node. d itself is not
+// changed.
+func hideAttestorErrors(d *Decision) *Decision {
+	if !d.AttestorExpressions {
+		return d
+	}
+	shown := *d
+	hide := func(status string, et ExpressionTrace) ExpressionTrace {
+		if status == VerdictError {
+			et.Result = redactNonEmpty(et.Result)
+		}
+		if et.Nodes != nil {
+			nodes := make([]NodeTrace, len(et.Nodes))
+			for i, n := range et.Nodes {
+				n.Error = redactNonEmpty(n.Error)
+				nodes[i] = n
+			}
+			et.Nodes = nodes
+		}
+		return et
+	}
+	if d.Validations != nil {
+		shown.Validations = make([]ValidationTrace, len(d.Validations))
+		for i, v := range d.Validations {
+			v.ExpressionTrace = hide(v.Status, v.ExpressionTrace)
+			shown.Validations[i] = v
+		}
+	}
+	shown.Verdict.ExpressionTrace = hide(d.Verdict.Status, d.Verdict.ExpressionTrace)
+	if d.Verdict.Status == VerdictError {
+		shown.Verdict.Message = redactNonEmpty(d.Verdict.Message)
+	}
+	return &shown
+}
