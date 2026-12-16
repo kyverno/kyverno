@@ -188,8 +188,8 @@ func Test_index_children_attestation_every_platform_verified(t *testing.T) {
 	f := it.runtime(t, true)
 	assert.Equal(t, int64(1), it.verifyAttestations(f))
 
-	assertNeedsArch(t, it.extractPayload(f))
-	assert.Equal(t, map[string]any{"signed": true}, it.payloadForArch(f, "amd64"))
+	assertPlatformPayloadRefused(t, it.extractPayload(f))
+	assert.Equal(t, map[string]any{"signed": true}, it.platformPayload(f, 0))
 }
 
 func Test_index_children_attestation_missing_platform_denies(t *testing.T) {

@@ -127,12 +127,9 @@ func evaluateWith(ctx context.Context, newImageContext func() (imagedataloader.I
 			if result.Trace != nil {
 				// the validations passed, then required turned the result into a failure; no
 				// single expression decided that, so the verdict carries only the message
-				// the error names images and platform digests, so it is redacted with the
-				// verification calls
 				result.Trace.Verdict = trace.VerdictTrace{
-					Status:      trace.VerdictFail,
-					Message:     "every validation passed, but validationConfigurations.required failed: " + err.Error(),
-					Diagnostics: err.Error(),
+					Status:  trace.VerdictFail,
+					Message: "every validation passed, but validationConfigurations.required failed: " + err.Error(),
 				}
 			}
 		}

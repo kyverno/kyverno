@@ -7,29 +7,6 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func TestImageVerificationResults_RecordPlatforms(t *testing.T) {
-	t.Parallel()
-	l := NewImageVerificationResults()
-	img := "ghcr.io/kyverno/multiarch:v1"
-
-	l.RecordPlatforms(img, []string{"sha256:a", "sha256:b"}, []string{"sha256:a"})
-	verified, attempted := l.Status(img)
-	assert.False(t, verified)
-	assert.True(t, attempted)
-	assert.Equal(t, []string{"sha256:b"}, l.UnverifiedPlatforms(img))
-
-	l.RecordPlatforms(img, []string{"sha256:a", "sha256:b"}, []string{"sha256:b"})
-	verified, _ = l.Status(img)
-	assert.True(t, verified)
-	assert.Empty(t, l.UnverifiedPlatforms(img))
-
-	// The index gained a platform image since the earlier passes.
-	l.RecordPlatforms(img, []string{"sha256:a", "sha256:b", "sha256:c"}, nil)
-	verified, _ = l.Status(img)
-	assert.False(t, verified)
-	assert.Equal(t, []string{"sha256:c"}, l.UnverifiedPlatforms(img))
-}
-
 func TestImageVerificationResults_StatusDistinguishesNeverCheckedFromFailed(t *testing.T) {
 	t.Parallel()
 	l := NewImageVerificationResults()
@@ -126,11 +103,9 @@ func TestImageVerificationResults_conflicting_digests(t *testing.T) {
 		l := NewImageVerificationResults()
 		l.RecordResolved(img, order[0], true)
 		l.Resolve(img, order[1])
-		l.RecordPlatforms(img, []string{"sha256:c"}, []string{"sha256:c"})
 		verified, attempted := l.Status(img)
 		assert.False(t, verified)
 		assert.True(t, attempted)
-		assert.Empty(t, l.UnverifiedPlatforms(img))
 	}
 
 	l := NewImageVerificationResults()

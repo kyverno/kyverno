@@ -141,9 +141,6 @@ func (c *compiledPolicy) EvaluateWithActivation(ctx context.Context, imgCtx imag
 		}
 	}
 	boundRuntime := imageverify.NewRuntimeForPolicy(ctx, c.ivFuncs, imgCtx, cache, results, pullSecrets, resourceNamespace)
-	if c.trace {
-		boundRuntime.EnableVerificationTrace()
-	}
 	data[imageverify.RuntimeKey] = boundRuntime
 	// override the compile-time http context so reused programs see this call's CLI HTTP mocks
 	if context != nil {
@@ -182,17 +179,7 @@ func (c *compiledPolicy) EvaluateWithActivation(ctx context.Context, imgCtx imag
 				})
 			}
 		}
-		verifications, omitted := boundRuntime.VerificationTrace()
-		return &trace.Decision{
-			Match:                matchTraces,
-			Variables:            variableTraces,
-			Images:               imagesTrace,
-			Verifications:        verifications,
-			VerificationsOmitted: omitted,
-			AttestorExpressions:  slices.ContainsFunc(c.attestors, (*variables.CompiledAttestor).UsesExpressions),
-			Validations:          validations,
-			Verdict:              verdict,
-		}
+		return &trace.Decision{Match: matchTraces, Variables: variableTraces, Images: imagesTrace, Validations: validations, Verdict: verdict}
 	}
 	// failed is every error return from here on: unchanged without tracing, and with tracing the
 	// error stays the second return value while the result carries what was traced before it
@@ -426,7 +413,7 @@ func (c *compiledPolicy) EvaluateWithActivation(ctx context.Context, imgCtx imag
 			}
 			message += diagnostics
 			ran(i, trace.VerdictFail)
-			verdict.Status, verdict.Message, verdict.Diagnostics = trace.VerdictFail, message, diagnostics
+			verdict.Status, verdict.Message = trace.VerdictFail, message
 			auditAnnotations, err := c.evaluateAuditAnnotations(ctx, data)
 			if err != nil {
 				return failed(err)
@@ -509,9 +496,6 @@ func (c *compiledPolicy) EnforceRequired(images []string, verifications *imageve
 		verified, attempted := verifications.Status(image)
 		if verified {
 			continue
-		}
-		if missing := verifications.UnverifiedPlatforms(image); len(missing) > 0 {
-			return fmt.Errorf("image %s is not verified: checks with an arch argument didn't cover platform images %s", image, strings.Join(missing, ", "))
 		}
 		if attempted {
 			return fmt.Errorf("image %s failed signature or attestation verification", image)

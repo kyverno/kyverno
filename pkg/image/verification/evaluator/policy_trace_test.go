@@ -1,10 +1,7 @@
 package evaluator
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"fmt"
 	"sync/atomic"
 	"testing"
 
@@ -422,62 +419,6 @@ func TestEvaluateWithTrace_ErrorKeepsThePartialTrace(t *testing.T) {
 	require.NotNil(t, got.Trace)
 	assert.Equal(t, trace.VerdictError, got.Trace.Verdict.Status)
 	assert.Equal(t, policy.Name, got.Trace.PolicyName)
-}
-
-// The decision marks attestor material from an expression, so a failed
-// verification's detail is hidden in every rendering of the trace, and kept for
-// literal material.
-func TestEvaluateWithTrace_AttestorExpressionsRedactVerifications(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		key         policiesv1beta1.Key
-		expressions bool
-		// fails makes the validation fail on the failed verification.
-		fails bool
-	}{
-		{name: "literal key", key: policiesv1beta1.Key{Data: "invalid public key"}},
-		{name: "key expression", key: policiesv1beta1.Key{Expression: `"invalid public key " + object.metadata.name`}, expressions: true},
-		{name: "literal key, failed policy", key: policiesv1beta1.Key{Data: "invalid public key"}, fails: true},
-		{name: "key expression, failed policy", key: policiesv1beta1.Key{Expression: `"invalid public key " + object.metadata.name`}, expressions: true, fails: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			expression := verifyBad + " >= 0"
-			if tc.fails {
-				expression = verifyBad + " > 0"
-			}
-			p := traceTestPolicy(admissionregistrationv1.Validation{Expression: expression})
-			p.Spec.Attestors[0].Cosign.Key = &tc.key
-			result, err, _ := evaluateTraced(t, true, p)
-			require.NoError(t, err)
-			require.NotNil(t, result.Trace)
-			d := result.Trace
-			assert.Equal(t, !tc.fails, result.Result)
-			assert.Equal(t, tc.expressions, d.AttestorExpressions)
-			require.Len(t, d.Verifications, 1)
-			require.NotEmpty(t, d.Verifications[0].Steps)
-			detail := d.Verifications[0].Steps[0].Detail
-			require.NotEmpty(t, detail, "the failed verification has a detail")
-
-			if tc.fails {
-				// the admission response keeps the diagnostics; only the trace hides them
-				require.Contains(t, result.Message, detail)
-			}
-			var out bytes.Buffer
-			trace.Render(&out, d)
-			data, err := json.Marshal(d)
-			require.NoError(t, err)
-			logged := fmt.Sprint(trace.LogValues(d))
-			for name, text := range map[string]string{"rendered": out.String(), "json": string(data), "logged": logged} {
-				if tc.expressions {
-					assert.NotContains(t, text, detail, name)
-					assert.Contains(t, text, "(redacted)", name)
-				} else {
-					assert.Contains(t, text, detail, name)
-					assert.NotContains(t, text, "(redacted)", name)
-				}
-			}
-		})
-	}
 }
 
 // countingImagesContext returns a newImageContext for evaluateWith that never reaches a registry.

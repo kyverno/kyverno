@@ -96,8 +96,7 @@ type decisionJSON struct {
 // hide. Values are not cut to maxValueLen: the JSON is read by programs, not on a terminal. &, <
 // and > are written as they are, not escaped for HTML, since CEL expressions are full of &&.
 func (d Decision) MarshalJSON() ([]byte, error) {
-	hidden := hideAttestorErrors(&d)
-	shown := decisionFields(*newRedaction(hidden).decision(hidden))
+	shown := decisionFields(*newRedaction(&d).decision(&d))
 	policy := policyRef(&d)
 	var out bytes.Buffer
 	encoder := json.NewEncoder(&out)

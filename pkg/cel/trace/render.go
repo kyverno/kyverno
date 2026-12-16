@@ -24,7 +24,6 @@ func Render(w io.Writer, d *Decision) {
 	if d == nil {
 		return
 	}
-	d = hideAttestorErrors(d)
 	r := newRedaction(d)
 	if d.PolicyName != "" {
 		fmt.Fprintf(w, "Policy:   %s (%s)\n", d.PolicyName, d.PolicyKind)
@@ -60,7 +59,6 @@ func Render(w io.Writer, d *Decision) {
 			row(w, "IMAGES", "skipped", img.Category+": "+img.Image+"  (not matched by matchImageReferences)")
 		}
 	}
-	renderVerifications(w, d, r)
 	// with a single validation the list would only repeat the verdict line
 	listed := len(d.Validations) > 1
 	if listed {

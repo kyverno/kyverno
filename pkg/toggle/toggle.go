@@ -65,7 +65,7 @@ const (
 	httpAllowlistEnvVar      = "FLAG_HTTP_ALLOWLIST"
 	// verify the platform images of a multi-arch image index
 	EnableMultiArchImageVerificationFlagName    = "enableMultiArchImageVerification"
-	EnableMultiArchImageVerificationDescription = "Set the flag to 'true' to turn on the automatic fallback to the platform images of a multi-arch image index. When enabled, platform images are verified only when the index digest has no matching signature or attestation, and every platform image must verify. Calls with an arch argument verify the matching platform images whether or not the flag is set."
+	EnableMultiArchImageVerificationDescription = "Set the flag to 'true' to turn on the automatic fallback to the platform images of a multi-arch image index. When enabled, platform images are verified only when the index digest has no matching signature or attestation, and every platform image must verify."
 	enableMultiArchImageVerificationEnvVar      = "FLAG_ENABLE_MULTI_ARCH_IMAGE_VERIFICATION"
 	defaultEnableMultiArchImageVerification     = false
 )

@@ -37,16 +37,12 @@ type ExpressionTrace struct {
 	// Inputs is what the expression reads, so its result can be hidden when it may be Secret
 	// data. It is filled in even when Nodes are not.
 	Inputs Inputs `json:"-"`
-	// Errored is set when the expression ended in an error, so Result is that error's text.
-	// Match conditions and variables have no status to say so.
-	Errored bool `json:"-"`
 }
 
 func Build(source string, ast *cel.Ast, result ref.Val, details *cel.EvalDetails) ExpressionTrace {
 	et := ExpressionTrace{
-		Source:  source,
-		Result:  stringify(result),
-		Errored: result != nil && types.IsError(result),
+		Source: source,
+		Result: stringify(result),
 	}
 	if ast == nil {
 		return et
@@ -261,10 +257,6 @@ type VerdictTrace struct {
 	Status string `json:"status,omitempty"`
 	ExpressionTrace
 	Message string `json:"message,omitempty"`
-	// Diagnostics is the end of Message that an ImageValidatingPolicy appended from its image
-	// verification calls or its required check. It can quote their arguments, so it is redacted
-	// with them.
-	Diagnostics string `json:"-"`
 }
 
 // Decision is the trace of how one policy reached its result for one resource. In JSON (see
@@ -283,18 +275,8 @@ type Decision struct {
 	// any after a failure as VerdictNotRun. Verdict still carries the deciding one in full.
 	Validations []ValidationTrace `json:"validations,omitempty"`
 	// Images is what an ImageValidatingPolicy found to check; nil for every other policy kind.
-	Images *ImagesTrace `json:"images,omitempty"`
-	// Verifications lists the image verification calls an ImageValidatingPolicy made, and the
-	// path each one took: the cache, the index or image digest, the platform images of an
-	// index, or the platforms matching an arch argument. Empty for other policy kinds.
-	Verifications []VerificationTrace `json:"verifications,omitempty"`
-	// VerificationsOmitted counts the calls left out of Verifications to bound its size.
-	VerificationsOmitted int `json:"verificationsOmitted,omitempty"`
-	// AttestorExpressions is set when an attestor's key or certificates come from a CEL
-	// expression. That expression isn't traced and may read a Secret, which a verification error
-	// can quote, so the verification calls are redacted.
-	AttestorExpressions bool         `json:"-"`
-	Verdict             VerdictTrace `json:"verdict"`
+	Images  *ImagesTrace `json:"images,omitempty"`
+	Verdict VerdictTrace `json:"verdict"`
 	// Mutations holds one entry per mutation expression that actually ran, in order. Unlike
 	// Verdict (vpol's single deciding validation), a MutatingPolicy has no one expression that
 	// "decides" the outcome -- every mutation that runs contributes to the result, so this is a
