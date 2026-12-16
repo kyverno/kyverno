@@ -26,14 +26,24 @@ def _oid(value: str) -> bytes:
     return _der(0x06, bytes(contents))
 
 
-def _certificate(public_key_oid: str, signature_oid: str) -> bytes:
+def _certificate(
+    public_key_oid: str,
+    signature_oid: str,
+    *,
+    version: int | None = None,
+    public_key_bytes: bytes = b"\x00\x01",
+) -> bytes:
     def algorithm(oid: str) -> bytes:
         return _der(0x30, _oid(oid))
 
-    spki = _der(0x30, algorithm(public_key_oid) + _der(0x03, b"\x00\x01"))
+    version_field = (
+        _der(0xA0, _der(0x02, bytes([version]))) if version is not None else b""
+    )
+    spki = _der(0x30, algorithm(public_key_oid) + _der(0x03, public_key_bytes))
     tbs = _der(
         0x30,
-        _der(0x02, b"\x01")
+        version_field
+        + _der(0x02, b"\x01")
         + algorithm(signature_oid)
         + _der(0x30, b"")  # issuer
         + _der(0x30, b"")  # validity
@@ -54,6 +64,27 @@ class SubjectPublicKeyInfoTest(unittest.TestCase):
         self.assertEqual(
             spki_algorithm_oid(_certificate(rsa_oid, MLDSA65_OID)), rsa_oid
         )
+
+    def test_reads_mldsa65_public_key_oid_in_v3_long_form_certificate(self):
+        cert = _certificate(
+            MLDSA65_OID,
+            MLDSA65_OID,
+            version=2,
+            public_key_bytes=b"\x00" + b"\x42" * 200,
+        )
+        self.assertGreater(len(cert), 256)
+        self.assertEqual(spki_algorithm_oid(cert), MLDSA65_OID)
+
+    def test_ignores_mldsa65_signature_oid_in_v3_long_form_rsa_certificate(self):
+        rsa_oid = "1.2.840.113549.1.1.1"
+        cert = _certificate(
+            rsa_oid,
+            MLDSA65_OID,
+            version=2,
+            public_key_bytes=b"\x00" + b"\x24" * 200,
+        )
+        self.assertGreater(len(cert), 256)
+        self.assertEqual(spki_algorithm_oid(cert), rsa_oid)
 
 
 if __name__ == "__main__":
