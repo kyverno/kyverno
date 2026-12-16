@@ -12,6 +12,7 @@ import (
 	"github.com/kyverno/kyverno/cmd/internal"
 	"github.com/kyverno/kyverno/pkg/admissionpolicy"
 	"github.com/kyverno/kyverno/pkg/breaker"
+	"github.com/kyverno/kyverno/pkg/cel/autogen"
 	celcompiler "github.com/kyverno/kyverno/pkg/cel/compiler"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
 	"github.com/kyverno/kyverno/pkg/client/clientset/versioned"
@@ -33,6 +34,7 @@ import (
 	reportutils "github.com/kyverno/kyverno/pkg/utils/report"
 	openreportsclient "github.com/openreports/reports-api/pkg/client/clientset/versioned/typed/openreports.io/v1alpha1"
 	apiserver "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apiserver/pkg/admission/plugin/policy/mutating/patch"
 	"k8s.io/client-go/discovery/cached/memory"
@@ -62,6 +64,13 @@ func sanityChecks(apiserverClient apiserver.Interface, openreportsEnabled bool) 
 
 	crdNames = append(crdNames, "clusterpolicyreports.wgpolicyk8s.io", "policyreports.wgpolicyk8s.io")
 	return kubeutils.CRDsInstalled(apiserverClient, crdNames...)
+}
+
+// installAutogenResolvers lets background scans resolve custom pod controller names
+// (spec.autogen.podControllers.controllers) the way the CEL engine providers do at admission.
+func installAutogenResolvers(mapper meta.RESTMapper) {
+	autogen.BareNameResolver = autogen.RESTMapperBareNameResolver(mapper)
+	autogen.KindResolver = autogen.RESTMapperKindResolver(mapper)
 }
 
 func createReportControllers(
@@ -371,6 +380,9 @@ func main() {
 			}
 		}
 		setup.Logger.V(2).Info("background scan interval", "duration", backgroundScanInterval.String())
+
+		// the dynamic client's mapper is refreshed periodically, so CRDs installed later resolve too
+		installAutogenResolvers(setup.KyvernoDynamicClient.Discovery().RESTMapper())
 
 		// call NewContextProvider to initialize the libraries context globally, needed during background scan
 		gcstore := store.New(maxGlobalContextEntries)

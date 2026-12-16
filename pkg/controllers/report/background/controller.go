@@ -100,6 +100,9 @@ type controller struct {
 
 	mapper        meta.RESTMapper
 	typeConverter patch.TypeConverterManager
+
+	providerCache utils.ProviderCache
+	scanner       utils.Scanner
 }
 
 func NewController(
@@ -139,6 +142,7 @@ func NewController(
 		workqueue.DefaultTypedControllerRateLimiter[string](),
 		workqueue.TypedRateLimitingQueueConfig[string]{Name: ControllerName},
 	)
+	providerCache := utils.NewProviderCache()
 	c := controller{
 		client:             client,
 		kyvernoClient:      kyvernoClient,
@@ -156,6 +160,18 @@ func NewController(
 		mapper:             mapper,
 		secretLister:       secretLister,
 		typeConverter:      typeConverter,
+		providerCache:      providerCache,
+		scanner: utils.NewScannerWithCache(
+			logger,
+			config,
+			client,
+			gctxStore,
+			mapper,
+			secretLister,
+			typeConverter,
+			celengine.ExceptionScope(exceptionNamespace),
+			providerCache,
+		),
 	}
 	if vpolInformer != nil {
 		c.vpolLister = vpolInformer.Lister()
@@ -247,18 +263,28 @@ func NewController(
 			logger.Error(err, "failed to register event handlers")
 		}
 	}
-	c.metadataCache.AddEventHandler(func(eventType resource.EventType, uid types.UID, _ schema.GroupVersionKind, res resource.Resource) {
-		// if it's a deletion, nothing to do
-		if eventType == resource.Deleted {
-			return
-		}
-		if res.Namespace == "" {
-			c.queue.AddAfter(string(uid), enqueueDelay)
-		} else {
-			c.queue.AddAfter(res.Namespace+"/"+string(uid), enqueueDelay)
-		}
-	})
+	c.metadataCache.AddEventHandler(c.handleResourceEvent)
 	return &c
+}
+
+func (c *controller) handleResourceEvent(eventType resource.EventType, uid types.UID, _ schema.GroupVersionKind, res resource.Resource) {
+	key := string(uid)
+	if res.Namespace != "" {
+		key = res.Namespace + "/" + key
+	}
+	switch eventType {
+	case resource.Deleted:
+		// nothing to do
+	case resource.Added:
+		// Scan right away. A delayed add would stay pending after the scan: reconcile re-arms
+		// the key with forceDelay, but the queue keeps the earlier deadline, so the resource
+		// would be scanned a second time enqueueDelay later.
+		c.queue.Add(key)
+	default:
+		// Modified and Replayed: a replay after a watcher restart coalesces with a pending
+		// delayed visit instead of adding a second, immediate scan.
+		c.queue.AddAfter(key, enqueueDelay)
+	}
 }
 
 func (c *controller) Run(ctx context.Context, workers int) {
@@ -291,6 +317,9 @@ func (c *controller) updateVP(old, obj policiesv1beta1.ValidatingPolicyLike) {
 }
 
 func (c *controller) deleteVP(obj policiesv1beta1.ValidatingPolicyLike) {
+	if c.providerCache != nil {
+		c.providerCache.Evict(obj.GetKind(), obj.GetNamespace(), obj.GetName())
+	}
 	c.enqueueResources()
 }
 
@@ -305,6 +334,9 @@ func (c *controller) updateMP(old, obj policiesv1beta1.MutatingPolicyLike) {
 }
 
 func (c *controller) deleteMP(obj policiesv1beta1.MutatingPolicyLike) {
+	if c.providerCache != nil {
+		c.providerCache.Evict(obj.GetKind(), obj.GetNamespace(), obj.GetName())
+	}
 	c.enqueueResources()
 }
 
@@ -319,6 +351,9 @@ func (c *controller) updateIVP(old, obj policiesv1beta1.ImageValidatingPolicyLik
 }
 
 func (c *controller) deleteIVP(obj policiesv1beta1.ImageValidatingPolicyLike) {
+	if c.providerCache != nil {
+		c.providerCache.Evict(obj.GetKind(), obj.GetNamespace(), obj.GetName())
+	}
 	c.enqueueResources()
 }
 
@@ -651,7 +686,10 @@ func (c *controller) reconcileReport(
 			}
 		}
 		if full || reevaluate || actual[reportutils.PolicyLabel(policy)] != policy.GetResourceVersion() {
-			scanner := utils.NewScanner(logger, c.config, c.client, c.gctxStore, c.mapper, c.secretLister, c.typeConverter, celengine.ExceptionScope(c.exceptionNamespace))
+			scanner := c.scanner
+			if scanner == nil {
+				scanner = utils.NewScanner(logger, c.config, c.client, c.gctxStore, c.mapper, c.secretLister, c.typeConverter, celengine.ExceptionScope(c.exceptionNamespace))
+			}
 			for _, result := range scanner.ScanResource(ctx, *target, gvr, "", ns, vapBindings, mapBindings, celexceptions, policy) {
 				if result.Error != nil {
 					return result.Error

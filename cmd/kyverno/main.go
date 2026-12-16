@@ -35,6 +35,7 @@ import (
 	genericwebhookcontroller "github.com/kyverno/kyverno/pkg/controllers/generic/webhook"
 	globalcontextcontroller "github.com/kyverno/kyverno/pkg/controllers/globalcontext"
 	legacypolicymetricscontroller "github.com/kyverno/kyverno/pkg/controllers/metrics/legacypolicy"
+	policyexceptionmetricscontroller "github.com/kyverno/kyverno/pkg/controllers/metrics/policyexception"
 	updaterequestmetricscontroller "github.com/kyverno/kyverno/pkg/controllers/metrics/updaterequest"
 	policystatuscontroller "github.com/kyverno/kyverno/pkg/controllers/policystatus"
 	webhookcontroller "github.com/kyverno/kyverno/pkg/controllers/webhook"
@@ -492,7 +493,13 @@ func main() {
 			caSecretName,
 			tlsSecretName,
 			keyAlgorithm,
-		)
+		).WithCAPublishedCheck(tls.WebhookCAPublished(
+			setup.KubeClient.AdmissionregistrationV1().ValidatingWebhookConfigurations(),
+			setup.KubeClient.AdmissionregistrationV1().MutatingWebhookConfigurations(),
+			serverIP,
+			config.KyvernoNamespace(),
+			config.KyvernoServiceName(),
+		))
 		notifyChan := make(chan string)
 		stateRecorder := webhookcontroller.NewStateRecorder(notifyChan)
 		eventGenerator := event.NewEventGenerator(
@@ -529,6 +536,14 @@ func main() {
 		updaterequestmetricscontroller.NewController(
 			kyvernoInformer.Kyverno().V2().UpdateRequests(),
 		)
+		// Registers the PolicyException lister before the informer start below; skipped if the CRD is absent.
+		if internal.PolicyExceptionEnabled() && !internal.MetricsExportDisabled() {
+			policyexceptionmetricscontroller.NewController(
+				setup.KubeClient.Discovery(),
+				kyvernoInformer.Policies().V1beta1().PolicyExceptions(),
+				func(ns string) bool { return metrics.GetManager().Config().CheckNamespace(ns) },
+			)
+		}
 		// kyverno_legacy_policies_total gauge: ClusterPolicy, Policy, and legacy
 		// PolicyException, read from metadata-only lists refreshed every 30s.
 		// CleanupPolicy and ClusterCleanupPolicy are gauged by the

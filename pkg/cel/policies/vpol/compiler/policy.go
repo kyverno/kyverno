@@ -133,6 +133,11 @@ func (p *Policy) evaluateWithData(
 	// check if the resource matches an exception
 	var refused *RefusedException
 	if len(p.exceptions) > 0 {
+		// extraction mode matches exceptions against the workload, not the synthesized Pod
+		exceptionData, err := compiler.ExceptionActivation(ctx, dataNew)
+		if err != nil {
+			return nil, err
+		}
 		matchedExceptions := make([]*policiesv1beta1.PolicyException, 0)
 		fullExemptionFound := false
 		for _, polex := range p.exceptions {
@@ -140,7 +145,7 @@ func (p *Policy) evaluateWithData(
 			if polex.IsExpired() {
 				continue
 			}
-			match, err := p.match(ctx, dataNew, polex.MatchConditions, nil)
+			match, err := p.match(ctx, exceptionData, polex.MatchConditions, nil)
 			if err != nil {
 				if fullExemptionFound {
 					// exception already granted; a broken later exception must not negate it
@@ -154,7 +159,7 @@ func (p *Policy) evaluateWithData(
 			// controls gate the bypass, not the resource: one that fails grants nothing, another
 			// exception may still cover it, and if none does the policy runs as usual. Only the
 			// first refusal is kept, deterministic because exceptions are compiled sorted.
-			if refusal := p.evaluateExceptionValidations(ctx, dataNew, polex); refusal != nil {
+			if refusal := p.evaluateExceptionValidations(ctx, exceptionData, polex); refusal != nil {
 				if refused == nil {
 					refused = refusal
 				}

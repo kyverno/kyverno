@@ -10,7 +10,7 @@ import (
 	authorizationv1client "k8s.io/client-go/kubernetes/typed/authorization/v1"
 )
 
-// Discovery provides interface to mange Kind and GVR mapping
+// Discovery provides interface to manage Kind and GVR mapping
 type Discovery interface {
 	GetGVRFromGVK(schema.GroupVersionKind) (schema.GroupVersionResource, error)
 }

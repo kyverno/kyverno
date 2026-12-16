@@ -32,23 +32,36 @@ code; it's a deliberate security posture, not an oversight.
 
 ## Image-verify cache is TTL-keyed, not explicitly invalidated
 
-`pkg/image/verification/cache` (ristretto-backed, 1h default TTL, `DefaultMaxSize` = 10 MiB as the default `MaxCost`
-byte budget, tunable via `--imageVerifyCacheMaxSize`): the cache key is built in `generateKey` from the attestation
-definition, the attestor material, and the image reference. The policy UID, policy resourceVersion, and rule name
-are not part of the key. Entries record what was verified, so policies that trust the same attestor material share
-entries.
+<!-- coderabbit-ai-generated:v1 -->
 
-Before keying, the image reference is canonicalized to its digest form (tag component stripped) by `canonicalDigestRef`.
-Each attestor is hashed with its `name` and its CEL `expression` fields cleared (`canonicalizeAttestor`), so a
-dynamically resolved attestor keys strictly on its resolved cryptographic material. This allows policies that resolve
-identical trust materials via differing CEL expressions (or static configuration) to share cache entries. Only
-digest-pinned references and attestors without KMS key material are cached.
+<!-- coderabbit-ai-generated-section:v1:8a5cd0d9fb8868ab7f38bea8de1db600eea494a9eb63867e6e9ecc36e0043837 -->
 
-Entries cost against that budget by size: presence-only entries cost `1`, entries carrying attestation payload bytes
-cost roughly their real size, and ristretto adds its own per-item cost (about 56 bytes) to both, so the number of
-entries that fit varies with payload size. `NumCounters` is sized from an expected ~1 KiB entry, not from the byte
-budget, because ristretto allocates its counters up front. ristretto can drop a write after `SetWithTTL` returned true,
-so `SetWithPayload` reports whether the entry is actually in the cache afterwards.
+`pkg/image/verification/cache` uses Ristretto with a shared `MaxCost` budget for successful and negative entries
+(default `DefaultMaxSize` = 10 MiB, tunable via `--imageVerifyCacheMaxSize`). Successful entries have a default TTL
+of 1h. `generateKey` builds their key from the attestation definition, resolved attestor material, and canonical
+image digest. The policy UID, resourceVersion, and rule name are excluded. `canonicalizeAttestor` clears attestor
+names and CEL expressions from the material hashes, so policies with the same verification inputs can share
+successful entries even when they name or resolve their attestors differently.
+
+Negative entries use a separate TTL set by `--imageVerifyNegativeCacheTTL`. The default `0` disables them;
+negative durations are rejected. `negativeKey` adds a `neg` prefix, credential scope, and attestor names to the
+base key. The credential scope is empty when no policy credentials are configured. Otherwise it combines the policy
+namespace and a hash of the credential configuration. Both entry types require a digest-pinned reference and
+bypass caching when any attestor uses KMS key material. `canonicalDigestRef` strips any tag from a digest-pinned
+reference before keying.
+
+Negative entries store the successful attestor count and failure diagnostics for a signature or attestation check.
+On a hit, the CEL verification functions reuse that count and replay the diagnostics without rerunning the check.
+If any diagnostic is classified as transient (for example, a network failure, a registry rate limit, or a TUF
+metadata fetch failure), the result is not stored as a negative entry.
+
+A successful entry without payloads costs `1`; an entry carrying attestation payloads is charged roughly their byte
+size. A negative entry costs `1` plus the byte lengths of its diagnostic attestor names and error messages. Ristretto
+adds its own per-entry overhead. `NumCounters` is sized from an expected ~1 KiB entry because Ristretto allocates
+its counters up front. Ristretto can drop a queued write, so `Set` and `SetNegative` report whether the entry was
+actually retained.
+
+<!-- /coderabbit-ai-generated:v1 -->
 The CLI
 (`kubectl-kyverno apply`/`test`) and one IVPOL dry-run path explicitly use a disabled (no-op) cache — don't assume
 CLI-observed caching behavior matches the admission-controller's long-lived cache.
