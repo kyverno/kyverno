@@ -1140,6 +1140,11 @@ func TestHandleValidating_OverlappingAutogenConfigurations_DenialNotMaskedByPass
 		Context: libs.NewFakeContextProvider(),
 	}
 
+	// Exempts only the extraction variant. Its exceptions see the Deployment with its spec
+	// replaced by the pod spec, while the built-in variant's see the Deployment itself (autogen
+	// leaves this path alone), so only the built-in variant finds a spec.template.
+	const extractOnly = "!has(object.spec.template)"
+
 	cases := []struct {
 		name       string
 		expr       string
@@ -1213,8 +1218,8 @@ func TestHandleValidating_OverlappingAutogenConfigurations_DenialNotMaskedByPass
 						Kind: "ImageValidatingPolicy",
 					}},
 					MatchConditions: []admissionregistrationv1.MatchCondition{{
-						Name:       "match-pod",
-						Expression: "object.kind == 'Pod'",
+						Name:       "extract-only",
+						Expression: extractOnly,
 					}},
 				},
 			}},
@@ -1239,8 +1244,8 @@ func TestHandleValidating_OverlappingAutogenConfigurations_DenialNotMaskedByPass
 						Kind: "ImageValidatingPolicy",
 					}},
 					MatchConditions: []admissionregistrationv1.MatchCondition{{
-						Name:       "match-pod",
-						Expression: "object.kind == 'Pod'",
+						Name:       "extract-only",
+						Expression: extractOnly,
 					}},
 				},
 			}},
@@ -1255,7 +1260,7 @@ func TestHandleValidating_OverlappingAutogenConfigurations_DenialNotMaskedByPass
 			if tc.mutate != nil {
 				tc.mutate(pol)
 			}
-			prov, err := NewProvider(iveval.NewCompilerWithTrace(nil, tc.traced), []policiesv1beta1.ImageValidatingPolicyLike{pol}, tc.exceptions)
+			prov, err := NewProvider(iveval.NewCompilerWithTrace(nil, tc.traced), []policiesv1beta1.ImageValidatingPolicyLike{pol}, tc.exceptions, engine.ExceptionScopeAll)
 			require.NoError(t, err)
 
 			eng := NewEngine(

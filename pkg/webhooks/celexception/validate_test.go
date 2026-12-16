@@ -123,6 +123,25 @@ func TestValidateMatchConditions(t *testing.T) {
 	}
 }
 
+// TestValidateSkipsExceptionsOwnedByOtherControllers proves Kyverno doesn't validate, or block, an
+// exception whose evaluation mode belongs to another controller, such as Kyverno Authz.
+func TestValidateSkipsExceptionsOwnedByOtherControllers(t *testing.T) {
+	t.Parallel()
+	handler := NewHandlers(validation.ValidationOptions{Enabled: true})
+	for mode, allowed := range map[string]bool{"": false, "Kubernetes": false, "Envoy": true, "HTTP": true} {
+		polex := policyException("totally.unbound.variable == 'x'")
+		polex.Spec.EvaluationMode = mode
+		response := handler.Validate(
+			context.Background(),
+			logr.Discard(),
+			newAdmissionRequest(t, admissionv1.Create, polex, nil),
+			"",
+			time.Now(),
+		)
+		assert.Equal(t, allowed, response.Allowed, "mode %q", mode)
+	}
+}
+
 func TestValidateUpdateRejectsNewInvalidExpression(t *testing.T) {
 	t.Parallel()
 	handler := NewHandlers(validation.ValidationOptions{Enabled: true})
@@ -183,9 +202,23 @@ func TestValidateUpdateAllowsValidExpression(t *testing.T) {
 	}
 }
 
+// namespacedPolicyException is policyException's counterpart referencing a namespaced policy
+// kind, used to exercise ValidateScopeReach's warning through the webhook.
+func namespacedPolicyException(expression string) *policiesv1beta1.PolicyException {
+	polex := policyException(expression)
+	polex.Spec.PolicyRefs[0].Kind = "NamespacedValidatingPolicy"
+	polex.Spec.Namespaces = []string{polex.Namespace}
+	return polex
+}
+
 func TestValidateNamespace(t *testing.T) {
 	t.Parallel()
 	validException := policyException("object.metadata.name == 'allowed-pod'")
+	namespacedRefException := namespacedPolicyException("object.metadata.name == 'allowed-pod'")
+	noNamespacesException := namespacedPolicyException("object.metadata.name == 'allowed-pod'")
+	noNamespacesException.Spec.Namespaces = nil
+	foreignListedException := namespacedPolicyException("object.metadata.name == 'allowed-pod'")
+	foreignListedException.Spec.Namespaces = []string{"default", "other"}
 
 	tests := []struct {
 		name        string
@@ -194,7 +227,48 @@ func TestValidateNamespace(t *testing.T) {
 		allowed     bool
 		hasWarnings bool
 		warningMsg  string
+		message     string
 	}{
+		{
+			name: "namespaced policy ref without spec.namespaces is rejected",
+			options: validation.ValidationOptions{
+				Enabled:   true,
+				Namespace: "default",
+			},
+			request: newAdmissionRequest(t, admissionv1.Create, noNamespacesException, nil),
+			allowed: false,
+		},
+		{
+			name: "wildcard namespace rejects a spec.namespaces entry other than the exception namespace",
+			options: validation.ValidationOptions{
+				Enabled:   true,
+				Namespace: "*",
+			},
+			request:     newAdmissionRequest(t, admissionv1.Create, foreignListedException, nil),
+			allowed:     false,
+			hasWarnings: true,
+			message:     `spec.namespaces[1]: Invalid value: "other"`,
+		},
+		{
+			name: "wildcard namespace rejects a foreign entry on update",
+			options: validation.ValidationOptions{
+				Enabled:   true,
+				Namespace: "*",
+			},
+			request:     newAdmissionRequest(t, admissionv1.Update, foreignListedException, namespacedRefException),
+			allowed:     false,
+			hasWarnings: true,
+			message:     `must equal the exception namespace "default"`,
+		},
+		{
+			name: "concrete namespace still admits a foreign entry",
+			options: validation.ValidationOptions{
+				Enabled:   true,
+				Namespace: "default",
+			},
+			request: newAdmissionRequest(t, admissionv1.Create, foreignListedException, nil),
+			allowed: true,
+		},
 		{
 			name: "valid exception with matching namespace",
 			options: validation.ValidationOptions{
@@ -224,7 +298,7 @@ func TestValidateNamespace(t *testing.T) {
 			request:     newAdmissionRequest(t, admissionv1.Create, validException, nil),
 			allowed:     true,
 			hasWarnings: true,
-			warningMsg:  "PolicyException resource namespace must match the defined namespace.",
+			warningMsg:  "PolicyException resource namespace must match the defined namespace; this exception is ignored.",
 		},
 		{
 			name: "wildcard namespace allows all namespaces without warning",
@@ -235,6 +309,17 @@ func TestValidateNamespace(t *testing.T) {
 			request:     newAdmissionRequest(t, admissionv1.Create, validException, nil),
 			allowed:     true,
 			hasWarnings: false,
+		},
+		{
+			name: "wildcard namespace warns about scope reach for a namespaced policy ref",
+			options: validation.ValidationOptions{
+				Enabled:   true,
+				Namespace: "*",
+			},
+			request:     newAdmissionRequest(t, admissionv1.Create, namespacedRefException, nil),
+			allowed:     true,
+			hasWarnings: true,
+			warningMsg:  "exceptionNamespace is \"*\": this exception only applies to NamespacedValidatingPolicy test-policy in namespace default, not to a policy of that name in another namespace.",
 		},
 		{
 			name: "unmarshal error denies request",
@@ -269,6 +354,10 @@ func TestValidateNamespace(t *testing.T) {
 			)
 
 			assert.Equal(t, tt.allowed, response.Allowed)
+			if tt.message != "" {
+				require.NotNil(t, response.Result)
+				assert.Contains(t, response.Result.Message, tt.message)
+			}
 			if tt.hasWarnings {
 				assert.NotEmpty(t, response.Warnings)
 				if tt.warningMsg != "" {

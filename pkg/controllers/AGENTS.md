@@ -16,7 +16,7 @@ controller in this package. This is not a universal pattern, though — several 
 fire-and-forget event logger wired directly to informer callbacks. #17710 PR 4 deleted its last caller
 (`cmd/cleanup-controller/main.go`'s CleanupPolicy/ClusterCleanupPolicy change logging); nothing in the tree
 constructs it any more, so treat it as dead code pending removal, not a live pattern to copy.
-`pkg/controllers/metrics/updaterequest` is the same shape: a callback-only constructor
+`pkg/controllers/metrics/updaterequest` and `pkg/controllers/metrics/policyexception` are the same shape: a callback-only constructor
 subscribed to an OTel scrape callback and backed by an informer lister, with no `Controller.Run`, no queue, and
 no `controllerutils.Run` call. `pkg/controllers/metrics/legacypolicy` is a third shape, not either of the above:
 it does implement `Controller.Run`, wired through `internal.NewController` like a queue-backed controller, but
@@ -31,6 +31,10 @@ the queue pattern applies to any of these three.
 Leader-elected = created inside a `leaderelection.New(...)` callback in its owning `cmd/*/main.go`; not
 leader-elected = created before/outside that block, so it runs on every replica.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:7696ebc7cd1a1a30d2a895c895ad9132a8c4eb375dc89a3b934eeef27286d954 -->
+
 | Subdirectory | Reconciles | Leader-elected? |
 |---|---|---|
 | `certmanager` | Kyverno's own webhook TLS certificate Secrets | Yes |
@@ -39,7 +43,8 @@ leader-elected = created before/outside that block, so it runs on every replica.
 | `globalcontext` | `GlobalContextEntry`/`ClusterGlobalContextEntry` → in-memory cache store for CEL/JMESPath external lookups | **No** — created/run before/outside the leader-election block in all four binaries that use it (`kyverno`, background, cleanup, reports controllers; in `cmd/kyverno/main.go` it's explicitly under the "start non leader controllers" comment) |
 | `metrics/legacypolicy` | Reports the `kyverno_legacy_policies_total` gauge at scrape time, from counts refreshed every 30s via metadata-only `list` calls for the legacy kinds the admission and cleanup controllers each cover | **No** — created/run before/outside the leader-election block, same as `globalcontext` above |
 | `metrics/updaterequest` | Updates `UpdateRequest` count/status metrics from an informer lister, read at scrape time | No (scrape-time callback, no queue) |
-| `policystatus` | Aggregates and writes `.status` for CEL policy kinds | Yes |
+| `metrics/policyexception` | Reports `kyverno_policy_exception_info` and `kyverno_policy_exception_expires_at` from the `policies.kyverno.io` PolicyException informer lister at scrape time; built only when `--enablePolicyException` is on and metrics export is enabled | No (scrape-time callback, no queue) |
+| `policystatus` | Aggregates and writes `.status` for CEL policies. For cluster-scoped and namespaced validating, image validating, and mutating policies, it skips modes other than empty, `Kubernetes`, or `JSON`. | Yes |
 | `report/aggregate` | Aggregates intermediary Admission/BackgroundScan reports into final `PolicyReport`/`ClusterPolicyReport`, dropping results whose policy no longer exists and every legacy `source: kyverno` result; uses two separate queues (front/back) and, while legacy `ClusterPolicy`/`Policy` are still present, runs a one-time startup sweep over every existing report | Yes |
 | `report/background` | Periodic background policy scans producing `BackgroundScanReport`/`ClusterBackgroundScanReport` | Yes |
 | `report/resource` | Tracks which cluster resources participate in reports | Yes |
@@ -50,8 +55,12 @@ leader-elected = created before/outside that block, so it runs on every replica.
 | `generic/logging` | Generic CRD-change logger — unused since #17710 PR 4 deleted its last caller | n/a (no caller) |
 | `generic/webhook` | Generic webhook-configuration reconciler, reused for cleanup/ttl webhook configs outside `cmd/kyverno` | Yes (from within leader callbacks) |
 
-`generic/webhook.NewController` takes a trailing `...Option`. The only option, `WithoutConfigMatchConditions()`,
-stops `build()` from stamping the ConfigMap's `config.matchConditions` onto the webhook configuration; the zero
+<!-- /coderabbit-ai-generated:v1 -->
+
+`generic/webhook.NewController` takes a trailing `...Option`, and there are two options.
+`WithMatchConditions(...)` appends controller-specific match conditions after the ConfigMap's; the CEL
+`PolicyException` webhook in `cmd/kyverno/main.go` uses it so Kyverno skips exceptions whose evaluation mode
+belongs to another controller. `WithoutConfigMatchConditions()` stops `build()` from stamping the ConfigMap's `config.matchConditions` onto the webhook configuration; the zero
 value keeps stamping them, so every existing caller is unaffected. Only the two 1.20 legacy-policy-denial
 configurations (the legacy `PolicyException` webhook in `cmd/kyverno/main.go` and the `CleanupPolicy`/
 `ClusterCleanupPolicy` webhook in `cmd/cleanup-controller/main.go`) pass it, because a documented
