@@ -61,10 +61,19 @@ func TestServerGenerateProvenanceControllerIdentities(t *testing.T) {
 						},
 					})
 					require.NoError(t, err)
+					oldObject, err := json.Marshal(map[string]any{
+						"apiVersion": "v1", "kind": "Secret",
+						"metadata": map[string]any{
+							"name": "target", "namespace": "tenant",
+							"labels":      labels,
+							"annotations": map[string]string{provenance.Annotation: "v1:old-stamp"},
+						},
+					})
+					require.NoError(t, err)
 					request := &admissionv1.AdmissionRequest{
-						UID: "provenance-request", Namespace: "tenant", Operation: admissionv1.Create,
+						UID: "provenance-request", Namespace: "tenant", Operation: admissionv1.Update,
 						Kind: metav1.GroupVersionKind{Version: "v1", Kind: "Secret"}, Resource: metav1.GroupVersionResource{Version: "v1", Resource: "secrets"},
-						UserInfo: authenticationv1.UserInfo{Username: test.username}, Object: runtime.RawExtension{Raw: object},
+						UserInfo: authenticationv1.UserInfo{Username: test.username}, Object: runtime.RawExtension{Raw: object}, OldObject: runtime.RawExtension{Raw: oldObject},
 					}
 					body, err := json.Marshal(admissionv1.AdmissionReview{TypeMeta: metav1.TypeMeta{APIVersion: "admission.k8s.io/v1", Kind: "AdmissionReview"}, Request: request})
 					require.NoError(t, err)

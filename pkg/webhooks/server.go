@@ -83,7 +83,7 @@ func NewServer(
 		"POST",
 		config.GenerationLabelProtectionWebhookServicePath,
 		metadataHandler.
-			WithGenerateLabelProtection(controllerUsernames...).
+			WithGenerateLabelProtection(configuration, controllerUsernames...).
 			WithMetrics(resourceLogger, metrics.WebhookValidating).
 			WithAdmission(resourceLogger.WithName("generation-labels")).
 			ToHandlerFunc("GENERATION-LABELS"),
