@@ -399,7 +399,13 @@ func (f *IvFuncs) verifyAttestationCall(imageVal, attestationVal, attestorsVal r
 		count, err = f.verifyAttestations(ctx, image, attestation, attestors, policyCall)
 	} else {
 		count, err = f.verifyForArch(ctx, image, arch, attestors, func(ref string, attestors []v1beta1.Attestor) (int, error) {
-			return f.verifyAttestations(ctx, ref, attestation, attestors, verifyMode{})
+			n, err := f.verifyAttestations(ctx, ref, attestation, attestors, verifyMode{})
+			if err == nil && n > 0 && ref != image {
+				// verified on a platform image, as the fallback does, so
+				// extractPayload() without arch asks for one
+				f.markPlatformImagePayload(pendingKey(image, attestation))
+			}
+			return n, err
 		})
 	}
 	done(count, err)

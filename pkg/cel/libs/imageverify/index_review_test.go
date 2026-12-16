@@ -467,3 +467,22 @@ func Test_artifact_type_does_not_skip_a_platform_image(t *testing.T) {
 
 	assert.Equal(t, int64(0), it.verifySignatures(it.runtime(t, true)))
 }
+
+// A check with arch that verifies on a platform image marks the attestation as
+// verified on the platform images, as the fallback does, so extractPayload
+// without arch fails even when another attestor verified the index.
+func Test_arch_check_on_platform_images_needs_arch_payload(t *testing.T) {
+	t.Parallel()
+	it := newIndexTest(t, false)
+	it.attach(t, it.indexDescriptor(t), `{"signed":true,"by":"a","on":"index"}`)
+	it.attach(t, it.children[0], `{"signed":true,"by":"b","arch":"amd64"}`)
+	it.attach(t, it.children[1], `{"signed":true,"by":"b","arch":"arm64"}`)
+	it.image = it.repo.Digest(it.index.String()).String()
+	f := it.runtime(t, false)
+
+	require.Equal(t, int64(1), it.verifyAttestationsWith(f, []v1beta1.Attestor{notaryAttestor("a")}, ""))
+	assert.Equal(t, map[string]any{"signed": true, "by": "a", "on": "index"}, it.extractPayload(f), "verified on the index only")
+	require.Equal(t, int64(1), it.verifyAttestationsWith(f, []v1beta1.Attestor{notaryAttestor("b")}, "amd64"))
+	assertNeedsArch(t, it.extractPayload(f))
+	assert.Equal(t, map[string]any{"signed": true, "by": "b", "arch": "amd64"}, it.payloadForArch(f, "amd64"))
+}
