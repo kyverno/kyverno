@@ -238,8 +238,8 @@ type Configuration interface {
 	GetUpdateRequestCleanupTTL() string
 	// GetMaxContextSize gets the maximum context size in bytes for policy evaluation
 	GetMaxContextSize() int64
-	// GetGenerateLabelTrustedUsernames returns the set of operator-configured usernames trusted to set generation labels
-	GetGenerateLabelTrustedUsernames() sets.Set[string]
+	// IsGenerateLabelTrustedUsername reports whether username is configured as trusted to set generation labels
+	IsGenerateLabelTrustedUsername(username string) bool
 }
 
 // configuration stores the configuration
@@ -426,13 +426,13 @@ func (cd *configuration) GetMaxContextSize() int64 {
 	return cd.maxContextSize
 }
 
-func (cd *configuration) GetGenerateLabelTrustedUsernames() sets.Set[string] {
+func (cd *configuration) IsGenerateLabelTrustedUsername(username string) bool {
+	if username == "" {
+		return false
+	}
 	cd.mux.RLock()
 	defer cd.mux.RUnlock()
-	if len(cd.generateLabelTrustedUsernames) == 0 {
-		return nil
-	}
-	return cd.generateLabelTrustedUsernames.Clone()
+	return cd.generateLabelTrustedUsernames.Has(username)
 }
 
 func (cd *configuration) Load(cm *corev1.ConfigMap) {

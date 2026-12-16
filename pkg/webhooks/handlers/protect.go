@@ -99,7 +99,7 @@ func isTrustedUsername(username string, configuration config.Configuration) bool
 	if username == "" || configuration == nil {
 		return false
 	}
-	return configuration.GetGenerateLabelTrustedUsernames().Has(username)
+	return configuration.IsGenerateLabelTrustedUsername(username)
 }
 
 func isEndpointsController(username string) bool {

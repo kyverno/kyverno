@@ -253,9 +253,10 @@ func TestConfiguration_Unload_ResetsUpdateRequestThresholdAndMatchConditions(t *
 	assert.Nil(t, cfg.GetMatchConditions())
 }
 
-func TestConfiguration_GetGenerateLabelTrustedUsernames(t *testing.T) {
+func TestConfiguration_IsGenerateLabelTrustedUsername(t *testing.T) {
 	cfg := NewDefaultConfiguration(false)
-	assert.Equal(t, 0, cfg.GetGenerateLabelTrustedUsernames().Len())
+	assert.False(t, cfg.IsGenerateLabelTrustedUsername(""))
+	assert.False(t, cfg.IsGenerateLabelTrustedUsername("system:serviceaccount:custom-ns:controller-a"))
 
 	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: "kyverno", Namespace: "kyverno"},
@@ -264,21 +265,17 @@ func TestConfiguration_GetGenerateLabelTrustedUsernames(t *testing.T) {
 		},
 	}
 	cfg.Load(cm)
-	trusted := cfg.GetGenerateLabelTrustedUsernames()
-	assert.Equal(t, 2, trusted.Len())
-	assert.True(t, trusted.Has("system:serviceaccount:custom-ns:controller-a"))
-	assert.True(t, trusted.Has("system:serviceaccount:ops:controller-b"))
-
-	// Mutating returned set must not mutate internal configuration state
-	trusted.Insert("system:serviceaccount:attacker:spoof")
-	assert.False(t, cfg.GetGenerateLabelTrustedUsernames().Has("system:serviceaccount:attacker:spoof"))
+	assert.True(t, cfg.IsGenerateLabelTrustedUsername("system:serviceaccount:custom-ns:controller-a"))
+	assert.True(t, cfg.IsGenerateLabelTrustedUsername("system:serviceaccount:ops:controller-b"))
+	assert.False(t, cfg.IsGenerateLabelTrustedUsername("system:serviceaccount:attacker:spoof"))
+	assert.False(t, cfg.IsGenerateLabelTrustedUsername(""))
 
 	// Reloading with nil Data resets to empty
 	cfg.Load(&corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: "kyverno", Namespace: "kyverno"},
 		Data:       nil,
 	})
-	assert.Equal(t, 0, cfg.GetGenerateLabelTrustedUsernames().Len())
+	assert.False(t, cfg.IsGenerateLabelTrustedUsername("system:serviceaccount:custom-ns:controller-a"))
 
 	// Reloading without the key resets to empty
 	cfg.Load(cm)
@@ -286,11 +283,11 @@ func TestConfiguration_GetGenerateLabelTrustedUsernames(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "kyverno", Namespace: "kyverno"},
 		Data:       map[string]string{},
 	})
-	assert.Equal(t, 0, cfg.GetGenerateLabelTrustedUsernames().Len())
+	assert.False(t, cfg.IsGenerateLabelTrustedUsername("system:serviceaccount:custom-ns:controller-a"))
 
 	// Reload and then unload via Load(nil) resets to empty
 	cfg.Load(cm)
-	assert.Equal(t, 2, cfg.GetGenerateLabelTrustedUsernames().Len())
+	assert.True(t, cfg.IsGenerateLabelTrustedUsername("system:serviceaccount:custom-ns:controller-a"))
 	cfg.Load(nil)
-	assert.Equal(t, 0, cfg.GetGenerateLabelTrustedUsernames().Len())
+	assert.False(t, cfg.IsGenerateLabelTrustedUsername("system:serviceaccount:custom-ns:controller-a"))
 }

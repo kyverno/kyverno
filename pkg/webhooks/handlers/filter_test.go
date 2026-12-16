@@ -42,8 +42,8 @@ func (m *mockConfiguration) GetMaxContextSize() int64 {
 	return config.DefaultMaxContextSize
 }
 
-func (m *mockConfiguration) GetGenerateLabelTrustedUsernames() sets.Set[string] {
-	return sets.New[string]()
+func (m *mockConfiguration) IsGenerateLabelTrustedUsername(string) bool {
+	return false
 }
 
 func (m *mockConfiguration) IsExcluded(username string, groups []string, roles []string, clusterroles []string) bool {
