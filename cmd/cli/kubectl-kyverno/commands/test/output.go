@@ -169,6 +169,26 @@ func printCheckResult(
 	return nil
 }
 
+// hasUniqueMissingResource reports whether a legacy selector identifies exactly
+// one explicitly selected missing resource. A bare name has no namespace scope.
+func hasUniqueMissingResource(selector string, missingKeys map[string]struct{}) bool {
+	matched := false
+	for key := range missingKeys {
+		parts := strings.SplitN(key, ",", 4)
+		if len(parts) != 4 || parts[0] == "" || parts[1] == "" {
+			continue
+		}
+		if selector != parts[3] && selector != parts[2]+"/"+parts[3] {
+			continue
+		}
+		if matched {
+			return false
+		}
+		matched = true
+	}
+	return matched
+}
+
 // a test that contains a policy that may contain several rules
 func printTestResult(
 	tests []v1alpha1.TestResult,
@@ -189,6 +209,8 @@ func printTestResult(
 		}
 		var resources []string
 		seenResources := make(map[string]struct{})
+		missingLegacy := make(map[string]struct{})
+		missingKeys := make(map[string]struct{})
 		addResource := func(resource string) {
 			if _, found := seenResources[resource]; !found {
 				seenResources[resource] = struct{}{}
@@ -224,6 +246,11 @@ func printTestResult(
 			if !matched {
 				// Keep an explicit missing target so the normal Not found path
 				// reports it even when another selector matched a resource.
+				if len(strings.SplitN(r, ",", 4)) == 4 {
+					missingKeys[r] = struct{}{}
+				} else {
+					missingLegacy[r] = struct{}{}
+				}
 				addResource(r)
 			}
 		}
@@ -251,7 +278,9 @@ func printTestResult(
 				if kind == "" {
 					kind = test.Kind
 				}
-				addResource(strings.Join([]string{apiVersion, kind, resourceSpec.Namespace, resourceSpec.Name}, ","))
+				key := strings.Join([]string{apiVersion, kind, resourceSpec.Namespace, resourceSpec.Name}, ",")
+				missingKeys[key] = struct{}{}
+				addResource(key)
 			}
 		}
 
@@ -266,6 +295,12 @@ func printTestResult(
 		}
 
 		for _, resource := range resources {
+			// Prefer an explicitly declared identity when a missing legacy
+			// selector has exactly one such match. Do not infer a namespace
+			// or GVK for a bare name or discard an ambiguous selector.
+			if _, missing := missingLegacy[resource]; missing && hasUniqueMissingResource(resource, missingKeys) {
+				continue
+			}
 			var rows []table.Row
 			var resourceSkipped bool
 			if _, ok := trigger[resource]; ok {
