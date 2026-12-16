@@ -272,13 +272,25 @@ func (f *IvFuncs) payloadForArch(ctx context.Context, image, attestation, arch s
 	if !isIndex {
 		return f.payload(ctx, image, attestation)
 	}
+	key := pendingKey(image, attestation)
+	if len(refs) > 1 {
+		// The matching platform images can carry different payloads, so returning
+		// one of them could let a content check pass on another's document. Only a
+		// payload verified on the index itself covers all of them.
+		if !f.platformImagePayload[key] {
+			if payload, err := f.payload(ctx, image, attestation); err == nil {
+				f.traceStep(trace.VerificationStep{Path: trace.VerifyPathPayload, Image: image, Detail: "from the index, which covers every platform"})
+				return payload, nil
+			}
+		}
+		return nil, fmt.Errorf("%q matches %d platform images of image %s, which can carry different payloads: pass an arch that matches one platform, such as linux/arm/v7", arch, len(refs), image)
+	}
 	child := refs[0]
 	payload, err := f.payload(ctx, child, attestation)
 	if err == nil {
 		f.traceStep(trace.VerificationStep{Path: trace.VerifyPathPayload, Image: child, Detail: "verified on this platform image earlier in the request"})
 		return payload, nil
 	}
-	key := pendingKey(image, attestation)
 	if attestors, ok := f.verifiedAttestors[key]; ok {
 		if n, verr := f.verifyAttestations(ctx, child, attestation, attestors, verifyMode{}); verr == nil && n > 0 {
 			f.traceStep(trace.VerificationStep{Path: trace.VerifyPathPayload, Image: child, Detail: "verified on this platform image now"})

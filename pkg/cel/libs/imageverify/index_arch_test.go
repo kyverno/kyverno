@@ -2,12 +2,16 @@ package imageverify
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/cel-go/cel"
 	gcrv1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/empty"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
+	"github.com/google/go-containerregistry/pkg/v1/random"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	imageverifycache "github.com/kyverno/kyverno/pkg/image/verification/cache"
 	"github.com/kyverno/kyverno/pkg/toggle"
@@ -172,4 +176,32 @@ func (it *indexTest) runtimeWithCache(t *testing.T, cache imageverifycache.Clien
 	require.NoError(t, err)
 	ctx := toggle.NewContext(context.Background(), indexChildrenToggles{enabled: true})
 	return NewRuntimeForPolicy(ctx, it.base, imgCtx, cache, NewImageVerificationResults(), nil, "").functions
+}
+
+// An arch that matches several platform images, such as "amd64" for amd64/v2
+// and amd64/v3, can't choose one payload, so extractPayload fails closed. A full
+// platform chooses one.
+func Test_arch_payload_fails_when_arch_matches_several_platforms(t *testing.T) {
+	t.Parallel()
+	it := newIndexTest(t, false)
+	var idx gcrv1.ImageIndex = empty.Index
+	for _, variant := range []string{"v2", "v3"} {
+		img, err := random.Image(8, 1)
+		require.NoError(t, err)
+		idx = mutate.AppendManifests(idx, mutate.IndexAddendum{Add: img, Descriptor: gcrv1.Descriptor{Platform: &gcrv1.Platform{OS: "linux", Architecture: "amd64", Variant: variant}}})
+	}
+	require.NoError(t, remote.WriteIndex(it.repo.Tag("variants"), idx))
+	digest, err := idx.Digest()
+	require.NoError(t, err)
+	it.image = it.repo.Digest(digest.String()).String()
+	manifest, err := idx.IndexManifest()
+	require.NoError(t, err)
+	it.children = manifest.Manifests
+	it.attach(t, it.children[0], `{"signed":true,"variant":"v2"}`)
+	it.attach(t, it.children[1], `{"signed":true,"variant":"v3"}`)
+	f := it.runtime(t, true)
+
+	require.Equal(t, int64(1), it.verifyAttestations(f))
+	assert.Contains(t, fmt.Sprint(it.payloadForArch(f, "amd64")), "matches 2 platform images")
+	assert.Equal(t, map[string]any{"signed": true, "variant": "v3"}, it.payloadForArch(f, "linux/amd64/v3"))
 }

@@ -1,6 +1,3 @@
-# Run with FLAG_ENABLE_MULTI_ARCH_IMAGE_VERIFICATION=true (see the
-# test-cli-local-ivpols target): with the fallback on, an index whose platform
-# images each carry the attestation passes.
 apiVersion: cli.kyverno.io/v1alpha1
 kind: Test
 metadata:
