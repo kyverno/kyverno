@@ -82,3 +82,29 @@ func TestAttemptCheckEndpoints_GetPath(t *testing.T) {
 		})
 	}
 }
+
+func TestAttemptCheckEndpoints_LabelServiceName(t *testing.T) {
+	tests := []struct {
+		name    string
+		ready   *bool
+		wantErr error
+	}{
+		{name: "ready-label-only", ready: boolPtr(true), wantErr: nil},
+		{name: "not-ready-label-only", ready: boolPtr(false), wantErr: errNoReadyEndpoints},
+		{name: "nil-ready-label-only", ready: nil, wantErr: errNoReadyEndpoints},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			slice := newEndpointSlice("svc-manual", "default", "", tt.ready)
+			slice.OwnerReferences = nil
+			slice.Labels = map[string]string{discoveryv1.LabelServiceName: "svc"}
+			clientset := fake.NewClientset(slice)
+
+			err := attemptCheckEndpoints(context.Background(), clientset, "svc", "default", nil)
+			if err != tt.wantErr {
+				t.Fatalf("expected error %v, got %v", tt.wantErr, err)
+			}
+		})
+	}
+}
