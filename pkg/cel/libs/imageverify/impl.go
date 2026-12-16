@@ -646,7 +646,13 @@ func (f *IvFuncs) payloadCall(imageVal, attestationVal ref.Val, arch string) ref
 	done := f.traceCall("extractPayload", image, attestation, arch, nil)
 	var payload any
 	if arch == "" {
-		payload, err = f.payload(ctx, image, attestation)
+		if f.platformImagePayload[pendingKey(image, attestation)] {
+			// The platform images can carry different payloads, so returning one of
+			// them would let a content check pass on another platform's document.
+			err = fmt.Errorf("attestation %s of image %s was verified on its platform images, which can carry different payloads: pass an arch to extractPayload to choose one", attestation, image)
+		} else {
+			payload, err = f.payload(ctx, image, attestation)
+		}
 	} else {
 		payload, err = f.payloadForArch(ctx, image, attestation, arch)
 	}

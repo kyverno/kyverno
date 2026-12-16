@@ -108,7 +108,8 @@ func Test_cosign_bundle_attestation_fallback(t *testing.T) {
 				assert.Contains(t, fmt.Sprint(payload.Value()), "failed to get payload", "no unverified payload is exposed")
 				return
 			}
-			assert.Equal(t, "amd64", predicateArch(t, payload.Value()), "the first platform image's payload")
+			assertNeedsArch(t, payload.Value(), "without arch")
+			assert.Equal(t, "amd64", predicateArch(t, it.payloadForArch(f, "amd64")))
 			assert.Equal(t, "arm64", predicateArch(t, it.payloadForArch(f, "arm64")))
 		})
 	}

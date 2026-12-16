@@ -125,7 +125,8 @@ func TestImageVerificationResults_conflicting_digests(t *testing.T) {
 	for _, order := range [][2]string{{"ghcr.io/kyverno/app@sha256:a", "ghcr.io/kyverno/app@sha256:b"}, {"ghcr.io/kyverno/app@sha256:b", "ghcr.io/kyverno/app@sha256:a"}} {
 		l := NewImageVerificationResults()
 		l.RecordResolved(img, order[0], true)
-		l.RecordPlatformsResolved(img, order[1], []string{"sha256:c"}, []string{"sha256:c"})
+		l.Resolve(img, order[1])
+		l.RecordPlatforms(img, []string{"sha256:c"}, []string{"sha256:c"})
 		verified, attempted := l.Status(img)
 		assert.False(t, verified)
 		assert.True(t, attempted)
@@ -137,4 +138,18 @@ func TestImageVerificationResults_conflicting_digests(t *testing.T) {
 	l.RecordResolved(img, "ghcr.io/kyverno/app@sha256:a", true)
 	verified, _ := l.Status(img)
 	assert.True(t, verified, "the same digest keeps its results")
+}
+
+// A cache hit keeps the reference as the Pod spells it, while a fresh check
+// gets the registry's normalized form. The same digest spelled two ways isn't
+// a conflict.
+func TestImageVerificationResults_same_digest_spelled_differently(t *testing.T) {
+	t.Parallel()
+	const img = "nginx@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	l := NewImageVerificationResults()
+	l.RecordResolved(img, img, true)
+	l.RecordResolved(img, "index.docker.io/library/"+img, true)
+	verified, attempted := l.Status(img)
+	assert.True(t, verified)
+	assert.True(t, attempted)
 }

@@ -188,8 +188,8 @@ func Test_index_children_attestation_every_platform_verified(t *testing.T) {
 	f := it.runtime(t, true)
 	assert.Equal(t, int64(1), it.verifyAttestations(f))
 
-	payload := f.payload_string_string(f.NativeToValue(it.image), f.NativeToValue("sbom"))
-	assert.Equal(t, map[string]any{"signed": true}, payload.Value())
+	assertNeedsArch(t, it.extractPayload(f))
+	assert.Equal(t, map[string]any{"signed": true}, it.payloadForArch(f, "amd64"))
 }
 
 func Test_index_children_attestation_missing_platform_denies(t *testing.T) {
@@ -283,11 +283,11 @@ func Test_index_children_signature(t *testing.T) {
 	assert.Equal(t, int64(1), it.verifySignatures(it.runtime(t, true)), "BuildKit attestation manifest is skipped")
 }
 
-func Test_imageIndexChildren_single_image(t *testing.T) {
+func Test_platformImages_single_image(t *testing.T) {
 	t.Parallel()
-	digests, err := imageIndexChildren(&imagedataloader.ImageData{})
+	images, err := platformImages(&imagedataloader.ImageData{})
 	require.NoError(t, err)
-	assert.Empty(t, digests)
+	assert.Empty(t, images)
 }
 
 func Test_describesPlatformImage(t *testing.T) {
@@ -311,7 +311,8 @@ func Test_describesPlatformImage(t *testing.T) {
 		{"buildkit attestation", with(func(d *gcrv1.Descriptor) { d.Platform = &gcrv1.Platform{OS: "unknown", Architecture: "unknown"} }), false},
 		{"oci config artifact type", with(func(d *gcrv1.Descriptor) { d.ArtifactType = string(ggcrtypes.OCIConfigJSON) }), true},
 		{"docker config artifact type", with(func(d *gcrv1.Descriptor) { d.ArtifactType = string(ggcrtypes.DockerConfigJSON) }), true},
-		{"referrer artifact type", with(func(d *gcrv1.Descriptor) { d.ArtifactType = sbomType }), false},
+		// containerd and CRI-O ignore artifactType, so an entry that sets it can still be pulled
+		{"referrer artifact type", with(func(d *gcrv1.Descriptor) { d.ArtifactType = sbomType }), true},
 		{"nested index", with(func(d *gcrv1.Descriptor) { d.MediaType = ggcrtypes.OCIImageIndex }), false},
 	}
 	for _, tt := range tests {

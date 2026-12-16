@@ -88,8 +88,7 @@ func Test_arch_payload_returns_each_platform(t *testing.T) {
 	require.Equal(t, int64(1), it.verifyAttestations(f))
 	assert.Equal(t, map[string]any{"signed": true, "arch": "arm64"}, it.payloadForArch(f, "arm64"))
 	assert.Equal(t, map[string]any{"signed": true, "arch": "amd64"}, it.payloadForArch(f, "amd64"))
-	assert.Equal(t, map[string]any{"signed": true, "arch": "amd64"},
-		f.payload_string_string(f.NativeToValue(it.image), f.NativeToValue("sbom")).Value(), "without arch, the first platform")
+	assertNeedsArch(t, it.extractPayload(f), "without arch")
 }
 
 func Test_arch_payload_after_cache_hit(t *testing.T) {

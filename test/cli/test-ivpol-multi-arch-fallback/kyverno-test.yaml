@@ -1,0 +1,26 @@
+# Run with FLAG_ENABLE_MULTI_ARCH_IMAGE_VERIFICATION=true (see the
+# test-cli-local-ivpols target): with the fallback on, an index whose platform
+# images each carry the attestation passes.
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: multi-arch-fallback
+policies:
+- sbom.yaml
+resources:
+- pods.yaml
+results:
+- isImageValidatingPolicy: true
+  kind: Pod
+  policy: multiarch-sbom
+  resources:
+  - platform-missing
+  - unsigned
+  result: fail
+- isImageValidatingPolicy: true
+  kind: Pod
+  policy: multiarch-sbom
+  resources:
+  - index-signed
+  - platforms-signed
+  result: pass

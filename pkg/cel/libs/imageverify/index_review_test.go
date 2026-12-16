@@ -237,24 +237,30 @@ func (it *indexTest) extractPayload(f *IvFuncs) any {
 	return f.payload_string_string(f.NativeToValue(it.image), f.NativeToValue("sbom")).Value()
 }
 
-// The fallback exposes only the referrers the current attestor verified on the
-// first platform image, not ones an earlier check verified on it.
-func Test_fallback_exposes_only_this_attestors_referrers(t *testing.T) {
+// assertNeedsArch checks that extractPayload without arch failed because the
+// attestation was verified on the platform images.
+func assertNeedsArch(t *testing.T, payload any, msgAndArgs ...any) {
+	t.Helper()
+	assert.Contains(t, fmt.Sprint(payload), "pass an arch to extractPayload", msgAndArgs...)
+}
+
+// After a fallback, extractPayload without arch fails, even when another
+// attestor verified the index: the platform images can carry different payloads,
+// and a content check must not pass on another platform's document.
+func Test_fallback_payload_needs_arch(t *testing.T) {
 	t.Parallel()
 	it := newIndexTest(t, false)
-	it.attach(t, it.children[0], `{"signed":true,"by":"a"}`)
 	it.attach(t, it.children[0], `{"signed":true,"by":"b","arch":"amd64"}`)
 	it.attach(t, it.children[1], `{"signed":true,"by":"b","arch":"arm64"}`)
 	f := it.runtime(t, true)
 
-	require.Equal(t, int64(1), it.verifyAttestationsWith(f, []v1beta1.Attestor{notaryAttestor("a")}, "amd64"), "attestor a verifies the amd64 platform image")
 	require.Equal(t, int64(1), it.verifyAttestationsWith(f, []v1beta1.Attestor{notaryAttestor("b")}, ""))
-	assert.Equal(t, map[string]any{"signed": true, "by": "b", "arch": "amd64"}, it.extractPayload(f))
+	assertNeedsArch(t, it.extractPayload(f))
+	assert.Equal(t, map[string]any{"signed": true, "by": "b", "arch": "arm64"}, it.payloadForArch(f, "arm64"))
 }
 
 // When one attestor verifies the index and a later one falls back to the
-// platform images, extractPayload returns the first platform image's payload,
-// also after a cache hit.
+// platform images, extractPayload needs an arch, also after a cache hit.
 func Test_fallback_payload_comes_before_index_payload(t *testing.T) {
 	t.Parallel()
 	it := newIndexTest(t, false)
@@ -269,13 +275,15 @@ func Test_fallback_payload_comes_before_index_payload(t *testing.T) {
 
 	f := it.runtimeWithCache(t, cache)
 	require.Equal(t, int64(2), it.verifyAttestationsWith(f, attestors, ""))
-	assert.Equal(t, want, it.extractPayload(f))
+	assertNeedsArch(t, it.extractPayload(f))
+	assert.Equal(t, want, it.payloadForArch(f, "amd64"))
 
 	second := it.runtimeWithCache(t, cache)
 	calls := it.notary.calls
 	require.Equal(t, int64(2), it.verifyAttestationsWith(second, attestors, ""))
 	require.Equal(t, calls, it.notary.calls, "the second call is a cache hit")
-	assert.Equal(t, want, it.extractPayload(second))
+	assertNeedsArch(t, it.extractPayload(second))
+	assert.Equal(t, want, it.payloadForArch(second, "amd64"))
 }
 
 // moveTag points tag v1 at a new index whose platform images carry no attestation.
@@ -412,7 +420,7 @@ func Test_partial_attestation_result_is_not_cached_as_failure(t *testing.T) {
 	for _, run := range []string{"first", "second"} {
 		f := it.runtimeWithCache(t, cache)
 		require.Equal(t, int64(1), it.verifyAttestationsWith(f, attestors, ""), run)
-		assert.Equal(t, map[string]any{"signed": true, "by": "a", "arch": "amd64"}, it.extractPayload(f), run)
+		assert.Equal(t, map[string]any{"signed": true, "by": "a", "arch": "amd64"}, it.payloadForArch(f, "amd64"), run)
 	}
 }
 
@@ -435,4 +443,27 @@ func Test_index_with_too_many_entries_fails(t *testing.T) {
 	f := it.runtime(t, true)
 	assert.Equal(t, int64(0), it.verifySignatures(f))
 	assert.Contains(t, strings.Join(f.diagnostics.entries, "\n"), fmt.Sprintf("more than the %d Kyverno reads", maxIndexEntries))
+}
+
+// An index entry that sets artifactType is still a platform image: containerd
+// and CRI-O pick an entry by platform alone. An unsigned arm64 image that sets
+// artifactType must not let the index verify.
+func Test_artifact_type_does_not_skip_a_platform_image(t *testing.T) {
+	t.Parallel()
+	it := newIndexTest(t, false)
+	signed, err := random.Image(8, 1)
+	require.NoError(t, err)
+	unsigned, err := random.Image(8, 1)
+	require.NoError(t, err)
+	idx := mutate.AppendManifests(empty.Index,
+		mutate.IndexAddendum{Add: signed, Descriptor: gcrv1.Descriptor{Platform: &gcrv1.Platform{OS: "linux", Architecture: "amd64"}}},
+		mutate.IndexAddendum{Add: unsigned, Descriptor: gcrv1.Descriptor{ArtifactType: "application/vnd.example.anything", Platform: &gcrv1.Platform{OS: "linux", Architecture: "arm64"}}},
+	)
+	require.NoError(t, remote.WriteIndex(it.repo.Tag("artifact-type"), idx))
+	it.image = it.repo.Tag("artifact-type").String()
+	digest, err := signed.Digest()
+	require.NoError(t, err)
+	it.notary.digest[digest.String()] = true
+
+	assert.Equal(t, int64(0), it.verifySignatures(it.runtime(t, true)))
 }

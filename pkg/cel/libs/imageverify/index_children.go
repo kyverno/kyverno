@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	gcrv1 "github.com/google/go-containerregistry/pkg/v1"
-	ggcrtypes "github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/cel/trace"
 	"github.com/kyverno/kyverno/pkg/toggle"
@@ -87,19 +86,6 @@ func platformImages(img *imagedataloader.ImageData) ([]gcrv1.Descriptor, error) 
 		return nil, fmt.Errorf("image index has %d platform images, more than the %d Kyverno verifies", len(images), maxPlatformImages)
 	}
 	return images, nil
-}
-
-// imageIndexChildren returns the digests of the platform images in img's image index.
-func imageIndexChildren(img *imagedataloader.ImageData) ([]string, error) {
-	images, err := platformImages(img)
-	if err != nil {
-		return nil, err
-	}
-	digests := make([]string, 0, len(images))
-	for _, desc := range images {
-		digests = append(digests, desc.Digest.String())
-	}
-	return digests, nil
 }
 
 // matchesArch reports whether platform matches arch. arch is an architecture
@@ -306,16 +292,13 @@ func (f *IvFuncs) payloadForArch(ctx context.Context, image, attestation, arch s
 	return f.payload(ctx, image, attestation)
 }
 
-// describesPlatformImage reports whether desc is a runnable image. OCI 1.1
-// registries can set an index entry's artifactType to its config media type,
-// so those two values still count as images.
+// describesPlatformImage reports whether desc is a runnable image. Only an
+// image manifest with an unknown platform, such as a BuildKit attestation
+// manifest, is skipped. The artifactType of an entry doesn't count: containerd
+// and CRI-O pick an entry by platform alone, and anyone who can push to the
+// repository can set artifactType on an unsigned image.
 func describesPlatformImage(desc gcrv1.Descriptor) bool {
 	if !desc.MediaType.IsImage() {
-		return false
-	}
-	switch desc.ArtifactType {
-	case "", string(ggcrtypes.DockerConfigJSON), string(ggcrtypes.OCIConfigJSON):
-	default:
 		return false
 	}
 	if desc.Platform == nil {

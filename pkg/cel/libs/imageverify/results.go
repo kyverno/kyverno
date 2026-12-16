@@ -1,6 +1,9 @@
 package imageverify
 
-import "sync"
+import (
+	"strings"
+	"sync"
+)
 
 // ImageVerificationResults records, per image, whether a real cryptographic
 // signature or attestation check succeeded. IVPOL analogue of CPOL's
@@ -86,19 +89,6 @@ func (r *ImageVerificationResults) RecordResolved(image, resolved string, verifi
 	r.record(image, verified)
 }
 
-// RecordPlatformsResolved records platform passes for image, like
-// RecordPlatforms, when a check of image resolved it to the digest reference
-// resolved.
-func (r *ImageVerificationResults) RecordPlatformsResolved(image, resolved string, all, passed []string) {
-	if r == nil || len(all) == 0 {
-		return
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.bind(image, resolved)
-	r.recordPlatforms(image, all, passed)
-}
-
 // Resolve notes that a check of image resolved it to the digest reference
 // resolved, without recording a result.
 func (r *ImageVerificationResults) Resolve(image, resolved string) {
@@ -111,11 +101,16 @@ func (r *ImageVerificationResults) Resolve(image, resolved string) {
 }
 
 // bind notes that image resolved to resolved. When an earlier check resolved it
-// to a different digest, image is marked as conflicting. An empty resolved is
-// ignored. The caller holds r.mu.
+// to a different digest, image is marked as conflicting. Only the digests are
+// compared, since a cache hit and a fresh check can spell the same reference
+// differently (nginx@sha256:... and index.docker.io/library/nginx@sha256:...).
+// An empty resolved is ignored. The caller holds r.mu.
 func (r *ImageVerificationResults) bind(image, resolved string) {
 	if resolved == "" {
 		return
+	}
+	if i := strings.LastIndex(resolved, "@"); i >= 0 {
+		resolved = resolved[i+1:]
 	}
 	if r.resolved == nil {
 		r.resolved = make(map[string]string)

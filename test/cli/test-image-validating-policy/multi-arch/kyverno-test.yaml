@@ -17,6 +17,7 @@ results:
   policy: multiarch-sbom
   resources:
   - platform-missing
+  - platforms-signed
   - unsigned
   result: fail
 - isImageValidatingPolicy: true
@@ -24,7 +25,6 @@ results:
   policy: multiarch-sbom
   resources:
   - index-signed
-  - platforms-signed
   result: pass
 - isImageValidatingPolicy: true
   kind: Pod
