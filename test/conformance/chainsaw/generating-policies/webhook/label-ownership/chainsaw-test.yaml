@@ -66,11 +66,19 @@ spec:
           namespace="gpol-label-ownership-target"
           prev_trusted=$(kubectl get configmap kyverno -n kyverno -o jsonpath='{.data.generateLabelTrustedUsernames}' 2>/dev/null || true)
           restore_config() {
+            local rc=$?
+            local patch_json
             if [ -n "$prev_trusted" ]; then
-              kubectl patch configmap kyverno -n kyverno --type=merge -p "{\"data\":{\"generateLabelTrustedUsernames\":\"${prev_trusted}\"}}" >/dev/null || true
+              if command -v jq >/dev/null 2>&1; then
+                patch_json=$(jq -cn --arg v "$prev_trusted" '{"data":{"generateLabelTrustedUsernames":$v}}')
+              else
+                patch_json=$(python3 -c 'import json,sys; print(json.dumps({"data":{"generateLabelTrustedUsernames":sys.argv[1]}}))' "$prev_trusted")
+              fi
             else
-              kubectl patch configmap kyverno -n kyverno --type=merge -p '{"data":{"generateLabelTrustedUsernames":null}}' >/dev/null || true
+              patch_json='{"data":{"generateLabelTrustedUsernames":null}}'
             fi
+            kubectl patch configmap kyverno -n kyverno --type=merge -p "$patch_json" >/dev/null || return 1
+            return "$rc"
           }
           trap restore_config EXIT
 
