@@ -1379,7 +1379,7 @@ func TestBuildWebhookRules_MutatingPolicyBuiltInVersionPrecondition(t *testing.T
 			webhooks := buildWebhookRules(
 				config.NewDefaultConfiguration(false),
 				"", config.MutatingPolicyWebhookName, "/mpol",
-				0, nil,
+				0, DefaultWebhookTimeout, nil,
 				[]engineapi.GenericPolicy{engineapi.NewMutatingPolicy(mpol)},
 				expressionCache,
 			)
