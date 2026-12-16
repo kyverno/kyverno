@@ -34,13 +34,19 @@ jobs:
         with:
           python-version: "3.13"
       # Setting up chart-testing downloads cosign and Python packages, which fails now and
-      # then on the runners, so wait and try once more.
+      # then on the runners, so clean up whatever the first attempt left behind, wait
+      # and try once more.
       - name: Set up chart-testing
         id: ct-setup
         uses: helm/chart-testing-action@6ec842c01de15ebb84c8627d2744a0c2f2755c9f # v2.8.0
         continue-on-error: true
-      - if: steps.ct-setup.outcome == 'failure'
-        run: sleep 30
+      - name: Clean up the failed chart-testing setup
+        if: steps.ct-setup.outcome == 'failure'
+        # The action creates its tool cache directory before downloading ct and skips
+        # the install when that directory exists, so a partial one breaks the retry.
+        run: |
+          rm -rf "${RUNNER_TOOL_CACHE:?}/ct"
+          sleep 30
       - name: Set up chart-testing (retry)
         if: steps.ct-setup.outcome == 'failure'
         uses: helm/chart-testing-action@6ec842c01de15ebb84c8627d2744a0c2f2755c9f # v2.8.0
@@ -83,6 +89,15 @@ jobs:
         run: |
           set -e
           make verify-background-controller-rbac
+      - name: Verify PolicyException namespace guard
+        # Asserts the chart refuses to render when policy exceptions are
+        # enabled without a namespace, including through each per-controller
+        # featuresOverride. The guard lives in the shared features helper, so
+        # a template refactor could silently drop it; this renders the chart
+        # and checks. It needs no cluster.
+        run: |
+          set -e
+          make verify-policyexceptions-namespace-guard
       - name: Verify scale-to-zero release scope
         run: bash scripts/verify-scale-to-zero-hook.sh
       - name: Verify restrict-sysctls allow-list

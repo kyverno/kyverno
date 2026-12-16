@@ -19,6 +19,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/breaker"
 	"github.com/kyverno/kyverno/pkg/cel/compiler"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
+	celpolicies "github.com/kyverno/kyverno/pkg/cel/policies"
 	mpolengine "github.com/kyverno/kyverno/pkg/cel/policies/mpol/engine"
 	"github.com/kyverno/kyverno/pkg/cel/requestbudget"
 	"github.com/kyverno/kyverno/pkg/client/clientset/versioned"
@@ -118,6 +119,12 @@ func (p *processor) Process(ur *kyvernov2.UpdateRequest) error {
 	mpol, err := p.GetPolicy(ur)
 	if mpol == nil {
 		return err
+	}
+	// the policy can move to another controller, such as Kyverno Authz, after the request was created;
+	// complete the request so it isn't retried against a policy the engine no longer compiles
+	if !celpolicies.IsKyvernoOwned(mpol.GetSpec()) {
+		logger.V(2).Info("skipping update request for a mutating policy owned by another controller", "ur", ur.GetName(), "policy", ur.Spec.GetPolicyKey())
+		return updateURStatus(p.statusControl, *ur, nil, nil)
 	}
 	// The request for a new policy can arrive before the engine has compiled that policy; return an
 	// error so it is retried with backoff, since evaluating now would match nothing and complete it

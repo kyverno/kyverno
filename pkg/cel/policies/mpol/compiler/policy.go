@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/managedfields"
+	"k8s.io/apimachinery/pkg/util/sets"
 	admission "k8s.io/apiserver/pkg/admission"
 	plugincel "k8s.io/apiserver/pkg/admission/plugin/cel"
 	"k8s.io/apiserver/pkg/admission/plugin/policy/mutating/patch"
@@ -33,9 +34,12 @@ type Policy struct {
 	targetMatchConditions []cel.Program
 	targetExpression      cel.Program
 	variables             map[string]cel.Program
-	auditAnnotations      map[string]cel.Program
-	exceptions            []compiler.Exception
-	matchConstraints      *admissionregistrationv1.MatchResources
+	// independentVariables are the variables whose value survives a mutation (see
+	// objectIndependentVariables). A variable not listed here is evaluated again.
+	independentVariables sets.Set[string]
+	auditAnnotations     map[string]cel.Program
+	exceptions           []compiler.Exception
+	matchConstraints     *admissionregistrationv1.MatchResources
 
 	// trace is set when the policy was compiled with tracing on. Only then are the traced
 	// fields below populated (they hold the ASTs trace.Build needs); with tracing off they are
@@ -105,17 +109,20 @@ func (p *Policy) match(
 }
 
 // appendVariables is the variable equivalent of match: record, when non-nil, is called for each
-// variable the first time it is actually read (variables are lazy), so a trace can be captured.
+// variable each time it is actually evaluated (variables are lazy), so a trace can be captured.
+// cache, when non-nil, keeps the values of the independent variables, so that the maps built
+// later in the same evaluation reuse them instead of evaluating them again.
 func (p *Policy) appendVariables(
 	ctx context.Context,
 	data map[string]any,
 	record func(name string, out ref.Val, err error),
+	cache map[string]ref.Val,
 ) *lazy.MapValue {
 	vars := lazy.NewMapValue(compiler.VariablesType)
 	data[compiler.VariablesKey] = vars
 
 	for name, variable := range p.variables {
-		vars.Append(name, func(*lazy.MapValue) ref.Val {
+		evaluate := func() ref.Val {
 			out, _, err := variable.ContextEval(ctx, data)
 			if record != nil {
 				record(name, out, err)
@@ -134,6 +141,18 @@ func (p *Policy) appendVariables(
 				return types.WrapErr(err)
 			}
 			return nil
+		}
+		reusable := cache != nil && p.independentVariables.Has(name)
+		vars.Append(name, func(*lazy.MapValue) ref.Val {
+			if !reusable {
+				return evaluate()
+			}
+			if out, ok := cache[name]; ok {
+				return out
+			}
+			out := evaluate()
+			cache[name] = out
+			return out
 		})
 	}
 
@@ -156,7 +175,7 @@ func (p *Policy) MatchesConditions(ctx context.Context, attr admission.Attribute
 	}
 	libs.BindRequestContext(ctx, contextProvider, data)
 
-	p.appendVariables(ctx, data, nil)
+	p.appendVariables(ctx, data, nil, nil)
 
 	result, err := p.match(ctx, data, p.matchConditions, nil)
 	if err != nil {
@@ -181,7 +200,7 @@ func (p *Policy) EvaluateTargetExpression(ctx context.Context, attr admission.At
 		return nil, err
 	}
 	libs.BindRequestContext(ctx, contextProvider, data)
-	p.appendVariables(ctx, data, nil)
+	p.appendVariables(ctx, data, nil, nil)
 	out, _, err := p.targetExpression.ContextEval(ctx, data)
 	if err != nil {
 		return nil, err
@@ -334,8 +353,9 @@ func (p *Policy) evaluate(
 		return &trace.Decision{Match: matchTraces, Variables: variableTraces, Mutations: mutationTraces, Verdict: verdict}
 	}
 
+	variableCache := map[string]ref.Val{}
 	if target {
-		p.appendVariables(ctx, data, recordVariable)
+		p.appendVariables(ctx, data, recordVariable, variableCache)
 		match, err := p.match(ctx, data, p.targetMatchConditions, recordMatch)
 		if err != nil {
 			verdict.Status, verdict.Message = trace.VerdictError, err.Error()
@@ -356,7 +376,7 @@ func (p *Policy) evaluate(
 	} else {
 		// variables are lazily bound and remain visible to trigger match conditions
 		// for backward compatibility with existing policies
-		p.appendVariables(ctx, data, recordVariable)
+		p.appendVariables(ctx, data, recordVariable, variableCache)
 		match, err := p.match(ctx, data, p.matchConditions, recordMatch)
 		if err != nil {
 			verdict.Status, verdict.Message = trace.VerdictError, err.Error()
@@ -425,15 +445,19 @@ func (p *Policy) evaluate(
 			verdict.Status, verdict.Message = trace.VerdictSkip, mutEval.NotApplied
 			return &EvaluationResult{Skipped: true, Trace: decision()}
 		}
+		if mutEval.NotApplied != "" {
+			// the object is unchanged, so the variables read from it are still current
+			continue
+		}
 
 		versionedAttributes.UpdateObject(newVersionedObject)
 
 		// the program data (the object) is supplied through the data map. we need to update
 		// the map to get the patched object from the previous patch
 		data[compiler.ObjectKey] = newVersionedObject.(*unstructured.Unstructured).Object
-		if p.jsonMode {
-			p.appendVariables(ctx, data, recordVariable)
-		}
+		// variables are cached on first read, so rebuild them against the patched object. Only
+		// those that depend on the object are evaluated again.
+		p.appendVariables(ctx, data, recordVariable, variableCache)
 	}
 
 	auditAnnotations, err := p.evaluateAuditAnnotations(ctx, data)

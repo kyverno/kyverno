@@ -1,0 +1,34 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/steptemplate-chainsaw-v1alpha1.json
+# Waits until admission denies the resource in ($file) with a message that
+# contains ($message). A policy can report ready shortly before the API server
+# calls its webhook, so use this after a policy-ready step and before the first
+# step that expects a denial. It sends server-side dry-run requests, so nothing
+# is created.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: StepTemplate
+metadata:
+  name: wait-admission-denied
+spec:
+  try:
+  - script:
+      timeout: 1m
+      env:
+      - name: FILE
+        value: ($file)
+      - name: MESSAGE
+        value: ($message)
+      content: |
+        # Bound each request so a stalled API server or webhook can't use up the
+        # whole script timeout, and stop retrying well before that timeout.
+        # Chainsaw runs scripts with sh, so use date rather than bash's SECONDS.
+        deadline=$(($(date +%s) + 45))
+        while [ "$(date +%s)" -lt "$deadline" ]; do
+          if ! out=$(kubectl create -f "$FILE" --dry-run=server --request-timeout=5s -o name 2>&1); then
+            case "$out" in
+              *"$MESSAGE"*) exit 0 ;;
+            esac
+          fi
+          sleep 1
+        done
+        echo "admission did not deny $FILE with \"$MESSAGE\" within 45s; last output: $out" >&2
+        exit 1

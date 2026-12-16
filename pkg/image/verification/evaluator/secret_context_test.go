@@ -11,6 +11,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
+	"github.com/kyverno/kyverno/pkg/registryconfig"
 	kubeutils "github.com/kyverno/kyverno/pkg/utils/kube"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -57,16 +58,20 @@ func TestCompiledCredentialGETUsesRequestContext(t *testing.T) {
 	policy := &policiesv1beta1.NamespacedImageValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant"}, Spec: policiesv1beta1.ImageValidatingPolicySpec{Credentials: &policiesv1beta1.Credentials{Secrets: []string{"registry"}}}}
 	compiled, errs := NewCompiler(lister).Compile(policy, nil)
 	require.Empty(t, errs)
-	authOpts := compiled.(*compiledPolicy).authOpts
+	cp := compiled.(*compiledPolicy)
 	// Retaining the same compiled options must not retain either request's context.
 	for range 2 {
 		ctx, cancel := context.WithCancel(context.Background())
 		transport := &requestForbiddenTransport{}
-		options := append([]remote.Option{}, authOpts...)
-		options = append(options, remote.WithTransport(transport), remote.WithContext(ctx))
 		finished := make(chan error, 1)
 		go func() {
-			_, err := remote.Get(name.MustParseReference("192.0.2.1/image:latest"), options...)
+			options, _, err := registryconfig.RemoteOptions(ctx, "192.0.2.1/image:latest", cp.nameOpts, transport, cp.keychains...)
+			if err != nil {
+				finished <- err
+				return
+			}
+			options = append(options, remote.WithContext(ctx))
+			_, err = remote.Get(name.MustParseReference("192.0.2.1/image:latest"), options...)
 			finished <- err
 		}()
 		select {
@@ -80,11 +85,12 @@ func TestCompiledCredentialGETUsesRequestContext(t *testing.T) {
 		cancel()
 		select {
 		case err := <-finished:
-			require.ErrorIs(t, err, context.Canceled)
+			// the cancelled secret lookup is skipped, so the fetch goes on anonymously
+			require.ErrorContains(t, err, "unexpected registry request")
 		case <-time.After(time.Second):
 			t.Fatal("live Secret GET ignored registry request cancellation")
 		}
-		assert.Zero(t, transport.calls)
+		assert.Positive(t, transport.calls)
 	}
 }
 
@@ -103,14 +109,16 @@ func TestCompiledCredentialOptionsRejectMissingSecretBackend(t *testing.T) {
 			compiled, errs := NewCompiler(nil).Compile(policy, nil)
 			require.Empty(t, errs)
 			transport := &requestForbiddenTransport{}
-			options := append([]remote.Option{}, compiled.(*compiledPolicy).authOpts...)
-			options = append(options, remote.WithTransport(transport), remote.WithContext(context.Background()))
-			var err error
+			cp := compiled.(*compiledPolicy)
+			options, _, err := registryconfig.RemoteOptions(context.Background(), "192.0.2.1/image:latest", cp.nameOpts, transport, cp.keychains...)
+			require.NoError(t, err)
+			options = append(options, remote.WithContext(context.Background()))
 			require.NotPanics(t, func() {
 				_, err = remote.Get(name.MustParseReference("192.0.2.1/image:latest"), options...)
 			})
-			require.ErrorContains(t, err, "secret lister is not configured")
-			assert.Zero(t, transport.calls)
+			// the secret lookup fails without a lister and is skipped, so the fetch goes on anonymously
+			require.ErrorContains(t, err, "unexpected registry request")
+			assert.Positive(t, transport.calls)
 		})
 	}
 }

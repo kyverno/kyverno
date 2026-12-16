@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"strings"
 	"sync"
 
 	"github.com/google/cel-go/cel"
@@ -69,7 +70,8 @@ func referencesNamespaceObject(expression string) bool {
 		if found || node == nil {
 			return
 		}
-		if node.Kind() == celast.IdentKind && node.AsIdent() == namespaceObjectVarName {
+		if node.Kind() == celast.IdentKind && strings.TrimPrefix(node.AsIdent(), ".") == namespaceObjectVarName {
+			// the parser keeps the leading dot of a root-qualified name such as .namespaceObject
 			found = true
 		}
 	}))

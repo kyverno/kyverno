@@ -11,10 +11,12 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/kyverno/kyverno/api/kyverno"
 	"github.com/kyverno/kyverno/pkg/background/common"
+	"github.com/kyverno/kyverno/pkg/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -321,11 +323,10 @@ func TestWithProtection_NonKyvernoManagedResource(t *testing.T) {
 func TestWithGenerateLabelProtection(t *testing.T) {
 	t.Parallel()
 	const (
-		user                      = "system:serviceaccount:tenant:user"
-		certManagerControllerUser = "system:serviceaccount:cert-manager:cert-manager-controller"
-		kyvernoUser               = "system:serviceaccount:kyverno:kyverno-background-controller"
-		generatePolicy            = common.GeneratePolicyLabel
-		cloneSource               = common.GenerateTypeCloneSourceLabel
+		user           = "system:serviceaccount:tenant:user"
+		kyvernoUser    = "system:serviceaccount:kyverno:kyverno-background-controller"
+		generatePolicy = common.GeneratePolicyLabel
+		cloneSource    = common.GenerateTypeCloneSourceLabel
 	)
 	tests := []struct {
 		name                    string
@@ -355,248 +356,60 @@ func TestWithGenerateLabelProtection(t *testing.T) {
 			newLabels: map[string]string{generatePolicy: "sync-secrets"},
 		},
 		{
-			name:              "allows generate labels on create for CertificateRequest child resources with controller ownerReferences",
-			operation:         admissionv1.Create,
-			username:          certManagerControllerUser,
-			kind:              metav1.GroupVersionKind{Group: "cert-manager.io", Version: "v1", Kind: "CertificateRequest"},
-			newLabels:         map[string]string{generatePolicy: "sync-secrets"},
-			hasOwnerRef:       true,
-			ownerKind:         "Certificate",
-			isControllerOwner: true,
-			wantAllowed:       true,
-		},
-		{
-			name:              "denies generate labels on create for CertificateRequest by ordinary user even with controller ownerReferences",
+			name:              "denies generate labels on create with forged controller ownerReferences by ordinary user",
 			operation:         admissionv1.Create,
 			username:          user,
-			kind:              metav1.GroupVersionKind{Group: "cert-manager.io", Version: "v1", Kind: "CertificateRequest"},
+			kind:              metav1.GroupVersionKind{Group: "example.io", Version: "v1", Kind: "ChildResource"},
 			newLabels:         map[string]string{generatePolicy: "sync-secrets"},
 			hasOwnerRef:       true,
-			ownerKind:         "Certificate",
+			ownerKind:         "ParentResource",
 			isControllerOwner: true,
 			wantAllowed:       false,
 			wantError:         "generate labels can only be set by Kyverno",
 		},
 		{
-			name:              "denies generate labels on create for CertificateRequest by lookalike username in tenant namespace",
+			name:              "denies generate labels on create with forged non-controller ownerReferences by ordinary user",
 			operation:         admissionv1.Create,
-			username:          "system:serviceaccount:tenant:cert-manager-attacker",
-			kind:              metav1.GroupVersionKind{Group: "cert-manager.io", Version: "v1", Kind: "CertificateRequest"},
+			username:          user,
+			kind:              metav1.GroupVersionKind{Group: "example.io", Version: "v1", Kind: "ChildResource"},
 			newLabels:         map[string]string{generatePolicy: "sync-secrets"},
 			hasOwnerRef:       true,
-			ownerKind:         "Certificate",
-			isControllerOwner: true,
+			ownerKind:         "ParentResource",
+			isControllerOwner: false,
 			wantAllowed:       false,
 			wantError:         "generate labels can only be set by Kyverno",
 		},
 		{
-			name:              "denies generate labels on create for CertificateRequest by lookalike namespace",
-			operation:         admissionv1.Create,
-			username:          "system:serviceaccount:cert-manager-lookalike:cert-manager",
-			kind:              metav1.GroupVersionKind{Group: "cert-manager.io", Version: "v1", Kind: "CertificateRequest"},
-			newLabels:         map[string]string{generatePolicy: "sync-secrets"},
-			hasOwnerRef:       true,
-			ownerKind:         "Certificate",
-			isControllerOwner: true,
-			wantAllowed:       false,
-			wantError:         "generate labels can only be set by Kyverno",
-		},
-		{
-			name:              "denies generate labels on create for CertificateRequest by non-cert-manager service account",
-			operation:         admissionv1.Create,
-			username:          "system:serviceaccount:default:attacker",
-			kind:              metav1.GroupVersionKind{Group: "cert-manager.io", Version: "v1", Kind: "CertificateRequest"},
-			newLabels:         map[string]string{generatePolicy: "sync-secrets"},
-			hasOwnerRef:       true,
-			ownerKind:         "Certificate",
-			isControllerOwner: true,
-			wantAllowed:       false,
-			wantError:         "generate labels can only be set by Kyverno",
-		},
-		{
-			name:              "denies modifying generate labels on update for CertificateRequest with controller ownerReferences",
+			name:              "denies modifying generate labels on update with forged controller ownerReferences",
 			operation:         admissionv1.Update,
 			username:          user,
-			kind:              metav1.GroupVersionKind{Group: "cert-manager.io", Version: "v1", Kind: "CertificateRequest"},
+			kind:              metav1.GroupVersionKind{Group: "example.io", Version: "v1", Kind: "ChildResource"},
 			oldLabels:         map[string]string{generatePolicy: "sync-secrets"},
 			newLabels:         map[string]string{generatePolicy: "tampered"},
 			hasOwnerRef:       true,
-			ownerKind:         "Certificate",
+			ownerKind:         "ParentResource",
 			isControllerOwner: true,
 			wantAllowed:       false,
 			wantError:         "generate labels can only be set by Kyverno",
 		},
 		{
-			name:              "denies removing generate labels on update for CertificateRequest with controller ownerReferences",
+			name:              "denies removing generate labels on update with forged controller ownerReferences",
 			operation:         admissionv1.Update,
 			username:          user,
-			kind:              metav1.GroupVersionKind{Group: "cert-manager.io", Version: "v1", Kind: "CertificateRequest"},
+			kind:              metav1.GroupVersionKind{Group: "example.io", Version: "v1", Kind: "ChildResource"},
 			oldLabels:         map[string]string{generatePolicy: "sync-secrets"},
 			newLabels:         map[string]string{},
 			hasOwnerRef:       true,
-			ownerKind:         "Certificate",
+			ownerKind:         "ParentResource",
 			isControllerOwner: true,
 			wantAllowed:       false,
 			wantError:         "generate labels can only be set by Kyverno",
 		},
 		{
-			name:              "denies generate labels on create for CertificateRequest without controller ownerReferences by cert-manager",
+			name:              "denies generate labels on create for unconfigured third-party controller even with controller ownerReferences",
 			operation:         admissionv1.Create,
-			username:          certManagerControllerUser,
+			username:          "system:serviceaccount:cert-manager:cert-manager-controller",
 			kind:              metav1.GroupVersionKind{Group: "cert-manager.io", Version: "v1", Kind: "CertificateRequest"},
-			newLabels:         map[string]string{generatePolicy: "sync-secrets"},
-			hasOwnerRef:       true,
-			ownerKind:         "Certificate",
-			isControllerOwner: false,
-			wantAllowed:       false,
-			wantError:         "generate labels can only be set by Kyverno",
-		},
-		{
-			name:              "denies generate labels on create for CertificateRequest with incorrect controller owner kind by cert-manager",
-			operation:         admissionv1.Create,
-			username:          certManagerControllerUser,
-			kind:              metav1.GroupVersionKind{Group: "cert-manager.io", Version: "v1", Kind: "CertificateRequest"},
-			newLabels:         map[string]string{generatePolicy: "sync-secrets"},
-			hasOwnerRef:       true,
-			ownerKind:         "Service",
-			isControllerOwner: true,
-			wantAllowed:       false,
-			wantError:         "generate labels can only be set by Kyverno",
-		},
-		{
-			name:        "denies generate labels on create for CertificateRequest with absent ownerReferences by cert-manager",
-			operation:   admissionv1.Create,
-			username:    certManagerControllerUser,
-			kind:        metav1.GroupVersionKind{Group: "cert-manager.io", Version: "v1", Kind: "CertificateRequest"},
-			newLabels:   map[string]string{generatePolicy: "sync-secrets"},
-			hasOwnerRef: false,
-			wantAllowed: false,
-			wantError:   "generate labels can only be set by Kyverno",
-		},
-		{
-			name:              "denies generate labels on create for CertificateRequest without controller ownerReferences",
-			operation:         admissionv1.Create,
-			username:          user,
-			kind:              metav1.GroupVersionKind{Group: "cert-manager.io", Version: "v1", Kind: "CertificateRequest"},
-			newLabels:         map[string]string{generatePolicy: "sync-secrets"},
-			hasOwnerRef:       true,
-			ownerKind:         "Certificate",
-			isControllerOwner: false,
-			wantAllowed:       false,
-			wantError:         "generate labels can only be set by Kyverno",
-		},
-		{
-			name:              "denies generate labels on create for CertificateRequest with incorrect controller owner kind",
-			operation:         admissionv1.Create,
-			username:          user,
-			kind:              metav1.GroupVersionKind{Group: "cert-manager.io", Version: "v1", Kind: "CertificateRequest"},
-			newLabels:         map[string]string{generatePolicy: "sync-secrets"},
-			hasOwnerRef:       true,
-			ownerKind:         "Service",
-			isControllerOwner: true,
-			wantAllowed:       false,
-			wantError:         "generate labels can only be set by Kyverno",
-		},
-		{
-			name:              "allows generate labels on create for Order child resources with controller ownerReferences",
-			operation:         admissionv1.Create,
-			username:          certManagerControllerUser,
-			kind:              metav1.GroupVersionKind{Group: "acme.cert-manager.io", Version: "v1", Kind: "Order"},
-			newLabels:         map[string]string{generatePolicy: "sync-secrets"},
-			hasOwnerRef:       true,
-			ownerKind:         "CertificateRequest",
-			isControllerOwner: true,
-			wantAllowed:       true,
-		},
-		{
-			name:              "denies generate labels on create for Order by ordinary user even with controller ownerReferences",
-			operation:         admissionv1.Create,
-			username:          user,
-			kind:              metav1.GroupVersionKind{Group: "acme.cert-manager.io", Version: "v1", Kind: "Order"},
-			newLabels:         map[string]string{generatePolicy: "sync-secrets"},
-			hasOwnerRef:       true,
-			ownerKind:         "CertificateRequest",
-			isControllerOwner: true,
-			wantAllowed:       false,
-			wantError:         "generate labels can only be set by Kyverno",
-		},
-		{
-			name:              "denies modifying generate labels on update for Order with controller ownerReferences",
-			operation:         admissionv1.Update,
-			username:          user,
-			kind:              metav1.GroupVersionKind{Group: "acme.cert-manager.io", Version: "v1", Kind: "Order"},
-			oldLabels:         map[string]string{generatePolicy: "sync-secrets"},
-			newLabels:         map[string]string{generatePolicy: "tampered"},
-			hasOwnerRef:       true,
-			ownerKind:         "CertificateRequest",
-			isControllerOwner: true,
-			wantAllowed:       false,
-			wantError:         "generate labels can only be set by Kyverno",
-		},
-		{
-			name:              "denies removing generate labels on update for Order with controller ownerReferences",
-			operation:         admissionv1.Update,
-			username:          user,
-			kind:              metav1.GroupVersionKind{Group: "acme.cert-manager.io", Version: "v1", Kind: "Order"},
-			oldLabels:         map[string]string{generatePolicy: "sync-secrets"},
-			newLabels:         map[string]string{},
-			hasOwnerRef:       true,
-			ownerKind:         "CertificateRequest",
-			isControllerOwner: true,
-			wantAllowed:       false,
-			wantError:         "generate labels can only be set by Kyverno",
-		},
-		{
-			name:              "denies generate labels on create for Order without controller ownerReferences by cert-manager",
-			operation:         admissionv1.Create,
-			username:          certManagerControllerUser,
-			kind:              metav1.GroupVersionKind{Group: "acme.cert-manager.io", Version: "v1", Kind: "Order"},
-			newLabels:         map[string]string{generatePolicy: "sync-secrets"},
-			hasOwnerRef:       true,
-			ownerKind:         "CertificateRequest",
-			isControllerOwner: false,
-			wantAllowed:       false,
-			wantError:         "generate labels can only be set by Kyverno",
-		},
-		{
-			name:              "denies generate labels on create for Order with incorrect controller owner kind by cert-manager",
-			operation:         admissionv1.Create,
-			username:          certManagerControllerUser,
-			kind:              metav1.GroupVersionKind{Group: "acme.cert-manager.io", Version: "v1", Kind: "Order"},
-			newLabels:         map[string]string{generatePolicy: "sync-secrets"},
-			hasOwnerRef:       true,
-			ownerKind:         "Certificate",
-			isControllerOwner: true,
-			wantAllowed:       false,
-			wantError:         "generate labels can only be set by Kyverno",
-		},
-		{
-			name:        "denies generate labels on create for Order with absent ownerReferences by cert-manager",
-			operation:   admissionv1.Create,
-			username:    certManagerControllerUser,
-			kind:        metav1.GroupVersionKind{Group: "acme.cert-manager.io", Version: "v1", Kind: "Order"},
-			newLabels:   map[string]string{generatePolicy: "sync-secrets"},
-			hasOwnerRef: false,
-			wantAllowed: false,
-			wantError:   "generate labels can only be set by Kyverno",
-		},
-		{
-			name:              "denies generate labels on create for Order without controller ownerReferences",
-			operation:         admissionv1.Create,
-			username:          user,
-			kind:              metav1.GroupVersionKind{Group: "acme.cert-manager.io", Version: "v1", Kind: "Order"},
-			newLabels:         map[string]string{generatePolicy: "sync-secrets"},
-			hasOwnerRef:       true,
-			ownerKind:         "CertificateRequest",
-			isControllerOwner: false,
-			wantAllowed:       false,
-			wantError:         "generate labels can only be set by Kyverno",
-		},
-		{
-			name:              "denies generate labels on create for Order with incorrect controller owner kind",
-			operation:         admissionv1.Create,
-			username:          user,
-			kind:              metav1.GroupVersionKind{Group: "acme.cert-manager.io", Version: "v1", Kind: "Order"},
 			newLabels:         map[string]string{generatePolicy: "sync-secrets"},
 			hasOwnerRef:       true,
 			ownerKind:         "Certificate",
@@ -1081,7 +894,7 @@ func TestWithGenerateLabelProtection(t *testing.T) {
 				}
 			}
 
-			handler := inner.WithGenerateLabelProtection(kyvernoUser).WithProtection(test.protectManagedResources)
+			handler := inner.WithGenerateLabelProtection(nil, kyvernoUser).WithProtection(test.protectManagedResources)
 			response := handler(context.Background(), logr.Discard(), request, time.Now())
 			assert.Equal(t, test.wantAllowed, response.Allowed)
 			assert.Equal(t, test.wantAllowed, called)
@@ -1141,7 +954,7 @@ func TestWithGenerateLabelProtection_ControllerIdentities(t *testing.T) {
 				if operation == admissionv1.Update {
 					request.OldObject.Raw = resourceWithLabels(t, map[string]string{common.GeneratePolicyLabel: "old-policy"})
 				}
-				response := inner.WithGenerateLabelProtection(test.controllers...)(context.Background(), logr.Discard(), request, time.Now())
+				response := inner.WithGenerateLabelProtection(nil, test.controllers...)(context.Background(), logr.Discard(), request, time.Now())
 				assert.Equal(t, test.wantAllowed, response.Allowed)
 				assert.Equal(t, test.wantAllowed, called)
 				if !test.wantAllowed && assert.NotNil(t, response.Result) {
@@ -1154,7 +967,7 @@ func TestWithGenerateLabelProtection_ControllerIdentities(t *testing.T) {
 				request.OldObject = request.Object
 				request.Object.Raw = resourceWithLabels(t, map[string]string{common.GeneratePolicyLabel: "new-policy", "app": "edited"})
 				called = false
-				response = inner.WithGenerateLabelProtection(test.controllers...)(context.Background(), logr.Discard(), request, time.Now())
+				response = inner.WithGenerateLabelProtection(nil, test.controllers...)(context.Background(), logr.Discard(), request, time.Now())
 				assert.True(t, response.Allowed)
 				assert.True(t, called)
 			})
@@ -1200,7 +1013,7 @@ func TestWithGenerateLabelProtection_InvalidResources(t *testing.T) {
 			} else {
 				request.Object.Raw = []byte("invalid object")
 			}
-			response := inner.WithGenerateLabelProtection()(context.Background(), logr.Discard(), request, time.Now())
+			response := inner.WithGenerateLabelProtection(nil)(context.Background(), logr.Discard(), request, time.Now())
 			assert.False(t, called)
 			assert.False(t, response.Allowed)
 			assert.Equal(t, request.UID, response.UID)
@@ -1231,11 +1044,9 @@ func resourceWithLabelsAndOwnerRef(t *testing.T, targetKind string, labels map[s
 	apiVersion := "v1"
 	if targetKind == "CertificateRequest" {
 		apiVersion = "cert-manager.io/v1"
-	} else if targetKind == "Order" {
-		apiVersion = "acme.cert-manager.io/v1"
 	}
 	ownerAPIVersion := "v1"
-	if ownerKind == "Certificate" || ownerKind == "CertificateRequest" {
+	if ownerKind == "Certificate" {
 		ownerAPIVersion = "cert-manager.io/v1"
 	}
 	ownerRef := map[string]interface{}{
@@ -1260,4 +1071,202 @@ func resourceWithLabelsAndOwnerRef(t *testing.T, targetKind string, labels map[s
 	raw, err := json.Marshal(resource)
 	assert.NoError(t, err)
 	return raw
+}
+
+func TestWithGenerateLabelProtection_TrustedUsernamesConfig(t *testing.T) {
+	t.Parallel()
+	const (
+		trustedA    = "system:serviceaccount:custom-ns:controller-a"
+		trustedB    = "system:serviceaccount:ops:controller-b"
+		kyvernoUser = "system:serviceaccount:kyverno:kyverno-background-controller"
+	)
+
+	tests := []struct {
+		name          string
+		operation     admissionv1.Operation
+		trustedConfig string
+		username      string
+		oldLabels     map[string]string
+		newLabels     map[string]string
+		hasOwnerRef   bool
+		wantAllowed   bool
+	}{
+		{
+			name:          "allows configured trusted username on create",
+			operation:     admissionv1.Create,
+			trustedConfig: trustedA + ", " + trustedB,
+			username:      trustedA,
+			newLabels:     map[string]string{common.GeneratePolicyLabel: "sync-secrets"},
+			wantAllowed:   true,
+		},
+		{
+			name:          "allows second configured trusted username on create",
+			operation:     admissionv1.Create,
+			trustedConfig: trustedA + ", " + trustedB,
+			username:      trustedB,
+			newLabels:     map[string]string{common.GeneratePolicyLabel: "sync-secrets"},
+			wantAllowed:   true,
+		},
+		{
+			name:          "denies configured trusted username modifying generate labels on update",
+			operation:     admissionv1.Update,
+			trustedConfig: trustedA,
+			username:      trustedA,
+			oldLabels:     map[string]string{common.GeneratePolicyLabel: "old-policy"},
+			newLabels:     map[string]string{common.GeneratePolicyLabel: "tampered-policy"},
+			wantAllowed:   false,
+		},
+		{
+			name:          "denies configured trusted username stripping generate labels on update",
+			operation:     admissionv1.Update,
+			trustedConfig: trustedA,
+			username:      trustedA,
+			oldLabels:     map[string]string{common.GeneratePolicyLabel: "sync-secrets", kyverno.LabelAppManagedBy: kyverno.ValueKyvernoApp},
+			newLabels:     map[string]string{},
+			wantAllowed:   false,
+		},
+		{
+			name:          "allows configured trusted username updating ordinary labels with unchanged generate labels",
+			operation:     admissionv1.Update,
+			trustedConfig: trustedA,
+			username:      trustedA,
+			oldLabels:     map[string]string{common.GeneratePolicyLabel: "sync-secrets"},
+			newLabels:     map[string]string{common.GeneratePolicyLabel: "sync-secrets", "app": "edited"},
+			wantAllowed:   true,
+		},
+		{
+			name:          "allows delete regardless of trusted usernames config",
+			operation:     admissionv1.Delete,
+			trustedConfig: "",
+			username:      "system:serviceaccount:tenant:user",
+			oldLabels:     map[string]string{common.GeneratePolicyLabel: "sync-secrets"},
+			wantAllowed:   true,
+		},
+		{
+			name:          "denies unconfigured caller on create",
+			operation:     admissionv1.Create,
+			trustedConfig: trustedA,
+			username:      "system:serviceaccount:tenant:user",
+			newLabels:     map[string]string{common.GeneratePolicyLabel: "sync-secrets"},
+			wantAllowed:   false,
+		},
+		{
+			name:          "denies unconfigured caller on create even with forged controller ownerReferences",
+			operation:     admissionv1.Create,
+			trustedConfig: trustedA,
+			username:      "system:serviceaccount:tenant:attacker",
+			newLabels:     map[string]string{common.GeneratePolicyLabel: "sync-secrets"},
+			hasOwnerRef:   true,
+			wantAllowed:   false,
+		},
+		{
+			name:          "denies lookalike namespace on create",
+			operation:     admissionv1.Create,
+			trustedConfig: trustedA,
+			username:      "system:serviceaccount:custom-ns-evil:controller-a",
+			newLabels:     map[string]string{common.GeneratePolicyLabel: "sync-secrets"},
+			hasOwnerRef:   true,
+			wantAllowed:   false,
+		},
+		{
+			name:          "denies lookalike suffix on create",
+			operation:     admissionv1.Create,
+			trustedConfig: trustedA,
+			username:      trustedA + "-spoof",
+			newLabels:     map[string]string{common.GeneratePolicyLabel: "sync-secrets"},
+			hasOwnerRef:   true,
+			wantAllowed:   false,
+		},
+		{
+			name:          "does not expand wildcard patterns on create",
+			operation:     admissionv1.Create,
+			trustedConfig: "system:serviceaccount:*:controller-a",
+			username:      trustedA,
+			newLabels:     map[string]string{common.GeneratePolicyLabel: "sync-secrets"},
+			wantAllowed:   false,
+		},
+		{
+			name:          "denies empty username on create",
+			operation:     admissionv1.Create,
+			trustedConfig: " , , " + trustedA,
+			username:      "",
+			newLabels:     map[string]string{common.GeneratePolicyLabel: "sync-secrets"},
+			wantAllowed:   false,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := config.NewDefaultConfiguration(false)
+			cfg.Load(&corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: "kyverno", Namespace: "kyverno"},
+				Data:       map[string]string{"generateLabelTrustedUsernames": test.trustedConfig},
+			})
+
+			called := false
+			inner := AdmissionHandler(func(context.Context, logr.Logger, AdmissionRequest, time.Time) AdmissionResponse {
+				called = true
+				return admissionv1.AdmissionResponse{Allowed: true}
+			})
+
+			request := AdmissionRequest{AdmissionRequest: admissionv1.AdmissionRequest{
+				UID:       types.UID("trusted-username-config"),
+				Operation: test.operation,
+				Kind:      metav1.GroupVersionKind{Version: "v1", Kind: "ConfigMap"},
+				UserInfo:  authenticationv1.UserInfo{Username: test.username},
+			}}
+			if test.operation != admissionv1.Delete {
+				if test.hasOwnerRef {
+					request.Object.Raw = resourceWithLabelsAndOwnerRef(t, "ConfigMap", test.newLabels, "Parent", true)
+				} else {
+					request.Object.Raw = resourceWithLabels(t, test.newLabels)
+				}
+			}
+			if test.operation != admissionv1.Create {
+				request.OldObject.Raw = resourceWithLabels(t, test.oldLabels)
+			}
+
+			handler := inner.WithGenerateLabelProtection(cfg, kyvernoUser)
+			response := handler(context.Background(), logr.Discard(), request, time.Now())
+			assert.Equal(t, test.wantAllowed, response.Allowed)
+			assert.Equal(t, test.wantAllowed, called)
+			if !test.wantAllowed && assert.NotNil(t, response.Result) {
+				assert.Contains(t, response.Result.Message, "generate labels can only be set by Kyverno")
+			}
+		})
+	}
+
+	t.Run("dynamically reflects ConfigMap reloads and unloads", func(t *testing.T) {
+		t.Parallel()
+		cfg := config.NewDefaultConfiguration(false)
+		inner := AdmissionHandler(func(context.Context, logr.Logger, AdmissionRequest, time.Time) AdmissionResponse {
+			return admissionv1.AdmissionResponse{Allowed: true}
+		})
+		handler := inner.WithGenerateLabelProtection(cfg, kyvernoUser)
+		request := AdmissionRequest{AdmissionRequest: admissionv1.AdmissionRequest{
+			UID:       types.UID("dynamic-reload"),
+			Operation: admissionv1.Create,
+			Kind:      metav1.GroupVersionKind{Version: "v1", Kind: "ConfigMap"},
+			UserInfo:  authenticationv1.UserInfo{Username: trustedA},
+			Object:    runtime.RawExtension{Raw: resourceWithLabels(t, map[string]string{common.GeneratePolicyLabel: "sync-secrets"})},
+		}}
+
+		// Initially denied before ConfigMap is loaded
+		resp := handler(context.Background(), logr.Discard(), request, time.Now())
+		assert.False(t, resp.Allowed)
+
+		// Allowed after ConfigMap adds trustedA
+		cfg.Load(&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "kyverno", Namespace: "kyverno"},
+			Data:       map[string]string{"generateLabelTrustedUsernames": trustedA},
+		})
+		resp = handler(context.Background(), logr.Discard(), request, time.Now())
+		assert.True(t, resp.Allowed)
+
+		// Denied again after ConfigMap is unloaded
+		cfg.Load(nil)
+		resp = handler(context.Background(), logr.Discard(), request, time.Now())
+		assert.False(t, resp.Allowed)
+	})
 }

@@ -1,0 +1,28 @@
+apiVersion: policies.kyverno.io/v1beta1
+kind: PolicyException
+metadata:
+  name: metric-with-expiry
+  namespace: default
+spec:
+  policyRefs:
+    - name: metric-policy-a
+      kind: ValidatingPolicy
+    - name: metric-policy-b
+      kind: MutatingPolicy
+  expiresAt: "2099-01-01T00:00:00Z"
+  matchConditions:
+    - name: only-test
+      expression: "object.metadata.name == 'metric-test'"
+---
+apiVersion: policies.kyverno.io/v1beta1
+kind: PolicyException
+metadata:
+  name: metric-no-expiry
+  namespace: default
+spec:
+  policyRefs:
+    - name: metric-policy-a
+      kind: ValidatingPolicy
+  matchConditions:
+    - name: only-test
+      expression: "object.metadata.name == 'metric-test'"

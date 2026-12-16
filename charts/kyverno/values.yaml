@@ -95,7 +95,7 @@ upgrade:
     image:
       # -- (string) Image registry
       registry: ~
-      defaultRegistry: reg.kyverno.io
+      defaultRegistry: ghcr.io
       # -- (string) Image repository
       repository: kyverno/kyverno-cli
       # -- (string) Image tag
@@ -286,7 +286,7 @@ crds:
     image:
       # -- (string) Image registry
       registry: ~
-      defaultRegistry: reg.kyverno.io
+      defaultRegistry: ghcr.io
       # -- (string) Image repository
       repository: kyverno/kyverno-cli
       # -- (string) Image tag
@@ -430,6 +430,11 @@ config:
   # Set to 0 to disable the limit (not recommended for production).
   # @default -- 2Mi
   maxContextSize: ~
+
+  # -- Exact usernames trusted to set Kyverno generation labels on CREATE (for example, downstream controllers that copy parent labels onto child resources).
+  # A listed username bypasses generation-label protection on CREATE for every resource kind, not only child resources, so it can pre-create labeled objects that Kyverno later treats as its own downstream resources (for example, on cache restore).
+  # Only list cluster-trusted controller service accounts, never tenant accounts.
+  generateLabelTrustedUsernames: []
 
   # -- Resource types to be skipped by the Kyverno policy engine.
   # Make sure to surround each entry in quotes so that it doesn't get parsed as a nested YAML list.
@@ -1015,8 +1020,12 @@ features:
   policyExceptions:
     # -- Enables the feature
     enabled: false
-    # -- Restrict policy exceptions to a single namespace
-    # Set to "*" to allow exceptions in all namespaces
+    # -- The namespace that owns exceptions. A concrete namespace (recommended) accepts
+    # exceptions from that namespace only, and is also the central namespace that may except
+    # any cluster-scoped or namespaced policy. "*" allows a PolicyException from any namespace
+    # to apply to a cluster-scoped policy; a namespaced policy still only accepts exceptions
+    # from its own namespace. Leaving this empty accepts no exceptions, so rendering fails if
+    # enabled is true and namespace is empty.
     namespace: ''
   protectManagedResources:
     # -- Enables the feature
@@ -1371,7 +1380,7 @@ admissionController:
     image:
       # -- Image registry
       registry: ~
-      defaultRegistry: reg.kyverno.io
+      defaultRegistry: ghcr.io
       # -- Image repository
       repository: kyverno/kyvernopre
       # -- (string) Image tag
@@ -1420,7 +1429,7 @@ admissionController:
     image:
       # -- Image registry
       registry: ~
-      defaultRegistry: reg.kyverno.io
+      defaultRegistry: ghcr.io
       # -- Image repository
       repository: kyverno/kyverno
       # -- (string) Image tag
@@ -1695,7 +1704,7 @@ backgroundController:
   image:
     # -- Image registry
     registry: ~
-    defaultRegistry: reg.kyverno.io
+    defaultRegistry: ghcr.io
     # -- Image repository
     repository: kyverno/background-controller
     # -- Image tag
@@ -2071,7 +2080,7 @@ cleanupController:
   image:
     # -- Image registry
     registry: ~
-    defaultRegistry: reg.kyverno.io
+    defaultRegistry: ghcr.io
     # -- Image repository
     repository: kyverno/cleanup-controller
     # -- (string) Image tag
@@ -2451,7 +2460,7 @@ reportsController:
   image:
     # -- Image registry
     registry: ~
-    defaultRegistry: reg.kyverno.io
+    defaultRegistry: ghcr.io
     # -- Image repository
     repository: kyverno/reports-controller
     # -- (string) Image tag
