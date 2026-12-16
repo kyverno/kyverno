@@ -381,7 +381,7 @@ func TestCanGenerateVAP(t *testing.T) {
 		}},
 	}
 
-	ok, reason, _, err := CanGenerateVAP(nil, nil)
+	ok, reason, _, _, err := CanGenerateVAP(nil, nil)
 	require.NoError(t, err)
 	assert.False(t, ok)
 	assert.Contains(t, reason, "not enabled")
@@ -392,7 +392,7 @@ func TestCanGenerateVAP(t *testing.T) {
 		Spec:       policiesv1beta1.ValidatingPolicySpec{MatchConstraints: podsRule},
 	}
 	listCalled := false
-	ok, reason, _, err = CanGenerateVAP(vpolUnset, func() ([]policiesv1beta1.PolicyException, error) {
+	ok, reason, _, _, err = CanGenerateVAP(vpolUnset, func() ([]policiesv1beta1.PolicyException, error) {
 		listCalled = true
 		return nil, nil
 	})
@@ -416,7 +416,7 @@ func TestCanGenerateVAP(t *testing.T) {
 			Validations: []admissionregistrationv1.Validation{{Expression: "true"}},
 		},
 	}
-	ok, reason, _, err = CanGenerateVAP(vpolAdmissionOff, func() ([]policiesv1beta1.PolicyException, error) {
+	ok, reason, _, _, err = CanGenerateVAP(vpolAdmissionOff, func() ([]policiesv1beta1.PolicyException, error) {
 		listCalled = true
 		return nil, nil
 	})
@@ -425,7 +425,7 @@ func TestCanGenerateVAP(t *testing.T) {
 	assert.False(t, listCalled, "listExceptions must not run when admission evaluation is disabled")
 	assert.Contains(t, reason, "admission evaluation is disabled")
 
-	// Pod-controller autogen enabled skips VAP generation without calling listExceptions.
+	// Standard pod-controller autogen is eligible for native VAP generation and returns autogen configs.
 	vpolAutogen := &policiesv1beta1.ValidatingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "p"},
 		Spec: policiesv1beta1.ValidatingPolicySpec{
@@ -436,19 +436,35 @@ func TestCanGenerateVAP(t *testing.T) {
 			Validations: []admissionregistrationv1.Validation{{Expression: "true"}},
 		},
 	}
-	ok, reason, _, err = CanGenerateVAP(vpolAutogen, func() ([]policiesv1beta1.PolicyException, error) {
+	ok, reason, autogenConfigs, _, err := CanGenerateVAP(vpolAutogen, func() ([]policiesv1beta1.PolicyException, error) {
+		listCalled = true
+		return nil, nil
+	})
+	require.NoError(t, err)
+	assert.True(t, ok)
+	assert.Empty(t, reason)
+	assert.True(t, listCalled, "listExceptions must run when pod-controller autogen is eligible")
+	assert.NotEmpty(t, autogenConfigs)
+
+	// Unresolved pod-controller autogen target skips VAP generation without calling listExceptions.
+	listCalled = false
+	vpolUnresolvedAutogen := vpolAutogen.DeepCopy()
+	vpolUnresolvedAutogen.Spec.AutogenConfiguration.PodControllers = &policiesv1beta1.PodControllersGenerationConfiguration{
+		Controllers: []string{"nonexistent-custom-controller"},
+	}
+	ok, reason, _, _, err = CanGenerateVAP(vpolUnresolvedAutogen, func() ([]policiesv1beta1.PolicyException, error) {
 		listCalled = true
 		return nil, nil
 	})
 	require.NoError(t, err)
 	assert.False(t, ok)
-	assert.False(t, listCalled, "listExceptions must not run when pod-controller autogen is active")
-	assert.Contains(t, reason, "pod controllers autogen is enabled")
+	assert.False(t, listCalled, "listExceptions must not run when an autogen controller cannot be resolved")
+	assert.Contains(t, reason, "cannot be resolved")
 
 	// Eligible policy with blocking CEL PolicyException returns false.
 	vpolEligible := vpolAutogen.DeepCopy()
 	vpolEligible.Spec.AutogenConfiguration.PodControllers = &policiesv1beta1.PodControllersGenerationConfiguration{Controllers: []string{}}
-	ok, reason, _, err = CanGenerateVAP(vpolEligible, func() ([]policiesv1beta1.PolicyException, error) {
+	ok, reason, _, _, err = CanGenerateVAP(vpolEligible, func() ([]policiesv1beta1.PolicyException, error) {
 		return []policiesv1beta1.PolicyException{{
 			ObjectMeta: metav1.ObjectMeta{Name: "ex"},
 			Spec: policiesv1beta1.PolicyExceptionSpec{
@@ -462,7 +478,7 @@ func TestCanGenerateVAP(t *testing.T) {
 
 	// Exception-list callback failure propagates a non-nil error.
 	sentinelErr := errors.New("polex list failed")
-	ok, _, _, err = CanGenerateVAP(vpolEligible, func() ([]policiesv1beta1.PolicyException, error) {
+	ok, _, _, _, err = CanGenerateVAP(vpolEligible, func() ([]policiesv1beta1.PolicyException, error) {
 		return nil, sentinelErr
 	})
 	require.Error(t, err)
@@ -470,7 +486,7 @@ func TestCanGenerateVAP(t *testing.T) {
 	assert.False(t, ok)
 
 	// Eligible policy with compatible exceptions returns true.
-	ok, reason, _, err = CanGenerateVAP(vpolEligible, func() ([]policiesv1beta1.PolicyException, error) {
+	ok, reason, _, _, err = CanGenerateVAP(vpolEligible, func() ([]policiesv1beta1.PolicyException, error) {
 		return nil, nil
 	})
 	require.NoError(t, err)

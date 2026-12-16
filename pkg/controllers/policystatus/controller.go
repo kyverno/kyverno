@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	admissionregistrationv1informers "k8s.io/client-go/informers/admissionregistration/v1"
 	admissionregistrationv1listers "k8s.io/client-go/listers/admissionregistration/v1"
 	"k8s.io/client-go/tools/cache"
@@ -688,7 +689,7 @@ func (c controller) reconcileBeta1Conditions(ctx context.Context, policy enginea
 
 	if vapGenerated {
 		vpol := policy.AsValidatingPolicy()
-		canGen, _, _, err := admissionpolicy.CanGenerateVAP(vpol, func() ([]policiesv1beta1.PolicyException, error) {
+		canGen, _, autogenConfigs, _, err := admissionpolicy.CanGenerateVAP(vpol, func() ([]policiesv1beta1.PolicyException, error) {
 			return admissionpolicy.ListMatchingCELExceptions(
 				c.celpolexLister,
 				c.exceptionNamespace,
@@ -715,17 +716,10 @@ func (c controller) reconcileBeta1Conditions(ctx context.Context, policy enginea
 				status.Message = ""
 			}
 		} else {
-			vap, binding, err := c.getGeneratedVAPResources(ctx, policy.GetName())
+			vapReady, condMsg, typeCheckMsg, err := c.evaluateGeneratedVAPReadiness(ctx, policy.GetUID(), policy.GetName(), policy.GetGeneration(), autogenConfigs)
 			if err != nil {
 				return nil, err
 			}
-			vapReady, condMsg, typeCheckMsg := admissionpolicy.EvaluateValidatingAdmissionPolicyStatus(
-				policy.GetUID(),
-				policy.GetName(),
-				policy.GetGeneration(),
-				vap,
-				binding,
-			)
 			if vapReady {
 				status.SetReadyByCondition(policiesv1beta1.PolicyConditionTypeWebhookConfigured, metav1.ConditionTrue, condMsg)
 			} else {
@@ -782,12 +776,50 @@ func getClusterObject[T any](
 	return obj, nil
 }
 
-func (c controller) getGeneratedVAPResources(
+func (c controller) evaluateGeneratedVAPReadiness(
 	ctx context.Context,
+	policyUID types.UID,
 	policyName string,
+	policyGeneration int64,
+	autogenConfigs map[string]policiesv1beta1.ValidatingPolicyAutogen,
+) (bool, string, string, error) {
+	vapNames := []string{admissionpolicy.GeneratedValidatingAdmissionPolicyName(policyName)}
+	for _, configKey := range admissionpolicy.ActiveAutogenVAPConfigKeys(autogenConfigs) {
+		vapNames = append(vapNames, admissionpolicy.GeneratedAutogenValidatingAdmissionPolicyName(policyName, configKey))
+	}
+	typeCheckings := make([]*admissionregistrationv1.TypeChecking, 0, len(vapNames))
+	for _, vapName := range vapNames {
+		bindingName := vapName + "-binding"
+		vap, binding, err := c.getVAPPair(ctx, vapName, bindingName)
+		if err != nil {
+			return false, "", "", err
+		}
+		ready, condMsg, _ := admissionpolicy.EvaluateValidatingAdmissionPolicyPairStatus(
+			policyUID,
+			policyName,
+			vapName,
+			bindingName,
+			policyGeneration,
+			vap,
+			binding,
+		)
+		if !ready {
+			return false, condMsg, "", nil
+		}
+		if vap.Status.TypeChecking != nil {
+			typeCheckings = append(typeCheckings, vap.Status.TypeChecking)
+		}
+	}
+	condMsg, statusMsg := admissionpolicy.FormatVAPReadinessMessages(typeCheckings...)
+	return true, condMsg, statusMsg, nil
+}
+
+func (c controller) getVAPPair(
+	ctx context.Context,
+	vapName string,
+	bindingName string,
 ) (*admissionregistrationv1.ValidatingAdmissionPolicy, *admissionregistrationv1.ValidatingAdmissionPolicyBinding, error) {
 	hasKubeClient := c.dclient != nil && c.dclient.GetKubeClient() != nil
-	vapName := admissionpolicy.GeneratedValidatingAdmissionPolicyName(policyName)
 	vap, err := getClusterObject(
 		vapName,
 		c.vapLister != nil,
@@ -803,7 +835,6 @@ func (c controller) getGeneratedVAPResources(
 		return nil, nil, err
 	}
 
-	bindingName := admissionpolicy.GeneratedValidatingAdmissionPolicyBindingName(policyName)
 	binding, err := getClusterObject(
 		bindingName,
 		c.vapbindingLister != nil,

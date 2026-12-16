@@ -60,7 +60,9 @@ func TestStatusAutogen_CRDRegisteredAfterPolicy(t *testing.T) {
 		policies.ImageValidatingPolicies(), policies.NamespacedImageValidatingPolicies(),
 		policies.MutatingPolicies(), policies.NamespacedMutatingPolicies(),
 		policies.GeneratingPolicies(), policies.NamespacedGeneratingPolicies(),
+		nil, nil, nil,
 		"", webhook.NewStateRecorder(nil),
+		false, "",
 	).(*controller)
 	factory.Start(ctx.Done())
 	factory.WaitForCacheSync(ctx.Done())

@@ -868,6 +868,150 @@ func TestReconcile_ValidatingPolicy_VAPReadinessAndTypeChecking(t *testing.T) {
 	}
 }
 
+func TestReconcile_ValidatingPolicy_AutogenVAPReadiness(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	vpol := &policiesv1beta1.ValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "require-labels",
+			UID:        "vpol-autogen-uid",
+			Generation: 2,
+		},
+		Spec: policiesv1beta1.ValidatingPolicySpec{
+			MatchConstraints: &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+					RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+						Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+						Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods"}},
+					},
+				}},
+			},
+			AutogenConfiguration: &policiesv1beta1.ValidatingPolicyAutogenConfiguration{
+				ValidatingAdmissionPolicy: &policiesv1beta1.VapGenerationConfiguration{Enabled: boolPtr(true)},
+				PodControllers:            &policiesv1beta1.PodControllersGenerationConfiguration{Controllers: []string{"deployments"}},
+			},
+			Validations: []admissionregistrationv1.Validation{{Expression: "true"}},
+			EvaluationConfiguration: &policiesv1beta1.EvaluationConfiguration{
+				Background: &policiesv1beta1.BackgroundConfiguration{Enabled: boolPtr(false)},
+			},
+		},
+		Status: policiesv1beta1.ValidatingPolicyStatus{Generated: true},
+	}
+
+	canGen, _, autogenConfigs, _, err := admissionpolicy.CanGenerateVAP(vpol, nil)
+	require.NoError(t, err)
+	require.True(t, canGen)
+	activeKeys := admissionpolicy.ActiveAutogenVAPConfigKeys(autogenConfigs)
+	require.Len(t, activeKeys, 1)
+	autogenVAPName := admissionpolicy.GeneratedAutogenValidatingAdmissionPolicyName(vpol.Name, activeKeys[0])
+	autogenBindingName := autogenVAPName + "-binding"
+
+	ownerRefs := []metav1.OwnerReference{{
+		APIVersion: "policies.kyverno.io/v1beta1",
+		Kind:       "ValidatingPolicy",
+		Name:       vpol.Name,
+		UID:        vpol.UID,
+	}}
+	vapIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	bindingIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	require.NoError(t, vapIndexer.Add(&admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "vpol-require-labels",
+			Generation:      1,
+			Annotations:     map[string]string{admissionpolicy.AnnotationPolicyGeneration: "2"},
+			OwnerReferences: ownerRefs,
+		},
+		Status: admissionregistrationv1.ValidatingAdmissionPolicyStatus{ObservedGeneration: 1},
+	}))
+	require.NoError(t, bindingIndexer.Add(&admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "vpol-require-labels-binding",
+			Annotations:     map[string]string{admissionpolicy.AnnotationPolicyGeneration: "2"},
+			OwnerReferences: ownerRefs,
+		},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{PolicyName: "vpol-require-labels"},
+	}))
+
+	dc := dclient.NewEmptyFakeClient()
+	kyvernoClient := versionedfake.NewSimpleClientset(vpol)
+	c := controller{
+		dclient:          dc,
+		client:           kyvernoClient,
+		authChecker:      auth.NewSubjectChecker(dc.GetKubeClient().AuthorizationV1().SubjectAccessReviews(), "", nil),
+		polStateRecorder: webhook.NewStateRecorder(nil),
+		vapLister:        admissionregistrationv1listers.NewValidatingAdmissionPolicyLister(vapIndexer),
+		vapbindingLister: admissionregistrationv1listers.NewValidatingAdmissionPolicyBindingLister(bindingIndexer),
+	}
+	key := webhook.BuildRecorderKey(webhook.ValidatingPolicyType, vpol.Name, "")
+	reconcileAndGet := func() *policiesv1beta1.ValidatingPolicy {
+		t.Helper()
+		require.NoError(t, c.reconcile(ctx, logr.Discard(), key, "", ""))
+		updated, err := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		return updated
+	}
+
+	// Base VAP is observed, but autogen VAP is missing -> not ready.
+	updated := reconcileAndGet()
+	assert.False(t, updated.Status.ConditionStatus.IsReady())
+	cond := findCondition(updated.Status.ConditionStatus.Conditions, policiesv1beta1.PolicyConditionTypeWebhookConfigured)
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionFalse, cond.Status)
+	assert.Contains(t, cond.Message, autogenVAPName)
+	assert.Contains(t, cond.Message, "not yet available")
+
+	// Autogen VAP and binding exist, but autogen VAP is not yet observed at its generation -> not ready.
+	autogenVAP := &admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            autogenVAPName,
+			Generation:      2,
+			Annotations:     map[string]string{admissionpolicy.AnnotationPolicyGeneration: "2"},
+			OwnerReferences: ownerRefs,
+		},
+		Status: admissionregistrationv1.ValidatingAdmissionPolicyStatus{ObservedGeneration: 1},
+	}
+	require.NoError(t, vapIndexer.Add(autogenVAP))
+	require.NoError(t, bindingIndexer.Add(&admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            autogenBindingName,
+			Annotations:     map[string]string{admissionpolicy.AnnotationPolicyGeneration: "2"},
+			OwnerReferences: ownerRefs,
+		},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{PolicyName: autogenVAPName},
+	}))
+	updated = reconcileAndGet()
+	assert.False(t, updated.Status.ConditionStatus.IsReady())
+	cond = findCondition(updated.Status.ConditionStatus.Conditions, policiesv1beta1.PolicyConditionTypeWebhookConfigured)
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionFalse, cond.Status)
+	assert.Contains(t, cond.Message, "not yet been observed")
+
+	// Autogen VAP observed, but policy-generation annotation is outdated -> not ready.
+	staleAutogen := autogenVAP.DeepCopy()
+	staleAutogen.Annotations[admissionpolicy.AnnotationPolicyGeneration] = "1"
+	staleAutogen.Status.ObservedGeneration = 2
+	require.NoError(t, vapIndexer.Update(staleAutogen))
+	updated = reconcileAndGet()
+	assert.False(t, updated.Status.ConditionStatus.IsReady())
+	cond = findCondition(updated.Status.ConditionStatus.Conditions, policiesv1beta1.PolicyConditionTypeWebhookConfigured)
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionFalse, cond.Status)
+	assert.Contains(t, cond.Message, "outdated for policy generation 2")
+
+	// Autogen VAP observed at current policy generation -> ready with standard message.
+	readyAutogen := autogenVAP.DeepCopy()
+	readyAutogen.Status.ObservedGeneration = 2
+	require.NoError(t, vapIndexer.Update(readyAutogen))
+	updated = reconcileAndGet()
+	assert.True(t, updated.Status.ConditionStatus.IsReady())
+	assert.Empty(t, updated.Status.ConditionStatus.Message)
+	cond = findCondition(updated.Status.ConditionStatus.Conditions, policiesv1beta1.PolicyConditionTypeWebhookConfigured)
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionTrue, cond.Status)
+	assert.Equal(t, admissionpolicy.VAPEnforcedMessage, cond.Message)
+}
+
 func TestReconcile_ValidatingPolicy_ClearsResolvedTypeCheckingWarnings(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
