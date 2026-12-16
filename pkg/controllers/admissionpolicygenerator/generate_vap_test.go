@@ -19,6 +19,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	admissionregistrationv1listers "k8s.io/client-go/listers/admissionregistration/v1"
 	"k8s.io/client-go/tools/cache"
@@ -133,25 +134,27 @@ func disallowPrivilegeEscalationVpol(statusAutogenConfigs map[string]policiesv1b
 	}
 }
 
-// TestHandleVAPGeneration_PodControllerAutogen checks that no ValidatingAdmissionPolicy is
-// generated for a policy with pod-controller autogen, including right after the policy is
-// created, before the policystatus controller has written status.autogen.
+// TestHandleVAPGeneration_PodControllerAutogen checks that ValidatingAdmissionPolicies
+// (both the base policy and pod-controller autogen variants) are generated when pod-controller
+// autogen is enabled, including right after the policy is created before status.autogen is written.
 func TestHandleVAPGeneration_PodControllerAutogen(t *testing.T) {
 	tests := []struct {
 		name           string
 		statusConfigs  map[string]policiesv1beta1.ValidatingPolicyAutogen
 		disableAutogen bool
-		wantGenerated  bool
+		wantAutogenVAP bool
 	}{{
-		name: "autogen in the spec, status.autogen not written yet",
+		name:           "autogen in the spec, status.autogen not written yet",
+		wantAutogenVAP: true,
 	}, {
-		name:          "autogen in the spec and in status.autogen",
-		statusConfigs: map[string]policiesv1beta1.ValidatingPolicyAutogen{"deployments": {}},
+		name:           "autogen in the spec and in status.autogen",
+		statusConfigs:  map[string]policiesv1beta1.ValidatingPolicyAutogen{"deployments": {}},
+		wantAutogenVAP: true,
 	}, {
 		// autogen is on by default for pod-shaped policies, so an empty controllers list turns it off
 		name:           "autogen turned off",
 		disableAutogen: true,
-		wantGenerated:  true,
+		wantAutogenVAP: false,
 	}}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -168,28 +171,34 @@ func TestHandleVAPGeneration_PodControllerAutogen(t *testing.T) {
 			_, bindingErr := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, "vpol-disallow-privilege-escalation-binding", metav1.GetOptions{})
 			updated, err := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, "disallow-privilege-escalation", metav1.GetOptions{})
 			require.NoError(t, err)
-			if tt.wantGenerated {
-				assert.NoError(t, vapErr, "a ValidatingAdmissionPolicy is expected")
-				assert.NoError(t, bindingErr, "a ValidatingAdmissionPolicyBinding is expected")
+			assert.NoError(t, vapErr, "a base ValidatingAdmissionPolicy is expected")
+			assert.NoError(t, bindingErr, "a base ValidatingAdmissionPolicyBinding is expected")
+			assert.True(t, updated.Status.Generated)
+
+			vaps, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().List(ctx, metav1.ListOptions{})
+			require.NoError(t, err)
+			if tt.wantAutogenVAP {
+				assert.Len(t, vaps.Items, 3, "expected base VAP plus defaults and cronjobs autogen VAPs")
 			} else {
-				assert.True(t, apierrors.IsNotFound(vapErr), "no ValidatingAdmissionPolicy expected: got err=%v", vapErr)
-				assert.True(t, apierrors.IsNotFound(bindingErr), "no ValidatingAdmissionPolicyBinding expected: got err=%v", bindingErr)
+				assert.Len(t, vaps.Items, 1, "expected only the base VAP when autogen is disabled")
 			}
-			assert.Equal(t, tt.wantGenerated, updated.Status.Generated)
 		})
 	}
 }
 
 // TestHandleVAPGeneration_ResourceRuleWithoutOperations checks that no ValidatingAdmissionPolicy
-// is generated, and a stale one is removed, when a resource rule has no operations: the API
-// server would reject it, and no pod-controller rules are generated for such a policy either.
+// is generated, and stale base and pod-controller autogen policies are removed, when a resource
+// rule or an excluded rule has no operations. The API server would reject that policy. A pods
+// rule with no operations also makes autogen produce no controller rules, so generation must not
+// fall through to a base ValidatingAdmissionPolicy.
 func TestHandleVAPGeneration_ResourceRuleWithoutOperations(t *testing.T) {
 	tests := []struct {
-		name           string
-		disableAutogen bool
-		existingVAP    bool
-		laterRule      bool
-		excludedRule   bool
+		name            string
+		disableAutogen  bool
+		existingVAP     bool
+		existingAutogen bool
+		laterRule       bool
+		excludedRule    bool
 	}{{
 		name: "pod-controller autogen in the spec",
 	}, {
@@ -200,13 +209,23 @@ func TestHandleVAPGeneration_ResourceRuleWithoutOperations(t *testing.T) {
 		disableAutogen: true,
 		existingVAP:    true,
 	}, {
+		name:            "stale autogen ValidatingAdmissionPolicies are removed",
+		existingVAP:     true,
+		existingAutogen: true,
+	}, {
 		name:           "a later resource rule has no operations",
 		disableAutogen: true,
 		laterRule:      true,
 	}, {
+		name:      "a later resource rule has no operations while pod-controller autogen is configured",
+		laterRule: true,
+	}, {
 		name:           "an excluded resource rule has no operations",
 		disableAutogen: true,
 		excludedRule:   true,
+	}, {
+		name:         "an excluded resource rule has no operations while pod-controller autogen is configured",
+		excludedRule: true,
 	}}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -233,26 +252,58 @@ func TestHandleVAPGeneration_ResourceRuleWithoutOperations(t *testing.T) {
 			}
 			var existingKubeObjects []runtime.Object
 			if tt.existingVAP {
+				// Deletion is ownership-checked: only policies this ValidatingPolicy generated are removed.
+				vpol.UID = types.UID("vpol-no-operations-uid")
 				vpol.Status.Generated = true
+				owner := []metav1.OwnerReference{{Name: vpol.Name, UID: vpol.UID}}
 				existingKubeObjects = append(existingKubeObjects,
 					&admissionregistrationv1.ValidatingAdmissionPolicy{
-						ObjectMeta: metav1.ObjectMeta{Name: "vpol-" + vpol.Name},
+						ObjectMeta: metav1.ObjectMeta{
+							Name:            "vpol-" + vpol.Name,
+							UID:             types.UID("existing-vap-uid"),
+							OwnerReferences: owner,
+						},
 					},
 					&admissionregistrationv1.ValidatingAdmissionPolicyBinding{
-						ObjectMeta: metav1.ObjectMeta{Name: "vpol-" + vpol.Name + "-binding"},
+						ObjectMeta: metav1.ObjectMeta{
+							Name:            "vpol-" + vpol.Name + "-binding",
+							UID:             types.UID("existing-binding-uid"),
+							OwnerReferences: owner,
+						},
 					},
 				)
+				if tt.existingAutogen {
+					autogenName := autogenVAPName(vpol.Name, "deployments")
+					existingKubeObjects = append(existingKubeObjects,
+						&admissionregistrationv1.ValidatingAdmissionPolicy{
+							ObjectMeta: metav1.ObjectMeta{
+								Name:            autogenName,
+								UID:             types.UID("existing-autogen-vap-uid"),
+								OwnerReferences: owner,
+							},
+						},
+						&admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+							ObjectMeta: metav1.ObjectMeta{
+								Name:            constructBindingName(autogenName),
+								UID:             types.UID("existing-autogen-binding-uid"),
+								OwnerReferences: owner,
+							},
+						},
+					)
+				}
 			}
 			c, kubeClient, kyvernoClient := newVAPTestController(t, vpol, existingKubeObjects...)
 
 			require.NoError(t, c.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(vpol)))
 
-			_, vapErr := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, "vpol-disallow-privilege-escalation", metav1.GetOptions{})
-			_, bindingErr := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, "vpol-disallow-privilege-escalation-binding", metav1.GetOptions{})
+			vaps, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().List(ctx, metav1.ListOptions{})
+			require.NoError(t, err)
+			bindings, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().List(ctx, metav1.ListOptions{})
+			require.NoError(t, err)
+			assert.Empty(t, vaps.Items, "no ValidatingAdmissionPolicy expected, including pod-controller autogen policies")
+			assert.Empty(t, bindings.Items, "no ValidatingAdmissionPolicyBinding expected")
 			updated, err := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, "disallow-privilege-escalation", metav1.GetOptions{})
 			require.NoError(t, err)
-			assert.True(t, apierrors.IsNotFound(vapErr), "no ValidatingAdmissionPolicy expected: got err=%v", vapErr)
-			assert.True(t, apierrors.IsNotFound(bindingErr), "no ValidatingAdmissionPolicyBinding expected: got err=%v", bindingErr)
 			assert.False(t, updated.Status.Generated)
 			assert.Equal(t, "skip generating ValidatingAdmissionPolicy: a resource rule has no operations.", updated.Status.GetConditionStatus().Message)
 		})
@@ -295,13 +346,22 @@ func TestReconcile_ValidatingPolicy_PerPolicyVAPGeneration(t *testing.T) {
 
 			var existingKubeObjects []runtime.Object
 			if tt.existingVAP {
+				vpol.UID = types.UID("vpol-per-policy-uid")
 				vpol.Status.Generated = true
 				existingKubeObjects = append(existingKubeObjects,
 					&admissionregistrationv1.ValidatingAdmissionPolicy{
-						ObjectMeta: metav1.ObjectMeta{Name: "vpol-" + vpol.Name},
+						ObjectMeta: metav1.ObjectMeta{
+							Name:            "vpol-" + vpol.Name,
+							UID:             types.UID("existing-vap-uid"),
+							OwnerReferences: []metav1.OwnerReference{{Name: vpol.Name, UID: vpol.UID}},
+						},
 					},
 					&admissionregistrationv1.ValidatingAdmissionPolicyBinding{
-						ObjectMeta: metav1.ObjectMeta{Name: "vpol-" + vpol.Name + "-binding"},
+						ObjectMeta: metav1.ObjectMeta{
+							Name:            "vpol-" + vpol.Name + "-binding",
+							UID:             types.UID("existing-binding-uid"),
+							OwnerReferences: []metav1.OwnerReference{{Name: vpol.Name, UID: vpol.UID}},
+						},
 					},
 				)
 			}

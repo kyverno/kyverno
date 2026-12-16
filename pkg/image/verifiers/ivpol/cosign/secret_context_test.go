@@ -3,13 +3,21 @@ package cosign
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/registry"
+	"github.com/google/go-containerregistry/pkg/v1/random"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	"github.com/kyverno/kyverno/pkg/registryconfig"
 	kubeutils "github.com/kyverno/kyverno/pkg/utils/kube"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -130,4 +138,83 @@ func TestSignatureCredentialOptionsRejectMissingSecretBackend(t *testing.T) {
 	})
 	require.ErrorContains(t, err, "secret lister is not configured")
 	assert.Zero(t, transport.calls)
+}
+
+// The signature pull secrets must replace the image's credentials for signature fetches: the image's
+// credentials neither overwrite them nor stand in for a rejected one.
+func TestSignatureCredentialsTakePrecedenceOverImageCredentials(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name          string
+		signatureUser string
+		wantErr       bool
+	}{
+		{"valid signature credential is used", "signature", false},
+		{"rejected signature credential does not fall back to the image credential", "rejected", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			accepted := map[string]bool{"image": true, "signature": true}
+			var mu sync.Mutex
+			var seen []string
+			backend := registry.New()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				user, _, ok := r.BasicAuth()
+				if ok {
+					mu.Lock()
+					seen = append(seen, user)
+					mu.Unlock()
+				}
+				if !ok || !accepted[user] {
+					w.Header().Set("WWW-Authenticate", `Basic realm="test"`)
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				backend.ServeHTTP(w, r)
+			}))
+			t.Cleanup(server.Close)
+			host := strings.TrimPrefix(server.URL, "http://")
+			ref, err := name.ParseReference(host + "/signatures:latest")
+			require.NoError(t, err)
+			img, err := random.Image(64, 1)
+			require.NoError(t, err)
+			require.NoError(t, remote.Write(ref, img, remote.WithAuth(&authn.Basic{Username: "image", Password: "pw"})))
+			mu.Lock()
+			seen = nil
+			mu.Unlock()
+
+			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			require.NoError(t, indexer.Add(&corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "registry", Namespace: "tenant"},
+				Type:       corev1.SecretTypeDockerConfigJson,
+				Data: map[string][]byte{corev1.DockerConfigJsonKey: []byte(fmt.Sprintf(
+					`{"auths":{%q:{"username":%q,"password":"pw"}}}`, host, tt.signatureUser))},
+			}))
+			imageKeychain := staticKeychain{authn.FromConfig(authn.AuthConfig{Username: "image", Password: "pw"})}
+			options, _, err := registryconfig.RemoteOptions(t.Context(), ref.String(), nil, nil, imageKeychain)
+			require.NoError(t, err)
+			sourceOptions, err := sourceRemoteOpts(corev1listers.NewSecretLister(indexer), &policiesv1beta1.Source{
+				SignaturePullSecrets: []corev1.LocalObjectReference{{Name: "tenant/registry"}},
+			})
+			require.NoError(t, err)
+			options = append(options, sourceOptions...)
+
+			_, err = remote.Get(ref, options...)
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			assert.NotContains(t, seen, "image")
+		})
+	}
+}
+
+type staticKeychain struct{ authn.Authenticator }
+
+func (k staticKeychain) Resolve(authn.Resource) (authn.Authenticator, error) {
+	return k.Authenticator, nil
 }
