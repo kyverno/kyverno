@@ -255,3 +255,42 @@ func Test_errors_redacted_for_attestor_expressions(t *testing.T) {
 		assert.Equal(t, leak, d.Verdict.Message, "the decision itself is unchanged")
 	}
 }
+
+// A verification call can also run in a match condition or a variable, which have no status, so
+// their results are hidden when they ended in an error. Values that didn't error are kept.
+func Test_match_and_variable_errors_redacted_for_attestor_expressions(t *testing.T) {
+	t.Parallel()
+	const leak = "failed to load key: secret-value"
+	for _, attestorExpressions := range []bool{false, true} {
+		d := &Decision{
+			PolicyName:          "ivpol",
+			PolicyKind:          "ImageValidatingPolicy",
+			AttestorExpressions: attestorExpressions,
+			Match: []NamedExpressionTrace{{Name: "signed", ExpressionTrace: ExpressionTrace{
+				Source: "verifyImageSignatures(image, [attestors.a]) > 0", Result: leak, Errored: true,
+			}}},
+			Variables: []NamedExpressionTrace{
+				{Name: "count", ExpressionTrace: ExpressionTrace{Source: "verifyImageSignatures(image, [attestors.a])", Result: leak, Errored: true,
+					Nodes: []NodeTrace{{Expression: "verifyImageSignatures(image, [attestors.a])", Error: leak}}}},
+				{Name: "plain", ExpressionTrace: ExpressionTrace{Source: "'visible-value'", Result: "visible-value"}},
+			},
+			Verdict: VerdictTrace{Status: VerdictError, Message: leak},
+		}
+		var out bytes.Buffer
+		Render(&out, d)
+		data, err := json.Marshal(d)
+		require.NoError(t, err)
+		logged := fmt.Sprint(LogValues(d))
+		for name, text := range map[string]string{"rendered": out.String(), "json": string(data), "logged": logged} {
+			if attestorExpressions {
+				assert.NotContains(t, text, "secret-value", name)
+			} else {
+				assert.Contains(t, text, "secret-value", name)
+			}
+		}
+		data, err = json.Marshal(d)
+		require.NoError(t, err)
+		assert.Contains(t, string(data), "visible-value", "a value that didn't error is kept")
+		assert.Equal(t, leak, d.Variables[0].Result, "the decision itself is unchanged")
+	}
+}

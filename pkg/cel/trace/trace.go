@@ -37,12 +37,16 @@ type ExpressionTrace struct {
 	// Inputs is what the expression reads, so its result can be hidden when it may be Secret
 	// data. It is filled in even when Nodes are not.
 	Inputs Inputs `json:"-"`
+	// Errored is set when the expression ended in an error, so Result is that error's text.
+	// Match conditions and variables have no status to say so.
+	Errored bool `json:"-"`
 }
 
 func Build(source string, ast *cel.Ast, result ref.Val, details *cel.EvalDetails) ExpressionTrace {
 	et := ExpressionTrace{
-		Source: source,
-		Result: stringify(result),
+		Source:  source,
+		Result:  stringify(result),
+		Errored: result != nil && types.IsError(result),
 	}
 	if ast == nil {
 		return et

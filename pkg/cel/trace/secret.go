@@ -463,16 +463,16 @@ func (r redaction) expression(et ExpressionTrace) ExpressionTrace {
 // certificates come from an expression (AttestorExpressions). That expression isn't traced and may
 // read a Secret, and when it fails, the verification call that evaluated it returns its error,
 // which then ends the expression that made the call. A trace doesn't say which expression made a
-// call, so every error is hidden: the verdict message of an ERROR verdict, the result of an
-// expression that ended in an error, and the error of each evaluated node. d itself is not
-// changed.
+// call, so every error is hidden: the verdict message of an ERROR verdict, the result of every
+// match condition, variable, validation, or verdict expression that ended in an error, and the
+// error of each evaluated node. d itself is not changed.
 func hideAttestorErrors(d *Decision) *Decision {
 	if !d.AttestorExpressions {
 		return d
 	}
 	shown := *d
 	hide := func(status string, et ExpressionTrace) ExpressionTrace {
-		if status == VerdictError {
+		if status == VerdictError || et.Errored {
 			et.Result = redactNonEmpty(et.Result)
 		}
 		if et.Nodes != nil {
@@ -492,6 +492,19 @@ func hideAttestorErrors(d *Decision) *Decision {
 			shown.Validations[i] = v
 		}
 	}
+	named := func(list []NamedExpressionTrace) []NamedExpressionTrace {
+		if list == nil {
+			return nil
+		}
+		out := make([]NamedExpressionTrace, len(list))
+		for i, n := range list {
+			n.ExpressionTrace = hide("", n.ExpressionTrace)
+			out[i] = n
+		}
+		return out
+	}
+	shown.Match = named(d.Match)
+	shown.Variables = named(d.Variables)
 	shown.Verdict.ExpressionTrace = hide(d.Verdict.Status, d.Verdict.ExpressionTrace)
 	if d.Verdict.Status == VerdictError {
 		shown.Verdict.Message = redactNonEmpty(d.Verdict.Message)
