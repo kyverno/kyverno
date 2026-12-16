@@ -59,6 +59,7 @@ spec:
     try:
     - script:
         timeout: 60s
+        shell: bash
         content: |
           set -euo pipefail
           trusted_user="system:serviceaccount:gpol-label-ownership:trusted-controller"
