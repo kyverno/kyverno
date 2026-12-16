@@ -46,6 +46,14 @@ func TestPrintTestResultResourceSelection(t *testing.T) {
 	absent.Name = "absent"
 	otherNamespace := selected
 	otherNamespace.Namespace = "other"
+	unrelated := selected
+	unrelated.Name = "unrelated"
+	absentOtherNamespace := absent
+	absentOtherNamespace.Namespace = "other"
+	absentOtherKind := absent
+	absentOtherKind.Kind = "Secret"
+	absentUnspecifiedKind := absent
+	absentUnspecifiedKind.Kind = ""
 	otherKind := selected
 	otherKind.Kind = "Secret"
 	otherVersion := selected
@@ -89,6 +97,18 @@ func TestPrintTestResultResourceSelection(t *testing.T) {
 		{name: "absent name selector", resources: []string{"absent"}, wantFail: 1, wantResources: []string{"/absent"}},
 		{name: "partial name matches", resources: []string{"selected", "absent"}, wantPass: 1, wantFail: 1, wantResources: []string{selectedPath, "/absent"}},
 		{name: "overlapping selectors", resources: []string{"selected", "default/selected"}, specs: []v1alpha1.TestResourceSpec{selected, selected}, wantPass: 1, wantResources: []string{selectedPath}},
+		{name: "mixed distinct matching selectors", resources: []string{"selected"}, specs: []v1alpha1.TestResourceSpec{unrelated}, wantPass: 1, wantFail: 1, wantResources: []string{selectedPath, unrelatedPath}},
+		{name: "matching name and missing spec", resources: []string{"selected"}, specs: []v1alpha1.TestResourceSpec{absent}, wantPass: 1, wantFail: 1, wantResources: []string{selectedPath, "v1/ConfigMap/default/absent"}},
+		{name: "missing name and matching spec", resources: []string{"absent"}, specs: []v1alpha1.TestResourceSpec{selected}, wantPass: 1, wantFail: 1, wantResources: []string{"/absent", selectedPath}},
+		{name: "repeated missing name", resources: []string{"absent", "absent"}, wantFail: 1, wantResources: []string{"/absent"}},
+		{name: "missing names without known identity", resources: []string{"absent", "default/absent"}, wantFail: 2, wantResources: []string{"/absent", "default/absent"}},
+		{name: "missing aliases with one explicit identity", resources: []string{"absent", "default/absent", "v1,ConfigMap,default,absent"}, specs: []v1alpha1.TestResourceSpec{absent}, wantFail: 1, wantResources: []string{"v1/ConfigMap/default/absent"}},
+		{name: "missing name and explicit spec", resources: []string{"absent"}, specs: []v1alpha1.TestResourceSpec{absent}, wantFail: 1, wantResources: []string{"v1/ConfigMap/default/absent"}},
+		{name: "missing qualified name and explicit spec", resources: []string{"default/absent"}, specs: []v1alpha1.TestResourceSpec{absent}, wantFail: 1, wantResources: []string{"v1/ConfigMap/default/absent"}},
+		{name: "missing name with different namespace", resources: []string{"other/absent"}, specs: []v1alpha1.TestResourceSpec{absent}, wantFail: 2, wantResources: []string{"other/absent", "v1/ConfigMap/default/absent"}},
+		{name: "ambiguous missing name across namespaces", resources: []string{"absent"}, specs: []v1alpha1.TestResourceSpec{absent, absentOtherNamespace}, wantFail: 3, wantResources: []string{"/absent", "v1/ConfigMap/default/absent", "v1/ConfigMap/other/absent"}},
+		{name: "ambiguous missing qualified name across kinds", resources: []string{"default/absent"}, specs: []v1alpha1.TestResourceSpec{absent, absentOtherKind}, wantFail: 3, wantResources: []string{"default/absent", "v1/ConfigMap/default/absent", "v1/Secret/default/absent"}},
+		{name: "missing spec with optional kind", specs: []v1alpha1.TestResourceSpec{absentUnspecifiedKind}, wantFail: 1, wantResources: []string{"v1/ConfigMap/default/absent"}},
 		{name: "no selector", wantPass: 1, wantFail: 1, wantResources: []string{selectedPath, unrelatedPath}},
 		{name: "empty selectors", resources: []string{}, specs: []v1alpha1.TestResourceSpec{}, wantPass: 1, wantFail: 1, wantResources: []string{selectedPath, unrelatedPath}},
 		{name: "optional kind", specs: []v1alpha1.TestResourceSpec{unspecifiedKind}, wantPass: 1, wantResources: []string{selectedPath}},
