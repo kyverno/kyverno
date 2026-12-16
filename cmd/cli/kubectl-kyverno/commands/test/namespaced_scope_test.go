@@ -13,7 +13,7 @@ import (
 )
 
 // A namespaced policy only applies to resources in its own namespace, which is how the
-// deleting controller and the image validating webhooks scope it in a cluster.
+// deleting controller, the image validating webhooks and the generate controller scope it in a cluster.
 func TestRunTest_NamespacedPolicyScope(t *testing.T) {
 	wd, err := os.Getwd()
 	require.NoError(t, err)
@@ -30,6 +30,10 @@ func TestRunTest_NamespacedPolicyScope(t *testing.T) {
 		"image validating policy": {
 			testDir:         filepath.Join(rootDir, "test", "cli", "test-image-validating-policy", "namespaced-scope"),
 			policyNamespace: "default",
+		},
+		"generating policy": {
+			testDir:         filepath.Join(rootDir, "test", "cli", "test-generating-policy", "namespaced-scope"),
+			policyNamespace: "team-a",
 		},
 	}
 	for name, tc := range testcases {

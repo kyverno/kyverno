@@ -9,7 +9,7 @@ import (
 )
 
 // A namespaced policy only applies to resources in its own namespace, which is how the
-// deleting controller and the image validating webhooks scope it in a cluster.
+// deleting controller, the image validating webhooks and the generate controller scope it in a cluster.
 func Test_Apply_NamespacedPolicyScope(t *testing.T) {
 	testcases := []struct {
 		name            string
@@ -33,6 +33,16 @@ func Test_Apply_NamespacedPolicyScope(t *testing.T) {
 			},
 		},
 		policyNamespace: "default",
+	}, {
+		name: "generating policy",
+		config: ApplyCommandConfig{
+			PolicyPaths: []string{"../../../../../test/cli/test-generating-policy/namespaced-scope/policy.yaml"},
+			ResourcePaths: []string{
+				"../../../../../test/cli/test-generating-policy/namespaced-scope/trigger-a.yaml",
+				"../../../../../test/cli/test-generating-policy/namespaced-scope/trigger-b.yaml",
+			},
+		},
+		policyNamespace: "team-a",
 	}}
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -757,7 +757,11 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 				false,
 				nil,
 			)
+			inScope := InNamespaceScope[policiesv1beta1.GeneratingPolicyLike](resource.GetNamespace())
 			for _, policy := range compiledPolicies {
+				if !inScope(policy.Policy) {
+					continue
+				}
 				engineResponse, err := engine.Handle(context.TODO(), request, policy, false)
 				if err != nil {
 					return nil, err
