@@ -137,8 +137,8 @@ func Test_cosign_signature_fallback(t *testing.T) {
 	assert.Equal(t, int64(0), it.verifySignatures(it.runtime(t, false)), "the index digest isn't signed")
 }
 
-// The fallback records the cosign in-toto payload verified on each platform
-// image, and extractPayload refuses to choose one.
+// The fallback exposes a cosign in-toto payload verified on the first platform
+// image through extractPayload.
 func Test_cosign_attestation_fallback_and_payload(t *testing.T) {
 	t.Parallel()
 	it := newCosignIndexTest(t)
@@ -148,13 +148,14 @@ func Test_cosign_attestation_fallback_and_payload(t *testing.T) {
 	it.attest(it.children[1], map[string]any{"arch": "arm64"})
 	f := it.runtime(t, true)
 	require.Equal(t, int64(1), it.verifyAttestations(f))
-	assertPlatformPayloadRefused(t, it.extractPayload(f), "without arch")
-	assert.Equal(t, map[string]any{"arch": "arm64"}, it.platformPayload(f, 1))
+	assertNeedsArch(t, it.extractPayload(f), "without arch")
+	assert.Equal(t, map[string]any{"arch": "arm64"}, it.payloadForArch(f, "arm64"))
+	assert.Equal(t, int64(1), it.verifyAttestationsForArch(it.runtime(t, true), "arm64"))
 }
 
 // When one attestor falls back to the platform images and another verifies the
-// index for the same predicate type, extractPayload refuses the payload, in
-// either attestor order, and again from the cache.
+// index for the same predicate type, extractPayload returns the first platform
+// image's payload, in either attestor order, and again from the cache.
 func Test_cosign_fallback_payload_survives_an_index_check(t *testing.T) {
 	t.Parallel()
 	for _, order := range [][]string{{"platforms", "index"}, {"index", "platforms"}} {
@@ -180,14 +181,15 @@ func Test_cosign_fallback_payload_survives_an_index_check(t *testing.T) {
 
 			cold := it.runtimeWithCache(t, cache)
 			require.Equal(t, int64(2), verify(cold))
-			assertPlatformPayloadRefused(t, it.extractPayload(cold), "cold")
-			assert.Equal(t, want, it.platformPayload(cold, 0), "cold")
+			assertNeedsArch(t, it.extractPayload(cold), "cold")
+			assert.Equal(t, want, it.payloadForArch(cold, "amd64"), "cold")
 
 			warm := it.runtimeWithCache(t, cache)
 			calls := it.attestations.calls
 			require.Equal(t, int64(2), verify(warm))
 			require.Equal(t, calls, it.attestations.calls, "the second call is a cache hit")
-			assertPlatformPayloadRefused(t, it.extractPayload(warm), "from the cache")
+			assertNeedsArch(t, it.extractPayload(warm), "from the cache")
+			assert.Equal(t, want, it.payloadForArch(warm, "amd64"), "from the cache")
 		})
 	}
 }
