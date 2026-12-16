@@ -68,6 +68,15 @@ validationFailureActionByPolicy: {}
 #  disallow-host-path: Enforce
 #  disallow-host-ports: Enforce
 
+# -- Generate Kubernetes ValidatingAdmissionPolicies instead of Kyverno webhook and pod-controller autogen evaluation (requires Kubernetes >= 1.30).
+# Enabling this sets `spec.autogen.podControllers.enabled=false`, `spec.autogen.validatingAdmissionPolicy.enabled=true`,
+# and matches `pods/ephemeralcontainers` in addition to `pods`.
+validatingAdmissionPolicy: false
+
+# -- Override `validatingAdmissionPolicy` for specific policies (map of policy name to boolean).
+validatingAdmissionPolicyByPolicy: {}
+#  disallow-privileged-containers: true
+
 # -- Default audit annotations applied to all ValidatingPolicy policies.
 # Map of annotation key to CEL valueExpression. Audit annotations are recorded in the API server audit log.
 # For more info https://kyverno.io/docs/policy-types/validating-policy/#using-auditannotations-to-add-custom-data
