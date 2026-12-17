@@ -55,3 +55,56 @@ spec:
     try:
     - script:
         content: bash verify-labels.sh
+  - name: check-trusted-username-create-and-update-strip
+    try:
+    - script:
+        timeout: 60s
+        shell: bash
+        content: |
+          set -euo pipefail
+          trusted_user="system:serviceaccount:gpol-label-ownership:trusted-controller"
+          namespace="gpol-label-ownership-target"
+          prev_trusted=$(kubectl get configmap kyverno -n kyverno -o jsonpath='{.data.generateLabelTrustedUsernames}' 2>/dev/null || true)
+          restore_config() {
+            local rc=$?
+            local patch_json
+            if [ -n "$prev_trusted" ]; then
+              if command -v jq >/dev/null 2>&1; then
+                patch_json=$(jq -cn --arg v "$prev_trusted" '{"data":{"generateLabelTrustedUsernames":$v}}')
+              else
+                patch_json=$(python3 -c 'import json,sys; print(json.dumps({"data":{"generateLabelTrustedUsernames":sys.argv[1]}}))' "$prev_trusted")
+              fi
+            else
+              patch_json='{"data":{"generateLabelTrustedUsernames":null}}'
+            fi
+            kubectl patch configmap kyverno -n kyverno --type=merge -p "$patch_json" >/dev/null || return 1
+            return "$rc"
+          }
+          trap restore_config EXIT
+
+          kubectl patch configmap kyverno -n kyverno --type=merge -p "{\"data\":{\"generateLabelTrustedUsernames\":\"${trusted_user}\"}}"
+
+          # Wait for the ConfigMap informer to reload the trusted username in the webhook.
+          created=false
+          last_err=""
+          for _ in $(seq 1 30); do
+            if last_err=$(kubectl --as="$trusted_user" --namespace="$namespace" create -f trusted-create.yaml 2>&1); then
+              created=true
+              break
+            fi
+            sleep 1
+          done
+          if [ "$created" != "true" ]; then
+            printf 'Expected trusted user CREATE to succeed, last error:\n%s\n' "$last_err" >&2
+            exit 1
+          fi
+
+          # Trusted username must still be denied when stripping generation labels on UPDATE.
+          if strip_out=$(kubectl --as="$trusted_user" --namespace="$namespace" label secret trusted-child generate.kyverno.io/policy-name- 2>&1); then
+            printf 'Expected trusted user UPDATE label strip to be denied, but it succeeded\n' >&2
+            exit 1
+          fi
+          if [[ "$strip_out" != *"generate labels can only be set by Kyverno"* ]]; then
+            printf 'Unexpected failure for trusted user UPDATE label strip:\n%s\n' "$strip_out" >&2
+            exit 1
+          fi
