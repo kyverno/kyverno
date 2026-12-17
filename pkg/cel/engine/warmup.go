@@ -13,10 +13,10 @@ import (
 // before admission traffic is served. mgr.GetCache().WaitForCacheSync() only guarantees that the
 // raw objects are in the cache, not that the controller workqueue has processed them.
 //
-// A failure to reconcile a single policy is logged and skipped rather than returned: one policy that
-// no longer compiles (e.g. after an upgrade tightened the CEL environment) must not prevent the
-// admission controller from starting. Such a policy is not enforced either way, and the controller
-// retries it through its normal workqueue. Only context cancellation is returned as an error.
+// WarmUp logs and counts errors returned by Reconcile without blocking startup.
+// A reconciler may handle a compilation failure without returning an error, so
+// not all compilation failures are counted or automatically retried.
+// Only context cancellation or deadline expiry stops warm-up.
 func WarmUp(ctx context.Context, kind string, r reconcile.Reconciler, keys []client.ObjectKey) error {
 	logger := logging.WithName("cel-warmup").WithValues("kind", kind)
 	start := time.Now()
@@ -25,11 +25,18 @@ func WarmUp(ctx context.Context, kind string, r reconcile.Reconciler, keys []cli
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key}); err != nil {
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if err != nil {
 			failed++
-			logger.Error(err, "failed to warm up policy, leaving it to the controller", "policy", key.String())
+			logger.Error(err, "failed to reconcile policy during warm-up", "policy", key.String())
 		}
 	}
-	logger.Info("warm-up completed", "policies", len(keys), "failed", failed, "duration", time.Since(start).String())
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	logger.Info("warm-up completed", "policies", len(keys), "reconcileErrors", failed, "duration", time.Since(start).String())
 	return nil
 }
