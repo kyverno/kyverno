@@ -653,13 +653,6 @@ func (p *processor) resolveTrigger(ctx context.Context, ur *kyvernov2.UpdateRequ
 		if err != nil {
 			return nil, nil, err
 		}
-		if liveTrigger == nil {
-			liveAR := *baseAR
-			if liveAR.Operation == "" {
-				liveAR.Operation = op
-			}
-			return &urResource, &liveAR, nil
-		}
 		if err := verifyUpdatePersisted(op, baseAR.OldObject.Raw, liveTrigger); err != nil {
 			return nil, nil, err
 		}
@@ -699,7 +692,7 @@ func (p *processor) resolveTrigger(ctx context.Context, ur *kyvernov2.UpdateRequ
 
 func (p *processor) getSubresourceTrigger(ctx context.Context, baseAR *admissionv1.AdmissionRequest, urResource *unstructured.Unstructured) (*unstructured.Unstructured, error) {
 	if p.mapper == nil || baseAR.Resource.Resource == "" || baseAR.Name == "" {
-		return nil, nil
+		return nil, fmt.Errorf("cannot resolve subresource trigger: admission request is missing resource mapping or name")
 	}
 	gvr := schema.GroupVersionResource{
 		Group:    baseAR.Resource.Group,
@@ -708,7 +701,7 @@ func (p *processor) getSubresourceTrigger(ctx context.Context, baseAR *admission
 	}
 	gvk, err := p.mapper.KindFor(gvr)
 	if err != nil {
-		return nil, nil
+		return nil, fmt.Errorf("failed to resolve subresource trigger %s/%s: %w", gvr.GroupVersion().String(), gvr.Resource, err)
 	}
 	live, err := p.client.GetResource(ctx, gvk.GroupVersion().String(), gvk.Kind, baseAR.Namespace, baseAR.Name, baseAR.SubResource)
 	if err != nil {

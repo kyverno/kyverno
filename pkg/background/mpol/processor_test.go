@@ -2879,6 +2879,12 @@ func TestResolveTrigger_SubresourceScale(t *testing.T) {
 	assert.NotNil(t, resolved)
 	assert.NotNil(t, ar)
 	assert.Equal(t, "scale", subClient.gotSubresource)
+
+	// Unresolvable subresource mapping must fail closed instead of falling back to the unverified payload.
+	pUnmapped := NewProcessor(subClient, fake.NewSimpleClientset(), eng, meta.NewDefaultRESTMapper(nil), &libs.FakeContextProvider{}, &fakeStatusControl{}, event.NewFake(), nil)
+	_, _, err = pUnmapped.resolveTrigger(context.Background(), ur)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to resolve subresource trigger")
 }
 
 type subresourceScaleClient struct {
