@@ -192,6 +192,22 @@ func (f *IvFuncs) getImage(ctx context.Context, image string) (*imagedataloader.
 	return f.imgCtx.Get(ctx, image, WithRequestContext(ctx, opts), nameOpts)
 }
 
+// pinnedImage fetches the ImageData that verification checks for image. For a
+// tag, it is the ImageData of the digest the tag resolves to now, so the
+// verifiers check that digest and don't resolve the tag again. Otherwise a tag
+// that moves between the two reads would be verified at one digest and cached
+// or recorded under another.
+func (f *IvFuncs) pinnedImage(ctx context.Context, image string) (*imagedataloader.ImageData, error) {
+	img, err := f.getImage(ctx, image)
+	if err != nil || img.ResolvedImage == "" || img.ResolvedImage == image {
+		return img, err
+	}
+	if _, err := name.NewDigest(image, f.nameOpts...); err == nil {
+		return img, nil
+	}
+	return f.getImage(ctx, img.ResolvedImage)
+}
+
 // pendingKey builds the request-scoped lookup key used by the
 // pendingIntotoRestores map.
 func pendingKey(image, attestation string) string {
@@ -262,7 +278,7 @@ func (f *IvFuncs) verifySignatures(ctx context.Context, image string, attestors 
 	// Fetch image data once before the loop: the image reference and
 	// credentials are the same for every attestor.
 	if img == nil {
-		if img, err = f.getImage(ctx, image); err != nil {
+		if img, err = f.pinnedImage(ctx, image); err != nil {
 			return 0, fmt.Errorf("failed to get imagedata: %v", err)
 		}
 	}
@@ -395,7 +411,7 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 		return n, nil
 	}
 	if img == nil {
-		if img, err = f.getImage(ctx, image); err != nil {
+		if img, err = f.pinnedImage(ctx, image); err != nil {
 			return 0, fmt.Errorf("failed to get imagedata: %v", err)
 		}
 	}
@@ -583,7 +599,7 @@ func (f *IvFuncs) payload(ctx context.Context, image, attestation string) (any, 
 	if !ok {
 		return nil, fmt.Errorf("attestation not found in policy: %s", attestation)
 	}
-	img, err := f.getImage(ctx, image)
+	img, err := f.pinnedImage(ctx, image)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get imagedata: %v", err)
 	}
@@ -710,7 +726,7 @@ func (f *IvFuncs) cacheRef(ctx context.Context, image string) (string, *imagedat
 	if _, err := name.NewDigest(image, f.nameOpts...); err == nil {
 		return image, nil, nil
 	}
-	img, err := f.getImage(ctx, image)
+	img, err := f.pinnedImage(ctx, image)
 	if err != nil {
 		return "", nil, fmt.Errorf("failed to get imagedata: %v", err)
 	}
