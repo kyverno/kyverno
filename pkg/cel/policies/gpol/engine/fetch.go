@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
@@ -109,5 +110,7 @@ func (fp *fetchProvider) HasExceptions(name string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return len(matched) > 0, nil
+	return slices.ContainsFunc(matched, func(ex *policiesv1beta1.PolicyException) bool {
+		return ex != nil && !ex.IsExpired()
+	}), nil
 }

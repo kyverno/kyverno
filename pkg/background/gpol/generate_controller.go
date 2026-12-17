@@ -399,7 +399,7 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 						}
 					}
 					completeDownstreams := watchersSynced && (!ur.Spec.RuleContext[i].CacheRestore || len(resourcesToSync) > 0)
-					allowDirectClone := completeDownstreams && len(policy.Exceptions) == 0 && canAllowDirectCloneFastPath(policySpec, c.restMapper, trigger.GetUID(), trackedSources, resourcesToSync)
+					allowDirectClone := completeDownstreams && !hasActivePolicyExceptions(policy.Exceptions) && canAllowDirectCloneFastPath(policySpec, c.restMapper, trigger.GetUID(), trackedSources, resourcesToSync)
 					if err := c.watchManager.SyncSourceWatchersWithState(
 						ur.Spec.GetPolicyKey(),
 						&ur.Spec.RuleContext[i].Trigger,
@@ -1691,6 +1691,12 @@ func celTokensNeedOldObject(toks []celToken, rejectFalseFallback bool) bool {
 		}
 	}
 	return true
+}
+
+func hasActivePolicyExceptions(exceptions []*policiesv1beta1.PolicyException) bool {
+	return slices.ContainsFunc(exceptions, func(ex *policiesv1beta1.PolicyException) bool {
+		return ex != nil && !ex.IsExpired()
+	})
 }
 
 func matchedFullExceptionsExpiry(exceptions []engineapi.GenericException) time.Time {

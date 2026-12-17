@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -108,7 +109,7 @@ func (p *testProvider) Get(context.Context, string) (gpolengine.Policy, error) {
 func (p *testProvider) HasExceptions(string) (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return len(p.policy.Exceptions) > 0, nil
+	return hasActivePolicyExceptions(p.policy.Exceptions), nil
 }
 
 type testStatusControl struct{}
@@ -1024,9 +1025,31 @@ func TestProcessUR_SyncRevertsEditMadeBeforeCacheRefresh(t *testing.T) {
 
 type uidAssigningClient struct {
 	dclient.Interface
-	seq     atomic.Int64
-	writeMu sync.Mutex
-	onWrite func(namespace string, obj *unstructured.Unstructured)
+	seq         atomic.Int64
+	writeMu     sync.Mutex
+	onWrite     func(namespace string, obj *unstructured.Unstructured)
+	watchMu     sync.Mutex
+	watchCounts map[string]int
+}
+
+func (c *uidAssigningClient) recordWatch(resource, namespace string) {
+	key := resource + "/" + namespace
+	c.watchMu.Lock()
+	if c.watchCounts == nil {
+		c.watchCounts = map[string]int{}
+	}
+	c.watchCounts[key]++
+	c.watchMu.Unlock()
+}
+
+func (c *uidAssigningClient) waitForWatch(t *testing.T, resource, namespace string, minCount int) {
+	t.Helper()
+	key := resource + "/" + namespace
+	require.Eventually(t, func() bool {
+		c.watchMu.Lock()
+		defer c.watchMu.Unlock()
+		return c.watchCounts[key] >= minCount
+	}, 5*time.Second, 5*time.Millisecond, "timed out waiting for %d watch(es) on %s in namespace %q", minCount, resource, namespace)
 }
 
 func (c *uidAssigningClient) recordWrite(namespace string, obj interface{}) {
@@ -1059,6 +1082,13 @@ func (c *uidAssigningClient) CreateResource(ctx context.Context, apiVersion, kin
 }
 
 func (c *uidAssigningClient) UpdateResource(ctx context.Context, apiVersion, kind, namespace string, obj interface{}, dryRun bool, subresources ...string) (*unstructured.Unstructured, error) {
+	if u, ok := obj.(*unstructured.Unstructured); ok && u.GetUID() == "" {
+		if existing, err := c.Interface.GetResource(ctx, apiVersion, kind, namespace, u.GetName()); err == nil && existing != nil && existing.GetUID() != "" {
+			cp := u.DeepCopy()
+			cp.SetUID(existing.GetUID())
+			obj = cp
+		}
+	}
 	c.recordWrite(namespace, obj)
 	return c.Interface.UpdateResource(ctx, apiVersion, kind, namespace, obj, dryRun, subresources...)
 }
@@ -1101,6 +1131,24 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 			{Version: "v1", Resource: "namespaces"},
 		}))
 		client := &uidAssigningClient{Interface: fake}
+		dynFake := fake.GetDynamicInterface().(*dynamicfake.FakeDynamicClient)
+		origWatchChain := slices.Clone(dynFake.WatchReactionChain)
+		dynFake.PrependWatchReactor("*", func(action ktesting.Action) (bool, watch.Interface, error) {
+			for _, reactor := range origWatchChain {
+				if !reactor.Handles(action) {
+					continue
+				}
+				handled, ret, reactErr := reactor.React(action)
+				if !handled {
+					continue
+				}
+				if reactErr == nil {
+					client.recordWatch(action.GetResource().Resource, action.GetNamespace())
+				}
+				return true, ret, reactErr
+			}
+			return false, nil, nil
+		})
 
 		mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Version: "v1"}})
 		mapper.Add(schema.GroupVersionKind{Version: "v1", Kind: "Secret"}, meta.RESTScopeNamespace)
@@ -2221,6 +2269,8 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 		initialPolexClone, err := clientP.GetResource(context.Background(), "v1", "Secret", "polex-target-ns", "polex-sec")
 		require.NoError(t, err)
 		require.NotNil(t, initialPolexClone)
+		clientP.waitForWatch(t, "secrets", "polex-src-ns", 1)
+		clientP.waitForWatch(t, "secrets", "", 1)
 
 		// Dynamically attach a matching PolicyException to the provider after initial evaluation!
 		polex := &policiesv1beta1.PolicyException{
@@ -2287,6 +2337,7 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 		}
 		prov.mu.Unlock()
 		assert.Equal(t, 1, wmP.RequeuePolicyTriggers(purePolicy.Name))
+		clientP.waitForWatch(t, "secrets", "polex-src-ns", 2)
 		require.Eventually(t, func() bool {
 			c, getErr := clientP.GetResource(context.Background(), "v1", "Secret", "polex-target-ns", "polex-sec")
 			if getErr != nil || c == nil {
@@ -2304,11 +2355,26 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 		require.NoError(t, unstructured.SetNestedField(polexSrcV4.Object, "djQ=", "data", "k"))
 		_, err = clientP.GetDynamicInterface().Resource(secretGVR).Namespace("polex-src-ns").Update(context.Background(), polexSrcV4, metav1.UpdateOptions{})
 		require.NoError(t, err)
-		wmP.handleUpdate(polexSrcV4, secretGVR)
-		resumedClone, err := clientP.GetResource(context.Background(), "v1", "Secret", "polex-target-ns", "polex-sec")
-		require.NoError(t, err)
-		resumedVal, _, _ := unstructured.NestedString(resumedClone.Object, "data", "k")
-		assert.Equal(t, "djQ=", resumedVal, "cleared skip marker must allow subsequent source updates to propagate again")
+		require.Eventually(t, func() bool {
+			resumedClone, getErr := clientP.GetResource(context.Background(), "v1", "Secret", "polex-target-ns", "polex-sec")
+			if getErr != nil || resumedClone == nil {
+				return false
+			}
+			resumedVal, _, _ := unstructured.NestedString(resumedClone.Object, "data", "k")
+			if resumedVal != "djQ=" {
+				return false
+			}
+			wmP.lock.Lock()
+			sw := wmP.sourceWatchers[sourceWatchKey{GVR: secretGVR, Namespace: "polex-src-ns"}]
+			wmP.lock.Unlock()
+			if sw == nil {
+				return false
+			}
+			sw.mu.Lock()
+			observed := sw.lastObjects[polexSrc.GetUID()]
+			sw.mu.Unlock()
+			return observed.resourceVersion == "11"
+		}, 5*time.Second, 20*time.Millisecond, "cleared skip marker must allow subsequent source updates to propagate again")
 		prov.mu.Lock()
 		getCallsAfterFastUpdate := prov.getCalls
 		prov.mu.Unlock()
@@ -4011,6 +4077,7 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 		gotHistClone, err := clientAddHist.GetResource(context.Background(), "v1", "Secret", "add-hist-ns", "hist-sec-1")
 		require.NoError(t, err)
 		require.NotNil(t, gotHistClone)
+		clientAddHist.waitForWatch(t, "secrets", "add-hist-src-ns", 1)
 
 		// Create a second watched source Secret -> triggers watch.Added -> handleSourceAdd -> synthetic CREATE UR!
 		addHistSrc2 := makeUnstructured("4", "", "v1", "Secret", "hist-sec-2", "add-hist-src-ns", "uid-add-hist-src-2", nil)
@@ -4081,6 +4148,8 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 		mgdClone, err := clientMgd.GetResource(context.Background(), "v1", "Secret", "mgd-transition-ns", "mgd-sec")
 		require.NoError(t, err)
 		require.NotNil(t, mgdClone)
+		clientMgd.waitForWatch(t, "secrets", "mgd-src-ns", 1)
+		clientMgd.waitForWatch(t, "secrets", "", 1)
 
 		var (
 			mgdWritesMu sync.Mutex
@@ -4388,7 +4457,98 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 			},
 		}))
 
-		baseNow := time.Now()
+		baseNow := time.Now().Round(0)
+		// Verify ProcessUR schedules the timer for the exact deadline (+1ms boundary margin),
+		// selecting the later full exception and ignoring any later scoped exception.
+		earlyFullDeadline := metav1.NewTime(baseNow.Add(30 * time.Minute))
+		lateFullDeadline := metav1.NewTime(baseNow.Add(time.Hour))
+		laterScopedDeadline := metav1.NewTime(baseNow.Add(2 * time.Hour))
+		for _, tc := range []struct {
+			name       string
+			exceptions []*policiesv1beta1.PolicyException
+			wantDelay  time.Duration
+		}{
+			{
+				name: "single full exception",
+				exceptions: []*policiesv1beta1.PolicyException{
+					{
+						ObjectMeta: metav1.ObjectMeta{Name: "single-full-ex", Namespace: "default"},
+						Spec: policiesv1beta1.PolicyExceptionSpec{
+							ExpiresAt:  &lateFullDeadline,
+							PolicyRefs: []policiesv1beta1.PolicyRef{{Name: expPol.Name, Kind: "GeneratingPolicy"}},
+						},
+					},
+				},
+				wantDelay: time.Hour + time.Millisecond,
+			},
+			{
+				name: "two matched full exceptions and later scoped exception",
+				exceptions: []*policiesv1beta1.PolicyException{
+					{
+						ObjectMeta: metav1.ObjectMeta{Name: "early-full-ex", Namespace: "default"},
+						Spec: policiesv1beta1.PolicyExceptionSpec{
+							ExpiresAt:  &earlyFullDeadline,
+							PolicyRefs: []policiesv1beta1.PolicyRef{{Name: expPol.Name, Kind: "GeneratingPolicy"}},
+						},
+					},
+					{
+						ObjectMeta: metav1.ObjectMeta{Name: "late-full-ex", Namespace: "default"},
+						Spec: policiesv1beta1.PolicyExceptionSpec{
+							ExpiresAt:  &lateFullDeadline,
+							PolicyRefs: []policiesv1beta1.PolicyRef{{Name: expPol.Name, Kind: "GeneratingPolicy"}},
+						},
+					},
+					{
+						ObjectMeta: metav1.ObjectMeta{Name: "later-scoped-ex", Namespace: "default"},
+						Spec: policiesv1beta1.PolicyExceptionSpec{
+							ExpiresAt:     &laterScopedDeadline,
+							AllowedValues: []string{"scoped"},
+							PolicyRefs:    []policiesv1beta1.PolicyRef{{Name: expPol.Name, Kind: "GeneratingPolicy"}},
+						},
+					},
+				},
+				wantDelay: time.Hour + time.Millisecond,
+			},
+		} {
+			ctrlCase, wmCase, _, _ := newHarness(t, expPol, expNS, expSrc)
+			wmCase.nowFunc = func() time.Time { return baseNow }
+			caseScheduled := make(chan time.Duration, 1)
+			wmCase.expiryWaitFunc = func(ctx context.Context, delay time.Duration) bool {
+				select {
+				case caseScheduled <- delay:
+				default:
+				}
+				<-ctx.Done()
+				return false
+			}
+			compiledCase, errsCase := gpolcompiler.NewCompiler().Compile(expPol, tc.exceptions)
+			require.Empty(t, errsCase, tc.name)
+			provCase := ctrlCase.provider.(*testProvider)
+			provCase.mu.Lock()
+			provCase.policy = gpolengine.Policy{
+				Policy:         expPol,
+				CompiledPolicy: compiledCase,
+				Exceptions:     tc.exceptions,
+			}
+			provCase.mu.Unlock()
+			require.NoError(t, ctrlCase.ProcessUR(&kyvernov2.UpdateRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "ur-exp-case"},
+				Spec: kyvernov2.UpdateRequestSpec{
+					Type:   kyvernov2.CELGenerate,
+					Policy: expPol.Name,
+					RuleContext: []kyvernov2.RuleContext{
+						{Rule: expPol.Name, Synchronize: true, Trigger: common.ResourceSpecFromUnstructured(*expNS)},
+					},
+				},
+			}), tc.name)
+			select {
+			case gotDelay := <-caseScheduled:
+				assert.Equal(t, tc.wantDelay, gotDelay, tc.name)
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for expiry timer registration in case %q", tc.name)
+			}
+		}
+
 		var clockUnixNano atomic.Int64
 		clockUnixNano.Store(baseNow.UnixNano())
 		wmExp.nowFunc = func() time.Time {
@@ -4445,7 +4605,7 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 		}))
 		select {
 		case scheduledDelay := <-timerScheduled:
-			assert.Greater(t, scheduledDelay, time.Duration(0), "expiry timer must be scheduled for positive future deadline")
+			assert.Equal(t, expDeadline.Sub(baseNow)+time.Millisecond, scheduledDelay, "expiry timer must wait until expDeadline plus the 1ms boundary allowance")
 		case <-time.After(5 * time.Second):
 			t.Fatal("timed out waiting for expiry timer registration")
 		}
@@ -4465,6 +4625,9 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 			}
 			return false, nil, nil
 		})
+		hasExActive, err := provExp.HasExceptions(expPol.Name)
+		require.NoError(t, err)
+		assert.True(t, hasExActive, "active PolicyException control must report HasExceptions=true")
 		wmExp.handleUpdate(expSrcV2, secretGVR)
 		cloneWhileActive, err := clientExp.GetResource(context.Background(), "v1", "Secret", "exp-polex-ns", "exp-sec")
 		require.NoError(t, err)
@@ -4505,6 +4668,9 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 			Exceptions:     []*policiesv1beta1.PolicyException{expiredEx},
 		}
 		provExp.mu.Unlock()
+		hasExExpired, err := provExp.HasExceptions(expPol.Name)
+		require.NoError(t, err)
+		assert.False(t, hasExExpired, "expired PolicyException must report HasExceptions=false so post-expiry updates rely on the retained skip marker")
 		wmExp.handleUpdate(expSrcV2, secretGVR)
 		wmExp.handleUpdate(expSrcV2, secretGVR)
 		assert.Equal(t, int32(2), pendingReevalCalls.Load(), "post-expiry source updates before reevaluation completes must keep requeuing trigger")
@@ -4513,9 +4679,62 @@ func TestProcessUR_CloneSourceCreatedAfterPolicyAndRecreated(t *testing.T) {
 		valBeforeReeval, _, _ := unstructured.NestedString(cloneBeforeReeval.Object, "data", "k")
 		assert.Equal(t, "djE=", valBeforeReeval, "expired skip must keep direct copying blocked until reevaluation completes")
 
-		// 3) Now wire real reevaluation and release ONLY the expiry timer without delivering any watch event!
-		wmExp.SetRequeueTriggerFunc(requeueFnSaved)
+		// 3) Release ONLY the expiry timer, pause its callback before ProcessUR to verify the skip marker stays
+		// present and blocks a source update with no active exception, then resume and verify full recovery!
+		timerCallbackEntered := make(chan struct{})
+		releaseTimerCallback := make(chan struct{})
+		var (
+			enterTimerOnce      sync.Once
+			releaseCallbackOnce sync.Once
+			pausedReevals       atomic.Int32
+			timerPaused         atomic.Bool
+		)
+		unblockTimerCallback := func() {
+			releaseCallbackOnce.Do(func() {
+				timerPaused.Store(false)
+				close(releaseTimerCallback)
+			})
+		}
+		t.Cleanup(unblockTimerCallback)
+		timerPaused.Store(true)
+		wmExp.SetRequeueTriggerFunc(func(reqCtx context.Context, policyKey string, triggers []kyverno.ResourceSpec) ([]kyverno.ResourceSpec, error) {
+			isFirst := false
+			enterTimerOnce.Do(func() { isFirst = true })
+			if isFirst {
+				close(timerCallbackEntered)
+				select {
+				case <-reqCtx.Done():
+					return nil, reqCtx.Err()
+				case <-releaseTimerCallback:
+				}
+				return requeueFnSaved(reqCtx, policyKey, triggers)
+			}
+			if timerPaused.Load() {
+				pausedReevals.Add(1)
+				return nil, nil
+			}
+			return requeueFnSaved(reqCtx, policyKey, triggers)
+		})
 		fireExpiryTimer()
+		select {
+		case <-timerCallbackEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for expiry timer callback to start")
+		}
+		wmExp.lock.Lock()
+		_, markerWhilePaused := wmExp.skippedTriggers[expPol.Name][expNS.GetUID()]
+		wmExp.lock.Unlock()
+		assert.True(t, markerWhilePaused, "expiry timer must keep skip marker until ProcessUR completes")
+		hasExWhilePaused, err := provExp.HasExceptions(expPol.Name)
+		require.NoError(t, err)
+		assert.False(t, hasExWhilePaused)
+		wmExp.handleUpdate(expSrcV2, secretGVR)
+		assert.Equal(t, int32(1), pausedReevals.Load(), "source update while expiry callback is paused must requeue instead of copying")
+		cloneWhilePaused, err := clientExp.GetResource(context.Background(), "v1", "Secret", "exp-polex-ns", "exp-sec")
+		require.NoError(t, err)
+		valWhilePaused, _, _ := unstructured.NestedString(cloneWhilePaused.Object, "data", "k")
+		assert.Equal(t, "djE=", valWhilePaused, "clone must stay unchanged while expiry callback is paused before ProcessUR")
+		unblockTimerCallback()
 		require.Eventually(t, func() bool {
 			got, gErr := clientExp.GetResource(context.Background(), "v1", "Secret", "exp-polex-ns", "exp-sec")
 			if gErr != nil || got == nil {

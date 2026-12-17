@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/cel/engine"
@@ -317,12 +318,40 @@ func (c *countingCompiler) Compile(policy policiesv1beta1.GeneratingPolicyLike, 
 	return c.Compiler.Compile(policy, exceptions)
 }
 
+type rawPolexLister struct {
+	exceptions []*policiesv1beta1.PolicyException
+}
+
+func (r *rawPolexLister) List(_ labels.Selector) ([]*policiesv1beta1.PolicyException, error) {
+	return r.exceptions, nil
+}
+
+func (r *rawPolexLister) ListForPolicy(_, _, _ string) ([]*policiesv1beta1.PolicyException, error) {
+	return r.exceptions, nil
+}
+
 func TestHasExceptions_NoRecompilation(t *testing.T) {
 	gpol := &policiesv1beta1.GeneratingPolicy{ObjectMeta: v1.ObjectMeta{Name: "clone-pol"}}
 	ngpol := &policiesv1beta1.NamespacedGeneratingPolicy{ObjectMeta: v1.ObjectMeta{Name: "ns-clone-pol", Namespace: "tenant-a"}}
+	past := v1.NewTime(time.Now().Add(-time.Minute))
+	future := v1.NewTime(time.Now().Add(time.Hour))
 	polex := &policiesv1beta1.PolicyException{
 		ObjectMeta: v1.ObjectMeta{Name: "exempt-clone", Namespace: "tenant-a"},
 		Spec: policiesv1beta1.PolicyExceptionSpec{
+			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "clone-pol", Kind: "GeneratingPolicy"}},
+		},
+	}
+	expiredPolex := &policiesv1beta1.PolicyException{
+		ObjectMeta: v1.ObjectMeta{Name: "expired-exempt-clone", Namespace: "tenant-a"},
+		Spec: policiesv1beta1.PolicyExceptionSpec{
+			ExpiresAt:  &past,
+			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "clone-pol", Kind: "GeneratingPolicy"}},
+		},
+	}
+	futurePolex := &policiesv1beta1.PolicyException{
+		ObjectMeta: v1.ObjectMeta{Name: "future-exempt-clone", Namespace: "tenant-a"},
+		Spec: policiesv1beta1.PolicyExceptionSpec{
+			ExpiresAt:  &future,
 			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "clone-pol", Kind: "GeneratingPolicy"}},
 		},
 	}
@@ -341,7 +370,7 @@ func TestHasExceptions_NoRecompilation(t *testing.T) {
 		key         string
 		gpolLister  *fakeGpolLister
 		ngpolLister *fakeNgpolLister
-		polexLister *fakePolexLister
+		polexLister engine.PolicyExceptionLister
 		want        bool
 		wantErr     error
 	}{
@@ -351,6 +380,22 @@ func TestHasExceptions_NoRecompilation(t *testing.T) {
 			gpolLister:  &fakeGpolLister{policy: gpol},
 			ngpolLister: &fakeNgpolLister{},
 			polexLister: &fakePolexLister{exceptions: []*policiesv1beta1.PolicyException{polex}},
+			want:        true,
+		},
+		{
+			name:        "nil and expired exceptions returned by lister are ignored",
+			key:         "clone-pol",
+			gpolLister:  &fakeGpolLister{policy: gpol},
+			ngpolLister: &fakeNgpolLister{},
+			polexLister: &rawPolexLister{exceptions: []*policiesv1beta1.PolicyException{nil, expiredPolex}},
+			want:        false,
+		},
+		{
+			name:        "active future exception mixed with expired and nil exceptions returns true",
+			key:         "clone-pol",
+			gpolLister:  &fakeGpolLister{policy: gpol},
+			ngpolLister: &fakeNgpolLister{},
+			polexLister: &rawPolexLister{exceptions: []*policiesv1beta1.PolicyException{nil, expiredPolex, futurePolex}},
 			want:        true,
 		},
 		{
