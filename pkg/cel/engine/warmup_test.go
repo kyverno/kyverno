@@ -27,6 +27,30 @@ func TestWarmUp(t *testing.T) {
 		assert.Equal(t, []string{"/a", "/broken", "ns/b"}, reconciled)
 	})
 
+	t.Run("returns cancellation with no keys", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		require.ErrorIs(t, WarmUp(ctx, "test", nil, nil), context.Canceled)
+	})
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"final reconciliation succeeds", nil},
+		{"final reconciliation fails", errors.New("reconcile error")},
+	} {
+		t.Run("returns cancellation when "+tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			r := reconcile.Func(func(context.Context, reconcile.Request) (reconcile.Result, error) {
+				cancel()
+				return reconcile.Result{}, tc.err
+			})
+			require.ErrorIs(t, WarmUp(ctx, "test", r, keys[:1]), context.Canceled)
+		})
+	}
+
 	t.Run("stops on context cancellation", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		var reconciled int
