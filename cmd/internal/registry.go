@@ -3,19 +3,36 @@ package internal
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/kyverno/kyverno/pkg/config"
 	"github.com/kyverno/kyverno/pkg/registryconfig"
+	"github.com/kyverno/sdk/extensions/regcreds"
 	kubeinformers "k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	corev1listers "k8s.io/client-go/listers/core/v1"
 )
 
+var setRegistryResponseHeaderTimeoutOnce = new(sync.Once)
+
+func setRegistryResponseHeaderTimeout(timeout time.Duration) error {
+	if timeout < 0 {
+		return fmt.Errorf("registryResponseHeaderTimeout must be non-negative, got %s", timeout)
+	}
+	setRegistryResponseHeaderTimeoutOnce.Do(func() {
+		regcreds.DefaultTransport.ResponseHeaderTimeout = timeout
+	})
+	return nil
+}
+
 func setupRegistryClient(ctx context.Context, logger logr.Logger, client kubernetes.Interface) (*registryconfig.Config, corev1listers.SecretLister) {
-	logger = logger.WithName("registry-client").WithValues("secrets", imagePullSecrets, "insecure", allowInsecureRegistry)
+	logger = logger.WithName("registry-client").WithValues("secrets", imagePullSecrets, "insecure", allowInsecureRegistry, "responseHeaderTimeout", registryResponseHeaderTimeout)
 	logger.V(2).Info("setup registry client...")
+	checkError(logger, setRegistryResponseHeaderTimeout(registryResponseHeaderTimeout), "failed to configure registry transport")
 	ms := &multiLister{
 		client:     client,
 		listersMap: make(map[string]corev1listers.SecretLister),
