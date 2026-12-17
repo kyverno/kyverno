@@ -16,6 +16,11 @@ import (
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+<<<<<<< HEAD
+=======
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+>>>>>>> ed55418a7 (feat(webhook): minimize webhook registration scope with ValidatingAdmissionPolicy autogen (#19219))
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	admissionregistrationv1listers "k8s.io/client-go/listers/admissionregistration/v1"
 	"k8s.io/client-go/tools/cache"
@@ -103,25 +108,27 @@ func disallowPrivilegeEscalationVpol(statusAutogenConfigs map[string]policiesv1b
 	}
 }
 
-// TestHandleVAPGeneration_PodControllerAutogen checks that no ValidatingAdmissionPolicy is
-// generated for a policy with pod-controller autogen, including right after the policy is
-// created, before the policystatus controller has written status.autogen.
+// TestHandleVAPGeneration_PodControllerAutogen checks that ValidatingAdmissionPolicies
+// (both the base policy and pod-controller autogen variants) are generated when pod-controller
+// autogen is enabled, including right after the policy is created before status.autogen is written.
 func TestHandleVAPGeneration_PodControllerAutogen(t *testing.T) {
 	tests := []struct {
 		name           string
 		statusConfigs  map[string]policiesv1beta1.ValidatingPolicyAutogen
 		disableAutogen bool
-		wantGenerated  bool
+		wantAutogenVAP bool
 	}{{
-		name: "autogen in the spec, status.autogen not written yet",
+		name:           "autogen in the spec, status.autogen not written yet",
+		wantAutogenVAP: true,
 	}, {
-		name:          "autogen in the spec and in status.autogen",
-		statusConfigs: map[string]policiesv1beta1.ValidatingPolicyAutogen{"deployments": {}},
+		name:           "autogen in the spec and in status.autogen",
+		statusConfigs:  map[string]policiesv1beta1.ValidatingPolicyAutogen{"deployments": {}},
+		wantAutogenVAP: true,
 	}, {
 		// autogen is on by default for pod-shaped policies, so an empty controllers list turns it off
 		name:           "autogen turned off",
 		disableAutogen: true,
-		wantGenerated:  true,
+		wantAutogenVAP: false,
 	}}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -138,14 +145,138 @@ func TestHandleVAPGeneration_PodControllerAutogen(t *testing.T) {
 			_, bindingErr := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, "vpol-disallow-privilege-escalation-binding", metav1.GetOptions{})
 			updated, err := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, "disallow-privilege-escalation", metav1.GetOptions{})
 			require.NoError(t, err)
-			if tt.wantGenerated {
-				assert.NoError(t, vapErr, "a ValidatingAdmissionPolicy is expected")
-				assert.NoError(t, bindingErr, "a ValidatingAdmissionPolicyBinding is expected")
+			assert.NoError(t, vapErr, "a base ValidatingAdmissionPolicy is expected")
+			assert.NoError(t, bindingErr, "a base ValidatingAdmissionPolicyBinding is expected")
+			assert.True(t, updated.Status.Generated)
+
+			vaps, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().List(ctx, metav1.ListOptions{})
+			require.NoError(t, err)
+			if tt.wantAutogenVAP {
+				assert.Len(t, vaps.Items, 3, "expected base VAP plus defaults and cronjobs autogen VAPs")
 			} else {
-				assert.True(t, apierrors.IsNotFound(vapErr), "no ValidatingAdmissionPolicy expected: got err=%v", vapErr)
-				assert.True(t, apierrors.IsNotFound(bindingErr), "no ValidatingAdmissionPolicyBinding expected: got err=%v", bindingErr)
+				assert.Len(t, vaps.Items, 1, "expected only the base VAP when autogen is disabled")
 			}
-			assert.Equal(t, tt.wantGenerated, updated.Status.Generated)
 		})
 	}
 }
+<<<<<<< HEAD
+=======
+
+// TestReconcile_ValidatingPolicy_PerPolicyVAPGeneration verifies that when the global
+// --generateValidatingAdmissionPolicy toggle is disabled, ValidatingPolicy resources
+// that explicitly enable VAP generation via their spec are still reconciled and have their native
+// ValidatingAdmissionPolicy and binding generated, while disabled policies clean up stale VAPs.
+func TestReconcile_ValidatingPolicy_PerPolicyVAPGeneration(t *testing.T) {
+	tests := []struct {
+		name          string
+		vapGenEnabled bool
+		existingVAP   bool
+		wantGenerated bool
+	}{{
+		name:          "per-policy VAP generation disabled",
+		vapGenEnabled: false,
+		wantGenerated: false,
+	}, {
+		name:          "per-policy VAP generation enabled while global toggle is disabled",
+		vapGenEnabled: true,
+		wantGenerated: true,
+	}, {
+		name:          "cleanup stale VAP when per-policy VAP generation disabled while global toggle is disabled",
+		vapGenEnabled: false,
+		existingVAP:   true,
+		wantGenerated: false,
+	}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := toggle.NewContext(context.Background(), fakeVAPToggle{
+				Toggles:                           toggle.FromContext(context.Background()),
+				generateValidatingAdmissionPolicy: false,
+			})
+			vpol := disallowPrivilegeEscalationVpol(nil)
+			vpol.Spec.AutogenConfiguration.PodControllers.Controllers = []string{}
+			vpol.Spec.AutogenConfiguration.ValidatingAdmissionPolicy.Enabled = ptr.To(tt.vapGenEnabled)
+
+			var existingKubeObjects []runtime.Object
+			if tt.existingVAP {
+				vpol.UID = types.UID("vpol-per-policy-uid")
+				vpol.Status.Generated = true
+				existingKubeObjects = append(existingKubeObjects,
+					&admissionregistrationv1.ValidatingAdmissionPolicy{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:            "vpol-" + vpol.Name,
+							UID:             types.UID("existing-vap-uid"),
+							OwnerReferences: []metav1.OwnerReference{{Name: vpol.Name, UID: vpol.UID}},
+						},
+					},
+					&admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:            "vpol-" + vpol.Name + "-binding",
+							UID:             types.UID("existing-binding-uid"),
+							OwnerReferences: []metav1.OwnerReference{{Name: vpol.Name, UID: vpol.UID}},
+						},
+					},
+				)
+			}
+
+			c, kubeClient, kyvernoClient := newVAPTestController(t, vpol, existingKubeObjects...)
+
+			require.NoError(t, c.reconcile(ctx, logr.Discard(), "ValidatingPolicy/"+vpol.Name, "", vpol.Name))
+
+			_, vapErr := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, "vpol-disallow-privilege-escalation", metav1.GetOptions{})
+			_, bindingErr := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, "vpol-disallow-privilege-escalation-binding", metav1.GetOptions{})
+			updated, err := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, "disallow-privilege-escalation", metav1.GetOptions{})
+			require.NoError(t, err)
+			if tt.wantGenerated {
+				assert.NoError(t, vapErr, "a ValidatingAdmissionPolicy is expected")
+				assert.NoError(t, bindingErr, "a ValidatingAdmissionPolicyBinding is expected")
+				assert.True(t, updated.Status.Generated)
+			} else {
+				assert.True(t, apierrors.IsNotFound(vapErr), "no ValidatingAdmissionPolicy expected: got err=%v", vapErr)
+				assert.True(t, apierrors.IsNotFound(bindingErr), "no ValidatingAdmissionPolicyBinding expected: got err=%v", bindingErr)
+				assert.False(t, updated.Status.Generated)
+			}
+		})
+	}
+}
+
+// TestReconcile_ValidatingPolicy_VAPListersUnavailable verifies that when VAP listers are unavailable
+// (e.g. cluster does not support the VAP API), reconcile does not retry or fail.
+func TestReconcile_ValidatingPolicy_VAPListersUnavailable(t *testing.T) {
+	tests := []struct {
+		name          string
+		vapGenEnabled bool
+		wantMessage   string
+	}{{
+		name:          "VAP generation disabled and VAP listers unavailable",
+		vapGenEnabled: false,
+	}, {
+		name:          "VAP generation enabled and VAP listers unavailable",
+		vapGenEnabled: true,
+		wantMessage:   "skip generating ValidatingAdmissionPolicy: requested but no ValidatingAdmissionPolicy API/informers are available.",
+	}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := toggle.NewContext(context.Background(), fakeVAPToggle{
+				Toggles:                           toggle.FromContext(context.Background()),
+				generateValidatingAdmissionPolicy: false,
+			})
+			vpol := disallowPrivilegeEscalationVpol(nil)
+			vpol.Spec.AutogenConfiguration.PodControllers.Controllers = []string{}
+			vpol.Spec.AutogenConfiguration.ValidatingAdmissionPolicy.Enabled = ptr.To(tt.vapGenEnabled)
+
+			c, _, kyvernoClient := newVAPTestController(t, vpol)
+			c.vapLister = nil
+			c.vapbindingLister = nil
+
+			require.NoError(t, c.reconcile(ctx, logr.Discard(), "ValidatingPolicy/"+vpol.Name, "", vpol.Name))
+
+			updated, err := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, vpol.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.False(t, updated.Status.Generated)
+			if tt.wantMessage != "" {
+				assert.Equal(t, tt.wantMessage, updated.Status.GetConditionStatus().Message)
+			}
+		})
+	}
+}
+>>>>>>> ed55418a7 (feat(webhook): minimize webhook registration scope with ValidatingAdmissionPolicy autogen (#19219))

@@ -1,0 +1,7 @@
+Source commit: ed55418a7b03e91f021737adc31c869077abe359
+Conflicted paths:
+pkg/controllers/admissionpolicygenerator/expiry_test.go
+pkg/controllers/admissionpolicygenerator/failure_policy_test.go
+pkg/controllers/admissionpolicygenerator/foreign.go
+pkg/controllers/admissionpolicygenerator/generate-vap.go
+pkg/controllers/admissionpolicygenerator/generate_vap_test.go
