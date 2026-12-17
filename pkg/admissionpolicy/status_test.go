@@ -334,6 +334,61 @@ func TestFormatTypeCheckingWarnings_UTF8SafeTruncation(t *testing.T) {
 	assert.True(t, strings.HasSuffix(msg, "..."))
 }
 
+func TestFormatVAPReadinessMessages(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name           string
+		inputs         []*admissionregistrationv1.TypeChecking
+		wantCondExact  string
+		wantCondSubstr []string
+		wantStatusSubs []string
+		wantEmptyStat  bool
+	}{
+		{
+			name:          "no warnings and nil inputs",
+			inputs:        []*admissionregistrationv1.TypeChecking{nil, {}},
+			wantCondExact: VAPEnforcedMessage,
+			wantEmptyStat: true,
+		},
+		{
+			name: "aggregates distinct warnings across multiple VAPs",
+			inputs: []*admissionregistrationv1.TypeChecking{
+				nil,
+				{
+					ExpressionWarnings: []admissionregistrationv1.ExpressionWarning{
+						{FieldRef: "spec.validations[0].expression", Warning: "base warning"},
+					},
+				},
+				{
+					ExpressionWarnings: []admissionregistrationv1.ExpressionWarning{
+						{FieldRef: "spec.validations[1].expression", Warning: "autogen warning"},
+					},
+				},
+			},
+			wantCondSubstr: []string{VAPEnforcedMessage, "base warning", "autogen warning"},
+			wantStatusSubs: []string{TypeCheckingWarningsPrefix, "base warning", "autogen warning"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			condMsg, statusMsg := FormatVAPReadinessMessages(tt.inputs...)
+			if tt.wantCondExact != "" {
+				assert.Equal(t, tt.wantCondExact, condMsg)
+			}
+			for _, sub := range tt.wantCondSubstr {
+				assert.Contains(t, condMsg, sub)
+			}
+			if tt.wantEmptyStat {
+				assert.Empty(t, statusMsg)
+			}
+			for _, sub := range tt.wantStatusSubs {
+				assert.Contains(t, statusMsg, sub)
+			}
+		})
+	}
+}
+
 func TestOwningValidatingPolicyName(t *testing.T) {
 	t.Parallel()
 	name, ok := OwningValidatingPolicyName(nil)

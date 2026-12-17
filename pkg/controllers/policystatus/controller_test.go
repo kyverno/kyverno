@@ -961,17 +961,26 @@ func TestReconcile_ValidatingPolicy_AutogenVAPReadiness(t *testing.T) {
 	assert.Contains(t, cond.Message, autogenVAPName)
 	assert.Contains(t, cond.Message, "not yet available")
 
-	// Autogen VAP and binding exist, but autogen VAP is not yet observed at its generation -> not ready.
-	autogenVAP := &admissionregistrationv1.ValidatingAdmissionPolicy{
+	// Observed current-generation autogen VAP without its binding -> not ready.
+	observedNoBinding := &admissionregistrationv1.ValidatingAdmissionPolicy{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            autogenVAPName,
 			Generation:      2,
 			Annotations:     map[string]string{admissionpolicy.AnnotationPolicyGeneration: "2"},
 			OwnerReferences: ownerRefs,
 		},
-		Status: admissionregistrationv1.ValidatingAdmissionPolicyStatus{ObservedGeneration: 1},
+		Status: admissionregistrationv1.ValidatingAdmissionPolicyStatus{ObservedGeneration: 2},
 	}
-	require.NoError(t, vapIndexer.Add(autogenVAP))
+	require.NoError(t, vapIndexer.Add(observedNoBinding))
+	updated = reconcileAndGet()
+	assert.False(t, updated.Status.ConditionStatus.IsReady())
+	cond = findCondition(updated.Status.ConditionStatus.Conditions, policiesv1beta1.PolicyConditionTypeWebhookConfigured)
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionFalse, cond.Status)
+	assert.Contains(t, cond.Message, autogenBindingName)
+	assert.Contains(t, cond.Message, "not yet available")
+
+	// Adding the autogen binding recovers readiness.
 	require.NoError(t, bindingIndexer.Add(&admissionregistrationv1.ValidatingAdmissionPolicyBinding{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            autogenBindingName,
@@ -980,6 +989,13 @@ func TestReconcile_ValidatingPolicy_AutogenVAPReadiness(t *testing.T) {
 		},
 		Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{PolicyName: autogenVAPName},
 	}))
+	updated = reconcileAndGet()
+	assert.True(t, updated.Status.ConditionStatus.IsReady())
+
+	// Autogen VAP is not yet observed at its generation -> not ready.
+	autogenVAP := observedNoBinding.DeepCopy()
+	autogenVAP.Status.ObservedGeneration = 1
+	require.NoError(t, vapIndexer.Update(autogenVAP))
 	updated = reconcileAndGet()
 	assert.False(t, updated.Status.ConditionStatus.IsReady())
 	cond = findCondition(updated.Status.ConditionStatus.Conditions, policiesv1beta1.PolicyConditionTypeWebhookConfigured)
@@ -1010,6 +1026,77 @@ func TestReconcile_ValidatingPolicy_AutogenVAPReadiness(t *testing.T) {
 	require.NotNil(t, cond)
 	assert.Equal(t, metav1.ConditionTrue, cond.Status)
 	assert.Equal(t, admissionpolicy.VAPEnforcedMessage, cond.Message)
+
+	// Autogen-only type-checking warning surfaces in both condition and status messages, then clears.
+	warnAutogen := readyAutogen.DeepCopy()
+	warnAutogen.Status.TypeChecking = &admissionregistrationv1.TypeChecking{
+		ExpressionWarnings: []admissionregistrationv1.ExpressionWarning{
+			{FieldRef: "spec.validations[0].expression", Warning: "apps/v1, Kind=Deployment: autogen warning"},
+		},
+	}
+	require.NoError(t, vapIndexer.Update(warnAutogen))
+	updated = reconcileAndGet()
+	assert.True(t, updated.Status.ConditionStatus.IsReady())
+	assert.Contains(t, updated.Status.ConditionStatus.Message, "autogen warning")
+	cond = findCondition(updated.Status.ConditionStatus.Conditions, policiesv1beta1.PolicyConditionTypeWebhookConfigured)
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionTrue, cond.Status)
+	assert.Contains(t, cond.Message, "autogen warning")
+
+	require.NoError(t, vapIndexer.Update(readyAutogen.DeepCopy()))
+	updated = reconcileAndGet()
+	assert.True(t, updated.Status.ConditionStatus.IsReady())
+	assert.Empty(t, updated.Status.ConditionStatus.Message)
+	cond = findCondition(updated.Status.ConditionStatus.Conditions, policiesv1beta1.PolicyConditionTypeWebhookConfigured)
+	require.NotNil(t, cond)
+	assert.Equal(t, admissionpolicy.VAPEnforcedMessage, cond.Message)
+
+	// Obsolete owned autogen VAP or binding keeps readiness false until deleted (foreign-owned ignored).
+	foreignAutogen := &admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "autogen-vpol-other-cronjobs",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "policies.kyverno.io/v1beta1",
+				Kind:       "ValidatingPolicy",
+				Name:       "other",
+				UID:        "other-uid",
+			}},
+		},
+	}
+	require.NoError(t, vapIndexer.Add(foreignAutogen))
+	updated = reconcileAndGet()
+	assert.True(t, updated.Status.ConditionStatus.IsReady())
+
+	obsoleteVAP := &admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            admissionpolicy.GeneratedAutogenValidatingAdmissionPolicyName(vpol.Name, "cronjobs"),
+			OwnerReferences: ownerRefs,
+		},
+	}
+	obsoleteBinding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            obsoleteVAP.Name + "-binding",
+			OwnerReferences: ownerRefs,
+		},
+	}
+	require.NoError(t, vapIndexer.Add(obsoleteVAP))
+	require.NoError(t, bindingIndexer.Add(obsoleteBinding))
+	updated = reconcileAndGet()
+	assert.False(t, updated.Status.ConditionStatus.IsReady())
+	cond = findCondition(updated.Status.ConditionStatus.Conditions, policiesv1beta1.PolicyConditionTypeWebhookConfigured)
+	require.NotNil(t, cond)
+	assert.Contains(t, cond.Message, obsoleteVAP.Name)
+
+	require.NoError(t, vapIndexer.Delete(obsoleteVAP))
+	updated = reconcileAndGet()
+	assert.False(t, updated.Status.ConditionStatus.IsReady())
+	cond = findCondition(updated.Status.ConditionStatus.Conditions, policiesv1beta1.PolicyConditionTypeWebhookConfigured)
+	require.NotNil(t, cond)
+	assert.Contains(t, cond.Message, obsoleteBinding.Name)
+
+	require.NoError(t, bindingIndexer.Delete(obsoleteBinding))
+	updated = reconcileAndGet()
+	assert.True(t, updated.Status.ConditionStatus.IsReady())
 }
 
 func TestReconcile_ValidatingPolicy_ClearsResolvedTypeCheckingWarnings(t *testing.T) {

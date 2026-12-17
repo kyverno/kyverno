@@ -420,6 +420,92 @@ func TestHandleVAPGeneration_NoSpuriousUpdateOnServerDefaultedVAP(t *testing.T) 
 	require.NoError(t, err)
 	assert.True(t, stored.Status.ConditionStatus.IsReady())
 	assert.Equal(t, vpol.Status.ConditionStatus.Message, stored.Status.ConditionStatus.Message)
+
+	t.Run("active autogen controller with server-defaulted autogen VAP and binding", func(t *testing.T) {
+		t.Parallel()
+		autogenVPol := vpol.DeepCopy()
+		autogenVPol.Spec.AutogenConfiguration.PodControllers.Controllers = []string{"deployments"}
+
+		canGen, _, autogenConfigs, _, err := admissionpolicy.CanGenerateVAP(autogenVPol, nil)
+		require.NoError(t, err)
+		require.True(t, canGen)
+		activeKeys := admissionpolicy.ActiveAutogenVAPConfigKeys(autogenConfigs)
+		require.Len(t, activeKeys, 1)
+		configKey := activeKeys[0]
+		autogenSpec := autogenConfigs[configKey].Spec.DeepCopy()
+		autogenName := admissionpolicy.GeneratedAutogenValidatingAdmissionPolicyName(autogenVPol.Name, configKey)
+
+		// Fill API-server defaults explicitly (matching kube-apiserver storage) so removing
+		// DefaultValidatingAdmissionPolicy in reconcileAutogenVAP fails with an update action.
+		autogenMC := autogenSpec.MatchConstraints.DeepCopy()
+		autogenMC.MatchPolicy = ptr.To(admissionregistrationv1.Equivalent)
+		autogenMC.NamespaceSelector = &metav1.LabelSelector{}
+		autogenMC.ObjectSelector = &metav1.LabelSelector{}
+		for i := range autogenMC.ResourceRules {
+			autogenMC.ResourceRules[i].Scope = ptr.To(admissionregistrationv1.AllScopes)
+		}
+		serverDefaultedAutogenVAP := &admissionregistrationv1.ValidatingAdmissionPolicy{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            autogenName,
+				ResourceVersion: "10",
+				Generation:      1,
+				Labels: map[string]string{
+					"app.kubernetes.io/managed-by": "kyverno",
+					autogenSourceLabel:             labelValue(autogenVPol.Name),
+				},
+				Annotations: map[string]string{
+					admissionpolicy.AnnotationPolicyGeneration: "3",
+				},
+				OwnerReferences: serverDefaultedVAP.OwnerReferences,
+			},
+			Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
+				FailurePolicy:    ptr.To(admissionregistrationv1.Fail),
+				MatchConstraints: autogenMC,
+				MatchConditions:  autogenSpec.MatchConditions,
+				Validations:      autogenSpec.Validations,
+			},
+			Status: admissionregistrationv1.ValidatingAdmissionPolicyStatus{
+				ObservedGeneration: 1,
+			},
+		}
+		serverDefaultedAutogenBinding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            constructBindingName(autogenName),
+				ResourceVersion: "10",
+				Labels: map[string]string{
+					"app.kubernetes.io/managed-by": "kyverno",
+					autogenSourceLabel:             labelValue(autogenVPol.Name),
+				},
+				Annotations: map[string]string{
+					admissionpolicy.AnnotationPolicyGeneration: "3",
+				},
+				OwnerReferences: serverDefaultedBinding.OwnerReferences,
+			},
+			Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+				PolicyName:        autogenName,
+				ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Audit},
+			},
+		}
+
+		cAuto, kubeAuto, kyvernoAuto := newVAPTestController(
+			t,
+			autogenVPol,
+			serverDefaultedVAP.DeepCopy(),
+			serverDefaultedBinding.DeepCopy(),
+			serverDefaultedAutogenVAP,
+			serverDefaultedAutogenBinding,
+		)
+		kubeAuto.ClearActions()
+		kyvernoAuto.ClearActions()
+
+		require.NoError(t, cAuto.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(autogenVPol)))
+		for _, action := range kubeAuto.Actions() {
+			if action.GetVerb() == "create" || action.GetVerb() == "update" || action.GetVerb() == "delete" {
+				t.Fatalf("unexpected mutating kubeClient action on server-defaulted autogen VAP/binding: %#v", action)
+			}
+		}
+		assert.Empty(t, statusUpdates(kyvernoAuto.Actions()))
+	})
 }
 
 // TestHandleVAPGeneration_WritesOnlyGeneratedStatusAndAnnotation verifies the single-owner split:

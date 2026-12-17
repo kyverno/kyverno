@@ -158,6 +158,19 @@ func OwningValidatingPolicyName(obj metav1.Object) (string, bool) {
 	return "", false
 }
 
+// IsOwnedByValidatingPolicy reports whether obj carries an OwnerReference pointing to
+// the specified ValidatingPolicy (matching UID as well whenever policyUID is non-empty).
+func IsOwnedByValidatingPolicy(obj metav1.Object, policyName string, policyUID types.UID) bool {
+	if obj == nil || policyName == "" {
+		return false
+	}
+	if policyUID == "" {
+		owner, ok := OwningValidatingPolicyName(obj)
+		return ok && owner == policyName
+	}
+	return hasMatchingOwnerReference(obj.GetOwnerReferences(), policyName, policyUID)
+}
+
 // ListMatchingCELExceptions returns the live CEL PolicyExceptions matching a policy,
 // delegating to the same runtime PolicyExceptionLister used by the CEL engines.
 func ListMatchingCELExceptions(
@@ -264,7 +277,6 @@ func EvaluateValidatingAdmissionPolicyPairStatus(
 	vap *admissionregistrationv1.ValidatingAdmissionPolicy,
 	binding *admissionregistrationv1.ValidatingAdmissionPolicyBinding,
 ) (ready bool, conditionMessage string, typeCheckMessage string) {
-
 	if vap == nil || vap.DeletionTimestamp != nil {
 		return false, fmt.Sprintf("Generated ValidatingAdmissionPolicy %q is not yet available.", vapName), ""
 	}
