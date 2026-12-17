@@ -49,6 +49,7 @@ func BuildValidatingAdmissionPolicy(
 			usedNames[mc.Name] = true
 		}
 		// convert celexceptions if exist
+		var allImages, allValues, sharedImages, sharedValues []string
 		for _, exception := range exceptions {
 			if celpolex := exception.AsCELException(); celpolex != nil {
 				if mc := exceptionExclusionCondition(celpolex); mc != nil {
@@ -58,34 +59,66 @@ func BuildValidatingAdmissionPolicy(
 					mc.Name = allocateConditionName(usedNames, mc.Name)
 					matchConditions = append(matchConditions, *mc)
 				}
+				// exceptions without match conditions apply to every resource, so their values
+				// share one variable per name; the others keep a variable each
+				shared := len(celpolex.Spec.MatchConditions) == 0
 				if len(celpolex.Spec.Images) > 0 {
-					expression, err := celStringListLiteral(celpolex.Spec.Images)
-					if err != nil {
+					if shared {
+						sharedImages = append(sharedImages, celpolex.Spec.Images...)
+					} else if err := appendListVariable(&variables, "allowedImages", celpolex.Spec.Images); err != nil {
 						return err
 					}
-					variables = append(variables, admissionregistrationv1.Variable{
-						Name:       "allowedImages",
-						Expression: expression,
-					})
+					allImages = append(allImages, celpolex.Spec.Images...)
 				}
 				if len(celpolex.Spec.AllowedValues) > 0 {
-					expression, err := celStringListLiteral(celpolex.Spec.AllowedValues)
-					if err != nil {
+					if shared {
+						sharedValues = append(sharedValues, celpolex.Spec.AllowedValues...)
+					} else if err := appendListVariable(&variables, "allowedValues", celpolex.Spec.AllowedValues); err != nil {
 						return err
 					}
-					variables = append(variables, admissionregistrationv1.Variable{
-						Name:       "allowedValues",
-						Expression: expression,
-					})
+					allValues = append(allValues, celpolex.Spec.AllowedValues...)
 				}
 			}
 		}
-		replacements := map[string]string{
-			"exceptions.allowedImages": "variables.allowedImages",
-			"exceptions.allowedValues": "variables.allowedValues",
+
+		// Match conditions and the policy's own variables are evaluated before the exception
+		// variables exist, so they get the values inline.
+		inline := map[string]string{}
+		toVariable := map[string]string{}
+		for _, list := range []struct {
+			name        string
+			all, shared []string
+		}{
+			{"allowedImages", allImages, sharedImages},
+			{"allowedValues", allValues, sharedValues},
+		} {
+			literal, err := celStringListLiteral(append([]string{}, list.all...))
+			if err != nil {
+				return err
+			}
+			inline["exceptions."+list.name] = literal
+			toVariable["exceptions."+list.name] = "variables." + list.name
+
+			// a referenced list is declared even when no exception supplies it, as the runtime
+			// evaluates it to an empty list
+			if len(list.shared) > 0 || (len(list.all) == 0 && referencesException(vpol.Spec, list.name)) {
+				if err := appendListVariable(&variables, list.name, list.shared); err != nil {
+					return err
+				}
+			}
+		}
+		for i := range matchConditions {
+			matchConditions[i].Expression = replaceExpressions(matchConditions[i].Expression, inline)
+		}
+		for i := range vpol.Spec.Variables {
+			variables[i].Expression = replaceExpressions(variables[i].Expression, inline)
 		}
 		for i := range validations {
-			validations[i].Expression = replaceExpressions(validations[i].Expression, replacements)
+			validations[i].Expression = replaceExpressions(validations[i].Expression, toVariable)
+			validations[i].MessageExpression = replaceExpressions(validations[i].MessageExpression, toVariable)
+		}
+		for i := range auditAnnotations {
+			auditAnnotations[i].ValueExpression = replaceExpressions(auditAnnotations[i].ValueExpression, toVariable)
 		}
 	}
 
@@ -122,6 +155,34 @@ func replaceExpressions(expr string, replacements map[string]string) string {
 		expr = strings.ReplaceAll(expr, old, new)
 	}
 	return expr
+}
+
+// appendListVariable declares a string list variable, empty when there are no values.
+func appendListVariable(variables *[]admissionregistrationv1.Variable, name string, values []string) error {
+	expression, err := celStringListLiteral(append([]string{}, values...)) // nil would encode as null
+	if err != nil {
+		return err
+	}
+	*variables = append(*variables, admissionregistrationv1.Variable{Name: name, Expression: expression})
+	return nil
+}
+
+// referencesException reports whether any expression of spec reads exceptions.<name>.
+func referencesException(spec policiesv1beta1.ValidatingPolicySpec, name string) bool {
+	expressions := make([]string, 0, len(spec.MatchConditions)+len(spec.Variables)+2*len(spec.Validations)+len(spec.AuditAnnotations))
+	for _, c := range spec.MatchConditions {
+		expressions = append(expressions, c.Expression)
+	}
+	for _, v := range spec.Variables {
+		expressions = append(expressions, v.Expression)
+	}
+	for _, v := range spec.Validations {
+		expressions = append(expressions, v.Expression, v.MessageExpression)
+	}
+	for _, a := range spec.AuditAnnotations {
+		expressions = append(expressions, a.ValueExpression)
+	}
+	return slices.ContainsFunc(expressions, func(e string) bool { return strings.Contains(e, "exceptions."+name) })
 }
 
 // BuildValidatingAdmissionPolicyBinding is used to build a Kubernetes ValidatingAdmissionPolicyBinding from a Kyverno policy

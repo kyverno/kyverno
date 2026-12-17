@@ -1152,3 +1152,56 @@ func TestBuildMutatingAdmissionPolicy_PreservesNilExcludeResourceRules(t *testin
 	require.NotNil(t, alphaMapol.Spec.MatchConstraints)
 	assert.Nil(t, alphaMapol.Spec.MatchConstraints.ExcludeResourceRules)
 }
+
+func TestBuildValidatingAdmissionPolicy_ExceptionValueLists(t *testing.T) {
+	const images = "object.spec.containers.all(c, c.image in exceptions.allowedImages)"
+	policy := func() *policiesv1beta1.ValidatingPolicy {
+		return &policiesv1beta1.ValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "p"},
+			Spec: policiesv1beta1.ValidatingPolicySpec{
+				MatchConstraints: &admissionregistrationv1.MatchResources{},
+				MatchConditions:  []admissionregistrationv1.MatchCondition{{Name: "m", Expression: "size(exceptions.allowedValues) == 0"}},
+				Variables:        []admissionregistrationv1.Variable{{Name: "count", Expression: "size(exceptions.allowedImages)"}},
+				Validations:      []admissionregistrationv1.Validation{{Expression: images, MessageExpression: "string(exceptions.allowedImages)"}},
+				AuditAnnotations: []admissionregistrationv1.AuditAnnotation{{Key: "k", ValueExpression: "string(exceptions.allowedValues)"}},
+			},
+		}
+	}
+	exception := func(name string, image string) engineapi.GenericException {
+		return engineapi.NewCELPolicyException(&policiesv1beta1.PolicyException{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec:       policiesv1beta1.PolicyExceptionSpec{Images: []string{image}},
+		})
+	}
+	tests := []struct {
+		name       string
+		exceptions []engineapi.GenericException
+		images     string
+	}{
+		{name: "no exception", images: `[]`},
+		{name: "one exception", exceptions: []engineapi.GenericException{exception("a", "a:1")}, images: `["a:1"]`},
+		{name: "two exceptions share one variable", exceptions: []engineapi.GenericException{exception("a", "a:1"), exception("b", "b:1")}, images: `["a:1","b:1"]`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			source := policy()
+			vap := &admissionregistrationv1.ValidatingAdmissionPolicy{}
+			require.NoError(t, BuildValidatingAdmissionPolicy(nil, vap, engineapi.NewValidatingPolicy(source), tt.exceptions))
+
+			declared := map[string]string{}
+			for _, v := range vap.Spec.Variables {
+				require.NotContains(t, declared, v.Name)
+				declared[v.Name] = v.Expression
+			}
+			assert.Equal(t, tt.images, declared["allowedImages"])
+			assert.Equal(t, `[]`, declared["allowedValues"])
+			assert.Equal(t, "count", vap.Spec.Variables[0].Name, "policy variables stay first")
+			assert.Equal(t, "size("+tt.images+")", declared["count"])
+			assert.Equal(t, "size([]) == 0", vap.Spec.MatchConditions[0].Expression)
+			assert.Equal(t, "object.spec.containers.all(c, c.image in variables.allowedImages)", vap.Spec.Validations[0].Expression)
+			assert.Equal(t, "string(variables.allowedImages)", vap.Spec.Validations[0].MessageExpression)
+			assert.Equal(t, "string(variables.allowedValues)", vap.Spec.AuditAnnotations[0].ValueExpression)
+			assert.Equal(t, policy().Spec, source.Spec, "the source policy is not modified")
+		})
+	}
+}
