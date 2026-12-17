@@ -30,7 +30,25 @@ so verification still runs and fails closed against it, and a malformed root, or
 tlog or SCT the root does not carry, is a configuration error. Keep this fail-closed property if you touch this
 code; it's a deliberate security posture, not an oversight.
 
+<<<<<<< HEAD
 ## Image-verify cache is TTL + resourceVersion keyed, not explicitly invalidated
+=======
+## Keyless `additionalExtensions`: cosign enforces Fulcio v1, the verifier enforces Fulcio v2
+
+`ivpol/cosign/extensions.go` owns the key table. `canonicalAdditionalExtensions` collapses OID and friendly-name
+spellings, rejects unknown keys, both issuer OIDs (`.1.1`, `.1.8` — use `identities`), conflicting values and
+empty Fulcio v2 values. The five Fulcio v1 `githubWorkflow*` keys map onto cosign `CheckOpts.CertGithubWorkflow*`
+and cosign checks them during verification. cosign has no option for the Fulcio v2 keys (`.1.9`–`.1.22`,
+`sourceRepositoryURI`, `runnerEnvironment`, …), so `buildCheckOptsWithBundleDetection` returns them as
+`requiredExtensions` and `filterByExtensions` subsets the verified signatures — on the legacy path from
+`sig.Cert()`, on the bundle path from `VerificationResult.Signature.Certificate` — together with their bundles and
+results, in lock step. A signature without a certificate never matches. Keep that filter *before* annotation
+checks in `VerifyImageSignature` and before candidate construction in `VerifyAttestationSignature`: moving it later
+would let a non-matching attestation's payload reach the candidate store. When no v2 key is requested
+`requiredExtensions` is nil and none of this runs.
+
+## Image-verify cache is TTL-keyed, not explicitly invalidated
+>>>>>>> ccb36bee7 (feat(ivpol): support Fulcio v2 certificate extensions in keyless additionalExtensions (#19286))
 
 `pkg/image/verification/cache` (ristretto-backed, 1h default TTL, `DefaultMaxSize` = 10 MiB as the default `MaxCost`
 byte budget, tunable via `--imageVerifyCacheMaxSize`): the cache key is
