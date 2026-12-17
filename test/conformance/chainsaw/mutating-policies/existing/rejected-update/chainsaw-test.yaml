@@ -59,7 +59,7 @@ spec:
             policy: copy-trigger-label-mpol
           status:
             (retryCount >= `1`): true
-            (contains(message || '', 'does not match admission request payload')): true
+            (contains(message || '', 'still has pre-update resourceVersion')): true
   - name: verify target configmap is not mutated by rejected update
     try:
     - assert:

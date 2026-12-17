@@ -62,10 +62,11 @@ logged, never reflected in UR status.
 
 This applies to CEL `gpol` and `mpol`. `gpol` calls `common.GetResource` and `common.GetTrigger`
 (`pkg/background/common/resource.go`). `mpol`'s `resolveTrigger` (`pkg/background/mpol/processor.go`)
-calls `common.GetResource` to look up `CREATE`/`UPDATE` triggers that have a name or UID by UID (and
-verifies the live object against the payload), calls `p.client.GetResource` to verify `DELETE` triggers,
-and calls `p.client.ListResource` to match `generateName` `CREATE`s against the payload (failing/retrying
-if no matching live trigger is found).
+calls `common.GetResource` to look up named/UID-bearing `CREATE`/`UPDATE` triggers (and checks
+`live.ResourceVersion != oldObject.ResourceVersion` when `OldObject` is present so rejected `UPDATE`s
+retry without mutating), calls `p.client.GetResource` to verify `DELETE` triggers, handles subresource
+triggers via `p.mapper.KindFor` + `GetResource(..., subresource)`, and falls back to the payload for
+`generateName` `CREATE`s that have neither name nor UID.
 
 `common.GetResource` looks up the trigger resource **live, by UID** — if the UID isn't found among live resources,
 it refuses to fall back to the UR's recorded admission-request payload and errors instead

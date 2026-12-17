@@ -593,36 +593,11 @@ func (p *processor) GetPolicy(ur *kyvernov2.UpdateRequest) (v1beta1.MutatingPoli
 	return nil, updateURStatus(p.statusControl, *ur, multierr.Combine(failures...), nil)
 }
 
-// normalizeForComparison returns a deep copy of obj with server-assigned fields
-// removed so an admission payload can be compared against the live cluster object.
-func normalizeForComparison(obj *unstructured.Unstructured, op admissionv1.Operation, hasName bool) map[string]any {
-	copyObj := obj.DeepCopy()
-	unstructured.RemoveNestedField(copyObj.Object, "metadata", "resourceVersion")
-	unstructured.RemoveNestedField(copyObj.Object, "metadata", "managedFields")
-	unstructured.RemoveNestedField(copyObj.Object, "metadata", "generation")
-	if op == admissionv1.Create {
-		unstructured.RemoveNestedField(copyObj.Object, "metadata", "uid")
-		unstructured.RemoveNestedField(copyObj.Object, "metadata", "creationTimestamp")
-		unstructured.RemoveNestedField(copyObj.Object, "metadata", "selfLink")
-		if !hasName {
-			unstructured.RemoveNestedField(copyObj.Object, "metadata", "name")
-		}
-		unstructured.RemoveNestedField(copyObj.Object, "status")
-	}
-	return copyObj.Object
-}
-
-func triggersMatch(live, payload *unstructured.Unstructured, op admissionv1.Operation, hasName bool) bool {
-	return apiequality.Semantic.DeepEqual(
-		normalizeForComparison(live, op, hasName),
-		normalizeForComparison(payload, op, hasName),
-	)
-}
-
 // resolveTrigger verifies that an admission-triggered UpdateRequest corresponds to a
-// persisted cluster state change (live object matching UID and payload for CREATE/UPDATE,
-// or confirmed deletion for DELETE) and returns an AdmissionRequest whose Object reflects
-// the live object rather than the potentially rejected admission payload.
+// persisted cluster state change (live object matching UID and advanced resourceVersion
+// for UPDATE, live existence for named CREATE, or confirmed deletion for DELETE) and
+// returns an AdmissionRequest whose Object reflects the live object rather than the
+// potentially rejected admission payload.
 func (p *processor) resolveTrigger(ctx context.Context, ur *kyvernov2.UpdateRequest) (*unstructured.Unstructured, *admissionv1.AdmissionRequest, error) {
 	baseAR := ur.Spec.Context.AdmissionRequestInfo.AdmissionRequest
 	if baseAR == nil {
@@ -671,53 +646,100 @@ func (p *processor) resolveTrigger(ctx context.Context, ur *kyvernov2.UpdateRequ
 		return &urResource, &liveAR, nil
 	}
 
-	var liveTrigger *unstructured.Unstructured
-	hasName := urResource.GetName() != ""
-	if urResource.GetUID() == "" && !hasName {
-		genName := urResource.GetGenerateName()
-		if genName == "" {
-			return nil, nil, fmt.Errorf("trigger resource %s/%s has neither name, uid, nor generateName; cannot verify live state",
-				urResource.GetAPIVersion(), urResource.GetKind())
-		}
-		namespace := urResource.GetNamespace()
-		if urResource.GetKind() == "Namespace" {
-			namespace = ""
-		}
-		list, err := p.client.ListResource(ctx, urResource.GetAPIVersion(), urResource.GetKind(), namespace, nil)
-		if err != nil {
-			return nil, nil, fmt.Errorf("failed to list trigger resources %s/%s in namespace %s: %w",
-				urResource.GetAPIVersion(), urResource.GetKind(), namespace, err)
-		}
-		for i := range list.Items {
-			item := &list.Items[i]
-			if item.GetGenerateName() == genName && triggersMatch(item, &urResource, op, false) {
-				liveTrigger = item
-				break
-			}
-		}
-		if liveTrigger == nil {
-			return nil, nil, fmt.Errorf("live trigger resource %s/%s with generateName %s in namespace %s not found or does not match admission request payload",
-				urResource.GetAPIVersion(), urResource.GetKind(), genName, namespace)
-		}
-	} else {
-		triggerSpec := kyverno.ResourceSpec{
-			APIVersion: urResource.GetAPIVersion(),
-			Kind:       urResource.GetKind(),
-			Namespace:  urResource.GetNamespace(),
-			Name:       urResource.GetName(),
-			UID:        urResource.GetUID(),
-		}
-		var err error
-		liveTrigger, err = common.GetResource(p.client, triggerSpec, ur.Spec, logger)
+	// Subresource requests (e.g. deployments/scale) carry the subresource payload
+	// (autoscaling/v1 Scale) in Object.Raw rather than the parent resource.
+	if baseAR.SubResource != "" {
+		liveTrigger, err := p.getSubresourceTrigger(ctx, baseAR, &urResource)
 		if err != nil {
 			return nil, nil, err
 		}
-		if !triggersMatch(liveTrigger, &urResource, op, hasName) {
-			return nil, nil, fmt.Errorf("live trigger resource %s/%s %s/%s does not match admission request payload, the request may have been rejected or superseded",
-				urResource.GetAPIVersion(), urResource.GetKind(), urResource.GetNamespace(), urResource.GetName())
+		if liveTrigger == nil {
+			liveAR := *baseAR
+			if liveAR.Operation == "" {
+				liveAR.Operation = op
+			}
+			return &urResource, &liveAR, nil
 		}
+		if err := verifyUpdatePersisted(op, baseAR.OldObject.Raw, liveTrigger); err != nil {
+			return nil, nil, err
+		}
+		return buildLiveTriggerResult(baseAR, op, liveTrigger)
 	}
 
+	if urResource.GetUID() == "" && urResource.GetName() == "" {
+		if op == admissionv1.Create && urResource.GetGenerateName() != "" {
+			// A generateName CREATE in a mutating webhook has neither name nor UID;
+			// preserve pre-existing evaluation behavior for controller-managed Pods.
+			liveAR := *baseAR
+			if liveAR.Operation == "" {
+				liveAR.Operation = op
+			}
+			return &urResource, &liveAR, nil
+		}
+		return nil, nil, fmt.Errorf("trigger resource %s/%s has neither name nor uid; cannot verify live state",
+			urResource.GetAPIVersion(), urResource.GetKind())
+	}
+
+	triggerSpec := kyverno.ResourceSpec{
+		APIVersion: urResource.GetAPIVersion(),
+		Kind:       urResource.GetKind(),
+		Namespace:  urResource.GetNamespace(),
+		Name:       urResource.GetName(),
+		UID:        urResource.GetUID(),
+	}
+	liveTrigger, err := common.GetResource(p.client, triggerSpec, ur.Spec, logger)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := verifyUpdatePersisted(op, baseAR.OldObject.Raw, liveTrigger); err != nil {
+		return nil, nil, err
+	}
+	return buildLiveTriggerResult(baseAR, op, liveTrigger)
+}
+
+func (p *processor) getSubresourceTrigger(ctx context.Context, baseAR *admissionv1.AdmissionRequest, urResource *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	if p.mapper == nil || baseAR.Resource.Resource == "" || baseAR.Name == "" {
+		return nil, nil
+	}
+	gvr := schema.GroupVersionResource{
+		Group:    baseAR.Resource.Group,
+		Version:  baseAR.Resource.Version,
+		Resource: baseAR.Resource.Resource,
+	}
+	gvk, err := p.mapper.KindFor(gvr)
+	if err != nil {
+		return nil, nil
+	}
+	live, err := p.client.GetResource(ctx, gvk.GroupVersion().String(), gvk.Kind, baseAR.Namespace, baseAR.Name, baseAR.SubResource)
+	if err != nil {
+		return nil, err
+	}
+	if urUID := urResource.GetUID(); urUID != "" && live.GetUID() != urUID {
+		return nil, fmt.Errorf("trigger subresource %s/%s %s/%s/%s with uid %s not found in the cluster",
+			gvk.GroupVersion().String(), gvk.Kind, baseAR.Namespace, baseAR.Name, baseAR.SubResource, urUID)
+	}
+	return live, nil
+}
+
+// verifyUpdatePersisted confirms an admission UPDATE actually persisted by checking that
+// the live resourceVersion has advanced past OldObject's resourceVersion. When OldObject
+// is absent (e.g. background-scan URs from newCELMutateURForTrigger), no RV check applies.
+func verifyUpdatePersisted(op admissionv1.Operation, oldRaw []byte, liveTrigger *unstructured.Unstructured) error {
+	if op != admissionv1.Update || len(oldRaw) == 0 {
+		return nil
+	}
+	var oldResource unstructured.Unstructured
+	if err := json.Unmarshal(oldRaw, &oldResource); err != nil {
+		return err
+	}
+	if oldRV := oldResource.GetResourceVersion(); oldRV != "" && liveTrigger.GetResourceVersion() == oldRV {
+		return fmt.Errorf("live trigger resource %s/%s %s/%s still has pre-update resourceVersion %s, the update request may have been rejected or not yet persisted",
+			liveTrigger.GetAPIVersion(), liveTrigger.GetKind(), liveTrigger.GetNamespace(), liveTrigger.GetName(), oldRV)
+	}
+	return nil
+}
+
+func buildLiveTriggerResult(baseAR *admissionv1.AdmissionRequest, op admissionv1.Operation, liveTrigger *unstructured.Unstructured) (*unstructured.Unstructured, *admissionv1.AdmissionRequest, error) {
 	liveRaw, err := json.Marshal(liveTrigger.Object)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to marshal live trigger object: %w", err)
