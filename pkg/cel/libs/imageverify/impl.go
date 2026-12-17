@@ -716,8 +716,9 @@ func (f *IvFuncs) markPlatformImagePayload(key string) {
 
 // cacheRef returns the reference the verification cache keys image by. The
 // cache keeps only digest references, since a tag can move. So for a tag it
-// resolves the tag to the digest it points to now, and returns the ImageData it
-// fetched to do so, for the verification to reuse. It returns image and no
+// resolves the tag to the digest it points to now, without fetching that digest:
+// the caller fetches it with pinnedImage on a cache miss. It returns the
+// ImageData it fetched only when that is already the image to verify, and no
 // ImageData when there is no cache or image is already a digest reference.
 func (f *IvFuncs) cacheRef(ctx context.Context, image string) (string, *imagedataloader.ImageData, error) {
 	if f.ivCache == nil {
@@ -726,14 +727,16 @@ func (f *IvFuncs) cacheRef(ctx context.Context, image string) (string, *imagedat
 	if _, err := name.NewDigest(image, f.nameOpts...); err == nil {
 		return image, nil, nil
 	}
-	img, err := f.pinnedImage(ctx, image)
+	// Resolve the tag only. The digest-pinned image is fetched on a cache miss,
+	// so a cache hit costs one registry read.
+	img, err := f.getImage(ctx, image)
 	if err != nil {
 		return "", nil, fmt.Errorf("failed to get imagedata: %v", err)
 	}
-	if img.ResolvedImage == "" {
+	if img.ResolvedImage == "" || img.ResolvedImage == image {
 		return image, img, nil
 	}
-	return img.ResolvedImage, img, nil
+	return img.ResolvedImage, nil, nil
 }
 
 // cachedFailure reports whether the negative cache holds a recent failed

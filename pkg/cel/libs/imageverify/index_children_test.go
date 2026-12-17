@@ -283,6 +283,59 @@ func Test_index_children_signature(t *testing.T) {
 	assert.Equal(t, int64(1), it.verifySignatures(it.runtime(t, true)), "BuildKit attestation manifest is skipped")
 }
 
+// rawIndex is an image index manifest pushed as written.
+type rawIndex []byte
+
+func (r rawIndex) RawManifest() ([]byte, error)            { return r, nil }
+func (r rawIndex) MediaType() (ggcrtypes.MediaType, error) { return ggcrtypes.OCIImageIndex, nil }
+
+// An index that advertises a nested index as an image manifest still fails:
+// Kyverno checks the fetched entry, not the parent descriptor's media type.
+func Test_index_children_misdeclared_nested_index(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(registry.New(registry.WithReferrersSupport(true)))
+	t.Cleanup(srv.Close)
+	repo, err := name.NewRepository(strings.TrimPrefix(srv.URL, "http://") + "/app")
+	require.NoError(t, err)
+
+	img, err := random.Image(64, 1)
+	require.NoError(t, err)
+	require.NoError(t, remote.Write(repo.Tag("amd64"), img))
+	imgDigest, err := img.Digest()
+	require.NoError(t, err)
+	imgSize, err := img.Size()
+	require.NoError(t, err)
+	inner := mutate.AppendManifests(empty.Index, mutate.IndexAddendum{Add: img, Descriptor: gcrv1.Descriptor{Platform: &gcrv1.Platform{OS: "linux", Architecture: "amd64"}}})
+	require.NoError(t, remote.WriteIndex(repo.Tag("inner"), inner))
+	innerDigest, err := inner.Digest()
+	require.NoError(t, err)
+	innerSize, err := inner.Size()
+	require.NoError(t, err)
+	// Push the outer index as written, so its descriptor for the nested index
+	// claims an image manifest media type.
+	outer := gcrv1.IndexManifest{
+		SchemaVersion: 2,
+		MediaType:     ggcrtypes.OCIImageIndex,
+		Manifests: []gcrv1.Descriptor{
+			{MediaType: ggcrtypes.DockerManifestSchema2, Digest: imgDigest, Size: imgSize, Platform: &gcrv1.Platform{OS: "linux", Architecture: "amd64"}},
+			{MediaType: ggcrtypes.OCIManifestSchema1, Digest: innerDigest, Size: innerSize, Platform: &gcrv1.Platform{OS: "linux", Architecture: "arm64"}},
+		},
+	}
+	raw, err := json.Marshal(outer)
+	require.NoError(t, err)
+	require.NoError(t, remote.Put(repo.Tag("v1"), rawIndex(raw)))
+
+	// Both entries carry a valid signature; the index itself doesn't.
+	it := &indexTest{repo: repo, image: repo.Tag("v1").String(), notary: &signedDigests{digest: map[string]bool{imgDigest.String(): true, innerDigest.String(): true}}}
+	it.attestors = []v1beta1.Attestor{{Name: "notary", Notary: &v1beta1.Notary{Certs: &v1beta1.StringOrExpression{Value: "cert"}}}}
+	pol := &v1beta1.ImageValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "index-children"}, Spec: v1beta1.ImageValidatingPolicySpec{Attestors: it.attestors}}
+	it.base = &IvFuncs{Adapter: types.DefaultTypeAdapter, logger: logr.Discard(), policy: pol, attestationList: attestationMap(pol), notaryVerifier: it.notary}
+
+	f := it.runtime(t, true)
+	assert.Equal(t, int64(0), it.verifySignatures(f), "the nested index's own signature doesn't count as a platform image check")
+	assert.Contains(t, strings.Join(f.diagnostics.entries, "\n"), errNestedIndex.Error())
+}
+
 func Test_platformImages_single_image(t *testing.T) {
 	t.Parallel()
 	images, err := platformImages(&imagedataloader.ImageData{})
