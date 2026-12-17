@@ -9,14 +9,15 @@ THIS IS MANDATORY.
 ## Related issue
 
 <!--
-Please link the GitHub issue this pull request resolves in the format of `Closes #1234`. If you discussed this change
-with a maintainer, please mention her/him using the `@` syntax (e.g. `@JimBugwadia`).
+THIS IS MANDATORY. Link the GitHub issue that this pull request resolves, in the format `Closes #1234`.
+`Fixes` and `Resolves` also work.
 
-If this change neither resolves an existing issue nor has sign-off from one of the maintainers, there is a
-chance substantial changes will be requested or that the changes will be rejected.
-
-You can discuss changes with maintainers in the [Kyverno Slack Channel](https://kubernetes.slack.com/).
+The linked issue must be out of triage, which means it has no `triage` or `triage:*` label. A PR that links
+an issue still in triage is closed automatically. Ask a maintainer, on the issue or in the
+[Kyverno Slack channel](https://kubernetes.slack.com/), to triage the issue before you open a PR.
 -->
+
+Closes #
 
 ## Milestone of this PR
 <!--
