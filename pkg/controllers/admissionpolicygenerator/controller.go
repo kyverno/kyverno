@@ -210,10 +210,6 @@ func (c *controller) reconcile(ctx context.Context, logger logr.Logger, key, nam
 
 	polType := strings.Split(key, "/")[0]
 	if polType == "ValidatingPolicy" {
-		generateValidatingAdmissionPolicy := toggle.FromContext(context.TODO()).GenerateValidatingAdmissionPolicy()
-		if !generateValidatingAdmissionPolicy {
-			return nil
-		}
 		vpol, err := c.getValidatingPolicy(name)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
@@ -221,6 +217,15 @@ func (c *controller) reconcile(ctx context.Context, logger logr.Logger, key, nam
 			}
 			logger.Error(err, "unable to get the policy from policy informer")
 			return err
+		}
+		generateValidatingAdmissionPolicy := toggle.FromContext(ctx).GenerateValidatingAdmissionPolicy()
+		if !generateValidatingAdmissionPolicy {
+			if !vpol.Spec.GenerateValidatingAdmissionPolicyEnabled() && !vpol.Status.Generated && !c.hasOwnedVAPResources(vpol.GetName(), vpol.GetUID()) {
+				return nil
+			}
+			if vpol.Spec.GenerateValidatingAdmissionPolicyEnabled() {
+				logger.Info("generating ValidatingAdmissionPolicy explicitly enabled in policy", "policy", vpol.GetName())
+			}
 		}
 		policy = engineapi.NewValidatingPolicy(vpol)
 		err = c.handleVAPGeneration(ctx, policy)
