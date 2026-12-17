@@ -3,18 +3,10 @@ package evaluator
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"testing"
 
-	kubeutils "github.com/kyverno/kyverno/pkg/utils/kube"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
-	kubefake "k8s.io/client-go/kubernetes/fake"
-	k8stesting "k8s.io/client-go/testing"
-	"k8s.io/client-go/tools/cache"
-
+	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
@@ -24,8 +16,14 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	kubefake "k8s.io/client-go/kubernetes/fake"
 	corev1listers "k8s.io/client-go/listers/core/v1"
+	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 )
 
 type recordingSecretLister struct {
@@ -127,8 +125,14 @@ func TestCompileRejectsNamespacedSignaturePullSecrets(t *testing.T) {
 func TestCompiledNamespacedPolicyUsesAuthorizedTenantSecretLookup(t *testing.T) {
 	libs.GetLibsCtx()
 	t.Parallel()
-	for _, forbidden := range []bool{false, true} {
-		t.Run(fmt.Sprint(forbidden), func(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		forbidden bool
+	}{
+		{name: "allowed", forbidden: false},
+		{name: "forbidden", forbidden: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
 			secret := func(namespace, user string) *corev1.Secret {
@@ -139,12 +143,12 @@ func TestCompiledNamespacedPolicyUsesAuthorizedTenantSecretLookup(t *testing.T) 
 			}
 			require.NoError(t, indexer.Add(secret(config.KyvernoNamespace(), "administrator")))
 			client := kubefake.NewSimpleClientset(secret("team-a", "tenant"))
-			if forbidden {
+			if tc.forbidden {
 				client.PrependReactor("get", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
 					return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, "registry", errors.New("tenant read forbidden"))
 				})
 			}
-			lister := kubeutils.WithSecretClient(context.Background(), corev1listers.NewSecretLister(indexer), client.CoreV1())
+			lister := &evaluatorDirectSecretLister{cache: corev1listers.NewSecretLister(indexer), client: client.CoreV1()}
 			policy := &policiesv1beta1.NamespacedImageValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Namespace: "team-a"},
 				Spec: policiesv1beta1.ImageValidatingPolicySpec{Credentials: &policiesv1beta1.Credentials{Secrets: []string{"registry"}}},
 			}
@@ -152,16 +156,28 @@ func TestCompiledNamespacedPolicyUsesAuthorizedTenantSecretLookup(t *testing.T) 
 			require.Empty(t, errs)
 			transport := &forbiddenRegistryTransport{}
 			cp := compiled.(*compiledPolicy)
-			opts, _, err := registryconfig.RemoteOptions(context.Background(), "192.0.2.1/test/image:latest", cp.nameOpts, transport, cp.keychains...)
+			ref := name.MustParseReference("192.0.2.1/test/image:latest")
+			opts, _, err := registryconfig.RemoteOptions(context.Background(), ref.String(), cp.nameOpts, transport, cp.keychains...)
 			require.NoError(t, err)
-			_, err = remote.Get(name.MustParseReference("192.0.2.1/test/image:latest"), opts...)
-			require.Error(t, err)
+			_, err = remote.Get(ref, opts...)
+			require.ErrorContains(t, err, "registry access is forbidden in this test")
 			require.Len(t, client.Actions(), 1)
 			assert.Equal(t, "get", client.Actions()[0].GetVerb())
 			assert.Equal(t, "team-a", client.Actions()[0].GetNamespace())
-			// a forbidden secret lookup is skipped, so either way the fetch reaches the registry
-			assert.ErrorContains(t, err, "registry access is forbidden in this test")
 			assert.Positive(t, transport.calls)
+
+			// Verify the compiled keychain resolves the tenant credential when allowed and propagates Forbidden when denied.
+			require.NotEmpty(t, cp.keychains)
+			auth, err := authn.Resolve(context.Background(), cp.keychains[0], ref.Context())
+			if tc.forbidden {
+				require.True(t, apierrors.IsForbidden(err), "expected Forbidden from keychain, got %v", err)
+				require.ErrorContains(t, err, "tenant read forbidden")
+			} else {
+				require.NoError(t, err)
+				authCfg, err := auth.Authorization()
+				require.NoError(t, err)
+				assert.Equal(t, "tenant", authCfg.Username)
+			}
 		})
 	}
 }
