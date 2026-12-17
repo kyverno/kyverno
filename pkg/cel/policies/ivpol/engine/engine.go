@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime/debug"
 	"strings"
@@ -268,7 +269,9 @@ func (e *engineImpl) handleMutation(
 	var responses []eval.ImageVerifyPolicyResponse
 	seen := map[string]bool{}
 	for _, ivpol := range policies {
-		if ivpol.ExtractionMode {
+		// apps and batch hold no pod templates other than the built-in controllers
+		pinTemplates := ivpol.PinTemplates && (request.Resource.Group == "apps" || request.Resource.Group == "batch")
+		if ivpol.ExtractionMode && !pinTemplates {
 			// Digest-pinning mutation for extraction-mode targets would need
 			// to write the patch back into the parent object at the
 			// extracted template's path, not the top level - not
@@ -308,7 +311,9 @@ func (e *engineImpl) handleMutation(
 			continue
 		}
 		var polPatches []jsonpatch.JsonPatchOperation
-		if aware, ok := compiled.(eval.ActivationAwareCompiledPolicy); ok {
+		if pinTemplates {
+			polPatches, err = e.mutateExtractedIv(ctx, compiled, ictx, attr, request, namespace, resource, libctx)
+		} else if aware, ok := compiled.(eval.ActivationAwareCompiledPolicy); ok {
 			polPatches, err = aware.MutateDigestWithActivation(ctx, ictx, nil, nil, attr, request, namespace, resource, activationBuilder, requestMapFn, e.configuration, libctx)
 		} else {
 			polPatches, err = compiled.MutateDigest(ctx, ictx, nil, nil, attr, request, namespace, resource, requestMapFn, e.configuration, libctx)
@@ -341,6 +346,56 @@ func (e *engineImpl) handleMutation(
 		}
 	}
 	return patches, responses, nil
+}
+
+// mutateExtractedIv pins digests the way evaluateExtractedIv validates: the match conditions see
+// the Pod synthesized from each pod template and the exceptions see the workload. Patches are
+// moved back under the template's path.
+func (e *engineImpl) mutateExtractedIv(
+	ctx context.Context,
+	compiled eval.CompiledPolicy,
+	imgCtx imagedataloader.ImageContext,
+	attr admission.Attributes,
+	request *admissionv1.AdmissionRequest,
+	namespace runtime.Object,
+	resource unstructured.Unstructured,
+	libctx libs.Context,
+) ([]jsonpatch.JsonPatchOperation, error) {
+	oldObj, _ := attr.GetOldObject().(*unstructured.Unstructured)
+	oldByPath := map[string]extract.Extracted{}
+	if oldObj != nil {
+		for _, t := range extract.ExtractPodTemplates(oldObj.Object) {
+			oldByPath[t.Path] = t
+		}
+	}
+	workloadRequest := sync.OnceValues(func() (map[string]any, error) {
+		return celcompiler.BuildRawRequestMap(request)
+	})
+	var patches []jsonpatch.JsonPatchOperation
+	var errs []error
+	for _, tpl := range extract.ExtractPodTemplates(resource.Object) {
+		var oldTpl *extract.Extracted
+		if o, ok := oldByPath[tpl.Path]; ok {
+			oldTpl = &o
+		}
+		synthAttr := extract.SynthesizePodAttributes(&tpl, oldTpl, attr)
+		pod, ok := synthAttr.GetObject().(*unstructured.Unstructured)
+		if !ok {
+			continue
+		}
+		tplCtx := celcompiler.WithExceptionTarget(ctx, extract.ExceptionTarget(&tpl, oldTpl, &resource, oldObj, workloadRequest))
+		podPatches, err := compiled.MutateDigest(tplCtx, imgCtx, nil, nil, synthAttr, extract.SynthesizePodAdmissionRequest(request, synthAttr), namespace, *pod, nil, e.configuration, libctx)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		// built-in controllers have no list on the way to their template, so the path is dotted
+		prefix := "/" + strings.ReplaceAll(tpl.Path, ".", "/")
+		for _, p := range podPatches {
+			p.Path = prefix + p.Path
+			patches = append(patches, p)
+		}
+	}
+	return patches, errors.Join(errs...)
 }
 
 // evaluateExtractedIv mirrors vpol's evaluateExtracted: instead of evaluating
@@ -471,14 +526,19 @@ func (e *engineImpl) evaluateExtractedIv(
 		}
 		last = result
 	}
-	if last == nil {
-		if len(allExceptions) > 0 {
-			exempt := &eval.EvaluationResult{Exceptions: allExceptions, MatchedImages: allMatchedImages}
-			if lastExempt != nil {
-				exempt.Trace = lastExempt.Trace
-			}
-			return exempt, nil
+	// No template failed. An exempted template outranks a passing one: the
+	// workload is only admitted because of the exception, so it must still be
+	// reported, the same as when the exempted template is the only one.
+	// MatchedImages holds the images of the templates that passed, so required
+	// is still enforced for them.
+	if len(allExceptions) > 0 {
+		exempt := &eval.EvaluationResult{Exceptions: allExceptions, MatchedImages: allMatchedImages}
+		if lastExempt != nil {
+			exempt.Trace = lastExempt.Trace
 		}
+		return exempt, nil
+	}
+	if last == nil {
 		if lastSkipped != nil {
 			return lastSkipped, nil
 		}
@@ -788,6 +848,20 @@ func (e *engineImpl) evaluatePolicies(
 			}
 			if response.Result.Name() == "" {
 				response.Result = *engineapi.RuleSkip("exception", engineapi.ImageVerify, "rule is skipped due to policy exception: "+strings.Join(keys, ", "), nil).WithExceptions(exceptions)
+				// extraction mode only: the images of the pod templates that were evaluated
+				// and passed, next to the exempted ones. The exception does not cover them,
+				// so required still applies to them.
+				if len(result.MatchedImages) > 0 {
+					pendingRequired = append(pendingRequired, pendingRequiredCheck{
+						key:              key,
+						name:             ivpol.Policy.GetName(),
+						compiled:         evaluation.compiled,
+						images:           result.MatchedImages,
+						auditAnnotations: result.AuditAnnotations,
+						startTime:        startTime,
+						partlyExempted:   true,
+					})
+				}
 			}
 			if result.Trace != nil {
 				// the verdict follows the rule reported above
@@ -831,6 +905,9 @@ type pendingRequiredCheck struct {
 	images           []string
 	auditAnnotations map[string]string
 	startTime        time.Time
+	// partlyExempted is set when an exception exempted some pod templates but not the ones
+	// these images come from, so the exception's skip must not shield them from required
+	partlyExempted bool
 }
 
 // enforceRequired turns a policy that passed its validations into a failure when
@@ -842,7 +919,7 @@ func enforceRequired(checks []pendingRequiredCheck, responses map[string]eval.Im
 			continue
 		}
 		response, ok := responses[check.key]
-		if !ok || isFailure(response) || response.Result.Status() == engineapi.RuleStatusSkip {
+		if !ok || isFailure(response) || (response.Result.Status() == engineapi.RuleStatusSkip && !check.partlyExempted) {
 			continue
 		}
 		result := *engineapi.RuleFail(check.name, engineapi.ImageVerify, err.Error(), check.auditAnnotations)

@@ -220,6 +220,20 @@ func (mr *MockConfigurationMockRecorder) IsExcluded(username, groups, roles, clu
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsExcluded", reflect.TypeOf((*MockConfiguration)(nil).IsExcluded), username, groups, roles, clusterroles)
 }
 
+// IsGenerateLabelTrustedUsername mocks base method.
+func (m *MockConfiguration) IsGenerateLabelTrustedUsername(username string) bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "IsGenerateLabelTrustedUsername", username)
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// IsGenerateLabelTrustedUsername indicates an expected call of IsGenerateLabelTrustedUsername.
+func (mr *MockConfigurationMockRecorder) IsGenerateLabelTrustedUsername(username interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsGenerateLabelTrustedUsername", reflect.TypeOf((*MockConfiguration)(nil).IsGenerateLabelTrustedUsername), username)
+}
+
 // Load mocks base method.
 func (m *MockConfiguration) Load(arg0 *v10.ConfigMap) {
 	m.ctrl.T.Helper()

@@ -62,8 +62,8 @@ kyverno oci [flags]
 
 * [kyverno](kyverno.md)	 - Kubernetes Native Policy Management.
 * [kyverno oci inspect](kyverno_oci_inspect.md)	 - Show a pushed bundle's resolved digest, resource index, sets, source and revision metadata, manifest annotations, and Kyverno compatibility.
-* [kyverno oci pull](kyverno_oci_pull.md)	 - Pulls policie(s) that are included in an OCI image from OCI registry and saves them to a local directory.
-* [kyverno oci push](kyverno_oci_push.md)	 - Push policie(s) that are included in an OCI image to OCI registry.
+* [kyverno oci pull](kyverno_oci_pull.md)	 - Pulls policies that are included in an OCI image from OCI registry and saves them to a local directory.
+* [kyverno oci push](kyverno_oci_push.md)	 - Push policies that are included in an OCI image to OCI registry.
 * [kyverno oci resolve](kyverno_oci_resolve.md)	 - Resolve a bundle tag to its immutable digest and print a digest-pinned reference you can pass to "kyverno test", "kyverno apply", "kyverno oci pull", or a Flux OCIRepository.
 * [kyverno oci validate](kyverno_oci_validate.md)	 - Validate a bundle directory or file, or a pushed OCI image, without pushing anything. By default, local validate succeeds exactly when "kyverno oci push" would reach its upload step; --kyverno-version and --strict both change that contract (see below).
 

@@ -135,6 +135,7 @@ const (
 	enableUpdateRequestCleanup    = "enableUpdateRequestCleanup"
 	updateRequestCleanupTTL       = "updateRequestCleanupTTL"
 	maxContextSize                = "maxContextSize"
+	generateLabelTrustedUsernames = "generateLabelTrustedUsernames"
 )
 
 const UpdateRequestThreshold = 1000
@@ -209,7 +210,7 @@ type Configuration interface {
 	GetDefaultRegistry() string
 	// GetEnableDefaultRegistryMutation returns true if image references should be mutated
 	GetEnableDefaultRegistryMutation() bool
-	// IsExcluded checks exlusions/inclusions to determine if the admission request should be excluded or not
+	// IsExcluded checks exclusions/inclusions to determine if the admission request should be excluded or not
 	IsExcluded(username string, groups []string, roles []string, clusterroles []string) bool
 	// ToFilter checks if the given resource is set to be filtered in the configuration
 	ToFilter(kind schema.GroupVersionKind, subresource, namespace, name string) bool
@@ -237,6 +238,8 @@ type Configuration interface {
 	GetUpdateRequestCleanupTTL() string
 	// GetMaxContextSize gets the maximum context size in bytes for policy evaluation
 	GetMaxContextSize() int64
+	// IsGenerateLabelTrustedUsername reports whether username is configured as trusted to set generation labels
+	IsGenerateLabelTrustedUsername(username string) bool
 }
 
 // configuration stores the configuration
@@ -259,6 +262,7 @@ type configuration struct {
 	enableUpdateRequestCleanup    bool
 	updateRequestCleanupTTL       string
 	maxContextSize                int64
+	generateLabelTrustedUsernames sets.Set[string]
 }
 
 type match struct {
@@ -310,6 +314,7 @@ func NewDefaultConfiguration(skipResourceFilters bool) *configuration {
 		enableDefaultRegistryMutation: true,
 		updateRequestThreshold:        UpdateRequestThreshold,
 		maxContextSize:                DefaultMaxContextSize,
+		generateLabelTrustedUsernames: sets.New[string](),
 	}
 }
 
@@ -421,6 +426,15 @@ func (cd *configuration) GetMaxContextSize() int64 {
 	return cd.maxContextSize
 }
 
+func (cd *configuration) IsGenerateLabelTrustedUsername(username string) bool {
+	if username == "" {
+		return false
+	}
+	cd.mux.RLock()
+	defer cd.mux.RUnlock()
+	return cd.generateLabelTrustedUsernames.Has(username)
+}
+
 func (cd *configuration) Load(cm *corev1.ConfigMap) {
 	if cm != nil {
 		cd.load(cm)
@@ -446,6 +460,7 @@ func (cd *configuration) load(cm *corev1.ConfigMap) {
 	cd.filters = []filter{}
 	cd.generateSuccessEvents = false
 	cd.successEventActions = sets.New[string]()
+	cd.generateLabelTrustedUsernames = sets.New[string]()
 	cd.webhook = WebhookConfig{}
 	cd.webhookAnnotations = nil
 	cd.webhookLabels = nil
@@ -667,6 +682,21 @@ func (cd *configuration) load(cm *corev1.ConfigMap) {
 	} else {
 		logger.V(2).Info("maxContextSize not set, using default", "default", DefaultMaxContextSize)
 	}
+	// load generateLabelTrustedUsernames
+	if trustedUsersStr, ok := data[generateLabelTrustedUsernames]; ok {
+		logger := logger.WithValues("generateLabelTrustedUsernames", trustedUsersStr)
+		trustedUsers := sets.New[string]()
+		for _, username := range strings.Split(trustedUsersStr, ",") {
+			username = strings.TrimSpace(username)
+			if username != "" {
+				trustedUsers.Insert(username)
+			}
+		}
+		cd.generateLabelTrustedUsernames = trustedUsers
+		logger.V(2).Info("generateLabelTrustedUsernames configured")
+	} else {
+		logger.V(2).Info("generateLabelTrustedUsernames not set")
+	}
 }
 
 func (cd *configuration) unload() {
@@ -680,6 +710,7 @@ func (cd *configuration) unload() {
 	cd.filters = []filter{}
 	cd.generateSuccessEvents = false
 	cd.successEventActions = sets.New[string]()
+	cd.generateLabelTrustedUsernames = sets.New[string]()
 	cd.webhook = WebhookConfig{}
 	cd.webhookAnnotations = nil
 	cd.webhookLabels = nil

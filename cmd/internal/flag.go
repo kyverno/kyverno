@@ -71,6 +71,7 @@ var (
 	// image verify cache
 	imageVerifyCacheEnabled     bool
 	imageVerifyCacheTTLDuration time.Duration
+	imageVerifyNegativeCacheTTL time.Duration
 	imageVerifyCacheMaxSize     int64
 	// image data cache
 	imageDataCacheEnabled        bool
@@ -176,6 +177,7 @@ func initImageVerifyCacheFlags() {
 	flag.BoolVar(&imageVerifyCacheEnabled, "imageVerifyCacheEnabled", true, "Enable a TTL cache for verified images.")
 	flag.Int64Var(&imageVerifyCacheMaxSize, "imageVerifyCacheMaxSize", imageverifycache.DefaultMaxSize, "Maximum size of the TTL cache in bytes. Each entry is charged the size of the attestation payloads it stores plus a small fixed overhead, so actual memory use is somewhat higher than this value. Default is 10485760 (10 MiB). 0 sets the value to default.")
 	flag.DurationVar(&imageVerifyCacheTTLDuration, "imageVerifyCacheTTLDuration", 60*time.Minute, "Maximum TTL value for a cache expressed as duration. Default is 60m. 0 sets the value to default.")
+	flag.DurationVar(&imageVerifyNegativeCacheTTL, "imageVerifyNegativeCacheTTL", 0, "TTL for caching deterministic negative image verification verdicts (for example, unsigned images). 0 disables negative caching.")
 }
 
 func initImageDataCacheFlags() {

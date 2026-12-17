@@ -270,6 +270,6 @@ func validateExistenceListResource(handler resourceElementHandler, resourceList 
 			return "", nil
 		}
 	}
-	// none of the existence checks worked, so thats a failure sceanario
+	// none of the existence checks worked, so that's a failure scenario
 	return path, fmt.Errorf("existence anchor validation failed at path %s", path)
 }

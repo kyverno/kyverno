@@ -30,12 +30,22 @@ extra care and check both the CEL and legacy image-verification paths.
 
 ## Compilation and evaluation
 
-`mpol/compiler.Compile` dispatches on evaluation mode, like `vpol`. JSON-mode
-mutation uses the existing provider/engine with `EngineRequest.JsonPayload` and
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:9c5f7694f6a4e7eec274e09a905dce5bf928be7fc25438e46028aba4a9693354 -->
+
+`vpol/compiler.Compile` accepts `Kubernetes` and `JSON` and returns a `NotSupported`
+error at `spec.evaluation.mode` for any other mode. `mpol/compiler.Compile` uses
+the Kubernetes compiler for modes other than `JSON`; the in-cluster reconciler
+filters out modes Kyverno does not own before compilation.
+
+JSON-mode mutation uses the existing provider/engine with `EngineRequest.JsonPayload` and
 object-root `unstructured.Unstructured` inputs and outputs. Policies use the
 normal in-cluster lifecycle, including policy validation and resource matching;
 there is no mutation-specific JSON isolation layer.
 See [the JSON mutation proposal](../../docs/designs/json-mutation.md) for the contract.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Four of the five kinds have their own `compiler` package building a dedicated CEL `cel.Env` (`ivpol` is the outlier
 — see above); each is wired to Kyverno's CEL extension
