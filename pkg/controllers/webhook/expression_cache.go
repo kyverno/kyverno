@@ -3,7 +3,7 @@ package webhook
 import (
 	"crypto/sha256"
 	"fmt"
-	"maps"
+	"strings"
 	"sync"
 	"time"
 
@@ -43,12 +43,12 @@ func (c *expressionCache) GetOrCompile(condition admissionregistrationv1.MatchCo
 			c.mu.RUnlock()
 			return cached
 		}
-		// Snapshot under the same lock: the compiler reads the map, and AddExpression
-		// writes to it concurrently.
-		preexisting := maps.Clone(c.preexistingExpressions)
+		// The compiler looks up only the trimmed expression for this condition.
+		key := strings.TrimSpace(condition.Expression)
+		isPreexisting := c.preexistingExpressions[key]
 		c.mu.RUnlock()
 
-		isPreexisting := preexisting[condition.Expression]
+		preexisting := map[string]bool{key: isPreexisting}
 		errors := compiler.CompileMatchConditionsWithKubernetesEnv([]admissionregistrationv1.MatchCondition{condition}, preexisting)
 
 		compiled := &compiledExpression{
@@ -60,30 +60,26 @@ func (c *expressionCache) GetOrCompile(condition admissionregistrationv1.MatchCo
 			isStored:   isPreexisting,
 		}
 
-		if result, ok := c.publish(compiled); ok {
+		if result := c.publish(compiled); result != nil {
 			return result
 		}
 	}
 }
 
-// publish stores a result compiled outside the lock against a snapshot in which the
-// expression's stored status was compiled.isStored. It returns false if that status
-// changed meanwhile (AddExpression registered the same expression, possibly under a
-// different condition name), so the caller recompiles from a fresh snapshot instead
-// of caching a result from the stricter new-expression environment. If AddExpression
-// cached this exact condition meanwhile, that entry is returned and kept.
-func (c *expressionCache) publish(compiled *compiledExpression) (*compiledExpression, bool) {
+// publish keeps an existing entry or returns nil to retry if the compiler's
+// stored status changed while the lock was released.
+func (c *expressionCache) publish(compiled *compiledExpression) *compiledExpression {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if existing, exists := c.cache[compiled.hash]; exists {
-		return existing, true
+		return existing
 	}
-	if c.preexistingExpressions[compiled.expression] != compiled.isStored {
-		return nil, false
+	if c.preexistingExpressions[strings.TrimSpace(compiled.expression)] != compiled.isStored {
+		return nil
 	}
 	c.cache[compiled.hash] = compiled
 	c.preexistingExpressions[compiled.expression] = true
-	return compiled, true
+	return compiled
 }
 
 func (c *expressionCache) FilterValidMatchConditions(conditions []admissionregistrationv1.MatchCondition) []admissionregistrationv1.MatchCondition {
