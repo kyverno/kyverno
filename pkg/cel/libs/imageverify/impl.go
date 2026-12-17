@@ -200,8 +200,8 @@ func pendingKey(image, attestation string) string {
 
 // verifyMode controls how a verification runs beyond the image and attestors it checks.
 type verifyMode struct {
-	// indexFallback verifies the platform images of an image index when the
-	// index digest has no matching signature or attestation.
+	// indexFallback verifies the platform images of an image index for an
+	// attestor that fails on the index digest, for any reason.
 	indexFallback bool
 	// record records the result for the image, which EnforceRequired reads.
 	record bool
