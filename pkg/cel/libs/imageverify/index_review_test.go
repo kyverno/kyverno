@@ -282,3 +282,37 @@ func Test_artifact_type_does_not_skip_a_platform_image(t *testing.T) {
 // A check with arch that verifies on a platform image marks the attestation as
 // verified on the platform images, as the fallback does, so extractPayload
 // without arch fails even when another attestor verified the index.
+
+// The index stores verified payloads by type, not by attestation name. So a
+// fallback for one attestation must not record a platform payload on the index,
+// or another attestation of the same type that verified on the index would
+// return that platform's document.
+func Test_fallback_payload_does_not_reach_another_attestation(t *testing.T) {
+	t.Parallel()
+	it := newIndexTest(t, false)
+	pol := it.base.policy.(*v1beta1.ImageValidatingPolicy).DeepCopy()
+	pol.Spec.Attestations = []v1beta1.Attestation{
+		{Name: "sbom-internal", Referrer: &v1beta1.Referrer{Type: sbomType}},
+		{Name: "sbom-vendor", Referrer: &v1beta1.Referrer{Type: sbomType}},
+	}
+	it.base.policy = pol
+	it.base.attestationList = attestationMap(pol)
+
+	it.attach(t, it.indexDescriptor(t), `{"signed":true,"by":"internal","doc":"internal"}`)
+	for i, child := range it.children {
+		it.attach(t, child, fmt.Sprintf(`{"signed":true,"by":"vendor","doc":"vendor-%d"}`, i))
+	}
+
+	f := it.runtime(t, true)
+	verify := func(attestation, attestor string) any {
+		return f.verify_image_attestations_string_string_stringarray(f.NativeToValue(it.image), f.NativeToValue(attestation), f.NativeToValue([]v1beta1.Attestor{notaryAttestor(attestor)})).Value()
+	}
+	extract := func(attestation string) any {
+		return f.payload_string_string(f.NativeToValue(it.image), f.NativeToValue(attestation)).Value()
+	}
+	assert.Equal(t, int64(1), verify("sbom-internal", "internal"))
+	assert.Equal(t, int64(1), verify("sbom-vendor", "vendor"), "vendor falls back to the platform images")
+
+	assert.Equal(t, map[string]any{"signed": true, "by": "internal", "doc": "internal"}, extract("sbom-internal"))
+	assertPlatformPayloadRefused(t, extract("sbom-vendor"))
+}

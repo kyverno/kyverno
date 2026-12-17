@@ -405,8 +405,9 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 	var verifiedReferrers []gcrv1.Descriptor
 	fellBack := false
 	// fallbackPayloads is the in-toto payload of the first platform image, set by
-	// the first attestor that falls back. A later attestor that verifies the index
-	// records the index payload in the same slot, so it is restored after the loop.
+	// the first attestor that falls back. It goes only to the verification cache:
+	// the index's ImageData stores payloads by type, not by attestation, so
+	// recording it there would let another attestation of the same type read it.
 	var fallbackPayloads map[string][]byte
 	for _, attestor := range attestors {
 		if !attestor.IsCosign() && !attestor.IsNotary() {
@@ -434,16 +435,13 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 			if attempted {
 				if childErr == nil {
 					f.logger.V(4).Info("attestation signature verified on every platform image of the index", "image", image, "attestation", attestation, "attestor", attestor.Name)
-					// extractPayload() returns the first platform image's payload,
-					// even when an earlier attestor verified the index itself.
-					exposed := exposeChildPayload(img, children[0], attest, childReferrers[children[0]], !fellBack)
+					// The index's ImageData is left alone: extractPayload() refuses
+					// a payload verified on the platform images, and the cache entry
+					// is built from the first platform image's referrers or payload.
 					if !fellBack {
-						verifiedReferrers = append(exposed, verifiedReferrers...)
 						fallbackPayloads = intotoPayloadsFromImage(children[0], attest)
-					} else {
-						verifiedReferrers = append(verifiedReferrers, exposed...)
 					}
-					verified, err, fellBack = nil, nil, true
+					verified, err, fellBack = slices.Clone(childReferrers[children[0]]), nil, true
 					f.markPlatformImagePayload(key)
 				} else {
 					err = fmt.Errorf("%w; platform images: %w", err, childErr)
@@ -460,14 +458,14 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 			count += 1
 		}
 	}
-	for predicateType, data := range fallbackPayloads {
-		img.AddVerifiedIntotoPayloads(predicateType, data)
-	}
 	f.logger.V(6).Info("verifyAttestationSignatures returning", "image", image, "attestation", attestation, "verifiedCount", count)
 	if f.ivCache != nil && len(attestors) > 0 && count == len(attestors) {
 		// extract verified payloads (attestations) from the verified image
 		// so we can put it in the ivCache
 		payloads := intotoPayloadsFromImage(img, attest)
+		if fellBack {
+			payloads = fallbackPayloads
+		}
 		if attest.IsReferrer() {
 			payloads = verifiedReferrersPayload(attest, verifiedReferrers)
 		}
@@ -675,33 +673,6 @@ func (f *IvFuncs) verifyAttestation(ctx context.Context, img *imagedataloader.Im
 		return f.notaryVerifier.VerifyAttestationSignature(ctx, img, attest.Referrer.Type, certs, tsaCerts)
 	}
 	return nil, errors.New("unsupported attestor")
-}
-
-// exposeChildPayload records the payload verified on a platform image on the
-// index's ImageData, so extractPayload() and the verification cache see it for
-// the image the policy named. The caller passes the first platform image in
-// index order, so the choice is deterministic. Platform images share a
-// repository, so a referrer verified on one is fetchable through the index.
-// referrers are the referrers the current attestor verified on child. When
-// first is set, the payload goes before any the index already has, so
-// extractPayload() returns it. It returns the referrers it recorded.
-func exposeChildPayload(index, child *imagedataloader.ImageData, attest v1beta1.Attestation, referrers []gcrv1.Descriptor, first bool) []gcrv1.Descriptor {
-	if attest.IsReferrer() {
-		for _, desc := range referrers {
-			index.AddVerifiedReferrer(desc)
-		}
-		if first {
-			index.SetVerifiedReferrers(attest.Referrer.Type, append(slices.Clone(referrers), index.VerifiedReferrers(attest.Referrer.Type)...))
-		}
-		return slices.Clone(referrers)
-	}
-	if !first {
-		return nil
-	}
-	for predicateType, data := range intotoPayloadsFromImage(child, attest) {
-		index.AddVerifiedIntotoPayloads(predicateType, data)
-	}
-	return nil
 }
 
 // record records the result of a check of image, which resolved to the digest
