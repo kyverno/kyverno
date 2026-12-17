@@ -189,7 +189,7 @@ func keylessBundle(t *testing.T, cert *x509.Certificate, payloadType string, pay
 	}
 
 	pb := &protobundle.Bundle{
-		MediaType: BundleMediaType,
+		MediaType: "application/vnd.dev.sigstore.bundle.v0.3+json",
 		VerificationMaterial: &protobundle.VerificationMaterial{
 			Content: &protobundle.VerificationMaterial_Certificate{
 				Certificate: &protocommon.X509Certificate{RawBytes: cert.Raw},

@@ -1,6 +1,0 @@
-Source commit: ccb36bee7e56fe9f7f0d0df0e2674a5675b3d88a
-Conflicted paths:
-CHANGELOG.md
-pkg/image/AGENTS.md
-test/integration/framework/imagetest/AGENTS.md
-test/integration/framework/imagetest/sigstore.go
