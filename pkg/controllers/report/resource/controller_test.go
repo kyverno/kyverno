@@ -5,14 +5,26 @@ import (
 	"fmt"
 	"sort"
 	"testing"
+	"time"
 
+	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	versionedfake "github.com/kyverno/kyverno/pkg/client/clientset/versioned/fake"
+	kyvernoinformer "github.com/kyverno/kyverno/pkg/client/informers/externalversions"
+	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	reportutils "github.com/kyverno/kyverno/pkg/utils/report"
 	restmapperutils "github.com/kyverno/kyverno/pkg/utils/restmapper"
+	"github.com/stretchr/testify/require"
 	"gotest.tools/v3/assert"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	kubefake "k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
 )
 
 func matchResourcesFor(group, version, resource string) *admissionregistrationv1.MatchResources {
@@ -160,4 +172,127 @@ func TestListResourceHashesRestartsExpiredSnapshot(t *testing.T) {
 	if rv != "20" || len(hashes) != 1 || hashes["new"].Hash == "" {
 		t.Fatalf("expected only the new resource hash at version 20, got %v at %q", hashes, rv)
 	}
+}
+
+func TestWatchers_SkipsBackgroundDisabledPolicies(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+
+	listWatch := metav1.Verbs{"list", "watch"}
+	kube := kubefake.NewSimpleClientset()
+	kube.Resources = []*metav1.APIResourceList{{
+		GroupVersion: "v1",
+		APIResources: []metav1.APIResource{
+			{Name: "secrets", SingularName: "secret", Kind: "Secret", Namespaced: true, Verbs: listWatch},
+			{Name: "configmaps", SingularName: "configmap", Kind: "ConfigMap", Namespaced: true, Verbs: listWatch},
+		},
+	}}
+
+	secretsGVR := schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
+	configMapsGVR := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		secretsGVR:    "SecretList",
+		configMapsGVR: "ConfigMapList",
+	})
+
+	secretsListCalls := 0
+	dyn.PrependReactor("list", "*", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		if action.GetResource() == secretsGVR {
+			secretsListCalls++
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, "", fmt.Errorf("forbidden"))
+		}
+		list := &unstructured.UnstructuredList{Object: map[string]any{"apiVersion": "v1", "kind": "List"}}
+		list.SetResourceVersion("1")
+		if action.GetResource() == configMapsGVR {
+			list.Items = []unstructured.Unstructured{{Object: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"metadata":   map[string]any{"name": "cm-1", "namespace": "default", "uid": "cm-uid"},
+			}}}
+		}
+		return true, list, nil
+	})
+
+	dc, err := dclient.NewClient(ctx, dyn, kube, time.Hour, false, nil)
+	require.NoError(t, err)
+
+	bgDisabled := &policiesv1beta1.EvaluationConfiguration{
+		Background: &policiesv1beta1.BackgroundConfiguration{Enabled: ptr.To(false)},
+	}
+	mutatingBGDisabled := &policiesv1beta1.MutatingPolicyEvaluationConfiguration{
+		Background: &policiesv1beta1.BackgroundConfiguration{Enabled: ptr.To(false)},
+	}
+
+	client := versionedfake.NewSimpleClientset(
+		&policiesv1beta1.ValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "vpol-secrets-no-bg"},
+			Spec: policiesv1beta1.ValidatingPolicySpec{
+				EvaluationConfiguration: bgDisabled,
+				MatchConstraints:        matchResourcesFor("", "v1", "secrets"),
+			},
+		},
+		&policiesv1beta1.NamespacedValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "nvpol-secrets-no-bg", Namespace: "default"},
+			Spec: policiesv1beta1.ValidatingPolicySpec{
+				EvaluationConfiguration: bgDisabled,
+				MatchConstraints:        matchResourcesFor("", "v1", "secrets"),
+			},
+		},
+		&policiesv1beta1.MutatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "mpol-secrets-no-bg"},
+			Spec: policiesv1beta1.MutatingPolicySpec{
+				EvaluationConfiguration: mutatingBGDisabled,
+				MatchConstraints:        matchResourcesFor("", "v1", "secrets"),
+			},
+		},
+		&policiesv1beta1.NamespacedMutatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "nmpol-secrets-no-bg", Namespace: "default"},
+			Spec: policiesv1beta1.MutatingPolicySpec{
+				EvaluationConfiguration: mutatingBGDisabled,
+				MatchConstraints:        matchResourcesFor("", "v1", "secrets"),
+			},
+		},
+		&policiesv1beta1.ImageValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "ivpol-secrets-no-bg"},
+			Spec: policiesv1beta1.ImageValidatingPolicySpec{
+				EvaluationConfiguration: bgDisabled,
+				MatchConstraints:        matchResourcesFor("", "v1", "secrets"),
+			},
+		},
+		&policiesv1beta1.NamespacedImageValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "nivpol-secrets-no-bg", Namespace: "default"},
+			Spec: policiesv1beta1.ImageValidatingPolicySpec{
+				EvaluationConfiguration: bgDisabled,
+				MatchConstraints:        matchResourcesFor("", "v1", "secrets"),
+			},
+		},
+		&policiesv1beta1.ValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "vpol-cm-bg-enabled"},
+			Spec: policiesv1beta1.ValidatingPolicySpec{
+				MatchConstraints: matchResourcesFor("", "v1", "configmaps"),
+			},
+		},
+	)
+
+	factory := kyvernoinformer.NewSharedInformerFactory(client, time.Second)
+	c := NewController(
+		dc,
+		factory.Policies().V1beta1().ValidatingPolicies(),
+		factory.Policies().V1beta1().NamespacedValidatingPolicies(),
+		factory.Policies().V1beta1().MutatingPolicies(),
+		factory.Policies().V1beta1().NamespacedMutatingPolicies(),
+		factory.Policies().V1beta1().ImageValidatingPolicies(),
+		factory.Policies().V1beta1().NamespacedImageValidatingPolicies(),
+		nil, nil, nil, nil, nil,
+	).(*controller)
+	t.Cleanup(c.stopDynamicWatchers)
+	factory.Start(ctx.Done())
+	factory.WaitForCacheSync(ctx.Done())
+
+	require.NoError(t, c.updateDynamicWatchers(ctx))
+	require.Equal(t, 0, secretsListCalls, "secrets must not be listed when all matching policies disable background evaluation")
+	require.Contains(t, c.GetAllResourceKeys(), "default/cm-uid")
+	require.Nil(t, c.dynamicWatchers[secretsGVR])
+	require.NotNil(t, c.dynamicWatchers[configMapsGVR])
 }

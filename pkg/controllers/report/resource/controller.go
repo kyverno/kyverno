@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/kyverno/kyverno/pkg/admissionpolicy"
+	celpolicies "github.com/kyverno/kyverno/pkg/cel/policies"
 	policiesv1beta1informers "github.com/kyverno/kyverno/pkg/client/informers/externalversions/policies.kyverno.io/v1beta1"
 	policiesv1beta1listers "github.com/kyverno/kyverno/pkg/client/listers/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
@@ -418,6 +419,19 @@ func kindsFromPolicyAndAutogen(matchConstraints *admissionregistrationv1.MatchRe
 	return kinds
 }
 
+func (c *controller) addMatchedKinds(
+	matchConstraints *admissionregistrationv1.MatchResources,
+	autogenMatchConstraints []*admissionregistrationv1.MatchResources,
+	restMapper meta.RESTMapper,
+	gvkToGvr map[schema.GroupVersionKind]schema.GroupVersionResource,
+) {
+	kinds := kindsFromPolicyAndAutogen(matchConstraints, autogenMatchConstraints, restMapper)
+	for _, kind := range kinds {
+		group, version, kind, subresource := kubeutils.ParseKindSelector(kind)
+		c.addGVKToGVRMapping(group, version, kind, subresource, gvkToGvr)
+	}
+}
+
 func (c *controller) updateDynamicWatchers(ctx context.Context) error {
 	c.lock.Lock()
 	defer c.lock.Unlock()
@@ -495,17 +509,13 @@ func (c *controller) updateDynamicWatchers(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		// fetch kinds from validating admission policies, including autogen'd targets
-		for _, policy := range vpols {
+		// fetch kinds from validating policies with background enabled, including autogen'd targets
+		for _, policy := range celpolicies.RemoveNoneBackgroundPolicies(vpols) {
 			var autogenMatchConstraints []*admissionregistrationv1.MatchResources
 			for _, autogen := range policy.Status.Autogen.Configs {
 				autogenMatchConstraints = append(autogenMatchConstraints, autogen.Spec.MatchConstraints)
 			}
-			kinds := kindsFromPolicyAndAutogen(policy.Spec.MatchConstraints, autogenMatchConstraints, restMapper)
-			for _, kind := range kinds {
-				group, version, kind, subresource := kubeutils.ParseKindSelector(kind)
-				c.addGVKToGVRMapping(group, version, kind, subresource, gvkToGvr)
-			}
+			c.addMatchedKinds(policy.Spec.MatchConstraints, autogenMatchConstraints, restMapper, gvkToGvr)
 		}
 	}
 	if c.nvpolLister != nil {
@@ -513,17 +523,13 @@ func (c *controller) updateDynamicWatchers(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		// fetch kinds from validating admission policies, including autogen'd targets
-		for _, policy := range vpols {
+		// fetch kinds from namespaced validating policies with background enabled, including autogen'd targets
+		for _, policy := range celpolicies.RemoveNoneBackgroundPolicies(vpols) {
 			var autogenMatchConstraints []*admissionregistrationv1.MatchResources
 			for _, autogen := range policy.Status.Autogen.Configs {
 				autogenMatchConstraints = append(autogenMatchConstraints, autogen.Spec.MatchConstraints)
 			}
-			kinds := kindsFromPolicyAndAutogen(policy.Spec.MatchConstraints, autogenMatchConstraints, restMapper)
-			for _, kind := range kinds {
-				group, version, kind, subresource := kubeutils.ParseKindSelector(kind)
-				c.addGVKToGVRMapping(group, version, kind, subresource, gvkToGvr)
-			}
+			c.addMatchedKinds(policy.Spec.MatchConstraints, autogenMatchConstraints, restMapper, gvkToGvr)
 		}
 	}
 	if c.mpolLister != nil {
@@ -531,17 +537,13 @@ func (c *controller) updateDynamicWatchers(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		// fetch kinds from mutating admission policies, including autogen'd targets
-		for _, policy := range mpols {
+		// fetch kinds from mutating policies with background enabled, including autogen'd targets
+		for _, policy := range celpolicies.RemoveNoneBackgroundPolicies(mpols) {
 			var autogenMatchConstraints []*admissionregistrationv1.MatchResources
 			for _, autogen := range policy.Status.Autogen.Configs {
 				autogenMatchConstraints = append(autogenMatchConstraints, autogen.Spec.MatchConstraints)
 			}
-			kinds := kindsFromPolicyAndAutogen(policy.Spec.MatchConstraints, autogenMatchConstraints, restMapper)
-			for _, kind := range kinds {
-				group, version, kind, subresource := kubeutils.ParseKindSelector(kind)
-				c.addGVKToGVRMapping(group, version, kind, subresource, gvkToGvr)
-			}
+			c.addMatchedKinds(policy.Spec.MatchConstraints, autogenMatchConstraints, restMapper, gvkToGvr)
 		}
 	}
 	if c.nmpolLister != nil {
@@ -549,17 +551,13 @@ func (c *controller) updateDynamicWatchers(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		// fetch kinds from mutating admission policies, including autogen'd targets
-		for _, policy := range mpols {
+		// fetch kinds from namespaced mutating policies with background enabled, including autogen'd targets
+		for _, policy := range celpolicies.RemoveNoneBackgroundPolicies(mpols) {
 			var autogenMatchConstraints []*admissionregistrationv1.MatchResources
 			for _, autogen := range policy.Status.Autogen.Configs {
 				autogenMatchConstraints = append(autogenMatchConstraints, autogen.Spec.MatchConstraints)
 			}
-			kinds := kindsFromPolicyAndAutogen(policy.Spec.MatchConstraints, autogenMatchConstraints, restMapper)
-			for _, kind := range kinds {
-				group, version, kind, subresource := kubeutils.ParseKindSelector(kind)
-				c.addGVKToGVRMapping(group, version, kind, subresource, gvkToGvr)
-			}
+			c.addMatchedKinds(policy.Spec.MatchConstraints, autogenMatchConstraints, restMapper, gvkToGvr)
 		}
 	}
 	if c.ivpolLister != nil {
@@ -567,17 +565,13 @@ func (c *controller) updateDynamicWatchers(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		// fetch kinds from image verification admission policies, including autogen'd targets
-		for _, policy := range ivpols {
+		// fetch kinds from image verification policies with background enabled, including autogen'd targets
+		for _, policy := range celpolicies.RemoveNoneBackgroundPolicies(ivpols) {
 			var autogenMatchConstraints []*admissionregistrationv1.MatchResources
 			for _, autogen := range policy.Status.Autogen.Configs {
 				autogenMatchConstraints = append(autogenMatchConstraints, autogen.Spec.MatchConstraints)
 			}
-			kinds := kindsFromPolicyAndAutogen(policy.Spec.MatchConstraints, autogenMatchConstraints, restMapper)
-			for _, kind := range kinds {
-				group, version, kind, subresource := kubeutils.ParseKindSelector(kind)
-				c.addGVKToGVRMapping(group, version, kind, subresource, gvkToGvr)
-			}
+			c.addMatchedKinds(policy.Spec.MatchConstraints, autogenMatchConstraints, restMapper, gvkToGvr)
 		}
 	}
 	if c.nivpolLister != nil {
@@ -585,17 +579,13 @@ func (c *controller) updateDynamicWatchers(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		// fetch kinds from image verification admission policies, including autogen'd targets
-		for _, policy := range ivpols {
+		// fetch kinds from namespaced image verification policies with background enabled, including autogen'd targets
+		for _, policy := range celpolicies.RemoveNoneBackgroundPolicies(ivpols) {
 			var autogenMatchConstraints []*admissionregistrationv1.MatchResources
 			for _, autogen := range policy.Status.Autogen.Configs {
 				autogenMatchConstraints = append(autogenMatchConstraints, autogen.Spec.MatchConstraints)
 			}
-			kinds := kindsFromPolicyAndAutogen(policy.Spec.MatchConstraints, autogenMatchConstraints, restMapper)
-			for _, kind := range kinds {
-				group, version, kind, subresource := kubeutils.ParseKindSelector(kind)
-				c.addGVKToGVRMapping(group, version, kind, subresource, gvkToGvr)
-			}
+			c.addMatchedKinds(policy.Spec.MatchConstraints, autogenMatchConstraints, restMapper, gvkToGvr)
 		}
 	}
 	dynamicWatchers := map[schema.GroupVersionResource]*watcher{}
