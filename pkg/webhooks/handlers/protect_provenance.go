@@ -17,7 +17,10 @@ func (inner AdmissionHandler) WithGenerateProvenanceProtection(controllerUsernam
 		if isControllerUsername(request.UserInfo.Username, controllerUsernames) {
 			return inner(ctx, logger, request, startTime)
 		}
-		if request.Operation != admissionv1.Create && request.Operation != admissionv1.Update {
+		// Only protect provenance annotations on UPDATE. Consumers verify provenance via
+		// provenance.Store.Verify() (HMAC-SHA256 bound to Kind/Name/UID), so copied or forged
+		// stamps on CREATE fail closed while downstream controllers remain free to copy annotations.
+		if request.Operation != admissionv1.Update {
 			return inner(ctx, logger, request, startTime)
 		}
 		newResource, oldResource, err := admissionutils.ExtractResources(nil, request.AdmissionRequest)

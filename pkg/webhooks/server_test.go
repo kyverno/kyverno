@@ -412,7 +412,7 @@ func TestServerProtectionRoutes(t *testing.T) {
 		{name: "installation namespace compatibility", username: config.KyvernoUserName("existing-account"), object: managed, managedAllowed: true},
 		{name: "ordinary downstream update", username: tenant, object: managed, oldObject: managed, generationAllowed: true},
 		{name: "association removal", username: tenant, object: `{"apiVersion":"v1","kind":"Secret","metadata":{"name":"target"}}`, oldObject: managed},
-		{name: "invalid resource is rejected by metadata protection", username: tenant, object: `[]`, invalidResource: true},
+		{name: "invalid resource is rejected by metadata protection", username: tenant, object: `[]`, oldObject: `{}`, invalidResource: true},
 	}
 	for _, enabled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("managed-protection=%t", enabled), func(t *testing.T) {

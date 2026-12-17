@@ -60,4 +60,7 @@ data:
   {{- with .Values.config.maxContextSize }}
   maxContextSize: {{ . | quote }}
   {{- end }}
+  {{- with .Values.config.generateLabelTrustedUsernames }}
+  generateLabelTrustedUsernames: {{ join "," . | quote }}
+  {{- end -}}
 {{- end -}}

@@ -29,8 +29,8 @@ func TestWithGenerateProvenanceProtection_Annotation(t *testing.T) {
 			new         map[string]string
 			wantAllowed bool
 		}{
-			{name: "denies stamp on create", operation: admissionv1.Create, new: map[string]string{provenance.Annotation: "v1:copied"}},
-			{name: "denies empty stamp on create", operation: admissionv1.Create, new: map[string]string{provenance.Annotation: ""}},
+			{name: "allows stamp on create", operation: admissionv1.Create, new: map[string]string{provenance.Annotation: "v1:copied"}, wantAllowed: true},
+			{name: "allows empty stamp on create", operation: admissionv1.Create, new: map[string]string{provenance.Annotation: ""}, wantAllowed: true},
 			{name: "denies adding stamp", operation: admissionv1.Update, new: map[string]string{provenance.Annotation: "v1:copied"}},
 			{name: "denies changing stamp", operation: admissionv1.Update, old: map[string]string{provenance.Annotation: "v1:original"}, new: map[string]string{provenance.Annotation: "v1:copied"}},
 			{name: "denies removing stamp", operation: admissionv1.Update, old: map[string]string{provenance.Annotation: "v1:original"}},
@@ -134,7 +134,7 @@ func TestWithGenerateProvenanceProtection_ControllerIdentities(t *testing.T) {
 						request.OldObject.Raw = resource("v1:old")
 					}
 					response := inner.WithGenerateProvenanceProtection(test.controllers...).WithProtection(enabled)(context.Background(), logr.Discard(), request, time.Now())
-					allowed := test.wantAllowed && (!enabled || strings.HasPrefix(test.username, kyvernoUsernamePrefix))
+					allowed := (operation == admissionv1.Create || test.wantAllowed) && (!enabled || strings.HasPrefix(test.username, kyvernoUsernamePrefix))
 					assert.Equal(t, allowed, response.Allowed)
 					assert.Equal(t, allowed, called)
 					if !allowed && assert.NotNil(t, response.Result) {
