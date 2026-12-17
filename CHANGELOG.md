@@ -1,5 +1,7 @@
 ## Unreleased
 
+- fix(ivpol): enforce Fulcio v2 certificate extensions (for example `sourceRepositoryURI`, `runnerEnvironment`, `buildTrigger`) declared in keyless `additionalExtensions` on both the legacy and Sigstore bundle verification paths, and reject empty values for them (#19286)
+
 ### Note
 
 - Changed `--exceptionNamespace` so that leaving it unset now accepts no `PolicyException` resources, instead of behaving like `*`. Set it to a concrete namespace to keep exceptions working; `*` also works, but under `*` a namespaced policy only accepts exceptions filed in its own namespace, not from an arbitrary shared namespace.

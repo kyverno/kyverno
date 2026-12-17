@@ -169,7 +169,7 @@ func Test_BundleDetection_OversizedBundleIsNotDetected(t *testing.T) {
 	runtime.GC()
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	cOpts, _, _, err := v.buildCheckOptsWithBundleDetection(context.TODO(), bundleTestAttestor(), img)
+	cOpts, _, _, _, err := v.buildCheckOptsWithBundleDetection(context.TODO(), bundleTestAttestor(), img)
 	runtime.ReadMemStats(&after)
 	require.NoError(t, err)
 
@@ -189,7 +189,7 @@ func Test_BundleDetection_Positive(t *testing.T) {
 
 	img := fetchTestImage(t, repo.Tag("subject").String())
 	v := NewVerifier(nil, logr.Discard())
-	cOpts, _, _, err := v.buildCheckOptsWithBundleDetection(context.TODO(), bundleTestAttestor(), img)
+	cOpts, _, _, _, err := v.buildCheckOptsWithBundleDetection(context.TODO(), bundleTestAttestor(), img)
 	require.NoError(t, err)
 	assert.True(t, cOpts.NewBundleFormat)
 }
@@ -202,7 +202,7 @@ func Test_BundleDetection_NoArtifactTypeOnReferrerManifest(t *testing.T) {
 
 	img := fetchTestImage(t, repo.Tag("subject").String())
 	v := NewVerifier(nil, logr.Discard())
-	cOpts, _, _, err := v.buildCheckOptsWithBundleDetection(context.TODO(), bundleTestAttestor(), img)
+	cOpts, _, _, _, err := v.buildCheckOptsWithBundleDetection(context.TODO(), bundleTestAttestor(), img)
 	require.NoError(t, err)
 	assert.True(t, cOpts.NewBundleFormat)
 }
@@ -214,7 +214,7 @@ func Test_BundleDetection_NegativeNoReferrers(t *testing.T) {
 	img := fetchTestImage(t, repo.Tag("subject").String())
 	v := NewVerifier(nil, logr.Discard())
 	blobGets.Store(0)
-	cOpts, _, _, err := v.buildCheckOptsWithBundleDetection(context.TODO(), bundleTestAttestor(), img)
+	cOpts, _, _, _, err := v.buildCheckOptsWithBundleDetection(context.TODO(), bundleTestAttestor(), img)
 	require.NoError(t, err)
 	assert.False(t, cOpts.NewBundleFormat)
 	assert.Zero(t, blobGets.Load())
@@ -228,7 +228,7 @@ func Test_BundleDetection_NegativeNonBundleReferrer(t *testing.T) {
 	img := fetchTestImage(t, repo.Tag("subject").String())
 	v := NewVerifier(nil, logr.Discard())
 	blobGets.Store(0)
-	cOpts, _, _, err := v.buildCheckOptsWithBundleDetection(context.TODO(), bundleTestAttestor(), img)
+	cOpts, _, _, _, err := v.buildCheckOptsWithBundleDetection(context.TODO(), bundleTestAttestor(), img)
 	require.NoError(t, err)
 	assert.False(t, cOpts.NewBundleFormat)
 	assert.Zero(t, blobGets.Load())
@@ -290,7 +290,7 @@ func Test_V2SignedImage_WithPlantedBundleReferrer_IsAdmitted(t *testing.T) {
 	v := NewVerifier(nil, logr.Discard())
 	attestor := &v1beta1.Attestor{Name: "test", Cosign: keyAttestorFor(pubPEM)}
 
-	cOpts, _, _, err := v.buildCheckOptsWithBundleDetection(context.TODO(), attestor.Cosign, img)
+	cOpts, _, _, _, err := v.buildCheckOptsWithBundleDetection(context.TODO(), attestor.Cosign, img)
 	require.NoError(t, err)
 	assert.False(t, cOpts.NewBundleFormat, "an unparseable bundle referrer must not be detected as v3")
 
@@ -306,7 +306,7 @@ func detectionEquivalence(t *testing.T, repo name.Repository, want bool) {
 	t.Helper()
 	img := fetchTestImage(t, repo.Tag("subject").String())
 	v := NewVerifier(nil, logr.Discard())
-	cOpts, bundles, _, err := v.buildCheckOptsWithBundleDetection(context.TODO(), bundleTestAttestor(), img)
+	cOpts, _, bundles, _, err := v.buildCheckOptsWithBundleDetection(context.TODO(), bundleTestAttestor(), img)
 	require.NoError(t, err)
 
 	// GetBundles reports "none found" as ErrNoMatchingAttestations, not as success.
