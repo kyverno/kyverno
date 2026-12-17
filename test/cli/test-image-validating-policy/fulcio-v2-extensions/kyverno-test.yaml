@@ -1,0 +1,27 @@
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: fulcio-v2-extensions
+policies:
+  - policy.yaml
+resources:
+  - resources.yaml
+results:
+  - isImageValidatingPolicy: true
+    kind: Pod
+    policy: ivpol-fulcio-v2-match
+    resources:
+      - github-attested-pod
+    result: pass
+  - isImageValidatingPolicy: true
+    kind: Pod
+    policy: ivpol-fulcio-v2-mismatch
+    resources:
+      - github-attested-pod
+    result: fail
+  - isImageValidatingPolicy: true
+    kind: Pod
+    policy: ivpol-fulcio-v2-empty-value
+    resources:
+      - github-attested-pod
+    result: fail

@@ -1,6 +1,6 @@
 ## Unreleased
 
-- fix(ivpol): enforce Fulcio v2 certificate extensions (for example `sourceRepositoryURI`, `runnerEnvironment`, `buildTrigger`) declared in keyless `additionalExtensions` on both the legacy and Sigstore bundle verification paths, and reject empty values for them
+- fix(ivpol): enforce Fulcio v2 certificate extensions (for example `sourceRepositoryURI`, `runnerEnvironment`, `buildTrigger`) declared in keyless `additionalExtensions` on both the legacy and Sigstore bundle verification paths, and reject empty values for them (#19286)
 - fix(policy): scope background lists of namespaced triggers for generating and mutating policies to the policy namespace, while retaining matches for the policy's own Namespace (#18841)
 <!-- coderabbit-ai-generated:v1 -->
 

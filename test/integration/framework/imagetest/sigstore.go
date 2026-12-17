@@ -14,7 +14,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"math/big"
-	"strconv"
 	"testing"
 	"time"
 
@@ -157,7 +156,7 @@ func (vs *VirtualSigstore) SignKeylessBundleWithLeaf(t *testing.T, subjectDigest
 	const payloadType = "application/vnd.in-toto+json"
 	signer, err := signature.LoadSignerVerifier(key, crypto.SHA256)
 	require.NoError(t, err)
-	sig, err := signer.SignMessage(bytes.NewReader(dssePAE(payloadType, statement)))
+	sig, err := signer.SignMessage(bytes.NewReader(dsse.PAE(payloadType, statement)))
 	require.NoError(t, err)
 	tsr, err := vs.TimestampResponse(sig)
 	require.NoError(t, err)
@@ -178,11 +177,6 @@ func inTotoStatement(t *testing.T, subjectDigestHex, predicateType string) []byt
 	})
 	require.NoError(t, err)
 	return statement
-}
-
-// dssePAE returns the DSSE v1 pre-authentication encoding that is signed for an envelope.
-func dssePAE(payloadType string, payload []byte) []byte {
-	return []byte("DSSEv1 " + strconv.Itoa(len(payloadType)) + " " + payloadType + " " + strconv.Itoa(len(payload)) + " " + string(payload))
 }
 
 // keylessBundle assembles a Sigstore v0.3 bundle from a leaf certificate, a DSSE envelope and

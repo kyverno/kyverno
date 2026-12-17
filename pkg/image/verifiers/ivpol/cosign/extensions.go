@@ -199,6 +199,9 @@ func resultExtensions(res *verify.VerificationResult) (certificate.Extensions, e
 // certificate, as read by extensionsOf, carries every required extension, or
 // an error naming what each signature lacks when none does.
 func matchingSignatures[T any](items []T, required requiredExtensions, extensionsOf func(T) (certificate.Extensions, error)) ([]int, error) {
+	if len(items) == 0 {
+		return nil, stderrors.New("no signatures to check against the required certificate extensions")
+	}
 	var matched []int
 	var errs []error
 	for i, item := range items {

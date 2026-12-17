@@ -191,6 +191,11 @@ func TestFilterByExtensions(t *testing.T) {
 		assert.Nil(t, bundles)
 		assert.Nil(t, results)
 	})
+	t.Run("no signatures at all fail with a plain message", func(t *testing.T) {
+		t.Parallel()
+		_, _, _, err := filterByExtensions(nil, nil, nil, required)
+		require.EqualError(t, err, "no signatures to check against the required certificate extensions")
+	})
 	t.Run("legacy signatures without a match fail naming each signature", func(t *testing.T) {
 		t.Parallel()
 		sigs := []oci.Signature{legacySignature(t, other), legacySignature(t, nil), legacySignature(t, bare)}
