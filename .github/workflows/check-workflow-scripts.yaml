@@ -16,6 +16,7 @@ on:
     paths:
       - .github/tests/**
       - .github/workflows/check-workflow-scripts.yaml
+      - .github/workflows/comment-conformance.yaml
       - .github/workflows/e2e-gate.yaml
       - .github/actions/workflow/failure-issue/**
       # Read by the tests of the Tests workflow.

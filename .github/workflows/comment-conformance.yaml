@@ -11,42 +11,136 @@ on:
       - edited
 
 jobs:
-  # Only the reaction needs write access; build and test jobs remain read-only.
-  acknowledge:
-    name: Acknowledge conformance request
+  # Authorize the commenter and resolve the PR head SHA without checking out PR code.
+  prepare:
+    name: Resolve pull request
     runs-on: ubuntu-latest
-    if: |
-      github.event.issue.pull_request &&
-      startsWith(github.event.comment.body, '/conformance')
-    permissions:
-      issues: write
-    steps:
-      - name: React to comment
-        uses: dkershner6/reaction-action@97ede302a1b145b3739dec3ca84a489a34ef48b5 # v2.2.1
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          reaction: "+1"
-
-  images:
-    name: Build test images
-    runs-on: ubuntu-latest
+    timeout-minutes: 5
     if: |
       github.event.issue.pull_request &&
       startsWith(github.event.comment.body, '/conformance')
     permissions:
       contents: read
+      pull-requests: read
+    outputs:
+      authorized: ${{ steps.resolve.outputs.authorized }}
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - name: Authorize and resolve pull request head SHA
+        id: resolve
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const comment = context.payload.comment;
+            const firstLine = (comment.body || '').split(/\r?\n/, 1)[0];
+            if (!/^\/conformance(?:[ \t]|$)/.test(firstLine)) {
+              core.info('Comment does not invoke /conformance; skipping.');
+              core.setOutput('authorized', 'false');
+              return;
+            }
+
+            const username = comment.user?.login;
+            if (!username) {
+              core.warning('Ignoring /conformance comment without an author.');
+              core.setOutput('authorized', 'false');
+              return;
+            }
+
+            let permission;
+            try {
+              const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+                ...context.repo,
+                username
+              });
+              permission = data.permission;
+            } catch (error) {
+              if (error.status !== 404) {
+                throw error;
+              }
+            }
+
+            if (!['write', 'maintain', 'admin'].includes(permission)) {
+              core.warning(`Ignoring /conformance from ${username} (permission: ${permission || 'none'}); repository write access is required.`);
+              core.setOutput('authorized', 'false');
+              return;
+            }
+
+            const { data: pr } = await github.rest.pulls.get({
+              ...context.repo,
+              pull_number: context.issue.number
+            });
+
+            if (pr.state !== 'open') {
+              core.warning(`Ignoring /conformance on pull request #${context.issue.number} (state: ${pr.state}).`);
+              core.setOutput('authorized', 'false');
+              return;
+            }
+
+            const sha = pr.head?.sha || '';
+            if (!/^[0-9a-f]{40}$/i.test(sha)) {
+              throw new Error(`Unable to resolve a valid head SHA for pull request #${context.issue.number}`);
+            }
+
+            core.info(`Resolved pull request #${context.issue.number} head SHA: ${sha}`);
+            core.setOutput('authorized', 'true');
+            core.setOutput('sha', sha);
+
+  # Only the reaction needs write access; it runs no PR code and stays independent of build/test execution.
+  acknowledge:
+    name: Acknowledge conformance request
+    needs:
+      - prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: needs.prepare.outputs.authorized == 'true'
+    permissions:
+      issues: write
+      pull-requests: write
+    steps:
+      - name: React to comment
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            try {
+              await github.rest.reactions.createForIssueComment({
+                ...context.repo,
+                comment_id: context.payload.comment.id,
+                content: '+1'
+              });
+            } catch (error) {
+              if (error.status !== 404) {
+                throw error;
+              }
+              core.warning('Comment no longer exists; continuing without a reaction');
+            }
+
+  images:
+    name: Build test images
+    needs:
+      - prepare
+    runs-on: ubuntu-latest
+    if: |
+      needs.prepare.outputs.authorized == 'true' &&
+      needs.prepare.outputs.sha != ''
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
       - name: Setup Go
         uses: ./.github/actions/go/setup
       - name: Install Ko
         uses: ./.github/actions/tools/ko
       - name: Build
         shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.sha }}
         run: |
           set -e
-          VERSION=${{ github.ref_name }} make docker-save-image-all
+          make docker-save-image-all
       - name: Upload
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -56,22 +150,29 @@ jobs:
 
   cli:
     name: Build test CLI
+    needs:
+      - prepare
     runs-on: ubuntu-latest
     if: |
-      github.event.issue.pull_request &&
-      startsWith(github.event.comment.body, '/conformance')
+      needs.prepare.outputs.authorized == 'true' &&
+      needs.prepare.outputs.sha != ''
     permissions:
       contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
       - name: Setup Go
         uses: ./.github/actions/go/setup
       - name: Build
         shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.sha }}
         run: |
           set -e
-          VERSION=${{ github.ref_name }} make build-cli
+          make build-cli
       - name: Upload
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -82,12 +183,15 @@ jobs:
   conformance-tests:
     name: Conformance tests
     needs:
+      - prepare
       - images
       - cli
     if: |
-      github.event.issue.pull_request &&
-      startsWith(github.event.comment.body, '/conformance')
+      needs.prepare.outputs.authorized == 'true' &&
+      needs.prepare.outputs.sha != ''
     permissions:
       contents: read
       packages: read
     uses: ./.github/workflows/tests-conformance.yaml
+    with:
+      ref: ${{ needs.prepare.outputs.sha }}
