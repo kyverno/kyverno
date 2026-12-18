@@ -74,10 +74,10 @@ func validateInlineCosign(cosign *v1beta1.Cosign) error {
 			if id.SubjectExpression != "" {
 				return fmt.Errorf("cosign.keyless.identities[%d].subjectExpression is not supported in inline attestors: compute the subject in CEL", j)
 			}
-			if id.Issuer == "" && id.IssuerRegExp == "" {
+			if blank(id.Issuer) && blank(id.IssuerRegExp) {
 				return fmt.Errorf("cosign.keyless.identities[%d] must set issuer or issuerRegExp", j)
 			}
-			if id.Subject == "" && id.SubjectRegExp == "" {
+			if blank(id.Subject) && blank(id.SubjectRegExp) {
 				return fmt.Errorf("cosign.keyless.identities[%d] must set subject or subjectRegExp", j)
 			}
 		}
@@ -89,6 +89,8 @@ func validateInlineCosign(cosign *v1beta1.Cosign) error {
 	}
 	return nil
 }
+
+func blank(s string) bool { return strings.TrimSpace(s) == "" }
 
 // rejectExpression rejects an expression in an optional field.
 func rejectExpression(field string, value *v1beta1.StringOrExpression) error {
