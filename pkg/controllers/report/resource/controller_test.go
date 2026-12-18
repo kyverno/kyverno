@@ -296,3 +296,182 @@ func TestWatchers_SkipsBackgroundDisabledPolicies(t *testing.T) {
 	require.Nil(t, c.dynamicWatchers[secretsGVR])
 	require.NotNil(t, c.dynamicWatchers[configMapsGVR])
 }
+
+func TestWatchers_EnablesWatchersForEnabledCELPolicies(t *testing.T) {
+	t.Parallel()
+
+	bgEnabled := &policiesv1beta1.EvaluationConfiguration{
+		Background: &policiesv1beta1.BackgroundConfiguration{Enabled: ptr.To(true)},
+	}
+	mutatingBGEnabled := &policiesv1beta1.MutatingPolicyEvaluationConfiguration{
+		Background: &policiesv1beta1.BackgroundConfiguration{Enabled: ptr.To(true)},
+	}
+
+	tests := []struct {
+		name    string
+		objects []runtime.Object
+	}{
+		{
+			name: "ValidatingPolicy enabled",
+			objects: []runtime.Object{&policiesv1beta1.ValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "vpol-cm-enabled"},
+				Spec: policiesv1beta1.ValidatingPolicySpec{
+					EvaluationConfiguration: bgEnabled,
+					MatchConstraints:        matchResourcesFor("", "v1", "configmaps"),
+				},
+			}},
+		},
+		{
+			name: "NamespacedValidatingPolicy enabled",
+			objects: []runtime.Object{&policiesv1beta1.NamespacedValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "nvpol-cm-enabled", Namespace: "default"},
+				Spec: policiesv1beta1.ValidatingPolicySpec{
+					EvaluationConfiguration: bgEnabled,
+					MatchConstraints:        matchResourcesFor("", "v1", "configmaps"),
+				},
+			}},
+		},
+		{
+			name: "NamespacedValidatingPolicy omitted evaluation config",
+			objects: []runtime.Object{&policiesv1beta1.NamespacedValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "nvpol-cm-default", Namespace: "default"},
+				Spec: policiesv1beta1.ValidatingPolicySpec{
+					MatchConstraints: matchResourcesFor("", "v1", "configmaps"),
+				},
+			}},
+		},
+		{
+			name: "MutatingPolicy enabled",
+			objects: []runtime.Object{&policiesv1beta1.MutatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "mpol-cm-enabled"},
+				Spec: policiesv1beta1.MutatingPolicySpec{
+					EvaluationConfiguration: mutatingBGEnabled,
+					MatchConstraints:        matchResourcesFor("", "v1", "configmaps"),
+				},
+			}},
+		},
+		{
+			name: "MutatingPolicy omitted evaluation config",
+			objects: []runtime.Object{&policiesv1beta1.MutatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "mpol-cm-default"},
+				Spec: policiesv1beta1.MutatingPolicySpec{
+					MatchConstraints: matchResourcesFor("", "v1", "configmaps"),
+				},
+			}},
+		},
+		{
+			name: "NamespacedMutatingPolicy enabled",
+			objects: []runtime.Object{&policiesv1beta1.NamespacedMutatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "nmpol-cm-enabled", Namespace: "default"},
+				Spec: policiesv1beta1.MutatingPolicySpec{
+					EvaluationConfiguration: mutatingBGEnabled,
+					MatchConstraints:        matchResourcesFor("", "v1", "configmaps"),
+				},
+			}},
+		},
+		{
+			name: "NamespacedMutatingPolicy omitted evaluation config",
+			objects: []runtime.Object{&policiesv1beta1.NamespacedMutatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "nmpol-cm-default", Namespace: "default"},
+				Spec: policiesv1beta1.MutatingPolicySpec{
+					MatchConstraints: matchResourcesFor("", "v1", "configmaps"),
+				},
+			}},
+		},
+		{
+			name: "ImageValidatingPolicy enabled",
+			objects: []runtime.Object{&policiesv1beta1.ImageValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "ivpol-cm-enabled"},
+				Spec: policiesv1beta1.ImageValidatingPolicySpec{
+					EvaluationConfiguration: bgEnabled,
+					MatchConstraints:        matchResourcesFor("", "v1", "configmaps"),
+				},
+			}},
+		},
+		{
+			name: "ImageValidatingPolicy omitted evaluation config",
+			objects: []runtime.Object{&policiesv1beta1.ImageValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "ivpol-cm-default"},
+				Spec: policiesv1beta1.ImageValidatingPolicySpec{
+					MatchConstraints: matchResourcesFor("", "v1", "configmaps"),
+				},
+			}},
+		},
+		{
+			name: "NamespacedImageValidatingPolicy enabled",
+			objects: []runtime.Object{&policiesv1beta1.NamespacedImageValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "nivpol-cm-enabled", Namespace: "default"},
+				Spec: policiesv1beta1.ImageValidatingPolicySpec{
+					EvaluationConfiguration: bgEnabled,
+					MatchConstraints:        matchResourcesFor("", "v1", "configmaps"),
+				},
+			}},
+		},
+		{
+			name: "NamespacedImageValidatingPolicy omitted evaluation config",
+			objects: []runtime.Object{&policiesv1beta1.NamespacedImageValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "nivpol-cm-default", Namespace: "default"},
+				Spec: policiesv1beta1.ImageValidatingPolicySpec{
+					MatchConstraints: matchResourcesFor("", "v1", "configmaps"),
+				},
+			}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			t.Cleanup(cancel)
+
+			listWatch := metav1.Verbs{"list", "watch"}
+			kube := kubefake.NewSimpleClientset()
+			kube.Resources = []*metav1.APIResourceList{{
+				GroupVersion: "v1",
+				APIResources: []metav1.APIResource{
+					{Name: "configmaps", SingularName: "configmap", Kind: "ConfigMap", Namespaced: true, Verbs: listWatch},
+				},
+			}}
+
+			configMapsGVR := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
+			dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+				configMapsGVR: "ConfigMapList",
+			})
+			dyn.PrependReactor("list", "*", func(action clienttesting.Action) (bool, runtime.Object, error) {
+				list := &unstructured.UnstructuredList{Object: map[string]any{"apiVersion": "v1", "kind": "List"}}
+				list.SetResourceVersion("1")
+				if action.GetResource() == configMapsGVR {
+					list.Items = []unstructured.Unstructured{{Object: map[string]any{
+						"apiVersion": "v1",
+						"kind":       "ConfigMap",
+						"metadata":   map[string]any{"name": "cm-1", "namespace": "default", "uid": "cm-uid"},
+					}}}
+				}
+				return true, list, nil
+			})
+
+			dc, err := dclient.NewClient(ctx, dyn, kube, time.Hour, false, nil)
+			require.NoError(t, err)
+
+			client := versionedfake.NewSimpleClientset(tt.objects...)
+			factory := kyvernoinformer.NewSharedInformerFactory(client, time.Second)
+			c := NewController(
+				dc,
+				factory.Policies().V1beta1().ValidatingPolicies(),
+				factory.Policies().V1beta1().NamespacedValidatingPolicies(),
+				factory.Policies().V1beta1().MutatingPolicies(),
+				factory.Policies().V1beta1().NamespacedMutatingPolicies(),
+				factory.Policies().V1beta1().ImageValidatingPolicies(),
+				factory.Policies().V1beta1().NamespacedImageValidatingPolicies(),
+				nil, nil, nil, nil, nil,
+			).(*controller)
+			t.Cleanup(c.stopDynamicWatchers)
+			factory.Start(ctx.Done())
+			factory.WaitForCacheSync(ctx.Done())
+
+			require.NoError(t, c.updateDynamicWatchers(ctx))
+			require.Contains(t, c.GetAllResourceKeys(), "default/cm-uid")
+			require.NotNil(t, c.dynamicWatchers[configMapsGVR])
+		})
+	}
+}
