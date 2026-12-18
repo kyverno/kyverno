@@ -799,3 +799,49 @@ func Test_GetNamespaceResolver(t *testing.T) {
 		assert.Equal(t, len(kclientMemo.Actions()), actionsBefore+1)
 	})
 }
+
+// Test_ApplyPoliciesOnResource_InvalidSubresourceName checks that a subresource
+// whose name is not of the form <parent>/<subresource> is reported as an error
+// instead of panicking with an index out of range.
+func Test_ApplyPoliciesOnResource_InvalidSubresourceName(t *testing.T) {
+	tests := []struct {
+		name            string
+		subresourceName string
+	}{
+		{name: "no separator", subresourceName: "scale"},
+		{name: "empty", subresourceName: ""},
+		{name: "missing subresource", subresourceName: "deployments/"},
+		{name: "missing parent", subresourceName: "/scale"},
+		{name: "extra separator", subresourceName: "deployments/scale/extra"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resource := &unstructured.Unstructured{}
+			resource.SetAPIVersion("autoscaling/v1")
+			resource.SetKind("Scale")
+			resource.SetName("nginx")
+			resource.SetNamespace("default")
+			p := &PolicyProcessor{
+				Resource: *resource,
+				Subresources: []v1alpha1.Subresource{{
+					Subresource: metav1.APIResource{
+						Name:    tt.subresourceName,
+						Group:   "autoscaling",
+						Version: "v1",
+						Kind:    "Scale",
+					},
+					ParentResource: metav1.APIResource{
+						Name:    "deployments",
+						Group:   "apps",
+						Version: "v1",
+						Kind:    "Deployment",
+					},
+				}},
+			}
+			responses, err := p.ApplyPoliciesOnResource()
+			assert.Assert(t, responses == nil)
+			assert.ErrorContains(t, err, "invalid subresource name")
+			assert.ErrorContains(t, err, "<parent>/<subresource>")
+		})
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"github.com/go-git/go-billy/v5/memfs"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/apis/v1alpha1"
+	"github.com/kyverno/kyverno/pkg/cli/loader"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
@@ -16,6 +17,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	clienttesting "k8s.io/client-go/testing"
 )
 
 type errorFile struct {
@@ -382,5 +385,301 @@ func TestExtractResourcesFromPolicies_AllPolicyKinds(t *testing.T) {
 				t.Errorf("match constraints were not resolved: got %d kinds, want %v", len(info.gvkMap), want)
 			}
 		})
+	}
+}
+
+// TestListResources_InvalidSubresourceName checks that a subresource whose name
+// is not of the form <parent>/<subresource> is skipped instead of panicking
+// with an index out of range.
+func TestListResources_InvalidSubresourceName(t *testing.T) {
+	deployment := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata": map[string]interface{}{
+				"name":      "nginx",
+				"namespace": "default",
+			},
+		},
+	}
+	dClient, err := dclient.NewFakeClient(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{
+			{Group: "apps", Version: "v1", Resource: "deployments"}: "DeploymentList",
+		},
+		deployment,
+	)
+	if err != nil {
+		t.Fatalf("failed to create fake client: %v", err)
+	}
+
+	for _, name := range []string{"scale", "", "deployments/", "/scale", "deployments/scale/extra"} {
+		t.Run(name, func(t *testing.T) {
+			rf := &ResourceFetcher{Client: dClient, Namespace: "default"}
+			info := &resourceTypeInfo{
+				gvkMap: map[schema.GroupVersionKind]bool{},
+				subresourceMap: map[schema.GroupVersionKind]v1alpha1.Subresource{
+					{Group: "autoscaling", Version: "v1", Kind: "Scale"}: {
+						Subresource: metav1.APIResource{
+							Name:    name,
+							Group:   "autoscaling",
+							Version: "v1",
+							Kind:    "Scale",
+						},
+						ParentResource: metav1.APIResource{
+							Name:    "deployments",
+							Group:   "apps",
+							Version: "v1",
+							Kind:    "Deployment",
+						},
+					},
+				},
+			}
+
+			result, err := rf.listResources(info)
+			if err != nil {
+				t.Fatalf("listResources() error = %v", err)
+			}
+			if len(result) != 0 {
+				t.Errorf("expected invalid subresource to be skipped, got %d resources", len(result))
+			}
+		})
+	}
+}
+
+func newSubresourceTestClient(t *testing.T) dclient.Interface {
+	t.Helper()
+	deployment := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata": map[string]interface{}{
+				"name":      "nginx",
+				"namespace": "default",
+			},
+		},
+	}
+	dClient, err := dclient.NewFakeClient(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{
+			{Group: "apps", Version: "v1", Resource: "deployments"}: "DeploymentList",
+		},
+		deployment,
+	)
+	if err != nil {
+		t.Fatalf("failed to create fake client: %v", err)
+	}
+	dClient.SetDiscovery(dclient.NewFakeDiscoveryClient(nil))
+	return dClient
+}
+
+func scaleSubresource(name string) v1alpha1.Subresource {
+	return v1alpha1.Subresource{
+		Subresource: metav1.APIResource{
+			Name:    name,
+			Group:   "autoscaling",
+			Version: "v1",
+			Kind:    "Scale",
+		},
+		ParentResource: metav1.APIResource{
+			Name:    "deployments",
+			Group:   "apps",
+			Version: "v1",
+			Kind:    "Deployment",
+		},
+	}
+}
+
+// TestListResources_ValidSubresourceAlongsideMalformed checks that a malformed
+// subresource entry is skipped without suppressing the fetch of a valid one.
+func TestListResources_ValidSubresourceAlongsideMalformed(t *testing.T) {
+	dClient := newSubresourceTestClient(t)
+	fakeDyn, ok := dClient.GetDynamicInterface().(*dynamicfake.FakeDynamicClient)
+	if !ok {
+		t.Fatalf("unexpected dynamic client type %T", dClient.GetDynamicInterface())
+	}
+	var requestedSubresources []string
+	fakeDyn.PrependReactor("get", "deployments", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		get := action.(clienttesting.GetAction)
+		requestedSubresources = append(requestedSubresources, get.GetSubresource())
+		if get.GetSubresource() != "scale" {
+			return false, nil, nil
+		}
+		return true, &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "autoscaling/v1",
+				"kind":       "Scale",
+				"metadata": map[string]interface{}{
+					"name":      get.GetName(),
+					"namespace": get.GetNamespace(),
+				},
+				"spec": map[string]interface{}{
+					"replicas": int64(3),
+				},
+			},
+		}, nil
+	})
+
+	scaleGVK := schema.GroupVersionKind{Group: "autoscaling", Version: "v1", Kind: "Scale"}
+	malformedGVK := schema.GroupVersionKind{Group: "example.com", Version: "v1", Kind: "Broken"}
+	malformed := scaleSubresource("deployments/scale/extra")
+	malformed.Subresource.Group = malformedGVK.Group
+	malformed.Subresource.Kind = malformedGVK.Kind
+
+	rf := &ResourceFetcher{Client: dClient, Namespace: "default"}
+	info := &resourceTypeInfo{
+		gvkMap: map[schema.GroupVersionKind]bool{},
+		subresourceMap: map[schema.GroupVersionKind]v1alpha1.Subresource{
+			scaleGVK:     scaleSubresource("deployments/scale"),
+			malformedGVK: malformed,
+		},
+	}
+
+	result, err := rf.listResources(info)
+	if err != nil {
+		t.Fatalf("listResources() error = %v", err)
+	}
+	if len(result) != 1 {
+		t.Fatalf("expected exactly the valid Scale subresource, got %d resources: %v", len(result), result)
+	}
+	scale, found := result["Scale::default::nginx"]
+	if !found {
+		t.Fatalf("expected Scale::default::nginx in result, got keys %v", result)
+	}
+	if scale.GroupVersionKind() != scaleGVK {
+		t.Errorf("expected GVK %v, got %v", scaleGVK, scale.GroupVersionKind())
+	}
+	if replicas, _, _ := unstructured.NestedInt64(scale.Object, "spec", "replicas"); replicas != 3 {
+		t.Errorf("expected spec.replicas 3, got %d", replicas)
+	}
+	for _, sub := range requestedSubresources {
+		if sub != "scale" {
+			t.Errorf("unexpected subresource requested from the cluster: %q", sub)
+		}
+	}
+}
+
+// TestLoadResourcesConcurrently_InvalidSubresourceName checks that the
+// concurrent fetch path (Concurrency > 1) skips a malformed subresource name
+// instead of handing it to the loader, and still returns the regular resources.
+func TestLoadResourcesConcurrently_InvalidSubresourceName(t *testing.T) {
+	scaleGVK := schema.GroupVersionKind{Group: "autoscaling", Version: "v1", Kind: "Scale"}
+	tests := []struct {
+		name               string
+		subresourceName    string
+		wantScaleRequested bool
+	}{
+		{name: "valid", subresourceName: "deployments/scale", wantScaleRequested: true},
+		{name: "no separator", subresourceName: "scale"},
+		{name: "empty", subresourceName: ""},
+		{name: "missing subresource", subresourceName: "deployments/"},
+		{name: "missing parent", subresourceName: "/scale"},
+		{name: "extra separator", subresourceName: "deployments/scale/extra"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// wrap the real loader to record which resource types reach it
+			var requested []schema.GroupVersionKind
+			original := loadResourcesConcurrent
+			t.Cleanup(func() { loadResourcesConcurrent = original })
+			loadResourcesConcurrent = func(policies []engineapi.GenericPolicy, client dclient.Interface, opts loader.ResourceOptions, showPerformance bool) ([]*unstructured.Unstructured, error) {
+				requested = append(requested, opts.ResourceTypes...)
+				return original(policies, client, opts, showPerformance)
+			}
+
+			rf := &ResourceFetcher{
+				Client:    newSubresourceTestClient(t),
+				Namespace: "default",
+				ResourceOptions: loader.ResourceOptions{
+					Namespace:   "default",
+					Concurrency: 2,
+					BatchSize:   100,
+				},
+			}
+			info := &resourceTypeInfo{
+				gvkMap: map[schema.GroupVersionKind]bool{
+					{Group: "apps", Version: "v1", Kind: "Deployment"}: true,
+				},
+				subresourceMap: map[schema.GroupVersionKind]v1alpha1.Subresource{
+					scaleGVK: scaleSubresource(tt.subresourceName),
+				},
+			}
+
+			result, err := rf.loadResourcesConcurrently(info)
+			if err != nil {
+				t.Fatalf("loadResourcesConcurrently() error = %v", err)
+			}
+			scaleRequested := false
+			for _, gvk := range requested {
+				if gvk == scaleGVK {
+					scaleRequested = true
+				}
+			}
+			if scaleRequested != tt.wantScaleRequested {
+				t.Errorf("Scale requested from loader = %v, want %v (requested %v)", scaleRequested, tt.wantScaleRequested, requested)
+			}
+			if len(result) != 1 {
+				t.Fatalf("expected only the Deployment, got %d resources: %v", len(result), result)
+			}
+			for _, r := range result {
+				if r.GetKind() != "Deployment" || r.GetName() != "nginx" {
+					t.Errorf("unexpected resource %s %s/%s", r.GetKind(), r.GetNamespace(), r.GetName())
+				}
+			}
+		})
+	}
+}
+
+// TestLoadResourcesConcurrently_SubresourceOnly checks that a policy matching
+// only a subresource (empty gvkMap) does not call the loader with an empty
+// resource type list, which it rejects with "at least one resource type must
+// be specified", and still loads the subresource.
+func TestLoadResourcesConcurrently_SubresourceOnly(t *testing.T) {
+	scaleGVK := schema.GroupVersionKind{Group: "autoscaling", Version: "v1", Kind: "Scale"}
+	var calls [][]schema.GroupVersionKind
+	original := loadResourcesConcurrent
+	t.Cleanup(func() { loadResourcesConcurrent = original })
+	loadResourcesConcurrent = func(_ []engineapi.GenericPolicy, _ dclient.Interface, opts loader.ResourceOptions, _ bool) ([]*unstructured.Unstructured, error) {
+		calls = append(calls, opts.ResourceTypes)
+		if len(opts.ResourceTypes) == 0 {
+			return nil, errors.New("at least one resource type must be specified")
+		}
+		scale := &unstructured.Unstructured{}
+		scale.SetGroupVersionKind(scaleGVK)
+		scale.SetNamespace("default")
+		scale.SetName("nginx")
+		return []*unstructured.Unstructured{scale}, nil
+	}
+
+	rf := &ResourceFetcher{
+		Client:    newSubresourceTestClient(t),
+		Namespace: "default",
+		ResourceOptions: loader.ResourceOptions{
+			Namespace:   "default",
+			Concurrency: 2,
+			BatchSize:   100,
+		},
+	}
+	info := &resourceTypeInfo{
+		gvkMap: map[schema.GroupVersionKind]bool{},
+		subresourceMap: map[schema.GroupVersionKind]v1alpha1.Subresource{
+			scaleGVK: scaleSubresource("deployments/scale"),
+		},
+	}
+
+	result, err := rf.loadResourcesConcurrently(info)
+	if err != nil {
+		t.Fatalf("loadResourcesConcurrently() error = %v", err)
+	}
+	if len(calls) != 1 || len(calls[0]) != 1 || calls[0][0] != scaleGVK {
+		t.Fatalf("expected a single loader call for %v, got %v", scaleGVK, calls)
+	}
+	if len(result) != 1 {
+		t.Fatalf("expected only the Scale subresource, got %d resources: %v", len(result), result)
+	}
+	for _, r := range result {
+		if r.GroupVersionKind() != scaleGVK || r.GetNamespace() != "default" || r.GetName() != "nginx" {
+			t.Errorf("unexpected resource %v %s/%s", r.GroupVersionKind(), r.GetNamespace(), r.GetName())
+		}
 	}
 }
