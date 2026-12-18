@@ -7,6 +7,7 @@ import (
 	kyvernov2beta1 "github.com/kyverno/kyverno/api/kyverno/v2beta1"
 	"github.com/kyverno/kyverno/pkg/cel/compiler"
 	"github.com/kyverno/kyverno/pkg/deprecations"
+	"github.com/kyverno/kyverno/pkg/engine/jmespath"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 )
 
@@ -22,7 +23,13 @@ func Validate(ctx context.Context, logger logr.Logger, gctx *kyvernov2beta1.Glob
 	var jmesPathFields []string
 	for i, p := range gctx.Spec.Projections {
 		if p.JMESPath != "" {
-			jmesPathFields = append(jmesPathFields, path.Index(i).Child("jmesPath").String())
+			fieldPath := path.Index(i).Child("jmesPath").String()
+			jmesPathFields = append(jmesPathFields, fieldPath)
+			for _, fn := range jmespath.UsedFunctionNames(p.JMESPath) {
+				if replacement, ok := jmespath.DeprecatedFunctionReplacement(fn); ok {
+					warnings = append(warnings, deprecations.BuildJMESPathFunctionWarning(fieldPath, fn, replacement).Message)
+				}
+			}
 		}
 		if p.Expression == "" {
 			continue
