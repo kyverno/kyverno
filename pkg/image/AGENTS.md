@@ -1,11 +1,18 @@
 # AGENTS.md — pkg/image
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:8a7a166a5e905a4d838994043d9196277cfa14ed718383d8e3af9d95dd935a30 -->
+
 Image signature/attestation verification (cosign + notary). `pkg/cosign` and `pkg/notary` **no longer exist** — if
 you find a reference to them (in old docs, comments, or CODEOWNERS), it's stale; the real path is
 `pkg/image/verifiers/ivpol/{cosign,notary}`. The legacy `ClusterPolicy` (`cpol`) verifier under
-`pkg/image/verifiers/cpol` was deleted in #17710 PR 4 along with the rest of the legacy engine; `ivpol` (CEL
-`ImageValidatingPolicy`) is the only verifier left. No package doc comments exist in this tree except
-`pkg/sigstoretuf` (see below).
+`pkg/image/verifiers/cpol` was deleted in #17710 PR 4 along with the rest of the legacy engine.
+`ImageValidatingPolicy` and `ValidatingPolicy` both use the remaining Cosign and Notary verifiers under
+`pkg/image/verifiers/ivpol/`. `ValidatingPolicy` calls them through standalone mode in `pkg/cel/libs/imageverify`.
+No package doc comments exist in this tree except `pkg/sigstoretuf` (see below).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## `pkg/sigstoretuf` is a hand-rolled mutex working around a real upstream data race
 
@@ -76,9 +83,17 @@ its counters up front. Ristretto can drop a queued write, so `Set` and `SetNegat
 actually retained.
 
 <!-- /coderabbit-ai-generated:v1 -->
-The CLI
-(`kubectl-kyverno apply`/`test`) and one IVPOL dry-run path explicitly use a disabled (no-op) cache — don't assume
-CLI-observed caching behavior matches the admission-controller's long-lived cache.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:c7d956d6fbda85ad3cc0bf66345440d6ae7ce0bb1b62be41782f74ce877e9bee -->
+
+The admission controller shares its verification cache between `ImageValidatingPolicy` and `ValidatingPolicy`.
+The CLI (`kubectl-kyverno apply`/`test`) and one IVPOL dry-run path use a disabled cache for IVPOL. The CLI
+compiles VPOL without a verification cache. Background report scans also compile VPOL without a verification
+cache: `GetValidatingPolicyProvider` passes the Secret lister and a `nil` cache to `WithImageVerification`.
+The reports controller still caches compiled policy providers separately.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Recent test worth reading before touching cert-chain validation
 
