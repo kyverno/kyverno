@@ -31,15 +31,22 @@ import (
 	"github.com/kyverno/sdk/extensions/cel/utils"
 	"github.com/kyverno/sdk/extensions/imagedataloader"
 	"github.com/kyverno/sdk/extensions/regcreds"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	corev1listers "k8s.io/client-go/listers/core/v1"
 )
 
 type IvFuncs struct {
 	types.Adapter
 
-	logger          logr.Logger
-	imgCtx          imagedataloader.ImageContext
-	policy          v1beta1.ImageValidatingPolicyLike
+	logger logr.Logger
+	imgCtx imagedataloader.ImageContext
+	policy v1beta1.ImageValidatingPolicyLike
+	// namespace scopes the secrets that inline attestors reference when there
+	// is no policy, see NewStandaloneFuncs
+	namespace string
+	// inline is set when there is no ImageValidatingPolicy: the attestation
+	// argument is the attestation type itself rather than a spec.attestations name
+	inline          bool
 	creds           *v1beta1.Credentials
 	imgRules        []compiler.MatchImageReference
 	attestationList map[string]v1beta1.Attestation
@@ -90,6 +97,11 @@ type IvFuncs struct {
 	// tracer records each verification call and the path it took for a decision
 	// trace. It is nil unless the policy was compiled for tracing.
 	tracer *verificationTracer
+
+	// inlineAttestations records, per image and attestation type, the attestation
+	// verifyAttestationSignatures resolved in inline mode, so a later extractPayload
+	// in the same request reads the same kind (in-toto or referrer)
+	inlineAttestations map[string]v1beta1.Attestation
 }
 
 // cosignImageVerifier exists only so tests can swap in a fake verifier;
@@ -127,6 +139,7 @@ func NewRuntimeForPolicy(ctx context.Context, f *IvFuncs, imgCtx imagedataloader
 	newFuncs.verifiedAttestors = map[string][]v1beta1.Attestor{}
 	newFuncs.platformImagePayload = map[string]bool{}
 	newFuncs.attestationVerified = map[string]bool{}
+	newFuncs.inlineAttestations = map[string]v1beta1.Attestation{}
 	newFuncs.diagnostics = &verificationDiagnostics{}
 	newFuncs.tracer = nil
 	// Clone before use so we don't mutate the original ivfuncs by adding to it keychains
@@ -229,6 +242,103 @@ func (f *IvFuncs) pinnedImage(ctx context.Context, image string) (*imagedataload
 	return f.getImage(ctx, img.ResolvedImage)
 }
 
+// NewStandaloneFuncs builds the image verification functions for policies other
+// than ImageValidatingPolicy, such as ValidatingPolicy. They accept any OCI
+// reference, and the attestation argument is the attestation type: the in-toto
+// predicate type for Cosign attestors, or the referrer artifact type for Notary
+// attestors. A non-empty namespace confines secret lookups to that namespace.
+func NewStandaloneFuncs(
+	logger logr.Logger,
+	namespace string,
+	lister corev1listers.SecretLister,
+	adapter types.Adapter,
+) *IvFuncs {
+	lister = kubeutils.ScopeSecretLister(lister, namespace)
+	cfg := registryconfig.Global()
+	return &IvFuncs{
+		Adapter:        adapter,
+		logger:         logger,
+		namespace:      namespace,
+		inline:         true,
+		nameOpts:       cfg.NameOptions(),
+		keychains:      cfg.Keychains(),
+		lister:         lister,
+		transport:      cfg.Transport(),
+		cosignVerifier: cosign.NewVerifier(lister, logger),
+		notaryVerifier: notary.NewVerifier(logger),
+	}
+}
+
+func (f *IvFuncs) scopeAttestors(attestors []v1beta1.Attestor) ([]v1beta1.Attestor, error) {
+	var errs field.ErrorList
+	if f.policy != nil {
+		attestors, errs = imagecredentials.ScopeAttestors(f.policy, attestors)
+	} else {
+		attestors, errs = imagecredentials.ScopeAttestorsToNamespace(f.namespace, attestors)
+	}
+	if len(errs) != 0 {
+		return nil, errs.ToAggregate()
+	}
+	return attestors, nil
+}
+
+func (f *IvFuncs) policyName() string {
+	if f.policy == nil {
+		return ""
+	}
+	return f.policy.GetName()
+}
+
+// resolveAttestation returns the attestation that the attestation argument
+// names. In inline mode the argument is the type: Notary attestors verify OCI
+// referrers of that artifact type, Cosign attestors in-toto attestations of that
+// predicate type, so one call can't mix the two.
+func (f *IvFuncs) resolveAttestation(image, attestation string, attestors []v1beta1.Attestor) (v1beta1.Attestation, error) {
+	if !f.inline {
+		attest, ok := f.attestationList[attestation]
+		if !ok {
+			return v1beta1.Attestation{}, fmt.Errorf("attestation not found in policy: %s", attestation)
+		}
+		return attest, nil
+	}
+	var cosignCount, notaryCount int
+	for _, attestor := range attestors {
+		if attestor.IsNotary() {
+			notaryCount++
+		} else if attestor.IsCosign() {
+			cosignCount++
+		}
+	}
+	if cosignCount > 0 && notaryCount > 0 {
+		return v1beta1.Attestation{}, errors.New("verifyAttestationSignatures can't mix cosign and notary attestors in one call")
+	}
+	attest := v1beta1.Attestation{Name: attestation, InToto: &v1beta1.InToto{Type: attestation}}
+	if notaryCount > 0 {
+		attest = v1beta1.Attestation{Name: attestation, Referrer: &v1beta1.Referrer{Type: attestation}}
+	}
+	if f.inlineAttestations != nil {
+		f.inlineAttestations[pendingKey(image, attestation)] = attest
+	}
+	return attest, nil
+}
+
+// payloadAttestation returns the attestation extractPayload reads. In inline
+// mode it's the one verifyAttestationSignatures resolved for the image earlier in
+// the request, and an in-toto attestation otherwise.
+func (f *IvFuncs) payloadAttestation(image, attestation string) (v1beta1.Attestation, error) {
+	if !f.inline {
+		attest, ok := f.attestationList[attestation]
+		if !ok {
+			return v1beta1.Attestation{}, fmt.Errorf("attestation not found in policy: %s", attestation)
+		}
+		return attest, nil
+	}
+	if attest, ok := f.inlineAttestations[pendingKey(image, attestation)]; ok {
+		return attest, nil
+	}
+	return v1beta1.Attestation{Name: attestation, InToto: &v1beta1.InToto{Type: attestation}}, nil
+}
+
 // pendingKey builds the request-scoped lookup key used by the
 // pendingIntotoRestores map.
 func pendingKey(image, attestation string) string {
@@ -265,13 +375,13 @@ func (f *IvFuncs) verifyImageSignatureCall(imageVal ref.Val, attestorsVal ref.Va
 	if err != nil {
 		return types.WrapErr(err)
 	}
-	attestors, err := utils.ConvertToNative[[]v1beta1.Attestor](attestorsVal)
+	attestors, err := convertAttestors(attestorsVal)
 	if err != nil {
 		return types.WrapErr(err)
 	}
-	attestors, scopeErrs := imagecredentials.ScopeAttestors(f.policy, attestors)
-	if len(scopeErrs) != 0 {
-		return types.WrapErr(scopeErrs.ToAggregate())
+	attestors, err = f.scopeAttestors(attestors)
+	if err != nil {
+		return types.WrapErr(err)
 	}
 	if match, err := matching.MatchImage(ctx, image, f.imgRules...); err != nil {
 		return types.WrapErr(err)
@@ -306,7 +416,7 @@ func (f *IvFuncs) verifySignatures(ctx context.Context, image string, attestors 
 		if found, _, err := f.ivCache.Get(cacheKey, attestors, nil); err != nil {
 			f.logger.Error(err, "error occurred during image verify cache get", "image", image)
 		} else if found {
-			f.logger.V(4).Info("image signature verification cache hit", "image", image, "policy", f.policy.GetName())
+			f.logger.V(4).Info("image signature verification cache hit", "image", image, "policy", f.policyName())
 			f.traceStep(trace.VerificationStep{Path: trace.VerifyPathCache, Image: image, Result: trace.StepPass, Detail: "verified recently"})
 			if mode.record {
 				f.record(image, cacheKey, true)
@@ -400,13 +510,13 @@ func (f *IvFuncs) verifyAttestationCall(imageVal, attestationVal, attestorsVal r
 	if err != nil {
 		return types.WrapErr(err)
 	}
-	attestors, err := utils.ConvertToNative[[]v1beta1.Attestor](attestorsVal)
+	attestors, err := convertAttestors(attestorsVal)
 	if err != nil {
 		return types.WrapErr(err)
 	}
-	attestors, scopeErrs := imagecredentials.ScopeAttestors(f.policy, attestors)
-	if len(scopeErrs) != 0 {
-		return types.WrapErr(scopeErrs.ToAggregate())
+	attestors, err = f.scopeAttestors(attestors)
+	if err != nil {
+		return types.WrapErr(err)
 	}
 	if match, err := matching.MatchImage(ctx, image, f.imgRules...); err != nil {
 		return types.WrapErr(err)
@@ -442,9 +552,9 @@ func (f *IvFuncs) verifyAttestationCall(imageVal, attestationVal, attestorsVal r
 // verifyAttestations returns how many of attestors verify attestation on image.
 func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation string, attestors []v1beta1.Attestor, mode verifyMode) (int, error) {
 	f.logger.V(4).Info("verifyAttestationSignatures called", "image", image, "attestation", attestation, "attestorCount", len(attestors))
-	attest, ok := f.attestationList[attestation]
-	if !ok {
-		return 0, fmt.Errorf("attestation not found in policy: %s", attestation)
+	attest, err := f.resolveAttestation(image, attestation, attestors)
+	if err != nil {
+		return 0, err
 	}
 	key := pendingKey(image, attestation)
 	cacheKey, img, err := f.cacheRef(ctx, image)
@@ -475,7 +585,7 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 				} else if len(payloads) > 0 {
 					f.pendingIntotoRestores[key] = payloads
 				}
-				f.logger.V(4).Info("image attestation verification cache hit", "image", image, "policy", f.policy.GetName())
+				f.logger.V(4).Info("image attestation verification cache hit", "image", image, "policy", f.policyName())
 				f.traceStep(trace.VerificationStep{Path: trace.VerifyPathCache, Image: image, Result: trace.StepPass, Detail: "verified recently"})
 				if mode.record {
 					f.record(image, cacheKey, true)
@@ -697,9 +807,9 @@ func (f *IvFuncs) payloadCall(imageVal, attestationVal ref.Val, arch string) ref
 
 // payload returns the payload of attestation verified on image in this request.
 func (f *IvFuncs) payload(ctx context.Context, image, attestation string) (any, error) {
-	attest, ok := f.attestationList[attestation]
-	if !ok {
-		return nil, fmt.Errorf("attestation not found in policy: %s", attestation)
+	attest, err := f.payloadAttestation(image, attestation)
+	if err != nil {
+		return nil, err
 	}
 	img, err := f.pinnedImage(ctx, image)
 	if err != nil {
@@ -892,7 +1002,7 @@ func (f *IvFuncs) cachedFailure(cacheKey, image string, attestors []v1beta1.Atte
 	if !found {
 		return false, 0
 	}
-	f.logger.V(4).Info("image verification negative cache hit", "image", image, "attestation", attestation, "policy", f.policy.GetName())
+	f.logger.V(4).Info("image verification negative cache hit", "image", image, "attestation", attestation, "policy", f.policyName())
 	reasons := make([]string, 0, len(diags))
 	for _, d := range diags {
 		f.diagnostics.record(image, d.Attestor, attestation, errors.New(d.Err))
