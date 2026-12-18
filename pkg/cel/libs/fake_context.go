@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	k8slabels "k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -18,6 +19,7 @@ type FakeContextProvider struct {
 	images             map[string]map[string]any
 	globalReferences   map[string]any
 	httpMocks          map[string]interface{}
+	restMapper         meta.RESTMapper
 	generatedResources []*unstructured.Unstructured
 	policyName         string
 	policyNamespace    string
@@ -108,8 +110,26 @@ func (cp *FakeContextProvider) GetImageData(image string, _ []remote.Option) (ma
 	return cp.images[image], nil
 }
 
+// SetRESTMapper supplies the mapper used to resolve resource.ToGVR calls. Offline
+// callers (the CLI) build one from the bundled API resources, so ToGVR works the same
+// way it does against a live cluster.
+func (cp *FakeContextProvider) SetRESTMapper(restMapper meta.RESTMapper) {
+	cp.restMapper = restMapper
+}
+
 func (cp *FakeContextProvider) ToGVR(apiVersion, kind string) (*schema.GroupVersionResource, error) {
-	panic("not implemented")
+	if cp.restMapper == nil {
+		return nil, fmt.Errorf("resource.ToGVR is not supported in this offline context: no RESTMapper is configured")
+	}
+	groupVersion, err := schema.ParseGroupVersion(apiVersion)
+	if err != nil {
+		return nil, err
+	}
+	r, err := cp.restMapper.RESTMapping(schema.GroupKind{Group: groupVersion.Group, Kind: kind}, groupVersion.Version)
+	if err != nil {
+		return nil, err
+	}
+	return &r.Resource, nil
 }
 
 func (cp *FakeContextProvider) ListResources(apiVersion, resource, namespace string, labels map[string]string) (*unstructured.UnstructuredList, error) {
