@@ -149,6 +149,81 @@ Pin keyless identities to the workflows you trust. A `subjectRegExp` of `.*`
 accepts a signature from any GitHub Actions workflow, including one in a
 repository that anyone can create.
 
+### Pass a reference without a scheme
+
+The functions take an image reference such as `registry.example/model:v1`, not a
+URI. They reject a reference that contains `://` with an error such as
+`image reference "oci://registry.example/model:v1" must not contain a scheme`.
+Without this check, the parser reads the scheme as the registry host.
+
+KServe `storageUri` values use the `oci://`, `oci+native://`, and `oci+fetch://`
+schemes, so remove whichever scheme is present instead of a fixed-length prefix:
+
+```yaml
+spec:
+  variables:
+  - name: uri
+    expression: object.spec.predictor.model.storageUri
+  - name: isOCI
+    expression: variables.uri.matches("^oci(\\+[a-z]+)?://")
+  - name: ref
+    expression: variables.uri.substring(variables.uri.indexOf("://") + 3)
+```
+
+### Verify a digest, not a tag
+
+A ValidatingPolicy doesn't change the resource, so a tag in the reference stays
+in place. The consumer resolves the tag again when it pulls, and a background
+scan resolves it again later, so both can read a different artifact than the one
+admission verified. To close that gap, either require a digest:
+
+```yaml
+  validations:
+  - expression: "!variables.isOCI || variables.ref.contains('@sha256:')"
+    message: OCI model references must be pinned to a digest
+```
+
+Or pair the ValidatingPolicy with a MutatingPolicy that replaces the tag with
+its digest. The ValidatingPolicy then verifies the digest the mutation wrote:
+
+```yaml
+apiVersion: policies.kyverno.io/v1
+kind: MutatingPolicy
+metadata:
+  name: pin-model-digest
+spec:
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["serving.kserve.io"]
+      apiVersions: ["v1beta1"]
+      resources: ["inferenceservices"]
+      operations: ["CREATE", "UPDATE"]
+  matchConditions:
+  - name: tagged-oci-model
+    expression: >-
+      object.spec.predictor.model.storageUri.matches("^oci(\\+[a-z]+)?://") &&
+      !object.spec.predictor.model.storageUri.contains("@")
+  variables:
+  - name: uri
+    expression: object.spec.predictor.model.storageUri
+  - name: scheme
+    expression: variables.uri.substring(0, variables.uri.indexOf("://") + 3)
+  - name: ref
+    expression: variables.uri.substring(variables.uri.indexOf("://") + 3)
+  mutations:
+  - patchType: JSONPatch
+    jsonPatch:
+      expression: >-
+        [JSONPatch{
+          op: "replace",
+          path: "/spec/predictor/model/storageUri",
+          value: variables.scheme + image.getMetadata(variables.ref).resolvedImage
+        }]
+```
+
+Mutating webhooks run before validating webhooks, so the ValidatingPolicy reads
+the pinned reference.
+
 ## Inline attestor conversion
 
 Inline attestors use the same JSON field names as the IVPOL `attestors` field,
@@ -158,6 +233,25 @@ fields such as `KMS` or `CTLog`. `convertAttestors` in
 `pkg/cel/libs/imageverify/attestors.go` decodes the JSON form of a map list
 instead, and rejects unknown keys. Native attestor values from IVPOL convert
 directly.
+
+Because a ValidatingPolicy computes its attestors in CEL, a field can be empty
+for some requests. For signatures in the legacy Cosign format, Cosign reads an
+empty issuer, subject, identity list, or key as no constraint. To keep a policy
+that looks strict from accepting any signer, `validateInlineAttestors` in
+`pkg/cel/libs/imageverify/attestors_validate.go` rejects an inline attestor
+unless it meets these rules:
+
+- It sets exactly one of `cosign` or `notary`.
+- A `cosign` attestor sets exactly one of `key`, `keyless`, or `certificate`.
+- A `key` sets `data` or `kms`.
+- A `keyless` attestor sets one or more identities, and each identity sets
+  `issuer` or `issuerRegExp`, and `subject` or `subjectRegExp`. To accept every
+  subject, set `subjectRegExp: ".*"` explicitly.
+- A `certificate` sets `cert.value`, and a `notary` attestor sets `certs.value`.
+- No attestor sets an `expression` field. Only ImageValidatingPolicy evaluates
+  those fields, so compute the value in CEL instead.
+
+IVPOL attestors aren't affected.
 
 ## Not yet supported
 

@@ -1,0 +1,87 @@
+package imageverify
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+)
+
+// validateInlineAttestors rejects inline attestors that would verify less than
+// they appear to. A ValidatingPolicy computes its attestors in CEL, so a field
+// can be empty for some requests, and Cosign reads an empty issuer, subject,
+// identity list, or key as no constraint for signatures in the legacy format.
+// Expression fields are rejected because only ImageValidatingPolicy evaluates
+// them: in CEL, compute the value instead.
+func validateInlineAttestors(attestors []v1beta1.Attestor) error {
+	var errs []error
+	for i, attestor := range attestors {
+		if err := validateInlineAttestor(attestor); err != nil {
+			errs = append(errs, fmt.Errorf("attestors[%d]: %w", i, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func validateInlineAttestor(attestor v1beta1.Attestor) error {
+	switch {
+	case attestor.Cosign != nil && attestor.Notary != nil:
+		return errors.New("set either cosign or notary, not both")
+	case attestor.Cosign != nil:
+		return validateInlineCosign(attestor.Cosign)
+	case attestor.Notary != nil:
+		return requireValue("notary.certs", attestor.Notary.Certs)
+	default:
+		return errors.New("set cosign or notary")
+	}
+}
+
+func validateInlineCosign(cosign *v1beta1.Cosign) error {
+	set := 0
+	for _, ok := range []bool{cosign.Key != nil, cosign.Keyless != nil, cosign.Certificate != nil} {
+		if ok {
+			set++
+		}
+	}
+	if set != 1 {
+		return errors.New("cosign must set exactly one of key, keyless, or certificate")
+	}
+	switch {
+	case cosign.Key != nil:
+		if cosign.Key.Expression != "" {
+			return errors.New("cosign.key.expression is not supported in inline attestors: compute the key in CEL and set data")
+		}
+		if strings.TrimSpace(cosign.Key.Data) == "" && strings.TrimSpace(cosign.Key.KMS) == "" {
+			return errors.New("cosign.key must set data or kms")
+		}
+	case cosign.Keyless != nil:
+		if len(cosign.Keyless.Identities) == 0 {
+			return errors.New("cosign.keyless must set one or more identities")
+		}
+		for j, id := range cosign.Keyless.Identities {
+			if id.SubjectExpression != "" {
+				return fmt.Errorf("cosign.keyless.identities[%d].subjectExpression is not supported in inline attestors: compute the subject in CEL", j)
+			}
+			if id.Issuer == "" && id.IssuerRegExp == "" {
+				return fmt.Errorf("cosign.keyless.identities[%d] must set issuer or issuerRegExp", j)
+			}
+			if id.Subject == "" && id.SubjectRegExp == "" {
+				return fmt.Errorf("cosign.keyless.identities[%d] must set subject or subjectRegExp", j)
+			}
+		}
+	case cosign.Certificate != nil:
+		return requireValue("cosign.certificate.cert", cosign.Certificate.Certificate)
+	}
+	return nil
+}
+
+func requireValue(field string, value *v1beta1.StringOrExpression) error {
+	if value != nil && value.Expression != "" {
+		return fmt.Errorf("%s.expression is not supported in inline attestors: compute the value in CEL", field)
+	}
+	if value == nil || strings.TrimSpace(value.Value) == "" {
+		return fmt.Errorf("%s.value must be set", field)
+	}
+	return nil
+}

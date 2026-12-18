@@ -269,6 +269,20 @@ func NewStandaloneFuncs(
 	}
 }
 
+// imageReference converts a CEL image argument to an image reference. A
+// reference with a scheme, such as oci://registry.example/model:v1, would parse
+// with the scheme as the registry host, so it is rejected with a clear error.
+func imageReference(val ref.Val) (string, error) {
+	image, err := utils.ConvertToNative[string](val)
+	if err != nil {
+		return "", err
+	}
+	if i := strings.Index(image, "://"); i >= 0 {
+		return "", fmt.Errorf("image reference %q must not contain a scheme: remove %q before the call", image, image[:i+3])
+	}
+	return image, nil
+}
+
 func (f *IvFuncs) scopeAttestors(attestors []v1beta1.Attestor) ([]v1beta1.Attestor, error) {
 	var errs field.ErrorList
 	if f.policy != nil {
@@ -278,6 +292,11 @@ func (f *IvFuncs) scopeAttestors(attestors []v1beta1.Attestor) ([]v1beta1.Attest
 	}
 	if len(errs) != 0 {
 		return nil, errs.ToAggregate()
+	}
+	if f.inline {
+		if err := validateInlineAttestors(attestors); err != nil {
+			return nil, err
+		}
 	}
 	return attestors, nil
 }
@@ -371,7 +390,7 @@ func (f *IvFuncs) verify_image_signature_string_stringarray_string(image ref.Val
 
 func (f *IvFuncs) verifyImageSignatureCall(imageVal ref.Val, attestorsVal ref.Val, arch string) ref.Val {
 	ctx := f.requestContext()
-	image, err := utils.ConvertToNative[string](imageVal)
+	image, err := imageReference(imageVal)
 	if err != nil {
 		return types.WrapErr(err)
 	}
@@ -502,7 +521,7 @@ func (f *IvFuncs) verify_image_attestations_string_string_stringarray_string(arg
 
 func (f *IvFuncs) verifyAttestationCall(imageVal, attestationVal, attestorsVal ref.Val, arch string) ref.Val {
 	ctx := f.requestContext()
-	image, err := utils.ConvertToNative[string](imageVal)
+	image, err := imageReference(imageVal)
 	if err != nil {
 		return types.WrapErr(err)
 	}
@@ -777,7 +796,7 @@ func (f *IvFuncs) payload_string_string_string(image ref.Val, attestation ref.Va
 
 func (f *IvFuncs) payloadCall(imageVal, attestationVal ref.Val, arch string) ref.Val {
 	ctx := f.requestContext()
-	image, err := utils.ConvertToNative[string](imageVal)
+	image, err := imageReference(imageVal)
 	if err != nil {
 		return types.WrapErr(err)
 	}
@@ -845,7 +864,7 @@ func (f *IvFuncs) payload(ctx context.Context, image, attestation string) (any, 
 
 func (f *IvFuncs) get_image_data_string(image ref.Val) ref.Val {
 	ctx := f.requestContext()
-	if image, err := utils.ConvertToNative[string](image); err != nil {
+	if image, err := imageReference(image); err != nil {
 		return types.WrapErr(err)
 	} else {
 		img, err := f.getImage(ctx, image)
