@@ -17,6 +17,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/cel/libs"
 	"github.com/kyverno/kyverno/pkg/client/clientset/versioned"
 	kyvernoinformer "github.com/kyverno/kyverno/pkg/client/informers/externalversions"
+	policiesv1beta1informers "github.com/kyverno/kyverno/pkg/client/informers/externalversions/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	metaclient "github.com/kyverno/kyverno/pkg/clients/metadata"
 	"github.com/kyverno/kyverno/pkg/config"
@@ -71,6 +72,13 @@ func sanityChecks(apiserverClient apiserver.Interface, openreportsEnabled bool) 
 func installAutogenResolvers(mapper meta.RESTMapper) {
 	autogen.BareNameResolver = autogen.RESTMapperBareNameResolver(mapper)
 	autogen.KindResolver = autogen.RESTMapperKindResolver(mapper)
+}
+
+func backgroundExceptions(policies policiesv1beta1informers.Interface, enabled bool, namespace string) (policiesv1beta1informers.PolicyExceptionInformer, string) {
+	if !enabled || namespace == "" {
+		return nil, ""
+	}
+	return policies.PolicyExceptions(), namespace
 }
 
 func createReportControllers(
@@ -182,6 +190,7 @@ func createReportControllers(
 		if backgroundScan {
 			restMapper := restmapper.NewDeferredDiscoveryRESTMapper(memory.NewMemCacheClient(client.GetKubeClient().Discovery()))
 
+			exceptions, exceptionNamespace := backgroundExceptions(policiesV1beta1, internal.PolicyExceptionEnabled(), internal.ExceptionNamespace())
 			backgroundScanController := backgroundscancontroller.NewController(
 				client,
 				kyvernoClient,
@@ -192,7 +201,7 @@ func createReportControllers(
 				policiesV1beta1.NamespacedMutatingPolicies(),
 				policiesV1beta1.ImageValidatingPolicies(),
 				policiesV1beta1.NamespacedImageValidatingPolicies(),
-				policiesV1beta1.PolicyExceptions(),
+				exceptions,
 				vapInformer,
 				vapBindingInformer,
 				mapV1Informer,
@@ -207,7 +216,7 @@ func createReportControllers(
 				configuration,
 				eventGenerator,
 				policyReports,
-				internal.ExceptionNamespace(),
+				exceptionNamespace,
 				gcstore,
 				restMapper,
 				typeConverter,

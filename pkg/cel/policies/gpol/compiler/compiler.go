@@ -1,6 +1,7 @@
 package compiler
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 
@@ -56,7 +57,21 @@ func NewCompilerWithTrace(trace bool) Compiler {
 
 type compilerImpl struct{ trace bool }
 
+// The SDK registers its generator as a CEL global. Only an explicit evaluation
+// binding may generate resources; a missing binding is not a successful dry run.
+type unboundGenerator struct{}
+
+func (unboundGenerator) GenerateResources(string, []map[string]any) error {
+	return errors.New("generator is not bound to an evaluation")
+}
+
 func (c *compilerImpl) createBaseGpolEnv(libsctx libs.Context, namespace string) (*cel.Env, *compiler.VariablesProvider, error) {
+	return c.createGpolEnv(libsctx, namespace, generator.Lib(
+		generator.Context{ContextInterface: unboundGenerator{}}, namespace, generator.Latest(),
+	))
+}
+
+func (c *compilerImpl) createGpolEnv(libsctx libs.Context, namespace string, extra ...cel.EnvOption) (*cel.Env, *compiler.VariablesProvider, error) {
 	baseOpts := compiler.EnvOptionsForVersion(
 		gpolCompilerVersion,
 		compiler.VersionedEnvOptions{
@@ -95,11 +110,6 @@ func (c *compilerImpl) createBaseGpolEnv(libsctx libs.Context, namespace string)
 			EnvOptions: []cel.EnvOption{
 				ext.NativeTypes(reflect.TypeFor[libs.Exception](), ext.ParseStructTags(true)),
 				cel.Variable(compiler.ExceptionsKey, types.NewObjectType("libs.Exception")),
-				generator.Lib(
-					generator.Context{ContextInterface: libsctx},
-					namespace,
-					generator.Latest(),
-				),
 				globalcontext.Lib(
 					globalcontext.Context{ContextInterface: compiler.ConfineGlobalContext(libsctx, namespace)},
 					globalcontext.Latest(),
@@ -159,6 +169,7 @@ func (c *compilerImpl) createBaseGpolEnv(libsctx libs.Context, namespace string)
 	// the custom types have to be registered after the decl options have been registered, because these are what allow
 	// go struct type resolution
 	finalOpts := append(baseOpts, libEnvOpts...)
+	finalOpts = append(finalOpts, extra...)
 	// compiler.NewEnv, not cel.NewEnv: registers CostLib last (see pkg/cel/compiler/env.go).
 	extendedBase, err := compiler.NewEnv(finalOpts...)
 	if err != nil {
@@ -169,7 +180,8 @@ func (c *compilerImpl) createBaseGpolEnv(libsctx libs.Context, namespace string)
 
 func (c *compilerImpl) Compile(policy policiesv1beta1.GeneratingPolicyLike, exceptions []*policiesv1beta1.PolicyException) (*Policy, field.ErrorList) {
 	var allErrs field.ErrorList
-	env, variablesProvider, err := c.createBaseGpolEnv(libs.GetLibsCtx(), policy.GetNamespace())
+	libsctx := libs.GetLibsCtx()
+	env, variablesProvider, err := c.createBaseGpolEnv(libsctx, policy.GetNamespace())
 	if err != nil {
 		return nil, append(allErrs, field.InternalError(nil, fmt.Errorf(compileError, err)))
 	}
@@ -179,12 +191,20 @@ func (c *compilerImpl) Compile(policy policiesv1beta1.GeneratingPolicyLike, exce
 	allErrs = append(allErrs, field.InternalError(nil, fmt.Errorf(compileError, "failed to compile policy")))
 
 	spec := policy.GetSpec()
+	// Policy and exception predicates decide applicability only; they must not generate resources.
+	matchEnv := env
+	if len(spec.MatchConditions) != 0 || len(exceptions) != 0 {
+		matchEnv, _, err = c.createGpolEnv(libsctx, policy.GetNamespace())
+		if err != nil {
+			return nil, append(allErrs, field.InternalError(nil, fmt.Errorf(compileError, err)))
+		}
+	}
 
 	matchConditions := make([]cel.Program, 0, len(spec.MatchConditions))
 	var tracedMatchConditions []compiler.TracedProgram
 	{
 		path := path.Child("matchConditions")
-		programs, traced, errs := compiler.CompileMatchConditionsWithTrace(path, env, c.trace, spec.MatchConditions...)
+		programs, traced, errs := compiler.CompileMatchConditionsWithTrace(path, matchEnv, c.trace, spec.MatchConditions...)
 		if errs != nil {
 			return nil, append(allErrs, errs...)
 		}
@@ -228,7 +248,7 @@ func (c *compilerImpl) Compile(policy policiesv1beta1.GeneratingPolicyLike, exce
 	// exceptions' match conditions
 	compiledExceptions := make([]compiler.Exception, 0, len(exceptions))
 	for _, polex := range exceptions {
-		polexMatchConditions, errs := compiler.CompileMatchConditions(field.NewPath("spec").Child("matchConditions"), env, polex.Spec.MatchConditions...)
+		polexMatchConditions, errs := compiler.CompileMatchConditions(field.NewPath("spec").Child("matchConditions"), matchEnv, polex.Spec.MatchConditions...)
 		if errs != nil {
 			return nil, append(allErrs, errs...)
 		}
