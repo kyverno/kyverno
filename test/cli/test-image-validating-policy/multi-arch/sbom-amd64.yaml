@@ -1,0 +1,38 @@
+# The SBOM must verify on the index, or on the amd64 platform image. A check with arch
+# covers only that platform, so required is off: it would also need the other platforms.
+apiVersion: policies.kyverno.io/v1beta1
+kind: ImageValidatingPolicy
+metadata:
+  name: multiarch-sbom-amd64
+spec:
+  validationActions: [Deny]
+  validationConfigurations:
+    verifyDigest: false
+    required: false
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: ["pods"]
+        operations: ["CREATE", "UPDATE"]
+  matchImageReferences:
+    - glob: "ghcr.io/kyverno/test-images/multiarch:*"
+  attestations:
+    - name: sbom
+      intoto:
+        type: https://spdx.dev/Document
+  attestors:
+    - name: cosign
+      cosign:
+        key:
+          data: |-
+            -----BEGIN PUBLIC KEY-----
+            MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEPEDZl3iOJwr77T2bS9vgonwzERmG
+            PKd/xnmHKfvkbLquVC6NnH8dgPVq8p0H45H2H9CqzqGv+rn99xAWGLE30A==
+            -----END PUBLIC KEY-----
+  validations:
+    - expression: >-
+        images.containers.map(image,
+          verifyAttestationSignatures(image, attestations.sbom, [attestors.cosign], "amd64")
+        ).all(e, e > 0)
+      message: "Failed to verify the sbom attestation"

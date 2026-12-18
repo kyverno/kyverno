@@ -18,7 +18,11 @@ type LogEntry struct {
 	Variables   []LogExpression `json:"variables,omitempty"`
 	Validations []LogExpression `json:"validations,omitempty"`
 	Mutations   []LogExpression `json:"mutations,omitempty"`
-	Verdict     LogExpression   `json:"verdict"`
+	// Verifications is kept in full, apart from redaction: the cache paths it shows only occur in
+	// the admission controller, so the log is the only place to see them.
+	Verifications        []VerificationTrace `json:"verifications,omitempty"`
+	VerificationsOmitted int                 `json:"verificationsOmitted,omitempty"`
+	Verdict              LogExpression       `json:"verdict"`
 }
 
 // LogExpression is one traced expression of a LogEntry.
@@ -54,6 +58,7 @@ func LogValues(d *Decision) []any {
 	if d == nil {
 		return nil
 	}
+	d = hideAttestorErrors(d)
 	l := logFormat{newRedaction(d)}
 	entry := LogEntry{
 		APIVersion: APIVersion,
@@ -61,6 +66,9 @@ func LogValues(d *Decision) []any {
 		Policy:     policyRef(d),
 		Resource:   resourceRef(d),
 		Scope:      d.Scope,
+
+		Verifications:        l.verifications(d.Verifications),
+		VerificationsOmitted: d.VerificationsOmitted,
 		Verdict: LogExpression{
 			Status:     d.Verdict.Status,
 			Expression: d.Verdict.Source,

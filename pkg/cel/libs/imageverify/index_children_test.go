@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/static"
 	ggcrtypes "github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	"github.com/kyverno/kyverno/pkg/cel/trace"
 	"github.com/kyverno/kyverno/pkg/toggle"
 	"github.com/kyverno/sdk/extensions/imagedataloader"
 	"github.com/stretchr/testify/assert"
@@ -188,8 +190,8 @@ func Test_index_children_attestation_every_platform_verified(t *testing.T) {
 	f := it.runtime(t, true)
 	assert.Equal(t, int64(1), it.verifyAttestations(f))
 
-	assertPlatformPayloadRefused(t, it.extractPayload(f))
-	assert.Equal(t, map[string]any{"signed": true}, it.platformPayload(f, 0))
+	assertNeedsArch(t, it.extractPayload(f))
+	assert.Equal(t, map[string]any{"signed": true}, it.payloadForArch(f, "amd64"))
 }
 
 func Test_index_children_attestation_missing_platform_denies(t *testing.T) {
@@ -331,9 +333,43 @@ func Test_index_children_misdeclared_nested_index(t *testing.T) {
 	pol := &v1beta1.ImageValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "index-children"}, Spec: v1beta1.ImageValidatingPolicySpec{Attestors: it.attestors}}
 	it.base = &IvFuncs{Adapter: types.DefaultTypeAdapter, logger: logr.Discard(), policy: pol, attestationList: attestationMap(pol), notaryVerifier: it.notary}
 
-	f := it.runtime(t, true)
+	r := traced(it.runtime(t, true))
+	f := r.functions
 	assert.Equal(t, int64(0), it.verifySignatures(f), "the nested index's own signature doesn't count as a platform image check")
 	assert.Contains(t, strings.Join(f.diagnostics.entries, "\n"), errNestedIndex.Error())
+
+	// The trace doesn't show the nested index as a passing platform image.
+	calls, _ := r.VerificationTrace()
+	require.Len(t, calls, 1)
+	var found bool
+	for _, step := range calls[0].Steps {
+		if step.Image == innerDigest.String() {
+			found = true
+			assert.NotEqual(t, trace.StepPass, step.Result, "nested index step: %+v", step)
+		}
+	}
+	assert.True(t, found, "the trace lists the nested index entry")
+
+	// A check with an arch that matches the nested index fails the same way.
+	f = it.runtime(t, true)
+	arm64 := f.verify_image_signature_string_stringarray_string(f.NativeToValue(it.image), f.NativeToValue(it.attestors), f.NativeToValue("arm64")).Value()
+	assert.Equal(t, int64(0), arm64, "the nested index's own signature doesn't count for arm64")
+	assert.Contains(t, strings.Join(f.diagnostics.entries, "\n"), errNestedIndex.Error())
+	f = it.runtime(t, true)
+	amd64 := f.verify_image_signature_string_stringarray_string(f.NativeToValue(it.image), f.NativeToValue(it.attestors), f.NativeToValue("amd64")).Value()
+	assert.Equal(t, int64(1), amd64, "the amd64 image is a real platform image")
+
+	// extractPayload with an arch that matches the nested index doesn't verify
+	// and return the nested index's own attestation either.
+	pol.Spec.Attestations = []v1beta1.Attestation{{Name: "sbom", Referrer: &v1beta1.Referrer{Type: sbomType}}}
+	it.base.attestationList = attestationMap(pol)
+	it.attach(t, gcrv1.Descriptor{MediaType: ggcrtypes.OCIImageIndex, Digest: innerDigest, Size: innerSize}, `{"signed":true,"doc":"inner-doc"}`)
+	f = it.runtime(t, true)
+	attested := f.verify_image_attestations_string_string_stringarray_string(f.NativeToValue(it.image), f.NativeToValue("sbom"), f.NativeToValue(it.attestors), f.NativeToValue("arm64")).Value()
+	assert.Equal(t, int64(0), attested, "the nested index's own attestation doesn't count for arm64")
+	payload := f.payload_string_string_string(f.NativeToValue(it.image), f.NativeToValue("sbom"), f.NativeToValue("arm64")).Value()
+	assert.NotContains(t, fmt.Sprint(payload), "inner-doc", "extractPayload doesn't return the nested index's document")
+	assert.Contains(t, fmt.Sprint(payload), "was not verified")
 }
 
 func Test_platformImages_single_image(t *testing.T) {

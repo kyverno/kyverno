@@ -1,6 +1,7 @@
 package imageverify
 
 import (
+	"fmt"
 	"reflect"
 
 	"github.com/google/cel-go/cel"
@@ -60,6 +61,22 @@ func (*lib) CompileOptions() []cel.EnvOption {
 			},
 		},
 		{
+			"verifyImageSignatures",
+			[]*cel.Type{cel.StringType, cel.ListType(cel.DynType), cel.StringType},
+			cel.IntType,
+			func(f *IvFuncs, args []ref.Val) ref.Val {
+				return f.verify_image_signature_string_stringarray_string(args[0], args[1], args[2])
+			},
+		},
+		{
+			"verifyAttestationSignatures",
+			[]*cel.Type{cel.StringType, cel.StringType, cel.ListType(cel.DynType), cel.StringType},
+			cel.IntType,
+			func(f *IvFuncs, args []ref.Val) ref.Val {
+				return f.verify_image_attestations_string_string_stringarray_string(args...)
+			},
+		},
+		{
 			"getImageData",
 			[]*cel.Type{cel.StringType},
 			cel.DynType,
@@ -70,6 +87,14 @@ func (*lib) CompileOptions() []cel.EnvOption {
 			[]*cel.Type{cel.StringType, cel.StringType},
 			cel.DynType,
 			func(f *IvFuncs, args []ref.Val) ref.Val { return f.payload_string_string(args[0], args[1]) },
+		},
+		{
+			"extractPayload",
+			[]*cel.Type{cel.StringType, cel.StringType, cel.StringType},
+			cel.DynType,
+			func(f *IvFuncs, args []ref.Val) ref.Val {
+				return f.payload_string_string_string(args[0], args[1], args[2])
+			},
 		},
 	}
 	options := make([]cel.EnvOption, 0, 2+2*len(functions))
@@ -85,7 +110,7 @@ func (*lib) CompileOptions() []cel.EnvOption {
 			cel.Macros(cel.GlobalMacro(fn.name, len(fn.args), func(e cel.MacroExprFactory, _ ast.Expr, args []ast.Expr) (ast.Expr, *cel.Error) {
 				return e.NewMemberCall(internalName, e.NewIdent(RuntimeKey), args...), nil
 			})),
-			cel.Function(internalName, cel.MemberOverload(internalName+"_runtime", append([]*cel.Type{runtimeType}, fn.args...), fn.result,
+			cel.Function(internalName, cel.MemberOverload(overloadID(internalName, len(fn.args)), append([]*cel.Type{runtimeType}, fn.args...), fn.result,
 				// the actual implementation of those generated function names is.. for example
 				// __kyverno_runtime._verifyAttestationSignatures: convert the first argument to
 				// a Runtime, the perform the call stored in `call`. which is simply calling the
@@ -103,4 +128,20 @@ func (*lib) CompileOptions() []cel.EnvOption {
 		)
 	}
 	return options
+}
+
+// overloadID keeps the IDs of the original overloads and gives each additional
+// arity, such as the optional arch argument, its own.
+func overloadID(internalName string, arity int) string {
+	if _, ok := baseArity[internalName]; ok && baseArity[internalName] != arity {
+		return fmt.Sprintf("%s_%d_runtime", internalName, arity)
+	}
+	return internalName + "_runtime"
+}
+
+var baseArity = map[string]int{
+	"__verifyImageSignatures":       2,
+	"__verifyAttestationSignatures": 3,
+	"__getImageData":                1,
+	"__extractPayload":              2,
 }
