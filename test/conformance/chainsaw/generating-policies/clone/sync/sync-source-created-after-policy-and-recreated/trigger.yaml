@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sync-recreate-source-ns
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sync-recreate-target-ns
+  labels:
+    test-case: sync-source-recreate

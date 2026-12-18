@@ -1,9 +1,12 @@
 package libs
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 
 	"github.com/google/cel-go/cel"
@@ -11,7 +14,11 @@ import (
 	"github.com/kyverno/sdk/extensions/cel/libs/resource"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 )
@@ -255,4 +262,154 @@ func evalNamespacedResourceExpr(t *testing.T, cp *contextProvider, policyNamespa
 		return nil, err
 	}
 	return out.Value(), nil
+}
+
+func Test_WatchedSources_RecordedAndIsolatedAcrossClones(t *testing.T) {
+	t.Parallel()
+
+	existingSecret := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Secret",
+		"metadata": map[string]any{
+			"name":            "existing-sec",
+			"namespace":       "source-ns",
+			"uid":             "uid-existing",
+			"resourceVersion": "42",
+			"labels":          map[string]any{"sync": "true"},
+		},
+	}}
+	fakeClient, err := dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		{Version: "v1", Resource: "secrets"}: "SecretList",
+		{Version: "v1", Resource: "pods"}:    "PodList",
+	}, existingSecret)
+	require.NoError(t, err)
+	fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{
+		{Version: "v1", Resource: "secrets"},
+		{Version: "v1", Resource: "pods"},
+	}))
+	base := &contextProvider{client: fakeClient}
+
+	// Shared admission providers (where EnableSourceTracking is NOT called) must be safe under
+	// concurrent reads and retain zero watchedSources.
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			reqCtx := WithRequestContext(context.Background(), base)
+			_, _ = reqCtx.GetResource("v1", "secrets", "source-ns", fmt.Sprintf("sec-%d", id))
+			_, _ = reqCtx.ListResources("v1", "secrets", "source-ns", map[string]string{"sync": "true"})
+		}(g)
+	}
+	wg.Wait()
+	assert.Empty(t, base.GetWatchedSources())
+
+	// Opt-in worker via requestContext wrapper records missing Get, existing Get RV, and List ItemRVs.
+	worker := WithRequestContext(context.Background(), base.Clone())
+	tracker, ok := worker.(SourceTracker)
+	require.True(t, ok)
+	tracker.EnableSourceTracking()
+
+	_, err = worker.GetResource("v1", "secrets", "source-ns", "source-secret")
+	require.Error(t, err)
+
+	_, err = worker.GetResource("v1", "secrets", "source-ns", "existing-sec")
+	require.NoError(t, err)
+
+	_, err = worker.ListResources("v1", "secrets", "source-ns", map[string]string{"sync": "true"})
+	require.NoError(t, err)
+
+	// Subresource Get (pods/status) must NOT record a primary-resource watch.
+	_, _ = worker.GetResource("v1", "pods/status", "source-ns", "my-pod")
+
+	secretGVR := schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
+	got := tracker.GetWatchedSources()
+	require.Len(t, got, 3)
+	assert.Equal(t, WatchedSource{
+		GVR:       secretGVR,
+		Namespace: "source-ns",
+		Name:      "source-secret",
+		Found:     false,
+	}, got[0])
+	assert.Equal(t, WatchedSource{
+		GVR:             secretGVR,
+		Namespace:       "source-ns",
+		Name:            "existing-sec",
+		Found:           true,
+		UID:             "uid-existing",
+		ResourceVersion: "42",
+	}, got[1])
+	assert.NotEmpty(t, got[2].ResourceVersion)
+	assert.Equal(t, WatchedSource{
+		GVR:             secretGVR,
+		Namespace:       "source-ns",
+		Selector:        map[string]string{"sync": "true"},
+		Found:           true,
+		ResourceVersion: got[2].ResourceVersion,
+		ItemRVs:         map[types.UID]string{"uid-existing": "42"},
+	}, got[2])
+
+	// Recreating existing-sec with a new UID during the same evaluation must update existing.UID!
+	require.NoError(t, fakeClient.GetDynamicInterface().Resource(secretGVR).Namespace("source-ns").Delete(context.Background(), "existing-sec", metav1.DeleteOptions{}))
+	recreatedSecret := existingSecret.DeepCopy()
+	recreatedSecret.SetUID("uid-recreated")
+	recreatedSecret.SetResourceVersion("99")
+	_, err = fakeClient.GetDynamicInterface().Resource(secretGVR).Namespace("source-ns").Create(context.Background(), recreatedSecret, metav1.CreateOptions{})
+	require.NoError(t, err)
+	_, err = worker.GetResource("v1", "secrets", "source-ns", "existing-sec")
+	require.NoError(t, err)
+	gotAfterRecreate := tracker.GetWatchedSources()
+	assert.Equal(t, types.UID("uid-recreated"), gotAfterRecreate[1].UID)
+	assert.Equal(t, "99", gotAfterRecreate[1].ResourceVersion)
+
+	// Base context and a subsequent Clone() must remain isolated and default back to opt-in (disabled).
+	assert.Empty(t, base.GetWatchedSources())
+	freshClone := worker.Clone()
+	_, _ = freshClone.GetResource("v1", "secrets", "source-ns", "existing-sec")
+	assert.Empty(t, freshClone.(SourceTracker).GetWatchedSources())
+
+	tracker.ClearWatchedSources()
+	assert.Empty(t, tracker.GetWatchedSources())
+
+	// FakeContextProvider also requires EnableSourceTracking() and isolates selector maps.
+	fake := NewFakeContextProvider()
+	_, _ = fake.GetResource("v1", "secrets", "ns-a", "untracked")
+	assert.Empty(t, fake.GetWatchedSources())
+
+	fake.EnableSourceTracking()
+	require.NoError(t, fake.AddResource(secretGVR, existingSecret))
+	_, err = fake.GetResource("v1", "secrets", "ns-a", "missing-sec")
+	require.Error(t, err)
+	_, err = fake.GetResource("v1", "secrets", "source-ns", "existing-sec")
+	require.NoError(t, err)
+
+	selector := map[string]string{"sync": "true"}
+	_, err = fake.ListResources("v1", "secrets", "source-ns", selector)
+	require.NoError(t, err)
+	selector["sync"] = "mutated-by-caller"
+
+	fakeSources := fake.GetWatchedSources()
+	require.Len(t, fakeSources, 3)
+	assert.Equal(t, secretGVR, fakeSources[0].GVR)
+	assert.Equal(t, "missing-sec", fakeSources[0].Name)
+	assert.False(t, fakeSources[0].Found)
+	assert.True(t, fakeSources[1].Found)
+	assert.Equal(t, types.UID("uid-existing"), fakeSources[1].UID)
+	assert.Equal(t, "42", fakeSources[1].ResourceVersion)
+	assert.Equal(t, secretGVR, fakeSources[2].GVR)
+	assert.Equal(t, map[string]string{"sync": "true"}, fakeSources[2].Selector)
+	assert.Equal(t, map[types.UID]string{"uid-existing": "42"}, fakeSources[2].ItemRVs)
+
+	require.NoError(t, fake.AddResource(secretGVR, recreatedSecret))
+	_, err = fake.GetResource("v1", "secrets", "source-ns", "existing-sec")
+	require.NoError(t, err)
+	assert.Equal(t, types.UID("uid-recreated"), fake.GetWatchedSources()[1].UID)
+	assert.Equal(t, "99", fake.GetWatchedSources()[1].ResourceVersion)
+
+	fakeClone := fake.Clone()
+	_, _ = fakeClone.GetResource("v1", "secrets", "source-ns", "existing-sec")
+	assert.Empty(t, fakeClone.(SourceTracker).GetWatchedSources())
+
+	fake.ClearWatchedSources()
+	assert.Empty(t, fake.GetWatchedSources())
 }

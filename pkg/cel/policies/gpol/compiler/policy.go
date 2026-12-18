@@ -87,6 +87,33 @@ type EvaluationResult struct {
 	Skipped bool
 }
 
+type skippedMatchConditionKey struct{}
+
+type skippedMatchConditionState struct {
+	idx int
+	set bool
+}
+
+// WithSkippedMatchConditionRecorder attaches a recorder to ctx that captures the index
+// of the policy MatchCondition (spec.MatchConditions[idx]) that evaluated to false.
+// Exception MatchConditions do not write to this recorder.
+func WithSkippedMatchConditionRecorder(ctx context.Context) (context.Context, func() (int, bool)) {
+	state := &skippedMatchConditionState{}
+	return context.WithValue(ctx, skippedMatchConditionKey{}, state), func() (int, bool) {
+		return state.idx, state.set
+	}
+}
+
+func recordSkippedMatchCondition(ctx context.Context, idx int) {
+	if ctx == nil {
+		return
+	}
+	if state, ok := ctx.Value(skippedMatchConditionKey{}).(*skippedMatchConditionState); ok && state != nil {
+		state.idx = idx
+		state.set = true
+	}
+}
+
 func (p *Policy) evaluateAuditAnnotations(ctx context.Context, data map[string]any) (map[string]string, error) {
 	annotations := make(map[string]string, len(p.auditAnnotations))
 	for key, prog := range p.auditAnnotations {
@@ -159,7 +186,7 @@ func (p *Policy) Evaluate(
 			if polex.IsExpired() {
 				continue
 			}
-			match, err := p.match(ctx, dataNew, polex.MatchConditions, nil)
+			match, err := p.match(ctx, dataNew, polex.MatchConditions, nil, nil)
 			if err != nil {
 				if fullExemptionFound {
 					// exception already granted; a broken later exception must not negate it
@@ -208,7 +235,9 @@ func (p *Policy) Evaluate(
 			})
 		}
 	}
-	match, err := p.match(ctx, dataNew, p.matchConditions, recordMatch)
+	match, err := p.match(ctx, dataNew, p.matchConditions, recordMatch, func(idx int) {
+		recordSkippedMatchCondition(ctx, idx)
+	})
 	if err != nil {
 		return failed(err)
 	}
@@ -401,12 +430,14 @@ func (p *Policy) applyTemplate(ctx context.Context, tpl *template.Template, acti
 }
 
 // match evaluates matchConditions in order. record, when non-nil, is called for every condition
-// that is evaluated, with its index; pass nil when there is nothing to trace.
+// that is evaluated, with its index; pass nil when there is nothing to trace. onFalse, when non-nil,
+// is called with the index of the first condition that evaluates to false.
 func (p *Policy) match(
 	ctx context.Context,
 	data map[string]any,
 	matchConditions []cel.Program,
 	record func(int, ref.Val, error),
+	onFalse func(int),
 ) (bool, error) {
 	var errs []error
 	for i, matchCondition := range matchConditions {
@@ -429,6 +460,9 @@ func (p *Policy) match(
 		}
 		// if condition is false, skip
 		if !result {
+			if onFalse != nil {
+				onFalse(i)
+			}
 			return false, nil
 		}
 	}

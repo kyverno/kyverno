@@ -6,28 +6,34 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/kyverno/kyverno/api/kyverno"
 
 	"github.com/kyverno/kyverno/pkg/background/common"
+	"github.com/kyverno/kyverno/pkg/cel/libs"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/kyverno/kyverno/pkg/logging"
 	reportutils "github.com/kyverno/kyverno/pkg/utils/report"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	admissionv1 "k8s.io/api/admission/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes"
 	eventsv1 "k8s.io/client-go/kubernetes/typed/events/v1"
 	"k8s.io/client-go/rest"
+	ktesting "k8s.io/client-go/testing"
 )
 
 type mockRESTMapper struct {
@@ -2773,4 +2779,1638 @@ func TestHandleUpdate_SourcePropagation_EveryDownstreamSelfHeals(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestWatchManager_WatchedSourcesLifecycleAndEvents(t *testing.T) {
+	t.Parallel()
+
+	secretGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}
+	nsKey := sourceWatchKey{GVR: secretGVR, Namespace: "source-ns"}
+	triggerA := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "target-ns-1", UID: "uid-ns-1"}
+	triggerB := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "target-ns-2", UID: "uid-ns-2"}
+
+	fakeClient, err := dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		secretGVR: "SecretList",
+	})
+	require.NoError(t, err)
+	fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{secretGVR}))
+
+	wm := NewWatchManager(logging.WithName("test"), fakeClient)
+	wm.sourceRetryInterval = 10 * time.Millisecond
+	t.Cleanup(wm.Shutdown)
+
+	var (
+		mu       sync.Mutex
+		requeued map[string][]kyverno.ResourceSpec
+	)
+	wm.SetRequeueTriggerFunc(func(_ context.Context, policyKey string, triggers []kyverno.ResourceSpec) ([]kyverno.ResourceSpec, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if requeued == nil {
+			requeued = map[string][]kyverno.ResourceSpec{}
+		}
+		requeued[policyKey] = append(requeued[policyKey], triggers...)
+		return nil, nil
+	})
+	takeRequeued := func() map[string][]kyverno.ResourceSpec {
+		mu.Lock()
+		defer mu.Unlock()
+		out := requeued
+		requeued = nil
+		return out
+	}
+
+	// Register triggerA with BOTH a named Get and a labeled List on the same GVR/namespace:
+	// a single Added event matching both must enqueue triggerA at most once (deduplicated),
+	// and a later List selector exit must NOT be hidden by the still-matching named Get.
+	require.NoError(t, wm.SyncSourceWatchers("combo-pol", &triggerA, []libs.WatchedSource{
+		{
+			GVR:       secretGVR,
+			Namespace: "source-ns",
+			Name:      "source-secret",
+			Found:     false,
+		},
+		{
+			GVR:       secretGVR,
+			Namespace: "source-ns",
+			Selector:  map[string]string{"sync": "true"},
+			Found:     false,
+		},
+	}))
+	require.NoError(t, wm.SyncSourceWatchers("list-pol", &triggerB, []libs.WatchedSource{{
+		GVR:       secretGVR,
+		Namespace: "source-ns",
+		Selector:  map[string]string{"sync": "true"},
+		Found:     false,
+	}}))
+
+	wm.lock.Lock()
+	assert.Equal(t, 2, wm.sourceRefCount[nsKey], "one namespace-scoped source ref per policy")
+	sw := wm.sourceWatchers[nsKey]
+	wm.lock.Unlock()
+	require.NotNil(t, sw)
+
+	// Kyverno-managed downstream objects must never fire source requeue on handleSourceAdd.
+	kyvernoManaged := makeUnstructured("1", "", "v1", "Secret", "source-secret", "source-ns", "uid-kyverno", map[string]string{
+		kyverno.LabelAppManagedBy: kyverno.ValueKyvernoApp,
+		"sync":                    "true",
+	})
+	wm.handleSourceAdd(sw, nsKey, kyvernoManaged)
+	assert.Empty(t, takeRequeued())
+
+	// Adding source-secret WITH sync=true matches both WatchedSources of combo-pol,
+	// yet combo-pol must receive triggerA only ONCE (no duplicate RuleContexts).
+	srcBoth := makeUnstructured("2", "", "v1", "Secret", "source-secret", "source-ns", "uid-src-1", map[string]string{
+		"sync": "true",
+	})
+	wm.handleSourceAdd(sw, nsKey, srcBoth)
+	got := takeRequeued()
+	require.Len(t, got, 2)
+	assert.Equal(t, []kyverno.ResourceSpec{triggerA}, got["combo-pol"], "must deduplicate trigger across multiple matching selectors")
+	assert.Equal(t, []kyverno.ResourceSpec{triggerB}, got["list-pol"])
+
+	// Removing sync=true from source-secret exits the List selector while the named Get still matches:
+	// BOTH combo-pol and list-pol must be requeued (matching Get must NOT hide List selector exit).
+	srcLostLabel := makeUnstructured("3", "", "v1", "Secret", "source-secret", "source-ns", "uid-src-1", map[string]string{})
+	wm.handleSourceUpdate(sw, nsKey, srcLostLabel)
+	got = takeRequeued()
+	require.Len(t, got, 2)
+	assert.Equal(t, []kyverno.ResourceSpec{triggerA}, got["combo-pol"])
+	assert.Equal(t, []kyverno.ResourceSpec{triggerB}, got["list-pol"])
+
+	// Re-adding sync=true enters the List selector again and requeues both policies.
+	srcRegainedLabel := makeUnstructured("4", "", "v1", "Secret", "source-secret", "source-ns", "uid-src-1", map[string]string{
+		"sync": "true",
+	})
+	wm.handleSourceUpdate(sw, nsKey, srcRegainedLabel)
+	got = takeRequeued()
+	require.Len(t, got, 2)
+
+	// DeleteDownstreams keeps triggerA's source registration intact (for non-matching re-evaluations),
+	// whereas RemoveTriggerSources drops triggerA's source ref while list-pol keeps the watcher running.
+	wm.DeleteDownstreams("combo-pol", &triggerA)
+	wm.lock.Lock()
+	assert.Equal(t, 2, wm.sourceRefCount[nsKey], "DeleteDownstreams must retain source registrations")
+	wm.lock.Unlock()
+
+	wm.RemoveTriggerSources("combo-pol", &triggerA)
+	wm.lock.Lock()
+	assert.Equal(t, 1, wm.sourceRefCount[nsKey])
+	wm.lock.Unlock()
+	assert.False(t, sw.isStopped())
+
+	// Removing list-pol releases the final ref and stops the namespace-scoped source watcher.
+	wm.RemoveWatchersForPolicy("list-pol", true)
+	wm.lock.Lock()
+	assert.Zero(t, wm.sourceRefCount[nsKey])
+	wm.lock.Unlock()
+	assert.True(t, sw.isStopped())
+}
+
+func TestWatchManager_SourceEdgeCasesAndSelfHealing(t *testing.T) {
+	t.Parallel()
+
+	secretGVR := schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
+	cmGVR := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
+
+	t.Run("shared watcher catch-up and stale-RV catch-up fire outside lock", func(t *testing.T) {
+		t.Parallel()
+		existingSec := makeUnstructured("15", "", "v1", "Secret", "already-created", "source-ns", "uid-s1", nil)
+		fakeClient, err := dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			secretGVR: "SecretList",
+		}, existingSec)
+		require.NoError(t, err)
+		fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{secretGVR}))
+
+		wm := NewWatchManager(logging.WithName("test"), fakeClient)
+		t.Cleanup(wm.Shutdown)
+
+		var (
+			mu   sync.Mutex
+			hits []types.UID
+		)
+		wm.SetRequeueTriggerFunc(func(_ context.Context, _ string, triggers []kyverno.ResourceSpec) ([]kyverno.ResourceSpec, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, tr := range triggers {
+				hits = append(hits, tr.UID)
+			}
+			return nil, nil
+		})
+
+		// Trigger 1 starts the source watcher on source-ns/secrets.
+		tr1 := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "ns-1", UID: "uid-1"}
+		require.NoError(t, wm.SyncSourceWatchers("pol-a", &tr1, []libs.WatchedSource{{
+			GVR:             secretGVR,
+			Namespace:       "source-ns",
+			Name:            "already-created",
+			Found:           true,
+			ResourceVersion: "15",
+		}}))
+		mu.Lock()
+		assert.Empty(t, hits, "matching RV 15 needs no catch-up requeue")
+		mu.Unlock()
+
+		// Trigger 2 shares the ALREADY-running watcher, observed Found=false before creation -> must catch up!
+		tr2 := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "ns-2", UID: "uid-2"}
+		require.NoError(t, wm.SyncSourceWatchers("pol-b", &tr2, []libs.WatchedSource{{
+			GVR:       secretGVR,
+			Namespace: "source-ns",
+			Name:      "already-created",
+			Found:     false,
+		}}))
+		mu.Lock()
+		assert.Equal(t, []types.UID{"uid-2"}, hits, "shared watcher must still catch up missing observation")
+		hits = nil
+		mu.Unlock()
+
+		// Trigger 3 observed Found=true at stale RV "10", while live object is at RV "15" -> must catch up!
+		tr3 := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "ns-3", UID: "uid-3"}
+		require.NoError(t, wm.SyncSourceWatchers("pol-c", &tr3, []libs.WatchedSource{{
+			GVR:             secretGVR,
+			Namespace:       "source-ns",
+			Name:            "already-created",
+			Found:           true,
+			ResourceVersion: "10",
+		}}))
+		mu.Lock()
+		assert.Equal(t, []types.UID{"uid-3"}, hits, "stale RV observation must trigger catch-up requeue")
+		mu.Unlock()
+	})
+
+	t.Run("failed initial LIST does not fall back to RV 1 and rolls back transactionally", func(t *testing.T) {
+		t.Parallel()
+		scheme := runtime.NewScheme()
+		dynFake := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+			secretGVR: "SecretList",
+			cmGVR:     "ConfigMapList",
+		})
+		dynFake.PrependReactor("list", "configmaps", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("apiserver unavailable")
+		})
+		disco := dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{secretGVR, cmGVR})
+		client := dclient.NewFakeClientWithDisco(dynFake, nil, disco)
+
+		wm := NewWatchManager(logging.WithName("test"), client)
+		t.Cleanup(wm.Shutdown)
+
+		tr := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "ns-1", UID: "uid-1"}
+		require.NoError(t, wm.SyncSourceWatchers("pol-tx", &tr, []libs.WatchedSource{{
+			GVR:       secretGVR,
+			Namespace: "source-ns",
+			Name:      "sec-a",
+		}}))
+
+		// Attempt to switch pol-tx from Secret (valid) to ConfigMap (LIST fails):
+		// must return an error, register no ConfigMap watcher, and preserve Secret registration!
+		err := wm.SyncSourceWatchers("pol-tx", &tr, []libs.WatchedSource{{
+			GVR:       cmGVR,
+			Namespace: "source-ns",
+			Name:      "cm-b",
+		}})
+		require.Error(t, err)
+
+		wm.lock.Lock()
+		secRefs := wm.sourceRefCount[sourceWatchKey{GVR: secretGVR, Namespace: "source-ns"}]
+		cmRefs := wm.sourceRefCount[sourceWatchKey{GVR: cmGVR, Namespace: "source-ns"}]
+		keptSources := append([]libs.WatchedSource(nil), wm.watchedSources["pol-tx"]["uid-1"].sources...)
+		wm.lock.Unlock()
+
+		assert.Equal(t, 1, secRefs)
+		assert.Zero(t, cmRefs)
+		require.Len(t, keptSources, 1)
+		assert.Equal(t, secretGVR, keptSources[0].GVR)
+	})
+
+	t.Run("stale eval token does not overwrite newer source set and deselected source update skips clone copy", func(t *testing.T) {
+		t.Parallel()
+		fakeClient, err := dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			secretGVR: "SecretList",
+		})
+		require.NoError(t, err)
+		fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{secretGVR}))
+
+		wm := NewWatchManager(logging.WithName("test"), fakeClient)
+		t.Cleanup(wm.Shutdown)
+
+		tr := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "ns-1", UID: "uid-1"}
+		tokOlder := wm.NextSourceEvalToken("pol-seq", tr.UID)
+		tokNewer := wm.NextSourceEvalToken("pol-seq", tr.UID)
+
+		// Newer evaluation commits first with sec-new.
+		require.NoError(t, wm.SyncSourceWatchersWithToken("pol-seq", &tr, []libs.WatchedSource{{
+			GVR:       secretGVR,
+			Namespace: "source-ns",
+			Name:      "sec-new",
+		}}, tokNewer))
+
+		// Older evaluation arriving later must NOT overwrite sec-new with sec-stale.
+		require.NoError(t, wm.SyncSourceWatchersWithToken("pol-seq", &tr, []libs.WatchedSource{{
+			GVR:       secretGVR,
+			Namespace: "source-ns",
+			Name:      "sec-stale",
+		}}, tokOlder))
+
+		wm.lock.Lock()
+		committed := append([]libs.WatchedSource(nil), wm.watchedSources["pol-seq"][tr.UID].sources...)
+		wm.lock.Unlock()
+		require.Len(t, committed, 1)
+		assert.Equal(t, "sec-new", committed[0].Name)
+
+		// Verify handleUpdateFromWatcher skips propagating a source revision that lost its List selector label.
+		clonedDownstream := makeUnstructured("4", "", "v1", "Secret", "sec-list", "target-ns", "uid-down", map[string]string{
+			kyverno.LabelAppManagedBy:       kyverno.ValueKyvernoApp,
+			common.GeneratePolicyLabel:      "pol-list",
+			common.GeneratePolicyScopeLabel: common.GeneratePolicyScopeCluster,
+			common.GenerateTriggerUIDLabel:  string(tr.UID),
+			common.GenerateSourceUIDLabel:   "uid-src-list",
+		})
+		mc := &MockClient{listItems: []unstructured.Unstructured{*clonedDownstream}}
+		dw := &watcher{metadataCache: map[types.UID]Resource{
+			clonedDownstream.GetUID(): {
+				Name:      clonedDownstream.GetName(),
+				Namespace: clonedDownstream.GetNamespace(),
+				Labels:    clonedDownstream.GetLabels(),
+				Hash:      reportutils.CalculateResourceHash(*clonedDownstream),
+				Data:      clonedDownstream,
+				PolicyKey: "pol-list",
+			},
+		}}
+		wm2 := &WatchManager{
+			log:             logging.WithName("test"),
+			client:          mc,
+			dynamicWatchers: map[schema.GroupVersionResource]*watcher{secretGVR: dw},
+			watchedSources: map[string]map[types.UID]triggerWatchedSources{
+				"pol-list": {
+					tr.UID: {
+						trigger:             tr,
+						complete:            true,
+						allowDirectClone:    true,
+						expectedDownstreams: 1,
+						sources: []libs.WatchedSource{{
+							GVR:       secretGVR,
+							Namespace: "source-ns",
+							Selector:  map[string]string{"sync": "true"},
+							Found:     true,
+							ItemRVs:   map[types.UID]string{"uid-src-list": "1"},
+						}},
+					},
+				},
+			},
+		}
+		deselectedSrc := makeUnstructured("5", "", "v1", "Secret", "sec-list", "source-ns", "uid-src-list", map[string]string{})
+		wm2.handleUpdateFromWatcher(dw, deselectedSrc, secretGVR)
+		assert.Empty(t, mc.updated, "must not copy deselected source data onto downstream before cleanup")
+
+		// Shutdown must prevent new downstream watch registrations (#10).
+		wm2.Shutdown()
+		require.NoError(t, wm2.SyncWatchers("pol-list", &tr, []*unstructured.Unstructured{clonedDownstream}, false))
+		wm2.lock.Lock()
+		emptyAfterShutdown := len(wm2.dynamicWatchers) == 0 && len(wm2.policyRefs) == 0
+		wm2.lock.Unlock()
+		assert.True(t, emptyAfterShutdown)
+	})
+
+	t.Run("closed source watch stream self-heals and retries unsubmitted requeues", func(t *testing.T) {
+		t.Parallel()
+		scheme := runtime.NewScheme()
+		dynFake := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+			secretGVR: "SecretList",
+		})
+		var (
+			watchMu    sync.Mutex
+			watches    []*watch.RaceFreeFakeWatcher
+			watchCalls atomic.Int32
+		)
+		dynFake.PrependWatchReactor("secrets", func(action ktesting.Action) (bool, watch.Interface, error) {
+			// Verify namespace-local watch scoping (Thread #8)!
+			assert.Equal(t, "source-ns", action.GetNamespace())
+			fw := watch.NewRaceFreeFake()
+			watchMu.Lock()
+			watches = append(watches, fw)
+			watchMu.Unlock()
+			watchCalls.Add(1)
+			return true, fw, nil
+		})
+		disco := dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{secretGVR})
+		client := dclient.NewFakeClientWithDisco(dynFake, nil, disco)
+
+		wm := NewWatchManager(logging.WithName("test"), client)
+		wm.sourceRetryInterval = 10 * time.Millisecond
+		t.Cleanup(wm.Shutdown)
+
+		var requeueCalls atomic.Int32
+		wm.SetRequeueTriggerFunc(func(_ context.Context, _ string, triggers []kyverno.ResourceSpec) ([]kyverno.ResourceSpec, error) {
+			n := requeueCalls.Add(1)
+			if n == 1 {
+				// Simulate transient creation failure: return triggers as unsubmitted for backoff retry!
+				return triggers, errors.New("transient create failure")
+			}
+			return nil, nil
+		})
+
+		tr := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "ns-1", UID: "uid-1"}
+		require.NoError(t, wm.SyncSourceWatchers("pol-heal", &tr, []libs.WatchedSource{{
+			GVR:       secretGVR,
+			Namespace: "source-ns",
+			Name:      "rotated-sec",
+			Found:     false,
+		}}))
+		require.Eventually(t, func() bool { return watchCalls.Load() >= 1 }, time.Second, 5*time.Millisecond)
+
+		// Send Gone error to force RetryWatcher to close its ResultChan, simulating an expired RV.
+		watchMu.Lock()
+		firstWatch := watches[0]
+		watchMu.Unlock()
+		firstWatch.Error(&metav1.Status{Reason: metav1.StatusReasonExpired, Code: 410})
+		firstWatch.Stop()
+
+		// Wait for runSourceWatcher -> reconnectSourceWatcher to establish a fresh watch!
+		require.Eventually(t, func() bool { return watchCalls.Load() >= 2 }, 2*time.Second, 10*time.Millisecond)
+
+		// Deliver Added on the reconnected watch -> attempt 1 fails -> backoff retry succeeds on attempt 2!
+		watchMu.Lock()
+		reconnectedWatch := watches[len(watches)-1]
+		watchMu.Unlock()
+		reconnectedWatch.Add(makeUnstructured("20", "", "v1", "Secret", "rotated-sec", "source-ns", "uid-rot", nil))
+
+		require.Eventually(t, func() bool { return requeueCalls.Load() >= 2 }, 2*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("retired downstream watcher event is dropped and empty cache skips ListResource", func(t *testing.T) {
+		t.Parallel()
+		listCalled := false
+		mc := &MockClient{listItems: nil}
+		counting := &listCountingClient{MockClient: mc, onList: func() { listCalled = true }}
+
+		retired := &watcher{metadataCache: map[types.UID]Resource{}}
+		replacement := &watcher{metadataCache: map[types.UID]Resource{}}
+		wm := &WatchManager{
+			log:    logging.WithName("test"),
+			client: counting,
+			dynamicWatchers: map[schema.GroupVersionResource]*watcher{
+				secretGVR: replacement,
+			},
+		}
+
+		src := makeUnstructured("5", "", "v1", "Secret", "sec", "ns", "uid-src", nil)
+		// 1. Event from retired watcher must be ignored even if replacement had cached clones.
+		replacement.metadataCache["uid-clone"] = Resource{Name: "clone", Namespace: "target"}
+		wm.handleUpdateFromWatcher(retired, src, secretGVR)
+		assert.False(t, listCalled, "retired watcher event must be dropped before ListResource")
+
+		// 2. Active watcher with empty metadataCache must skip ListResource completely.
+		replacement.metadataCache = map[types.UID]Resource{}
+		wm.handleUpdateFromWatcher(replacement, src, secretGVR)
+		assert.False(t, listCalled, "empty metadataCache must skip ListResource")
+	})
+
+	t.Run("downstream fast path requires live watcher and complete desired clone set", func(t *testing.T) {
+		t.Parallel()
+		tr := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "target-ns", UID: "uid-tr-1"}
+		key := sourceWatchKey{GVR: secretGVR, Namespace: "source-ns"}
+		srcSpec := libs.WatchedSource{
+			GVR:             secretGVR,
+			Namespace:       "source-ns",
+			Name:            "sec-1",
+			Found:           true,
+			UID:             "uid-sec-1",
+			ResourceVersion: "10",
+		}
+		cloneObj := makeUnstructured("1", "", "v1", "Secret", "sec-1", "target-ns", "uid-clone-1", map[string]string{
+			kyverno.LabelAppManagedBy:       kyverno.ValueKyvernoApp,
+			common.GenerateTriggerUIDLabel:  string(tr.UID),
+			common.GenerateSourceUIDLabel:   "uid-sec-1",
+			common.GeneratePolicyLabel:      "pol-fast",
+			common.GeneratePolicyScopeLabel: common.GeneratePolicyScopeCluster,
+		})
+		cloneRes := Resource{
+			Name:      "sec-1",
+			Namespace: "target-ns",
+			PolicyKey: "pol-fast",
+			Hash:      "hash-v1",
+			Labels:    cloneObj.GetLabels(),
+			Data:      cloneObj,
+		}
+
+		makeSetup := func(dwWatcher watch.Interface, expectedDownstreams int, liveUID types.UID) (*WatchManager, *sourceWatcher, *atomic.Int32) {
+			var requeues atomic.Int32
+			sw := &sourceWatcher{
+				lastObjects: map[types.UID]sourceObjState{
+					"uid-sec-1": {name: "sec-1", namespace: "source-ns", resourceVersion: "10"},
+				},
+			}
+			mc := &MockClient{
+				getFn: func(_ context.Context, _, _, namespace, name string) (*unstructured.Unstructured, error) {
+					if liveUID != "" && namespace == "target-ns" && name == "sec-1" {
+						cp := cloneObj.DeepCopy()
+						cp.SetUID(liveUID)
+						return cp, nil
+					}
+					return nil, apierrors.NewNotFound(secretGVR.GroupResource(), name)
+				},
+			}
+			wm := &WatchManager{
+				log:    logging.WithName("test"),
+				client: mc,
+				sourceWatchers: map[sourceWatchKey]*sourceWatcher{
+					key: sw,
+				},
+				watchedSources: map[string]map[types.UID]triggerWatchedSources{
+					"pol-fast": {
+						tr.UID: {
+							trigger:             tr,
+							sources:             []libs.WatchedSource{srcSpec},
+							commitSeq:           1,
+							complete:            true,
+							allowDirectClone:    true,
+							expectedDownstreams: expectedDownstreams,
+						},
+					},
+				},
+				policyRefs: map[string][]schema.GroupVersionResource{
+					"pol-fast": {secretGVR},
+				},
+				dynamicWatchers: map[schema.GroupVersionResource]*watcher{
+					secretGVR: {
+						watcher: dwWatcher,
+						metadataCache: map[types.UID]Resource{
+							"uid-clone-1": cloneRes,
+						},
+					},
+				},
+				requeueTriggers: func(_ context.Context, _ string, triggers []kyverno.ResourceSpec) ([]kyverno.ResourceSpec, error) {
+					requeues.Add(int32(len(triggers)))
+					return nil, nil
+				},
+			}
+			t.Cleanup(wm.Shutdown)
+			return wm, sw, &requeues
+		}
+
+		updatedSrc := makeUnstructured("11", "", "v1", "Secret", "sec-1", "source-ns", "uid-sec-1", nil)
+
+		// Case 1: Cached clone whose downstream watcher is nil MUST requeue the trigger.
+		wmNil, swNil, reqNil := makeSetup(nil, 1, "uid-clone-1")
+		wmNil.handleSourceUpdate(swNil, key, updatedSrc)
+		assert.Equal(t, int32(1), reqNil.Load(), "stopped downstream watcher (nil) must requeue trigger on source RV update")
+
+		// Case 2: Live downstream watcher with complete live desired clone set (matching UID) expects NO requeue.
+		wmLive, swLive, reqLive := makeSetup(watch.MockWatcher{StopFunc: func() {}}, 1, "uid-clone-1")
+		wmLive.handleSourceUpdate(swLive, key, updatedSrc)
+		assert.Zero(t, reqLive.Load(), "live downstream watcher with complete live clone set must skip duplicate requeue")
+
+		// Case 3: Live downstream watcher with missing sibling target (expected 2, cached 1) MUST requeue.
+		wmPartial, swPartial, reqPartial := makeSetup(watch.MockWatcher{StopFunc: func() {}}, 2, "uid-clone-1")
+		wmPartial.handleSourceUpdate(swPartial, key, updatedSrc)
+		assert.Equal(t, int32(1), reqPartial.Load(), "incomplete cached downstream set must requeue trigger so missing target is recreated")
+
+		// Case 4: Live downstream watcher where cached clone was deleted ahead of its watch MUST requeue.
+		wmDeletedLive, swDeletedLive, reqDeletedLive := makeSetup(watch.MockWatcher{StopFunc: func() {}}, 1, "")
+		wmDeletedLive.handleSourceUpdate(swDeletedLive, key, updatedSrc)
+		assert.Equal(t, int32(1), reqDeletedLive.Load(), "stale cache entry whose live clone is already gone must requeue trigger")
+
+		// Case 5: Same-name replacement in target namespace with a DIFFERENT UID MUST requeue!
+		wmReplacedUID, swReplacedUID, reqReplacedUID := makeSetup(watch.MockWatcher{StopFunc: func() {}}, 1, "uid-clone-replaced")
+		wmReplacedUID.handleSourceUpdate(swReplacedUID, key, updatedSrc)
+		assert.Equal(t, int32(1), reqReplacedUID.Load(), "same-name target with mismatched UID must requeue trigger")
+
+		// Case 6: Policy where allowDirectClone is false (e.g. matchConditions or expressions inspect source content) MUST requeue!
+		wmNonPure, swNonPure, reqNonPure := makeSetup(watch.MockWatcher{StopFunc: func() {}}, 1, "uid-clone-1")
+		entryNonPure := wmNonPure.watchedSources["pol-fast"][tr.UID]
+		entryNonPure.allowDirectClone = false
+		wmNonPure.watchedSources["pol-fast"][tr.UID] = entryNonPure
+		wmNonPure.handleSourceUpdate(swNonPure, key, updatedSrc)
+		assert.Equal(t, int32(1), reqNonPure.Load(), "non-pure clone policy must requeue trigger on source update")
+	})
+
+	t.Run("multi-list selectors authorize direct clone update via selecting dependency provenance", func(t *testing.T) {
+		t.Parallel()
+		tr := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "target-ns", UID: "uid-tr-multi"}
+		prodClone := makeUnstructured("20", "", "v1", "Secret", "prod-sec", "target-ns", "uid-clone-prod", map[string]string{
+			kyverno.LabelAppManagedBy:       kyverno.ValueKyvernoApp,
+			common.GenerateTriggerUIDLabel:  string(tr.UID),
+			common.GenerateSourceUIDLabel:   "uid-src-prod",
+			common.GeneratePolicyLabel:      "pol-dual-list",
+			common.GeneratePolicyScopeLabel: common.GeneratePolicyScopeCluster,
+		})
+		var updatedData string
+		mc := &MockClient{
+			listItems: []unstructured.Unstructured{*prodClone},
+			updateFn: func(obj interface{}) {
+				u := obj.(*unstructured.Unstructured)
+				val, _, _ := unstructured.NestedString(u.Object, "data", "token")
+				updatedData = val
+			},
+		}
+		dw := &watcher{
+			watcher: watch.MockWatcher{StopFunc: func() {}},
+			metadataCache: map[types.UID]Resource{
+				prodClone.GetUID(): {
+					Name:      prodClone.GetName(),
+					Namespace: prodClone.GetNamespace(),
+					PolicyKey: "pol-dual-list",
+					Hash:      "hash-prod-v1",
+					Labels:    prodClone.GetLabels(),
+					Data:      prodClone,
+				},
+			},
+		}
+		var fallbackRequeues atomic.Int32
+		wm := &WatchManager{
+			log:    logging.WithName("test"),
+			client: mc,
+			dynamicWatchers: map[schema.GroupVersionResource]*watcher{
+				secretGVR: dw,
+			},
+			policyRefs: map[string][]schema.GroupVersionResource{
+				"pol-dual-list": {secretGVR},
+			},
+			watchedSources: map[string]map[types.UID]triggerWatchedSources{
+				"pol-dual-list": {
+					tr.UID: {
+						trigger:             tr,
+						commitSeq:           1,
+						complete:            true,
+						allowDirectClone:    true,
+						expectedDownstreams: 1,
+						sources: []libs.WatchedSource{
+							{
+								GVR:       secretGVR,
+								Namespace: "source-ns",
+								Selector:  map[string]string{"env": "prod"},
+								Found:     true,
+								ItemRVs:   map[types.UID]string{"uid-src-prod": "1"},
+							},
+							{
+								GVR:       secretGVR,
+								Namespace: "source-ns",
+								Selector:  map[string]string{"env": "dev"},
+								Found:     false,
+							},
+						},
+					},
+				},
+			},
+			requeueTriggers: func(_ context.Context, _ string, triggers []kyverno.ResourceSpec) ([]kyverno.ResourceSpec, error) {
+				fallbackRequeues.Add(int32(len(triggers)))
+				return nil, nil
+			},
+		}
+		t.Cleanup(wm.Shutdown)
+
+		prodUpdated := makeUnstructured("2", "", "v1", "Secret", "prod-sec", "source-ns", "uid-src-prod", map[string]string{"env": "prod"})
+		require.NoError(t, unstructured.SetNestedField(prodUpdated.Object, "bmV3LXRva2Vu", "data", "token"))
+
+		// Unrelated env=dev selector must NOT block direct propagation of env=prod clone!
+		wm.handleUpdateFromWatcher(dw, prodUpdated, secretGVR)
+		assert.Equal(t, "bmV3LXRva2Vu", updatedData, "selecting dependency must authorize direct clone update despite unrelated selector")
+		assert.Zero(t, fallbackRequeues.Load())
+
+		// If provenance is unavailable (ItemRVs nil, complete true) and no sourceWatcher is live, handleUpdateFromWatcher must requeue rather than drop!
+		updatedData = ""
+		wm.watchedSources["pol-dual-list"][tr.UID] = triggerWatchedSources{
+			trigger:          tr,
+			commitSeq:        2,
+			complete:         true,
+			allowDirectClone: true,
+			sources: []libs.WatchedSource{
+				{GVR: secretGVR, Namespace: "source-ns", Selector: map[string]string{"env": "prod"}, Found: true},
+				{GVR: secretGVR, Namespace: "source-ns", Selector: map[string]string{"env": "dev"}, Found: true},
+			},
+		}
+		wm.handleUpdateFromWatcher(dw, prodUpdated, secretGVR)
+		assert.Empty(t, updatedData)
+		assert.Equal(t, int32(1), fallbackRequeues.Load(), "missing provenance with mixed selectors must re-evaluate trigger")
+
+		// Partial evaluation (complete == false) where a named Get still carries the UID after the Secret exited
+		// the List selector must NOT authorize copying excluded Secret data; it must re-evaluate the trigger!
+		deselectedSecret := makeUnstructured("3", "", "v1", "Secret", "prod-sec", "source-ns", "uid-src-prod", map[string]string{})
+		require.NoError(t, unstructured.SetNestedField(deselectedSecret.Object, "Zm9yYmlkZGVu", "data", "token"))
+		wm.watchedSources["pol-dual-list"][tr.UID] = triggerWatchedSources{
+			trigger:   tr,
+			commitSeq: 3,
+			complete:  false,
+			sources: []libs.WatchedSource{
+				{GVR: secretGVR, Namespace: "source-ns", Name: "prod-sec", Found: true, UID: "uid-src-prod"},
+				{GVR: secretGVR, Namespace: "source-ns", Selector: map[string]string{"env": "prod"}, Found: false},
+			},
+		}
+		wm.handleUpdateFromWatcher(dw, deselectedSecret, secretGVR)
+		assert.Empty(t, updatedData, "partial evaluation named Get must never authorize copying deselected clone data")
+		assert.Equal(t, int32(2), fallbackRequeues.Load(), "partial evaluation entry must re-evaluate trigger")
+
+		// Even on a complete evaluation with allowDirectClone=true, a named Get MUST NOT mask a non-matching sibling List selector!
+		wm.watchedSources["pol-dual-list"][tr.UID] = triggerWatchedSources{
+			trigger:             tr,
+			commitSeq:           4,
+			complete:            true,
+			allowDirectClone:    true,
+			expectedDownstreams: 1,
+			sources: []libs.WatchedSource{
+				{GVR: secretGVR, Namespace: "source-ns", Name: "prod-sec", Found: true, UID: "uid-src-prod"},
+				{GVR: secretGVR, Namespace: "source-ns", Selector: map[string]string{"env": "prod"}, Found: true},
+			},
+		}
+		wm.handleUpdateFromWatcher(dw, deselectedSecret, secretGVR)
+		assert.Empty(t, updatedData, "matching named Get must not mask non-matching sibling List selector")
+		assert.Equal(t, int32(3), fallbackRequeues.Load(), "deselected sibling List selector must re-evaluate trigger")
+
+		// Non-pure clone entry (allowDirectClone == false) must reject direct copy and requeue when no live sourceWatcher exists!
+		wm.watchedSources["pol-dual-list"][tr.UID] = triggerWatchedSources{
+			trigger:             tr,
+			commitSeq:           5,
+			complete:            true,
+			allowDirectClone:    false,
+			expectedDownstreams: 1,
+			sources: []libs.WatchedSource{
+				{GVR: secretGVR, Namespace: "source-ns", Selector: map[string]string{"env": "prod"}, Found: true, ItemRVs: map[types.UID]string{"uid-src-prod": "1"}},
+			},
+		}
+		wm.handleUpdateFromWatcher(dw, prodUpdated, secretGVR)
+		assert.Empty(t, updatedData, "allowDirectClone=false must block direct clone propagation")
+		assert.Equal(t, int32(4), fallbackRequeues.Load(), "allowDirectClone=false without live sourceWatcher must requeue trigger")
+
+		// Downstream ListResource error in handleUpdateFromWatcher must requeue the affected trigger so clones do not stay stale!
+		wm.watchedSources["pol-dual-list"][tr.UID] = triggerWatchedSources{
+			trigger:             tr,
+			commitSeq:           6,
+			complete:            true,
+			allowDirectClone:    true,
+			expectedDownstreams: 1,
+			sources: []libs.WatchedSource{
+				{GVR: secretGVR, Namespace: "source-ns", Selector: map[string]string{"env": "prod"}, Found: true, ItemRVs: map[types.UID]string{"uid-src-prod": "1"}},
+			},
+		}
+		mc.err = errors.New("simulated downstream list failure")
+		wm.handleUpdateFromWatcher(dw, prodUpdated, secretGVR)
+		assert.Equal(t, int32(5), fallbackRequeues.Load(), "failed downstream ListResource must requeue trigger")
+		mc.err = nil
+
+		// Downstream LIST succeeds but propagateToDownstream (UpdateResource) fails -> must requeue affected trigger and leave cache hash unchanged!
+		priorHash := dw.metadataCache[prodClone.GetUID()].Hash
+		failUpdateClient := &failingUpdateClient{MockClient: mc}
+		wm.client = failUpdateClient
+		wm.handleUpdateFromWatcher(dw, prodUpdated, secretGVR)
+		assert.Equal(t, int32(6), fallbackRequeues.Load(), "failed downstream propagation must requeue affected trigger")
+		assert.Equal(t, priorHash, dw.metadataCache[prodClone.GetUID()].Hash, "failed propagation must leave cached hash unchanged")
+		wm.client = mc
+
+		// Cross-GVR cached clone cleanup across reconnect, handleSourceDelete, and named-source catch-up (including DeleteResource failure path and policy scoping)!
+		cmGVR := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
+		makeCrossCloneRes := func(policyKey, name string, cloneUID, triggerUID, sourceUID types.UID) (*unstructured.Unstructured, Resource) {
+			clone := makeUnstructured("30", "", "v1", "ConfigMap", name, "target-ns", cloneUID, map[string]string{
+				kyverno.LabelAppManagedBy:       kyverno.ValueKyvernoApp,
+				common.GenerateTriggerUIDLabel:  string(triggerUID),
+				common.GenerateSourceUIDLabel:   string(sourceUID),
+				common.GeneratePolicyLabel:      policyKey,
+				common.GeneratePolicyScopeLabel: common.GeneratePolicyScopeCluster,
+			})
+			return clone, Resource{
+				Name:      clone.GetName(),
+				Namespace: clone.GetNamespace(),
+				PolicyKey: policyKey,
+				Hash:      "hash-cm",
+				Labels:    clone.GetLabels(),
+				Data:      clone,
+			}
+		}
+
+		// 1. Reconnect cleanup: failure path retains cached clone when DeleteResource errors, retries with backoff + UID precondition without restoring snapshot or sending another source event, and leaves unrelated policy clones untouched!
+		wm.sourceRetryInterval = 10 * time.Millisecond
+		crossClone, crossRes := makeCrossCloneRes("pol-dual-list", "derived-cm", "uid-cross-cm", tr.UID, "uid-vanished-sec")
+		unrelatedClone, unrelatedRes := makeCrossCloneRes("unrelated-pol", "unrelated-cm", "uid-unrelated-cm", "uid-other-tr", "uid-unrelated-sec")
+		wm.watchedSources["pol-dual-list"][tr.UID] = triggerWatchedSources{
+			trigger:   tr,
+			commitSeq: 7,
+			complete:  true,
+			sources: []libs.WatchedSource{
+				{GVR: secretGVR, Namespace: "source-ns", Name: "vanished", Found: true, UID: "uid-vanished-sec"},
+			},
+		}
+		wm.dynamicWatchers[cmGVR] = &watcher{
+			watcher: watch.MockWatcher{StopFunc: func() {}},
+			metadataCache: map[types.UID]Resource{
+				crossClone.GetUID():     crossRes,
+				unrelatedClone.GetUID(): unrelatedRes,
+			},
+		}
+		reconKey := sourceWatchKey{GVR: secretGVR, Namespace: "source-ns"}
+		reconSW := &sourceWatcher{
+			lastObjects: map[types.UID]sourceObjState{
+				"uid-vanished-sec":  {name: "vanished", namespace: "source-ns", resourceVersion: "9"},
+				"uid-unrelated-sec": {name: "unrelated-sec", namespace: "source-ns", resourceVersion: "9"},
+			},
+		}
+		wm.sourceWatchers = map[sourceWatchKey]*sourceWatcher{reconKey: reconSW}
+		var (
+			failReconnectDel atomic.Bool
+			retryDelMu       sync.Mutex
+			retriedDeleted   []string
+			retriedUID       types.UID
+		)
+		failReconnectDel.Store(true)
+		mc.deleteFn = func(_ context.Context, _, kind, namespace, name string, _ bool, options metav1.DeleteOptions) error {
+			if failReconnectDel.Load() {
+				return errors.New("simulated delete failure")
+			}
+			retryDelMu.Lock()
+			retriedDeleted = append(retriedDeleted, fmt.Sprintf("%s/%s/%s", kind, namespace, name))
+			if options.Preconditions != nil && options.Preconditions.UID != nil {
+				retriedUID = *options.Preconditions.UID
+			}
+			retryDelMu.Unlock()
+			return nil
+		}
+		wm.reconcileSourceStateAfterReconnect(reconSW, reconKey, map[types.UID]sourceObjState{})
+		wm.lock.Lock()
+		_, retainedOnDeleteErr := wm.dynamicWatchers[cmGVR].metadataCache[crossClone.GetUID()]
+		wm.lock.Unlock()
+		assert.True(t, retainedOnDeleteErr, "failed DeleteResource must retain cached clone for retry")
+
+		// Recover WITHOUT restoring reconSW.lastObjects and WITHOUT sending another source event!
+		failReconnectDel.Store(false)
+		require.Eventually(t, func() bool {
+			wm.lock.Lock()
+			_, stillInCache := wm.dynamicWatchers[cmGVR].metadataCache[crossClone.GetUID()]
+			pendingCount := len(wm.pendingCloneDeletes)
+			wm.lock.Unlock()
+			return !stillInCache && pendingCount == 0
+		}, time.Second, 5*time.Millisecond, "pending clone delete must retry and clear after transient API failure")
+		retryDelMu.Lock()
+		assert.Contains(t, retriedDeleted, "ConfigMap/target-ns/derived-cm")
+		assert.Equal(t, crossClone.GetUID(), retriedUID, "retry delete must preserve UID precondition")
+		assert.NotContains(t, retriedDeleted, "ConfigMap/target-ns/unrelated-cm", "unwatched Secret disappearing from namespace LIST must not delete another policy's clone")
+		retryDelMu.Unlock()
+		wm.lock.Lock()
+		_, unrelatedStillCached := wm.dynamicWatchers[cmGVR].metadataCache[unrelatedClone.GetUID()]
+		wm.lock.Unlock()
+		assert.True(t, unrelatedStillCached)
+		mc.deleteFn = nil
+
+		// 2. handleSourceDelete cleanup: requeues trigger if fast-path delete fails transiently, and deletes only matched watchedSources!
+		delSecClone := makeUnstructured("31", "", "v1", "Secret", "del-sec-clone", "target-ns", "uid-del-sec-clone", map[string]string{
+			kyverno.LabelAppManagedBy:       kyverno.ValueKyvernoApp,
+			common.GenerateTriggerUIDLabel:  string(tr.UID),
+			common.GenerateSourceUIDLabel:   "uid-fast-del-sec",
+			common.GeneratePolicyLabel:      "pol-dual-list",
+			common.GeneratePolicyScopeLabel: common.GeneratePolicyScopeCluster,
+		})
+		dw.metadataCache[delSecClone.GetUID()] = Resource{
+			Name:      delSecClone.GetName(),
+			Namespace: delSecClone.GetNamespace(),
+			PolicyKey: "pol-dual-list",
+			Hash:      "hash-del-sec",
+			Labels:    delSecClone.GetLabels(),
+			Data:      delSecClone,
+		}
+		delete(dw.metadataCache, prodClone.GetUID())
+		wm.watchedSources["pol-dual-list"][tr.UID] = triggerWatchedSources{
+			trigger:             tr,
+			commitSeq:           8,
+			complete:            true,
+			allowDirectClone:    true,
+			expectedDownstreams: 1,
+			sources: []libs.WatchedSource{
+				{GVR: secretGVR, Namespace: "source-ns", Name: "fast-del-sec", Found: true, UID: "uid-fast-del-sec"},
+			},
+		}
+		requeuesBeforeFastFail := fallbackRequeues.Load()
+		var failFastDel atomic.Bool
+		failFastDel.Store(true)
+		mc.deleteFn = func(_ context.Context, _, _, _, _ string, _ bool, _ metav1.DeleteOptions) error {
+			if failFastDel.Load() {
+				return errors.New("simulated fast-path delete failure")
+			}
+			return nil
+		}
+		wm.handleSourceDelete(reconSW, reconKey, makeUnstructured("10", "", "v1", "Secret", "fast-del-sec", "source-ns", "uid-fast-del-sec", nil))
+		assert.Equal(t, requeuesBeforeFastFail+1, fallbackRequeues.Load(), "failed fast-path clone deletion must not suppress trigger requeue")
+		failFastDel.Store(false)
+		require.Eventually(t, func() bool {
+			wm.lock.Lock()
+			_, stillCachedFast := dw.metadataCache[delSecClone.GetUID()]
+			wm.lock.Unlock()
+			return !stillCachedFast
+		}, time.Second, 5*time.Millisecond)
+		mc.deleteFn = nil
+
+		delClone, delRes := makeCrossCloneRes("pol-dual-list", "derived-cm", "uid-cross-cm", tr.UID, "uid-deleted-sec")
+		wm.watchedSources["pol-dual-list"][tr.UID] = triggerWatchedSources{
+			trigger:   tr,
+			commitSeq: 9,
+			complete:  true,
+			sources: []libs.WatchedSource{
+				{GVR: secretGVR, Namespace: "source-ns", Name: "deleted-sec", Found: true, UID: "uid-deleted-sec"},
+			},
+		}
+		wm.dynamicWatchers[cmGVR].metadataCache[delClone.GetUID()] = delRes
+		mc.deleted = nil
+		wm.handleSourceDelete(reconSW, reconKey, makeUnstructured("10", "", "v1", "Secret", "unrelated-sec", "source-ns", "uid-unrelated-sec", nil))
+		assert.Empty(t, mc.deleted, "handleSourceDelete for unwatched Secret must not delete another policy's clone")
+
+		deletedSrcObj := makeUnstructured("10", "", "v1", "Secret", "deleted-sec", "source-ns", "uid-deleted-sec", nil)
+		wm.handleSourceDelete(reconSW, reconKey, deletedSrcObj)
+		assert.Contains(t, mc.deleted, "ConfigMap/target-ns/derived-cm", "handleSourceDelete must delete cross-GVR cached clone")
+		_, stillCachedAfterDel := wm.dynamicWatchers[cmGVR].metadataCache[delClone.GetUID()]
+		assert.False(t, stillCachedAfterDel)
+
+		// 3. sourceChangedSinceObservationForTrigger catch-up cleanup: transient GET error retains clone; NotFound deletes only matching (policyKey, triggerUID) clone and tests each filter independently!
+		catchScheme := runtime.NewScheme()
+		catchDyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(catchScheme, map[schema.GroupVersionResource]string{
+			secretGVR: "SecretList",
+		})
+		var failCatchGet atomic.Bool
+		failCatchGet.Store(true)
+		catchDyn.PrependReactor("get", "secrets", func(_ ktesting.Action) (bool, runtime.Object, error) {
+			if failCatchGet.Load() {
+				return true, nil, errors.New("transient apiserver get error")
+			}
+			return false, nil, nil
+		})
+		mc.deleted = nil
+		wm.client = &dynBackedMockClient{MockClient: mc, dyn: catchDyn}
+		catchClone, catchRes := makeCrossCloneRes("pol-dual-list", "derived-cm", "uid-cross-cm", tr.UID, "uid-catchup-sec")
+		samePolOtherTrClone, samePolOtherTrRes := makeCrossCloneRes("pol-dual-list", "same-pol-other-tr-cm", "uid-same-pol-other-tr", "uid-other-tr", "uid-catchup-sec")
+		otherPolSameTrClone, otherPolSameTrRes := makeCrossCloneRes("other-pol", "other-pol-same-tr-cm", "uid-other-pol-same-tr", tr.UID, "uid-catchup-sec")
+		wm.dynamicWatchers[cmGVR].metadataCache[catchClone.GetUID()] = catchRes
+		wm.dynamicWatchers[cmGVR].metadataCache[samePolOtherTrClone.GetUID()] = samePolOtherTrRes
+		wm.dynamicWatchers[cmGVR].metadataCache[otherPolSameTrClone.GetUID()] = otherPolSameTrRes
+		observedSrc := libs.WatchedSource{
+			GVR:       secretGVR,
+			Namespace: "source-ns",
+			Name:      "catchup-sec",
+			Found:     true,
+			UID:       "uid-catchup-sec",
+		}
+
+		changed, catchErr := wm.sourceChangedSinceObservationForTrigger(context.Background(), "pol-dual-list", tr.UID, observedSrc)
+		require.Error(t, catchErr)
+		assert.False(t, changed)
+		assert.Empty(t, mc.deleted, "transient catch-up GET error must not delete cached clone")
+		_, retainedOnGetErr := wm.dynamicWatchers[cmGVR].metadataCache[catchClone.GetUID()]
+		assert.True(t, retainedOnGetErr)
+
+		failCatchGet.Store(false)
+		changed, catchErr = wm.sourceChangedSinceObservationForTrigger(context.Background(), "pol-dual-list", tr.UID, observedSrc)
+		require.NoError(t, catchErr)
+		assert.True(t, changed, "NotFound on previously Found source must report changed")
+		assert.Contains(t, mc.deleted, "ConfigMap/target-ns/derived-cm", "NotFound catch-up must delete cross-GVR cached clone for matching trigger")
+		assert.NotContains(t, mc.deleted, "ConfigMap/target-ns/same-pol-other-tr-cm", "triggerUID filter must protect another trigger's clone under the same policy")
+		assert.NotContains(t, mc.deleted, "ConfigMap/target-ns/other-pol-same-tr-cm", "policyKey filter must protect another policy's clone on the same trigger")
+		_, retainedAfterNotFound := wm.dynamicWatchers[cmGVR].metadataCache[catchClone.GetUID()]
+		assert.False(t, retainedAfterNotFound)
+		_, samePolOtherTrCached := wm.dynamicWatchers[cmGVR].metadataCache[samePolOtherTrClone.GetUID()]
+		assert.True(t, samePolOtherTrCached, "same-policy different-trigger control clone must remain cached")
+		_, otherPolSameTrCached := wm.dynamicWatchers[cmGVR].metadataCache[otherPolSameTrClone.GetUID()]
+		assert.True(t, otherPolSameTrCached, "different-policy same-trigger control clone must remain cached")
+		wm.client = mc
+
+		// 4. handleDelete on an isolated WatchManager must NOT recreate a clone whose source-delete cleanup is pending!
+		pendMC := &MockClient{}
+		pendClone, pendRes := makeCrossCloneRes("pol-dual-list", "pend-del-cm", "uid-pend-del-cm", tr.UID, "uid-pend-src")
+		pendWM := &WatchManager{
+			log:    logging.WithName("test"),
+			client: pendMC,
+			dynamicWatchers: map[schema.GroupVersionResource]*watcher{
+				cmGVR: {
+					watcher:       watch.MockWatcher{StopFunc: func() {}},
+					metadataCache: map[types.UID]Resource{pendClone.GetUID(): pendRes},
+				},
+			},
+			pendingCloneDeletes: map[pendingCloneDeleteKey]string{
+				{
+					gvr:           cmGVR,
+					policyKey:     "pol-dual-list",
+					triggerUID:    tr.UID,
+					sourceUID:     "uid-pend-src",
+					downstreamUID: pendClone.GetUID(),
+				}: "",
+			},
+		}
+		pendWM.handleDelete(pendClone, cmGVR)
+		assert.Empty(t, pendMC.created, "handleDelete must not recreate clone while pending source-delete cleanup owns its deletion")
+		assert.Empty(t, pendMC.applied)
+		_, pendStillCached := pendWM.dynamicWatchers[cmGVR].metadataCache[pendClone.GetUID()]
+		assert.False(t, pendStillCached)
+		assert.Empty(t, pendWM.pendingCloneDeletes)
+
+		// 5. Retry conditional DELETE (UID + ResourceVersion):
+		//    5a) In-place clone refresh between selection and DELETE returns 409 Conflict -> re-read sees new source-uid and discards stale cleanup!
+		refreshClone, refreshRes := makeCrossCloneRes("pol-dual-list", "refresh-cm", "uid-refresh-cm", tr.UID, "uid-src-old")
+		wm.dynamicWatchers[cmGVR].metadataCache[refreshClone.GetUID()] = refreshRes
+		var (
+			failInitialRefreshDel atomic.Bool
+			refreshRetryAttempts  atomic.Int32
+			sawRVPrecond          atomic.Value
+		)
+		failInitialRefreshDel.Store(true)
+		mc.getFn = func(_ context.Context, _, _, _, name string) (*unstructured.Unstructured, error) {
+			if name == "refresh-cm" {
+				refreshed := refreshClone.DeepCopy()
+				refreshed.SetResourceVersion("31")
+				lbls := refreshed.GetLabels()
+				lbls[common.GenerateSourceUIDLabel] = "uid-src-new"
+				refreshed.SetLabels(lbls)
+				return refreshed, nil
+			}
+			return nil, apierrors.NewNotFound(cmGVR.GroupResource(), name)
+		}
+		mc.deleteFn = func(_ context.Context, _, _, _, _ string, _ bool, options metav1.DeleteOptions) error {
+			if failInitialRefreshDel.Load() {
+				return errors.New("initial transient delete error")
+			}
+			refreshRetryAttempts.Add(1)
+			if options.Preconditions != nil && options.Preconditions.ResourceVersion != nil {
+				sawRVPrecond.Store(*options.Preconditions.ResourceVersion)
+			}
+			// Simulate in-place clone refresh updating RV to 31 before retry DELETE lands!
+			return apierrors.NewConflict(cmGVR.GroupResource(), "refresh-cm", errors.New("rv conflict"))
+		}
+		assert.False(t, wm.deleteClonesByPolicyTriggerSourceUID(context.Background(), "pol-dual-list", tr.UID, "uid-src-old"))
+		failInitialRefreshDel.Store(false)
+		require.Eventually(t, func() bool {
+			wm.lock.Lock()
+			pendingCount := len(wm.pendingCloneDeletes)
+			wm.lock.Unlock()
+			return pendingCount == 0
+		}, time.Second, 5*time.Millisecond, "stale cleanup must be discarded when conflict re-read observes new source UID")
+		assert.Equal(t, "30", sawRVPrecond.Load(), "retry DELETE must include checked ResourceVersion precondition")
+		assert.Equal(t, int32(1), refreshRetryAttempts.Load(), "discarded stale cleanup must not issue another DELETE against refreshed clone")
+
+		//    5b) Conflict where live object still carries the SAME deleted source UID records the checked RV in pendingCloneDeletes (without mutating cached desired Data) and retries until deleted!
+		bumpClone, bumpRes := makeCrossCloneRes("pol-dual-list", "bump-cm", "uid-bump-cm", tr.UID, "uid-src-bump")
+		bumpClone.SetResourceVersion("40")
+		require.NoError(t, unstructured.SetNestedField(bumpClone.Object, "desired", "data", "k"))
+		bumpRes.Data = bumpClone
+		wm.dynamicWatchers[cmGVR].metadataCache[bumpClone.GetUID()] = bumpRes
+		var (
+			failInitialBumpDel     atomic.Bool
+			deletedWithNewRV       atomic.Bool
+			cachedDesiredPreserved atomic.Bool
+		)
+		failInitialBumpDel.Store(true)
+		mc.getFn = func(_ context.Context, _, _, _, name string) (*unstructured.Unstructured, error) {
+			if name == "bump-cm" {
+				bumped := bumpClone.DeepCopy()
+				bumped.SetResourceVersion("41")
+				_ = unstructured.SetNestedField(bumped.Object, "user-drift", "data", "k")
+				return bumped, nil
+			}
+			return nil, apierrors.NewNotFound(cmGVR.GroupResource(), name)
+		}
+		mc.deleteFn = func(_ context.Context, _, _, _, _ string, _ bool, options metav1.DeleteOptions) error {
+			if failInitialBumpDel.Load() {
+				return errors.New("initial transient delete error")
+			}
+			if options.Preconditions != nil && options.Preconditions.ResourceVersion != nil {
+				if *options.Preconditions.ResourceVersion == "40" {
+					return apierrors.NewConflict(cmGVR.GroupResource(), "bump-cm", errors.New("rv bumped to 41"))
+				}
+				if *options.Preconditions.ResourceVersion == "41" {
+					wm.lock.Lock()
+					val, _, _ := unstructured.NestedString(wm.dynamicWatchers[cmGVR].metadataCache[bumpClone.GetUID()].Data.Object, "data", "k")
+					wm.lock.Unlock()
+					cachedDesiredPreserved.Store(val == "desired")
+					deletedWithNewRV.Store(true)
+					return nil
+				}
+			}
+			return errors.New("missing expected RV precondition")
+		}
+		assert.False(t, wm.deleteClonesByPolicyTriggerSourceUID(context.Background(), "pol-dual-list", tr.UID, "uid-src-bump"))
+		failInitialBumpDel.Store(false)
+		require.Eventually(t, func() bool {
+			wm.lock.Lock()
+			_, stillCachedBump := wm.dynamicWatchers[cmGVR].metadataCache[bumpClone.GetUID()]
+			pendingCount := len(wm.pendingCloneDeletes)
+			wm.lock.Unlock()
+			return !stillCachedBump && pendingCount == 0 && deletedWithNewRV.Load()
+		}, time.Second, 5*time.Millisecond, "conflict with unchanged source UID must refresh RV and retry deletion")
+		assert.True(t, cachedDesiredPreserved.Load(), "conflict re-read must not overwrite cached desired Data")
+		mc.deleteFn = nil
+		mc.getFn = nil
+	})
+
+	t.Run("RemoveTriggerSources invalidates in-flight tokens and failed second pass stops pass-one watchers", func(t *testing.T) {
+		t.Parallel()
+		scheme := runtime.NewScheme()
+		dynFake := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+			secretGVR: "SecretList",
+		})
+		dynFake.PrependWatchReactor("secrets", func(_ ktesting.Action) (bool, watch.Interface, error) {
+			return true, watch.NewRaceFreeFake(), nil
+		})
+		disco := dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{secretGVR})
+		client := dclient.NewFakeClientWithDisco(dynFake, nil, disco)
+
+		wm := NewWatchManager(logging.WithName("test"), client)
+		t.Cleanup(wm.Shutdown)
+
+		tr := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "ns-1", UID: "uid-tr-rem"}
+
+		// 1. Pre-removal token must be rejected by both SyncSourceWatchersWithToken and AddSourceWatchersWithToken!
+		staleToken := wm.NextSourceEvalToken("pol-rem", tr.UID)
+		wm.RemoveTriggerSources("pol-rem", &tr)
+
+		srcPass1 := libs.WatchedSource{GVR: secretGVR, Namespace: "ns-pass1", Name: "s1", Found: false}
+		require.NoError(t, wm.SyncSourceWatchersWithToken("pol-rem", &tr, []libs.WatchedSource{srcPass1}, staleToken))
+		require.NoError(t, wm.AddSourceWatchersWithToken("pol-rem", &tr, []libs.WatchedSource{srcPass1}, staleToken))
+
+		wm.lock.Lock()
+		_, resurrected := wm.watchedSources["pol-rem"]
+		liveWatchers := len(wm.sourceWatchers)
+		wm.lock.Unlock()
+		assert.False(t, resurrected, "pre-removal token must not resurrect removed trigger sources")
+		assert.Zero(t, liveWatchers, "no source watcher should be started for invalidated pre-removal token")
+
+		// 1b. Newer empty-source evaluation (sources == nil) must tombstone older concurrent tokens so late registration cannot resurrect stale watches!
+		olderTok := wm.NextSourceEvalToken("pol-empty-tomb", tr.UID)
+		newerEmptyTok := wm.NextSourceEvalToken("pol-empty-tomb", tr.UID)
+		require.NoError(t, wm.SyncSourceWatchersWithToken("pol-empty-tomb", &tr, nil, newerEmptyTok))
+		require.NoError(t, wm.SyncSourceWatchersWithToken("pol-empty-tomb", &tr, []libs.WatchedSource{srcPass1}, olderTok))
+		require.NoError(t, wm.AddSourceWatchersWithToken("pol-empty-tomb", &tr, []libs.WatchedSource{srcPass1}, olderTok))
+		wm.lock.Lock()
+		_, resurrectedAfterEmpty := wm.watchedSources["pol-empty-tomb"]
+		liveAfterEmpty := len(wm.sourceWatchers)
+		wm.lock.Unlock()
+		assert.False(t, resurrectedAfterEmpty, "older token must not overwrite newer empty-source result")
+		assert.Zero(t, liveAfterEmpty)
+
+		// 2. Multi-pass registration failure: pre-seed curEntry with ns-pass2-fail behind a temporarily live
+		// watcher that closes right before merge check so pass 1 installs ns-pass1 and pass 2 fails on ns-pass2-fail!
+		closedSW := &sourceWatcher{closed: false}
+		keyPass2 := sourceWatchKey{GVR: secretGVR, Namespace: "ns-pass2-fail"}
+		keyPass1 := sourceWatchKey{GVR: secretGVR, Namespace: "ns-pass1"}
+		freshToken := wm.NextSourceEvalToken("pol-multipass", tr.UID)
+		wm.lock.Lock()
+		wm.sourceWatchers[keyPass2] = closedSW
+		wm.watchedSources["pol-multipass"] = map[types.UID]triggerWatchedSources{
+			tr.UID: {
+				trigger:   tr,
+				sources:   []libs.WatchedSource{{GVR: secretGVR, Namespace: "ns-pass2-fail", Name: "s2"}},
+				commitSeq: 1,
+			},
+		}
+		wm.lock.Unlock()
+
+		// Mark keyPass2 closed during pass 1's unlocked LIST of ns-pass1 so pass 1 installs ns-pass1 and loops to pass 2!
+		var installedPass1SW *sourceWatcher
+		dynFake.PrependReactor("list", "secrets", func(action ktesting.Action) (bool, runtime.Object, error) {
+			la := action.(ktesting.ListAction)
+			if la.GetNamespace() == "ns-pass1" {
+				closedSW.markClosed()
+				return false, nil, nil
+			}
+			if la.GetNamespace() == "ns-pass2-fail" {
+				wm.lock.Lock()
+				installedPass1SW = wm.sourceWatchers[keyPass1]
+				wm.lock.Unlock()
+				return true, nil, errors.New("simulated pass-2 list error")
+			}
+			return false, nil, nil
+		})
+
+		err := wm.AddSourceWatchersWithToken("pol-multipass", &tr, []libs.WatchedSource{srcPass1}, freshToken)
+		require.Error(t, err)
+
+		require.NotNil(t, installedPass1SW, "pass 1 must have installed a sourceWatcher before pass 2 ran")
+		assert.True(t, installedPass1SW.isStopped(), "pass 1 sourceWatcher must be stopped on pass 2 error")
+		wm.lock.Lock()
+		_, leakedPass1 := wm.sourceWatchers[keyPass1]
+		wm.lock.Unlock()
+		assert.False(t, leakedPass1, "watcher installed in pass 1 must be stopped and removed when pass 2 fails")
+		require.Eventually(t, installedPass1SW.isClosed, time.Second, 5*time.Millisecond, "pass 1 runSourceWatcher goroutine must exit on pass 2 error")
+	})
+
+	t.Run("WatchManager retry fallback preserves separate CREATE UPDATE and empty operation batches", func(t *testing.T) {
+		t.Parallel()
+		wm := NewWatchManager(logging.WithName("test"), dclient.NewEmptyFakeClient())
+		wm.sourceRetryInterval = 5 * time.Millisecond
+		t.Cleanup(wm.Shutdown)
+
+		type seenBatch struct {
+			op   admissionv1.Operation
+			uids []types.UID
+		}
+		var (
+			mu      sync.Mutex
+			seen    []seenBatch
+			blockOp atomic.Bool
+		)
+		blockOp.Store(true)
+		requeueFn := func(ctx context.Context, _ string, triggers []kyverno.ResourceSpec) ([]kyverno.ResourceSpec, error) {
+			if blockOp.Load() {
+				return triggers, errors.New("temporary failure")
+			}
+			var uids []types.UID
+			for _, tr := range triggers {
+				uids = append(uids, tr.UID)
+			}
+			mu.Lock()
+			seen = append(seen, seenBatch{op: SourceEventOperationFromContext(ctx), uids: uids})
+			mu.Unlock()
+			return nil, nil
+		}
+
+		trCreate := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "ns-c", UID: "uid-c"}
+		trUpdate := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "ns-u", UID: "uid-u"}
+		trEmpty := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "ns-e", UID: "uid-e"}
+
+		wm.dispatchRequeueWithOp(requeueFn, admissionv1.Create, map[string][]kyverno.ResourceSpec{"pol-op": {trCreate}})
+		wm.dispatchRequeueWithOp(requeueFn, admissionv1.Update, map[string][]kyverno.ResourceSpec{"pol-op": {trUpdate}})
+		wm.dispatchRequeueWithOp(requeueFn, "", map[string][]kyverno.ResourceSpec{"pol-op": {trEmpty}})
+
+		blockOp.Store(false)
+		require.Eventually(t, func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return len(seen) == 3
+		}, time.Second, 5*time.Millisecond)
+
+		mu.Lock()
+		defer mu.Unlock()
+		assert.ElementsMatch(t, []seenBatch{
+			{op: admissionv1.Create, uids: []types.UID{"uid-c"}},
+			{op: admissionv1.Update, uids: []types.UID{"uid-u"}},
+			{op: "", uids: []types.UID{"uid-e"}},
+		}, seen)
+	})
+
+	t.Run("MarkTriggerSkippedWithToken rejects stale skips and blocks propagation independently of live exception callback", func(t *testing.T) {
+		t.Parallel()
+		fakeClient, err := dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			secretGVR: "SecretList",
+		})
+		require.NoError(t, err)
+		fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{secretGVR}))
+
+		wm := NewWatchManager(logging.WithName("test"), fakeClient)
+		t.Cleanup(wm.Shutdown)
+
+		tr := kyverno.ResourceSpec{APIVersion: "v1", Kind: "Namespace", Name: "ns-skip", UID: "uid-tr-skip"}
+		tokStaleSkip := wm.NextSourceEvalToken("pol-skip-order", tr.UID)
+		tokNewerPass := wm.NextSourceEvalToken("pol-skip-order", tr.UID)
+
+		// Newer passing evaluation commits watchedSources first.
+		require.NoError(t, wm.SyncSourceWatchersWithState("pol-skip-order", &tr, []libs.WatchedSource{{
+			GVR:       secretGVR,
+			Namespace: "source-ns",
+			Name:      "sec-live",
+		}}, tokNewerPass, true, true, 1))
+
+		// Older concurrent evaluation returning RuleStatusSkip must NOT remove watchedSources or set skippedTriggers!
+		wm.MarkTriggerSkippedWithToken("pol-skip-order", &tr, tokStaleSkip)
+		wm.lock.Lock()
+		_, stillTracked := wm.watchedSources["pol-skip-order"][tr.UID]
+		isSkipped := wm.isTriggerSkippedLocked("pol-skip-order", tr.UID)
+		wm.lock.Unlock()
+		assert.True(t, stillTracked, "stale skip token must not drop newer source registration")
+		assert.False(t, isSkipped, "stale skip token must not mark trigger skipped")
+
+		// Conversely, a current skip token drops watchedSources, marks skipped, and rejects a stale passing commit!
+		tokStalePass := wm.NextSourceEvalToken("pol-skip-order", tr.UID)
+		tokCurrentSkip := wm.NextSourceEvalToken("pol-skip-order", tr.UID)
+		wm.MarkTriggerSkippedWithToken("pol-skip-order", &tr, tokCurrentSkip)
+		require.NoError(t, wm.SyncSourceWatchersWithState("pol-skip-order", &tr, []libs.WatchedSource{{
+			GVR:       secretGVR,
+			Namespace: "source-ns",
+			Name:      "sec-resurrect",
+		}}, tokStalePass, true, true, 1))
+		wm.lock.Lock()
+		_, trackedAfterCurrentSkip := wm.watchedSources["pol-skip-order"][tr.UID]
+		skippedAfterCurrentSkip := wm.isTriggerSkippedLocked("pol-skip-order", tr.UID)
+		wm.lock.Unlock()
+		assert.False(t, trackedAfterCurrentSkip, "current skip must remove source registration and reject older pass")
+		assert.True(t, skippedAfterCurrentSkip, "current skip marker must remain set")
+
+		// Independent skip-marker watcher test: cached clone, NO tracked sources, and policyHasExceptions returning FALSE.
+		makeSkipMarkerFixture := func(withMarker bool) (*MockClient, *WatchManager, *watcher, *unstructured.Unstructured) {
+			cloned := makeUnstructured("2", "", "v1", "Secret", "sec-clone", "target-ns", "uid-skip-clone", map[string]string{
+				kyverno.LabelAppManagedBy:       kyverno.ValueKyvernoApp,
+				common.GeneratePolicyLabel:      "pol-marker-only",
+				common.GeneratePolicyScopeLabel: common.GeneratePolicyScopeCluster,
+				common.GenerateTriggerUIDLabel:  string(tr.UID),
+				common.GenerateSourceUIDLabel:   "uid-marker-src",
+			})
+			require.NoError(t, unstructured.SetNestedField(cloned.Object, "djE=", "data", "k"))
+			mc := &MockClient{listItems: []unstructured.Unstructured{*cloned}}
+			dw := &watcher{metadataCache: map[types.UID]Resource{
+				cloned.GetUID(): {
+					Name:      cloned.GetName(),
+					Namespace: cloned.GetNamespace(),
+					Labels:    cloned.GetLabels(),
+					Hash:      reportutils.CalculateResourceHash(*cloned),
+					Data:      cloned,
+					PolicyKey: "pol-marker-only",
+				},
+			}}
+			fixtureWM := &WatchManager{
+				log:             logging.WithName("test"),
+				client:          mc,
+				dynamicWatchers: map[schema.GroupVersionResource]*watcher{secretGVR: dw},
+				policyHasExceptions: func(string) bool {
+					return false
+				},
+			}
+			if withMarker {
+				fixtureWM.MarkTriggerSkipped("pol-marker-only", &tr)
+			}
+			updatedSrc := makeUnstructured("3", "", "v1", "Secret", "sec-src", "source-ns", "uid-marker-src", nil)
+			require.NoError(t, unstructured.SetNestedField(updatedSrc.Object, "djI=", "data", "k"))
+			return mc, fixtureWM, dw, updatedSrc
+		}
+
+		mcSkipped, wmSkipped, dwSkipped, srcSkipped := makeSkipMarkerFixture(true)
+		wmSkipped.handleUpdateFromWatcher(dwSkipped, srcSkipped, secretGVR)
+		assert.Empty(t, mcSkipped.updated, "skippedTriggers marker alone must block propagation when watchedSources is empty and policyHasExceptions is false")
+
+		mcControl, wmControl, dwControl, srcControl := makeSkipMarkerFixture(false)
+		wmControl.handleUpdateFromWatcher(dwControl, srcControl, secretGVR)
+		assert.Len(t, mcControl.updated, 1, "identical fixture without skippedTriggers marker must permit propagation")
+	})
+
+	t.Run("RemoveWatchersForPolicy drains admitted clone deletes blocks unstarted ones and 409 rechecks live ownership", func(t *testing.T) {
+		t.Parallel()
+		cmGVR := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
+		makeClone := func(policyKey, name string, cloneUID, triggerUID, sourceUID types.UID) (*unstructured.Unstructured, Resource) {
+			obj := makeUnstructured("10", "", "v1", "ConfigMap", name, "target-ns", cloneUID, map[string]string{
+				kyverno.LabelAppManagedBy:       kyverno.ValueKyvernoApp,
+				common.GeneratePolicyLabel:      policyKey,
+				common.GeneratePolicyScopeLabel: common.GeneratePolicyScopeCluster,
+				common.GenerateTriggerUIDLabel:  string(triggerUID),
+				common.GenerateSourceUIDLabel:   string(sourceUID),
+			})
+			return obj, Resource{
+				Name:      obj.GetName(),
+				Namespace: obj.GetNamespace(),
+				PolicyKey: policyKey,
+				Hash:      "h",
+				Labels:    obj.GetLabels(),
+				Data:      obj,
+			}
+		}
+
+		// 1. Policy removal drains the 1st already-admitted DELETE and cancels the 2nd unstarted candidate!
+		clone1, res1 := makeClone("pol-remove-coord", "clone-1", "uid-clone-1", "uid-tr-1", "uid-del-src")
+		clone2, res2 := makeClone("pol-remove-coord", "clone-2", "uid-clone-2", "uid-tr-1", "uid-del-src")
+		mcCoord := &MockClient{}
+		firstStarted := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var releaseFirstOnce sync.Once
+		releaseFirstFn := func() {
+			releaseFirstOnce.Do(func() { close(releaseFirst) })
+		}
+		var (
+			coordDelMu   sync.Mutex
+			coordDeleted []string
+		)
+		mcCoord.deleteFn = func(_ context.Context, _, _, _, name string, _ bool, _ metav1.DeleteOptions) error {
+			coordDelMu.Lock()
+			first := len(coordDeleted) == 0
+			coordDeleted = append(coordDeleted, name)
+			coordDelMu.Unlock()
+			if first {
+				close(firstStarted)
+				<-releaseFirst
+			}
+			return nil
+		}
+		wmCoord := NewWatchManager(logging.WithName("test"), mcCoord)
+		t.Cleanup(wmCoord.Shutdown)
+		t.Cleanup(releaseFirstFn)
+		wmCoord.policyRefs["pol-remove-coord"] = []schema.GroupVersionResource{cmGVR}
+		wmCoord.refCount[cmGVR] = 1
+		wmCoord.dynamicWatchers[cmGVR] = &watcher{
+			watcher: watch.MockWatcher{StopFunc: func() {}},
+			metadataCache: map[types.UID]Resource{
+				clone1.GetUID(): res1,
+				clone2.GetUID(): res2,
+			},
+		}
+
+		cleanupDone := make(chan bool, 1)
+		go func() {
+			cleanupDone <- wmCoord.deleteClonesByPolicyTriggerSourceUID(context.Background(), "pol-remove-coord", "uid-tr-1", "uid-del-src")
+		}()
+		select {
+		case <-firstStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for first clone DELETE to start")
+		}
+
+		var removeFinished atomic.Bool
+		removeDone := make(chan struct{})
+		go func() {
+			wmCoord.RemoveWatchersForPolicy("pol-remove-coord", false)
+			removeFinished.Store(true)
+			close(removeDone)
+		}()
+
+		// Give RemoveWatchersForPolicy time to clear caches and block waiting on the admitted in-flight DELETE.
+		require.Eventually(t, func() bool {
+			wmCoord.lock.Lock()
+			_, hasRefs := wmCoord.policyRefs["pol-remove-coord"]
+			wmCoord.lock.Unlock()
+			return !hasRefs
+		}, time.Second, 2*time.Millisecond)
+		assert.False(t, removeFinished.Load(), "RemoveWatchersForPolicy must wait for already-admitted clone DELETE to finish")
+
+		releaseFirstFn()
+		select {
+		case <-removeDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for RemoveWatchersForPolicy to drain admitted clone DELETE")
+		}
+		select {
+		case <-cleanupDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for deleteClonesByPolicyTriggerSourceUID to return")
+		}
+
+		coordDelMu.Lock()
+		gotCoordDeleted := append([]string(nil), coordDeleted...)
+		coordDelMu.Unlock()
+		assert.Len(t, gotCoordDeleted, 1, "unstarted second clone DELETE must be canceled once RemoveWatchersForPolicy runs")
+
+		// 2. 409 Conflict where live object keeps UID + source-uid but changes trigger-uid (or StopWatchers clears map during GET) must discard cleanup without retrying or panicking!
+		reassignedClone, reassignedRes := makeClone("pol-reassigned", "reassigned-cm", "uid-reassigned", "uid-tr-old", "uid-src-shared")
+		mcReassign := &MockClient{}
+		var reassignDeletes atomic.Int32
+		mcReassign.deleteFn = func(_ context.Context, _, _, _, _ string, _ bool, _ metav1.DeleteOptions) error {
+			reassignDeletes.Add(1)
+			return apierrors.NewConflict(cmGVR.GroupResource(), "reassigned-cm", errors.New("rv conflict"))
+		}
+		mcReassign.getFn = func(_ context.Context, _, _, _, _ string) (*unstructured.Unstructured, error) {
+			live := reassignedClone.DeepCopy()
+			live.SetResourceVersion("11")
+			lbls := live.GetLabels()
+			lbls[common.GenerateTriggerUIDLabel] = "uid-tr-new"
+			live.SetLabels(lbls)
+			return live, nil
+		}
+		wmReassign := NewWatchManager(logging.WithName("test"), mcReassign)
+		wmReassign.sourceRetryInterval = 5 * time.Millisecond
+		t.Cleanup(wmReassign.Shutdown)
+		wmReassign.dynamicWatchers[cmGVR] = &watcher{
+			watcher:       watch.MockWatcher{StopFunc: func() {}},
+			metadataCache: map[types.UID]Resource{reassignedClone.GetUID(): reassignedRes},
+		}
+		assert.True(t, wmReassign.deleteClonesByPolicyTriggerSourceUID(context.Background(), "pol-reassigned", "uid-tr-old", "uid-src-shared"))
+		wmReassign.lock.Lock()
+		assert.Empty(t, wmReassign.pendingCloneDeletes, "live trigger ownership change on 409 must discard pending cleanup")
+		wmReassign.lock.Unlock()
+		assert.Equal(t, int32(1), reassignDeletes.Load())
+
+		// 3. StopWatchers clearing pendingCloneDeletes during an in-flight 409 Conflict GET must not nil-map panic!
+		stopClone, stopRes := makeClone("pol-stop-409", "stop-409-cm", "uid-stop-409", "uid-tr-stop", "uid-src-stop")
+		mcStop := &MockClient{}
+		inConflictGet := make(chan struct{})
+		releaseConflictGet := make(chan struct{})
+		var releaseConflictOnce sync.Once
+		releaseConflictGetFn := func() {
+			releaseConflictOnce.Do(func() { close(releaseConflictGet) })
+		}
+		mcStop.deleteFn = func(_ context.Context, _, _, _, _ string, _ bool, _ metav1.DeleteOptions) error {
+			return apierrors.NewConflict(cmGVR.GroupResource(), "stop-409-cm", errors.New("rv conflict"))
+		}
+		mcStop.getFn = func(_ context.Context, _, _, _, _ string) (*unstructured.Unstructured, error) {
+			close(inConflictGet)
+			<-releaseConflictGet
+			live := stopClone.DeepCopy()
+			live.SetResourceVersion("12")
+			return live, nil
+		}
+		wmStop := NewWatchManager(logging.WithName("test"), mcStop)
+		t.Cleanup(wmStop.Shutdown)
+		t.Cleanup(releaseConflictGetFn)
+		wmStop.dynamicWatchers[cmGVR] = &watcher{
+			watcher:       watch.MockWatcher{StopFunc: func() {}},
+			metadataCache: map[types.UID]Resource{stopClone.GetUID(): stopRes},
+		}
+		del409Done := make(chan struct{})
+		go func() {
+			defer close(del409Done)
+			_ = wmStop.deleteClonesByPolicyTriggerSourceUID(context.Background(), "pol-stop-409", "uid-tr-stop", "uid-src-stop")
+		}()
+		select {
+		case <-inConflictGet:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for conflict GET to start")
+		}
+		stopDone := make(chan struct{})
+		go func() {
+			defer close(stopDone)
+			wmStop.StopWatchers()
+		}()
+		// Allow StopWatchers to clear pendingCloneDeletes and block draining inflightCloneDeletes, then release GET.
+		require.Eventually(t, func() bool {
+			wmStop.lock.Lock()
+			cleared := wmStop.pendingCloneDeletes == nil
+			wmStop.lock.Unlock()
+			return cleared
+		}, time.Second, 2*time.Millisecond)
+		releaseConflictGetFn()
+		select {
+		case <-del409Done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for conflict DELETE attempt to finish")
+		}
+		select {
+		case <-stopDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for StopWatchers to return")
+		}
+		wmStop.lock.Lock()
+		assert.Empty(t, wmStop.pendingCloneDeletes)
+		wmStop.lock.Unlock()
+
+		// 4. Two concurrent StopWatchers calls must both wait until an in-flight clone DELETE finishes!
+		concClone, concRes := makeClone("pol-conc-stop", "conc-stop-cm", "uid-conc-stop", "uid-tr-conc", "uid-src-conc")
+		mcConc := &MockClient{}
+		inConcDel := make(chan struct{})
+		releaseConcDel := make(chan struct{})
+		var releaseConcOnce sync.Once
+		releaseConcDelFn := func() {
+			releaseConcOnce.Do(func() { close(releaseConcDel) })
+		}
+		mcConc.deleteFn = func(_ context.Context, _, _, _, _ string, _ bool, _ metav1.DeleteOptions) error {
+			close(inConcDel)
+			<-releaseConcDel
+			return nil
+		}
+		wmConc := NewWatchManager(logging.WithName("test"), mcConc)
+		t.Cleanup(wmConc.Shutdown)
+		t.Cleanup(releaseConcDelFn)
+		drainCh := make(chan int, 4)
+		wmConc.onStopWatchersDrain = func(n int) {
+			drainCh <- n
+		}
+		wmConc.dynamicWatchers[cmGVR] = &watcher{
+			watcher:       watch.MockWatcher{StopFunc: func() {}},
+			metadataCache: map[types.UID]Resource{concClone.GetUID(): concRes},
+		}
+		concDelDone := make(chan struct{})
+		go func() {
+			defer close(concDelDone)
+			_ = wmConc.deleteClonesByPolicyTriggerSourceUID(context.Background(), "pol-conc-stop", "uid-tr-conc", "uid-src-conc")
+		}()
+		select {
+		case <-inConcDel:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for blocked clone DELETE to start")
+		}
+		var stop1Finished, stop2Finished atomic.Bool
+		stop1Done := make(chan struct{})
+		stop2Done := make(chan struct{})
+		go func() {
+			wmConc.StopWatchers()
+			stop1Finished.Store(true)
+			close(stop1Done)
+		}()
+		select {
+		case n1 := <-drainCh:
+			assert.Equal(t, 1, n1, "first StopWatchers must select the blocked clone DELETE channel")
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for first StopWatchers drain barrier")
+		}
+		go func() {
+			wmConc.StopWatchers()
+			stop2Finished.Store(true)
+			close(stop2Done)
+		}()
+		select {
+		case n2 := <-drainCh:
+			assert.Equal(t, 1, n2, "second StopWatchers must also select the blocked clone DELETE channel")
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for second StopWatchers drain barrier")
+		}
+		assert.False(t, stop1Finished.Load(), "first StopWatchers must wait for in-flight clone DELETE")
+		assert.False(t, stop2Finished.Load(), "concurrent second StopWatchers must also wait for in-flight clone DELETE")
+
+		releaseConcDelFn()
+		for _, ch := range []chan struct{}{stop1Done, stop2Done, concDelDone} {
+			select {
+			case <-ch:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for concurrent StopWatchers callers to finish")
+			}
+		}
+
+		// 5. Multi-item resource.List propagation updates ONLY the clone whose GenerateSourceUIDLabel matches the updated source!
+		listClone1, listRes1 := makeClone("pol-list-iso", "list-cm-1", "uid-list-c1", "uid-tr-list", "uid-list-src-1")
+		listClone2, listRes2 := makeClone("pol-list-iso", "list-cm-2", "uid-list-c2", "uid-tr-list", "uid-list-src-2")
+		listClone3, listRes3 := makeClone("pol-list-iso", "list-cm-3", "uid-list-c3", "uid-tr-list", "uid-list-src-3")
+		var (
+			updatedNamesMu sync.Mutex
+			updatedNames   []string
+		)
+		mcListIso := &MockClient{
+			// Deliberately return all 3 clones so handleUpdateFromWatcher's own source-UID guard is exercised.
+			listItems: []unstructured.Unstructured{*listClone1.DeepCopy(), *listClone2.DeepCopy(), *listClone3.DeepCopy()},
+			updateFn: func(obj interface{}) {
+				u := obj.(*unstructured.Unstructured).DeepCopy()
+				updatedNamesMu.Lock()
+				updatedNames = append(updatedNames, u.GetName())
+				updatedNamesMu.Unlock()
+			},
+		}
+		wmListIso := NewWatchManager(logging.WithName("test"), mcListIso)
+		t.Cleanup(wmListIso.Shutdown)
+		wmListIso.dynamicWatchers[cmGVR] = &watcher{
+			watcher: watch.MockWatcher{StopFunc: func() {}},
+			metadataCache: map[types.UID]Resource{
+				listClone1.GetUID(): listRes1,
+				listClone2.GetUID(): listRes2,
+				listClone3.GetUID(): listRes3,
+			},
+		}
+		updatedSrc2 := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"metadata": map[string]interface{}{
+					"name":            "src-cm-2",
+					"namespace":       "src-ns",
+					"uid":             "uid-list-src-2",
+					"resourceVersion": "55",
+				},
+				"data": map[string]interface{}{"k": "v2"},
+			},
+		}
+		wmListIso.handleUpdate(updatedSrc2, cmGVR)
+		updatedNamesMu.Lock()
+		gotUpdatedNames := append([]string(nil), updatedNames...)
+		updatedNamesMu.Unlock()
+		assert.Equal(t, []string{"list-cm-2"}, gotUpdatedNames, "source update must propagate only to clone matching sourceUID")
+	})
+}
+
+type listCountingClient struct {
+	*MockClient
+	onList func()
+}
+
+func (c *listCountingClient) ListResource(ctx context.Context, apiVersion, kind, namespace string, lselector *metav1.LabelSelector) (*unstructured.UnstructuredList, error) {
+	if c.onList != nil {
+		c.onList()
+	}
+	return c.MockClient.ListResource(ctx, apiVersion, kind, namespace, lselector)
+}
+
+type failingUpdateClient struct {
+	*MockClient
+}
+
+func (c *failingUpdateClient) UpdateResource(_ context.Context, _, _, _ string, _ interface{}, _ bool, _ ...string) (*unstructured.Unstructured, error) {
+	return nil, errors.New("simulated downstream update error")
+}
+
+type dynBackedMockClient struct {
+	*MockClient
+	dyn dynamic.Interface
+}
+
+func (c *dynBackedMockClient) GetDynamicInterface() dynamic.Interface {
+	return c.dyn
 }

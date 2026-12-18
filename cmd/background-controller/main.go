@@ -24,6 +24,7 @@ import (
 	mpolengine "github.com/kyverno/kyverno/pkg/cel/policies/mpol/engine"
 	"github.com/kyverno/kyverno/pkg/client/clientset/versioned"
 	kyvernoinformer "github.com/kyverno/kyverno/pkg/client/informers/externalversions"
+	policiesv1beta1informers "github.com/kyverno/kyverno/pkg/client/informers/externalversions/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/kyverno/kyverno/pkg/config"
 	globalcontextcontroller "github.com/kyverno/kyverno/pkg/controllers/globalcontext"
@@ -73,8 +74,16 @@ func createrLeaderControllers(
 	mpolEngine mpolengine.Engine,
 	mapper meta.RESTMapper,
 	reportsConfig reportutils.ReportingConfiguration,
-) ([]internal.Controller, error) {
+) ([]internal.Controller, *gpol.WatchManager, error) {
 	watchManager := gpol.NewWatchManager(logging.WithName("WatchManager"), dynamicClient)
+	var (
+		polexInformer  policiesv1beta1informers.PolicyExceptionInformer
+		exceptionScope celengine.ExceptionScope
+	)
+	if internal.PolicyExceptionEnabled() {
+		polexInformer = kyvernoInformer.Policies().V1beta1().PolicyExceptions()
+		exceptionScope = celengine.ExceptionScope(internal.ExceptionNamespace())
+	}
 	policyCtrl, err := policy.NewPolicyController(
 		kyvernoClient,
 		dynamicClient,
@@ -82,6 +91,8 @@ func createrLeaderControllers(
 		kyvernoInformer.Policies().V1beta1().NamespacedGeneratingPolicies(),
 		kyvernoInformer.Policies().V1beta1().MutatingPolicies(),
 		kyvernoInformer.Policies().V1beta1().NamespacedMutatingPolicies(),
+		polexInformer,
+		exceptionScope,
 		kyvernoInformer.Kyverno().V2().UpdateRequests(),
 		eventGenerator,
 		logging.WithName("PolicyController"),
@@ -93,7 +104,7 @@ func createrLeaderControllers(
 		gpolProvider,
 	)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	backgroundController := background.NewController(
 		kyvernoClient,
@@ -112,7 +123,7 @@ func createrLeaderControllers(
 	return []internal.Controller{
 		internal.NewController("policy-controller", policyCtrl, 2),
 		internal.NewController("background-controller", backgroundController, genWorkers),
-	}, err
+	}, watchManager, err
 }
 
 func main() {
@@ -365,7 +376,7 @@ func main() {
 				), metrics.BackgroundScan)
 
 				// create leader controllers
-				leaderControllers, err := createrLeaderControllers(
+				leaderControllers, watchManager, err := createrLeaderControllers(
 					genWorkers,
 					kubeInformer,
 					kyvernoInformer,
@@ -388,6 +399,11 @@ func main() {
 					logger.Error(err, "failed to create leader controllers")
 					os.Exit(1)
 				}
+				stopWatchers := context.AfterFunc(ctx, watchManager.Shutdown)
+				defer func() {
+					stopWatchers()
+					watchManager.Shutdown()
+				}()
 				// start informers and wait for cache sync
 				// Use ctx (leader election context) so informers/controllers stop when leadership is lost
 				if !internal.StartInformersAndWaitForCacheSync(ctx, logger, kyvernoInformer, kubeInformer) {
