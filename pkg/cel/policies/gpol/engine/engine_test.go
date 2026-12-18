@@ -573,4 +573,113 @@ func TestHandle(t *testing.T) {
 			assert.Nil(t, resp.Policies[0].Result)
 		})
 	})
+
+	t.Run("update objectSelector matches new object only and preserves oldObject for evaluation", func(t *testing.T) {
+		newMatcher := matching.NewMatcher()
+		polDef := &v1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-gpol-update-objectselector"},
+			Spec: v1beta1.GeneratingPolicySpec{
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					ObjectSelector: &metav1.LabelSelector{
+						MatchLabels: map[string]string{"team": "true"},
+						MatchExpressions: []metav1.LabelSelectorRequirement{{
+							Key:      "tier",
+							Operator: metav1.LabelSelectorOpNotIn,
+							Values:   []string{"platinum"},
+						}},
+					},
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+							Rule: admissionregistrationv1.Rule{
+								APIGroups:   []string{""},
+								APIVersions: []string{"v1"},
+								Resources:   []string{"namespaces"},
+							},
+						},
+					}},
+				},
+				MatchConditions: []admissionregistrationv1.MatchCondition{{
+					Name:       "saw-old-object",
+					Expression: "oldObject != null && oldObject.metadata.labels['team'] == 'true' && oldObject.metadata.labels['tier'] == 'bronze'",
+				}},
+			},
+		}
+		compiled, errs := compiler.NewCompiler().Compile(polDef, nil)
+		assert.Empty(t, errs)
+		pol := Policy{Policy: polDef, CompiledPolicy: compiled}
+		engWithMatcher := NewEngine(nsResolver, newMatcher)
+
+		mkNamespace := func(labels map[string]string) *unstructured.Unstructured {
+			rawLabels := make(map[string]any, len(labels))
+			for k, v := range labels {
+				rawLabels[k] = v
+			}
+			return &unstructured.Unstructured{
+				Object: map[string]any{
+					"apiVersion": "v1",
+					"kind":       "Namespace",
+					"metadata": map[string]any{
+						"name":   "gp-test",
+						"uid":    "ns-uid-1",
+						"labels": rawLabels,
+					},
+				},
+			}
+		}
+
+		cases := []struct {
+			name      string
+			newLabels map[string]string
+			wantMatch bool
+		}{
+			{
+				name:      "new matches objectSelector",
+				newLabels: map[string]string{"team": "true", "tier": "gold"},
+				wantMatch: true,
+			},
+			{
+				name:      "new fails negative NotIn expression while old matched",
+				newLabels: map[string]string{"team": "true", "tier": "platinum"},
+				wantMatch: false,
+			},
+			{
+				name:      "new removes matching label while old matched",
+				newLabels: map[string]string{"tier": "bronze"},
+				wantMatch: false,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				oldObj := mkNamespace(map[string]string{"team": "true", "tier": "bronze"})
+				newObj := mkNamespace(tc.newLabels)
+				updateReq := engine.Request(
+					ctx1,
+					schema.GroupVersionKind{Version: "v1", Kind: "Namespace"},
+					schema.GroupVersionResource{Version: "v1", Resource: "namespaces"},
+					"",
+					"gp-test",
+					"",
+					admissionv1.Update,
+					v1.UserInfo{},
+					newObj,
+					oldObj,
+					false,
+					nil,
+				)
+
+				resp, err := engWithMatcher.Handle(context.TODO(), updateReq, pol, false)
+				assert.NoError(t, err)
+				assert.Len(t, resp.Policies, 1)
+				if tc.wantMatch {
+					if assert.NotNil(t, resp.Policies[0].Result) {
+						assert.Equal(t, engineapi.RuleStatusPass, resp.Policies[0].Result.Status())
+					}
+				} else {
+					assert.Nil(t, resp.Policies[0].Result)
+				}
+			})
+		}
+	})
 }
