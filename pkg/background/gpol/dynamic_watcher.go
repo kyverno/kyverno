@@ -607,14 +607,15 @@ func (wm *WatchManager) handleUpdate(obj *unstructured.Unstructured, gvr schema.
 				if _, exists := watcher.metadataCache[downstream.GetUID()]; !exists {
 					continue
 				}
-				// update the downstream resources with the source information.
-				newResource := &unstructured.Unstructured{}
-				newResource.SetUnstructuredContent(source.UnstructuredContent())
+				// update the downstream resources with the source information. Copy the source for
+				// each downstream, since the metadata set below differs per downstream.
+				newResource := source.DeepCopy()
 				newResource.SetName(downstream.GetName())
 				newResource.SetNamespace(downstream.GetNamespace())
 				newResource.SetKind(downstream.GetKind())
 				newResource.SetAPIVersion(downstream.GetAPIVersion())
 				newResource.SetLabels(downstream.GetLabels())
+				newResource.SetOwnerReferences(downstreamOwnerReferences(obj, &downstream))
 				_, err := wm.client.UpdateResource(context.TODO(), downstream.GetAPIVersion(), downstream.GetKind(), downstream.GetNamespace(), newResource, false)
 				if err != nil {
 					wm.log.Error(err, "failed to update downstream resource", "name", downstream.GetName(), "namespace", downstream.GetNamespace())
@@ -671,6 +672,27 @@ func (wm *WatchManager) revertDownstream(watcher *watcher, uid types.UID, obj *u
 	} else {
 		wm.log.V(4).Info("downstream resource reverted", "name", obj.GetName(), "namespace", obj.GetNamespace())
 	}
+}
+
+func downstreamOwnerReferences(source, downstream *unstructured.Unstructured) []metav1.OwnerReference {
+	refs := downstream.GetOwnerReferences()
+	// if the source is namespaced and in a namespace other than the downstream then it's
+	// owner references are invalid. use the existing downstream's
+	if source.GetNamespace() != "" && source.GetNamespace() != downstream.GetNamespace() {
+		return refs
+	}
+	// we will be copying the source's owner references to the downstream.
+	// record the ones that already existed in the downstream to avoid having them twice
+	seen := make(map[types.UID]struct{}, len(refs))
+	for _, ref := range refs {
+		seen[ref.UID] = struct{}{}
+	}
+	for _, ref := range source.GetOwnerReferences() {
+		if _, ok := seen[ref.UID]; !ok {
+			refs = append(refs, ref)
+		}
+	}
+	return refs
 }
 
 func (wm *WatchManager) handleDelete(obj *unstructured.Unstructured, gvr schema.GroupVersionResource) {
