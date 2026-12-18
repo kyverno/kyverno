@@ -179,7 +179,9 @@ admission verified. To close that gap, either require a digest:
 
 ```yaml
   validations:
-  - expression: "!variables.isOCI || variables.ref.contains('@sha256:')"
+  - expression: >-
+      !variables.isOCI ||
+      (isImage(variables.ref) && parseImageReference(variables.ref).containsDigest())
     message: OCI model references must be pinned to a digest
 ```
 
@@ -243,7 +245,7 @@ unless it meets these rules:
 
 - It sets exactly one of `cosign` or `notary`.
 - A `cosign` attestor sets exactly one of `key`, `keyless`, or `certificate`.
-- A `key` sets `data` or `kms`.
+- A `key` sets exactly one of `data` or `kms`.
 - A `keyless` attestor sets one or more identities, and each identity sets
   `issuer` or `issuerRegExp`, and `subject` or `subjectRegExp`. To accept every
   subject, set `subjectRegExp: ".*"` explicitly.
