@@ -187,7 +187,7 @@ func (a *executor) buildHTTPClient(policy *egressPolicy, base http.RoundTripper,
 		return nil, fmt.Errorf("failed to parse PEM CA bundle for APICall %s", a.name)
 	}
 	transport := newServiceTransport(policy)
-	transport.TLSClientConfig = &tls.Config{RootCAs: caCertPool, MinVersion: tls.VersionTLS12}
+	transport.TLSClientConfig = &tls.Config{RootCAs: caCertPool, MinVersion: tls.VersionTLS13}
 	return &http.Client{
 		Transport:     tracing.Transport(transport, otelhttp.WithFilter(tracing.RequestFilterIsInSpan)),
 		Timeout:       timeout,
@@ -236,8 +236,15 @@ func newServiceTransport(policy *egressPolicy) *http.Transport {
 	var transport *http.Transport
 	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
 		transport = base.Clone()
+		transport.DialTLSContext = nil
+		transport.DialTLS = nil
 	} else {
-		transport = &http.Transport{}
+		transport = &http.Transport{ForceAttemptHTTP2: true}
+	}
+	if transport.TLSClientConfig == nil {
+		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS13}
+	} else if transport.TLSClientConfig.MinVersion < tls.VersionTLS13 {
+		transport.TLSClientConfig.MinVersion = tls.VersionTLS13
 	}
 	if policy != nil && len(policy.blockedCIDRs) > 0 {
 		transport.DialContext = policy.dialContext()
