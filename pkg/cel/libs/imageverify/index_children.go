@@ -302,9 +302,10 @@ func (f *IvFuncs) payloadForArch(ctx context.Context, image, attestation, arch s
 	child := refs[0]
 	childImg, err := f.getImage(ctx, child)
 	if err != nil {
-		return nil, fmt.Errorf("platform image %s: failed to get imagedata: %w", child, err)
-	}
-	if childImg.ImageIndex != nil {
+		// The index payload, when this attestation verified on the index, still
+		// covers the platform.
+		err = fmt.Errorf("failed to get imagedata: %w", err)
+	} else if childImg.ImageIndex != nil {
 		// The parent descriptor's media type isn't trusted: an index can advertise
 		// a nested index as an image manifest. Its payload doesn't describe the
 		// images a runtime pulls from it, so only the index payload can be used.

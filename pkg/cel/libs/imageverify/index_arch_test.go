@@ -321,6 +321,19 @@ func Test_arch_payload_needs_this_attestation_on_the_platform_image(t *testing.T
 		"the internal attestation never verified on the amd64 image, so its payload comes from the index")
 }
 
+// When the matching platform image can't be fetched, extractPayload with an arch
+// still returns the index payload of an attestation that verified on the index.
+func Test_arch_payload_from_the_index_when_the_platform_image_is_missing(t *testing.T) {
+	t.Parallel()
+	it := newIndexTest(t, false)
+	it.attach(t, it.indexDescriptor(t), `{"signed":true,"on":"index"}`)
+	f := it.runtime(t, true)
+	require.Equal(t, int64(1), it.verifyAttestationsForArch(f, "amd64"), "the index covers amd64")
+
+	require.NoError(t, remote.Delete(it.repo.Digest(it.children[0].Digest.String())))
+	assert.Equal(t, map[string]any{"signed": true, "on": "index"}, it.payloadForArch(f, "amd64"))
+}
+
 // extractPayload with an arch returns the index payload only for an attestation
 // that verified on the index, never a document another attestation of the same
 // type verified there.
