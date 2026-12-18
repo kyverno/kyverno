@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -65,13 +66,19 @@ func toNegativeDiags(diags []negDiag) []imageverifycache.NegativeDiagnostic {
 }
 
 // isTransientVerifyError reports whether err represents a transient failure
-// (network, registry 429/5xx, TUF metadata fetch, or context cancellation/timeout)
-// that must never be stored in the negative verification cache.
+// (network, registry 429/5xx, a truncated response body, TUF metadata fetch, or
+// context cancellation/timeout) that must never be stored in the negative
+// verification cache.
 func isTransientVerifyError(err error) bool {
 	if err == nil {
 		return false
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	// A body that ends before its declared size is a network truncation, not
+	// malformed content: the digest is fine and a later attempt can succeed.
+	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
 		return true
 	}
 	var netErr net.Error

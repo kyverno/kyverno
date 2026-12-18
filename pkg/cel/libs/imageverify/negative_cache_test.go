@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -44,6 +45,7 @@ func Test_isTransientVerifyError(t *testing.T) {
 		{name: "408 request timeout", err: &transport.Error{StatusCode: http.StatusRequestTimeout}, want: true},
 		{name: "429 too many requests", err: &transport.Error{StatusCode: http.StatusTooManyRequests}, want: true},
 		{name: "503 service unavailable", err: &transport.Error{StatusCode: http.StatusServiceUnavailable}, want: true},
+		{name: "truncated layer read", err: fmt.Errorf("failed to read bundle layer: %w", fmt.Errorf("failed to read layer: %w", io.ErrUnexpectedEOF)), want: true},
 		{name: "tuf metadata error", err: errors.New("failed to update TUF root"), want: true},
 	}
 	for _, tt := range tests {
