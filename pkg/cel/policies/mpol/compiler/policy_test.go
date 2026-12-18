@@ -268,6 +268,39 @@ func TestEvaluate(t *testing.T) {
 	})
 }
 
+func TestMutationChangedResource(t *testing.T) {
+	typed := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "nginx",
+			Namespace: "default",
+			Labels:    map[string]string{"team": "platform", "tier": "backend"},
+		},
+	}
+	converted, err := runtime.DefaultUnstructuredConverter.ToUnstructured(typed)
+	assert.NoError(t, err)
+	equivalent := &unstructured.Unstructured{Object: converted}
+	changed := equivalent.DeepCopy()
+	changed.SetLabels(map[string]string{"team": "other", "tier": "backend"})
+
+	tests := []struct {
+		name   string
+		before runtime.Object
+		after  runtime.Object
+		want   bool
+	}{
+		{name: "nil inputs", before: nil, after: nil, want: false},
+		{name: "nil before", before: nil, after: equivalent, want: false},
+		{name: "nil after", before: typed, after: nil, want: false},
+		{name: "equivalent typed and unstructured", before: typed, after: equivalent, want: false},
+		{name: "one changed label", before: typed, after: changed, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, mutationChangedResource(tt.before, tt.after))
+		})
+	}
+}
+
 type fakeProgram struct {
 	refVal ref.Val
 	err    error
