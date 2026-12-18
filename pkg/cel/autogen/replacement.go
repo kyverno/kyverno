@@ -55,6 +55,46 @@ func ApplyMutatingCEL(data []byte, config string) []byte {
 	return rewriteMutatingCEL(data, roots, specRepl, metaRepl)
 }
 
+// ApplyMutatingJSONPatchCEL converts a pod-shaped JSONPatch expression for
+// config's pod template. Its object and oldObject selectors move the same way
+// ApplyMutatingCEL moves them, and every patch it returns has its path and from
+// pointers moved under the template at evaluation time, so computed pointers
+// and escaped string literals are mapped by their value. /spec and /metadata
+// move, the way an ApplyConfiguration places its whole value under the
+// template, and so does the root pointer "", which addresses the pod as a whole.
+// /metadata/name and /metadata/namespace identify the workload as they do for
+// the selector rewrite, so they stay. A pointer already under
+// /spec/template or /spec/jobTemplate is left as written, like an already
+// rewritten selector. Object constructor type names are left as written too: a
+// JSONPatch value is not nested under the template, so its type paths do not
+// change.
+func ApplyMutatingJSONPatchCEL(data []byte, config string) []byte {
+	if len(bytes.TrimSpace(data)) == 0 {
+		return data
+	}
+	specRepl, metaRepl := mutatingTemplatePaths(config)
+	roots := [][]byte{[]byte("object"), []byte("oldObject")}
+	rewritten := rewriteMutatingCEL(data, roots, specRepl, metaRepl)
+	prefix := strconv.Quote("/" + strings.ReplaceAll(strings.TrimSuffix(metaRepl, ".metadata"), ".", "/"))
+	movePointer := func(pointer string) string {
+		under := func(root string) string {
+			return "(" + pointer + " == " + strconv.Quote(root) + " || " + pointer + ".startsWith(" + strconv.Quote(root+"/") + "))"
+		}
+		moved := pointer + " == \"\" || " + under("/spec") + " && !" + under("/spec/template") + " && !" + under("/spec/jobTemplate") +
+			" || " + under("/metadata") + " && !" + under("/metadata/name") + " && !" + under("/metadata/namespace")
+		return "(" + moved + " ? " + prefix + " + " + pointer + " : " + pointer + ")"
+	}
+	var out bytes.Buffer
+	out.WriteString("(\n")
+	out.Write(rewritten)
+	out.WriteString("\n).map(patch, JSONPatch{op: patch.op, path: ")
+	out.WriteString(movePointer("patch.path"))
+	out.WriteString(", ?from: has(patch.from) ? optional.of(")
+	out.WriteString(movePointer("patch.from"))
+	out.WriteString(") : optional.none(), ?value: patch.?value})")
+	return out.Bytes()
+}
+
 // QualifyMutatingMetadataType rewrites the dynamic object type name of a
 // metadata constructor - Object.metadata{...} - to the pod template's type name
 // for config, e.g. Object.spec.template.metadata{...}. Only type names need
@@ -694,6 +734,35 @@ func isIdentifierByte(b byte) bool {
 var variableParserEnv = sync.OnceValues(func() (*cel.Env, error) {
 	return cel.NewEnv(cel.OptionalTypes(), ext.Bindings())
 })
+
+// BindsObjectLocally reports whether data declares a comprehension iterator,
+// accumulator or cel.bind variable named object or oldObject. The selector
+// rewrite is textual, so it cannot tell such a local from the admission object
+// and would move the local's selectors too. An expression the parser rejects
+// reports false: it does not compile for the pod either.
+func BindsObjectLocally(data []byte) bool {
+	env, err := variableParserEnv()
+	if err != nil {
+		return false
+	}
+	parsed, issues := env.Parse(string(data))
+	if issues != nil && issues.Err() != nil {
+		return false
+	}
+	binds := false
+	ast.PostOrderVisit(parsed.NativeRep().Expr(), ast.NewExprVisitor(func(expr ast.Expr) {
+		if expr.Kind() != ast.ComprehensionKind {
+			return
+		}
+		comp := expr.AsComprehension()
+		for _, name := range []string{comp.IterVar(), comp.IterVar2(), comp.AccuVar()} {
+			if name == "object" || name == "oldObject" {
+				binds = true
+			}
+		}
+	}))
+	return binds
+}
 
 // VariableSelectors returns the policy variable names that data reads through
 // the policy-level variables namespace, in order of appearance. Local bindings
