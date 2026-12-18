@@ -138,12 +138,15 @@ jobs:
                   core.warning(`#${n}: ${STALE} has no labelled event; leaving it`);
                   continue;
                 }
-                if (humanAt > staleAt) {
+                // A human comment, or kdp-required added again, after the warning resets the timer.
+                if (humanAt > staleAt || requiredAt > staleAt) {
                   await removeLabel(n, STALE);
                   changed++;
                 } else if (now - staleAt >= CLOSE_DAYS * DAY) {
-                  await removeLabel(n, REQUIRED);
+                  // Remove kdp-stale first: if the second call fails, the issue still has kdp-required and
+                  // the next sweep sees it again.
                   await removeLabel(n, STALE);
+                  await removeLabel(n, REQUIRED);
                   await comment(n, [
                     `No KDP was started for this issue within ${CLOSE_DAYS} days of the reminder, so the \`${REQUIRED}\` label is removed.`,
                     '',
@@ -156,14 +159,15 @@ jobs:
 
               const lastActivity = Math.max(requiredAt, humanAt);
               if (now - lastActivity >= WARN_DAYS * DAY) {
-                await write(`#${n}: add ${STALE} (idle ${days(now - lastActivity)} days)`, () =>
-                  github.rest.issues.addLabels({ owner, repo, issue_number: n, labels: [STALE] }));
                 await comment(n, [
                   `@${issue.user.login}, maintainers asked for a KDP on this issue, but no KDP pull request has been opened in ${WARN_DAYS} days.`,
                   '',
                   `To keep the request, open a pull request that adds \`${KDP_DIR}/${n}-<short-name>/README.md\` (see the [KDP process](${readmeUrl})), or comment here with your plans.`,
                   `Otherwise, the \`${REQUIRED}\` label is removed in ${CLOSE_DAYS} days.`,
                 ].join('\n'));
+                // Label only after the warning is posted, so a failed comment is retried on the next sweep.
+                await write(`#${n}: add ${STALE} (idle ${days(now - lastActivity)} days)`, () =>
+                  github.rest.issues.addLabels({ owner, repo, issue_number: n, labels: [STALE] }));
                 changed++;
               }
             }

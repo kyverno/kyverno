@@ -8,8 +8,8 @@ Every KDP starts as a GitHub issue. Maintainers decide from the issue whether
 the idea needs a KDP. You write a KDP only after the issue has the
 `kdp-required` label.
 
-The archived [kyverno/KDP](https://github.com/kyverno/KDP) repository holds
-proposals written before this process. Those proposals are historical
+The [kyverno/KDP](https://github.com/kyverno/KDP) repository holds proposals
+written before this process. Those proposals are historical
 records; don't open new proposals or revisions there.
 
 ## When to write a KDP
@@ -151,7 +151,10 @@ prs: []
 ```
 
 - `kdp`: the issue number. It must match the folder name.
-- `issue`: the KDP issue in this repository.
+- `issue`: the KDP issue in this repository. For a new KDP, the issue must be
+  open and have the `kdp-required` label.
+- `title`: the KDP title.
+- `created` and `updated`: dates in `YYYY-MM-DD` format.
 - `authors`: GitHub handles of the authors, who own the KDP.
 - `status`: one of the statuses below.
 - `supersedes` and `superseded_by`: links between KDPs that replace each other.

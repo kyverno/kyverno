@@ -24,7 +24,7 @@ const commented = (d, user = { login: 'alice', type: 'User' }, body = 'still on 
  * @param folders   names under docs/dev/kdp on the default branch (null: 404)
  * @param pulls     open pull requests, each { number, labels, files }
  */
-async function run({ issues = [], timeline = {}, folders = [], pulls = [], dryRun = false }) {
+async function run({ issues = [], timeline = {}, folders = [], pulls = [], dryRun = false, failComment = false }) {
   const writes = [], fileReads = [];
   const core = fakeCore();
   const github = {
@@ -56,7 +56,10 @@ async function run({ issues = [], timeline = {}, folders = [], pulls = [], dryRu
         listEventsForTimeline: async a => ({ data: timeline[a.issue_number] || [] }),
         addLabels: async a => writes.push(['add', a.issue_number, ...a.labels]),
         removeLabel: async a => writes.push(['remove', a.issue_number, a.name]),
-        createComment: async a => writes.push(['comment', a.issue_number, a.body]),
+        createComment: async a => {
+          if (failComment) throw Object.assign(new Error('Bad Gateway'), { status: 502 });
+          writes.push(['comment', a.issue_number, a.body]);
+        },
       },
     },
   };
@@ -65,13 +68,16 @@ async function run({ issues = [], timeline = {}, folders = [], pulls = [], dryRu
   const realDry = process.env.DRY_RUN;
   Date.now = () => NOW;
   process.env.DRY_RUN = dryRun ? 'true' : 'false';
+  let error = null;
   try {
     await runScript(source, { github, core, context });
+  } catch (e) {
+    error = e;
   } finally {
     Date.now = realNow;
     if (realDry === undefined) delete process.env.DRY_RUN; else process.env.DRY_RUN = realDry;
   }
-  return { writes, fileReads, log: core.log, failure: core.failure };
+  return { writes, fileReads, log: core.log, failure: core.failure, error };
 }
 const actions = writes => writes.map(w => (w[0] === 'comment' ? w.slice(0, 2) : w).join(' '));
 
@@ -82,8 +88,8 @@ test('a recent kdp-required label is left alone', async () => {
 
 test('after 60 idle days the issue is warned and labelled kdp-stale', async () => {
   const r = await run({ issues: [issue(1)], timeline: { 1: [labeled('kdp-required', 60)] } });
-  assert.deepEqual(actions(r.writes), ['add 1 kdp-stale', 'comment 1']);
-  const body = r.writes[1][2];
+  assert.deepEqual(actions(r.writes), ['comment 1', 'add 1 kdp-stale']);
+  const body = r.writes[0][2];
   assert.ok(body.startsWith('<!-- kdp-stale -->'));
   assert.ok(body.includes('@author'));
   assert.ok(body.includes('docs/dev/kdp/1-<short-name>/README.md'));
@@ -107,8 +113,22 @@ test('30 days after the warning both labels are removed and the issue stays open
     issues: [issue(1, ['kdp-required', 'kdp-stale'])],
     timeline: { 1: [labeled('kdp-required', 100), labeled('kdp-stale', 30), commented(30, { login: 'github-actions[bot]', type: 'Bot' }, '<!-- kdp-stale -->\nwarn')] },
   });
-  assert.deepEqual(actions(r.writes), ['remove 1 kdp-required', 'remove 1 kdp-stale', 'comment 1']);
+  assert.deepEqual(actions(r.writes), ['remove 1 kdp-stale', 'remove 1 kdp-required', 'comment 1']);
   assert.ok(r.writes[2][2].includes('stays open'));
+});
+
+test('kdp-required added again after a leftover kdp-stale clears kdp-stale', async () => {
+  const r = await run({
+    issues: [issue(1, ['kdp-required', 'kdp-stale'])],
+    timeline: { 1: [labeled('kdp-required', 200), labeled('kdp-stale', 100), labeled('kdp-required', 5)] },
+  });
+  assert.deepEqual(actions(r.writes), ['remove 1 kdp-stale']);
+});
+
+test('a failed warning comment leaves the issue unlabelled for a retry', async () => {
+  const r = await run({ issues: [issue(1)], timeline: { 1: [labeled('kdp-required', 61)] }, failComment: true });
+  assert.ok(r.error);
+  assert.deepEqual(r.writes, []);
 });
 
 test('within the grace period nothing changes', async () => {
@@ -127,7 +147,7 @@ test('bot comments and marked comments do not count as activity', async () => {
       2: [labeled('kdp-required', 90), commented(5, { login: 'kyverno-bot', type: 'User' }, '<!-- kdp-stale -->\nhi')],
     },
   });
-  assert.deepEqual(actions(r.writes), ['remove 1 kdp-required', 'remove 1 kdp-stale', 'comment 1', 'add 2 kdp-stale', 'comment 2']);
+  assert.deepEqual(actions(r.writes), ['remove 1 kdp-stale', 'remove 1 kdp-required', 'comment 1', 'comment 2', 'add 2 kdp-stale']);
 });
 
 test('a KDP folder on the default branch counts as started and clears kdp-stale', async () => {

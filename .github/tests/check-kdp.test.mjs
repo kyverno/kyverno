@@ -12,7 +12,10 @@ const readme = (n, extra = {}) => {
     kdp: String(n),
     issue: `https://github.com/kyverno/kyverno/issues/${n}`,
     authors: '\n  - "@alice"',
+    title: 'A proposal',
     status: 'draft',
+    created: '2026-12-01',
+    updated: '2026-12-02',
     supersedes: '[]',
     superseded_by: '',
     prs: '[]',
@@ -24,7 +27,7 @@ const readme = (n, extra = {}) => {
     .join('\n');
   return `---\n${body}\n---\n\n# KDP ${n}\n`;
 };
-const issue = (n, labels = ['kdp-required'], extra = {}) => ({ number: n, labels: labels.map(name => ({ name })), ...extra });
+const issue = (n, labels = ['kdp-required'], extra = {}) => ({ number: n, state: 'open', labels: labels.map(name => ({ name })), ...extra });
 
 /**
  * @param files    pull request files: { filename, status, previous_filename? }
@@ -107,6 +110,20 @@ test('new KDP whose issue does not exist fails', async () => {
   const p = path('123-my-idea');
   const { core } = await run({ files: [added(p)], contents: { [p]: readme(123) } });
   assert.match(core.failure, /does not exist/);
+});
+
+test('a new KDP whose issue is closed fails', async () => {
+  const p = `${ROOT}/123-idea/README.md`;
+  const { core } = await run({ files: [added(p)], contents: { [p]: readme(123) }, issues: { 123: issue(123, ['kdp-required'], { state: 'closed' }) } });
+  assert.match(core.failure, /issue #123 is closed/);
+});
+
+test('missing title or bad dates fail', async () => {
+  const p = `${ROOT}/123-idea/README.md`;
+  const { core } = await run({ files: [added(p)], contents: { [p]: readme(123, { title: undefined, created: '12/01/2026', updated: undefined }) }, issues: { 123: issue(123) } });
+  assert.match(core.failure, /title must be a non-empty string/);
+  assert.match(core.failure, /created must be a date/);
+  assert.match(core.failure, /updated must be a date/);
 });
 
 test('bad folder names fail', async () => {

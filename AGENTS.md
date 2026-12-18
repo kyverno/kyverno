@@ -201,8 +201,8 @@ don't restate rules here.
 ## Design Proposals
 
 Kyverno Design Proposals (KDPs) live in `docs/dev/kdp/<issue>-<short-name>/README.md`.
-Every KDP starts as a KDP issue; write one only after maintainers add the `kdp-required` label, or the `KDP` check
-fails. Start from `docs/dev/kdp/0000-template/` and follow `docs/dev/kdp/README.md`. The `kyverno/KDP` repository is
+Every KDP starts as a KDP issue. Write a KDP only after maintainers add the `kdp-required` label to that issue; the
+`KDP check` workflow fails a new KDP whose issue lacks the label. Start from `docs/dev/kdp/0000-template/` and follow `docs/dev/kdp/README.md`. The `kyverno/KDP` repository is
 historical and no longer takes proposals.
 
 Proposals guide design review and implementation. They are historical design

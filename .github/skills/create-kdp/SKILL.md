@@ -18,8 +18,9 @@ don't restate them here.
    decisions in Unresolved questions instead of deciding them silently, and fill in Security considerations. Use
    Mermaid for diagrams.
 5. Add the KDP to the index table in `docs/dev/kdp/README.md`.
-6. Validate the folder name and front matter with
-   `node .github/tests/check-kdp.test.mjs` (the check's own tests) and confirm every template section is present or
-   marked "N/A".
+6. Confirm the folder name matches the issue number, every front matter field in the README's *Front matter* section
+   is filled in, and every template section is present or marked "N/A". The **Check KDPs** pull request check
+   validates the submitted folder and front matter; `node .github/tests/check-kdp.test.mjs` only tests the checker
+   itself.
 
 Don't update user documentation or code because a KDP was drafted; that belongs with the implementation.

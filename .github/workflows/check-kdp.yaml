@@ -6,8 +6,8 @@
 # - Each KDP lives in docs/dev/kdp/<issue>-<slug>/README.md, where <issue> is
 #   the number of the kyverno/kyverno issue that proposed it.
 # - The README.md starts with YAML front matter: kdp, issue, authors, status,
-#   and optional supersedes, superseded_by, and prs.
-# - A new KDP folder is accepted only when its issue carries the kdp-required
+#   title, created, updated, and optional supersedes, superseded_by, and prs.
+# - A new KDP folder is accepted only when its issue is open and carries the kdp-required
 #   label, which maintainers apply after agreeing that the idea needs a KDP.
 #   Changes to existing KDPs only need valid front matter.
 #
@@ -120,6 +120,12 @@ jobs:
               const issueURL = `https://github.com/${owner}/${repo}/issues/${number}`;
               if (d.kdp !== number) problems.push(`kdp must be ${number}, the number in the folder name (got ${d.kdp ?? 'nothing'})`);
               if (d.issue !== issueURL) problems.push(`issue must be ${issueURL} (got ${d.issue ?? 'nothing'})`);
+              if (typeof d.title !== 'string' || d.title.trim() === '') problems.push('title must be a non-empty string');
+              for (const key of ['created', 'updated']) {
+                if (typeof d[key] !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(d[key])) {
+                  problems.push(`${key} must be a date like 2026-12-17 (got ${d[key] ?? 'nothing'})`);
+                }
+              }
               if (!Array.isArray(d.authors) || d.authors.length === 0) {
                 problems.push('authors must be a non-empty list of GitHub handles');
               } else {
@@ -217,6 +223,10 @@ jobs:
               }
               if (issue.pull_request) {
                 problems.push(`${path}: #${number} is a pull request, not an issue; use the number of the KDP issue`);
+                continue;
+              }
+              if (issue.state !== 'open') {
+                problems.push(`${path}: issue #${number} is closed; a new KDP needs an open KDP issue`);
                 continue;
               }
               const labels = (issue.labels || []).map(l => (typeof l === 'string' ? l : l.name));
