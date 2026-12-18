@@ -374,6 +374,31 @@ func TestMutate_LogsOnlyChangedMutationsOfAPolicy(t *testing.T) {
 	assert.Equal(t, []any{"mutations[1] (applyConfiguration)"}, lines[0]["rules"])
 }
 
+func TestMutate_LogsOriginalMutationIndexWhenEarlierMutationHasNoPayload(t *testing.T) {
+	policy := newDeploymentPolicyWithMutations("skipped-mutation",
+		admissionregistrationv1alpha1.Mutation{
+			PatchType: admissionregistrationv1alpha1.PatchTypeApplyConfiguration,
+		},
+		admissionregistrationv1alpha1.Mutation{
+			PatchType:          admissionregistrationv1alpha1.PatchTypeApplyConfiguration,
+			ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `Object{metadata: Object.metadata{labels: {"team": "platform"}}}`},
+		},
+	)
+	var log capturedLog
+	resp := newTraceTestHandler(t, false, []policiesv1beta1.MutatingPolicyLike{policy}, nil).mutate(
+		context.Background(),
+		log.logger(2),
+		deploymentRequest(),
+		[]string{"skipped-mutation"},
+		mpolengine.MatchNames("skipped-mutation"),
+	)
+	require.True(t, resp.Allowed)
+
+	lines := appliedLines(&log)
+	require.Len(t, lines, 1)
+	assert.Equal(t, []any{"mutations[1] (applyConfiguration)"}, lines[0]["rules"])
+}
+
 // TestMutate_LogsPoliciesWhosePatchesCancelOut: two policies change the resource in opposite
 // directions, so the aggregate patch handed to the API server is empty. Both still applied,
 // so both must be logged.

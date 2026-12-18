@@ -29,8 +29,12 @@ import (
 )
 
 type Policy struct {
-	jsonMode              bool
-	patchers              []Patcher
+	jsonMode bool
+	patchers []Patcher
+	// mutationIndexes is index-aligned with patchers: mutationIndexes[i] is the index in
+	// spec.mutations that patchers[i] was compiled from. Mutations with a patch type but no
+	// payload are skipped during compilation, so these indexes can differ.
+	mutationIndexes       []int
 	matchConditions       []cel.Program
 	targetMatchConditions []cel.Program
 	targetExpression      cel.Program
@@ -455,7 +459,11 @@ func (p *Policy) evaluate(
 
 		versionedAttributes.UpdateObject(newVersionedObject)
 		if mutationChangedResource(before, newVersionedObject) {
-			changedMutations = append(changedMutations, i)
+			mutationIndex := i
+			if i < len(p.mutationIndexes) {
+				mutationIndex = p.mutationIndexes[i]
+			}
+			changedMutations = append(changedMutations, mutationIndex)
 		}
 
 		// the program data (the object) is supplied through the data map. we need to update

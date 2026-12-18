@@ -27,6 +27,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	schema "k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apiserver/pkg/admission"
 	"k8s.io/client-go/tools/cache"
@@ -100,10 +101,7 @@ func NewEngine(provider Provider, nsResolver engine.NamespaceResolver, matcher m
 
 func (e *engineImpl) Evaluate(ctx context.Context, attr admission.Attributes, request admissionv1.AdmissionRequest, predicate Predicate) (EngineResponse, error) {
 	mpols := e.provider.Fetch(ctx, true)
-	var object *unstructured.Unstructured
-	if o, ok := attr.GetObject().(*unstructured.Unstructured); ok {
-		object = o
-	}
+	object := toUnstructuredObject(attr.GetObject())
 
 	response := EngineResponse{
 		Resource: object,
@@ -285,6 +283,20 @@ func withPatchedObject(base func() (map[string]any, error), patched *unstructure
 		requestMap["object"] = patched.Object
 		return requestMap, nil
 	})
+}
+
+func toUnstructuredObject(obj runtime.Object) *unstructured.Unstructured {
+	if obj == nil {
+		return nil
+	}
+	if u, ok := obj.(*unstructured.Unstructured); ok {
+		return u
+	}
+	content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
+	if err != nil {
+		return nil
+	}
+	return &unstructured.Unstructured{Object: content}
 }
 
 func resourceChanged(prev, next *unstructured.Unstructured) bool {
