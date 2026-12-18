@@ -1,6 +1,13 @@
 package imageverify
 
-import "sync"
+import (
+	"slices"
+	"sync"
+
+	"github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
+)
 
 // ImageVerificationResults records, per image, whether a real cryptographic
 // signature or attestation check succeeded. IVPOL analogue of CPOL's
@@ -10,8 +17,9 @@ import "sync"
 // exists to distrust) so verification functions record the real outcome here
 // instead, for EnforceRequired to read back.
 //
-// One instance is shared by every policy evaluated for the same admission
-// request, so a wildcard required policy can see other policies' verifications.
+// Each policy evaluates into its own ImageVerificationResults instance, and
+// callers merge only passing contributions that satisfy the target policy's
+// enforcement action and namespace scope before calling EnforceRequired.
 // It is passed through the activation, never retained by compiled programs.
 //
 // Only verification functions write to it (not exposed to CEL), and Record is
@@ -21,6 +29,15 @@ import "sync"
 type ImageVerificationResults struct {
 	mu       sync.RWMutex
 	verified map[string]bool
+}
+
+// VerificationContribution pairs one passing policy's verification outcomes
+// with its namespace and enforcement level so callers can scope cross-policy
+// visibility for validationConfigurations.required.
+type VerificationContribution struct {
+	Namespace string
+	Enforcing bool
+	Results   *ImageVerificationResults
 }
 
 func NewImageVerificationResults() *ImageVerificationResults {
@@ -54,4 +71,71 @@ func (r *ImageVerificationResults) Status(image string) (verified bool, attempte
 	defer r.mu.RUnlock()
 	v, ok := r.verified[image]
 	return v, ok
+}
+
+// Merge copies verification outcomes from other into r, preserving the monotonic
+// invariant that an already-verified image stays verified.
+func (r *ImageVerificationResults) Merge(other *ImageVerificationResults) {
+	if r == nil || other == nil || r == other {
+		return
+	}
+	other.mu.RLock()
+	snapshot := make(map[string]bool, len(other.verified))
+	for img, verified := range other.verified {
+		snapshot[img] = verified
+	}
+	other.mu.RUnlock()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.verified == nil {
+		r.verified = make(map[string]bool, len(snapshot))
+	}
+	for img, verified := range snapshot {
+		r.verified[img] = r.verified[img] || verified
+	}
+}
+
+// VisibleVerifications combines own verification outcomes with passing
+// cross-policy contributions that are visible to a policy in targetNamespace
+// with enforcement level targetEnforcing:
+//   - cluster-scoped contributions (Namespace == "") are visible to both
+//     cluster-scoped and namespaced policies; namespaced contributions are only
+//     visible to policies in the same namespace
+//   - enforcing (Deny) policies only accept contributions from enforcing (Deny)
+//     policies; non-enforcing (Audit/Warn) policies accept both
+func VisibleVerifications(
+	own *ImageVerificationResults,
+	contributions []VerificationContribution,
+	targetNamespace string,
+	targetEnforcing bool,
+) *ImageVerificationResults {
+	visible := NewImageVerificationResults()
+	visible.Merge(own)
+	for _, c := range contributions {
+		if c.Results == nil {
+			continue
+		}
+		if targetEnforcing && !c.Enforcing {
+			continue
+		}
+		if c.Namespace != "" && c.Namespace != targetNamespace {
+			continue
+		}
+		visible.Merge(c.Results)
+	}
+	return visible
+}
+
+// IsEnforcingPolicy reports whether the policy enforces admission with Deny.
+// When actions is non-empty it is authoritative; otherwise the policy spec's
+// ValidationActions() default is consulted.
+func IsEnforcingPolicy(actions sets.Set[admissionregistrationv1.ValidationAction], policy v1beta1.ImageValidatingPolicyLike) bool {
+	if len(actions) > 0 {
+		return actions.Has(admissionregistrationv1.Deny)
+	}
+	if policy != nil && policy.GetSpec() != nil {
+		return slices.Contains(policy.GetSpec().ValidationActions(), admissionregistrationv1.Deny)
+	}
+	return false
 }
