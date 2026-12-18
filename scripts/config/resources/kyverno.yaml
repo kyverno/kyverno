@@ -1,3 +1,8 @@
+# Pin wgpolicyk8s.io reports for the conformance suites, opt in with the openreports config.
+openreports:
+  enabled: false
+  installCrds: false
+
 admissionController:
   initContainer:
     resources:

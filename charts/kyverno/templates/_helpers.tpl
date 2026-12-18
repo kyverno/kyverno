@@ -5,6 +5,9 @@
 {{- if and (not .Values.openreports.enabled) .Values.openreports.installCrds -}}
 {{- fail "OpenReports CRD installation (openreports.installCrds) cannot be enabled when the feature (openreports.enabled) is disabled" -}}
 {{- end -}}
+{{- if and .Values.reportsServer.enabled .Values.openreports.installCrds -}}
+{{- fail "OpenReports CRD installation (openreports.installCrds) cannot be enabled together with reports-server (reportsServer.enabled), set openreports.installCrds to false" -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "kyverno.chartVersion" -}}

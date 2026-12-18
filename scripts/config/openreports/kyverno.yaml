@@ -1,3 +1,8 @@
+openreports:
+  enabled: true
+  # CRDs are installed by the conformance action
+  installCrds: false
+
 features:
   policyExceptions:
     enabled: true

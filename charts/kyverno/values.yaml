@@ -186,10 +186,13 @@ rbac:
 
 # Use openreports.io as the API group for reporting
 openreports:
-  # -- Enable OpenReports feature in controllers
-  enabled: false
+  # -- Enable OpenReports feature in controllers. OpenReports is the default report API group, `wgpolicyk8s.io` is deprecated.
+  # Set to `false` only to keep using `wgpolicyk8s.io` reports until their planned removal in 1.22.
+  enabled: true
   # -- Whether to install CRDs from the upstream OpenReports chart. Setting this to true requires enabled to also be true.
-  installCrds: false
+  # Set to `false` if you already installed the OpenReports CRDs yourself, or Helm fails with an ownership conflict.
+  # Set to `false` when reports-server is enabled, because reports-server serves `openreports.io` through its own APIService.
+  installCrds: true
 
 # Reports Server configuration
 reportsServer:
@@ -245,7 +248,9 @@ crds:
       clusterephemeralreports: true
       ephemeralreports: true
 
-    # -- Install CRDs in group `wgpolicyk8s.io`
+    # -- Install CRDs in group `wgpolicyk8s.io`.
+    # Note: the `wgpolicyk8s.io` report API group is deprecated and planned for removal in 1.22, use `openreports.io` instead
+    # (see `openreports.enabled`). Dashboards, alerts, and scripts that query `wgpolicyk8s.io` stop working when it is removed.
     wgpolicyk8s:
       clusterpolicyreports: true
       policyreports: true
