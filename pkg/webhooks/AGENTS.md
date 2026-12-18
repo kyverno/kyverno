@@ -43,7 +43,7 @@ package's job ends at creating the CR.
 Starting in 1.20, `handlers.AdmissionHandler.WithLegacyPolicyDenial()`
 (`pkg/webhooks/handlers/legacy.go`) denies create/update requests for the legacy `kyverno.io`
 policy kinds (`ClusterPolicy`, `Policy`, `CleanupPolicy`, `ClusterCleanupPolicy`, legacy
-`PolicyException`) before they reach `pkg/webhooks/policy`, `pkg/webhooks/exception`, or the
+`PolicyException`) before they reach `pkg/webhooks/policy`, the legacy exception handler, or the
 cleanup admission handler. It is wired on the policy and exception routes in `server.go`, and on
 the cleanup-controller's server, *outside* `WithSubResourceFilter()` — that filter returns success
 for every subresource request before the inner handler runs, so a gate placed inside it would
@@ -54,12 +54,18 @@ the single source of truth consumed by `pkg/controllers/webhook`, `cmd/kyverno/m
 `cmd/cleanup-controller/main.go`. The typed `Validate` methods in this package no longer contain
 the block themselves; they only run once the gate has already let a request through.
 
-## Two separate PolicyException admission handlers exist, on purpose
+## Only the CEL PolicyException handler validates; the legacy handler is a success-only stub
 
-`pkg/webhooks/exception` (legacy `kyverno.io` `PolicyException`) and `pkg/webhooks/celexception` (CEL
-`policies.kyverno.io` `PolicyException`) are wired to two different webhook service paths because they're different
-CRDs. Only the CEL handler compiles `matchConditions` as CEL expressions — and it grandfathers already-stored
-expressions under a looser validation environment than brand-new ones (see
+`pkg/webhooks/celexception` (CEL `policies.kyverno.io` `PolicyException`) is the only PolicyException
+handler that validates anything. The legacy `kyverno.io` `PolicyException` route
+(`/exceptionvalidate`) is still registered in `server.go` and wrapped in `WithLegacyPolicyDenial()`,
+but its webhook configuration only sends create/update requests (`LegacyExceptionRule`), and the gate
+denies those before the handler runs — except the finalizer-removal update on a terminating object,
+which the gate answers successfully on its own. The handler is an inline success-only stub in
+`cmd/kyverno/main.go`, so it never validates anything.
+
+Only the CEL handler compiles `matchConditions` as CEL expressions — and it grandfathers
+already-stored expressions under a looser validation environment than brand-new ones (see
 [pkg/cel/AGENTS.md](../cel/AGENTS.md)'s PolicyException section for the mechanism).
 
 ## Recent bug pattern: namespace-scoping/routing for CEL policy variants
