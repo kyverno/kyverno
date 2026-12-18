@@ -220,6 +220,20 @@ func (f *IvFuncs) verifyForArch(
 			}
 			verified := true
 			for _, ref := range refs {
+				// The parent descriptor's media type isn't trusted: an index can
+				// advertise a nested index as an image manifest. Evidence on a
+				// nested index doesn't cover the images a runtime pulls from it.
+				child, err := f.getImage(ctx, ref)
+				if err != nil {
+					return 0, fmt.Errorf("platform image %s: failed to get imagedata: %w", ref, err)
+				}
+				if child.ImageIndex != nil {
+					nestedErr := fmt.Errorf("platform image %s: %w, whose platform images Kyverno doesn't verify", ref, errNestedIndex)
+					f.diagnostics.record(image, attestor.Name, "", nestedErr)
+					f.traceStep(trace.VerificationStep{Path: trace.VerifyPathPlatformImage, Image: ref, Attestor: attestor.Name, Result: trace.StepFail, Detail: nestedErr.Error()})
+					verified = false
+					break
+				}
 				if n, err := verify(ref, one); err != nil {
 					return 0, err
 				} else if n != 1 {
@@ -262,7 +276,7 @@ func (f *IvFuncs) payloadForArch(ctx context.Context, image, attestation, arch s
 	if err != nil {
 		if isIndex && errors.Is(err, errNestedIndex) {
 			// Only a payload verified on the index digest itself can be returned.
-			return f.payload(ctx, image, attestation)
+			return f.verifiedPayload(ctx, image, attestation)
 		}
 		return nil, err
 	}
@@ -270,7 +284,7 @@ func (f *IvFuncs) payloadForArch(ctx context.Context, image, attestation, arch s
 		return nil, fmt.Errorf("image %s has no platform matching %q", image, arch)
 	}
 	if !isIndex {
-		return f.payload(ctx, image, attestation)
+		return f.verifiedPayload(ctx, image, attestation)
 	}
 	key := pendingKey(image, attestation)
 	if len(refs) > 1 {
@@ -278,7 +292,7 @@ func (f *IvFuncs) payloadForArch(ctx context.Context, image, attestation, arch s
 		// one of them could let a content check pass on another's document. Only a
 		// payload verified on the index itself covers all of them.
 		if !f.platformImagePayload[key] {
-			if payload, err := f.payload(ctx, image, attestation); err == nil {
+			if payload, err := f.verifiedPayload(ctx, image, attestation); err == nil {
 				f.traceStep(trace.VerificationStep{Path: trace.VerifyPathPayload, Image: image, Detail: "from the index, which covers every platform"})
 				return payload, nil
 			}
@@ -307,6 +321,17 @@ func (f *IvFuncs) payloadForArch(ctx context.Context, image, attestation, arch s
 		return nil, fmt.Errorf("platform image %s: %w", child, err)
 	}
 	f.traceStep(trace.VerificationStep{Path: trace.VerifyPathPayload, Image: image, Detail: "from the index, which covers every platform"})
+	return f.verifiedPayload(ctx, image, attestation)
+}
+
+// verifiedPayload returns the payload of attestation verified on image itself.
+// image stores payloads by type, so it returns one only when this attestation
+// verified on image in the request, never a document another attestation of the
+// same type verified there.
+func (f *IvFuncs) verifiedPayload(ctx context.Context, image, attestation string) (any, error) {
+	if !f.attestationVerified[pendingKey(image, attestation)] {
+		return nil, fmt.Errorf("attestation %s was not verified on image %s", attestation, image)
+	}
 	return f.payload(ctx, image, attestation)
 }
 

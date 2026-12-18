@@ -320,3 +320,28 @@ func Test_arch_payload_needs_this_attestation_on_the_platform_image(t *testing.T
 	assert.Equal(t, map[string]any{"signed": true, "by": "internal", "doc": "internal"}, extract("sbom-internal"),
 		"the internal attestation never verified on the amd64 image, so its payload comes from the index")
 }
+
+// extractPayload with an arch returns the index payload only for an attestation
+// that verified on the index, never a document another attestation of the same
+// type verified there.
+func Test_arch_payload_needs_this_attestation_on_the_index(t *testing.T) {
+	t.Parallel()
+	it := newIndexTest(t, false)
+	pol := it.base.policy.(*v1beta1.ImageValidatingPolicy).DeepCopy()
+	pol.Spec.Attestations = []v1beta1.Attestation{
+		{Name: "sbom-internal", Referrer: &v1beta1.Referrer{Type: sbomType}},
+		{Name: "sbom-vendor", Referrer: &v1beta1.Referrer{Type: sbomType}},
+	}
+	it.base.policy = pol
+	it.base.attestationList = attestationMap(pol)
+	it.attach(t, it.indexDescriptor(t), `{"signed":true,"by":"vendor","doc":"vendor"}`)
+
+	f := it.runtime(t, true)
+	verified := f.verify_image_attestations_string_string_stringarray_string(f.NativeToValue(it.image), f.NativeToValue("sbom-vendor"), f.NativeToValue([]v1beta1.Attestor{notaryAttestor("vendor")}), f.NativeToValue("amd64")).Value()
+	require.Equal(t, int64(1), verified, "vendor verifies on the index")
+	extract := func(attestation string) any {
+		return f.payload_string_string_string(f.NativeToValue(it.image), f.NativeToValue(attestation), f.NativeToValue("amd64")).Value()
+	}
+	assert.Equal(t, map[string]any{"signed": true, "by": "vendor", "doc": "vendor"}, extract("sbom-vendor"))
+	assert.Contains(t, fmt.Sprint(extract("sbom-internal")), "was not verified", "the internal attestation never verified")
+}

@@ -348,6 +348,15 @@ func Test_index_children_misdeclared_nested_index(t *testing.T) {
 		}
 	}
 	assert.True(t, found, "the trace lists the nested index entry")
+
+	// A check with an arch that matches the nested index fails the same way.
+	f = it.runtime(t, true)
+	arm64 := f.verify_image_signature_string_stringarray_string(f.NativeToValue(it.image), f.NativeToValue(it.attestors), f.NativeToValue("arm64")).Value()
+	assert.Equal(t, int64(0), arm64, "the nested index's own signature doesn't count for arm64")
+	assert.Contains(t, strings.Join(f.diagnostics.entries, "\n"), errNestedIndex.Error())
+	f = it.runtime(t, true)
+	amd64 := f.verify_image_signature_string_stringarray_string(f.NativeToValue(it.image), f.NativeToValue(it.attestors), f.NativeToValue("amd64")).Value()
+	assert.Equal(t, int64(1), amd64, "the amd64 image is a real platform image")
 }
 
 func Test_platformImages_single_image(t *testing.T) {
