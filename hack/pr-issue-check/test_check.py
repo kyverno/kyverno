@@ -112,18 +112,32 @@ class EvaluateTest(unittest.TestCase):
         self.assertEqual(check.backport_sources(p, REPO), [18652, 19261])
 
     def test_backport_sources_combine_branch_and_title_without_duplicates(self):
-        p = pr(base="release-1.19", head="cherry-pick-9-release-1.19", head_repo=REPO, title="fix: thing (#9) (#10)")
+        p = pr(
+            base="release-1.19", head="cherry-pick-9-release-1.19", head_repo=REPO, title="fix: thing (#9) (backport #10)"
+        )
         self.assertEqual(check.backport_sources(p, REPO), [9, 10])
 
     def test_backport_sources_ignore_non_release_base(self):
-        self.assertEqual(check.backport_sources(pr(title="fix: thing (#9)"), REPO), [])
+        self.assertEqual(check.backport_sources(pr(title="fix: thing (Cherry-pick #9)"), REPO), [])
+
+    def test_backport_sources_require_explicit_marker(self):
+        for title in ("fix: thing (#9)", "fix: picky thing for #9", "fix: backfill port mapping for #9"):
+            self.assertEqual(check.backport_sources(pr(base="release-1.20", title=title), REPO), [], title)
+        for title in (
+            "fix: thing (Cherry-pick #9)",
+            "fix: thing (cherry pick #9)",
+            "[cherry-pick release-1.20] fix: thing (#9)",
+            "fix(webhook): backport thing to release-1.20 (#9)",
+            "fix: thing (Backported from #9)",
+        ):
+            self.assertEqual(check.backport_sources(pr(base="release-1.20", title=title), REPO), [9], title)
 
     def test_backport_sources_ignore_self_and_cross_repo_refs(self):
-        p = pr(base="release-1.20", title="fix: #1 and kyverno/website#2356 and foo#7")
+        p = pr(base="release-1.20", title="backport: #1 and kyverno/website#2356 and foo#7")
         self.assertEqual(check.backport_sources(p, REPO), [])
 
     def test_backport_sources_are_capped(self):
-        title = " ".join(f"#{n}" for n in range(100, 120))
+        title = "backport " + " ".join(f"#{n}" for n in range(100, 120))
         p = pr(base="release-1.20", title=title)
         self.assertEqual(len(check.backport_sources(p, REPO)), check.MAX_BACKPORT_SOURCES)
 
@@ -132,7 +146,7 @@ class EvaluateTest(unittest.TestCase):
         self.assertEqual(check.evaluate(p, REPO, source_merged=True)[0], check.EXEMPT)
 
     def test_fork_backport_with_merged_source_skips_triage(self):
-        p = pr([issue(1, ["triage:critical-review"], state="CLOSED")], base="release-1.19", title="fix (#19261)")
+        p = pr([issue(1, ["triage:critical-review"], state="CLOSED")], base="release-1.19", title="fix (backport #19261)")
         self.assertEqual(check.evaluate(p, REPO, source_merged=True)[0], check.EXEMPT)
 
     def test_fork_backport_without_merged_source_is_checked(self):
@@ -167,7 +181,9 @@ class MainTest(unittest.TestCase):
     def run_main(self, prs, merged=False, enforce_after=None, upsert_error=None):
         mocks = {
             "fetch_pr": mock.Mock(side_effect=list(prs)),
-            "is_merged_into": mock.Mock(return_value=merged),
+            "is_merged_into": mock.Mock(side_effect=list(merged))
+            if isinstance(merged, list)
+            else mock.Mock(return_value=merged),
             "enforcement_start": mock.Mock(return_value=enforce_after),
             "upsert_comment": mock.Mock(side_effect=upsert_error),
             "delete_comments": mock.Mock(),
@@ -227,15 +243,26 @@ class MainTest(unittest.TestCase):
             m["close_pr"].assert_not_called()
 
     def test_backport_source_must_be_merged_into_default_branch(self):
-        rc, m = self.run_main([pr(base="release-1.20", title="fix (#9) (#10)")] * 3)
+        rc, m = self.run_main([pr(base="release-1.20", title="fix (Cherry-pick #9, #10)")] * 3)
         self.assertEqual(rc, 1)
         self.assertEqual(
             [c.args for c in m["is_merged_into"].call_args_list], [(REPO, 9, "main"), (REPO, 10, "main")]
         )
         m["upsert_comment"].assert_called_once()
 
+    def test_any_merged_source_exempts_backport(self):
+        triage_issue = issue(7, ["triage:critical-review"], state="CLOSED")
+        rc, m = self.run_main(
+            [pr([triage_issue], base="release-1.20", title="fix (Cherry-pick #9, #10)")], merged=[False, True]
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual([c.args[1] for c in m["is_merged_into"].call_args_list], [9, 10])
+        m["delete_comments"].assert_called_once_with(REPO, 1)
+        m["upsert_comment"].assert_not_called()
+        m["close_pr"].assert_not_called()
+
     def test_non_release_pr_skips_source_lookup(self):
-        rc, m = self.run_main([pr([issue(1)], title="fix (#9)")])
+        rc, m = self.run_main([pr([issue(1)], title="fix (Cherry-pick #9)")])
         self.assertEqual(rc, 0)
         m["is_merged_into"].assert_not_called()
 

@@ -14,8 +14,8 @@ opened before this check first landed on the default branch (no retroactive enfo
 
 A backport names its source PR in one of two ways:
   - A same-repository `cherry-pick-<pr>-*` head branch, as the cherry-pick bot creates.
-  - A `#<pr>` reference in the title, as manual backports from forks use, for example
-    `fix: thing (Cherry-pick #1234)`. GitHub doesn't parse closing keywords on PRs into non-default branches, so these
+  - A `#<pr>` reference in a title that also says `cherry-pick` or `backport`, as manual backports from forks use,
+    for example `fix: thing (Cherry-pick #1234)`. GitHub doesn't parse closing keywords on PRs into non-default branches, so these
     PRs can't satisfy rule 1, and linking the original issue from the sidebar can trip rule 2 on an issue that was
     already resolved on the default branch.
 A title reference only exempts the PR from this check. Merging into a release branch still requires maintainer review.
@@ -31,6 +31,8 @@ import time
 MARKER = "<!-- pr-linked-issue-check -->"
 CHERRY_PICK_HEAD = re.compile(r"^cherry-pick-(\d+)-")
 TITLE_PR_REF = re.compile(r"(?<![\w/])#(\d+)\b")
+# A bare `#<number>` may name an issue, so title references count only next to an explicit backport marker.
+BACKPORT_MARKER = re.compile(r"\b(cherry[- ]?pick(ed|s)?|back[- ]?port(ed|s)?)\b", re.IGNORECASE)
 MAX_BACKPORT_SOURCES = 10
 WORKFLOW_PATH = ".github/workflows/pr-linked-issue.yaml"
 
@@ -99,7 +101,10 @@ def backport_sources(pr, repo):
     branch_source = cherry_pick_source(pr, repo)
     if branch_source is not None:
         sources.append(branch_source)
-    for match in TITLE_PR_REF.finditer(pr.get("title") or ""):
+    title = pr.get("title") or ""
+    if not BACKPORT_MARKER.search(title):
+        return sources
+    for match in TITLE_PR_REF.finditer(title):
         number = int(match.group(1))
         if number != pr["number"] and number not in sources:
             sources.append(number)
@@ -155,7 +160,7 @@ def message(outcome, issues):
             "If no issue exists yet, open one first. This check runs again when you edit the PR description or push "
             "a commit. Linking from the sidebar doesn't rerun it, so edit the description or push afterward.\n\n"
             "If this PR backports a merged PR into a `release-*` branch, reference the source PR in the title "
-            "instead, for example `fix: thing (Cherry-pick #1234)`."
+            "together with `Cherry-pick` or `backport` instead, for example `fix: thing (Cherry-pick #1234)`."
         )
     if outcome == NOT_OPEN:
         links = "\n".join(f"- {i['url']}" for i in issues)
