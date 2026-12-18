@@ -3,6 +3,7 @@ package test
 import (
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -82,6 +83,9 @@ func loadTest(path string, fileName string, gitBranch string) (test.TestCases, e
 		}
 		return tests, nil
 	} else {
+		if info, err := os.Stat(path); err == nil && !info.IsDir() {
+			return nil, fmt.Errorf("expected a directory, got file %q", path)
+		}
 		tests, err := test.LoadTests(path, fileName)
 		return tests, err
 	}
