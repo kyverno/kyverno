@@ -18,7 +18,6 @@ package v2alpha1
 import (
 	"time"
 
-	gojmespath "github.com/kyverno/go-jmespath"
 	"github.com/kyverno/kyverno/api/kyverno"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -167,7 +166,7 @@ type ExternalAPICall struct {
 
 // Validate implements programmatic validation
 func (e *ExternalAPICall) Validate(path *field.Path) (errs field.ErrorList) {
-	if e.RefreshInterval.Duration == 0*time.Second {
+	if e.RefreshInterval == nil || e.RefreshInterval.Duration == 0*time.Second {
 		errs = append(errs, field.Required(path.Child("refreshIntervalSeconds"), "A Resource entry requires a refresh interval greater than 0 seconds"))
 	}
 	if (e.Service == nil && e.URLPath == "") || (e.Service != nil && e.URLPath != "") {
@@ -180,33 +179,24 @@ func (e *ExternalAPICall) Validate(path *field.Path) (errs field.ErrorList) {
 }
 
 // GlobalContextEntryProjection extracts a named value from the cached resource using
-// exactly one of JMESPath or Expression.
+// a CEL Expression.
 //
-// The bound input, `object` for Expression or `@` for JMESPath, is exactly the value
-// returned by `globalContext.Get(name)` with no projection:
+// The bound input, `object`, is exactly the value returned by `globalContext.Get(name)`
+// with no projection:
 //   - For an APICall entry, `object` is the parsed API response, typically
 //     `{"items": [...]}` for a list endpoint, so a projection reads `object.items.size()`.
 //   - For a KubernetesResource entry, `object` is the list of matching resources
 //     directly, so the equivalent projection reads `object.size()`.
 //
-// Numeric values extracted via Expression keep their CEL-native type (`int`,
-// `uint`, or `double`), which may differ from the `float64` JMESPath always produces;
-// arithmetic written against one is not guaranteed to type-check against the other.
-// +kubebuilder:validation:XValidation:rule="has(self.jmesPath) != has(self.expression)",message="exactly one of jmesPath or expression must be set"
+// Numeric values keep their CEL-native type (`int`, `uint`, or `double`).
 type GlobalContextEntryProjection struct {
 	// Name is the name to use for the extracted value in the context.
 	// +kubebuilder:validation:Required
 	Name string `json:"name"`
-	// JMESPath is the JMESPath expression to extract the value from the cached resource.
-	// Mutually exclusive with Expression.
-	// +kubebuilder:validation:Optional
-	// +kubebuilder:validation:MinLength=1
-	JMESPath string `json:"jmesPath,omitempty"`
 	// Expression is the CEL expression to extract the value from the cached resource.
-	// Mutually exclusive with JMESPath.
-	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
-	Expression string `json:"expression,omitempty"`
+	Expression string `json:"expression"`
 }
 
 // Validate implements programmatic validation
@@ -217,16 +207,8 @@ func (p *GlobalContextEntryProjection) Validate(path *field.Path, gctxName strin
 	if p.Name == gctxName {
 		errs = append(errs, field.Required(path.Child("name"), "A projection entry requires a name different from the global context entry name"))
 	}
-	hasJP, hasExpr := p.JMESPath != "", p.Expression != ""
-	switch {
-	case !hasJP && !hasExpr:
-		errs = append(errs, field.Required(path, "A projection entry requires exactly one of jmesPath or expression"))
-	case hasJP && hasExpr:
-		errs = append(errs, field.Forbidden(path.Child("expression"), "jmesPath and expression are mutually exclusive, set exactly one"))
-	case hasJP:
-		if _, err := gojmespath.Compile(p.JMESPath); err != nil {
-			errs = append(errs, field.Invalid(path.Child("jmesPath"), p.JMESPath, err.Error()))
-		}
+	if p.Expression == "" {
+		errs = append(errs, field.Required(path.Child("expression"), "A projection entry requires an expression"))
 	}
 	return errs
 }

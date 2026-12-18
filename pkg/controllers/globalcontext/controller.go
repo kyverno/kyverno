@@ -3,6 +3,8 @@ package globalcontext
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -16,6 +18,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/engine/adapters"
 	"github.com/kyverno/kyverno/pkg/engine/jmespath"
 	"github.com/kyverno/kyverno/pkg/event"
+	entryevent "github.com/kyverno/kyverno/pkg/globalcontext/event"
 	"github.com/kyverno/kyverno/pkg/globalcontext/externalapi"
 	"github.com/kyverno/kyverno/pkg/globalcontext/k8sresource"
 	"github.com/kyverno/kyverno/pkg/globalcontext/store"
@@ -26,6 +29,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
@@ -56,6 +61,16 @@ type controller struct {
 	apiCallTimeout     time.Duration
 	shouldUpdateStatus bool
 	jp                 jmespath.Interface
+
+	// deprecationReported maps entry name to the last reported deprecationKey; the zero value is usable
+	deprecationReported sync.Map
+	// invalidReported maps entry name to the last reported deprecationKey for a refused entry
+	invalidReported sync.Map
+}
+
+type deprecationKey struct {
+	uid        types.UID
+	generation int64
 }
 
 func NewController(
@@ -138,10 +153,20 @@ func (c *controller) reconcile(ctx context.Context, logger logr.Logger, key, _, 
 		if apierrors.IsNotFound(err) {
 			// entry was deleted, remove it from the store
 			c.store.Delete(name)
+			c.deprecationReported.Delete(name)
+			c.invalidReported.Delete(name)
 			return nil
 		}
 		return err
 	}
+	c.reportDeprecations(logger, gce)
+	if err := validateRunnable(gce); err != nil {
+		// the webhook only warns for v2beta1 and v2, so the controller must refuse what it cannot run safely
+		c.store.Delete(name)
+		c.reportInvalid(logger, gce, err)
+		return err
+	}
+	c.invalidReported.Delete(name)
 	if err := c.store.CheckCapacity(name); err != nil {
 		if errors.Is(err, store.ErrStoreFull) {
 			c.requeueStoreFull(logger, key)
@@ -153,6 +178,10 @@ func (c *controller) reconcile(ctx context.Context, logger logr.Logger, key, _, 
 	// create a new element and set it in the store
 	entry, err := c.makeStoreEntry(ctx, gce)
 	if err != nil {
+		// an uncompilable or missing projection expression must not leave the previous entry serving stale data; other errors keep it
+		if errors.Is(err, store.ErrInvalidProjection) {
+			c.store.Delete(name)
+		}
 		return err
 	}
 	if err := c.store.Set(name, entry); err != nil {
@@ -164,6 +193,31 @@ func (c *controller) reconcile(ctx context.Context, logger logr.Logger, key, _, 
 		return err
 	}
 	return nil
+}
+
+// reportDeprecations emits a Warning Event and an L2 log for an entry that still uses jmesPath,
+// once per entry generation per process. It runs on every reconcile before the entry is built,
+// so entries that fail to build still surface it; the event generator does not aggregate repeats.
+func (c *controller) reportDeprecations(logger logr.Logger, gce *kyvernov2beta1.GlobalContextEntry) {
+	var fields []string
+	path := field.NewPath("spec", "projections")
+	for i, p := range gce.Spec.Projections {
+		if p.JMESPath != "" {
+			fields = append(fields, path.Index(i).Child("jmesPath").String())
+		}
+	}
+	if len(fields) == 0 {
+		c.deprecationReported.Delete(gce.Name)
+		return
+	}
+	key := deprecationKey{uid: gce.UID, generation: gce.Generation}
+	if prev, ok := c.deprecationReported.Load(gce.Name); ok && prev == key {
+		return
+	}
+	c.deprecationReported.Store(gce.Name, key)
+	msg := deprecations.BuildProjectionWarning(fields).Message
+	logger.V(2).Info("global context entry uses a deprecated field", "name", gce.Name, "fields", fields, "message", msg)
+	c.eventGen.Add(entryevent.NewDeprecationEvent(entryevent.ObjectReference(gce), msg))
 }
 
 // reportProjectionMetrics is the metrics.GlobalContextMetrics scrape callback, registered once
@@ -213,6 +267,48 @@ func (c *controller) reportProjectionMetrics(ctx context.Context, observer metri
 func (c *controller) requeueStoreFull(logger logr.Logger, key any) {
 	logger.V(3).Info("global context store is full, requeueing after delay", "key", key)
 	c.queue.AddAfter(key, storeFullRequeueDelay)
+}
+
+// validateRunnable refuses only entries the controller cannot run; admission-only rules
+// (projection named like its entry, apiCall data with a non-POST method, service with urlPath) stay warnings.
+func validateRunnable(gce *kyvernov2beta1.GlobalContextEntry) error {
+	spec := gce.Spec
+	path := field.NewPath("spec")
+	switch {
+	case spec.KubernetesResource != nil && spec.APICall != nil:
+		return fmt.Errorf("%w: kubernetesResource and apiCall are mutually exclusive", store.ErrInvalidEntry)
+	case spec.KubernetesResource != nil:
+		if errs := spec.KubernetesResource.Validate(path.Child("kubernetesResource")); len(errs) > 0 {
+			return fmt.Errorf("%w: %w", store.ErrInvalidEntry, errs.ToAggregate())
+		}
+	case spec.APICall == nil:
+		return fmt.Errorf("%w: entry needs kubernetesResource or apiCall", store.ErrInvalidEntry)
+	case spec.APICall.RefreshInterval == nil || spec.APICall.RefreshInterval.Duration <= 0:
+		return fmt.Errorf("%w: apiCall.refreshInterval must be greater than 0", store.ErrInvalidEntry)
+	case spec.APICall.Service == nil && spec.APICall.URLPath == "":
+		return fmt.Errorf("%w: apiCall needs a service or urlPath", store.ErrInvalidEntry)
+	}
+	// uncompilable CEL or JMESPath is handled at build
+	for i, p := range spec.Projections {
+		switch {
+		case p.Name == "":
+			return fmt.Errorf("%w: %s requires a name", store.ErrInvalidProjection, path.Child("projections").Index(i).Child("name"))
+		case p.JMESPath == "" && p.Expression == "":
+			return fmt.Errorf("%w: %s requires one of jmesPath or expression", store.ErrInvalidProjection, path.Child("projections").Index(i))
+		}
+	}
+	return nil
+}
+
+// reportInvalid emits a Warning Event and an L2 log for a refused entry, once per entry generation per process.
+func (c *controller) reportInvalid(logger logr.Logger, gce *kyvernov2beta1.GlobalContextEntry, err error) {
+	key := deprecationKey{uid: gce.UID, generation: gce.Generation}
+	if prev, ok := c.invalidReported.Load(gce.Name); ok && prev == key {
+		return
+	}
+	c.invalidReported.Store(gce.Name, key)
+	logger.V(2).Info("global context entry cannot run and is not served", "name", gce.Name, "error", err.Error())
+	c.eventGen.Add(entryevent.NewInvalidEntryEvent(entryevent.ObjectReference(gce), err))
 }
 
 func (c *controller) getEntry(name string) (*kyvernov2beta1.GlobalContextEntry, error) {

@@ -180,6 +180,15 @@ func TestExternalAPICallValidate(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "nil RefreshInterval",
+			apiCall: ExternalAPICall{
+				APICall: kyverno.APICall{
+					URLPath: "/api/v1/namespaces",
+				},
+			},
+			wantErr: true,
+		},
+		{
 			name: "both Service and URLPath",
 			apiCall: ExternalAPICall{
 				APICall: kyverno.APICall{

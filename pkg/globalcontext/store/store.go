@@ -5,7 +5,13 @@ import (
 	"sync"
 )
 
-var ErrStoreFull = errors.New("global context store is full")
+var (
+	ErrStoreFull = errors.New("global context store is full")
+	// ErrInvalidProjection marks a permanent projection error (uncompilable or missing expression).
+	ErrInvalidProjection = errors.New("invalid projection")
+	// ErrInvalidEntry marks a permanent spec error the controller cannot run (no source, zero refresh interval).
+	ErrInvalidEntry = errors.New("invalid entry")
+)
 
 type Store interface {
 	CheckCapacity(key string) error
