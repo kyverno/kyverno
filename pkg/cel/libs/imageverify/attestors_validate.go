@@ -58,9 +58,13 @@ func validateInlineCosign(cosign *v1beta1.Cosign) error {
 		if cosign.Key.Expression != "" {
 			return errors.New("cosign.key.expression is not supported in inline attestors: compute the key in CEL and set data")
 		}
-		hasData, hasKMS := strings.TrimSpace(cosign.Key.Data) != "", strings.TrimSpace(cosign.Key.KMS) != ""
+		// Match the verifier, which selects data whenever it is non-empty.
+		hasData, hasKMS := cosign.Key.Data != "", cosign.Key.KMS != ""
 		if hasData == hasKMS {
 			return errors.New("cosign.key must set exactly one of data or kms")
+		}
+		if strings.TrimSpace(cosign.Key.Data+cosign.Key.KMS) == "" {
+			return errors.New("cosign.key data or kms must not be blank")
 		}
 	case cosign.Keyless != nil:
 		if len(cosign.Keyless.Identities) == 0 {
