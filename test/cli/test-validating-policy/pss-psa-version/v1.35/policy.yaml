@@ -10,7 +10,7 @@ metadata:
     policies.kyverno.io/category: Pod Security Standards (Baseline)
     policies.kyverno.io/severity: "medium"
     policies.kyverno.io/subject: Pod
-    kyverno.io/kyverno-version: v1.19.2
+    kyverno.io/kyverno-version: v1.19.3-rc.1
     kyverno.io/kubernetes-version: ">=1.25.0-0"
     kyverno.io/pod-security-version: "v1.35"
     policies.kyverno.io/description: >-
@@ -22,8 +22,8 @@ metadata:
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: kyverno-policies
     app.kubernetes.io/part-of: kyverno-policies
-    app.kubernetes.io/version: "3.9.2"
-    helm.sh/chart: kyverno-policies-3.9.2
+    app.kubernetes.io/version: "3.9.3-rc.1"
+    helm.sh/chart: kyverno-policies-3.9.3-rc.1
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -66,7 +66,7 @@ metadata:
     policies.kyverno.io/category: Pod Security Standards (Baseline)
     policies.kyverno.io/severity: "medium"
     policies.kyverno.io/subject: Pod
-    kyverno.io/kyverno-version: v1.19.2
+    kyverno.io/kyverno-version: v1.19.3-rc.1
     kyverno.io/kubernetes-version: ">=1.25.0-0"
     kyverno.io/pod-security-version: "v1.35"
     policies.kyverno.io/description: >-
@@ -78,8 +78,8 @@ metadata:
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: kyverno-policies
     app.kubernetes.io/part-of: kyverno-policies
-    app.kubernetes.io/version: "3.9.2"
-    helm.sh/chart: kyverno-policies-3.9.2
+    app.kubernetes.io/version: "3.9.3-rc.1"
+    helm.sh/chart: kyverno-policies-3.9.3-rc.1
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -131,7 +131,7 @@ metadata:
     policies.kyverno.io/category: Pod Security Standards (Baseline)
     policies.kyverno.io/severity: "medium"
     policies.kyverno.io/subject: Pod
-    kyverno.io/kyverno-version: v1.19.2
+    kyverno.io/kyverno-version: v1.19.3-rc.1
     kyverno.io/kubernetes-version: ">=1.25.0-0"
     kyverno.io/pod-security-version: "v1.35"
     policies.kyverno.io/description: >-
@@ -143,8 +143,8 @@ metadata:
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: kyverno-policies
     app.kubernetes.io/part-of: kyverno-policies
-    app.kubernetes.io/version: "3.9.2"
-    helm.sh/chart: kyverno-policies-3.9.2
+    app.kubernetes.io/version: "3.9.3-rc.1"
+    helm.sh/chart: kyverno-policies-3.9.3-rc.1
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -174,7 +174,7 @@ metadata:
     policies.kyverno.io/category: Pod Security Standards (Restricted)
     policies.kyverno.io/severity: "medium"
     policies.kyverno.io/subject: Pod
-    kyverno.io/kyverno-version: v1.19.2
+    kyverno.io/kyverno-version: v1.19.3-rc.1
     kyverno.io/kubernetes-version: ">=1.25.0-0"
     kyverno.io/pod-security-version: "v1.35"
     policies.kyverno.io/description: >-
@@ -186,8 +186,8 @@ metadata:
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: kyverno-policies
     app.kubernetes.io/part-of: kyverno-policies
-    app.kubernetes.io/version: "3.9.2"
-    helm.sh/chart: kyverno-policies-3.9.2
+    app.kubernetes.io/version: "3.9.3-rc.1"
+    helm.sh/chart: kyverno-policies-3.9.3-rc.1
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -234,7 +234,7 @@ metadata:
     policies.kyverno.io/category: Pod Security Standards (Restricted)
     policies.kyverno.io/severity: "medium"
     policies.kyverno.io/subject: Pod
-    kyverno.io/kyverno-version: v1.19.2
+    kyverno.io/kyverno-version: v1.19.3-rc.1
     kyverno.io/kubernetes-version: ">=1.25.0-0"
     kyverno.io/pod-security-version: "v1.35"
     policies.kyverno.io/description: >-
@@ -247,8 +247,8 @@ metadata:
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: kyverno-policies
     app.kubernetes.io/part-of: kyverno-policies
-    app.kubernetes.io/version: "3.9.2"
-    helm.sh/chart: kyverno-policies-3.9.2
+    app.kubernetes.io/version: "3.9.3-rc.1"
+    helm.sh/chart: kyverno-policies-3.9.3-rc.1
 spec:
   failurePolicy: Fail
   matchConstraints:

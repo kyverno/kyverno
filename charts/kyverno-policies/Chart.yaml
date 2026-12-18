@@ -21,7 +21,7 @@ annotations:
   # Pod Security Admission versions that podSecurityVersion accepts. Keep in sync with psaMinVersion and psaMaxVersion.
   kyverno.io/pod-security-versions: v1.25-v1.37
   artifacthub.io/operator: "false"
-  artifacthub.io/prerelease: "false"
+  artifacthub.io/prerelease: "true"
   artifacthub.io/changes: |
     - kind: changed
       description: Default policyType is now ValidatingPolicy (policies.kyverno.io), set policyType to ClusterPolicy to keep installing the deprecated legacy policy types
