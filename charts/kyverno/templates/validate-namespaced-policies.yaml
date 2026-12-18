@@ -1,0 +1,75 @@
+{{- if and (not .Values.features.namespacedPolicies.enabled) (not .Values.upgrade.acknowledgeNamespacedPoliciesNotEnforced) -}}
+  {{- $lines := list -}}
+  {{- $total := 0 -}}
+  {{- $maxNames := 5 -}}
+  {{/*
+    Namespaced policies are disabled by default and no longer enforced. Fail the render when any exist so
+    enforcement is not lost silently. The APIVersions.Has guard is required: `lookup` on an unregistered
+    CRD raises a template error. Pass "" as the namespace so lookup lists cluster-wide.
+  */}}
+  {{- $kinds := list "NamespacedValidatingPolicy" "NamespacedMutatingPolicy" "NamespacedGeneratingPolicy" "NamespacedImageValidatingPolicy" "NamespacedDeletingPolicy" -}}
+  {{- range $kind := $kinds -}}
+    {{- $apiVersion := "" -}}
+    {{- range $v := list "v1" "v1beta1" "v1alpha1" -}}
+      {{- if and (eq $apiVersion "") ($.Capabilities.APIVersions.Has (printf "policies.kyverno.io/%s/%s" $v $kind)) -}}
+        {{- $apiVersion = printf "policies.kyverno.io/%s" $v -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if ne $apiVersion "" -}}
+      {{- $result := lookup $apiVersion $kind "" "" -}}
+      {{/*
+        Policies whose spec.evaluation.mode belongs to another controller, such as Kyverno Authz, are not
+        enforced by Kyverno either way, so they don't block the upgrade.
+      */}}
+      {{- $owned := list -}}
+      {{- if $result -}}
+        {{- range $item := ($result.items | default list) -}}
+          {{- $mode := "" -}}
+          {{- with $item.spec -}}{{- with .evaluation -}}{{- $mode = .mode | default "" -}}{{- end -}}{{- end -}}
+          {{- if has $mode (list "" "Kubernetes" "JSON") -}}
+            {{- $owned = append $owned $item -}}
+          {{- end -}}
+        {{- end -}}
+      {{- end -}}
+      {{- if $owned -}}
+        {{- $count := len $owned -}}
+        {{- $total = add $total $count -}}
+        {{- $lines = append $lines (printf "  | - %s: %d" $kind $count) -}}
+        {{- $names := list -}}
+        {{- range $item := $owned -}}
+          {{- $names = append $names (printf "%s/%s" $item.metadata.namespace $item.metadata.name) -}}
+        {{- end -}}
+        {{- range $i, $name := sortAlpha $names -}}
+          {{- if lt $i $maxNames -}}
+            {{- $lines = append $lines (printf "  |     %s" $name) -}}
+          {{- end -}}
+        {{- end -}}
+        {{- if gt $count $maxNames -}}
+          {{- $lines = append $lines (printf "  |     ... and %d more" (sub $count $maxNames)) -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if gt $total 0 -}}
+    {{- $header := list
+      ""
+      ""
+      "  +--------------------------------------------------------------------------------------------------------------------------------------+"
+      (printf "  | Found %d namespaced policy resource(s) on the cluster." $total)
+      "  | Namespaced policies (NamespacedValidatingPolicy, NamespacedMutatingPolicy, NamespacedGeneratingPolicy,"
+      "  | NamespacedImageValidatingPolicy, NamespacedDeletingPolicy) are disabled by default and are not enforced while disabled."
+      "  | Installing or upgrading Kyverno is blocked so that enforcement is not lost silently."
+      "  |"
+    -}}
+    {{- $footer := list
+      "  |"
+      "  | To keep enforcing namespaced policies, set: features.namespacedPolicies.enabled=true"
+      "  |"
+      "  | To acknowledge that namespaced policies found on this cluster are not enforced and proceed"
+      "  | anyway, set: upgrade.acknowledgeNamespacedPoliciesNotEnforced=true"
+      "  +--------------------------------------------------------------------------------------------------------------------------------------+"
+      ""
+    -}}
+    {{- fail (join "\n" (concat $header $lines $footer)) -}}
+  {{- end -}}
+{{- end -}}

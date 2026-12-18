@@ -64,6 +64,13 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	r.reconcileLock.Lock()
 	defer r.reconcileLock.Unlock()
 	var policy policiesv1beta1.ImageValidatingPolicyLike
+	if dropNamespaced(req) {
+		r.lock.Lock()
+		defer r.lock.Unlock()
+		delete(r.policies, req.NamespacedName.String())
+		r.updateSortedLocked()
+		return ctrl.Result{}, nil
+	}
 	if req.NamespacedName.Namespace == "" {
 		var ivp policiesv1beta1.ImageValidatingPolicy
 		err := r.client.Get(ctx, req.NamespacedName, &ivp)

@@ -17,11 +17,13 @@ import (
 	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 func TestPolicyExceptionHandler_RequeuesNamespacedPoliciesWithNamespace(t *testing.T) {
+	setNamespacedPolicies(t, true)
 	scheme := runtime.NewScheme()
 	require.NoError(t, policiesv1beta1.AddToScheme(scheme))
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
@@ -57,6 +59,7 @@ func TestPolicyExceptionHandler_RequeuesNamespacedPoliciesWithNamespace(t *testi
 }
 
 func TestPolicyExceptionHandler_RequeuesOldAndNewRefs(t *testing.T) {
+	setNamespacedPolicies(t, true)
 	scheme := runtime.NewScheme()
 	require.NoError(t, policiesv1beta1.AddToScheme(scheme))
 	c := fake.NewClientBuilder().WithScheme(scheme).Build()
@@ -353,4 +356,30 @@ func TestNewProvider_ScopeGatesExceptionSelection(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPolicyExceptionHandler_NamespacedRefsSkippedWhenDisabled(t *testing.T) {
+	setNamespacedPolicies(t, false)
+	scheme := runtime.NewScheme()
+	require.NoError(t, policiesv1beta1.AddToScheme(scheme))
+	lists := 0
+	c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			lists++
+			return cl.List(ctx, list, opts...)
+		},
+	}).Build()
+	polex := &policiesv1beta1.PolicyException{
+		ObjectMeta: metav1.ObjectMeta{Name: "exempt", Namespace: "team-a"},
+		Spec: policiesv1beta1.PolicyExceptionSpec{
+			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "require-team", Kind: policieskyvernoio.NamespacedValidatingPolicyKind}},
+		},
+	}
+	q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+	defer q.ShutDown()
+
+	newPolicyExceptionHandler(c).Create(context.Background(), event.TypedCreateEvent[client.Object]{Object: polex}, q)
+
+	assert.Zero(t, lists)
+	assert.Zero(t, q.Len())
 }
