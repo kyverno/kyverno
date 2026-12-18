@@ -1,0 +1,17 @@
+# Minimal job fixture for settings.sh. The production Kubernetes matrix is
+# supplied by settings_test.sh with synthetic node lists.
+jobs:
+  kubernetes-matrix:
+    runs-on: ubuntu-latest
+    steps: []
+  mldsa-certs:
+    needs: kubernetes-matrix
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        k8s-version: ${{ fromJSON(needs.kubernetes-matrix.outputs.mldsa-versions) }}
+    steps:
+      - uses: ./.github/actions/tests/conformance/run
+        with:
+          k8s-version: ${{ matrix.k8s-version }}
+          tests-path: tls-certificates/mldsa65-self-signed

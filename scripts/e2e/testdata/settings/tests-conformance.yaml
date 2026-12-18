@@ -66,3 +66,25 @@ jobs:
   not-conformance:
     steps:
       - run: echo this job doesn't use the conformance action
+  empty-matrix:
+    strategy:
+      matrix:
+        k8s-version: []
+    steps:
+      - uses: ./.github/actions/tests/conformance/run
+        with:
+          k8s-version: ${{ matrix.k8s-version }}
+          tests-path: empty-matrix
+  mldsa-certs:
+    strategy:
+      matrix:
+        # Exercise a workflow that pins a suite to an explicit compatible
+        # Kubernetes version. The real workflow derives this list from the
+        # matrix so it can wait until a compatible node image is available.
+        k8s-version: [v1.38.0]
+    steps:
+      - uses: ./.github/actions/tests/conformance/run
+        with:
+          k8s-version: ${{ matrix.k8s-version }}
+          tests-path: tls-certificates/mldsa65-self-signed
+          explicit-install-settings: --set admissionController.tlsKeyAlgorithm=MLDSA65 --set cleanupController.tlsKeyAlgorithm=MLDSA65
