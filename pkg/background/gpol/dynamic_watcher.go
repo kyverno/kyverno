@@ -607,15 +607,24 @@ func (wm *WatchManager) handleUpdate(obj *unstructured.Unstructured, gvr schema.
 				if _, exists := watcher.metadataCache[downstream.GetUID()]; !exists {
 					continue
 				}
-				// update the downstream resources with the source information.
-				newResource := &unstructured.Unstructured{}
-				newResource.SetUnstructuredContent(source.UnstructuredContent())
+				// update the downstream resources with the source information. Copy the source for
+				// each downstream, since the metadata set below differs per downstream.
+				newResource := source.DeepCopy()
 				newResource.SetName(downstream.GetName())
 				newResource.SetNamespace(downstream.GetNamespace())
 				newResource.SetKind(downstream.GetKind())
 				newResource.SetAPIVersion(downstream.GetAPIVersion())
 				newResource.SetLabels(downstream.GetLabels())
+<<<<<<< HEAD
 				_, err := wm.client.UpdateResource(context.TODO(), downstream.GetAPIVersion(), downstream.GetKind(), downstream.GetNamespace(), newResource, false)
+=======
+				// The content comes from the source, whose resourceVersion means nothing for the
+				// downstream, so carry the downstream's own. Custom resources reject an update that
+				// has no resourceVersion, which used to leave every CRD downstream unsynced.
+				newResource.SetResourceVersion(downstream.GetResourceVersion())
+				newResource.SetOwnerReferences(downstreamOwnerReferences(obj, &downstream))
+				written, err := wm.propagateToDownstream(cached.ServerSideApply, &downstream, newResource)
+>>>>>>> 7595686c0 (fix(gpol): dont move the source's owner refs to the dest if they in different namespaces (#18979))
 				if err != nil {
 					wm.log.Error(err, "failed to update downstream resource", "name", downstream.GetName(), "namespace", downstream.GetNamespace())
 				} else {
@@ -673,6 +682,218 @@ func (wm *WatchManager) revertDownstream(watcher *watcher, uid types.UID, obj *u
 	}
 }
 
+<<<<<<< HEAD
+=======
+func downstreamOwnerReferences(source, downstream *unstructured.Unstructured) []metav1.OwnerReference {
+	refs := downstream.GetOwnerReferences()
+	// if the source is namespaced and in a namespace other than the downstream then it's
+	// owner references are invalid. use the existing downstream's
+	if source.GetNamespace() != "" && source.GetNamespace() != downstream.GetNamespace() {
+		return refs
+	}
+	// we will be copying the source's owner references to the downstream.
+	// record the ones that already existed in the downstream to avoid having them twice
+	seen := make(map[types.UID]struct{}, len(refs))
+	for _, ref := range refs {
+		seen[ref.UID] = struct{}{}
+	}
+	for _, ref := range source.GetOwnerReferences() {
+		if _, ok := seen[ref.UID]; !ok {
+			refs = append(refs, ref)
+		}
+	}
+	return refs
+}
+
+// propagateToDownstream writes a changed source's content to one of its downstreams. A policy
+// using server-side apply applies it. The labels are the live downstream's, so the apply keeps
+// only the ones Kyverno applied, along with the owner references and finalizers Kyverno applied
+// before, since leaving those out of the apply would remove them. Otherwise the downstream is
+// replaced with an update.
+func (wm *WatchManager) propagateToDownstream(serverSideApply bool, downstream, newResource *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	if !serverSideApply {
+		return wm.client.UpdateResource(context.TODO(), newResource.GetAPIVersion(), newResource.GetKind(), newResource.GetNamespace(), newResource, false)
+	}
+	cfg := applyConfiguration(newResource)
+	if applied, ok := appliedByGenerate(downstream); ok {
+		cfg.SetLabels(onlyKeys(cfg.GetLabels(), applied.labels))
+		cfg.SetOwnerReferences(applied.ownerReferencesOf(downstream))
+		cfg.SetFinalizers(applied.finalizersOf(downstream))
+	} else {
+		cfg.SetLabels(generateLabels(cfg.GetLabels()))
+	}
+	return wm.applyDownstream(cfg)
+}
+
+// applyDownstream server-side applies cfg as the field manager generate uses.
+func (wm *WatchManager) applyDownstream(cfg *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	return wm.client.ApplyResource(context.TODO(), cfg.GetAPIVersion(), cfg.GetKind(), cfg.GetNamespace(), cfg.GetName(), cfg, false, "generate")
+}
+
+// applyConfiguration returns the content of a generated object to apply: its name, namespace,
+// labels, annotations and every field outside metadata and status. Server-set metadata,
+// finalizers and owner references are left out.
+func applyConfiguration(obj *unstructured.Unstructured) *unstructured.Unstructured {
+	src := obj.DeepCopy()
+	out := &unstructured.Unstructured{Object: map[string]interface{}{}}
+	for field, value := range src.Object {
+		if field != "metadata" && field != "status" {
+			out.Object[field] = value
+		}
+	}
+	out.SetName(src.GetName())
+	out.SetNamespace(src.GetNamespace())
+	out.SetLabels(src.GetLabels())
+	out.SetAnnotations(src.GetAnnotations())
+	return out
+}
+
+// appliedConfiguration returns the configuration to revert a downstream to: the content of
+// desired (the cached copy) with only the labels, annotations, owner references and finalizers
+// the generate field manager applied. The cached copy can hold metadata other managers own, since
+// it is refreshed from the server, so this leaves that out instead of taking it over. What Kyverno
+// applied is read from the cached copy's managedFields, or from the live object's when the cached
+// copy has none, as after a source change was propagated to it. Without a record of an earlier
+// apply Kyverno owns nothing on the object, so the apply keeps only the labels Kyverno puts on
+// every generated resource and leaves the rest of the metadata out, which removes nothing.
+func appliedConfiguration(desired, live *unstructured.Unstructured) *unstructured.Unstructured {
+	cfg := applyConfiguration(desired)
+	record := desired
+	applied, ok := appliedByGenerate(desired)
+	if !ok {
+		record = live
+		applied, ok = appliedByGenerate(live)
+	}
+	if ok {
+		cfg.SetLabels(onlyKeys(desired.GetLabels(), applied.labels))
+		cfg.SetAnnotations(onlyKeys(desired.GetAnnotations(), applied.annotations))
+		cfg.SetOwnerReferences(applied.ownerReferencesOf(record))
+		cfg.SetFinalizers(applied.finalizersOf(record))
+	} else {
+		cfg.SetLabels(generateLabels(desired.GetLabels()))
+		cfg.SetAnnotations(nil)
+	}
+	return cfg
+}
+
+// generateLabels returns the labels Kyverno puts on every generated resource: the managed-by
+// label and the generate.kyverno.io ones.
+func generateLabels(labels map[string]string) map[string]string {
+	var out map[string]string
+	for k, v := range labels {
+		if k == kyverno.LabelAppManagedBy || strings.HasPrefix(k, "generate.kyverno.io/") {
+			if out == nil {
+				out = map[string]string{}
+			}
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// generateFieldManager is the field manager generate applies with (dclient prefixes "kyverno-").
+const generateFieldManager = "kyverno-generate"
+
+// appliedMetadata is the metadata the generate field manager owns on an object.
+type appliedMetadata struct {
+	labels      map[string]bool
+	annotations map[string]bool
+	finalizers  map[string]bool
+	ownerUIDs   map[types.UID]bool
+}
+
+// appliedByGenerate reads which labels, annotations, owner references and finalizers the generate
+// field manager applied to obj, from its server-side apply entry in managedFields. It reports
+// false when obj has no such entry, e.g. when it was created without server-side apply.
+func appliedByGenerate(obj *unstructured.Unstructured) (appliedMetadata, bool) {
+	for _, entry := range obj.GetManagedFields() {
+		if entry.Manager != generateFieldManager || entry.Operation != metav1.ManagedFieldsOperationApply || entry.Subresource != "" || entry.FieldsV1 == nil {
+			continue
+		}
+		var fields struct {
+			Metadata struct {
+				Labels          map[string]json.RawMessage `json:"f:labels"`
+				Annotations     map[string]json.RawMessage `json:"f:annotations"`
+				OwnerReferences map[string]json.RawMessage `json:"f:ownerReferences"`
+				Finalizers      map[string]json.RawMessage `json:"f:finalizers"`
+			} `json:"f:metadata"`
+		}
+		if err := json.Unmarshal(entry.FieldsV1.Raw, &fields); err != nil {
+			return appliedMetadata{}, false
+		}
+		applied := appliedMetadata{
+			labels:      fieldNames(fields.Metadata.Labels),
+			annotations: fieldNames(fields.Metadata.Annotations),
+			finalizers:  map[string]bool{},
+			ownerUIDs:   map[types.UID]bool{},
+		}
+		// owner references are keyed by uid, k:{"uid":"..."}
+		for key := range fields.Metadata.OwnerReferences {
+			var ref struct {
+				UID types.UID `json:"uid"`
+			}
+			if value, found := strings.CutPrefix(key, "k:"); found && json.Unmarshal([]byte(value), &ref) == nil {
+				applied.ownerUIDs[ref.UID] = true
+			}
+		}
+		// finalizers are a set of values, v:"..."
+		for key := range fields.Metadata.Finalizers {
+			var name string
+			if value, found := strings.CutPrefix(key, "v:"); found && json.Unmarshal([]byte(value), &name) == nil {
+				applied.finalizers[name] = true
+			}
+		}
+		return applied, true
+	}
+	return appliedMetadata{}, false
+}
+
+func (a appliedMetadata) ownerReferencesOf(obj *unstructured.Unstructured) []metav1.OwnerReference {
+	var refs []metav1.OwnerReference
+	for _, ref := range obj.GetOwnerReferences() {
+		if a.ownerUIDs[ref.UID] {
+			refs = append(refs, ref)
+		}
+	}
+	return refs
+}
+
+func (a appliedMetadata) finalizersOf(obj *unstructured.Unstructured) []string {
+	var finalizers []string
+	for _, finalizer := range obj.GetFinalizers() {
+		if a.finalizers[finalizer] {
+			finalizers = append(finalizers, finalizer)
+		}
+	}
+	return finalizers
+}
+
+// fieldNames returns the names of the f:<name> entries of a managedFields map.
+func fieldNames(fields map[string]json.RawMessage) map[string]bool {
+	names := make(map[string]bool, len(fields))
+	for key := range fields {
+		if name, found := strings.CutPrefix(key, "f:"); found {
+			names[name] = true
+		}
+	}
+	return names
+}
+
+// onlyKeys returns the entries of m whose keys are in keep.
+func onlyKeys(m map[string]string, keep map[string]bool) map[string]string {
+	var out map[string]string
+	for k, v := range m {
+		if keep[k] {
+			if out == nil {
+				out = map[string]string{}
+			}
+			out[k] = v
+		}
+	}
+	return out
+}
+
+>>>>>>> 7595686c0 (fix(gpol): dont move the source's owner refs to the dest if they in different namespaces (#18979))
 func (wm *WatchManager) handleDelete(obj *unstructured.Unstructured, gvr schema.GroupVersionResource) {
 	wm.lock.Lock()
 	defer wm.lock.Unlock()

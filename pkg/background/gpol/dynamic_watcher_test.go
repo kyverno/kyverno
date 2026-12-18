@@ -1876,3 +1876,621 @@ func TestHandleSourceEvent_RequiresRegisteredDownstreamUID(t *testing.T) {
 		}
 	}
 }
+<<<<<<< HEAD
+=======
+
+// TestHandleUpdate_DriftRevert_PreservesResourceVersion is the regression test for the
+// CustomResource sync bug: when a user tampers with a generated downstream, the revert must reuse
+// the live object's resourceVersion rather than clearing it. Kubernetes accepts a blind (no
+// resourceVersion) update for most built-in resources, but rejects it for CustomResources
+// ("metadata.resourceVersion: must be specified for an update"), so clearing it silently broke sync
+// for every CRD downstream (e.g. a Kai Scheduler Queue). The cached copy carries an older
+// resourceVersion, so the fix uses the resourceVersion from the current watch event.
+func TestHandleUpdate_DriftRevert_PreservesResourceVersion(t *testing.T) {
+	gvr := schema.GroupVersionResource{Group: "scheduling.run.ai", Version: "v2", Resource: "queues"}
+	labels := map[string]string{common.GeneratePolicyLabel: "generate-user-namespace-resources"}
+	// The cached downstream (what sync restores to) carries the resourceVersion from when it was synced.
+	cached := makeUnstructured("100", "scheduling.run.ai", "v2", "Queue", "alice", "", "queue-uid", labels)
+	cachedHash := reportutils.CalculateResourceHash(*cached)
+
+	var captured *unstructured.Unstructured
+	mc := &MockClient{updateFn: func(obj interface{}) {
+		if u, ok := obj.(*unstructured.Unstructured); ok {
+			captured = u
+		}
+	}}
+	wm := &WatchManager{
+		log:    logging.WithName("test"),
+		client: mc,
+		dynamicWatchers: map[schema.GroupVersionResource]*watcher{
+			gvr: {metadataCache: map[types.UID]Resource{
+				"queue-uid": {Name: "alice", Labels: labels, Hash: cachedHash, Data: cached},
+			}},
+		},
+	}
+
+	// The user tampers with the live downstream: same UID, a newer resourceVersion, and a spec change
+	// (extra annotation) so the hash differs from the cache and a revert is triggered.
+	live := cached.DeepCopy()
+	live.SetResourceVersion("205")
+	live.SetAnnotations(map[string]string{"tampered": "true"})
+	wm.handleUpdate(live, gvr)
+
+	require.NotNil(t, captured, "the revert must call UpdateResource")
+	assert.Equal(t, "205", captured.GetResourceVersion(),
+		"revert must use the live object's resourceVersion (CRD updates reject an empty one)")
+}
+
+// TestHandleUpdate_SourcePropagation_PreservesDownstreamResourceVersion is the regression test for the
+// same bug on the source-change propagation path: when the source changes, each downstream is updated,
+// and that update must carry the downstream's current resourceVersion. Otherwise propagation to a CRD
+// downstream fails the same way the drift revert did.
+func TestHandleUpdate_SourcePropagation_PreservesDownstreamResourceVersion(t *testing.T) {
+	gvr := schema.GroupVersionResource{Group: "scheduling.run.ai", Version: "v2", Resource: "queues"}
+	// The source object is not in the metadata cache, which routes handleUpdate to the propagation path.
+	src := makeUnstructured("500", "scheduling.run.ai", "v2", "Queue", "source-queue", "", "src-uid", nil)
+	src.SetAnnotations(map[string]string{"tier": "free"})
+	// The current downstream, returned by the List, carries its own resourceVersion.
+	ds := makeUnstructured("305", "scheduling.run.ai", "v2", "Queue", "alice", "", "ds-uid",
+		map[string]string{common.GenerateSourceUIDLabel: "src-uid"})
+
+	var captured *unstructured.Unstructured
+	mc := &MockClient{
+		updateFn:  func(obj interface{}) { captured, _ = obj.(*unstructured.Unstructured) },
+		listItems: []unstructured.Unstructured{*ds},
+	}
+	wm := &WatchManager{
+		log:    logging.WithName("test"),
+		client: mc,
+		dynamicWatchers: map[schema.GroupVersionResource]*watcher{
+			gvr: {metadataCache: map[types.UID]Resource{
+				"ds-uid": {Name: "alice", Labels: ds.GetLabels(), Hash: "stale", Data: ds},
+			}},
+		},
+	}
+
+	wm.handleUpdate(src, gvr)
+
+	require.NotNil(t, captured, "propagation must call UpdateResource on the downstream")
+	assert.Equal(t, "305", captured.GetResourceVersion(),
+		"propagation must set the downstream's current resourceVersion (CRD updates reject an empty one)")
+}
+
+// usageDownstream returns a generated Crossplane Usage the way Kyverno caches it: its own labels and
+// spec, plus server-set metadata. A cache refreshed from the live object after a restart can also
+// hold what another controller added, so it carries Crossplane's finalizer too.
+func usageDownstream() *unstructured.Unstructured {
+	labels := map[string]string{
+		common.GeneratePolicyLabel:     "crossplane-usage-deletion-protection",
+		common.GenerateTriggerUIDLabel: "xr-uid",
+	}
+	u := makeUnstructured("100", "protection.crossplane.io", "v1beta1", "Usage", "block-deletion-xr", "dev", "usage-uid", labels)
+	_ = unstructured.SetNestedField(u.Object, "protected", "spec", "reason")
+	_ = unstructured.SetNestedField(u.Object, "True", "status", "ready")
+	u.SetFinalizers([]string{"usage.apiextensions.crossplane.io"})
+	u.SetAnnotations(map[string]string{"crossplane.io/usage-details": "protected"})
+	u.SetManagedFields([]metav1.ManagedFieldsEntry{
+		managedFieldsEntry("kyverno-generate", metav1.ManagedFieldsOperationApply,
+			`{"f:metadata":{"f:labels":{"f:generate.kyverno.io/policy-name":{},"f:generate.kyverno.io/trigger-uid":{}}},"f:spec":{"f:reason":{}}}`),
+		managedFieldsEntry("crossplane", metav1.ManagedFieldsOperationUpdate,
+			`{"f:metadata":{"f:annotations":{".":{},"f:crossplane.io/usage-details":{}},"f:finalizers":{"v:\"usage.apiextensions.crossplane.io\"":{}}}}`),
+	})
+	return u
+}
+
+func managedFieldsEntry(manager string, operation metav1.ManagedFieldsOperationType, fields string) metav1.ManagedFieldsEntry {
+	return metav1.ManagedFieldsEntry{Manager: manager, Operation: operation, FieldsType: "FieldsV1", FieldsV1: &metav1.FieldsV1{Raw: []byte(fields)}}
+}
+
+func newRevertTestWatchManager(cached *unstructured.Unstructured, mc *MockClient, serverSideApply bool) (*WatchManager, schema.GroupVersionResource) {
+	gvr := schema.GroupVersionResource{Group: "protection.crossplane.io", Version: "v1beta1", Resource: "usages"}
+	return &WatchManager{
+		log:    logging.WithName("test"),
+		client: mc,
+		dynamicWatchers: map[schema.GroupVersionResource]*watcher{
+			gvr: {metadataCache: map[types.UID]Resource{
+				cached.GetUID(): {
+					Name:            cached.GetName(),
+					Namespace:       cached.GetNamespace(),
+					Labels:          cached.GetLabels(),
+					Hash:            reportutils.CalculateResourceHash(*cached),
+					Data:            cached,
+					ServerSideApply: serverSideApply,
+				},
+			}},
+		},
+	}, gvr
+}
+
+// tamperedUsage is the live Usage after Crossplane added its annotation and a user changed the
+// generated spec, added a label and set an owner reference.
+func tamperedUsage(cached *unstructured.Unstructured) *unstructured.Unstructured {
+	live := cached.DeepCopy()
+	live.SetResourceVersion("205")
+	live.SetAnnotations(map[string]string{"crossplane.io/usage-details": "protected"})
+	_ = unstructured.SetNestedField(live.Object, "hacked", "spec", "reason")
+	labels := live.GetLabels()
+	labels["team"] = "payments"
+	live.SetLabels(labels)
+	live.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: "owner", UID: "owner-uid"}})
+	return live
+}
+
+// TestRevertDownstream_RestoresExactlyWhatWasGenerated pins the default revert: everything the
+// drift check covers (the spec, labels and annotations) goes back to exactly what the policy
+// generated, so a label or annotation someone added is removed again. Finalizers and owner
+// references are outside the drift check and belong to whoever set them, so the revert keeps the
+// live ones instead of dropping them, and it carries the live resourceVersion.
+func TestRevertDownstream_RestoresExactlyWhatWasGenerated(t *testing.T) {
+	// a freshly generated Usage, before Crossplane added anything
+	cached := usageDownstream()
+	cached.SetFinalizers(nil)
+	cached.SetAnnotations(nil)
+	var captured *unstructured.Unstructured
+	mc := &MockClient{updateFn: func(obj interface{}) { captured, _ = obj.(*unstructured.Unstructured) }}
+	wm, gvr := newRevertTestWatchManager(cached, mc, false)
+
+	live := tamperedUsage(cached)
+	live.SetFinalizers([]string{"usage.apiextensions.crossplane.io"})
+	wm.handleUpdate(live, gvr)
+
+	require.NotNil(t, captured, "the revert must update the downstream")
+	assert.Empty(t, mc.applied, "the default revert does not use server-side apply")
+	reason, _, _ := unstructured.NestedString(captured.Object, "spec", "reason")
+	assert.Equal(t, "protected", reason, "the generated spec is restored")
+	assert.NotContains(t, captured.GetLabels(), "team", "a label someone added is removed")
+	assert.Empty(t, captured.GetAnnotations(), "an annotation someone added is removed")
+	assert.Equal(t, live.GetFinalizers(), captured.GetFinalizers(), "the live finalizers are kept")
+	assert.Equal(t, live.GetOwnerReferences(), captured.GetOwnerReferences(), "the live owner references are kept")
+	assert.Equal(t, "205", captured.GetResourceVersion(), "the update carries the live resourceVersion")
+}
+
+// TestRevertDownstream_ServerSideApplyLeavesOtherOwnersAlone covers a policy with
+// useServerSideApply. The revert applies what the policy generated as the generate field manager,
+// so it only takes back the fields the policy set and leaves what other controllers own alone,
+// which is what keeps it from fighting a controller like Crossplane over its annotation. The apply
+// configuration must not carry server-set metadata, status, finalizers or owner references: owning
+// a finalizer would make Kyverno put it back while its controller tries to remove it.
+func TestRevertDownstream_ServerSideApplyLeavesOtherOwnersAlone(t *testing.T) {
+	cached := usageDownstream()
+	var applied *unstructured.Unstructured
+	var manager string
+	mc := &MockClient{applyFn: func(fieldManager string, obj interface{}) {
+		manager = fieldManager
+		applied, _ = obj.(*unstructured.Unstructured)
+	}}
+	wm, gvr := newRevertTestWatchManager(cached, mc, true)
+
+	wm.handleUpdate(tamperedUsage(cached), gvr)
+
+	assert.Empty(t, mc.updated, "a policy using server-side apply must not revert with a full update")
+	require.NotNil(t, applied, "the revert must apply the generated state")
+	assert.Equal(t, "generate", manager, "the same field manager that generated the resource")
+	reason, _, _ := unstructured.NestedString(applied.Object, "spec", "reason")
+	assert.Equal(t, "protected", reason, "the generated spec is applied")
+	assert.Equal(t, cached.GetLabels(), applied.GetLabels(), "the labels the policy applied")
+	assert.Empty(t, applied.GetAnnotations(), "Crossplane's annotation is in the cached copy but Kyverno never applied it")
+	assert.Equal(t, "block-deletion-xr", applied.GetName())
+	assert.Equal(t, "dev", applied.GetNamespace())
+	assert.Empty(t, applied.GetFinalizers(), "finalizers are not part of the apply configuration")
+	assert.Empty(t, applied.GetOwnerReferences(), "owner references are not part of the apply configuration")
+	assert.Empty(t, applied.GetResourceVersion())
+	assert.Empty(t, applied.GetUID())
+	assert.Empty(t, applied.GetManagedFields())
+	_, hasStatus := applied.Object["status"]
+	assert.False(t, hasStatus, "status is not part of the apply configuration")
+}
+
+// TestHandleUpdate_SourcePropagation_ServerSideApply covers the other write sync makes: when the
+// source changes, a downstream of a policy with useServerSideApply is updated by applying the new
+// content rather than replacing the object.
+func TestHandleUpdate_SourcePropagation_ServerSideApply(t *testing.T) {
+	gvr := schema.GroupVersionResource{Group: "scheduling.run.ai", Version: "v2", Resource: "queues"}
+	src := makeUnstructured("500", "scheduling.run.ai", "v2", "Queue", "source-queue", "", "src-uid", nil)
+	src.SetAnnotations(map[string]string{"tier": "free"})
+	ds := makeUnstructured("305", "scheduling.run.ai", "v2", "Queue", "alice", "", "ds-uid",
+		map[string]string{common.GenerateSourceUIDLabel: "src-uid"})
+	// an owner reference Kyverno applied to the downstream, and a finalizer another controller added
+	owner := metav1.OwnerReference{APIVersion: "v1", Kind: "Namespace", Name: "alice", UID: "ns-uid"}
+	ds.SetOwnerReferences([]metav1.OwnerReference{owner})
+	ds.SetFinalizers([]string{"example.com/other-controller"})
+	ds.SetLabels(map[string]string{common.GenerateSourceUIDLabel: "src-uid", "team": "payments"})
+	ds.SetManagedFields([]metav1.ManagedFieldsEntry{
+		managedFieldsEntry("kyverno-generate", metav1.ManagedFieldsOperationApply,
+			`{"f:metadata":{"f:labels":{"f:generate.kyverno.io/source-uid":{}},"f:ownerReferences":{"k:{\"uid\":\"ns-uid\"}":{}}}}`),
+	})
+
+	// what the server returns: the propagated content, with another controller's annotation kept
+	returned := ds.DeepCopy()
+	returned.SetAnnotations(map[string]string{"tier": "free", "example.com/other": "x"})
+
+	var applied *unstructured.Unstructured
+	mc := &MockClient{
+		applyFn:      func(_ string, obj interface{}) { applied, _ = obj.(*unstructured.Unstructured) },
+		applyReturns: returned,
+		listItems:    []unstructured.Unstructured{*ds},
+	}
+	wm := &WatchManager{
+		log:    logging.WithName("test"),
+		client: mc,
+		dynamicWatchers: map[schema.GroupVersionResource]*watcher{
+			gvr: {metadataCache: map[types.UID]Resource{
+				"ds-uid": {Name: "alice", Labels: ds.GetLabels(), Hash: "stale", Data: ds, ServerSideApply: true},
+			}},
+		},
+	}
+
+	wm.handleUpdate(src, gvr)
+
+	assert.Empty(t, mc.updated, "propagation for a server-side apply policy must not replace the object")
+	require.NotNil(t, applied, "propagation must apply the new content")
+	assert.Equal(t, "alice", applied.GetName())
+	assert.Equal(t, "free", applied.GetAnnotations()["tier"])
+	assert.Equal(t, []metav1.OwnerReference{owner}, applied.GetOwnerReferences(), "the owner reference Kyverno applied is kept")
+	assert.Empty(t, applied.GetFinalizers(), "another controller's finalizer is not taken over")
+	assert.Equal(t, map[string]string{common.GenerateSourceUIDLabel: "src-uid"}, applied.GetLabels(), "another controller's label is not taken over")
+	entry := wm.dynamicWatchers[gvr].metadataCache["ds-uid"]
+	assert.Equal(t, reportutils.CalculateResourceHash(*returned), entry.Hash, "the cache tracks the object the apply returned")
+	assert.Equal(t, "free", entry.Data.GetAnnotations()["tier"], "the desired content is the propagated source content")
+	assert.NotContains(t, entry.Data.GetAnnotations(), "example.com/other")
+	assert.Empty(t, applied.GetResourceVersion())
+	assert.Empty(t, applied.GetUID())
+}
+
+// TestSyncWatchers_RecordsServerSideApply checks the setting reaches the cache entries the reverts
+// read it from.
+func TestSyncWatchers_RecordsServerSideApply(t *testing.T) {
+	queues := schema.GroupVersionResource{Group: "scheduling.run.ai", Version: "v2", Resource: "queues"}
+	wm := &WatchManager{
+		log:    logging.WithName("test"),
+		client: &MockClient{},
+		restMapper: &mockRESTMapper{fn: func(_ schema.GroupKind, _ string) (*meta.RESTMapping, error) {
+			return &meta.RESTMapping{Resource: queues}, nil
+		}},
+		dynamicWatchers: map[schema.GroupVersionResource]*watcher{
+			queues: {
+				watcher:       watch.MockWatcher{StopFunc: func() {}, ResultChanFunc: func() <-chan watch.Event { return nil }},
+				metadataCache: map[types.UID]Resource{},
+			},
+		},
+		policyRefs: map[string][]schema.GroupVersionResource{},
+		refCount:   map[schema.GroupVersionResource]int{},
+	}
+	queue := makeUnstructured("1", "scheduling.run.ai", "v2", "Queue", "alice", "", "q-uid",
+		map[string]string{common.GeneratePolicyLabel: "pol"})
+
+	require.NoError(t, wm.SyncWatchers("pol", nil, []*unstructured.Unstructured{queue}, true))
+
+	assert.True(t, wm.dynamicWatchers[queues].metadataCache["q-uid"].ServerSideApply)
+}
+
+// TestRevertDownstream_ServerSideApplyKeepsWhatThePolicySet covers owner references and finalizers
+// the policy itself generates. Server-side apply removes a field its manager applied before and
+// leaves out now, so the revert must keep applying them, while still leaving out the finalizer
+// Crossplane added.
+func TestRevertDownstream_ServerSideApplyKeepsWhatThePolicySet(t *testing.T) {
+	cached := usageDownstream()
+	owner := metav1.OwnerReference{APIVersion: "v1", Kind: "ConfigMap", Name: "owner", UID: "11111111-2222-3333-4444-555555555555"}
+	cached.SetOwnerReferences([]metav1.OwnerReference{owner})
+	cached.SetFinalizers([]string{"example.com/policy-finalizer", "usage.apiextensions.crossplane.io"})
+	cached.SetManagedFields([]metav1.ManagedFieldsEntry{
+		managedFieldsEntry("kyverno-generate", metav1.ManagedFieldsOperationApply,
+			`{"f:metadata":{"f:finalizers":{"v:\"example.com/policy-finalizer\"":{}},"f:labels":{"f:generate.kyverno.io/policy-name":{}},"f:ownerReferences":{"k:{\"uid\":\"11111111-2222-3333-4444-555555555555\"}":{}}},"f:spec":{"f:reason":{}}}`),
+		managedFieldsEntry("crossplane", metav1.ManagedFieldsOperationUpdate,
+			`{"f:metadata":{"f:annotations":{"f:crossplane.io/usage-details":{}},"f:finalizers":{"v:\"usage.apiextensions.crossplane.io\"":{}}}}`),
+	})
+	var applied *unstructured.Unstructured
+	mc := &MockClient{applyFn: func(_ string, obj interface{}) { applied, _ = obj.(*unstructured.Unstructured) }}
+	wm, gvr := newRevertTestWatchManager(cached, mc, true)
+
+	wm.handleUpdate(tamperedUsage(cached), gvr)
+
+	require.NotNil(t, applied)
+	assert.Equal(t, []metav1.OwnerReference{owner}, applied.GetOwnerReferences(), "the owner reference the policy set is kept")
+	assert.Equal(t, []string{"example.com/policy-finalizer"}, applied.GetFinalizers(), "only the finalizer the policy set")
+	assert.Equal(t, map[string]string{common.GeneratePolicyLabel: "crossplane-usage-deletion-protection"}, applied.GetLabels(),
+		"only the labels the policy applied")
+	assert.Empty(t, applied.GetAnnotations())
+}
+
+// TestRevertDownstream_ServerSideApplyWithoutApplyRecord covers a downstream with no record of a
+// server-side apply by Kyverno, e.g. one created before the policy switched to server-side apply.
+// Kyverno owns no finalizers or owner references on it, so it applies none, and applying none
+// removes nothing.
+func TestRevertDownstream_ServerSideApplyWithoutApplyRecord(t *testing.T) {
+	cached := usageDownstream()
+	cached.SetManagedFields(nil)
+	cached.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: "owner", UID: "owner-uid"}})
+	kyvernoLabels := cached.GetLabels()
+	labels := cached.GetLabels()
+	labels["team"] = "payments"
+	cached.SetLabels(labels)
+	var applied *unstructured.Unstructured
+	mc := &MockClient{applyFn: func(_ string, obj interface{}) { applied, _ = obj.(*unstructured.Unstructured) }}
+	wm, gvr := newRevertTestWatchManager(cached, mc, true)
+
+	wm.handleUpdate(tamperedUsage(cached), gvr)
+
+	require.NotNil(t, applied)
+	assert.Equal(t, kyvernoLabels, applied.GetLabels(), "only the labels Kyverno puts on every generated resource")
+	assert.Empty(t, applied.GetAnnotations(), "annotations in the cached copy may belong to another controller")
+	assert.Empty(t, applied.GetOwnerReferences())
+	assert.Empty(t, applied.GetFinalizers())
+}
+
+// TestRevertDownstream_ServerSideApplyAfterPropagation covers a revert after a source change was
+// propagated. The cache then holds the propagated content, which has no managedFields, while the
+// live object still records what Kyverno applied. The revert must read ownership from the live
+// object, so it keeps the finalizer Kyverno applied and leaves another team's label alone.
+func TestRevertDownstream_ServerSideApplyAfterPropagation(t *testing.T) {
+	cached := usageDownstream()
+	cached.SetManagedFields(nil)
+	cached.SetFinalizers(nil)
+	cached.SetAnnotations(nil)
+	labels := cached.GetLabels()
+	labels["team"] = "other-team"
+	cached.SetLabels(labels)
+
+	live := cached.DeepCopy()
+	live.SetResourceVersion("205")
+	_ = unstructured.SetNestedField(live.Object, "hacked", "spec", "reason")
+	live.SetFinalizers([]string{"example.com/policy-finalizer", "example.com/other-controller"})
+	live.SetManagedFields([]metav1.ManagedFieldsEntry{
+		managedFieldsEntry("kyverno-generate", metav1.ManagedFieldsOperationApply,
+			`{"f:metadata":{"f:finalizers":{"v:\"example.com/policy-finalizer\"":{}},"f:labels":{"f:generate.kyverno.io/policy-name":{},"f:generate.kyverno.io/trigger-uid":{}}},"f:spec":{"f:reason":{}}}`),
+		managedFieldsEntry("other-team", metav1.ManagedFieldsOperationUpdate,
+			`{"f:metadata":{"f:finalizers":{"v:\"example.com/other-controller\"":{}},"f:labels":{"f:team":{}}}}`),
+	})
+	var applied *unstructured.Unstructured
+	mc := &MockClient{applyFn: func(_ string, obj interface{}) { applied, _ = obj.(*unstructured.Unstructured) }}
+	wm, gvr := newRevertTestWatchManager(cached, mc, true)
+
+	wm.handleUpdate(live, gvr)
+
+	require.NotNil(t, applied)
+	reason, _, _ := unstructured.NestedString(applied.Object, "spec", "reason")
+	assert.Equal(t, "protected", reason)
+	assert.Equal(t, []string{"example.com/policy-finalizer"}, applied.GetFinalizers(), "the finalizer Kyverno applied is kept")
+	assert.NotContains(t, applied.GetLabels(), "team", "another team's label is not taken over")
+	assert.Equal(t, "crossplane-usage-deletion-protection", applied.GetLabels()[common.GeneratePolicyLabel])
+}
+
+// TestHandleDelete_ServerSideApplyRecreatesWithApply covers a deleted downstream of a policy using
+// server-side apply: it is recreated by applying what Kyverno generated, so the new object carries
+// Kyverno's apply record like the original, and the cache follows it to its new UID.
+func TestHandleDelete_ServerSideApplyRecreatesWithApply(t *testing.T) {
+	cached := usageDownstream()
+	cached.SetLabels(map[string]string{
+		kyverno.LabelAppManagedBy:      kyverno.ValueKyvernoApp,
+		common.GeneratePolicyLabel:     "crossplane-usage-deletion-protection",
+		common.GenerateTriggerUIDLabel: "xr-uid",
+	})
+	cached.SetManagedFields([]metav1.ManagedFieldsEntry{
+		managedFieldsEntry("kyverno-generate", metav1.ManagedFieldsOperationApply,
+			`{"f:metadata":{"f:labels":{"f:app.kubernetes.io/managed-by":{},"f:generate.kyverno.io/policy-name":{},"f:generate.kyverno.io/trigger-uid":{}}},"f:spec":{"f:reason":{}}}`),
+	})
+	recreated := cached.DeepCopy()
+	recreated.SetUID("usage-uid-2")
+	var applied *unstructured.Unstructured
+	mc := &MockClient{
+		applyFn:      func(_ string, obj interface{}) { applied, _ = obj.(*unstructured.Unstructured) },
+		applyReturns: recreated,
+	}
+	wm, gvr := newRevertTestWatchManager(cached, mc, true)
+
+	wm.handleDelete(cached.DeepCopy(), gvr)
+
+	assert.Empty(t, mc.created, "a server-side apply policy recreates with apply")
+	require.NotNil(t, applied)
+	reason, _, _ := unstructured.NestedString(applied.Object, "spec", "reason")
+	assert.Equal(t, "protected", reason)
+	assert.Empty(t, applied.GetAnnotations(), "Crossplane's annotation in the cached copy is not applied")
+	assert.Empty(t, applied.GetFinalizers(), "Crossplane's finalizer in the cached copy is not applied")
+	_, stillOld := wm.dynamicWatchers[gvr].metadataCache[cached.GetUID()]
+	_, followsNew := wm.dynamicWatchers[gvr].metadataCache["usage-uid-2"]
+	assert.False(t, stillOld)
+	assert.True(t, followsNew, "the cache entry moves to the recreated object's UID")
+}
+
+// TestRevertDownstream_ServerSideApplyRefreshesCachedHash covers what happens after an apply that
+// left another controller's metadata in place: the cache has to track the object as the server
+// returned it, otherwise that metadata keeps looking like drift and every later event applies
+// again. The desired content stays what the policy generated.
+func TestRevertDownstream_ServerSideApplyRefreshesCachedHash(t *testing.T) {
+	cached := usageDownstream()
+	cached.SetFinalizers(nil)
+	cached.SetAnnotations(nil)
+	live := cached.DeepCopy()
+	live.SetResourceVersion("205")
+	live.SetFinalizers([]string{"usage.apiextensions.crossplane.io"})
+	live.SetAnnotations(map[string]string{"crossplane.io/usage-details": "protected"})
+	mc := &MockClient{applyReturns: live}
+	wm, gvr := newRevertTestWatchManager(cached, mc, true)
+
+	wm.handleUpdate(live, gvr)
+	require.Len(t, mc.applied, 1, "Crossplane's annotation differs from the cached hash, so the first event applies")
+	entry := wm.dynamicWatchers[gvr].metadataCache[cached.GetUID()]
+	assert.Equal(t, reportutils.CalculateResourceHash(*live), entry.Hash, "the cache tracks the object the apply returned")
+	assert.Empty(t, entry.Data.GetAnnotations(), "the desired content is still what the policy generated")
+
+	wm.handleUpdate(live, gvr)
+	assert.Len(t, mc.applied, 1, "the same object again is not drift")
+}
+
+// TestAppliedByGenerate reads the apply record only from a server-side apply entry of the
+// generate field manager on the main resource.
+func TestAppliedByGenerate(t *testing.T) {
+	owned := `{"f:metadata":{"f:labels":{"f:team":{}},"f:annotations":{"f:note":{}},"f:finalizers":{"v:\"example.com/f\"":{}},"f:ownerReferences":{"k:{\"uid\":\"u1\"}":{}}}}`
+	tests := []struct {
+		name    string
+		entries []metav1.ManagedFieldsEntry
+		wantOK  bool
+	}{
+		{name: "apply entry of the generate manager", entries: []metav1.ManagedFieldsEntry{managedFieldsEntry("kyverno-generate", metav1.ManagedFieldsOperationApply, owned)}, wantOK: true},
+		{name: "update entry of the generate manager is ignored", entries: []metav1.ManagedFieldsEntry{managedFieldsEntry("kyverno-generate", metav1.ManagedFieldsOperationUpdate, owned)}},
+		{name: "entry of another manager is ignored", entries: []metav1.ManagedFieldsEntry{managedFieldsEntry("crossplane", metav1.ManagedFieldsOperationApply, owned)}},
+		{name: "status subresource entry is ignored", entries: func() []metav1.ManagedFieldsEntry {
+			e := managedFieldsEntry("kyverno-generate", metav1.ManagedFieldsOperationApply, owned)
+			e.Subresource = "status"
+			return []metav1.ManagedFieldsEntry{e}
+		}()},
+		{name: "malformed fields are no record", entries: []metav1.ManagedFieldsEntry{managedFieldsEntry("kyverno-generate", metav1.ManagedFieldsOperationApply, `{"f:metadata":`)}},
+		{name: "no managed fields", entries: nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			obj := makeUnstructured("1", "", "v1", "ConfigMap", "cm", "ns", "uid", map[string]string{"team": "a"})
+			obj.SetManagedFields(tt.entries)
+			applied, ok := appliedByGenerate(obj)
+			assert.Equal(t, tt.wantOK, ok)
+			if !tt.wantOK {
+				return
+			}
+			assert.True(t, applied.labels["team"])
+			assert.True(t, applied.annotations["note"])
+			assert.True(t, applied.finalizers["example.com/f"])
+			assert.True(t, applied.ownerUIDs["u1"])
+		})
+	}
+}
+
+// TestRevertDownstream_ServerSideApplyErrorKeepsCache covers a failed apply: the cache must stay
+// as it was, so the next event still sees the drift and retries the revert.
+func TestRevertDownstream_ServerSideApplyErrorKeepsCache(t *testing.T) {
+	cached := usageDownstream()
+	// what a successful apply would return, so a refresh on failure would show in the hash
+	mc := &MockClient{err: errors.New("apply failed"), applyReturns: tamperedUsage(cached)}
+	wm, gvr := newRevertTestWatchManager(cached, mc, true)
+	before := wm.dynamicWatchers[gvr].metadataCache[cached.GetUID()]
+
+	wm.handleUpdate(tamperedUsage(cached), gvr)
+
+	require.Len(t, mc.applied, 1, "the revert was attempted")
+	assert.Equal(t, before, wm.dynamicWatchers[gvr].metadataCache[cached.GetUID()])
+}
+
+// TestHandleUpdate_SourcePropagationErrorKeepsCache covers a failed propagation: the downstream's
+// cache entry must not be replaced with content that was never written.
+func TestHandleUpdate_SourcePropagationErrorKeepsCache(t *testing.T) {
+	gvr := schema.GroupVersionResource{Group: "scheduling.run.ai", Version: "v2", Resource: "queues"}
+	src := makeUnstructured("500", "scheduling.run.ai", "v2", "Queue", "source-queue", "", "src-uid", nil)
+	src.SetAnnotations(map[string]string{"tier": "free"})
+	ds := makeUnstructured("305", "scheduling.run.ai", "v2", "Queue", "alice", "", "ds-uid",
+		map[string]string{common.GenerateSourceUIDLabel: "src-uid"})
+	entry := Resource{Name: "alice", Labels: ds.GetLabels(), Hash: "before", Data: ds, ServerSideApply: true}
+	mc := &MockClient{listItems: []unstructured.Unstructured{*ds}}
+	mc.applyFn = func(string, interface{}) { mc.err = errors.New("apply failed") }
+	wm := &WatchManager{
+		log:    logging.WithName("test"),
+		client: mc,
+		dynamicWatchers: map[schema.GroupVersionResource]*watcher{
+			gvr: {metadataCache: map[types.UID]Resource{"ds-uid": entry}},
+		},
+	}
+
+	wm.handleUpdate(src, gvr)
+
+	require.Len(t, mc.applied, 1)
+	assert.Equal(t, entry, wm.dynamicWatchers[gvr].metadataCache["ds-uid"])
+}
+
+func TestDownstreamOwnerReferences(t *testing.T) {
+	srcOwner := metav1.OwnerReference{APIVersion: "v1", Kind: "ConfigMap", Name: "owner", UID: "src-owner-uid"}
+	dsOwner := metav1.OwnerReference{APIVersion: "v1", Kind: "ConfigMap", Name: "ds-owner", UID: "ds-owner-uid"}
+	tests := []struct {
+		name         string
+		sourceNS     string
+		sourceRefs   []metav1.OwnerReference
+		downstreamNS string
+		dsRefs       []metav1.OwnerReference
+		want         []metav1.OwnerReference
+	}{
+		{name: "cross namespace drops the source's references", sourceNS: "source", sourceRefs: []metav1.OwnerReference{srcOwner}, downstreamNS: "target", want: nil},
+		{name: "cross namespace keeps the downstream's references", sourceNS: "source", sourceRefs: []metav1.OwnerReference{srcOwner}, downstreamNS: "target", dsRefs: []metav1.OwnerReference{dsOwner}, want: []metav1.OwnerReference{dsOwner}},
+		{name: "same namespace carries the source's references", sourceNS: "shared", sourceRefs: []metav1.OwnerReference{srcOwner}, downstreamNS: "shared", want: []metav1.OwnerReference{srcOwner}},
+		{name: "same namespace merges both", sourceNS: "shared", sourceRefs: []metav1.OwnerReference{srcOwner}, downstreamNS: "shared", dsRefs: []metav1.OwnerReference{dsOwner}, want: []metav1.OwnerReference{dsOwner, srcOwner}},
+		{name: "same namespace does not duplicate a shared owner", sourceNS: "shared", sourceRefs: []metav1.OwnerReference{srcOwner}, downstreamNS: "shared", dsRefs: []metav1.OwnerReference{srcOwner}, want: []metav1.OwnerReference{srcOwner}},
+		{name: "cluster-scoped source carries the source's references", sourceRefs: []metav1.OwnerReference{srcOwner}, want: []metav1.OwnerReference{srcOwner}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			src := makeUnstructured("", "", "v1", "Secret", "credentials", tt.sourceNS, "src-uid", nil)
+			src.SetOwnerReferences(tt.sourceRefs)
+			ds := makeUnstructured("", "", "v1", "Secret", "credentials", tt.downstreamNS, "ds-uid", nil)
+			ds.SetOwnerReferences(tt.dsRefs)
+			assert.Equal(t, tt.want, downstreamOwnerReferences(src, ds))
+		})
+	}
+}
+
+// TestHandleUpdate_SourcePropagation_OwnerReferences is the regression test for
+// https://github.com/kyverno/kyverno/issues/18671: propagating a changed source must not carry its
+// namespaced owner into another namespace, where the garbage collector would delete the downstream.
+// The cached copy is checked too, since a deleted downstream is recreated from it.
+func TestHandleUpdate_SourcePropagation_OwnerReferences(t *testing.T) {
+	gvr := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}
+	srcOwner := metav1.OwnerReference{APIVersion: "v1", Kind: "ConfigMap", Name: "owner", UID: "src-owner-uid"}
+	dsOwner := metav1.OwnerReference{APIVersion: "v1", Kind: "ConfigMap", Name: "ds-owner", UID: "ds-owner-uid"}
+	src := makeUnstructured("500", "", "v1", "Secret", "credentials", "source", "src-uid", nil)
+	src.SetOwnerReferences([]metav1.OwnerReference{srcOwner})
+	src.Object["data"] = map[string]interface{}{"foo": "YWZ0ZXIh"}
+	labels := map[string]string{common.GenerateSourceUIDLabel: "src-uid"}
+	// The same-namespace downstream is listed first, so a source shared between downstreams
+	// would carry its owner into the cross-namespace one.
+	sameNS := makeUnstructured("305", "", "v1", "Secret", "credentials-copy", "source", "same-uid", labels)
+	crossNS := makeUnstructured("306", "", "v1", "Secret", "credentials", "target", "cross-uid", labels)
+	crossNS.SetOwnerReferences([]metav1.OwnerReference{dsOwner})
+
+	captured := map[string]*unstructured.Unstructured{}
+	mc := &MockClient{
+		updateFn: func(obj interface{}) {
+			u := obj.(*unstructured.Unstructured)
+			captured[u.GetNamespace()] = u.DeepCopy()
+		},
+		listItems: []unstructured.Unstructured{*sameNS, *crossNS},
+	}
+	wm := &WatchManager{
+		log:    logging.WithName("test"),
+		client: mc,
+		dynamicWatchers: map[schema.GroupVersionResource]*watcher{
+			gvr: {metadataCache: map[types.UID]Resource{
+				"same-uid":  {Name: "credentials-copy", Namespace: "source", Labels: labels, Hash: "stale", Data: sameNS},
+				"cross-uid": {Name: "credentials", Namespace: "target", Labels: labels, Hash: "stale", Data: crossNS},
+			}},
+		},
+	}
+
+	wm.handleUpdate(src, gvr)
+
+	require.Len(t, captured, 2)
+	assert.Equal(t, []metav1.OwnerReference{srcOwner}, captured["source"].GetOwnerReferences(),
+		"a same-namespace downstream carries the source's owner")
+	assert.Equal(t, []metav1.OwnerReference{dsOwner}, captured["target"].GetOwnerReferences(),
+		"a cross-namespace downstream keeps only its own owner")
+	assert.Equal(t, map[string]interface{}{"foo": "YWZ0ZXIh"}, captured["target"].Object["data"],
+		"the source's content is still propagated")
+	// The cache holds the copy a deleted downstream is recreated from. Check both entries, since a
+	// copy shared between downstreams would leave the first entry with the last one's metadata.
+	cache := wm.dynamicWatchers[gvr].metadataCache
+	sameCached, crossCached := cache["same-uid"].Data, cache["cross-uid"].Data
+	require.NotNil(t, sameCached)
+	require.NotNil(t, crossCached)
+	assert.Equal(t, "credentials-copy", sameCached.GetName())
+	assert.Equal(t, "source", sameCached.GetNamespace())
+	assert.Equal(t, []metav1.OwnerReference{srcOwner}, sameCached.GetOwnerReferences(),
+		"the cached same-namespace copy carries the source's owner")
+	assert.Equal(t, "credentials", crossCached.GetName())
+	assert.Equal(t, "target", crossCached.GetNamespace())
+	assert.Equal(t, []metav1.OwnerReference{dsOwner}, crossCached.GetOwnerReferences(),
+		"the cached cross-namespace copy has no source owner")
+	assert.Equal(t, []metav1.OwnerReference{srcOwner}, src.GetOwnerReferences(), "the watched source is not modified")
+
+	// Mutating one cached copy must not reach the other copy or the source.
+	sameCached.SetOwnerReferences(nil)
+	sameCached.Object["data"].(map[string]interface{})["foo"] = "changed"
+	assert.Equal(t, []metav1.OwnerReference{dsOwner}, crossCached.GetOwnerReferences())
+	assert.Equal(t, map[string]interface{}{"foo": "YWZ0ZXIh"}, crossCached.Object["data"])
+	assert.Equal(t, []metav1.OwnerReference{srcOwner}, src.GetOwnerReferences())
+	assert.Equal(t, map[string]interface{}{"foo": "YWZ0ZXIh"}, src.Object["data"])
+}
+>>>>>>> 7595686c0 (fix(gpol): dont move the source's owner refs to the dest if they in different namespaces (#18979))
