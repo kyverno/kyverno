@@ -627,3 +627,21 @@ func TestReconcileBeta1Conditions_RBACChecksAutogenTargets(t *testing.T) {
 		})
 	}
 }
+
+// TestResolveGVRs_SubresourceMapsToParent verifies admission-only
+// subresources do not demand reports-controller RBAC beyond the parent.
+func TestResolveGVRs_SubresourceMapsToParent(t *testing.T) {
+	t.Parallel()
+	rules := []admissionregistrationv1.NamedRuleWithOperations{{
+		RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+			Rule: admissionregistrationv1.Rule{
+				APIGroups:   []string{""},
+				APIVersions: []string{"v1"},
+				Resources:   []string{"pods", "pods/ephemeralcontainers", "pods/status"},
+			},
+		},
+	}}
+	gvrs := controller{}.resolveGVRs(rules)
+	require.Len(t, gvrs, 1)
+	assert.Equal(t, "pods", gvrs[0].Resource)
+}
