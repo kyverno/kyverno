@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: cli-test-resource-spec-selection
+spec:
+  steps:
+    - name: select-only-declared-resource
+      try:
+        - command:
+            entrypoint: kyverno
+            args: [test, ., --file-name, present.yaml, --remove-color, --require-tests]
+            check:
+              ($error): null
+              (contains($stdout, '1 tests passed and 0 tests failed')): true
+              (contains($stdout, 'v1/ConfigMap/default/unrelated')): false
+    - name: reject-missing-resource
+      try:
+        - command:
+            entrypoint: kyverno
+            args: [test, ., --file-name, missing.yaml, --remove-color, --require-tests]
+            check:
+              ($error != null): true
+              (contains($stdout, 'Not found')): true
+              (contains($stdout, 'v1/ConfigMap/default/absent')): true
+              (contains($stdout, '0 tests passed and 1 tests failed')): true
