@@ -22,6 +22,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/static"
 	ggcrtypes "github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	"github.com/kyverno/kyverno/pkg/cel/trace"
 	"github.com/kyverno/kyverno/pkg/toggle"
 	"github.com/kyverno/sdk/extensions/imagedataloader"
 	"github.com/stretchr/testify/assert"
@@ -331,9 +332,22 @@ func Test_index_children_misdeclared_nested_index(t *testing.T) {
 	pol := &v1beta1.ImageValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "index-children"}, Spec: v1beta1.ImageValidatingPolicySpec{Attestors: it.attestors}}
 	it.base = &IvFuncs{Adapter: types.DefaultTypeAdapter, logger: logr.Discard(), policy: pol, attestationList: attestationMap(pol), notaryVerifier: it.notary}
 
-	f := it.runtime(t, true)
+	r := traced(it.runtime(t, true))
+	f := r.functions
 	assert.Equal(t, int64(0), it.verifySignatures(f), "the nested index's own signature doesn't count as a platform image check")
 	assert.Contains(t, strings.Join(f.diagnostics.entries, "\n"), errNestedIndex.Error())
+
+	// The trace doesn't show the nested index as a passing platform image.
+	calls, _ := r.VerificationTrace()
+	require.Len(t, calls, 1)
+	var found bool
+	for _, step := range calls[0].Steps {
+		if step.Image == innerDigest.String() {
+			found = true
+			assert.NotEqual(t, trace.StepPass, step.Result, "nested index step: %+v", step)
+		}
+	}
+	assert.True(t, found, "the trace lists the nested index entry")
 }
 
 func Test_platformImages_single_image(t *testing.T) {

@@ -394,7 +394,8 @@ func (f *IvFuncs) verifyIndexChildren(
 			// The parent descriptor's media type isn't trusted: an index can
 			// advertise a nested index as an image manifest.
 			if child.ImageIndex != nil {
-				return fmt.Errorf("platform image %s: %w, whose platform images Kyverno doesn't verify", digest, errNestedIndex)
+				results[i] = fmt.Errorf("%w, whose platform images Kyverno doesn't verify", errNestedIndex)
+				return fmt.Errorf("platform image %s: %w", digest, results[i])
 			}
 			if err := verify(ctx, child); err != nil {
 				results[i] = err

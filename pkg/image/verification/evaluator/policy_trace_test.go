@@ -206,6 +206,28 @@ func TestEvaluate_TracingOn_MatchConditionFalseSkips(t *testing.T) {
 	assert.Empty(t, traced.Trace.Variables, "nothing past the match conditions runs")
 }
 
+// A match condition that verifies an image and excludes the resource still shows
+// the verification.
+func TestEvaluate_TracingOn_MatchConditionSkipKeepsVerifications(t *testing.T) {
+	policy := traceTestPolicy(admissionregistrationv1.Validation{Expression: "true"})
+	// Match conditions can't read attestors, so the condition passes one inline.
+	policy.Spec.MatchConditions = []admissionregistrationv1.MatchCondition{{
+		Name:       "signed",
+		Expression: `verifyImageSignatures("example.com/image:tag", [{"name": dyn("inline"), "cosign": dyn({"key": {"data": "invalid public key"}})}]) > 0`,
+	}}
+
+	traced, err, _ := evaluateTraced(t, true, policy)
+	require.NoError(t, err)
+	require.NotNil(t, traced)
+	assert.True(t, traced.Skipped)
+	require.NotNil(t, traced.Trace)
+	assert.Equal(t, trace.VerdictSkip, traced.Trace.Verdict.Status)
+	assert.Contains(t, traced.Trace.Verdict.Message, `match condition "signed" did not pass`)
+	require.Len(t, traced.Trace.Verifications, 1)
+	assert.Equal(t, "verifyImageSignatures", traced.Trace.Verifications[0].Function)
+	assert.Empty(t, traced.Trace.Validations, "no validation runs after a skip")
+}
+
 func TestEvaluate_TracingOn_IgnoredMatchErrorNamesTheCondition(t *testing.T) {
 	policy := traceTestPolicy(admissionregistrationv1.Validation{Expression: "true"})
 	policy.Spec.FailurePolicy = ptr.To(admissionregistrationv1.Ignore)
