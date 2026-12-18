@@ -99,13 +99,13 @@ func NewProcessor(client dclient.Interface,
 }
 
 func (p *processor) Process(ur *kyvernov2.UpdateRequest) error {
-	// A shared CEL cost budget for every target this mutate-existing UpdateRequest
-	// evaluates below (requestbudget.Charge, wired through program.go's ContextEval);
-	// Process has no caller-supplied ctx to build on, unlike the admission path.
-	// EnsureBackground, not Ensure: this runs under the background-controller pod, whose
-	// chart memory limit is a third of the admission controller's (requestbudget's own
-	// comment on backgroundBudget).
-	ctx, _ := requestbudget.EnsureBackground(context.TODO())
+	// The CEL cost budget for resolving the targets (requestbudget.Charge, wired through
+	// program.go's ContextEval). Each target is then evaluated under a budget of its own,
+	// see the target loop below. Process has no caller-supplied ctx to build on, unlike the
+	// admission path. EnsureBackground, not Ensure: this runs under the background-controller
+	// pod, whose chart memory limit is a third of the admission controller's (requestbudget's
+	// own comment on backgroundBudget).
+	resolveCtx, _ := requestbudget.EnsureBackground(context.TODO())
 	var (
 		err      error
 		failures []error
@@ -186,9 +186,9 @@ func (p *processor) Process(ur *kyvernov2.UpdateRequest) error {
 		targets = list
 	} else {
 		var objects *unstructured.UnstructuredList
-		// ctx, not context.TODO(): the target expression is CEL and must charge the
+		// resolveCtx, not context.TODO(): the target expression is CEL and must charge the
 		// request budget established above.
-		objects, err = p.getTargetsFromExpression(ctx, ur, mpol)
+		objects, err = p.getTargetsFromExpression(resolveCtx, ur, mpol)
 		if err != nil {
 			return updateURStatus(p.statusControl, *ur, err, nil)
 		}
@@ -253,6 +253,13 @@ func (p *processor) Process(ur *kyvernov2.UpdateRequest) error {
 			logger.V(4).Info("target resource is filtered out by resource filters", "kind", object.GetKind(), "namespace", object.GetNamespace(), "name", object.GetName(), "mpol", ur.Spec.GetPolicyKey())
 			continue
 		}
+		// One budget per target, covering both evaluations below. A single UpdateRequest holds
+		// every target of the policy, so a budget shared across them would cap how many targets
+		// a policy can mutate: the first ones would spend it and every later one would be
+		// refused, in the same order on every retry. Targets are evaluated one at a time and
+		// nothing is kept between them, so this still bounds each evaluation, as the reports
+		// scanner does per resource.
+		ctx, _ := requestbudget.EnsureBackground(context.TODO())
 		evaluate := func(object *unstructured.Unstructured) (mpolengine.EngineResponse, error) {
 			// Build the AdmissionRequest for this target. For background-only scans there is no
 			// real admission request, so we construct a synthetic one from the target resource.
