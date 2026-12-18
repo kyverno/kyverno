@@ -1,0 +1,17 @@
+apiVersion: policies.kyverno.io/v1
+kind: GeneratingPolicy
+metadata:
+  name: clone-annotated-cm
+spec:
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE"]
+      resources: ["namespaces"]
+  variables:
+  - name: sourceCm
+    expression: >-
+      resource.get("v1", "configmaps", "default", "annotated-cm")
+  generate:
+  - expression: generator.apply(object.metadata.name, [variables.sourceCm])
