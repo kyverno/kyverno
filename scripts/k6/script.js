@@ -6,6 +6,14 @@ import { check } from 'k6';
 
 const apiServer = __ENV.K8S_API_URL || 'http://127.0.0.1:8001';
 
+// Fail the run if pod creation fails broadly, for example because of a proxy or
+// authorization error, while tolerating occasional failures under load.
+export const options = {
+    thresholds: {
+        checks: ['rate>0.99'],
+    },
+};
+
 const podSpec = {
     apiVersion: "v1",
     kind: "Pod",
