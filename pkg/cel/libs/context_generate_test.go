@@ -29,6 +29,21 @@ func generateTestRESTMapper() meta.RESTMapper {
 	return m
 }
 
+func TestGenerateResourcesRequiresContext(t *testing.T) {
+	cp := &contextProvider{cliEvaluation: true, restMapper: generateTestRESTMapper()}
+	data := []map[string]any{{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata":   map[string]any{"name": "example"},
+	}}
+	require.ErrorContains(t, cp.GenerateResources("default", data), "generate context is not initialized")
+	require.Empty(t, cp.GetGeneratedResources())
+
+	cp.SetGenerateContext("test-gpol", "", "trigger", "default", "v1", "", "ConfigMap", "uid", false, false)
+	require.NoError(t, cp.GenerateResources("default", data))
+	require.Len(t, cp.GetGeneratedResources(), 1)
+}
+
 func clusterRoleBinding() map[string]any {
 	return map[string]any{
 		"apiVersion": "rbac.authorization.k8s.io/v1",
@@ -79,10 +94,11 @@ func TestGenerateResources_ClusterScopedPolicyAllowsClusterScoped(t *testing.T) 
 		cliEvaluation: true,
 		restMapper:    generateTestRESTMapper(),
 	}
+	cp.SetGenerateContext("test-gpol", "", "trigger", "", "v1", "", "Namespace", "trigger-uid", false, false)
 
 	err := cp.GenerateResources("", []map[string]any{clusterRoleBinding()})
-	assert.NoError(t, err)
-	assert.Len(t, cp.GetGeneratedResources(), 1)
+	require.NoError(t, err)
+	require.Len(t, cp.GetGeneratedResources(), 1)
 	assert.Empty(t, cp.GetGeneratedResources()[0].GetNamespace())
 }
 

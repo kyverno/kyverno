@@ -13,6 +13,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/cel/engine"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
 	v1 "k8s.io/api/admissionregistration/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
@@ -39,6 +40,25 @@ var (
 	request = engine.Request(&libs.FakeContextProvider{}, res.GroupVersionKind(), schema.GroupVersionResource{}, "", "", "", admissionv1.Create, authenticationv1.UserInfo{}, &res, nil, false, nil)
 	attr    = admission.NewAttributesRecord(&obj, &oldObj, gvk, "", "", gvk.GroupVersion().WithResource("res"), "", admission.Connect, &res, false, &user.DefaultInfo{})
 )
+
+func TestPolicyEvaluateRejectsUnboundGenerator(t *testing.T) {
+	// Compile with the generation environment to exercise the runtime guard
+	// independently of the compiler's rejection of generator in predicates.
+	global := &cloneSourceContext{Context: libs.NewFakeContextProvider()}
+	env, _, err := (&compilerImpl{}).createBaseGpolEnv(global, "tenant")
+	require.NoError(t, err)
+	ast, issues := env.Compile(`generator.Apply([{"apiVersion": dyn("v1"), "kind": dyn("ConfigMap"), "metadata": dyn({"name": "example"})}])`)
+	require.NoError(t, issues.Err())
+	program, err := env.Program(ast)
+	require.NoError(t, err)
+
+	bound := &cloneSourceContext{Context: libs.NewFakeContextProvider()}
+	policy := &Policy{matchConditions: []cel.Program{program}}
+	_, err = policy.Evaluate(t.Context(), attr, &request.Request, &ns, bound)
+	require.ErrorContains(t, err, "generator is not bound to an evaluation")
+	require.Empty(t, global.writes)
+	require.Empty(t, bound.writes)
+}
 
 func TestPolicyEvaluate(t *testing.T) {
 	t.Run("returns empty result when generations and conditions are valid", func(t *testing.T) {

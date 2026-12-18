@@ -58,6 +58,7 @@ type Context interface {
 }
 
 type generateContext struct {
+	initialized        bool
 	policyName         string
 	policyNamespace    string
 	triggerName        string
@@ -244,6 +245,10 @@ func (cp *contextProvider) PostResource(apiVersion, resource, namespace string, 
 }
 
 func (cp *contextProvider) GenerateResources(namespace string, dataList []map[string]any) error {
+	// An explicitly configured cluster policy also has an empty namespace.
+	if !cp.genCtx.initialized {
+		return errors.New("generate context is not initialized")
+	}
 	for _, data := range dataList {
 		resource := &unstructured.Unstructured{Object: data}
 
@@ -463,6 +468,7 @@ func (cp *contextProvider) SetGenerateContext(
 	cp.genCtx.triggerUID = triggerUID
 	cp.genCtx.restoreCache = restoreCache
 	cp.genCtx.useServerSideApply = useServerSideApply
+	cp.genCtx.initialized = true
 }
 
 func (cp *contextProvider) GetGeneratedResources() []*unstructured.Unstructured {
