@@ -429,6 +429,14 @@ func (iv *imageVerifier) handleRegistryErrors(image string, err error) *engineap
 	if isInfrastructureError(iv.logger, err) {
 		return engineapi.RuleError(iv.rule.Name, engineapi.ImageVerify, fmt.Sprintf("failed to verify image %s", image), err, iv.rule.ReportProperties)
 	}
+	// A subject the registry does not have was never checked against any
+	// attestor, so it is an Error, not a signature Fail. This is the one
+	// registry response treated that way: a 404 for the signatures of an
+	// image that does exist still Fails.
+	if cosign.IsImageNotFound(err) {
+		iv.logger.V(4).Info("image verification error: image not found in registry", "image", image, "error", err.Error())
+		return engineapi.RuleError(iv.rule.Name, engineapi.ImageVerify, fmt.Sprintf("failed to verify image %s: image not found in registry", image), err, iv.rule.ReportProperties)
+	}
 	return engineapi.RuleFail(iv.rule.Name, engineapi.ImageVerify, msg, iv.rule.ReportProperties)
 }
 
