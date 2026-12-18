@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: generated
+  namespace: team-a
+data:
+  from: gen-cm
