@@ -152,7 +152,7 @@ func (h *handler) mutate(ctx context.Context, logger logr.Logger, admissionReque
 // ClusterPolicy mutate log so the two can be filtered the same way.
 func logAppliedMutations(logger logr.Logger, response mpolengine.EngineResponse) {
 	for _, policy := range response.Policies {
-		if policy.Policy == nil || !policy.Patched || len(policy.ChangedMutations) == 0 || !policyApplied(policy.Rules) {
+		if policy.Policy == nil || len(policy.ChangedMutations) == 0 || !policyApplied(policy.Rules) {
 			continue
 		}
 		logger.V(2).Info(

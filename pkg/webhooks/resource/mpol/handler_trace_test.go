@@ -430,3 +430,34 @@ func TestMutate_LogsPoliciesWhosePatchesCancelOut(t *testing.T) {
 	assert.Equal(t, "add-team", lines[0]["policy"])
 	assert.Equal(t, "remove-team", lines[1]["policy"])
 }
+
+// TestMutate_LogsPolicyWhoseOwnMutationsCancelOut: one policy adds and then removes the same
+// label, leaving the resource unchanged overall. Both mutations changed the resource when
+// applied, so the policy must still be logged.
+func TestMutate_LogsPolicyWhoseOwnMutationsCancelOut(t *testing.T) {
+	policy := newDeploymentPolicyWithMutations("toggle-label",
+		admissionregistrationv1alpha1.Mutation{
+			PatchType:          admissionregistrationv1alpha1.PatchTypeApplyConfiguration,
+			ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `Object{metadata: Object.metadata{labels: {"team": "platform"}}}`},
+		},
+		admissionregistrationv1alpha1.Mutation{
+			PatchType: admissionregistrationv1alpha1.PatchTypeJSONPatch,
+			JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: `[JSONPatch{op: "remove", path: "/metadata/labels/team"}, JSONPatch{op: "remove", path: "/metadata/labels"}]`},
+		},
+	)
+	var log capturedLog
+	resp := newTraceTestHandler(t, false, []policiesv1beta1.MutatingPolicyLike{policy}, nil).mutate(
+		context.Background(),
+		log.logger(2),
+		deploymentRequest(),
+		[]string{"toggle-label"},
+		mpolengine.MatchNames("toggle-label"),
+	)
+	require.True(t, resp.Allowed)
+	require.Empty(t, resp.Patch, "the policy's own mutations cancel each other out")
+
+	lines := appliedLines(&log)
+	require.Len(t, lines, 1)
+	assert.Equal(t, "toggle-label", lines[0]["policy"])
+	assert.Equal(t, []any{"mutations[0] (applyConfiguration)", "mutations[1] (jsonPatch)"}, lines[0]["rules"])
+}
