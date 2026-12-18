@@ -47,14 +47,21 @@ See [the JSON mutation proposal](../../docs/designs/json-mutation.md) for the co
 
 <!-- /coderabbit-ai-generated:v1 -->
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:79bd331c0a6f2463a08db35883cdbd34ef4df6d4821c3d6214d063b6d5f8d458 -->
+
 Four of the five kinds have their own `compiler` package building a dedicated CEL `cel.Env` (`ivpol` is the outlier
-— see above); each is wired to Kyverno's CEL extension
-libraries (`github.com/kyverno/sdk/extensions/cel/libs/*` — globalcontext, gzip, hash, http, image, imagedata, json,
-math, random, resource, time, transform, user, x509, yaml — plus this repo's own `pkg/cel/libs`). The engine
-abstraction is one generic interface, `Engine[T any] { Handle(ctx, EngineRequest, predicate func(T) bool) }`,
+— see above). The compilers use Kyverno's CEL extension libraries (`github.com/kyverno/sdk/extensions/cel/libs/*`
+— globalcontext, gzip, hash, http, image, json, math, random, resource, time, transform, user, x509, yaml) and
+this repo's own `pkg/cel/libs`. The `imagedata` library lives in `pkg/cel/libs/imagedata`.
+
+The engine abstraction is one generic interface, `Engine[T any] { Handle(ctx, EngineRequest, predicate func(T) bool) }`,
 instantiated per kind. `pkg/cel/libs/context.go` is the glue between CEL and live cluster state — it wires
 `pkg/clients/dclient`, `pkg/globalcontext/store`, and `pkg/background/common` into CEL's `resource.Get`,
 `globalContext.get`, and generator functions.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 **Namespaced policies cannot use `globalContext`** — a namespaced `ValidatingPolicy` whose expression calls
 `globalContext.get(...)` fails validation with an explicit error (see `vpol/validate_test.go`'s

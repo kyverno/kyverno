@@ -8,10 +8,15 @@ an engine in its own right.
 
 ## What's here
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:52d8622caa91de36540eda1d0a3824ad6c159ec476b7d8527dbe5096cf38ac9a -->
+
 - `api`: shared result/policy types — `EngineResponse`, `PolicyResponse`, `RuleResponse`, `GenericPolicy`
   (wraps both admission-policy and CEL policy kinds behind one interface), `GenericException`, and the
-  `Client`/`ResourceClient`/`RegistryClient` interfaces `adapters` implements. There is no
-  `PolicyContext` type or `Copy()`/copy-on-write mechanism in this tree any more.
+  `Client` and `ResourceClient` interfaces implemented by `adapters`. `RegistryClient` remains declared
+  in `api/client.go` without an adapter implementation. There is no `PolicyContext` type or
+  `Copy()`/copy-on-write mechanism in this tree any more.
 - `apicall`: executes `APICall`/context-entry HTTP calls. `executor.go` enforces an egress policy that blocks
   loopback and link-local ranges (including IPv4-mapped/compatible and NAT64-encoded forms of
   `169.254.169.254`, the cloud metadata address) unless explicitly allow-listed — this is SSRF hardening, not
@@ -35,11 +40,12 @@ an engine in its own right.
 - `mutate/patch`: strategic-merge and JSON-6902 patch generation (`strategicMergePatch.go`,
   `patchJSON6902.go`). Real importers are `pkg/webhooks/resource/ivpol/handler.go` and
   `pkg/webhooks/resource/mpol/handler.go` — it is on the live admission request path, not a CLI-only helper.
-- `adapters`: thin adapters from `pkg/clients/dclient` and `github.com/kyverno/sdk/extensions/registryclient`
-  to the narrower `Client`/`ResourceClient`/`RegistryClient` interfaces in `api`. Imported by
-  `pkg/admissionpolicy/{mutate,validate}.go` and `pkg/controllers/globalcontext/controller.go`.
+- `adapters`: adapts `pkg/clients/dclient` to the narrower `Client` and `ResourceClient` interfaces in `api`.
+  Imported by `pkg/admissionpolicy/{mutate,validate}.go` and `pkg/controllers/globalcontext/controller.go`.
 - `handlers`: down to `handler.go`'s single helper, `WithResponses(...)`, which filters nil `RuleResponse`s
   into a slice; its real callers are `pkg/cel/policies/vpol/engine` and `pkg/cel/policies/mpol/engine`.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Working here
 
