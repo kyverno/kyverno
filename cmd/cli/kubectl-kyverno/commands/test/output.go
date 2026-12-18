@@ -313,14 +313,15 @@ func printTestResult(
 						}
 					}
 
-					// A matching policy response with no rule responses means
-					// the resource was excluded by the policy.
-					if len(rows) == 0 && !resourceSkipped {
-						row := createExcludedRow(test, testCount, resource, false)
-						rc.Skip++
-						testCount++
-						rows = append(rows, row)
-					}
+				}
+
+				// A matching policy with no rule responses across its autogen
+				// variants means the resource was excluded by the policy.
+				if policyResponseFound && len(rows) == 0 && !resourceSkipped {
+					row := createExcludedRow(test, testCount, resource, false)
+					rc.Skip++
+					testCount++
+					rows = append(rows, row)
 				}
 
 				// A DeletingPolicy that was loaded but produced no EngineResponse
