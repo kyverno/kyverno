@@ -487,6 +487,12 @@ The default audience is Kyverno-specific so leaked tokens are not accepted by th
 
 ### Admission controller
 
+To get resource sizing recommendations for the admission controller, install
+[Vertical Pod Autoscaler](https://kubernetes.io/docs/concepts/workloads/autoscaling/vertical-pod-autoscale/)
+in the cluster and set `admissionController.verticalAutoscaling.enabled=true`.
+The chart defaults to `Off` update mode, which records recommendations without
+applying them to pods.
+
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | admissionController.autoscaling.enabled | bool | `false` | Enable horizontal pod autoscaling |
@@ -495,6 +501,9 @@ The default audience is Kyverno-specific so leaked tokens are not accepted by th
 | admissionController.autoscaling.targetCPUUtilizationPercentage | int | `80` | Target CPU utilization percentage |
 | admissionController.autoscaling.targetMemoryUtilizationPercentage | int | `nil` | Target memory utilization percentage |
 | admissionController.autoscaling.behavior | object | `{}` | Configurable scaling behavior |
+| admissionController.verticalAutoscaling.enabled | bool | `false` | Create a VerticalPodAutoscaler for the admission controller. Requires VPA to be installed in the cluster. |
+| admissionController.verticalAutoscaling.updateMode | string | `"Off"` | VPA update mode. Off only produces recommendations. |
+| admissionController.verticalAutoscaling.resourcePolicy | object | `{}` | Optional VPA resource policy, such as per-container minimum and maximum resource requests. |
 | admissionController.featuresOverride | object | `{"admissionReports":{"backPressureThreshold":1000}}` | Overrides features defined at the root level |
 | admissionController.featuresOverride.admissionReports.backPressureThreshold | int | `1000` | Max number of admission reports allowed in flight until the admission controller stops creating new ones |
 | admissionController.rbac.create | bool | `true` | Create RBAC resources |

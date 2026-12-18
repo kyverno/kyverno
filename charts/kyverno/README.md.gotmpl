@@ -417,6 +417,12 @@ The default audience is Kyverno-specific so leaked tokens are not accepted by th
 
 ### Admission controller
 
+To get resource sizing recommendations for the admission controller, install
+[Vertical Pod Autoscaler](https://kubernetes.io/docs/concepts/workloads/autoscaling/vertical-pod-autoscale/)
+in the cluster and set `admissionController.verticalAutoscaling.enabled=true`.
+The chart defaults to `Off` update mode, which records recommendations without
+applying them to pods.
+
 {{ template "chart.valuesTable" (dict "Values" $admissionController) }}
 
 ### Background controller

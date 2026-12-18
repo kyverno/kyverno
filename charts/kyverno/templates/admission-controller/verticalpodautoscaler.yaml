@@ -1,0 +1,20 @@
+{{- if .Values.admissionController.verticalAutoscaling.enabled }}
+apiVersion: autoscaling.k8s.io/v1
+kind: VerticalPodAutoscaler
+metadata:
+  name: {{ template "kyverno.admission-controller.name" . }}
+  namespace: {{ template "kyverno.namespace" . }}
+  labels:
+  {{- include "kyverno.admission-controller.labels" . | nindent 4 }}
+spec:
+  targetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ template "kyverno.admission-controller.name" . }}
+  updatePolicy:
+    updateMode: {{ .Values.admissionController.verticalAutoscaling.updateMode | quote }}
+  {{- with .Values.admissionController.verticalAutoscaling.resourcePolicy }}
+  resourcePolicy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}

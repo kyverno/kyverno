@@ -1079,6 +1079,16 @@ admissionController:
     # -- Configurable scaling behavior
     behavior: {}
 
+  verticalAutoscaling:
+    # -- Create a VerticalPodAutoscaler for the admission controller. Requires VPA to be installed in the cluster.
+    enabled: false
+
+    # -- VPA update mode. Off only produces recommendations.
+    updateMode: "Off"
+
+    # -- Optional VPA resource policy, such as per-container minimum and maximum resource requests.
+    resourcePolicy: {}
+
   # -- Overrides features defined at the root level
   featuresOverride:
     admissionReports:
