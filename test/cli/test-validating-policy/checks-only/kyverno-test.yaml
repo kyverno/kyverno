@@ -1,0 +1,34 @@
+apiVersion: cli.kyverno.io/v1alpha1
+checks:
+- assert:
+    message: The label `team` is required.
+    status: fail
+  error: null
+  match:
+    policy:
+      metadata:
+        name: require-team-label
+    resource:
+      kind: Pod
+      metadata:
+        name: no-team-label
+- assert:
+    status: pass
+  error:
+    status: fail
+  match:
+    policy:
+      metadata:
+        name: require-team-label
+    resource:
+      metadata:
+        labels:
+          team: platform
+        name: with-team-label
+kind: Test
+metadata:
+  name: check-team-label-checks-only-test
+policies:
+- policy.yaml
+resources:
+- resource.yaml
