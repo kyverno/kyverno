@@ -2,6 +2,8 @@ package factories
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"io"
 	"testing"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/kyverno/sdk/extensions/registryclient"
 	"gotest.tools/v3/assert"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 	corev1listers "k8s.io/client-go/listers/core/v1"
@@ -381,6 +384,140 @@ func TestGetClient_PreservesGlobalKeychainWithOnlyImagePullSecrets(t *testing.T)
 	resolved, err := kc.Keychain().Resolve(testResource("example.com/repo"))
 	assert.NilError(t, err)
 	assert.Equal(t, resolved, authn.Authenticator(globalAuth), "global keychain should win over resource imagePullSecrets")
+}
+
+// registryKeychain resolves authenticators by exact registry host and returns
+// authn.Anonymous for registries it does not know about.
+type registryKeychain map[string]authn.Authenticator
+
+func (k registryKeychain) Resolve(target authn.Resource) (authn.Authenticator, error) {
+	if auth, ok := k[target.RegistryStr()]; ok {
+		return auth, nil
+	}
+	return authn.Anonymous, nil
+}
+
+func makeDockerConfigSecret(t *testing.T, namespace, secretName string, entries map[string]authn.Basic) *corev1.Secret {
+	t.Helper()
+	type authEntry struct {
+		Auth string `json:"auth"`
+	}
+	auths := make(map[string]authEntry, len(entries))
+	for registry, creds := range entries {
+		encoded := base64.StdEncoding.EncodeToString([]byte(creds.Username + ":" + creds.Password))
+		auths[registry] = authEntry{Auth: encoded}
+	}
+	payload, err := json.Marshal(struct {
+		Auths map[string]authEntry `json:"auths"`
+	}{Auths: auths})
+	assert.NilError(t, err)
+
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: namespace,
+			Name:      secretName,
+		},
+		Type: corev1.SecretTypeDockerConfigJson,
+		Data: map[string][]byte{
+			corev1.DockerConfigJsonKey: payload,
+		},
+	}
+}
+
+func TestGetClient_NilCredsRetainsGlobalKeychainWithResolvedImagePullSecrets(t *testing.T) {
+	t.Parallel()
+
+	prodSecret := makeDockerConfigSecret(t, "production", "prod-pull-secret", map[string]authn.Basic{
+		"secret.example.com": {Username: "prod-user", Password: "prod-pass"},
+		"shared.example.com": {Username: "secret-shared-user", Password: "secret-shared-pass"},
+	})
+	extraSecret := makeDockerConfigSecret(t, "shared-ns", "extra-pull-secret", map[string]authn.Basic{
+		"extra.example.com": {Username: "extra-user", Password: "extra-pass"},
+	})
+
+	clientset := fake.NewSimpleClientset(prodSecret, extraSecret)
+	informerFactory := informers.NewSharedInformerFactory(clientset, 0)
+	secretLister := informerFactory.Core().V1().Secrets().Lister()
+
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+	informerFactory.Start(stopCh)
+	informerFactory.WaitForCacheSync(stopCh)
+
+	trackingLister := &trackingSecretLister{
+		SecretLister: secretLister,
+		accessed:     make(map[string]bool),
+	}
+
+	globalAuth := &authn.Basic{Username: "global-user", Password: "global-pass"}
+	global := &mockGlobalClient{
+		keychain: registryKeychain{
+			"global.example.com": globalAuth,
+			"shared.example.com": globalAuth,
+		},
+	}
+
+	factory := DefaultRegistryClientFactory(global, trackingLister)
+
+	// Nil policy credentials with lister-backed resource imagePullSecrets is the
+	// Pod verification path fixed by #18796: pull secrets must resolve via the
+	// secret lister while retaining the global keychain alongside them.
+	client, err := factory.GetClient(
+		context.Background(),
+		nil,
+		"production",
+		[]string{"prod-pull-secret", "shared-ns/extra-pull-secret"},
+	)
+	assert.NilError(t, err)
+	assert.Assert(t, client != nil)
+
+	_, isGlobal := client.(*mockGlobalClient)
+	assert.Assert(t, !isGlobal, "should build a derived client, not return the global instance")
+
+	kc, ok := client.(keychainSource)
+	assert.Assert(t, ok, "derived client should expose a composed keychain")
+	assert.Assert(t, kc.Keychain() != nil, "derived client should expose a non-nil keychain")
+
+	resolveAuthConfig := func(imageRepo string) *authn.AuthConfig {
+		t.Helper()
+		repo, err := name.NewRepository(imageRepo)
+		assert.NilError(t, err)
+		auth, err := kc.Keychain().Resolve(repo)
+		assert.NilError(t, err)
+		cfg, err := auth.Authorization()
+		assert.NilError(t, err)
+		return cfg
+	}
+
+	// Global keychain credentials must still resolve when creds == nil and
+	// imagePullSecrets are present.
+	globalCfg := resolveAuthConfig("global.example.com/team/app")
+	assert.Equal(t, globalCfg.Username, "global-user")
+	assert.Equal(t, globalCfg.Password, "global-pass")
+
+	// Resource imagePullSecrets must also resolve via the secret lister
+	// (both unqualified in resourceNamespace and explicit namespace/name).
+	prodCfg := resolveAuthConfig("secret.example.com/team/app")
+	assert.Equal(t, prodCfg.Username, "prod-user")
+	assert.Equal(t, prodCfg.Password, "prod-pass")
+	assert.Assert(t, trackingLister.accessed["production/prod-pull-secret"],
+		"expected production/prod-pull-secret to be resolved via secret lister")
+
+	extraCfg := resolveAuthConfig("extra.example.com/team/app")
+	assert.Equal(t, extraCfg.Username, "extra-user")
+	assert.Equal(t, extraCfg.Password, "extra-pass")
+	assert.Assert(t, trackingLister.accessed["shared-ns/extra-pull-secret"],
+		"expected shared-ns/extra-pull-secret to be resolved via secret lister")
+
+	// When both keychains have credentials for a registry, the global keychain
+	// takes precedence.
+	sharedCfg := resolveAuthConfig("shared.example.com/team/app")
+	assert.Equal(t, sharedCfg.Username, "global-user")
+	assert.Equal(t, sharedCfg.Password, "global-pass")
+
+	// Registries covered by neither keychain fall back to anonymous.
+	unknownCfg := resolveAuthConfig("unknown.example.com/team/app")
+	assert.Equal(t, *unknownCfg, authn.AuthConfig{})
 }
 
 func TestGetClient_FallsBackWhenGlobalKeychainIsAnonymous(t *testing.T) {
