@@ -1,0 +1,23 @@
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: multi-arch
+policies:
+- sbom.yaml
+resources:
+- pods.yaml
+results:
+- isImageValidatingPolicy: true
+  kind: Pod
+  policy: multiarch-sbom
+  resources:
+  - platform-missing
+  - platforms-signed
+  - unsigned
+  result: fail
+- isImageValidatingPolicy: true
+  kind: Pod
+  policy: multiarch-sbom
+  resources:
+  - index-signed
+  result: pass

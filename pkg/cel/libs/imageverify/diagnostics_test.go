@@ -221,7 +221,7 @@ func TestVerificationResults_RequireAllAttestorsToSucceed(t *testing.T) {
 				results := NewImageVerificationResults()
 				cache, err := imageverifycache.New(imageverifycache.WithMaxSize(0), imageverifycache.WithTTLDuration(0))
 				require.NoError(t, err)
-				r := NewRuntimeForPolicy(context.Background(), ivFuncs, runtimeImages{image: &imagedataloader.ImageData{}}, cache, results)
+				r := NewRuntimeForPolicy(context.Background(), ivFuncs, runtimeImages{image: &imagedataloader.ImageData{}}, cache, results, nil, "")
 				verifier := &diagnosticVerifier{err: errors.New("invalid signature")}
 				r.functions.cosignVerifier = verifier
 
@@ -250,7 +250,7 @@ func TestVerificationResults_RequireAllAttestorsToSucceed(t *testing.T) {
 				results := NewImageVerificationResults()
 				cache, err := imageverifycache.New(imageverifycache.WithMaxSize(0), imageverifycache.WithTTLDuration(0))
 				require.NoError(t, err)
-				r := NewRuntimeForPolicy(context.Background(), ivFuncs, runtimeImages{image: &imagedataloader.ImageData{}}, cache, results)
+				r := NewRuntimeForPolicy(context.Background(), ivFuncs, runtimeImages{image: &imagedataloader.ImageData{}}, cache, results, nil, "")
 				verifier := &diagnosticVerifier{err: errors.New("invalid signature")}
 				r.functions.cosignVerifier = verifier
 
