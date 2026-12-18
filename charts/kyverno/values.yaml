@@ -1096,6 +1096,9 @@ admissionController:
     viewRoleName: view
 
     serviceAccount:
+      # -- Create the ServiceAccount. Ignored when `rbac.create` is `false`.
+      create: true
+
       # -- The ServiceAccount name
       name:
 
@@ -1621,6 +1624,9 @@ backgroundController:
     viewRoleName: view
 
     serviceAccount:
+      # -- Create the ServiceAccount. Ignored when `rbac.create` is `false`.
+      create: true
+
       # -- Service account name
       name:
 
@@ -1993,6 +1999,9 @@ cleanupController:
     create: true
 
     serviceAccount:
+      # -- Create the ServiceAccount. Ignored when `rbac.create` is `false`.
+      create: true
+
       # -- Service account name
       name:
 
@@ -2417,6 +2426,9 @@ reportsController:
     viewRoleName: view
 
     serviceAccount:
+      # -- Create the ServiceAccount. Ignored when `rbac.create` is `false`.
+      create: true
+
       # -- Service account name
       name:
 
