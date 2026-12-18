@@ -16,7 +16,10 @@ func (c controller) updateNivpolStatus(ctx context.Context, nivpol *policiesv1be
 	updateFunc := func(nivpol *policiesv1beta1.NamespacedImageValidatingPolicy) error {
 		p := engineapi.NewNamespacedImageValidatingPolicy(nivpol)
 		// conditions
-		conditionStatus := c.reconcileBeta1Conditions(ctx, p)
+		conditionStatus, err := c.reconcileBeta1Conditions(ctx, p)
+		if err != nil {
+			return err
+		}
 		ready := true
 		for _, condition := range conditionStatus.Conditions {
 			if condition.Status != metav1.ConditionTrue {

@@ -8,7 +8,6 @@ import (
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/admissionpolicy"
-	vpolautogen "github.com/kyverno/kyverno/pkg/cel/policies/vpol/autogen"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	"github.com/kyverno/kyverno/pkg/event"
 	"github.com/kyverno/kyverno/pkg/toggle"
@@ -22,7 +21,7 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 	if c.vapLister == nil || c.vapbindingLister == nil {
 		logger.V(2).Info("No ValidatingAdmissionPolicy lister available, skipping VAP generation", "policy", policy.GetName())
 		pol := policy.AsValidatingPolicy()
-		if pol != nil && pol.GetSpec().GenerateValidatingAdmissionPolicyEnabled() {
+		if pol != nil && (pol.GetSpec().GenerateValidatingAdmissionPolicyEnabled() || pol.GetStatus().Generated) {
 			if err := c.updatePolicyStatus(ctx, policy, false, "skip generating ValidatingAdmissionPolicy: requested but no ValidatingAdmissionPolicy API/informers are available."); err != nil {
 				if c.queue != nil {
 					c.queue.AddAfter("ValidatingPolicy/"+policy.GetName(), 10*time.Second)
@@ -43,48 +42,21 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 	if pol == nil {
 		return nil
 	}
-	wantVap := pol.GetSpec().GenerateValidatingAdmissionPolicyEnabled()
-	admissionEnabled := pol.GetSpec().AdmissionEnabled()
-	shouldDelete := !wantVap || !admissionEnabled
-
-	var celexceptions []policiesv1beta1.PolicyException
-	var autogenConfigs map[string]policiesv1beta1.ValidatingPolicyAutogen
-	var reason string
-	if !wantVap {
-		reason = "skip generating ValidatingAdmissionPolicy: not enabled."
-	} else if !admissionEnabled {
-		reason = "skip generating ValidatingAdmissionPolicy: admission evaluation is disabled."
-	} else {
-		// Read autogen from the spec: status.autogen is written later by the
-		// policystatus controller and can still be empty on a new policy.
-		autogenConfigs, err = vpolautogen.Autogen(pol)
+	canGen, reason, autogenConfigs, celexceptions, err := admissionpolicy.CanGenerateVAP(pol, func() ([]policiesv1beta1.PolicyException, error) {
+		exceptions, err := c.getCELExceptions(policy.GetName(), pol.GetKind(), pol.GetNamespace())
 		if err != nil {
-			return fmt.Errorf("failed to compute autogen configs for %s: %w", pol.GetName(), err)
+			return nil, err
 		}
-		if _, hasExtract := autogenConfigs[vpolautogen.ExtractionReplacementsRef]; hasExtract {
-			shouldDelete = true
-			reason = "skip generating ValidatingAdmissionPolicy: extraction-mode autogen targets require Kyverno webhook."
-		} else if unresolvedCtrl, ok := hasUnresolvedAutogenController(pol); ok {
-			shouldDelete = true
-			reason = "skip generating ValidatingAdmissionPolicy: autogen controller " + unresolvedCtrl + " cannot be resolved."
-		} else {
-			celexceptions, err = c.getCELExceptions(policy.GetName(), pol.GetKind(), pol.GetNamespace())
-			if err != nil {
-				return fmt.Errorf("failed to get celexceptions by name %s: %w", policy.GetName(), err)
-			}
-			c.requeueAtExpiry(policy.GetName(), "ValidatingPolicy", celexceptions)
-			if ok, msg := admissionpolicy.CanGenerateNativePolicy(celexceptions); !ok {
-				shouldDelete = true
-				reason = "skip generating ValidatingAdmissionPolicy: " + msg
-			} else if ok, msg := canGenerateAutogenVAPs(autogenConfigs, celexceptions); !ok {
-				shouldDelete = true
-				reason = "skip generating ValidatingAdmissionPolicy: " + msg
-			}
-		}
+		c.requeueAtExpiry(policy.GetName(), admissionpolicy.ValidatingPolicyKind, exceptions)
+		return exceptions, nil
+	})
+	if err != nil {
+		return err
 	}
+	shouldDelete := !canGen
 
-	vapName := "vpol-" + policy.GetName()
-	vapBindingName := constructBindingName(vapName)
+	vapName := admissionpolicy.GeneratedValidatingAdmissionPolicyName(policy.GetName())
+	vapBindingName := admissionpolicy.GeneratedValidatingAdmissionPolicyBindingName(policy.GetName())
 	// get the ValidatingAdmissionPolicy and ValidatingAdmissionPolicyBinding if exists.
 	observedVAP, vapErr := c.getValidatingAdmissionPolicy(vapName)
 	observedVAPbinding, vapBindingErr := c.getValidatingAdmissionPolicyBinding(vapBindingName)
@@ -153,7 +125,7 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 		}
 		return errors.New("insufficient permissions to generate ValidatingAdmissionPolicyBindings")
 	}
-	genericExceptions := make([]engineapi.GenericException, 0)
+	genericExceptions := make([]engineapi.GenericException, 0, len(celexceptions))
 	for _, exception := range celexceptions {
 		genericExceptions = append(genericExceptions, engineapi.NewCELPolicyException(&exception))
 	}
@@ -263,7 +235,11 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 			existing,
 			c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies(),
 			func(observed *admissionregistrationv1.ValidatingAdmissionPolicy) error {
-				return admissionpolicy.BuildValidatingAdmissionPolicy(c.discoveryClient, observed, buildPolicy, genericExceptions)
+				if err := admissionpolicy.BuildValidatingAdmissionPolicy(c.discoveryClient, observed, buildPolicy, genericExceptions); err != nil {
+					return err
+				}
+				admissionpolicy.DefaultValidatingAdmissionPolicy(observed)
+				return nil
 			})
 		if err != nil {
 			return nil, fmt.Errorf("failed to update validatingadmissionpolicy %s: %w", existing.GetName(), err)
@@ -276,6 +252,7 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 		if err != nil {
 			return fmt.Errorf("failed to build validatingadmissionpolicy %s: %w", observedVAP.GetName(), err)
 		}
+		admissionpolicy.DefaultValidatingAdmissionPolicy(observedVAP)
 		createdVAP, err := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicies().Create(ctx, observedVAP, metav1.CreateOptions{})
 		if err != nil {
 			if !apierrors.IsAlreadyExists(err) {
@@ -313,7 +290,11 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 			existing,
 			c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings(),
 			func(observed *admissionregistrationv1.ValidatingAdmissionPolicyBinding) error {
-				return admissionpolicy.BuildValidatingAdmissionPolicyBinding(observed, policy)
+				if err := admissionpolicy.BuildValidatingAdmissionPolicyBinding(observed, policy); err != nil {
+					return err
+				}
+				admissionpolicy.DefaultValidatingAdmissionPolicyBinding(observed)
+				return nil
 			})
 		if err != nil {
 			return nil, fmt.Errorf("failed to update validatingadmissionpolicybinding %s: %w", existing.GetName(), err)
@@ -326,6 +307,7 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 		if err != nil {
 			return fmt.Errorf("failed to build validatingadmissionpolicybinding %s: %w", observedVAPbinding.GetName(), err)
 		}
+		admissionpolicy.DefaultValidatingAdmissionPolicyBinding(observedVAPbinding)
 		createdBinding, err := c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Create(ctx, observedVAPbinding, metav1.CreateOptions{})
 		if err != nil {
 			if !apierrors.IsAlreadyExists(err) {

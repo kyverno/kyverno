@@ -8,6 +8,7 @@ import (
 	"time"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	"github.com/kyverno/kyverno/pkg/admissionpolicy"
 	"github.com/kyverno/kyverno/pkg/auth/checker"
 	vpolautogen "github.com/kyverno/kyverno/pkg/cel/policies/vpol/autogen"
 	policiesv1beta1listers "github.com/kyverno/kyverno/pkg/client/listers/policies.kyverno.io/v1beta1"
@@ -89,6 +90,7 @@ func TestHandleAutogenVAPs_PreservesSelectorsAndFailurePolicy(t *testing.T) {
 	ctx := context.Background()
 	vpol := disallowPrivilegeEscalationVpol(nil)
 	vpol.UID = types.UID("vpol-uid-1")
+	vpol.Generation = 3
 	vpol.Spec.FailurePolicy = ptr.To(admissionregistrationv1.Ignore)
 	vpol.Spec.MatchConstraints.MatchPolicy = ptr.To(admissionregistrationv1.Exact)
 	vpol.Spec.MatchConstraints.NamespaceSelector = &metav1.LabelSelector{
@@ -109,6 +111,7 @@ func TestHandleAutogenVAPs_PreservesSelectorsAndFailurePolicy(t *testing.T) {
 		}
 		foundAutogen++
 		assert.Equal(t, labelValue(vpol.Name), vap.Labels[autogenSourceLabel])
+		assert.Equal(t, "3", vap.Annotations[admissionpolicy.AnnotationPolicyGeneration])
 		require.NotNil(t, vap.Spec.FailurePolicy)
 		assert.Equal(t, admissionregistrationv1.Ignore, *vap.Spec.FailurePolicy)
 		require.NotNil(t, vap.Spec.MatchConstraints)
@@ -120,6 +123,7 @@ func TestHandleAutogenVAPs_PreservesSelectorsAndFailurePolicy(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, vap.Name, binding.Spec.PolicyName)
 		assert.Equal(t, labelValue(vpol.Name), binding.Labels[autogenSourceLabel])
+		assert.Equal(t, "3", binding.Annotations[admissionpolicy.AnnotationPolicyGeneration])
 	}
 	assert.Equal(t, 2, foundAutogen, "expected defaults and cronjobs autogen VAPs")
 }
@@ -187,6 +191,7 @@ func TestHandleAutogenVAPs_UpdateRewritesExceptionsPreservingMetadata(t *testing
 	ctx := context.Background()
 	vpol := disallowPrivilegeEscalationVpol(nil)
 	vpol.UID = types.UID("vpol-uid-3")
+	vpol.Generation = 4
 	vpol.Spec.AutogenConfiguration.PodControllers.Controllers = []string{"deployments"}
 
 	autogenConfigs, err := vpolautogen.Autogen(vpol)
@@ -256,10 +261,12 @@ func TestHandleAutogenVAPs_UpdateRewritesExceptionsPreservingMetadata(t *testing
 		}
 	}
 	assert.True(t, foundRewritten, "expected PolicyException matchCondition spec path to be rewritten for deployments")
+	assert.Equal(t, "4", updatedVAP.Annotations[admissionpolicy.AnnotationPolicyGeneration])
 
 	updatedBinding, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, constructBindingName(vapName), metav1.GetOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, vapName, updatedBinding.Spec.PolicyName)
+	assert.Equal(t, "4", updatedBinding.Annotations[admissionpolicy.AnnotationPolicyGeneration])
 
 	_, err = kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, orphanBinding.Name, metav1.GetOptions{})
 	assert.Error(t, err, "expected orphaned binding to be pruned")
