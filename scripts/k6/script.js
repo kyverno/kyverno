@@ -10,7 +10,7 @@ const apiServer = __ENV.K8S_API_URL || 'http://127.0.0.1:8001';
 // authorization error, while tolerating occasional failures under load.
 export const options = {
     thresholds: {
-        checks: ['rate>0.99'],
+        checks: ['rate>=0.99'],
     },
 };
 
