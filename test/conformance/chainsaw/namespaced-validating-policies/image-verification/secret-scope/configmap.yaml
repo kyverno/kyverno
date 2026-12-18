@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: artifact
+  namespace: vpol-secret-scope
+data:
+  ociRef: ghcr.io/kyverno/test-verify-image:signed

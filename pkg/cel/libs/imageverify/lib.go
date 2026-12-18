@@ -34,7 +34,33 @@ func Types() []*apiservercel.DeclType            { return nil }
 func (*lib) LibraryName() string                 { return libraryName }
 func (*lib) ProgramOptions() []cel.ProgramOption { return nil }
 
+// RuntimeType is the native type of the runtime bound under RuntimeKey. An
+// environment that already registers native types through ext.NativeTypes must
+// register it in that same call and use RuntimeVariable and Functions instead of
+// Lib, because a second ext.NativeTypes hides the types the first one registered.
+var RuntimeType = reflect.TypeFor[Runtime]()
+
+// RuntimeVariable declares the runtime variable. See RuntimeType.
+func RuntimeVariable() cel.EnvOption { return cel.Variable(RuntimeKey, runtimeType) }
+
+// Functions declares the verification functions without the runtime type and
+// variable. See RuntimeType.
+func Functions() cel.EnvOption { return cel.Lib(&functionsLib{}) }
+
+type functionsLib struct{}
+
+func (*functionsLib) LibraryName() string                 { return libraryName + ".functions" }
+func (*functionsLib) ProgramOptions() []cel.ProgramOption { return nil }
+func (*functionsLib) CompileOptions() []cel.EnvOption     { return functionOptions() }
+
 func (*lib) CompileOptions() []cel.EnvOption {
+	return append([]cel.EnvOption{
+		ext.NativeTypes(RuntimeType),
+		RuntimeVariable(),
+	}, functionOptions()...)
+}
+
+func functionOptions() []cel.EnvOption {
 	// for all functions in the library, declare an anonymous struct
 	// containing a `call` which takes the args and passes them over
 	// the actual cel lib function
@@ -97,11 +123,7 @@ func (*lib) CompileOptions() []cel.EnvOption {
 			},
 		},
 	}
-	options := make([]cel.EnvOption, 0, 2+2*len(functions))
-	options = append(options,
-		ext.NativeTypes(reflect.TypeFor[Runtime]()),
-		cel.Variable(RuntimeKey, runtimeType),
-	)
+	options := make([]cel.EnvOption, 0, 2*len(functions))
 	for _, fn := range functions {
 		internalName := "__" + fn.name
 		options = append(options,

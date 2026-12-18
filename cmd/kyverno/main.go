@@ -705,7 +705,12 @@ func main() {
 			// create compiler
 			// with --enableDecisionTraces the policies are compiled for tracing, and the vpol, mpol and
 			// ivpol handlers log the trace of every decision
-			compiler := vpolcompiler.NewCompilerWithTrace(enableDecisionTraces)
+			// the image verification CEL functions use the registry secrets and share the
+			// verification cache with ImageValidatingPolicy
+			compiler := vpolcompiler.NewCompilerWithTrace(
+				enableDecisionTraces,
+				vpolcompiler.WithImageVerification(setup.RegistrySecretLister, setup.ImageVerifyCacheClient),
+			)
 			// create vpolProvider
 			vpolProvider, err := vpolengine.NewKubeProvider(
 				compiler,
