@@ -3,21 +3,38 @@ package internal
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/kyverno/kyverno/pkg/config"
 	"github.com/kyverno/kyverno/pkg/registryconfig"
-	kubeutils "github.com/kyverno/kyverno/pkg/utils/kube"
+	"github.com/kyverno/sdk/extensions/regcreds"
 	kubeinformers "k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	corev1listers "k8s.io/client-go/listers/core/v1"
 )
 
+var setRegistryResponseHeaderTimeoutOnce = new(sync.Once)
+
+func setRegistryResponseHeaderTimeout(timeout time.Duration) error {
+	if timeout < 0 {
+		return fmt.Errorf("registryResponseHeaderTimeout must be non-negative, got %s", timeout)
+	}
+	setRegistryResponseHeaderTimeoutOnce.Do(func() {
+		regcreds.DefaultTransport.ResponseHeaderTimeout = timeout
+	})
+	return nil
+}
+
 func setupRegistryClient(ctx context.Context, logger logr.Logger, client kubernetes.Interface) (*registryconfig.Config, corev1listers.SecretLister) {
-	logger = logger.WithName("registry-client").WithValues("secrets", imagePullSecrets, "insecure", allowInsecureRegistry)
+	logger = logger.WithName("registry-client").WithValues("secrets", imagePullSecrets, "insecure", allowInsecureRegistry, "responseHeaderTimeout", registryResponseHeaderTimeout)
 	logger.V(2).Info("setup registry client...")
+	checkError(logger, setRegistryResponseHeaderTimeout(registryResponseHeaderTimeout), "failed to configure registry transport")
 	ms := &multiLister{
+		client:     client,
 		listersMap: make(map[string]corev1listers.SecretLister),
 	}
 	addListerForNamespace := func(ns string) {
@@ -42,13 +59,7 @@ func setupRegistryClient(ctx context.Context, logger logr.Logger, client kuberne
 		registryCredentialHelpers, allowInsecureRegistry,
 		logger)
 
-	// WithSecretClient does not change how this lister resolves secrets. It wraps ms so that
-	// namespaced ivpol credential resolution can opt into an authorized, bounded GET for a secret
-	// in the policy's own namespace, which has no informer. Secrets() is not overridden, so every
-	// other consumer - the shared CEL context provider, the ivpol engine's image context and
-	// resource imagePullSecrets - keeps ms's cache-only behavior and still gets NotFound for
-	// unconfigured namespaces. See pkg/utils/kube/AGENTS.md.
-	return registryConfig, kubeutils.WithSecretClient(ctx, ms, client.CoreV1())
+	return registryConfig, ms
 }
 
 func parseSecretReference(secretRef string, defaultNamespace string) (namespace string, name string) {

@@ -15,7 +15,6 @@ import (
 	"github.com/kyverno/kyverno/pkg/config"
 	admissionutils "github.com/kyverno/kyverno/pkg/utils/admission"
 	admissionv1 "k8s.io/api/admission/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
@@ -26,8 +25,6 @@ const (
 	endpointsControllerUsername           = "system:serviceaccount:kube-system:endpoint-controller"
 	endpointSliceControllerUsername       = "system:serviceaccount:kube-system:endpointslice-controller"
 	endpointSliceMirrorControllerUsername = "system:serviceaccount:kube-system:endpointslicemirroring-controller"
-	certManagerControllerUsername         = "system:serviceaccount:cert-manager:cert-manager-controller"
-	certManagerServiceAccountUsername     = "system:serviceaccount:cert-manager:cert-manager"
 )
 
 const generateLabelPrefix = "generate.kyverno.io/"
@@ -42,14 +39,16 @@ func (inner AdmissionHandler) WithProtection(enabled bool) AdmissionHandler {
 }
 
 // WithGenerateLabelProtection guards routing metadata on the dedicated generation webhook.
-func (inner AdmissionHandler) WithGenerateLabelProtection(controllerUsernames ...string) AdmissionHandler {
+func (inner AdmissionHandler) WithGenerateLabelProtection(configuration config.Configuration, controllerUsernames ...string) AdmissionHandler {
 	return func(ctx context.Context, logger logr.Logger, request AdmissionRequest, startTime time.Time) AdmissionResponse {
-		// Only configured controllers may change routing metadata. Other service
-		// accounts in the installation namespace remain ordinary callers.
-		if isControllerUsername(request.UserInfo.Username, controllerUsernames) {
+		if request.Operation != admissionv1.Create && request.Operation != admissionv1.Update {
 			return inner(ctx, logger, request, startTime)
 		}
-		if request.Operation != admissionv1.Create && request.Operation != admissionv1.Update {
+		// Only configured controllers may change routing metadata across CREATE and UPDATE.
+		// Operator-configured trusted usernames are allowed on CREATE so downstream controllers
+		// can inherit parent labels on child objects without granting UPDATE label tampering.
+		if isControllerUsername(request.UserInfo.Username, controllerUsernames) ||
+			(request.Operation == admissionv1.Create && isTrustedUsername(request.UserInfo.Username, configuration)) {
 			return inner(ctx, logger, request, startTime)
 		}
 
@@ -58,17 +57,8 @@ func (inner AdmissionHandler) WithGenerateLabelProtection(controllerUsernames ..
 			logger.Error(err, "failed to extract resources")
 			return admissionutils.Response(request.UID, err)
 		}
-		// Allow secondary child objects instantiated by controllers:
-		// 1. On CREATE: secondary objects with controller ownerReferences created by cert-manager
-		//    (e.g. CertificateRequest for Certificate, Order for CertificateRequest).
-		//    Arbitrary caller-controlled ownerReferences on generate targets (e.g. Secret, ConfigMap)
-		//    and unprivileged creators remain denied to prevent cache-restore recognition through
-		//    forged generation labels before UID registration.
-		// 2. On CREATE & UPDATE: core Endpoints and EndpointSlices managed by kube-controller-manager
-		//    (endpoints-controller and endpointslice-controller reconcile Service labels along with endpoint subsets).
-		if request.Operation == admissionv1.Create && isAllowedChildResource(request.Kind, request.UserInfo.Username, newResource.GetOwnerReferences()) {
-			return inner(ctx, logger, request, startTime)
-		}
+		// Allow core Endpoints and EndpointSlices managed by kube-controller-manager
+		// (endpoints-controller and endpointslice-controller reconcile Service labels along with endpoint subsets).
 		if isEndpointsController(request.UserInfo.Username) &&
 			((request.Kind.Group == "" && request.Kind.Kind == "Endpoints") ||
 				(request.Kind.Group == "discovery.k8s.io" && request.Kind.Kind == "EndpointSlice")) {
@@ -105,35 +95,16 @@ func isControllerUsername(username string, controllerUsernames []string) bool {
 	return username != "" && slices.Contains(controllerUsernames, username)
 }
 
+func isTrustedUsername(username string, configuration config.Configuration) bool {
+	if username == "" || configuration == nil {
+		return false
+	}
+	return configuration.IsGenerateLabelTrustedUsername(username)
+}
+
 func isEndpointsController(username string) bool {
 	switch username {
 	case kubeControllerManagerUsername, endpointsControllerUsername, endpointSliceControllerUsername, endpointSliceMirrorControllerUsername:
-		return true
-	default:
-		return false
-	}
-}
-
-func isAllowedChildResource(kind metav1.GroupVersionKind, username string, ownerRefs []metav1.OwnerReference) bool {
-	if !isCertManagerController(username) {
-		return false
-	}
-	for _, ref := range ownerRefs {
-		if ref.Controller != nil && *ref.Controller {
-			// cert-manager CertificateRequest inheriting labels from Certificate
-			// or cert-manager ACME Order inheriting labels from CertificateRequest
-			if (kind.Group == "cert-manager.io" && kind.Kind == "CertificateRequest" && ref.Kind == "Certificate") ||
-				(kind.Group == "acme.cert-manager.io" && kind.Kind == "Order" && ref.Kind == "CertificateRequest") {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func isCertManagerController(username string) bool {
-	switch username {
-	case certManagerControllerUsername, certManagerServiceAccountUsername:
 		return true
 	default:
 		return false
