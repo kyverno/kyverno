@@ -550,6 +550,11 @@ func (c *controller) needsReconcile(
 			actual[key] = value
 		}
 	}
+	for key := range actual {
+		if _, ok := expected[key]; !ok {
+			return reportutils.GetResourceHash(reportMetadata), true, true, nil
+		}
+	}
 	if !datautils.DeepEqual(expected, actual) {
 		return reportutils.GetResourceHash(reportMetadata), true, false, nil
 	}

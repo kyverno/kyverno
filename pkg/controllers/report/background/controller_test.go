@@ -15,14 +15,21 @@ import (
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/kyverno/kyverno/pkg/config"
 	reportresource "github.com/kyverno/kyverno/pkg/controllers/report/resource"
+	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
+	"github.com/kyverno/kyverno/pkg/event"
+	"github.com/kyverno/kyverno/pkg/openreports"
 	reportutils "github.com/kyverno/kyverno/pkg/utils/report"
+	openreportsv1alpha1 "github.com/openreports/reports-api/apis/openreports.io/v1alpha1"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	kubescheme "k8s.io/client-go/kubernetes/scheme"
 	corev1listers "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
@@ -414,4 +421,268 @@ func TestReconcile_NamespacedResourceListsPoliciesFromItsNamespace(t *testing.T)
 	if nvpolLister.listCalls != 0 || nmpolLister.listCalls != 0 || nivpolLister.listCalls != 0 {
 		t.Fatalf("namespaced reconcile must not use cluster-wide lister List: nvpol=%d nmpol=%d nivpol=%d", nvpolLister.listCalls, nmpolLister.listCalls, nivpolLister.listCalls)
 	}
+}
+
+type noopEventGen struct{}
+
+func (noopEventGen) Add(...event.Info) {}
+
+func TestReconcile_ClusterScopedReportPrunesStaleNamespacedPolicyResults(t *testing.T) {
+	prevReportingCfg := reportutils.ReportingCfg
+	reportutils.ReportingCfg = nil
+	reportutils.NewReportingConfig([]string{"pass", "fail", "warn", "error", "skip"}, "validate")
+	t.Cleanup(func() {
+		reportutils.ReportingCfg = prevReportingCfg
+	})
+
+	const (
+		name       = "cluster-node-k2"
+		uid        = "cluster-node-uid-k2"
+		forceDelay = time.Hour
+	)
+
+	node := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Node",
+		"metadata":   map[string]any{"name": name},
+	}}
+	hash := reportutils.CalculateResourceHash(*node)
+
+	nodeMatch := &admissionregistrationv1.MatchResources{
+		ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+			RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+				Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+				Rule: admissionregistrationv1.Rule{
+					APIGroups:   []string{""},
+					APIVersions: []string{"v1"},
+					Resources:   []string{"nodes"},
+				},
+			},
+		}},
+	}
+	clusterVPol := &policiesv1beta1.ValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "cluster-node-vpol",
+			ResourceVersion: "1",
+		},
+		Spec: policiesv1beta1.ValidatingPolicySpec{
+			MatchConstraints: nodeMatch,
+			Validations: []admissionregistrationv1.Validation{{
+				Expression: "false",
+				Message:    "cluster policy violation",
+			}},
+		},
+	}
+	tenantNVPol := &policiesv1beta1.NamespacedValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "tenant-a-nvpol",
+			Namespace:       "tenant-a",
+			ResourceVersion: "1",
+		},
+		Spec: policiesv1beta1.ValidatingPolicySpec{
+			MatchConstraints: nodeMatch,
+			Validations: []admissionregistrationv1.Validation{{
+				Expression: "false",
+				Message:    "stale leaked namespaced result",
+			}},
+		},
+	}
+
+	clusterLabel := reportutils.PolicyLabel(engineapi.NewValidatingPolicy(clusterVPol))
+	staleNamespacedLabel := reportutils.PolicyLabel(engineapi.NewNamespacedValidatingPolicy(tenantNVPol))
+
+	newControllerWithReport := func(t *testing.T, existingReport *reportsv1.ClusterEphemeralReport, withClusterPolicy bool) (*controller, *versionedfake.Clientset) {
+		t.Helper()
+		scheme := runtime.NewScheme()
+		if err := kubescheme.AddToScheme(scheme); err != nil {
+			t.Fatal(err)
+		}
+		fakeClient, err := dclient.NewFakeClient(scheme, map[schema.GroupVersionResource]string{}, node)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "nodes"}}))
+
+		vpolIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+		if withClusterPolicy {
+			if err := vpolIndexer.Add(clusterVPol); err != nil {
+				t.Fatal(err)
+			}
+		}
+		nvpolIndexer := newTestPolicyIndexer()
+		if err := nvpolIndexer.Add(tenantNVPol); err != nil {
+			t.Fatal(err)
+		}
+		nvpolLister := &countingNamespacedValidatingPolicyLister{indexer: nvpolIndexer}
+		celpolexIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+		clusterReportIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+		if err := clusterReportIndexer.Add(existingReport); err != nil {
+			t.Fatal(err)
+		}
+		kyvernoClient := versionedfake.NewSimpleClientset(existingReport)
+		queue := workqueue.NewTypedRateLimitingQueueWithConfig(
+			workqueue.DefaultTypedControllerRateLimiter[string](),
+			workqueue.TypedRateLimitingQueueConfig[string]{Name: "test-k2-prune-stale"},
+		)
+		t.Cleanup(queue.ShutDown)
+
+		return &controller{
+			client:        fakeClient,
+			kyvernoClient: kyvernoClient,
+			vpolLister:    policiesv1beta1listers.NewValidatingPolicyLister(vpolIndexer),
+			nvpolLister:   nvpolLister,
+			celpolexListener: celengine.NewPolicyExceptionLister(
+				policiesv1beta1listers.NewPolicyExceptionLister(celpolexIndexer), "*",
+			),
+			cbgscanrLister: cache.NewGenericLister(
+				clusterReportIndexer,
+				schema.GroupVersionResource{Group: "reports.kyverno.io", Version: "v1", Resource: "clusterephemeralreports"}.GroupResource(),
+			),
+			metadataCache: &fakeMetadataCache{
+				resource: reportresource.Resource{Name: name, Hash: hash},
+				gvk:      schema.GroupVersionKind{Version: "v1", Kind: "Node"},
+				gvr:      schema.GroupVersionResource{Version: "v1", Resource: "nodes"},
+				exists:   true,
+			},
+			queue:         queue,
+			forceDelay:    forceDelay,
+			config:        config.NewDefaultConfiguration(false),
+			eventGen:      noopEventGen{},
+			policyReports: true,
+		}, kyvernoClient
+	}
+
+	t.Run("retains valid cluster policy and drops stale namespaced policy result", func(t *testing.T) {
+		existingReport := &reportsv1.ClusterEphemeralReport{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            uid,
+				ResourceVersion: "10",
+				Labels: map[string]string{
+					reportutils.LabelResourceHash: hash,
+					clusterLabel:                  "1",
+					staleNamespacedLabel:          "1",
+				},
+				Annotations: map[string]string{
+					annotationLastScanTime: time.Now().Format(time.RFC3339),
+				},
+			},
+			Spec: reportsv1.EphemeralReportSpec{
+				Results: []openreportsv1alpha1.ReportResult{
+					{
+						Source:      reportutils.SourceKyverno,
+						Policy:      "cluster-node-vpol",
+						Result:      openreports.StatusFail,
+						Description: "cluster policy violation",
+					},
+					{
+						Source:      reportutils.SourceKyverno,
+						Policy:      "tenant-a/tenant-a-nvpol",
+						Result:      openreports.StatusFail,
+						Description: "stale leaked namespaced result",
+					},
+				},
+			},
+		}
+
+		ctrl, kyvernoClient := newControllerWithReport(t, existingReport, true)
+		if err := ctrl.reconcile(context.Background(), logr.Discard(), uid, "", uid); err != nil {
+			t.Fatalf("reconcile cluster-scoped report: %v", err)
+		}
+
+		updated, err := kyvernoClient.ReportsV1().ClusterEphemeralReports().Get(context.Background(), uid, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get updated cluster report: %v", err)
+		}
+		if len(updated.Spec.Results) != 1 || updated.Spec.Results[0].Policy != "cluster-node-vpol" {
+			t.Fatalf("expected only cluster-node-vpol result after pruning stale namespaced policy, got %+v", updated.Spec.Results)
+		}
+		if _, exists := updated.Labels[staleNamespacedLabel]; exists {
+			t.Fatalf("expected stale namespaced policy label %q to be removed, got labels %v", staleNamespacedLabel, updated.Labels)
+		}
+		if updated.Labels[clusterLabel] != "1" {
+			t.Fatalf("expected cluster policy label %q=1, got %v", clusterLabel, updated.Labels)
+		}
+	})
+
+	t.Run("deletes cluster report when stale namespaced policy was the only result", func(t *testing.T) {
+		existingReport := &reportsv1.ClusterEphemeralReport{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            uid,
+				ResourceVersion: "10",
+				Labels: map[string]string{
+					reportutils.LabelResourceHash: hash,
+					staleNamespacedLabel:          "1",
+				},
+				Annotations: map[string]string{
+					annotationLastScanTime: time.Now().Format(time.RFC3339),
+				},
+			},
+			Spec: reportsv1.EphemeralReportSpec{
+				Results: []openreportsv1alpha1.ReportResult{
+					{
+						Source:      reportutils.SourceKyverno,
+						Policy:      "tenant-a/tenant-a-nvpol",
+						Result:      openreports.StatusFail,
+						Description: "stale leaked namespaced result",
+					},
+				},
+			},
+		}
+
+		ctrl, kyvernoClient := newControllerWithReport(t, existingReport, false)
+		if err := ctrl.reconcile(context.Background(), logr.Discard(), uid, "", uid); err != nil {
+			t.Fatalf("reconcile cluster-scoped report: %v", err)
+		}
+
+		_, err := kyvernoClient.ReportsV1().ClusterEphemeralReports().Get(context.Background(), uid, metav1.GetOptions{})
+		if !apierrors.IsNotFound(err) {
+			t.Fatalf("expected empty cluster report to be deleted after pruning stale namespaced policy result, got err=%v", err)
+		}
+	})
+
+	t.Run("keeps partial reconcile when policy set only grows or updates", func(t *testing.T) {
+		existingReport := &reportsv1.ClusterEphemeralReport{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            uid,
+				ResourceVersion: "10",
+				Labels: map[string]string{
+					reportutils.LabelResourceHash: hash,
+					clusterLabel:                  "1",
+				},
+				Annotations: map[string]string{
+					annotationLastScanTime: time.Now().Format(time.RFC3339),
+				},
+			},
+		}
+
+		ctrl, _ := newControllerWithReport(t, existingReport, true)
+
+		addedVPol := clusterVPol.DeepCopy()
+		addedVPol.Name = "cluster-node-vpol-2"
+		_, reconcile, full, err := ctrl.needsReconcile("", uid, hash, nil, nil, engineapi.NewValidatingPolicy(clusterVPol), engineapi.NewValidatingPolicy(addedVPol))
+		if err != nil {
+			t.Fatalf("needsReconcile on added policy: %v", err)
+		}
+		if !reconcile || full {
+			t.Fatalf("expected partial reconcile (reconcile=true, full=false) when policy is added, got reconcile=%v full=%v", reconcile, full)
+		}
+
+		updatedVPol := clusterVPol.DeepCopy()
+		updatedVPol.ResourceVersion = "2"
+		_, reconcile, full, err = ctrl.needsReconcile("", uid, hash, nil, nil, engineapi.NewValidatingPolicy(updatedVPol))
+		if err != nil {
+			t.Fatalf("needsReconcile on updated policy: %v", err)
+		}
+		if !reconcile || full {
+			t.Fatalf("expected partial reconcile (reconcile=true, full=false) when policy RV changes, got reconcile=%v full=%v", reconcile, full)
+		}
+
+		_, reconcile, full, err = ctrl.needsReconcile("", uid, hash, nil, nil, engineapi.NewValidatingPolicy(clusterVPol))
+		if err != nil {
+			t.Fatalf("needsReconcile on unchanged policy: %v", err)
+		}
+		if reconcile || full {
+			t.Fatalf("expected no reconcile when policy set is unchanged, got reconcile=%v full=%v", reconcile, full)
+		}
+	})
 }
