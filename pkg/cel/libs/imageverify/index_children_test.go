@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -357,6 +358,18 @@ func Test_index_children_misdeclared_nested_index(t *testing.T) {
 	f = it.runtime(t, true)
 	amd64 := f.verify_image_signature_string_stringarray_string(f.NativeToValue(it.image), f.NativeToValue(it.attestors), f.NativeToValue("amd64")).Value()
 	assert.Equal(t, int64(1), amd64, "the amd64 image is a real platform image")
+
+	// extractPayload with an arch that matches the nested index doesn't verify
+	// and return the nested index's own attestation either.
+	pol.Spec.Attestations = []v1beta1.Attestation{{Name: "sbom", Referrer: &v1beta1.Referrer{Type: sbomType}}}
+	it.base.attestationList = attestationMap(pol)
+	it.attach(t, gcrv1.Descriptor{MediaType: ggcrtypes.OCIImageIndex, Digest: innerDigest, Size: innerSize}, `{"signed":true,"doc":"inner-doc"}`)
+	f = it.runtime(t, true)
+	attested := f.verify_image_attestations_string_string_stringarray_string(f.NativeToValue(it.image), f.NativeToValue("sbom"), f.NativeToValue(it.attestors), f.NativeToValue("arm64")).Value()
+	assert.Equal(t, int64(0), attested, "the nested index's own attestation doesn't count for arm64")
+	payload := f.payload_string_string_string(f.NativeToValue(it.image), f.NativeToValue("sbom"), f.NativeToValue("arm64")).Value()
+	assert.NotContains(t, fmt.Sprint(payload), "inner-doc", "extractPayload doesn't return the nested index's document")
+	assert.Contains(t, fmt.Sprint(payload), "was not verified")
 }
 
 func Test_platformImages_single_image(t *testing.T) {

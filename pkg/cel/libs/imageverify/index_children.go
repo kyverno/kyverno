@@ -300,21 +300,32 @@ func (f *IvFuncs) payloadForArch(ctx context.Context, image, attestation, arch s
 		return nil, fmt.Errorf("%q matches %d platform images of image %s, which can carry different payloads: pass an arch that matches one platform, such as linux/arm/v7", arch, len(refs), image)
 	}
 	child := refs[0]
-	// The platform image stores payloads by type, so its payload is read only
-	// when this attestation verified on it. Otherwise it may be the document of
-	// another attestation of the same type.
-	err = fmt.Errorf("attestation %s was not verified on platform image %s", attestation, child)
-	if f.attestationVerified[pendingKey(child, attestation)] {
-		var payload any
-		if payload, err = f.payload(ctx, child, attestation); err == nil {
-			f.traceStep(trace.VerificationStep{Path: trace.VerifyPathPayload, Image: child, Detail: "verified on this platform image earlier in the request"})
-			return payload, nil
-		}
+	childImg, err := f.getImage(ctx, child)
+	if err != nil {
+		return nil, fmt.Errorf("platform image %s: failed to get imagedata: %w", child, err)
 	}
-	if attestors, ok := f.verifiedAttestors[key]; ok {
-		if n, verr := f.verifyAttestations(ctx, child, attestation, attestors, verifyMode{}); verr == nil && n > 0 {
-			f.traceStep(trace.VerificationStep{Path: trace.VerifyPathPayload, Image: child, Detail: "verified on this platform image now"})
-			return f.payload(ctx, child, attestation)
+	if childImg.ImageIndex != nil {
+		// The parent descriptor's media type isn't trusted: an index can advertise
+		// a nested index as an image manifest. Its payload doesn't describe the
+		// images a runtime pulls from it, so only the index payload can be used.
+		err = fmt.Errorf("%w, whose platform images Kyverno doesn't verify", errNestedIndex)
+	} else {
+		// The platform image stores payloads by type, so its payload is read only
+		// when this attestation verified on it. Otherwise it may be the document
+		// of another attestation of the same type.
+		err = fmt.Errorf("attestation %s was not verified on platform image %s", attestation, child)
+		if f.attestationVerified[pendingKey(child, attestation)] {
+			var payload any
+			if payload, err = f.payload(ctx, child, attestation); err == nil {
+				f.traceStep(trace.VerificationStep{Path: trace.VerifyPathPayload, Image: child, Detail: "verified on this platform image earlier in the request"})
+				return payload, nil
+			}
+		}
+		if attestors, ok := f.verifiedAttestors[key]; ok {
+			if n, verr := f.verifyAttestations(ctx, child, attestation, attestors, verifyMode{}); verr == nil && n > 0 {
+				f.traceStep(trace.VerificationStep{Path: trace.VerifyPathPayload, Image: child, Detail: "verified on this platform image now"})
+				return f.payload(ctx, child, attestation)
+			}
 		}
 	}
 	if f.platformImagePayload[key] {
