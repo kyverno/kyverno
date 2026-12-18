@@ -145,3 +145,24 @@ func TestExpressionCacheTrimmedLookup(t *testing.T) {
 	assert.Equal(t, padded.Expression, got.expression)
 	assert.NotSame(t, cache.GetOrCompile(plain), got)
 }
+
+func TestExpressionCachePaddedRegistrationDuringCompilation(t *testing.T) {
+	t.Parallel()
+	cache := NewExpressionCache()
+	condition := admissionregistrationv1.MatchCondition{Name: "cond", Expression: " true\n"}
+	stale := &compiledExpression{expression: condition.Expression, hash: cache.hashMatchCondition(condition)}
+
+	// Register between snapshot and publication under a different cache hash.
+	cache.AddExpression(admissionregistrationv1.MatchCondition{Name: "other", Expression: condition.Expression})
+	assert.Nil(t, cache.publish(stale))
+	assert.True(t, cache.GetOrCompile(condition).isStored)
+}
+
+func TestExpressionCachePaddedExpressionAfterEviction(t *testing.T) {
+	t.Parallel()
+	cache := NewExpressionCache()
+	condition := admissionregistrationv1.MatchCondition{Name: "cond", Expression: " true\n"}
+	assert.False(t, cache.GetOrCompile(condition).isStored)
+	cache.RemoveExpression(condition)
+	assert.True(t, cache.GetOrCompile(condition).isStored)
+}

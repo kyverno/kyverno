@@ -74,11 +74,12 @@ func (c *expressionCache) publish(compiled *compiledExpression) *compiledExpress
 	if existing, exists := c.cache[compiled.hash]; exists {
 		return existing
 	}
-	if c.preexistingExpressions[strings.TrimSpace(compiled.expression)] != compiled.isStored {
+	key := strings.TrimSpace(compiled.expression)
+	if c.preexistingExpressions[key] != compiled.isStored {
 		return nil
 	}
 	c.cache[compiled.hash] = compiled
-	c.preexistingExpressions[compiled.expression] = true
+	c.preexistingExpressions[key] = true
 	return compiled
 }
 
@@ -132,7 +133,7 @@ func (c *expressionCache) AddExpression(condition admissionregistrationv1.MatchC
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	c.preexistingExpressions[condition.Expression] = true
+	c.preexistingExpressions[strings.TrimSpace(condition.Expression)] = true
 
 	hash := c.hashMatchCondition(condition)
 	errors := compiler.CompileMatchConditionsWithKubernetesEnv([]admissionregistrationv1.MatchCondition{condition}, c.preexistingExpressions)
