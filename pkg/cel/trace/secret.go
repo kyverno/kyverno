@@ -316,15 +316,21 @@ func (r redaction) message(v VerdictTrace) string {
 	if v.Status == VerdictError && v.Message != "" && r.any {
 		return redacted
 	}
-	if r.verifyCalls && v.Diagnostics != "" && strings.HasSuffix(v.Message, v.Diagnostics) {
-		// keep the label that introduces the diagnostics, when they have one
-		label := ""
-		if strings.HasPrefix(v.Diagnostics, verificationDetailsLabel) {
-			label = verificationDetailsLabel
-		}
-		return strings.TrimSuffix(v.Message, v.Diagnostics) + label + redacted
+	if !r.verifyCalls || v.Diagnostics == "" {
+		return v.Message
 	}
-	return v.Message
+	// The diagnostics needn't end the message: extraction mode appends the pod
+	// template path after them.
+	i := strings.LastIndex(v.Message, v.Diagnostics)
+	if i < 0 {
+		return v.Message
+	}
+	// keep the label that introduces the diagnostics, when they have one
+	label := ""
+	if strings.HasPrefix(v.Diagnostics, verificationDetailsLabel) {
+		label = verificationDetailsLabel
+	}
+	return v.Message[:i] + label + redacted + v.Message[i+len(v.Diagnostics):]
 }
 
 // verificationDetailsLabel introduces the verification diagnostics an ImageValidatingPolicy

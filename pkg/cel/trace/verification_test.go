@@ -196,6 +196,24 @@ func Test_verdict_diagnostics_redacted_with_verifications(t *testing.T) {
 	}
 }
 
+// Extraction mode appends the pod template path after the diagnostics. They are
+// still hidden, and the path is kept.
+func Test_verdict_diagnostics_redacted_before_template_path(t *testing.T) {
+	t.Parallel()
+	diagnostics := `; verification details: image "img": image has no platform matching "secret-arch"`
+	d := verificationDecision()
+	d.AttestorExpressions = true
+	d.Verdict = VerdictTrace{Status: VerdictFail, Message: "arch check failed" + diagnostics + " (pod template at spec.template)", Diagnostics: diagnostics}
+	var out bytes.Buffer
+	Render(&out, d)
+	data, err := json.Marshal(d)
+	require.NoError(t, err)
+	for name, text := range map[string]string{"rendered": out.String(), "json": string(data)} {
+		assert.NotContains(t, text, "secret-arch", name)
+		assert.Contains(t, text, "arch check failed; verification details: (redacted) (pod template at spec.template)", name)
+	}
+}
+
 // The required check's error names images and platform digests, so it is hidden with the
 // verification calls. The message that says required failed is kept.
 func Test_required_error_redacted_with_verifications(t *testing.T) {
