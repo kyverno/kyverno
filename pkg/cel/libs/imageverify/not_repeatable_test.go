@@ -16,11 +16,11 @@ func Test_functions_are_not_repeatable(t *testing.T) {
 	env, err := cel.NewEnv(Lib(), cel.Variable("attestors", cel.ListType(cel.DynType)))
 	require.NoError(t, err)
 	tests := map[string]string{
-		`verifyImageSignatures("ghcr.io/example/app:v1", attestors) > 0`:                     "verifyImageSignatures",
-		`verifyAttestationSignatures("ghcr.io/example/app:v1", "slsa", attestors) > 0`:        "verifyAttestationSignatures",
-		`getImageData("ghcr.io/example/app:v1") != null`:                                      "getImageData",
-		`extractPayload("ghcr.io/example/app:v1", "slsa") != null`:                            "extractPayload",
-		`"ghcr.io/example/app:v1".startsWith("ghcr.io/") && size(attestors) > 0`:              "",
+		`verifyImageSignatures("ghcr.io/example/app:v1", attestors) > 0`:               "verifyImageSignatures",
+		`verifyAttestationSignatures("ghcr.io/example/app:v1", "slsa", attestors) > 0`: "verifyAttestationSignatures",
+		`getImageData("ghcr.io/example/app:v1") != null`:                               "getImageData",
+		`extractPayload("ghcr.io/example/app:v1", "slsa") != null`:                     "extractPayload",
+		`"ghcr.io/example/app:v1".startsWith("ghcr.io/") && size(attestors) > 0`:       "",
 	}
 	for expression, want := range tests {
 		ast, iss := env.Compile(expression)
