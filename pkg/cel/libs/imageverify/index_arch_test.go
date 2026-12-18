@@ -287,3 +287,36 @@ func Test_cache_hit_fetches_tag_only(t *testing.T) {
 	defer mu.Unlock()
 	assert.Zero(t, digestGets, "a cache hit doesn't fetch the digest-pinned image")
 }
+
+// A platform image stores verified payloads by type, not by attestation. So
+// extractPayload with an arch returns a platform image's payload only for an
+// attestation that verified on it, never a document another attestation of the
+// same type verified there.
+func Test_arch_payload_needs_this_attestation_on_the_platform_image(t *testing.T) {
+	t.Parallel()
+	it := newIndexTest(t, false)
+	pol := it.base.policy.(*v1beta1.ImageValidatingPolicy).DeepCopy()
+	pol.Spec.Attestations = []v1beta1.Attestation{
+		{Name: "sbom-internal", Referrer: &v1beta1.Referrer{Type: sbomType}},
+		{Name: "sbom-vendor", Referrer: &v1beta1.Referrer{Type: sbomType}},
+	}
+	it.base.policy = pol
+	it.base.attestationList = attestationMap(pol)
+
+	it.attach(t, it.indexDescriptor(t), `{"signed":true,"by":"internal","doc":"internal"}`)
+	it.attach(t, it.children[0], `{"signed":true,"by":"vendor","doc":"vendor-amd64"}`)
+
+	f := it.runtime(t, true)
+	verify := func(attestation, attestor, arch string) any {
+		return f.verify_image_attestations_string_string_stringarray_string(f.NativeToValue(it.image), f.NativeToValue(attestation), f.NativeToValue([]v1beta1.Attestor{notaryAttestor(attestor)}), f.NativeToValue(arch)).Value()
+	}
+	extract := func(attestation string) any {
+		return f.payload_string_string_string(f.NativeToValue(it.image), f.NativeToValue(attestation), f.NativeToValue("amd64")).Value()
+	}
+	require.Equal(t, int64(1), verify("sbom-internal", "internal", "amd64"), "internal verifies on the index")
+	require.Equal(t, int64(1), verify("sbom-vendor", "vendor", "amd64"), "vendor verifies on the amd64 image")
+
+	assert.Equal(t, map[string]any{"signed": true, "by": "vendor", "doc": "vendor-amd64"}, extract("sbom-vendor"))
+	assert.Equal(t, map[string]any{"signed": true, "by": "internal", "doc": "internal"}, extract("sbom-internal"),
+		"the internal attestation never verified on the amd64 image, so its payload comes from the index")
+}

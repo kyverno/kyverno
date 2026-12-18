@@ -80,6 +80,13 @@ type IvFuncs struct {
 	// never returned for a different platform.
 	platformImagePayload map[string]bool
 
+	// attestationVerified marks, per image and attestation, an attestation that
+	// verified on that image in this request. An image stores verified payloads
+	// by type, not by attestation, so extractPayload() with an arch reads a
+	// platform image's payload only for an attestation marked here. Otherwise it
+	// could return a document another attestation of the same type verified.
+	attestationVerified map[string]bool
+
 	// tracer records each verification call and the path it took for a decision
 	// trace. It is nil unless the policy was compiled for tracing.
 	tracer *verificationTracer
@@ -119,6 +126,7 @@ func NewRuntimeForPolicy(ctx context.Context, f *IvFuncs, imgCtx imagedataloader
 	newFuncs.pendingReferrerRestores = map[string][]gcrv1.Descriptor{}
 	newFuncs.verifiedAttestors = map[string][]v1beta1.Attestor{}
 	newFuncs.platformImagePayload = map[string]bool{}
+	newFuncs.attestationVerified = map[string]bool{}
 	newFuncs.diagnostics = &verificationDiagnostics{}
 	newFuncs.tracer = nil
 	// Clone before use so we don't mutate the original ivfuncs by adding to it keychains
@@ -472,6 +480,7 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 				if mode.record {
 					f.record(image, cacheKey, true)
 				}
+				f.markAttestationVerified(key)
 				return len(attestors), nil
 			}
 		}
@@ -576,6 +585,9 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 	}
 	if mode.record && len(attestors) > 0 {
 		f.record(image, resolvedRef(image, img), count == len(attestors))
+	}
+	if count > 0 {
+		f.markAttestationVerified(key)
 	}
 	return count, nil
 }
@@ -818,6 +830,13 @@ func (f *IvFuncs) rememberAttestors(key string, attestors []v1beta1.Attestor) {
 		f.verifiedAttestors = map[string][]v1beta1.Attestor{}
 	}
 	f.verifiedAttestors[key] = attestors
+}
+
+func (f *IvFuncs) markAttestationVerified(key string) {
+	if f.attestationVerified == nil {
+		f.attestationVerified = map[string]bool{}
+	}
+	f.attestationVerified[key] = true
 }
 
 func (f *IvFuncs) markPlatformImagePayload(key string) {

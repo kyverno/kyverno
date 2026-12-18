@@ -286,10 +286,16 @@ func (f *IvFuncs) payloadForArch(ctx context.Context, image, attestation, arch s
 		return nil, fmt.Errorf("%q matches %d platform images of image %s, which can carry different payloads: pass an arch that matches one platform, such as linux/arm/v7", arch, len(refs), image)
 	}
 	child := refs[0]
-	payload, err := f.payload(ctx, child, attestation)
-	if err == nil {
-		f.traceStep(trace.VerificationStep{Path: trace.VerifyPathPayload, Image: child, Detail: "verified on this platform image earlier in the request"})
-		return payload, nil
+	// The platform image stores payloads by type, so its payload is read only
+	// when this attestation verified on it. Otherwise it may be the document of
+	// another attestation of the same type.
+	err = fmt.Errorf("attestation %s was not verified on platform image %s", attestation, child)
+	if f.attestationVerified[pendingKey(child, attestation)] {
+		var payload any
+		if payload, err = f.payload(ctx, child, attestation); err == nil {
+			f.traceStep(trace.VerificationStep{Path: trace.VerifyPathPayload, Image: child, Detail: "verified on this platform image earlier in the request"})
+			return payload, nil
+		}
 	}
 	if attestors, ok := f.verifiedAttestors[key]; ok {
 		if n, verr := f.verifyAttestations(ctx, child, attestation, attestors, verifyMode{}); verr == nil && n > 0 {
