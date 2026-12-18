@@ -225,3 +225,109 @@ func TestParse(t *testing.T) {
 		})
 	}
 }
+
+func TestSkipN(t *testing.T) {
+	tests := []struct {
+		name string
+		p    Pointer
+		n    int
+		want Pointer
+	}{
+		{
+			name: "zero",
+			p:    []string{"a", "b", "c"},
+			n:    0,
+			want: []string{"a", "b", "c"},
+		},
+		{
+			name: "one",
+			p:    []string{"a", "b", "c"},
+			n:    1,
+			want: []string{"b", "c"},
+		},
+		{
+			name: "two",
+			p:    []string{"a", "b", "c"},
+			n:    2,
+			want: []string{"c"},
+		},
+		{
+			name: "three or more",
+			p:    []string{"a", "b", "c"},
+			n:    3,
+			want: []string{},
+		},
+		{
+			name: "four",
+			p:    []string{"a", "b", "c"},
+			n:    4,
+			want: []string{},
+		},
+		{
+			name: "negative one",
+			p:    []string{"a", "b", "c"},
+			n:    -1,
+			want: []string{"a", "b", "c"},
+		},
+		{
+			name: "negative five",
+			p:    []string{"a", "b", "c"},
+			n:    -5,
+			want: []string{"a", "b", "c"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.p.SkipN(tt.n); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("SkipN() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSkipPast(t *testing.T) {
+	tests := []struct {
+		name string
+		p    Pointer
+		s    string
+		want Pointer
+	}{
+		{
+			name: "first",
+			p:    []string{"a", "b", "c"},
+			s:    "a",
+			want: []string{"b", "c"},
+		},
+		{
+			name: "middle",
+			p:    []string{"a", "b", "c"},
+			s:    "b",
+			want: []string{"c"},
+		},
+		{
+			name: "last",
+			p:    []string{"a", "b", "c"},
+			s:    "c",
+			want: []string{},
+		},
+		{
+			name: "missing",
+			p:    []string{"a", "b", "c"},
+			s:    "zzz",
+			want: []string{"a", "b", "c"},
+		},
+		{
+			name: "empty string",
+			p:    []string{"a", "b", "c"},
+			s:    "",
+			want: []string{"a", "b", "c"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.p.SkipPast(tt.s); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("SkipPast() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
