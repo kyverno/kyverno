@@ -9,6 +9,8 @@ import (
 	"time"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	policiesv1beta1informers "github.com/kyverno/kyverno/pkg/client/informers/externalversions/policies.kyverno.io/v1beta1"
+	policiesv1beta1listers "github.com/kyverno/kyverno/pkg/client/listers/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/controllers/deleting"
 	"github.com/kyverno/kyverno/pkg/event"
 	"github.com/kyverno/kyverno/test/integration/framework"
@@ -20,10 +22,11 @@ import (
 )
 
 var (
-	testEnv    *framework.TestEnv
-	deps       *framework.DpolDeps
-	cancelDeps context.CancelFunc
-	cancelCtrl context.CancelFunc
+	testEnv     *framework.TestEnv
+	deps        *framework.DpolDeps
+	polexLister policiesv1beta1listers.PolicyExceptionLister
+	cancelDeps  context.CancelFunc
+	cancelCtrl  context.CancelFunc
 )
 
 func TestMain(m *testing.M) {
@@ -42,7 +45,10 @@ func TestMain(m *testing.M) {
 
 	depsCtx, dCancel := context.WithCancel(context.Background())
 	cancelDeps = dCancel
-	deps = framework.NewDpolDeps(
+	// Exceptions are enabled the way --enablePolicyException does in the cleanup controller,
+	// so the suite also covers PolicyExceptions that keep resources from being deleted.
+	var polexInformer policiesv1beta1informers.PolicyExceptionInformer
+	deps, polexInformer = framework.NewDpolDepsWithExceptions(
 		depsCtx,
 		testEnv.DClient,
 		testEnv.KyvernoClient,
@@ -50,6 +56,7 @@ func TestMain(m *testing.M) {
 		testEnv.Mgr.GetRESTMapper(),
 		testEnv.ContextProvider,
 	)
+	polexLister = polexInformer.Lister()
 
 	ctrlCtx, cCancel := context.WithCancel(context.Background())
 	cancelCtrl = cCancel
