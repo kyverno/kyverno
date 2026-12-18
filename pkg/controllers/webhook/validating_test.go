@@ -808,8 +808,8 @@ func TestBuildWebhookRules_ImageValidatingPolicy(t *testing.T) {
 // half of https://github.com/kyverno/kyverno/issues/16275 ("unsigned ephemeral containers can
 // execute despite ImageValidatingPolicy").
 //
-// Unlike the legacy JSON policy engine (see computeRules in utils_webhook.go, which always adds
-// "pods/ephemeralcontainers" whenever a rule matches "pods"), CEL-based ImageValidatingPolicy
+// Unlike the removed legacy JSON policy engine (which always added "pods/ephemeralcontainers"
+// whenever a rule matched "pods"), CEL-based ImageValidatingPolicy
 // webhook rules are built verbatim from the policy's own matchConstraints.ResourceRules
 // (see buildWebhookRules). There is currently no implicit expansion for the ephemeral containers
 // subresource, so a policy that only lists "pods" will never be invoked for
