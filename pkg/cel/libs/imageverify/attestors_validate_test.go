@@ -35,6 +35,10 @@ func Test_validateInlineAttestors(t *testing.T) {
 		{"subject expression", v1beta1.Attestor{Cosign: &v1beta1.Cosign{Keyless: &v1beta1.Keyless{Identities: []v1beta1.Identity{{Issuer: "i", SubjectExpression: "x"}}}}}, "not supported in inline attestors"},
 		{"empty certificate", v1beta1.Attestor{Cosign: &v1beta1.Cosign{Certificate: &v1beta1.Certificate{}}}, "cosign.certificate.cert.value must be set"},
 		{"empty notary", v1beta1.Attestor{Notary: &v1beta1.Notary{}}, "notary.certs.value must be set"},
+		{"notary tsaCerts value", v1beta1.Attestor{Notary: &v1beta1.Notary{Certs: &v1beta1.StringOrExpression{Value: "pem"}, TSACerts: &v1beta1.StringOrExpression{Value: "pem"}}}, ""},
+		{"notary tsaCerts expression", v1beta1.Attestor{Notary: &v1beta1.Notary{Certs: &v1beta1.StringOrExpression{Value: "pem"}, TSACerts: &v1beta1.StringOrExpression{Expression: "x"}}}, "notary.tsaCerts.expression is not supported"},
+		{"certChain expression", v1beta1.Attestor{Cosign: &v1beta1.Cosign{Certificate: &v1beta1.Certificate{Certificate: &v1beta1.StringOrExpression{Value: "pem"}, CertificateChain: &v1beta1.StringOrExpression{Expression: "x"}}}}, "cosign.certificate.certChain.expression is not supported"},
+		{"trustedRoot expression", v1beta1.Attestor{Cosign: &v1beta1.Cosign{Key: &v1beta1.Key{Data: "pem"}, TrustedRoot: &v1beta1.StringOrExpression{Expression: "x"}}}, "cosign.trustedRoot.expression is not supported"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

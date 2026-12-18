@@ -31,6 +31,9 @@ func validateInlineAttestor(attestor v1beta1.Attestor) error {
 	case attestor.Cosign != nil:
 		return validateInlineCosign(attestor.Cosign)
 	case attestor.Notary != nil:
+		if err := rejectExpression("notary.tsaCerts", attestor.Notary.TSACerts); err != nil {
+			return err
+		}
 		return requireValue("notary.certs", attestor.Notary.Certs)
 	default:
 		return errors.New("set cosign or notary")
@@ -46,6 +49,9 @@ func validateInlineCosign(cosign *v1beta1.Cosign) error {
 	}
 	if set != 1 {
 		return errors.New("cosign must set exactly one of key, keyless, or certificate")
+	}
+	if err := rejectExpression("cosign.trustedRoot", cosign.TrustedRoot); err != nil {
+		return err
 	}
 	switch {
 	case cosign.Key != nil:
@@ -71,14 +77,26 @@ func validateInlineCosign(cosign *v1beta1.Cosign) error {
 			}
 		}
 	case cosign.Certificate != nil:
+		if err := rejectExpression("cosign.certificate.certChain", cosign.Certificate.CertificateChain); err != nil {
+			return err
+		}
 		return requireValue("cosign.certificate.cert", cosign.Certificate.Certificate)
 	}
 	return nil
 }
 
-func requireValue(field string, value *v1beta1.StringOrExpression) error {
+// rejectExpression rejects an expression in an optional field.
+func rejectExpression(field string, value *v1beta1.StringOrExpression) error {
 	if value != nil && value.Expression != "" {
 		return fmt.Errorf("%s.expression is not supported in inline attestors: compute the value in CEL", field)
+	}
+	return nil
+}
+
+// requireValue rejects an expression in a required field, or a missing value.
+func requireValue(field string, value *v1beta1.StringOrExpression) error {
+	if err := rejectExpression(field, value); err != nil {
+		return err
 	}
 	if value == nil || strings.TrimSpace(value.Value) == "" {
 		return fmt.Errorf("%s.value must be set", field)

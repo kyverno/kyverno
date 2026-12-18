@@ -217,7 +217,7 @@ spec:
         [JSONPatch{
           op: "replace",
           path: "/spec/predictor/model/storageUri",
-          value: variables.scheme + image.getMetadata(variables.ref).resolvedImage
+          value: variables.scheme + image.GetMetadata(variables.ref).resolvedImage
         }]
 ```
 
