@@ -61,7 +61,31 @@ func (c fakeCluster) OpenAPIClient(version string) (openapi.Client, error) {
 	), nil
 }
 
+// normalizeCRDs converts unstructured CustomResourceDefinitions into their typed
+// representation. A CRD can arrive both as an unstructured manifest (for example
+// from resources) and as a typed object (from cluster resources). Converting first
+// means deduplication keeps the first copy in typed form, so the CRD-specific
+// registration below still sees it and registers its declared GVR.
+func normalizeCRDs(objects []runtime.Object) []runtime.Object {
+	normalized := make([]runtime.Object, 0, len(objects))
+	for _, o := range objects {
+		u, ok := o.(*unstructured.Unstructured)
+		if !ok || u.GetAPIVersion() != apiextensionsv1.SchemeGroupVersion.String() || u.GetKind() != "CustomResourceDefinition" {
+			normalized = append(normalized, o)
+			continue
+		}
+		crd := &apiextensionsv1.CustomResourceDefinition{}
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, crd); err != nil {
+			normalized = append(normalized, o)
+			continue
+		}
+		normalized = append(normalized, crd)
+	}
+	return normalized
+}
+
 func (c fakeCluster) DClient(objects []runtime.Object) (dclient.Interface, error) {
+	objects = dclient.RemoveDuplicateObjects(normalizeCRDs(objects))
 	s := runtime.NewScheme()
 	gvr := make(map[schema.GroupVersionResource]string)
 	list := []schema.GroupVersionResource{}

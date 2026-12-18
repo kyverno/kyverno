@@ -36,6 +36,7 @@ func NewFakeClient(scheme *runtime.Scheme, gvrToListKind map[schema.GroupVersion
 	if err != nil {
 		panic(err)
 	}
+	objects = RemoveDuplicateObjects(objects)
 	for _, obj := range objects {
 		gvk := obj.GetObjectKind().GroupVersionKind()
 		if !unstructuredScheme.Recognizes(gvk) {
@@ -198,6 +199,51 @@ func (c *fakeDiscoveryClient) RESTMapper() meta.RESTMapper {
 
 func (c *fakeDiscoveryClient) OnChanged(callback func()) {
 	// No-op for fake client
+}
+
+type objectKey struct {
+	gvk       schema.GroupVersionKind
+	namespace string
+	name      string
+}
+
+// RemoveDuplicateObjects drops repeated objects, keeping the first occurrence.
+// The fake dynamic and typed trackers panic when the same object (same group, version,
+// kind, namespace and name) is created twice, which happens whenever callers load one
+// resource from more than one input, for example the same manifest passed twice or an
+// object listed as both a resource and a target resource.
+func RemoveDuplicateObjects(objs []runtime.Object) []runtime.Object {
+	unique := make([]runtime.Object, 0, len(objs))
+	seen := make(map[objectKey]struct{}, len(objs))
+	for _, obj := range objs {
+		key, ok := objectKeyFor(obj)
+		if !ok {
+			unique = append(unique, obj)
+			continue
+		}
+		if _, found := seen[key]; found {
+			continue
+		}
+		seen[key] = struct{}{}
+		unique = append(unique, obj)
+	}
+	return unique
+}
+
+func objectKeyFor(obj runtime.Object) (objectKey, bool) {
+	u, ok := obj.(*unstructured.Unstructured)
+	if !ok {
+		converted, err := kubeutils.ObjToUnstructured(obj)
+		if err != nil {
+			return objectKey{}, false
+		}
+		u = converted
+	}
+	return objectKey{
+		gvk:       u.GroupVersionKind(),
+		namespace: u.GetNamespace(),
+		name:      u.GetName(),
+	}, true
 }
 
 func convertObjectsToUnstructured(objs []runtime.Object) ([]runtime.Object, error) {
