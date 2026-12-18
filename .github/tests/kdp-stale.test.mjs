@@ -72,6 +72,7 @@ async function run({ issues = [], timeline = {}, folders = [], pulls = [], dryRu
   try {
     await runScript(source, { github, core, context });
   } catch (e) {
+    if (!failComment) throw e;
     error = e;
   } finally {
     Date.now = realNow;
@@ -127,7 +128,7 @@ test('kdp-required added again after a leftover kdp-stale clears kdp-stale', asy
 
 test('a failed warning comment leaves the issue unlabelled for a retry', async () => {
   const r = await run({ issues: [issue(1)], timeline: { 1: [labeled('kdp-required', 61)] }, failComment: true });
-  assert.ok(r.error);
+  assert.equal(r.error?.status, 502);
   assert.deepEqual(r.writes, []);
 });
 
