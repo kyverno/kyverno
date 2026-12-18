@@ -1,0 +1,63 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: deny-pass-with-audit-fail
+spec:
+  description: >
+    A Deny policy that passes must not mark an admitted request as blocked when
+    it shares a webhook call with a failing Audit policy: the admission report is
+    created and no event says Resource Blocked. A Deny policy that fails still
+    blocks the request and its event says Resource Blocked. Background scanning
+    is disabled on both policies, so any report comes from admission.
+  concurrent: false
+  steps:
+  - name: create policies
+    use:
+      template: ../../../_step-templates/create-policy.yaml
+      with:
+        bindings:
+        - name: file
+          value: policy.yaml
+  - name: wait-validating-policies-ready
+    try:
+    - assert:
+        file: policy-ready.yaml
+  - name: wait for the deny policy to deny configmaps
+    use:
+      template: ../../../_step-templates/wait-admission-denied.yaml
+      with:
+        bindings:
+        - name: file
+          value: denied-configmap.yaml
+        - name: message
+          value: 'Policy blocked-state-deny-team failed: ConfigMap must have a team label'
+  - name: create admitted configmap
+    try:
+    - create:
+        file: admitted-configmap.yaml
+  - name: check admission report for the admitted configmap
+    try:
+    - assert:
+        file: admitted-report-assert.yaml
+  - name: check events for the admitted configmap
+    try:
+    - assert:
+        file: admitted-event-assert.yaml
+    - error:
+        file: admitted-event-error.yaml
+  - name: create denied configmap
+    try:
+    - create:
+        file: denied-configmap.yaml
+        expect:
+        - check:
+            ($error != null): true
+            (contains($error, 'Policy blocked-state-deny-team failed')): true
+            (contains($error, 'ConfigMap must have a team label')): true
+  - name: check events for the denied configmap
+    try:
+    - assert:
+        file: denied-event-assert.yaml
+    - error:
+        file: denied-report-error.yaml

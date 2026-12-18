@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Event
+metadata:
+  namespace: default
+involvedObject:
+  kind: ValidatingPolicy
+  name: blocked-state-audit-env
+action: Resource Blocked
+---
+apiVersion: v1
+kind: Event
+metadata:
+  namespace: default
+involvedObject:
+  kind: ValidatingPolicy
+  name: blocked-state-deny-team
+action: Resource Blocked

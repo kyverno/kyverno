@@ -118,12 +118,13 @@ func (h *handler) validate(ctx context.Context, logger logr.Logger, admissionReq
 	}
 	logDecisionTraces(logger, response)
 	response = withoutTraceOnlyPolicies(response)
+	admissionResponse := h.validationResponse(request, response)
 	var group wait.Group
 	defer group.Wait()
 	group.Start(func() {
-		h.audit(ctx, logger, admissionRequest, request, response)
+		h.audit(ctx, logger, admissionRequest, request, response, !admissionResponse.Allowed)
 	})
-	return h.validationResponse(request, response)
+	return admissionResponse
 }
 
 // logDecisionTraces writes the decision trace of every policy that has one to the log. A policy
@@ -246,15 +247,7 @@ func (h *handler) validationResponse(request celengine.EngineRequest, response e
 	return admissionutils.Response(request.AdmissionRequest().UID, multierr.Combine(errs...), warnings...)
 }
 
-func (h *handler) audit(ctx context.Context, logger logr.Logger, admissionRequest handlers.AdmissionRequest, request celengine.EngineRequest, response eval.ImageVerifyEngineResponse) {
-	blocked := false
-	for _, p := range response.Policies {
-		if p.Actions.Has(admissionregistrationv1.Deny) {
-			blocked = true
-			break
-		}
-	}
-
+func (h *handler) audit(ctx context.Context, logger logr.Logger, admissionRequest handlers.AdmissionRequest, request celengine.EngineRequest, response eval.ImageVerifyEngineResponse, blocked bool) {
 	allEngineResponses := make([]engineapi.EngineResponse, 0, len(response.Policies))
 	reportableEngineResponses := make([]engineapi.EngineResponse, 0, len(response.Policies))
 	for _, r := range response.Policies {
