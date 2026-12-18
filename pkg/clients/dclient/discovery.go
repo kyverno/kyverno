@@ -406,7 +406,7 @@ func (c *serverResources) findResources(group, version, kind, subresource string
 		for _, list := range serverGroupsAndResources {
 			for _, resource := range list.APIResources {
 				for parent := range resources {
-					if wildcard.Match(parent.Resource+"/"+subresource, resource.Name) {
+					if parent.GroupVersion.String() == list.GroupVersion && wildcard.Match(parent.Resource+"/"+subresource, resource.Name) {
 						parts := strings.Split(resource.Name, "/")
 						subresources[parent.WithSubResource(parts[1])] = resource
 						break

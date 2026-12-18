@@ -53,7 +53,7 @@ kyverno apply [flags]
       --concurrent int                     Number of concurrent workers for resource loading (default 1)
       --context string                     The name of the kubeconfig context to use
       --context-file string                File containing context data for CEL policies
-      --continue-on-error                  Continue processing despite resource loading errors (default true)
+      --continue-on-error                  Continue after individual resource loading errors or partial wildcard discovery failures; cancellation, timeouts, and explicit discovery failures remain fatal (default true)
       --continue-on-fail                   If set to true, will continue to apply policies on the next resource upon failure to apply to the current resource instead of exiting out
       --crd-paths strings                  List of paths to CRD files to be used for apply command
       --detailed-results                   If set to true, display detailed results

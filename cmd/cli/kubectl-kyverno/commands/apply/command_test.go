@@ -14,9 +14,12 @@ import (
 
 	fatihcolor "github.com/fatih/color"
 	"github.com/go-logr/logr"
+	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/output/color"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/processor"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/report"
+	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/store"
+	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/utils/common"
 	"github.com/kyverno/kyverno/pkg/cel/trace"
 	pkgdeprecations "github.com/kyverno/kyverno/pkg/deprecations"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
@@ -24,6 +27,9 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/yaml"
 )
@@ -2919,6 +2925,280 @@ spec:
 	})
 }
 
+// TestImagePolicySubresourceRequest evaluates the real image policy path without registry calls.
+// The extractors override Deployment templates because the Scale response has no pod template.
+func TestImagePolicySubresourceRequest(t *testing.T) {
+	const policy = `apiVersion: policies.kyverno.io/v1beta1
+kind: ImageValidatingPolicy
+metadata:
+  name: check-request
+spec:
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [apps]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [deployments, deployments/scale]
+  matchImageReferences:
+  - glob: "registry.example.com/*"
+  validationConfigurations:
+    verifyDigest: false
+    required: false
+  images:
+  - name: containers
+    expression: "[]"
+  - name: initContainers
+    expression: "[]"
+  - name: ephemeralContainers
+    expression: "[]"
+  - name: imageVolumes
+    expression: "[]"
+  attestors:
+  - name: unused
+    cosign:
+      key:
+        data: unused
+  validations:
+  - expression: >-
+      request.resource.group == 'apps' &&
+      request.resource.version == 'v1' &&
+      request.resource.resource == 'deployments' &&
+      ((request.subResource == 'scale' &&
+        request.kind.group == 'autoscaling' && request.kind.kind == 'Scale') ||
+       (!has(request.subResource) &&
+        request.kind.group == 'apps' && request.kind.kind == 'Deployment'))
+`
+	var ivp policiesv1beta1.ImageValidatingPolicy
+	require.NoError(t, yaml.Unmarshal([]byte(policy), &ivp))
+	parentGV := schema.GroupVersion{Group: "apps", Version: "v1"}
+	for _, tc := range []struct {
+		name        string
+		subresource string
+		gvk         schema.GroupVersionKind
+		passes      int
+	}{
+		{name: "scale", subresource: "scale", gvk: schema.GroupVersionKind{Group: "autoscaling", Version: "v1", Kind: "Scale"}, passes: 1},
+		{name: "ordinary resource", gvk: parentGV.WithKind("Deployment"), passes: 1},
+		{name: "nonmatching endpoint", subresource: "status", gvk: schema.GroupVersionKind{Group: "autoscaling", Version: "v1", Kind: "Scale"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resource := &unstructured.Unstructured{}
+			resource.SetGroupVersionKind(tc.gvk)
+			resource.SetName("sample")
+			resource.SetNamespace("default")
+			config := ApplyCommandConfig{}
+			if tc.subresource != "" {
+				config.resourceRequestInfo = map[*unstructured.Unstructured]common.ResourceRequestInfo{
+					resource: {ParentKind: parentGV.WithKind("Deployment"), ParentResource: parentGV.WithResource("deployments"), Subresource: tc.subresource},
+				}
+			}
+			counts := &processor.ResultCounts{}
+			responses, err := config.applyImageValidatingPolicies(io.Discard, []policiesv1beta1.ImageValidatingPolicyLike{&ivp}, nil, []*unstructured.Unstructured{resource}, nil, func(string) *corev1.Namespace { return nil }, nil, counts, nil, "")
+			require.NoError(t, err)
+			assert.Len(t, responses, tc.passes)
+			assert.Equal(t, tc.passes, counts.Pass)
+			assert.Zero(t, counts.Fail)
+			for _, response := range responses {
+				for _, rule := range response.PolicyResponse.Rules {
+					assert.Equal(t, engineapi.RuleStatusPass, rule.Status(), rule.Message())
+				}
+			}
+			assert.Zero(t, counts.Error)
+		})
+	}
+}
+
+// TestOfflineNativeScaleUpdate uses the values-file mapping to keep Deployment as
+// the parent resource while evaluating an autoscaling Scale request.
+func TestOfflineNativeScaleUpdate(t *testing.T) {
+	const fixtures = "../../../../../test/cli/cluster-resource-collision/"
+	const values = `apiVersion: cli.kyverno.io/v1alpha1
+kind: Values
+globalValues:
+  request.operation: UPDATE
+subresources:
+- parentResource: {group: apps, version: v1, kind: Deployment, name: deployments, namespaced: true}
+  subresource: {group: autoscaling, version: v1, kind: Scale, name: deployments/scale, namespaced: true}
+`
+	const scale = `apiVersion: autoscaling/v1
+kind: Scale
+metadata: {name: example, namespace: default}
+spec: {replicas: 1}
+`
+	dir := t.TempDir()
+	valuesPath := filepath.Join(dir, "values.yaml")
+	resourcePath := filepath.Join(dir, "scale.yaml")
+	require.NoError(t, os.WriteFile(valuesPath, []byte(values), 0o600))
+	require.NoError(t, os.WriteFile(resourcePath, []byte(scale), 0o600))
+	for _, tc := range []struct {
+		name       string
+		pass, fail int
+		output     string
+	}{
+		{name: "validating", fail: 1, output: "scale replicas must increase"},
+		{name: "mutating", pass: 1, output: "replicas: 2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := os.ReadFile(fixtures + "native-" + tc.name + "-scale-policy.yaml")
+			require.NoError(t, err)
+			policy := strings.NewReplacer("alpha.example.com", "apps", "widgets", "deployments").Replace(string(raw))
+			policyPath := filepath.Join(dir, tc.name+".yaml")
+			require.NoError(t, os.WriteFile(policyPath, []byte(policy), 0o600))
+			config := ApplyCommandConfig{PolicyPaths: []string{policyPath}, ResourcePaths: []string{resourcePath}, ValuesFile: valuesPath}
+			var out bytes.Buffer
+			counts, _, _, responses, err := config.applyCommandHelper(t.Context(), &out)
+			require.NoError(t, err)
+			assert.Equal(t, tc.pass, counts.Pass, out.String())
+			assert.Equal(t, tc.fail, counts.Fail, out.String())
+			assert.Zero(t, counts.Error)
+			if tc.fail > 0 {
+				require.Len(t, responses, 1)
+				require.Len(t, responses[0].PolicyResponse.Rules, 1)
+				assert.Contains(t, responses[0].PolicyResponse.Rules[0].Message(), tc.output)
+			} else {
+				assert.Contains(t, out.String(), tc.output)
+			}
+		})
+	}
+}
+
+func TestSimulatedUpdatePreservesPreMutationOldObject(t *testing.T) {
+	const values = `apiVersion: cli.kyverno.io/v1alpha1
+kind: Values
+globalValues:
+  request.operation: UPDATE
+`
+	t.Run("MAP followed by VAP sees pre-mutation oldObject", func(t *testing.T) {
+		const policies = `apiVersion: admissionregistration.k8s.io/v1alpha1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: bump-replicas
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["apps"]
+      apiVersions: ["v1"]
+      operations: ["UPDATE"]
+      resources: ["deployments"]
+  mutations:
+  - patchType: JSONPatch
+    jsonPatch:
+      expression: '[JSONPatch{op: "replace", path: "/spec/replicas", value: 2}]'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: disallow-replica-change
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["apps"]
+      apiVersions: ["v1"]
+      operations: ["UPDATE"]
+      resources: ["deployments"]
+  validations:
+  - expression: object.spec.replicas == oldObject.spec.replicas
+    message: replicas cannot change on update
+`
+		const resource = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: default
+spec:
+  replicas: 1
+`
+		dir := t.TempDir()
+		policyPath := filepath.Join(dir, "policies.yaml")
+		resourcePath := filepath.Join(dir, "deploy.yaml")
+		valuesPath := filepath.Join(dir, "values.yaml")
+		require.NoError(t, os.WriteFile(policyPath, []byte(policies), 0o600))
+		require.NoError(t, os.WriteFile(resourcePath, []byte(resource), 0o600))
+		require.NoError(t, os.WriteFile(valuesPath, []byte(values), 0o600))
+
+		config := ApplyCommandConfig{
+			PolicyPaths:   []string{policyPath},
+			ResourcePaths: []string{resourcePath},
+			ValuesFile:    valuesPath,
+		}
+		var out bytes.Buffer
+		counts, _, _, responses, err := config.applyCommandHelper(t.Context(), &out)
+		require.NoError(t, err)
+		assert.Equal(t, 1, counts.Pass, out.String())
+		assert.Equal(t, 1, counts.Fail, out.String())
+		require.Len(t, responses, 2)
+		require.Len(t, responses[1].PolicyResponse.Rules, 1)
+		assert.Contains(t, responses[1].PolicyResponse.Rules[0].Message(), "replicas cannot change on update")
+	})
+
+	t.Run("MutatingPolicy followed by ValidatingPolicy sees pre-mutation oldObject", func(t *testing.T) {
+		const policies = `apiVersion: policies.kyverno.io/v1beta1
+kind: MutatingPolicy
+metadata:
+  name: promote-env-label
+spec:
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["UPDATE"]
+      resources: ["configmaps"]
+  mutations:
+  - patchType: JSONPatch
+    jsonPatch:
+      expression: '[JSONPatch{op: "replace", path: "/metadata/labels/env", value: "prod"}]'
+---
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: disallow-env-change
+spec:
+  validationActions: [Deny]
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["UPDATE"]
+      resources: ["configmaps"]
+  validations:
+  - expression: object.metadata.labels['env'] == oldObject.metadata.labels['env']
+    message: env label cannot change on update
+`
+		const resource = `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-cfg
+  namespace: default
+  labels:
+    env: dev
+`
+		dir := t.TempDir()
+		policyPath := filepath.Join(dir, "policies.yaml")
+		resourcePath := filepath.Join(dir, "cm.yaml")
+		valuesPath := filepath.Join(dir, "values.yaml")
+		require.NoError(t, os.WriteFile(policyPath, []byte(policies), 0o600))
+		require.NoError(t, os.WriteFile(resourcePath, []byte(resource), 0o600))
+		require.NoError(t, os.WriteFile(valuesPath, []byte(values), 0o600))
+
+		config := ApplyCommandConfig{
+			PolicyPaths:   []string{policyPath},
+			ResourcePaths: []string{resourcePath},
+			ValuesFile:    valuesPath,
+		}
+		var out bytes.Buffer
+		counts, _, _, responses, err := config.applyCommandHelper(t.Context(), &out)
+		require.NoError(t, err)
+		assert.Equal(t, 1, counts.Pass, out.String())
+		assert.Equal(t, 1, counts.Fail, out.String())
+		require.Len(t, responses, 2)
+		require.Len(t, responses[1].PolicyResponse.Rules, 1)
+		assert.Contains(t, responses[1].PolicyResponse.Rules[0].Message(), "env label cannot change on update")
+	})
+}
+
 func TestApply_ResourceList_EmptyNamespaceAndLabelSelector(t *testing.T) {
 	dir := t.TempDir()
 	resourceFile := filepath.Join(dir, "pod.yaml")
@@ -3020,4 +3300,181 @@ spec:
 			require.Equal(t, tc.wantError, rc.Error)
 		})
 	}
+}
+
+func TestGenerateExceptionsUsesOnlyMappedEndpoints(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		group        string
+		kind         string
+		resource     string
+		wantEndpoint bool
+	}{
+		{name: "guessed custom plural", group: "fallback-test.example.com", kind: "Widget", resource: "widgets"},
+		{name: "known Kubernetes resource", kind: "ConfigMap", resource: "configmaps", wantEndpoint: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gv := schema.GroupVersion{Group: tc.group, Version: "v1"}
+			resource := &unstructured.Unstructured{}
+			resource.SetGroupVersionKind(gv.WithKind(tc.kind))
+			resource.SetName("sample")
+			resource.SetNamespace("default")
+			require.NoError(t, unstructured.SetNestedField(resource.Object, "false", "metadata", "labels", "allowed"))
+			policy := &policiesv1beta1.ValidatingPolicy{}
+			require.NoError(t, yaml.Unmarshal(fmt.Appendf(nil, `apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: check-endpoint
+spec:
+  validationActions: [Deny]
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [%q]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [%q]
+  validations:
+  - expression: object.metadata.labels.allowed == 'true'
+`, tc.group, tc.resource), policy))
+			p := processor.PolicyProcessor{
+				Store:              &store.Store{},
+				Resource:           *resource,
+				ValidatingPolicies: []policiesv1beta1.ValidatingPolicyLike{policy},
+				Rc:                 &processor.ResultCounts{},
+				Out:                io.Discard,
+			}
+			responses, err := p.ApplyPoliciesOnResource()
+			require.NoError(t, err)
+			require.NotEmpty(t, responses)
+			var out bytes.Buffer
+			printExceptions(&out, responses, false, "yaml", 0)
+			require.Contains(t, out.String(), "object.metadata.name")
+			if tc.wantEndpoint {
+				assert.Contains(t, out.String(), "request.resource.resource")
+			} else {
+				assert.NotContains(t, out.String(), "request.resource")
+			}
+		})
+	}
+}
+
+func TestSimulatedDeleteWithNonmatchingMutatingPolicyAndDenyingVAP(t *testing.T) {
+	const policies = `apiVersion: policies.kyverno.io/v1beta1
+kind: MutatingPolicy
+metadata:
+  name: unrelated-create-mutation
+spec:
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE"]
+      resources: ["configmaps"]
+  mutations:
+  - patchType: JSONPatch
+    jsonPatch:
+      expression: '[JSONPatch{op: "add", path: "/metadata/labels/touched", value: "true"}]'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: deny-protected-cm-delete
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["DELETE"]
+      resources: ["configmaps"]
+      resourceNames: ["protected-cm"]
+  validations:
+  - expression: "false"
+    message: "protected-cm cannot be deleted"
+`
+	const resource = `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: protected-cm
+  namespace: default
+`
+	const values = `apiVersion: cli.kyverno.io/v1alpha1
+kind: Values
+globalValues:
+  request.operation: DELETE
+`
+	dir := t.TempDir()
+	policyPath := filepath.Join(dir, "policies.yaml")
+	resourcePath := filepath.Join(dir, "cm.yaml")
+	valuesPath := filepath.Join(dir, "values.yaml")
+	require.NoError(t, os.WriteFile(policyPath, []byte(policies), 0o600))
+	require.NoError(t, os.WriteFile(resourcePath, []byte(resource), 0o600))
+	require.NoError(t, os.WriteFile(valuesPath, []byte(values), 0o600))
+
+	config := ApplyCommandConfig{
+		PolicyPaths:   []string{policyPath},
+		ResourcePaths: []string{resourcePath},
+		ValuesFile:    valuesPath,
+	}
+	var out bytes.Buffer
+	counts, _, _, responses, err := config.applyCommandHelper(t.Context(), &out)
+	require.NoError(t, err)
+	assert.Zero(t, counts.Pass, out.String())
+	assert.Equal(t, 1, counts.Fail, out.String())
+	assert.Zero(t, counts.Error, out.String())
+	require.Len(t, responses, 1)
+	require.Len(t, responses[0].PolicyResponse.Rules, 1)
+	assert.Contains(t, responses[0].PolicyResponse.Rules[0].Message(), "protected-cm cannot be deleted")
+}
+
+func TestOfflineValuesFileScaleValidatingPolicyPreservesResponseKind(t *testing.T) {
+	const policy = `apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: check-scale-subresource
+spec:
+  validationActions: [Deny]
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["apps"]
+      apiVersions: ["v1"]
+      operations: ["CREATE"]
+      resources: ["deployments/scale"]
+  validations:
+  - expression: "request.kind.kind == 'Scale' && request.resource.resource == 'deployments' && request.subResource == 'scale'"
+    message: "expected Scale response kind on deployments/scale endpoint"
+`
+	const resource = `apiVersion: autoscaling/v1
+kind: Scale
+metadata:
+  name: web
+  namespace: default
+spec:
+  replicas: 2
+`
+	const values = `apiVersion: cli.kyverno.io/v1alpha1
+kind: Values
+subresources:
+- parentResource: {group: apps, version: v1, kind: Deployment, name: deployments, namespaced: true}
+  subresource: {group: autoscaling, version: v1, kind: Scale, name: deployments/scale, namespaced: true}
+`
+	dir := t.TempDir()
+	policyPath := filepath.Join(dir, "policy.yaml")
+	resourcePath := filepath.Join(dir, "scale.yaml")
+	valuesPath := filepath.Join(dir, "values.yaml")
+	require.NoError(t, os.WriteFile(policyPath, []byte(policy), 0o600))
+	require.NoError(t, os.WriteFile(resourcePath, []byte(resource), 0o600))
+	require.NoError(t, os.WriteFile(valuesPath, []byte(values), 0o600))
+
+	config := ApplyCommandConfig{
+		PolicyPaths:   []string{policyPath},
+		ResourcePaths: []string{resourcePath},
+		ValuesFile:    valuesPath,
+	}
+	var out bytes.Buffer
+	counts, _, _, _, err := config.applyCommandHelper(t.Context(), &out)
+	require.NoError(t, err)
+	assert.Equal(t, 1, counts.Pass, out.String())
+	assert.Zero(t, counts.Fail, out.String())
+	assert.Zero(t, counts.Error, out.String())
 }

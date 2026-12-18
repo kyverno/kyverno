@@ -52,6 +52,36 @@ func ComputePolicyReportResultsPerPolicy(auditWarn bool, engineResponses ...engi
 	return results
 }
 
+// ExceptionResult pairs a computed policy report result with the request endpoint
+// of the engine response that produced it.
+type ExceptionResult struct {
+	Result          openreportsv1alpha1.ReportResult
+	RequestEndpoint engineapi.RequestEndpoint
+}
+
+// ComputePolicyReportResultsForExceptions returns computed policy report results paired
+// with their source EngineResponse RequestEndpoint for cluster-scoped policies.
+func ComputePolicyReportResultsForExceptions(auditWarn bool, engineResponses ...engineapi.EngineResponse) []ExceptionResult {
+	var results []ExceptionResult
+	for _, engineResponse := range engineResponses {
+		if len(engineResponse.PolicyResponse.Rules) == 0 {
+			continue
+		}
+		policy := engineResponse.Policy()
+		if policy != nil && policy.GetNamespace() != "" {
+			continue
+		}
+		endpoint := engineResponse.RequestEndpoint()
+		for _, ruleResponse := range engineResponse.PolicyResponse.Rules {
+			results = append(results, ExceptionResult{
+				Result:          ComputePolicyReportResult(auditWarn, engineResponse, ruleResponse),
+				RequestEndpoint: endpoint,
+			})
+		}
+	}
+	return results
+}
+
 func ComputePolicyReports(auditWarn bool, engineResponses ...engineapi.EngineResponse) ([]openreportsv1alpha1.ClusterReport, []openreportsv1alpha1.Report) {
 	var clustered []openreportsv1alpha1.ClusterReport
 	var namespaced []openreportsv1alpha1.Report
