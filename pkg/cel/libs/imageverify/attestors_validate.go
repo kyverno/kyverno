@@ -74,6 +74,13 @@ func validateInlineCosign(cosign *v1beta1.Cosign) error {
 			if id.SubjectExpression != "" {
 				return fmt.Errorf("cosign.keyless.identities[%d].subjectExpression is not supported in inline attestors: compute the subject in CEL", j)
 			}
+			for _, f := range [...]struct{ name, value string }{
+				{"issuer", id.Issuer}, {"issuerRegExp", id.IssuerRegExp}, {"subject", id.Subject}, {"subjectRegExp", id.SubjectRegExp},
+			} {
+				if f.value != "" && blank(f.value) {
+					return fmt.Errorf("cosign.keyless.identities[%d].%s must not be blank", j, f.name)
+				}
+			}
 			if blank(id.Issuer) && blank(id.IssuerRegExp) {
 				return fmt.Errorf("cosign.keyless.identities[%d] must set issuer or issuerRegExp", j)
 			}
