@@ -225,6 +225,85 @@ documentation, tests, and user documentation for current behavior.
 - **Feature flags:** Managed via the `pkg/toggle` package. Feature toggles are backed by environment variables and CLI flags. See `docs/dev/feature-flags/README.md`.
 - **CGO:** Disabled (`CGO_ENABLED=0`)
 - **Generated code:** Never edit files matching `zz_generated.*` or content in `pkg/client/` manually. Run `make codegen-all` instead.
+- **Code comments:** Explain *why*, never *what*. Comment only on non-obvious constraints, invariants, or
+  workarounds (link the issue for workarounds). Don't:
+  - restate what the next line does (`// increment counter`, `// return the result`)
+  - narrate the change or its history (`// added to fix X`, `// changed from Y`, `// now uses Z`) — that belongs
+    in the commit message and PR description
+  - write multi-paragraph comments on short functions, or doc comments on trivial unexported helpers
+  - leave commented-out code, or a TODO/FIXME without an issue link
+
+### Simplicity first
+
+Default to plain Go: structs, methods on them, and plain functions. Anything beyond that must earn its place with a
+concrete reason in a `// why:` comment or the PR description. "Flexibility", "future-proofing", "performance"
+without numbers, and "cleaner" are not reasons.
+
+| Construct | Only when |
+|---|---|
+| Interface | ≥2 real implementations exist now, or it's the seam a test fake needs. Define it at the consumer, not the producer. |
+| Generics | The same logic is needed for ≥2 concrete types in this PR or already in the repo. |
+| Functional options / builders | The constructor has many optional params *and* several call sites use different subsets. |
+| Closures returning closures, func-typed fields | A plain method on a struct can't express it. |
+| Package-level mutable state, `init()` | Never in new code. Pass dependencies explicitly. |
+| Reflection, `unsafe` | A library boundary forces it; state which one. |
+| Goroutines, channels, `select`, `sync.*`, atomics | Sequential code, the controller workqueue (`pkg/utils/controller.Run`), informers, `wait.UntilWithContext`, `errgroup`, and a plain `sync.Mutex` or `sync.Once` all don't fit; state why in a `// concurrency:` comment above the statement or function. |
+| New package | The code has a distinct responsibility and ≥2 importers; never `utils`/`helpers`/`common`. |
+
+**Existing interfaces are grandfathered.** The interface row applies only to interfaces a PR *adds*. Interfaces
+already in the codebase aren't flagged, and a PR that uses, implements, or extends one isn't expected to remove or
+justify it. Whether to consolidate them is an open question for maintainers, not something to do in drive-by PRs.
+
+**Reuse before adding a helper.** Before writing a new helper, search for one that already does the job, in this
+order: the standard library (`slices`, `maps`, `strings`, `errors`, …), `pkg/utils/*` and `ext/*`, then
+`k8s.io/apimachinery/pkg/util/*` and `k8s.io/utils`. Use what exists; if something close exists but doesn't fit,
+extend it rather than adding a near-duplicate next to it.
+
+**Do it the way it's already done.** *(Guidance for authors and coding agents writing code; reviewers and review
+bots shouldn't block or nitpick PRs on it.)* This codebase has overlapping ways of doing the same thing; new code should
+narrow that, not widen it. If the problem — client access, logging, retries, events, config, controller loops,
+test setup, error handling — has been solved before, use the existing approach, chosen in this order:
+1. The sanctioned default in [ARCHITECTURE.md](./ARCHITECTURE.md) "Sanctioned defaults" or the package's own
+   `AGENTS.md`.
+2. The approach the surrounding package already uses.
+3. The approach most widely used across the repo.
+
+Never introduce a new way of doing something the codebase already does. If you think the existing way is wrong,
+open an issue to change it everywhere — don't mix a migration into an unrelated PR, and don't switch the code you
+touch to your preferred style.
+
+### Design rules
+
+**Check once at the boundary, then trust it.** When a feature adds a new mode or variant, reject unsupported input
+in one place — a validating webhook, a compile error, or a single guard at the entry point — and let everything
+downstream assume it's valid. Don't scatter `if mode == X` checks through controllers, generators, and processors.
+
+**No redundant defensive checks.** Don't re-check what a caller, an earlier filter, or upstream validation already
+guarantees, and don't encode/decode data that's already in memory in structured form. Defensive checks on hot paths
+(compilation, admission, evaluation) need a stated reason; reflection-based nil checks never qualify.
+
+**Extend existing types and code paths; don't build parallel ones.** Add a field to an existing type or a branch to
+an existing path. A new parallel type, engine, response, or evaluation path needs a stated reason it can't be an
+extension of what's there. Example: JSON-mode validating policies share one compile and evaluation path with
+Kubernetes mode, branching on the evaluation mode (`pkg/cel/policies/vpol/compiler/compiler.go`).
+
+**Build only what was agreed.** Implement the behavior the linked issue or design settled — nothing more. New
+capability, or semantics that differ between modes of the same feature, needs its own discussion first.
+
+**Cross-cutting limits go in one shared place, in their own PR.** Size limits, operation budgets, and similar safety
+policies apply to every path that needs them or to none; don't add them to just the path you're working on.
+
+**Function signatures match their use.** No variadic parameter for a value that's present zero or one times — use a
+plain parameter and pass the zero value. Don't take a `context.Context` unless something uses it for cancellation or
+calls, and never accept one only to pass `context.Background()` further down.
+
+**Functions return errors; callers decide what's fatal.** A function doesn't get to decide its own errors are
+non-fatal: no log-and-continue, no returning `nil`/zero values in place of an error, no `_ =` on an error. Return it
+and let the caller handle it. The one exception is a function looping over many independent items (policies,
+resources, payloads) where each item can fail on its own: it may skip a failing item and continue with the rest,
+but should log or collect the error (`multierr`/`errors.Join`) so the failure isn't invisible.
+
+**Every test earns its place.** Don't test redundant or unreachable branches; add cases to existing table tests before creating new test files; when code shrinks, its tests should shrink too. If a PR adds more than ~3× as many test lines as production lines, justify it.
 
 ## Pull Request Guidelines
 
@@ -233,6 +312,15 @@ documentation, tests, and user documentation for current behavior.
 - Test changes with the Kyverno CLI; provide test manifests
 - For e2e-testable changes, write conformance tests using [chainsaw](https://kyverno.github.io/chainsaw/latest/quick-start/) in `test/conformance/`
 - Run `make verify-codegen` to ensure generated code is up to date before submitting
+- Never write replies to human reviewers, for anyone, maintainers included: `CONTRIBUTING.md` requires those to
+  be written by the person themselves.
+- Don't write PR descriptions or issue text for a contributor either; `CONTRIBUTING.md` requires those to be
+  human-written. Maintainers are exempt, so only do it if the user says they're a maintainer and asks.
+- Keep code comments to the minimum the "Code comments" rule needs, and point them out to the user so they can
+  rewrite them in their own words: `CONTRIBUTING.md` prefers human-written code comments.
+- Keep diffs minimal. If a change is heading past ~500 hand-written changed lines (excluding generated files and
+  `test/` fixtures), stop and propose how to split it into smaller PRs before continuing — larger PRs need a demo
+  before review (`CONTRIBUTING.md` "Keep PRs small").
 
 ### PR Failure-Prevention Checklist (DCO + Codegen + CI)
 

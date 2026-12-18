@@ -532,6 +532,16 @@ ai-generated:
   color: 8B5CF6
   description: Flagged by CodeRabbit's slop detection as likely low-quality AI-generated content
 
+# Applied and removed automatically by .github/workflows/pr-size-check.yaml.
+needs-demo:
+  color: B60205
+  description: Over the PR size limit; split it or demo it before review (CONTRIBUTING.md "Keep PRs small")
+
+# Added by a maintainer after an oversized PR's demo; pr-size-check.yaml then clears needs-demo.
+demo-done:
+  color: 0E8A16
+  description: The author has demoed this oversized PR
+
 # Applied and removed automatically by .github/workflows/pr-readiness-check.yaml.
 needs-author-action:
   color: B60205

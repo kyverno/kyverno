@@ -61,6 +61,8 @@ reviews:
     - "!charts/kyverno/charts/crds/templates/**"
     - "!config/install-latest-testing.yaml"
     - "!docs/user/crd/**"
+    - "!docs/user/cli/commands/**"
+    - "!docs/user/cli/crd/**"
     # Double-star, not single: helm-docs generates 4 README.md files, 2 top-level plus 2 nested
     # (charts/kyverno/charts/{crds,grafana}/README.md) — a single-star glob only matched the top-level pair.
     - "!charts/**/README.md"
@@ -225,6 +227,78 @@ reviews:
         instructions: |
           If this PR changes behavior that a touched package's AGENTS.md (or REVIEW.md/ARCHITECTURE.md) currently
           describes differently, quote the stale passage and suggest the correction. Advisory only.
+      - name: "Comment bloat"
+        mode: warning
+        instructions: |
+          Inspect comments added or modified in this PR's Go files. Flag the check if any added comment: restates
+          what the following code plainly does; narrates the change itself ("added to fix", "changed from",
+          "now we", "new:"); is a multi-paragraph comment on a function under ~20 lines; is commented-out code; or
+          is a TODO/FIXME without an issue link. Don't flag doc comments on exported identifiers that explain
+          contract or behavior, or comments explaining a non-obvious invariant, workaround, or external
+          constraint. List each offending file:line. See AGENTS.md "Code comments".
+      - name: "Simplicity first"
+        mode: warning
+        instructions: |
+          Kyverno's default is plain structs, methods, and plain functions (see AGENTS.md "Simplicity first").
+          For each interface, generic type/func, functional-options/builder, closure-returning func, package-level
+          mutable var or init(), reflection/unsafe use, goroutine/channel/select/sync/atomic, or new package
+          *added* in this PR: check the AGENTS.md table's "only when" condition. Fail if the condition isn't met
+          and there's no concrete justification, or if the justification is generic ("flexibility",
+          "future-proofing", "performance" without numbers). For each failure, give the file:line and the
+          plain-struct/function version it should be. Interfaces that already exist on the base branch are
+          grandfathered: never flag using, implementing, or extending an existing interface, and never ask a PR
+          to remove one.
+      - name: "Duplicate helper"
+        mode: warning
+        instructions: |
+          For each helper function this PR adds, search for existing code that already does the same job: the Go
+          standard library (slices, maps, strings, errors, ...), pkg/utils/** and ext/** in this repo, and
+          k8s.io/apimachinery/pkg/util/** and k8s.io/utils. Fail if an equivalent exists, naming it (package and
+          function, with file:line for in-repo code) and showing the call that replaces the new helper. If
+          something close exists but doesn't quite fit, suggest extending it instead of adding a near-duplicate.
+      - name: "Scattered mode checks"
+        mode: warning
+        instructions: |
+          If this PR adds the same mode/variant condition (for example `EvaluationMode() == ...JSON`, or a type or
+          kind switch for a new variant) in more than one place across different functions or files, fail. Point to
+          each occurrence and suggest rejecting unsupported input once at the boundary (a validating webhook, a
+          compile error, or a single guard at the entry point) instead. See AGENTS.md "Design rules".
+      - name: "Parallel types and code paths"
+        mode: warning
+        instructions: |
+          If this PR adds a new type, engine, response/result type, or evaluation/processing path that mirrors an
+          existing one in the same package or feature area (similar fields, similar flow, converted into the
+          existing type at the end), fail unless the PR description explains why the existing one can't be
+          extended. Name the existing type or path (file:line) and the field or branch that would replace the new
+          one. See AGENTS.md "Design rules".
+      - name: "One-path limits"
+        mode: warning
+        instructions: |
+          If this PR adds size limits, operation counts, cost budgets, or similar safety limits to one code path
+          while a sibling path for the same feature (for example JSON mode vs Kubernetes mode) has none, fail and
+          suggest moving the limit to one shared place in a separate PR. See AGENTS.md "Design rules".
+      - name: "Signatures match use"
+        mode: warning
+        instructions: |
+          For each function this PR adds or changes, fail if: a variadic parameter is only ever passed zero or one
+          values, or is only read at index 0; a context.Context parameter is never used for cancellation or passed
+          to a call that uses it; or a function accepts a context and passes context.Background()/context.TODO()
+          downstream instead. Give file:line and the simpler signature. See AGENTS.md "Design rules".
+      - name: "Errors decided by callers"
+        mode: warning
+        instructions: |
+          For each function this PR adds or changes, fail if it decides its own errors are non-fatal: logs an error
+          and continues or returns nil/zero values, discards one with `_ =`, or converts it into a success result.
+          Exception: inside a loop over many independent items (policies, resources, payloads), skipping a failing
+          item is fine as long as the error is logged or collected (multierr / errors.Join). Give file:line and
+          show returning the error instead. See AGENTS.md "Design rules".
+      - name: "Test volume"
+        mode: warning
+        instructions: |
+          Count non-generated lines added in *_test.go files versus non-test Go files in this PR. If test lines
+          exceed ~3x production lines and the PR description doesn't justify it, fail. Point to tests that cover
+          redundant or unreachable branches, and new test files whose cases could be rows in an existing table
+          test. See AGENTS.md "Design rules".
 
   post_merge_actions:
     - name: "Doc drift detector"
