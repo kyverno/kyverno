@@ -45,11 +45,48 @@ type resource struct {
 }
 
 func (f resource) Apply(result v1alpha1.TestResult) bool {
-	if len(result.Resources) == 0 {
+	if len(result.Resources) == 0 && len(result.ResourceSpecs) == 0 {
 		return true
 	}
 	for _, res := range result.Resources {
 		if wildcard.Match(f.value, res) {
+			return true
+		}
+	}
+	for _, spec := range result.ResourceSpecs {
+		if MatchesResourceSpec(f.value, spec) {
+			return true
+		}
+	}
+	return false
+}
+
+// MatchesResourceSpec reports whether pattern matches a TestResourceSpec by
+// name or namespace/name.
+func MatchesResourceSpec(pattern string, spec v1alpha1.TestResourceSpec) bool {
+	if wildcard.Match(pattern, spec.Name) {
+		return true
+	}
+	if spec.Namespace != "" && wildcard.Match(pattern, spec.Namespace+"/"+spec.Name) {
+		return true
+	}
+	return false
+}
+
+// MatchesAny reports whether value matches any wildcard pattern in patterns.
+func MatchesAny(patterns []string, value string) bool {
+	for _, p := range patterns {
+		if wildcard.Match(p, value) {
+			return true
+		}
+	}
+	return false
+}
+
+// MatchesAnySpec reports whether spec matches any wildcard pattern in patterns.
+func MatchesAnySpec(patterns []string, spec v1alpha1.TestResourceSpec) bool {
+	for _, p := range patterns {
+		if MatchesResourceSpec(p, spec) {
 			return true
 		}
 	}
@@ -106,7 +143,7 @@ func ExtractResourceFilters(input string) []string {
 		for _, subFilter := range compositeFilter.filters {
 			if resourceFilter, ok := subFilter.(resource); ok {
 				if resourceFilter.value == "*" {
-					break
+					continue
 				}
 				resourceFilters = append(resourceFilters, resourceFilter.value)
 			}
