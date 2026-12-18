@@ -1,8 +1,8 @@
 apiVersion: v2
 type: application
 name: kyverno-policies
-version: 3.9.2  # VERSION
-appVersion: v1.19.2
+version: 3.9.3-rc.1  # VERSION
+appVersion: v1.19.3-rc.1
 icon: https://github.com/kyverno/kyverno/raw/main/img/logo.png
 description: Kubernetes Pod Security Standards implemented as Kyverno policies
 keywords:
@@ -21,7 +21,7 @@ annotations:
   # Pod Security Admission versions that podSecurityVersion accepts. Keep in sync with psaMinVersion and psaMaxVersion.
   kyverno.io/pod-security-versions: v1.25-v1.37
   artifacthub.io/operator: "false"
-  artifacthub.io/prerelease: "false"
+  artifacthub.io/prerelease: "true"
   artifacthub.io/changes: |
     - kind: changed
       description: Default policyType is now ValidatingPolicy (policies.kyverno.io), set policyType to ClusterPolicy to keep installing the deprecated legacy policy types
