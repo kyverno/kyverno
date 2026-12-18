@@ -1,0 +1,235 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+
+# Checks Kyverno Design Proposals (KDPs) added or changed by a pull request.
+# The process is described in docs/dev/kdp/README.md.
+#
+# - Each KDP lives in docs/dev/kdp/<issue>-<slug>/README.md, where <issue> is
+#   the number of the kyverno/kyverno issue that proposed it.
+# - The README.md starts with YAML front matter: kdp, issue, authors, status,
+#   and optional supersedes, superseded_by, and prs.
+# - A new KDP folder is accepted only when its issue carries the kdp-required
+#   label, which maintainers apply after agreeing that the idea needs a KDP.
+#   Changes to existing KDPs only need valid front matter.
+#
+# The job runs on every pull request, with no paths filter, so that it can be a
+# required check. It passes at once when no KDP files changed. After a
+# maintainer labels the issue, re-run the check.
+#
+# The script is tested by .github/tests/check-kdp.test.mjs, which reads the
+# first `script: |` block of this file.
+
+name: KDP check
+
+on:
+  pull_request:
+    branches:
+      - main
+      - release-*
+    types:
+      - opened
+      - edited
+      - reopened
+      - synchronize
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Check KDPs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - name: Check KDP folders and front matter
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const ROOT = 'docs/dev/kdp/';
+            const TEMPLATE = '0000-template';
+            const LABEL = 'kdp-required';
+            const FOLDER = /^([1-9][0-9]*)-[a-z0-9]+(-[a-z0-9]+)*$/;
+            const STATUSES = ['draft', 'proposed', 'accepted', 'implementing', 'implemented',
+              'rejected', 'withdrawn', 'superseded'];
+            const { owner, repo } = context.repo;
+            const pr = context.payload.pull_request;
+            const head = pr.head;
+
+            // Parses the subset of YAML used by KDP front matter: `key: scalar`,
+            // `key: []`, `key: [a, b]`, and `key:` followed by `- item` lines.
+            function parseFrontMatter(text) {
+              const lines = text.replace(/\r\n/g, '\n').split('\n');
+              if (lines[0].trim() !== '---') {
+                return { error: 'README.md does not start with YAML front matter (---)' };
+              }
+              const end = lines.indexOf('---', 1);
+              if (end < 0) {
+                return { error: 'front matter is not closed with ---' };
+              }
+              const unquote = s => {
+                s = s.trim();
+                if (s.length >= 2 && ((s[0] === '"' && s.endsWith('"')) || (s[0] === "'" && s.endsWith("'")))) {
+                  return s.slice(1, -1);
+                }
+                return s;
+              };
+              const scalar = s => {
+                s = s.replace(/\s+#.*$/, '').trim();
+                if (s === '' || s === 'null' || s === '~') return null;
+                if (/^-?[0-9]+$/.test(s)) return Number(s);
+                return unquote(s);
+              };
+              const data = {};
+              let list = null;
+              for (const raw of lines.slice(1, end)) {
+                if (raw.trim() === '' || raw.trim().startsWith('#')) continue;
+                const item = raw.match(/^\s+-\s*(.*)$/) || raw.match(/^-\s+(.*)$/);
+                if (item) {
+                  if (!list) return { error: `list item without a key: ${raw.trim()}` };
+                  list.push(scalar(item[1]));
+                  continue;
+                }
+                const kv = raw.match(/^([A-Za-z_][A-Za-z0-9_]*):\s*(.*)$/);
+                if (!kv) return { error: `cannot parse front matter line: ${raw.trim()}` };
+                const [, key, rest] = kv;
+                const value = rest.replace(/\s+#.*$/, '').trim();
+                list = null;
+                if (value === '') {
+                  list = [];
+                  data[key] = list;
+                } else if (value.startsWith('[')) {
+                  if (!value.endsWith(']')) return { error: `unterminated list for ${key}` };
+                  const inner = value.slice(1, -1).trim();
+                  data[key] = inner === '' ? [] : inner.split(',').map(scalar);
+                } else {
+                  data[key] = scalar(value);
+                }
+              }
+              return { data };
+            }
+
+            function validate(folder, number, fm) {
+              const problems = [];
+              const d = fm.data;
+              const issueURL = `https://github.com/${owner}/${repo}/issues/${number}`;
+              if (d.kdp !== number) problems.push(`kdp must be ${number}, the number in the folder name (got ${d.kdp ?? 'nothing'})`);
+              if (d.issue !== issueURL) problems.push(`issue must be ${issueURL} (got ${d.issue ?? 'nothing'})`);
+              if (!Array.isArray(d.authors) || d.authors.length === 0) {
+                problems.push('authors must be a non-empty list of GitHub handles');
+              } else {
+                for (const a of d.authors) {
+                  if (typeof a !== 'string' || !/^@[A-Za-z0-9-]+(\[bot\])?$/.test(a)) {
+                    problems.push(`author ${a} is not a GitHub handle like @name`);
+                  }
+                }
+              }
+              if (!STATUSES.includes(d.status)) problems.push(`status must be one of ${STATUSES.join(', ')} (got ${d.status ?? 'nothing'})`);
+              for (const key of ['supersedes', 'prs']) {
+                if (key in d && d[key] !== null && !Array.isArray(d[key])) problems.push(`${key} must be a list`);
+              }
+              // `superseded_by:` with nothing after it parses as an empty list.
+              const by = d.superseded_by;
+              if (by !== undefined && by !== null && typeof by !== 'string' && !(Array.isArray(by) && by.length === 0)) {
+                problems.push('superseded_by must be empty or a link');
+              }
+              return problems;
+            }
+
+            async function readFile(path) {
+              try {
+                const { data } = await github.rest.repos.getContent({
+                  owner: head.repo.owner.login, repo: head.repo.name, path, ref: head.sha,
+                });
+                return Buffer.from(data.content, data.encoding || 'base64').toString('utf8');
+              } catch (e) {
+                if (e.status === 404) return null;
+                throw e;
+              }
+            }
+
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner, repo, pull_number: pr.number, per_page: 100,
+            });
+
+            const problems = [];
+            // folder name -> whether it is new in this pull request
+            const folders = new Map();
+            const folderOf = path => (path.startsWith(ROOT) ? path.slice(ROOT.length).split('/') : null);
+            for (const f of files) {
+              const parts = folderOf(f.filename);
+              if (!parts || f.status === 'removed') continue;
+              if (parts.length === 1) {
+                if (parts[0] !== 'README.md') problems.push(`${f.filename}: files directly in ${ROOT} other than README.md are not allowed; put each KDP in its own folder`);
+                continue;
+              }
+              const [folder] = parts;
+              if (folder === TEMPLATE) continue;
+              if (!FOLDER.test(folder)) {
+                problems.push(`${ROOT}${folder}: folder name must be <issue number>-<short-kebab-case-description>`);
+                continue;
+              }
+              const isReadme = parts.length === 2 && parts[1] === 'README.md';
+              let isNew = false;
+              if (isReadme && f.status === 'added') isNew = true;
+              if (isReadme && f.status === 'renamed') {
+                const prev = folderOf(f.previous_filename || '');
+                if (!prev || prev.length < 2 || prev[0] !== folder) isNew = true;
+              }
+              folders.set(folder, (folders.get(folder) || false) || isNew);
+            }
+
+            if (folders.size === 0 && problems.length === 0) {
+              core.info('No KDP files changed.');
+              return;
+            }
+
+            for (const [folder, isNew] of folders) {
+              const number = Number(folder.match(FOLDER)[1]);
+              const path = `${ROOT}${folder}/README.md`;
+              const text = await readFile(path);
+              if (text === null) {
+                problems.push(`${path}: every KDP folder needs a README.md`);
+                continue;
+              }
+              const fm = parseFrontMatter(text);
+              if (fm.error) {
+                problems.push(`${path}: ${fm.error}`);
+                continue;
+              }
+              for (const p of validate(folder, number, fm)) problems.push(`${path}: ${p}`);
+              if (!isNew) {
+                core.info(`${path}: existing KDP, front matter checked.`);
+                continue;
+              }
+              let issue;
+              try {
+                ({ data: issue } = await github.rest.issues.get({ owner, repo, issue_number: number }));
+              } catch (e) {
+                if (e.status !== 404 && e.status !== 410) throw e;
+                problems.push(`${path}: issue #${number} does not exist; open a KDP issue first`);
+                continue;
+              }
+              if (issue.pull_request) {
+                problems.push(`${path}: #${number} is a pull request, not an issue; use the number of the KDP issue`);
+                continue;
+              }
+              const labels = (issue.labels || []).map(l => (typeof l === 'string' ? l : l.name));
+              if (!labels.includes(LABEL)) {
+                problems.push(`${path}: issue #${number} does not have the ${LABEL} label; a maintainer must accept the idea before a KDP is added`);
+                continue;
+              }
+              core.info(`${path}: new KDP for issue #${number}, which has the ${LABEL} label.`);
+            }
+
+            if (problems.length > 0) {
+              for (const p of problems) core.info(`problem: ${p}`);
+              core.setFailed(`KDP check found ${problems.length} problem(s). See docs/dev/kdp/README.md.\n- ${problems.join('\n- ')}`);
+              return;
+            }
+            core.notice(`KDP check passed for ${folders.size} KDP folder(s).`);
