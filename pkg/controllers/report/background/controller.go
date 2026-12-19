@@ -550,6 +550,11 @@ func (c *controller) needsReconcile(
 			actual[key] = value
 		}
 	}
+	for key := range actual {
+		if _, ok := expected[key]; !ok {
+			return reportutils.GetResourceHash(reportMetadata), true, true, nil
+		}
+	}
 	if !datautils.DeepEqual(expected, actual) {
 		return reportutils.GetResourceHash(reportMetadata), true, false, nil
 	}
@@ -793,7 +798,7 @@ func (c *controller) reconcile(ctx context.Context, log logr.Logger, key, namesp
 			policies = append(policies, engineapi.NewValidatingPolicy(&vpol))
 		}
 	}
-	if c.nvpolLister != nil {
+	if c.nvpolLister != nil && namespace != "" {
 		nvpols, err := utils.FetchNamespacedValidatingPolicies(c.nvpolLister, namespace)
 		if err != nil {
 			return err
@@ -811,7 +816,7 @@ func (c *controller) reconcile(ctx context.Context, log logr.Logger, key, namesp
 			policies = append(policies, engineapi.NewMutatingPolicy(&mpol))
 		}
 	}
-	if c.nmpolLister != nil {
+	if c.nmpolLister != nil && namespace != "" {
 		mpols, err := utils.FetchNamespacedMutatingPolicies(c.nmpolLister, namespace)
 		if err != nil {
 			return err
@@ -829,7 +834,7 @@ func (c *controller) reconcile(ctx context.Context, log logr.Logger, key, namesp
 			policies = append(policies, engineapi.NewImageValidatingPolicy(&vpol))
 		}
 	}
-	if c.nivpolLister != nil {
+	if c.nivpolLister != nil && namespace != "" {
 		ivpols, err := utils.FetchNamespacedImageVerificationPolicies(c.nivpolLister, namespace)
 		if err != nil {
 			return err
