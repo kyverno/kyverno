@@ -97,6 +97,7 @@ func Test_standalone_scopes_attestor_secrets_to_namespace(t *testing.T) {
 	attestors := []v1beta1.Attestor{{
 		Name: "cosign",
 		Cosign: &v1beta1.Cosign{
+			Key:    &v1beta1.Key{Data: "key"},
 			Source: &v1beta1.Source{SignaturePullSecrets: []corev1.LocalObjectReference{{Name: "other/creds"}}},
 		},
 	}}
