@@ -42,6 +42,32 @@ func (*fakeNotary) VerifyImageSignature(context.Context, *imagedataloader.ImageD
 	return errors.New("not implemented")
 }
 
+type attestorPayloadNotary struct{ calls int }
+
+func (*attestorPayloadNotary) VerifyImageSignature(context.Context, *imagedataloader.ImageData, string, string) error {
+	return errors.New("not implemented")
+}
+
+func (n *attestorPayloadNotary) VerifyAttestationSignature(_ context.Context, img *imagedataloader.ImageData, referrerType, certs, _ string) ([]gcrv1.Descriptor, error) {
+	n.calls++
+	referrers, err := img.FetchReferrers(referrerType)
+	if err != nil {
+		return nil, err
+	}
+	for _, referrer := range referrers {
+		data, _, err := img.FetchReferrerData(referrer)
+		if err != nil {
+			continue
+		}
+		var payload map[string]any
+		if json.Unmarshal(data, &payload) == nil && payload["signed"] == true && payload["by"] == certs {
+			img.AddVerifiedReferrer(referrer)
+			return []gcrv1.Descriptor{referrer}, nil
+		}
+	}
+	return nil, errors.New("no referrer for attestor")
+}
+
 func (n *fakeNotary) VerifyAttestationSignature(_ context.Context, img *imagedataloader.ImageData, referrerType, _, _ string) ([]gcrv1.Descriptor, error) {
 	n.calls++
 	referrers, err := img.FetchReferrers(referrerType)
@@ -158,6 +184,62 @@ func Test_impl_verify_referrer_attestation_cache_hit_restores_verified_referrer(
 	assert.Equal(t, 1, rt.notary.calls, "the second admission must be a cache hit")
 	assert.Equal(t, map[string]any{"signed": true}, payload().Value())
 	assert.Equal(t, map[string]any{"signed": true}, payload().Value())
+}
+
+func Test_impl_extracts_same_type_referrers_per_attestation_on_cache_miss_and_hit(t *testing.T) {
+	t.Parallel()
+	rt := newReferrerTest(t)
+	const (
+		internalName = "internal"
+		vendorName   = "vendor"
+	)
+	attestors := []v1beta1.Attestor{
+		{Name: internalName, Notary: &v1beta1.Notary{Certs: &v1beta1.StringOrExpression{Value: internalName}}},
+		{Name: vendorName, Notary: &v1beta1.Notary{Certs: &v1beta1.StringOrExpression{Value: vendorName}}},
+	}
+	attestations := []v1beta1.Attestation{
+		{Name: "internal-sbom", Referrer: &v1beta1.Referrer{Type: sbomType}},
+		{Name: "vendor-sbom", Referrer: &v1beta1.Referrer{Type: sbomType}},
+	}
+	policy := rt.base.policy.(*v1beta1.ImageValidatingPolicy).DeepCopy()
+	policy.Spec.Attestors = attestors
+	policy.Spec.Attestations = attestations
+	rt.base.policy = policy
+	rt.base.attestationList = attestationMap(policy)
+	verifier := &attestorPayloadNotary{}
+	rt.base.notaryVerifier = verifier
+
+	rt.push(t, `{"signed":true,"by":"internal","doc":"internal-document"}`)
+	rt.push(t, `{"signed":true,"by":"vendor","doc":"vendor-document"}`)
+
+	admit := func() map[string]any {
+		imgCtx, err := imagedataloader.NewImageContext(nil, nil, nil)
+		require.NoError(t, err)
+		f := NewRuntimeForPolicy(context.Background(), rt.base, imgCtx, rt.ivCache, NewImageVerificationResults(), nil, "").functions
+		for i, attestation := range attestations {
+			count := f.verify_image_attestations_string_string_stringarray(
+				f.NativeToValue(rt.image),
+				f.NativeToValue(attestation.Name),
+				f.NativeToValue([]v1beta1.Attestor{attestors[i]}),
+			)
+			require.Equal(t, int64(1), count.Value(), "verify %s", attestation.Name)
+		}
+		payloads := make(map[string]any, len(attestations))
+		for _, attestation := range attestations {
+			payload := f.payload_string_string(f.NativeToValue(rt.image), f.NativeToValue(attestation.Name))
+			require.False(t, types.IsError(payload), "extract %s: %v", attestation.Name, payload)
+			payloads[attestation.Name] = payload.Value()
+		}
+		return payloads
+	}
+
+	want := map[string]any{
+		"internal-sbom": map[string]any{"signed": true, "by": "internal", "doc": "internal-document"},
+		"vendor-sbom":   map[string]any{"signed": true, "by": "vendor", "doc": "vendor-document"},
+	}
+	assert.Equal(t, want, admit(), "cache miss")
+	assert.Equal(t, want, admit(), "cache hit")
+	assert.Equal(t, 2, verifier.calls, "cache hits must not reverify either attestation")
 }
 
 func Test_impl_verify_referrer_attestation_degraded_cache_entry_reverifies(t *testing.T) {

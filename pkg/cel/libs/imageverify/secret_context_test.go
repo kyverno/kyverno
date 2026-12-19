@@ -148,6 +148,9 @@ func TestRuntimeSecretGETUsesEvaluationContext(t *testing.T) {
 				require.NoError(t, err)
 				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 				bound := NewRuntimeForPolicy(ctx, functions, images, nil, NewImageVerificationResults(), nil, "")
+				if tc.name == "extractPayload" {
+					bound.functions.storeVerifiedIntoto(pendingKey("192.0.2.1/image:latest", "proof"), map[string]any{"valid": true})
+				}
 				finished := make(chan error, 1)
 				go func() {
 					_, _, err := program.ContextEval(ctx, map[string]any{RuntimeKey: bound})
@@ -172,6 +175,9 @@ func TestRuntimeSecretGETUsesEvaluationContext(t *testing.T) {
 						secretCtx, cancelSecret := context.WithTimeout(context.Background(), 10*time.Millisecond)
 						defer cancelSecret()
 						runtime := NewRuntimeForPolicy(secretCtx, functions, runtimeSuccessfulImages{}, nil, NewImageVerificationResults(), nil, "")
+						if tc.name == "extractPayload" {
+							runtime.functions.storeVerifiedIntoto(pendingKey("192.0.2.1/image:latest", "proof"), map[string]any{"valid": true})
+						}
 						_, _, err := program.ContextEval(context.Background(), map[string]any{RuntimeKey: runtime})
 						assert.NoError(t, err)
 					})

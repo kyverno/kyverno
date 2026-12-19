@@ -77,6 +77,11 @@ type IvFuncs struct {
 	// same, but for referrer attestors
 	pendingReferrerRestores map[string][]gcrv1.Descriptor
 
+	// verifiedPayloads keeps payloads scoped to the attestation that verified
+	// them. ImageData stores these by type, which is not sufficient when two
+	// attestations share a type.
+	verifiedPayloads map[string]verifiedAttestationPayload
+
 	// verifiedAttestors records, per image and attestation, the attestors a
 	// verify call used, so extractPayload() with an arch can verify that
 	// platform image with the same attestors.
@@ -102,6 +107,12 @@ type IvFuncs struct {
 	// verifyAttestationSignatures resolved in inline mode, so a later extractPayload
 	// in the same request reads the same kind (in-toto or referrer)
 	inlineAttestations map[string]v1beta1.Attestation
+}
+
+type verifiedAttestationPayload struct {
+	intoto    any
+	hasIntoto bool
+	referrers []gcrv1.Descriptor
 }
 
 // cosignImageVerifier exists only so tests can swap in a fake verifier;
@@ -136,6 +147,7 @@ func NewRuntimeForPolicy(ctx context.Context, f *IvFuncs, imgCtx imagedataloader
 	newFuncs.verifications = results
 	newFuncs.pendingIntotoRestores = map[string]map[string][]byte{}
 	newFuncs.pendingReferrerRestores = map[string][]gcrv1.Descriptor{}
+	newFuncs.verifiedPayloads = map[string]verifiedAttestationPayload{}
 	newFuncs.verifiedAttestors = map[string][]v1beta1.Attestor{}
 	newFuncs.platformImagePayload = map[string]bool{}
 	newFuncs.attestationVerified = map[string]bool{}
@@ -571,13 +583,24 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 			}
 			usable := len(payloads) > 0
 			var referrers []gcrv1.Descriptor
+			var cachedIntoto any
 			if attest.IsReferrer() {
 				referrers, usable = decodeVerifiedReferrers(payloads[attest.Referrer.Type], attest.Referrer.Type)
+			} else if attest.IsInToto() {
+				data, ok := payloads[attest.InToto.Type]
+				if !ok || json.Unmarshal(data, &cachedIntoto) != nil {
+					usable = false
+				}
 			}
 			if !usable {
 				// there are verified payloads in the cache but they are unusable. fetch the image from the start
 				f.logger.V(4).Info("cache hit has no payload to restore, falling back to re-verification", "image", image, "attestation", attestation)
 			} else {
+				if attest.IsReferrer() {
+					f.storeVerifiedReferrers(key, referrers)
+				} else if attest.IsInToto() {
+					f.storeVerifiedIntoto(key, cachedIntoto)
+				}
 				// store payloads in case a subsequent call to extractPayload is gonna
 				// happen in that admission request
 				if len(referrers) > 0 {
@@ -609,9 +632,8 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 	var verifiedReferrers []gcrv1.Descriptor
 	fellBack := false
 	// fallbackPayloads is the in-toto payload of the first platform image, set by
-	// the first attestor that falls back. It goes only to the verification cache:
-	// the index's ImageData stores payloads by type, not by attestation, so
-	// recording it there would let another attestation of the same type read it.
+	// the first attestor that falls back. It is kept off the index's ImageData,
+	// which stores payloads by type, not by attestation.
 	var fallbackPayloads map[string][]byte
 	for _, attestor := range attestors {
 		if !attestor.IsCosign() && !attestor.IsNotary() {
@@ -622,6 +644,7 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 		}
 		f.logger.V(4).Info("verifying attestation signature", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", attestorType(attestor))
 		verified, err := f.verifyAttestation(ctx, img, &attest, attestor)
+		fellBackForAttestor := false
 		f.traceDigestStep(image, img, attestor.Name, err)
 		if err != nil && mode.indexFallback {
 			// childReferrers holds the referrers this attestor verified on each
@@ -644,9 +667,16 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 					// a payload verified on the platform images, and the cache entry
 					// is built from the first platform image's referrers or payload.
 					if !fellBack {
-						fallbackPayloads = intotoPayloadsFromImage(children[0], attest)
+						if attest.IsInToto() {
+							payload, payloadErr := children[0].GetPayload(attest)
+							if payloadErr == nil {
+								f.storeVerifiedIntoto(key, payload)
+								fallbackPayloads = intotoPayloadsFromVerifiedPayload(f.verifiedPayloads[key], attest)
+							}
+						}
 					}
 					verified, err, fellBack = slices.Clone(childReferrers[children[0]]), nil, true
+					fellBackForAttestor = true
 					f.markPlatformImagePayload(key)
 				} else {
 					err = fmt.Errorf("%w; platform images: %w", err, childErr)
@@ -660,14 +690,25 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 		} else {
 			f.logger.V(4).Info("attestation signature verified", "image", image, "attestation", attestation, "attestor", attestor.Name, "type", attestorType(attestor))
 			verifiedReferrers = append(verifiedReferrers, verified...)
+			if attest.IsInToto() && !fellBackForAttestor {
+				payload, payloadErr := img.GetPayload(attest)
+				if payloadErr != nil {
+					f.logger.Error(payloadErr, "failed to capture verified in-toto payload", "image", image, "attestation", attestation)
+				} else {
+					f.storeVerifiedIntoto(key, payload)
+				}
+			}
 			count += 1
 		}
+	}
+	if count > 0 && attest.IsReferrer() {
+		f.storeVerifiedReferrers(key, verifiedReferrers)
 	}
 	f.logger.V(6).Info("verifyAttestationSignatures returning", "image", image, "attestation", attestation, "verifiedCount", count)
 	if f.ivCache != nil && len(attestors) > 0 && count == len(attestors) {
 		// extract verified payloads (attestations) from the verified image
 		// so we can put it in the ivCache
-		payloads := intotoPayloadsFromImage(img, attest)
+		payloads := intotoPayloadsFromVerifiedPayload(f.verifiedPayloads[key], attest)
 		if fellBack {
 			payloads = fallbackPayloads
 		}
@@ -702,22 +743,17 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 	return count, nil
 }
 
-// intotoPayloadsFromImage reads verified intoto payloads from ImageData after a
-// successful Cosign attestation verify. ImageData does not expose a getter for
-// the raw map, so we round-trip through GetPayload + json.Marshal.
+// intotoPayloadsFromVerifiedPayload encodes the request-scoped payload for the verification
+// cache. ImageData stores payloads by type, so the value must have been captured
+// immediately after this attestation verified.
 //
-// Safe degrade: if GetPayload (or Marshal) fails, we return nil and the
-// caller skips caching this result entirely rather than recording a
-// presence-only entry.
-func intotoPayloadsFromImage(img *imagedataloader.ImageData, attest v1beta1.Attestation) map[string][]byte {
-	if img == nil || !attest.IsInToto() || attest.InToto == nil {
+// Safe degrade: if Marshal fails, the caller skips caching this result entirely
+// rather than recording a presence-only entry.
+func intotoPayloadsFromVerifiedPayload(verified verifiedAttestationPayload, attest v1beta1.Attestation) map[string][]byte {
+	if !attest.IsInToto() || attest.InToto == nil || !verified.hasIntoto {
 		return nil
 	}
-	payload, err := img.GetPayload(attest)
-	if err != nil {
-		return nil
-	}
-	b, err := json.Marshal(payload)
+	b, err := json.Marshal(verified.intoto)
 	if err != nil {
 		return nil
 	}
@@ -833,14 +869,34 @@ func (f *IvFuncs) payload(ctx context.Context, image, attestation string) (any, 
 		delete(f.pendingReferrerRestores, key)
 	}
 
-	payload, err := img.GetPayload(attest)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get payload: %v", err)
+	verified, ok := f.verifiedPayloads[key]
+	if !ok {
+		return nil, fmt.Errorf("failed to get payload: attestation %s was not verified on image %s", attestation, image)
+	}
+	if attest.IsReferrer() {
+		if len(verified.referrers) == 0 {
+			return nil, fmt.Errorf("failed to get payload: no verified referrer payload for attestation %s on image %s", attestation, image)
+		}
+		data, _, err := img.FetchReferrerData(verified.referrers[0])
+		if err != nil {
+			return nil, fmt.Errorf("failed to fetch verified referrer payload: %v", err)
+		}
+		var payload any
+		if err := json.Unmarshal(data, &payload); err != nil {
+			return nil, fmt.Errorf("failed to decode verified referrer payload: %v", err)
+		}
+		if f.platformImagePayload[key] {
+			f.traceStep(trace.VerificationStep{Path: trace.VerifyPathPayload, Detail: "verified on the platform images; this is the first platform's payload, pass an arch to choose one"})
+		}
+		return payload, nil
+	}
+	if !verified.hasIntoto {
+		return nil, fmt.Errorf("failed to get payload: no verified in-toto payload for attestation %s on image %s", attestation, image)
 	}
 	if f.platformImagePayload[key] {
 		f.traceStep(trace.VerificationStep{Path: trace.VerifyPathPayload, Detail: "verified on the platform images; this is the first platform's payload, pass an arch to choose one"})
 	}
-	return payload, nil
+	return verified.intoto, nil
 }
 
 func (f *IvFuncs) get_image_data_string(image ref.Val) ref.Val {
@@ -947,6 +1003,25 @@ func (f *IvFuncs) markAttestationVerified(key string) {
 		f.attestationVerified = map[string]bool{}
 	}
 	f.attestationVerified[key] = true
+}
+
+func (f *IvFuncs) storeVerifiedIntoto(key string, payload any) {
+	if f.verifiedPayloads == nil {
+		f.verifiedPayloads = map[string]verifiedAttestationPayload{}
+	}
+	verified := f.verifiedPayloads[key]
+	verified.intoto = payload
+	verified.hasIntoto = true
+	f.verifiedPayloads[key] = verified
+}
+
+func (f *IvFuncs) storeVerifiedReferrers(key string, referrers []gcrv1.Descriptor) {
+	if f.verifiedPayloads == nil {
+		f.verifiedPayloads = map[string]verifiedAttestationPayload{}
+	}
+	verified := f.verifiedPayloads[key]
+	verified.referrers = slices.Clone(referrers)
+	f.verifiedPayloads[key] = verified
 }
 
 func (f *IvFuncs) markPlatformImagePayload(key string) {
