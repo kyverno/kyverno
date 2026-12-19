@@ -245,15 +245,22 @@ unless it meets these rules:
 
 - It sets exactly one of `cosign` or `notary`.
 - A `cosign` attestor sets exactly one of `key`, `keyless`, or `certificate`.
-- A `key` sets exactly one of `data` or `kms`.
+- A `key` sets exactly one of `data` or `kms`, and the value isn't blank.
 - A `keyless` attestor sets one or more identities, and each identity sets
   exactly one of `issuer` or `issuerRegExp`, and exactly one of `subject` or
-  `subjectRegExp`. Cosign checks a regex instead of the exact value when both
+  `subjectRegExp`. No identity field that the attestor sets is blank, even when
+  its exact or regex counterpart is valid. Cosign checks a regex instead of the exact value when both
   are set, so setting both would drop the exact constraint. To accept every
   subject, set `subjectRegExp: ".*"` explicitly.
 - A `certificate` sets `cert.value`, and a `notary` attestor sets `certs.value`.
+  Neither value is blank.
 - No attestor sets an `expression` field. Only ImageValidatingPolicy evaluates
   those fields, so compute the value in CEL instead.
+
+One incomplete attestor makes the whole call return an error, even when another
+attestor in the list would verify the artifact. If a signer is optional, leave
+it out of the list when its values are missing instead of passing it with empty
+fields.
 
 IVPOL attestors aren't affected.
 
