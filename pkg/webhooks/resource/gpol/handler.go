@@ -19,6 +19,9 @@ import (
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apiserver/pkg/admission"
+	rules "k8s.io/apiserver/pkg/admission/plugin/webhook/predicates/rules"
 )
 
 type handler struct {
@@ -68,21 +71,31 @@ func withoutBookkeepingMetadata(object map[string]interface{}) map[string]interf
 	return normalized
 }
 
-// policyMayEvaluateUpdate reports whether any resource rule allows UPDATE. Such policies
-// must still receive the admission request because their match conditions or CEL
-// expressions can depend on request context and metadata normalized away above.
-func policyMayEvaluateUpdate(spec policiesv1beta1.GeneratingPolicySpec) bool {
+// policyMayEvaluateUpdate reports whether a resource rule allows UPDATE for the
+// request's resource. Such policies must still receive the admission request because
+// their match conditions or CEL expressions can depend on request context and metadata
+// normalized away above.
+func policyMayEvaluateUpdate(spec policiesv1beta1.GeneratingPolicySpec, request admissionv1.AdmissionRequest) bool {
 	if spec.MatchConstraints == nil || len(spec.MatchConstraints.ResourceRules) == 0 {
 		return true
 	}
+	attr := admission.NewAttributesRecord(
+		nil,
+		nil,
+		schema.GroupVersionKind(request.Kind),
+		request.Namespace,
+		request.Name,
+		schema.GroupVersionResource(request.Resource),
+		request.SubResource,
+		admission.Update,
+		nil,
+		false,
+		nil,
+	)
 	for _, rule := range spec.MatchConstraints.ResourceRules {
-		if len(rule.Operations) == 0 {
+		matcher := rules.Matcher{Rule: rule.RuleWithOperations, Attr: attr}
+		if matcher.Matches() {
 			return true
-		}
-		for _, operation := range rule.Operations {
-			if operation == admissionregistrationv1.Update || operation == admissionregistrationv1.OperationAll {
-				return true
-			}
 		}
 	}
 	return false
@@ -185,7 +198,7 @@ func (h *handler) generatePolicies(ctx context.Context, logger logr.Logger, requ
 			if request.Operation == admissionv1.Update {
 				synchronize = gpol.Spec.SynchronizationEnabled()
 			}
-			if synchronize && !policyMayEvaluateUpdate(gpol.Spec) && noOpUpdate {
+			if synchronize && !policyMayEvaluateUpdate(gpol.Spec, admissionRequest) && noOpUpdate {
 				logger.V(4).Info("skipping no-op trigger update, object unchanged", "policy", policy, "trigger", triggerSpec.String())
 				continue
 			}
@@ -298,7 +311,7 @@ func (h *handler) generateNamespacedPolicies(ctx context.Context, logger logr.Lo
 			if request.Operation == admissionv1.Update {
 				synchronize = ngpol.Spec.SynchronizationEnabled()
 			}
-			if synchronize && !policyMayEvaluateUpdate(ngpol.Spec) && noOpUpdate {
+			if synchronize && !policyMayEvaluateUpdate(ngpol.Spec, admissionRequest) && noOpUpdate {
 				logger.V(4).Info("skipping no-op trigger update, object unchanged", "policy", policy, "namespace", namespace, "trigger", triggerSpec.String())
 				continue
 			}

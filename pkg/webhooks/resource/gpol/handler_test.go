@@ -321,53 +321,120 @@ func TestIsNoOpUpdate(t *testing.T) {
 }
 
 func TestPolicyMayEvaluateUpdate(t *testing.T) {
-	rule := func(operations ...admissionregistrationv1.OperationType) admissionregistrationv1.NamedRuleWithOperations {
+	rule := func(operations []admissionregistrationv1.OperationType, groups, versions, resources []string) admissionregistrationv1.NamedRuleWithOperations {
 		return admissionregistrationv1.NamedRuleWithOperations{
 			RuleWithOperations: admissionregistrationv1.RuleWithOperations{
 				Operations: operations,
+				Rule: admissionregistrationv1.Rule{
+					APIGroups:   groups,
+					APIVersions: versions,
+					Resources:   resources,
+				},
 			},
 		}
 	}
+	request := func(group, version, resource string) admissionv1.AdmissionRequest {
+		return admissionv1.AdmissionRequest{
+			Operation: admissionv1.Update,
+			Namespace: "default",
+			Name:      "test",
+			Resource:  metav1.GroupVersionResource{Group: group, Version: version, Resource: resource},
+		}
+	}
+	createOnlyConfigMaps := rule(
+		[]admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+		[]string{""}, []string{"v1"}, []string{"configmaps"},
+	)
+	updateConfigMaps := rule(
+		[]admissionregistrationv1.OperationType{admissionregistrationv1.Update},
+		[]string{""}, []string{"v1"}, []string{"configmaps"},
+	)
+	updateSecrets := rule(
+		[]admissionregistrationv1.OperationType{admissionregistrationv1.Update},
+		[]string{""}, []string{"v1"}, []string{"secrets"},
+	)
+
 	tests := []struct {
 		name           string
 		matchResources *admissionregistrationv1.MatchResources
+		request        admissionv1.AdmissionRequest
 		expected       bool
 	}{
 		{
 			name:     "nil match constraints",
+			request:  request("", "v1", "configmaps"),
 			expected: true,
 		},
 		{
 			name:           "empty resource rules match every operation",
 			matchResources: &admissionregistrationv1.MatchResources{},
+			request:        request("", "v1", "configmaps"),
 			expected:       true,
 		},
 		{
-			name: "create only",
+			name: "create only for request resource",
 			matchResources: &admissionregistrationv1.MatchResources{
-				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{rule(admissionregistrationv1.Create)},
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{createOnlyConfigMaps},
 			},
+			request:  request("", "v1", "configmaps"),
 			expected: false,
 		},
 		{
-			name: "update rule",
+			name: "update rule for request resource",
 			matchResources: &admissionregistrationv1.MatchResources{
-				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{rule(admissionregistrationv1.Update)},
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{updateConfigMaps},
 			},
+			request:  request("", "v1", "configmaps"),
 			expected: true,
 		},
 		{
-			name: "operation all",
+			name: "update rule for another resource",
 			matchResources: &admissionregistrationv1.MatchResources{
-				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{rule(admissionregistrationv1.OperationAll)},
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{updateConfigMaps},
 			},
+			request:  request("", "v1", "secrets"),
+			expected: false,
+		},
+		{
+			name: "multi-rule policy does not match request resource on update",
+			matchResources: &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{createOnlyConfigMaps, updateSecrets},
+			},
+			request:  request("", "v1", "configmaps"),
+			expected: false,
+		},
+		{
+			name: "multi-rule policy matches request resource on update",
+			matchResources: &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{createOnlyConfigMaps, updateSecrets},
+			},
+			request:  request("", "v1", "secrets"),
 			expected: true,
 		},
 		{
-			name: "empty operations",
+			name: "wildcard rule",
 			matchResources: &admissionregistrationv1.MatchResources{
-				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{rule()},
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{
+					rule(
+						[]admissionregistrationv1.OperationType{admissionregistrationv1.Update},
+						[]string{"*"}, []string{"*"}, []string{"*"},
+					),
+				},
 			},
+			request:  request("apps", "v1", "deployments"),
+			expected: true,
+		},
+		{
+			name: "operation all for request resource",
+			matchResources: &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{
+					rule(
+						[]admissionregistrationv1.OperationType{admissionregistrationv1.OperationAll},
+						[]string{""}, []string{"v1"}, []string{"configmaps"},
+					),
+				},
+			},
+			request:  request("", "v1", "configmaps"),
 			expected: true,
 		},
 	}
@@ -375,12 +442,12 @@ func TestPolicyMayEvaluateUpdate(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			spec := policiesv1beta1.GeneratingPolicySpec{MatchConstraints: tt.matchResources}
-			assert.Equal(t, tt.expected, policyMayEvaluateUpdate(spec))
+			assert.Equal(t, tt.expected, policyMayEvaluateUpdate(spec, tt.request))
 		})
 	}
 }
 
-func testGeneratingPolicySpec(synchronized, matchesUpdate bool) policiesv1beta1.GeneratingPolicySpec {
+func testGeneratingPolicySpec(synchronized, matchesUpdate, unrelatedUpdateRule bool) policiesv1beta1.GeneratingPolicySpec {
 	operations := []admissionregistrationv1.OperationType{admissionregistrationv1.Create}
 	if matchesUpdate {
 		operations = append(operations, admissionregistrationv1.Update)
@@ -399,6 +466,18 @@ func testGeneratingPolicySpec(synchronized, matchesUpdate bool) policiesv1beta1.
 			}},
 		},
 	}
+	if unrelatedUpdateRule {
+		spec.MatchConstraints.ResourceRules = append(spec.MatchConstraints.ResourceRules, admissionregistrationv1.NamedRuleWithOperations{
+			RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+				Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Update},
+				Rule: admissionregistrationv1.Rule{
+					APIGroups:   []string{""},
+					APIVersions: []string{"v1"},
+					Resources:   []string{"secrets"},
+				},
+			},
+		})
+	}
 	if synchronized {
 		spec.EvaluationConfiguration = &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
 			SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{
@@ -409,17 +488,17 @@ func testGeneratingPolicySpec(synchronized, matchesUpdate bool) policiesv1beta1.
 	return spec
 }
 
-func testGeneratingPolicy(name string, synchronized, matchesUpdate bool) *policiesv1beta1.GeneratingPolicy {
+func testGeneratingPolicy(name string, synchronized, matchesUpdate, unrelatedUpdateRule bool) *policiesv1beta1.GeneratingPolicy {
 	return &policiesv1beta1.GeneratingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
-		Spec:       testGeneratingPolicySpec(synchronized, matchesUpdate),
+		Spec:       testGeneratingPolicySpec(synchronized, matchesUpdate, unrelatedUpdateRule),
 	}
 }
 
-func testNamespacedGeneratingPolicy(namespace, name string, synchronized, matchesUpdate bool) *policiesv1beta1.NamespacedGeneratingPolicy {
+func testNamespacedGeneratingPolicy(namespace, name string, synchronized, matchesUpdate, unrelatedUpdateRule bool) *policiesv1beta1.NamespacedGeneratingPolicy {
 	return &policiesv1beta1.NamespacedGeneratingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
-		Spec:       testGeneratingPolicySpec(synchronized, matchesUpdate),
+		Spec:       testGeneratingPolicySpec(synchronized, matchesUpdate, unrelatedUpdateRule),
 	}
 }
 
@@ -444,13 +523,14 @@ func TestGeneratePolicies_UpdateHandling(t *testing.T) {
 	const changed = `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"test","namespace":"default"},"data":{"key":"changed"}}`
 
 	tests := []struct {
-		name            string
-		synchronized    bool
-		matchesUpdate   bool
-		current         string
-		previous        string
-		wantRequests    int
-		wantSynchronize bool
+		name                string
+		synchronized        bool
+		matchesUpdate       bool
+		unrelatedUpdateRule bool
+		current             string
+		previous            string
+		wantRequests        int
+		wantSynchronize     bool
 	}{
 		{
 			name:          "synchronized create-only no-op update is skipped",
@@ -467,6 +547,15 @@ func TestGeneratePolicies_UpdateHandling(t *testing.T) {
 			current:       unchangedWithBookkeepingDrift,
 			previous:      unchanged,
 			wantRequests:  0,
+		},
+		{
+			name:                "synchronized create-only no-op update with unrelated UPDATE rule is skipped",
+			synchronized:        true,
+			matchesUpdate:       false,
+			unrelatedUpdateRule: true,
+			current:             unchanged,
+			previous:            unchanged,
+			wantRequests:        0,
 		},
 		{
 			name:            "synchronized create-only changed update creates a synchronized request",
@@ -538,7 +627,7 @@ func TestGeneratePolicies_UpdateHandling(t *testing.T) {
 			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{
 				cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
 			})
-			assert.NoError(t, indexer.Add(testGeneratingPolicy("test-policy", tt.synchronized, tt.matchesUpdate)))
+			assert.NoError(t, indexer.Add(testGeneratingPolicy("test-policy", tt.synchronized, tt.matchesUpdate, tt.unrelatedUpdateRule)))
 			generator := &recordingURGenerator{}
 			h := New(generator, policiesv1beta1listers.NewGeneratingPolicyLister(indexer), nil, "")
 
@@ -568,13 +657,14 @@ func TestGenerateNamespacedPolicies_UpdateHandling(t *testing.T) {
 	const changed = `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"test","namespace":"tenant-a"},"data":{"key":"changed"}}`
 
 	tests := []struct {
-		name            string
-		synchronized    bool
-		matchesUpdate   bool
-		current         string
-		previous        string
-		wantRequests    int
-		wantSynchronize bool
+		name                string
+		synchronized        bool
+		matchesUpdate       bool
+		unrelatedUpdateRule bool
+		current             string
+		previous            string
+		wantRequests        int
+		wantSynchronize     bool
 	}{
 		{
 			name:          "synchronized create-only no-op update is skipped",
@@ -591,6 +681,15 @@ func TestGenerateNamespacedPolicies_UpdateHandling(t *testing.T) {
 			current:       unchangedWithBookkeepingDrift,
 			previous:      unchanged,
 			wantRequests:  0,
+		},
+		{
+			name:                "synchronized create-only no-op update with unrelated UPDATE rule is skipped",
+			synchronized:        true,
+			matchesUpdate:       false,
+			unrelatedUpdateRule: true,
+			current:             unchanged,
+			previous:            unchanged,
+			wantRequests:        0,
 		},
 		{
 			name:            "synchronized create-only changed update creates a synchronized request",
@@ -662,7 +761,7 @@ func TestGenerateNamespacedPolicies_UpdateHandling(t *testing.T) {
 			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{
 				cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
 			})
-			assert.NoError(t, indexer.Add(testNamespacedGeneratingPolicy(namespace, "test-policy", tt.synchronized, tt.matchesUpdate)))
+			assert.NoError(t, indexer.Add(testNamespacedGeneratingPolicy(namespace, "test-policy", tt.synchronized, tt.matchesUpdate, tt.unrelatedUpdateRule)))
 			generator := &recordingURGenerator{}
 			h := New(generator, nil, policiesv1beta1listers.NewNamespacedGeneratingPolicyLister(indexer), "")
 
