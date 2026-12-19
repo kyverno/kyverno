@@ -12,6 +12,8 @@ spec:
     try:
     - apply:
         file: namespace.yaml
+    - apply:
+        file: permissions.yaml
   - name: create policy
     use:
       template: ../../../_step-templates/create-policy.yaml
