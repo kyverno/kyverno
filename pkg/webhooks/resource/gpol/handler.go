@@ -2,6 +2,7 @@ package gpol
 
 import (
 	"context"
+	"maps"
 	"strings"
 	"time"
 
@@ -42,10 +43,29 @@ func New(
 }
 
 func isNoOpUpdate(operation admissionv1.Operation, trigger, oldTrigger unstructured.Unstructured) bool {
-	return operation == admissionv1.Update &&
-		trigger.Object != nil &&
-		oldTrigger.Object != nil &&
-		apiequality.Semantic.DeepEqual(trigger.Object, oldTrigger.Object)
+	if operation != admissionv1.Update || trigger.Object == nil || oldTrigger.Object == nil {
+		return false
+	}
+	return apiequality.Semantic.DeepEqual(
+		withoutBookkeepingMetadata(trigger.Object),
+		withoutBookkeepingMetadata(oldTrigger.Object),
+	)
+}
+
+// withoutBookkeepingMetadata returns a shallow copy of object without the server-managed
+// metadata fields that the API server may rewrite before admission. Everything else is
+// compared as-is so any real trigger change still produces an UpdateRequest.
+func withoutBookkeepingMetadata(object map[string]interface{}) map[string]interface{} {
+	normalized := maps.Clone(object)
+	metadata, ok := normalized["metadata"].(map[string]interface{})
+	if !ok {
+		return normalized
+	}
+	metadata = maps.Clone(metadata)
+	delete(metadata, "resourceVersion")
+	delete(metadata, "managedFields")
+	normalized["metadata"] = metadata
+	return normalized
 }
 
 func (h *handler) Generate(ctx context.Context, logger logr.Logger, request handlers.AdmissionRequest, _ string, _ time.Time) handlers.AdmissionResponse {
@@ -94,6 +114,7 @@ func (h *handler) generatePolicies(ctx context.Context, logger logr.Logger, requ
 			logger.Error(err, "failed to extract resources from admission request")
 			break
 		}
+		noOpUpdate := isNoOpUpdate(request.Operation, trigger, oldTrigger)
 		if trigger.Object == nil {
 			trigger = oldTrigger
 		}
@@ -144,7 +165,7 @@ func (h *handler) generatePolicies(ctx context.Context, logger logr.Logger, requ
 			if request.Operation == admissionv1.Update {
 				synchronize = gpol.Spec.SynchronizationEnabled()
 			}
-			if synchronize && isNoOpUpdate(request.Operation, trigger, oldTrigger) {
+			if synchronize && noOpUpdate {
 				logger.V(4).Info("skipping no-op trigger update, object unchanged", "policy", policy, "trigger", triggerSpec.String())
 				continue
 			}
@@ -208,6 +229,7 @@ func (h *handler) generateNamespacedPolicies(ctx context.Context, logger logr.Lo
 			logger.Error(err, "failed to extract resources from admission request")
 			break
 		}
+		noOpUpdate := isNoOpUpdate(request.Operation, trigger, oldTrigger)
 		if trigger.Object == nil {
 			trigger = oldTrigger
 		}
@@ -256,7 +278,7 @@ func (h *handler) generateNamespacedPolicies(ctx context.Context, logger logr.Lo
 			if request.Operation == admissionv1.Update {
 				synchronize = ngpol.Spec.SynchronizationEnabled()
 			}
-			if synchronize && isNoOpUpdate(request.Operation, trigger, oldTrigger) {
+			if synchronize && noOpUpdate {
 				logger.V(4).Info("skipping no-op trigger update, object unchanged", "policy", policy, "namespace", namespace, "trigger", triggerSpec.String())
 				continue
 			}

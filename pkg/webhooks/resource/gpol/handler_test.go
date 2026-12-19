@@ -179,11 +179,37 @@ func TestIsNoOpUpdate(t *testing.T) {
 	object := unstructured.Unstructured{
 		Object: map[string]interface{}{
 			"apiVersion": "v1",
-			"kind":       "Namespace",
+			"kind":       "ConfigMap",
 			"metadata": map[string]interface{}{
 				"name":            "test",
+				"namespace":       "default",
 				"uid":             "d4ba2952-e07b-46e0-9f33-bf5304e4466e",
 				"resourceVersion": "31796",
+				"managedFields": []interface{}{
+					map[string]interface{}{"manager": "kubectl-create"},
+				},
+			},
+			"data": map[string]interface{}{
+				"key": "value",
+			},
+		},
+	}
+
+	bookkeepingChangedObject := unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "ConfigMap",
+			"metadata": map[string]interface{}{
+				"name":            "test",
+				"namespace":       "default",
+				"uid":             "d4ba2952-e07b-46e0-9f33-bf5304e4466e",
+				"resourceVersion": "31797",
+				"managedFields": []interface{}{
+					map[string]interface{}{"manager": "kubectl-patch"},
+				},
+			},
+			"data": map[string]interface{}{
+				"key": "value",
 			},
 		},
 	}
@@ -191,11 +217,40 @@ func TestIsNoOpUpdate(t *testing.T) {
 	changedObject := unstructured.Unstructured{
 		Object: map[string]interface{}{
 			"apiVersion": "v1",
-			"kind":       "Namespace",
+			"kind":       "ConfigMap",
 			"metadata": map[string]interface{}{
 				"name":            "test",
+				"namespace":       "default",
 				"uid":             "d4ba2952-e07b-46e0-9f33-bf5304e4466e",
-				"resourceVersion": "31797",
+				"resourceVersion": "31796",
+				"managedFields": []interface{}{
+					map[string]interface{}{"manager": "kubectl-create"},
+				},
+			},
+			"data": map[string]interface{}{
+				"key": "changed",
+			},
+		},
+	}
+
+	changedMetadataObject := unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "ConfigMap",
+			"metadata": map[string]interface{}{
+				"name":            "test",
+				"namespace":       "default",
+				"uid":             "d4ba2952-e07b-46e0-9f33-bf5304e4466e",
+				"resourceVersion": "31796",
+				"managedFields": []interface{}{
+					map[string]interface{}{"manager": "kubectl-create"},
+				},
+				"labels": map[string]interface{}{
+					"changed": "true",
+				},
+			},
+			"data": map[string]interface{}{
+				"key": "value",
 			},
 		},
 	}
@@ -215,9 +270,23 @@ func TestIsNoOpUpdate(t *testing.T) {
 			expected:   true,
 		},
 		{
+			name:       "unchanged content with bookkeeping metadata drift",
+			operation:  admissionv1.Update,
+			trigger:    bookkeepingChangedObject,
+			oldTrigger: object,
+			expected:   true,
+		},
+		{
 			name:       "changed update",
 			operation:  admissionv1.Update,
 			trigger:    changedObject,
+			oldTrigger: object,
+			expected:   false,
+		},
+		{
+			name:       "changed non-bookkeeping metadata is an update",
+			operation:  admissionv1.Update,
+			trigger:    changedMetadataObject,
 			oldTrigger: object,
 			expected:   false,
 		},
@@ -307,6 +376,7 @@ func testUpdateRequest(namespace, current, previous string) handlers.AdmissionRe
 func TestGeneratePolicies_UpdateHandling(t *testing.T) {
 	const namespace = "default"
 	const unchanged = `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"test","namespace":"default"},"data":{"key":"value"}}`
+	const unchangedWithBookkeepingDrift = `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"test","namespace":"default","resourceVersion":"10","managedFields":[{"manager":"kubectl-patch"}]},"data":{"key":"value"}}`
 	const changed = `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"test","namespace":"default"},"data":{"key":"changed"}}`
 
 	tests := []struct {
@@ -321,6 +391,13 @@ func TestGeneratePolicies_UpdateHandling(t *testing.T) {
 			name:         "synchronized no-op update is skipped",
 			synchronized: true,
 			current:      unchanged,
+			previous:     unchanged,
+			wantRequests: 0,
+		},
+		{
+			name:         "synchronized no-op update with bookkeeping metadata drift is skipped",
+			synchronized: true,
+			current:      unchangedWithBookkeepingDrift,
 			previous:     unchanged,
 			wantRequests: 0,
 		},
@@ -381,6 +458,7 @@ func TestGeneratePolicies_UpdateHandling(t *testing.T) {
 func TestGenerateNamespacedPolicies_UpdateHandling(t *testing.T) {
 	const namespace = "tenant-a"
 	const unchanged = `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"test","namespace":"tenant-a"},"data":{"key":"value"}}`
+	const unchangedWithBookkeepingDrift = `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"test","namespace":"tenant-a","resourceVersion":"10","managedFields":[{"manager":"kubectl-patch"}]},"data":{"key":"value"}}`
 	const changed = `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"test","namespace":"tenant-a"},"data":{"key":"changed"}}`
 
 	tests := []struct {
@@ -395,6 +473,13 @@ func TestGenerateNamespacedPolicies_UpdateHandling(t *testing.T) {
 			name:         "synchronized no-op update is skipped",
 			synchronized: true,
 			current:      unchanged,
+			previous:     unchanged,
+			wantRequests: 0,
+		},
+		{
+			name:         "synchronized no-op update with bookkeeping metadata drift is skipped",
+			synchronized: true,
+			current:      unchangedWithBookkeepingDrift,
 			previous:     unchanged,
 			wantRequests: 0,
 		},
