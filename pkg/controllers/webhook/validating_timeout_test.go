@@ -59,7 +59,7 @@ func TestBuildWebhookRulesAppliesDefaultTimeout(t *testing.T) {
 	}{
 		{name: "flag only applies to basic webhooks", defaultTimeout: 1, expected: 1},
 		{name: "default flag keeps the ten second default", defaultTimeout: 10, expected: 10},
-		{name: "larger flag than policy timeout wins", defaultTimeout: 30, policyTimeout: ptr.To[int32](5), expected: 5},
+		{name: "policy timeout overrides larger default", defaultTimeout: 30, policyTimeout: ptr.To[int32](5), expected: 5},
 		{name: "larger policy timeout than flag wins", defaultTimeout: 1, policyTimeout: ptr.To[int32](20), expected: 20},
 		{name: "timeout is capped at thirty seconds", defaultTimeout: 60, expected: 30},
 		{name: "policy timeout caps at thirty", defaultTimeout: 1, policyTimeout: ptr.To[int32](60), expected: 30},
