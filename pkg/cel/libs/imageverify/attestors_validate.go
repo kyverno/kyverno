@@ -81,6 +81,14 @@ func validateInlineCosign(cosign *v1beta1.Cosign) error {
 					return fmt.Errorf("cosign.keyless.identities[%d].%s must not be blank", j, f.name)
 				}
 			}
+			// For signatures in the legacy format, Cosign checks a regex instead of
+			// the exact value when both are set, so the exact value would be ignored.
+			if id.Issuer != "" && id.IssuerRegExp != "" {
+				return fmt.Errorf("cosign.keyless.identities[%d] must set only one of issuer or issuerRegExp", j)
+			}
+			if id.Subject != "" && id.SubjectRegExp != "" {
+				return fmt.Errorf("cosign.keyless.identities[%d] must set only one of subject or subjectRegExp", j)
+			}
 			if blank(id.Issuer) && blank(id.IssuerRegExp) {
 				return fmt.Errorf("cosign.keyless.identities[%d] must set issuer or issuerRegExp", j)
 			}

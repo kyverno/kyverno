@@ -247,7 +247,9 @@ unless it meets these rules:
 - A `cosign` attestor sets exactly one of `key`, `keyless`, or `certificate`.
 - A `key` sets exactly one of `data` or `kms`.
 - A `keyless` attestor sets one or more identities, and each identity sets
-  `issuer` or `issuerRegExp`, and `subject` or `subjectRegExp`. To accept every
+  exactly one of `issuer` or `issuerRegExp`, and exactly one of `subject` or
+  `subjectRegExp`. Cosign checks a regex instead of the exact value when both
+  are set, so setting both would drop the exact constraint. To accept every
   subject, set `subjectRegExp: ".*"` explicitly.
 - A `certificate` sets `cert.value`, and a `notary` attestor sets `certs.value`.
 - No attestor sets an `expression` field. Only ImageValidatingPolicy evaluates

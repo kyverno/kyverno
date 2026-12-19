@@ -38,6 +38,8 @@ func Test_validateInlineAttestors(t *testing.T) {
 		{"blank subject", v1beta1.Attestor{Cosign: &v1beta1.Cosign{Keyless: &v1beta1.Keyless{Identities: []v1beta1.Identity{{Issuer: "i", Subject: " "}}}}}, "subject must not be blank"},
 		{"blank subjectRegExp", v1beta1.Attestor{Cosign: &v1beta1.Cosign{Keyless: &v1beta1.Keyless{Identities: []v1beta1.Identity{{Issuer: "i", SubjectRegExp: "\t"}}}}}, "subjectRegExp must not be blank"},
 		{"blank subjectRegExp beside subject", v1beta1.Attestor{Cosign: &v1beta1.Cosign{Keyless: &v1beta1.Keyless{Identities: []v1beta1.Identity{{Issuer: "i", Subject: "s", SubjectRegExp: " "}}}}}, "subjectRegExp must not be blank"},
+		{"issuer and issuerRegExp", v1beta1.Attestor{Cosign: &v1beta1.Cosign{Keyless: &v1beta1.Keyless{Identities: []v1beta1.Identity{{Issuer: "i", IssuerRegExp: ".*", Subject: "s"}}}}}, "only one of issuer or issuerRegExp"},
+		{"subject and subjectRegExp", v1beta1.Attestor{Cosign: &v1beta1.Cosign{Keyless: &v1beta1.Keyless{Identities: []v1beta1.Identity{{Issuer: "i", Subject: "s", SubjectRegExp: ".*"}}}}}, "only one of subject or subjectRegExp"},
 		{"no subject", v1beta1.Attestor{Cosign: &v1beta1.Cosign{Keyless: &v1beta1.Keyless{Identities: []v1beta1.Identity{{Issuer: "i"}}}}}, "must set subject or subjectRegExp"},
 		{"subject expression", v1beta1.Attestor{Cosign: &v1beta1.Cosign{Keyless: &v1beta1.Keyless{Identities: []v1beta1.Identity{{Issuer: "i", SubjectExpression: "x"}}}}}, "not supported in inline attestors"},
 		{"empty certificate", v1beta1.Attestor{Cosign: &v1beta1.Cosign{Certificate: &v1beta1.Certificate{}}}, "cosign.certificate.cert.value must be set"},
