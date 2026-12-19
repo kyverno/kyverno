@@ -21,8 +21,10 @@ by its own handler package under `pkg/webhooks/resource/`:
   (`pkg/webhooks/updaterequest/generator.go`) to queue background generation as an `UpdateRequest`.
   Two cases create no `UpdateRequest`: a dry-run request returns immediately
   (`admissionutils.IsDryRun(request.AdmissionRequest)` guard), and an `UPDATE` to a policy with
-  synchronization enabled whose trigger content is unchanged (ignoring `resourceVersion` and
-  `managedFields`) is skipped (`isNoOpUpdate` in `handler.go`). Unsynchronized policies still
+  synchronization enabled whose resource rules do not allow `UPDATE` and whose trigger content
+  is unchanged (ignoring `resourceVersion` and `managedFields`) is skipped (`isNoOpUpdate` in
+  `handler.go`). Policies that can evaluate `UPDATE` still receive the request so request
+  context and metadata-dependent expressions continue to run. Unsynchronized policies still
   dispatch unchanged triggers. See
   [pkg/background/AGENTS.md](../background/AGENTS.md) for what happens after the `UpdateRequest` is
   created.

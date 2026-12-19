@@ -320,12 +320,76 @@ func TestIsNoOpUpdate(t *testing.T) {
 	}
 }
 
-func testGeneratingPolicySpec(synchronized bool) policiesv1beta1.GeneratingPolicySpec {
+func TestPolicyMayEvaluateUpdate(t *testing.T) {
+	rule := func(operations ...admissionregistrationv1.OperationType) admissionregistrationv1.NamedRuleWithOperations {
+		return admissionregistrationv1.NamedRuleWithOperations{
+			RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+				Operations: operations,
+			},
+		}
+	}
+	tests := []struct {
+		name           string
+		matchResources *admissionregistrationv1.MatchResources
+		expected       bool
+	}{
+		{
+			name:     "nil match constraints",
+			expected: true,
+		},
+		{
+			name:           "empty resource rules match every operation",
+			matchResources: &admissionregistrationv1.MatchResources{},
+			expected:       true,
+		},
+		{
+			name: "create only",
+			matchResources: &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{rule(admissionregistrationv1.Create)},
+			},
+			expected: false,
+		},
+		{
+			name: "update rule",
+			matchResources: &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{rule(admissionregistrationv1.Update)},
+			},
+			expected: true,
+		},
+		{
+			name: "operation all",
+			matchResources: &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{rule(admissionregistrationv1.OperationAll)},
+			},
+			expected: true,
+		},
+		{
+			name: "empty operations",
+			matchResources: &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{rule()},
+			},
+			expected: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			spec := policiesv1beta1.GeneratingPolicySpec{MatchConstraints: tt.matchResources}
+			assert.Equal(t, tt.expected, policyMayEvaluateUpdate(spec))
+		})
+	}
+}
+
+func testGeneratingPolicySpec(synchronized, matchesUpdate bool) policiesv1beta1.GeneratingPolicySpec {
+	operations := []admissionregistrationv1.OperationType{admissionregistrationv1.Create}
+	if matchesUpdate {
+		operations = append(operations, admissionregistrationv1.Update)
+	}
 	spec := policiesv1beta1.GeneratingPolicySpec{
 		MatchConstraints: &admissionregistrationv1.MatchResources{
 			ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
 				RuleWithOperations: admissionregistrationv1.RuleWithOperations{
-					Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Update},
+					Operations: operations,
 					Rule: admissionregistrationv1.Rule{
 						APIGroups:   []string{""},
 						APIVersions: []string{"v1"},
@@ -345,17 +409,17 @@ func testGeneratingPolicySpec(synchronized bool) policiesv1beta1.GeneratingPolic
 	return spec
 }
 
-func testGeneratingPolicy(name string, synchronized bool) *policiesv1beta1.GeneratingPolicy {
+func testGeneratingPolicy(name string, synchronized, matchesUpdate bool) *policiesv1beta1.GeneratingPolicy {
 	return &policiesv1beta1.GeneratingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
-		Spec:       testGeneratingPolicySpec(synchronized),
+		Spec:       testGeneratingPolicySpec(synchronized, matchesUpdate),
 	}
 }
 
-func testNamespacedGeneratingPolicy(namespace, name string, synchronized bool) *policiesv1beta1.NamespacedGeneratingPolicy {
+func testNamespacedGeneratingPolicy(namespace, name string, synchronized, matchesUpdate bool) *policiesv1beta1.NamespacedGeneratingPolicy {
 	return &policiesv1beta1.NamespacedGeneratingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
-		Spec:       testGeneratingPolicySpec(synchronized),
+		Spec:       testGeneratingPolicySpec(synchronized, matchesUpdate),
 	}
 }
 
@@ -382,45 +446,87 @@ func TestGeneratePolicies_UpdateHandling(t *testing.T) {
 	tests := []struct {
 		name            string
 		synchronized    bool
+		matchesUpdate   bool
 		current         string
 		previous        string
 		wantRequests    int
 		wantSynchronize bool
 	}{
 		{
-			name:         "synchronized no-op update is skipped",
-			synchronized: true,
-			current:      unchanged,
-			previous:     unchanged,
-			wantRequests: 0,
+			name:          "synchronized create-only no-op update is skipped",
+			synchronized:  true,
+			matchesUpdate: false,
+			current:       unchanged,
+			previous:      unchanged,
+			wantRequests:  0,
 		},
 		{
-			name:         "synchronized no-op update with bookkeeping metadata drift is skipped",
-			synchronized: true,
-			current:      unchangedWithBookkeepingDrift,
-			previous:     unchanged,
-			wantRequests: 0,
+			name:          "synchronized create-only no-op update with bookkeeping metadata drift is skipped",
+			synchronized:  true,
+			matchesUpdate: false,
+			current:       unchangedWithBookkeepingDrift,
+			previous:      unchanged,
+			wantRequests:  0,
 		},
 		{
-			name:            "synchronized changed update creates a synchronized request",
+			name:            "synchronized create-only changed update creates a synchronized request",
 			synchronized:    true,
+			matchesUpdate:   false,
 			current:         changed,
 			previous:        unchanged,
 			wantRequests:    1,
 			wantSynchronize: true,
 		},
 		{
-			name:            "unsynchronized no-op update still creates a request",
+			name:            "synchronized UPDATE-matching no-op update is still evaluated",
+			synchronized:    true,
+			matchesUpdate:   true,
+			current:         unchanged,
+			previous:        unchanged,
+			wantRequests:    1,
+			wantSynchronize: true,
+		},
+		{
+			name:            "synchronized UPDATE-matching no-op update with bookkeeping metadata drift is still evaluated",
+			synchronized:    true,
+			matchesUpdate:   true,
+			current:         unchangedWithBookkeepingDrift,
+			previous:        unchanged,
+			wantRequests:    1,
+			wantSynchronize: true,
+		},
+		{
+			name:            "synchronized UPDATE-matching changed update creates a synchronized request",
+			synchronized:    true,
+			matchesUpdate:   true,
+			current:         changed,
+			previous:        unchanged,
+			wantRequests:    1,
+			wantSynchronize: true,
+		},
+		{
+			name:            "unsynchronized UPDATE-matching no-op update still creates a request",
 			synchronized:    false,
+			matchesUpdate:   true,
 			current:         unchanged,
 			previous:        unchanged,
 			wantRequests:    1,
 			wantSynchronize: false,
 		},
 		{
-			name:            "unsynchronized changed update creates a request",
+			name:            "unsynchronized UPDATE-matching changed update creates a request",
 			synchronized:    false,
+			matchesUpdate:   true,
 			current:         changed,
+			previous:        unchanged,
+			wantRequests:    1,
+			wantSynchronize: false,
+		},
+		{
+			name:            "unsynchronized create-only no-op update still creates a request",
+			synchronized:    false,
+			matchesUpdate:   false,
+			current:         unchanged,
 			previous:        unchanged,
 			wantRequests:    1,
 			wantSynchronize: false,
@@ -432,7 +538,7 @@ func TestGeneratePolicies_UpdateHandling(t *testing.T) {
 			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{
 				cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
 			})
-			assert.NoError(t, indexer.Add(testGeneratingPolicy("test-policy", tt.synchronized)))
+			assert.NoError(t, indexer.Add(testGeneratingPolicy("test-policy", tt.synchronized, tt.matchesUpdate)))
 			generator := &recordingURGenerator{}
 			h := New(generator, policiesv1beta1listers.NewGeneratingPolicyLister(indexer), nil, "")
 
@@ -464,45 +570,87 @@ func TestGenerateNamespacedPolicies_UpdateHandling(t *testing.T) {
 	tests := []struct {
 		name            string
 		synchronized    bool
+		matchesUpdate   bool
 		current         string
 		previous        string
 		wantRequests    int
 		wantSynchronize bool
 	}{
 		{
-			name:         "synchronized no-op update is skipped",
-			synchronized: true,
-			current:      unchanged,
-			previous:     unchanged,
-			wantRequests: 0,
+			name:          "synchronized create-only no-op update is skipped",
+			synchronized:  true,
+			matchesUpdate: false,
+			current:       unchanged,
+			previous:      unchanged,
+			wantRequests:  0,
 		},
 		{
-			name:         "synchronized no-op update with bookkeeping metadata drift is skipped",
-			synchronized: true,
-			current:      unchangedWithBookkeepingDrift,
-			previous:     unchanged,
-			wantRequests: 0,
+			name:          "synchronized create-only no-op update with bookkeeping metadata drift is skipped",
+			synchronized:  true,
+			matchesUpdate: false,
+			current:       unchangedWithBookkeepingDrift,
+			previous:      unchanged,
+			wantRequests:  0,
 		},
 		{
-			name:            "synchronized changed update creates a synchronized request",
+			name:            "synchronized create-only changed update creates a synchronized request",
 			synchronized:    true,
+			matchesUpdate:   false,
 			current:         changed,
 			previous:        unchanged,
 			wantRequests:    1,
 			wantSynchronize: true,
 		},
 		{
-			name:            "unsynchronized no-op update still creates a request",
+			name:            "synchronized UPDATE-matching no-op update is still evaluated",
+			synchronized:    true,
+			matchesUpdate:   true,
+			current:         unchanged,
+			previous:        unchanged,
+			wantRequests:    1,
+			wantSynchronize: true,
+		},
+		{
+			name:            "synchronized UPDATE-matching no-op update with bookkeeping metadata drift is still evaluated",
+			synchronized:    true,
+			matchesUpdate:   true,
+			current:         unchangedWithBookkeepingDrift,
+			previous:        unchanged,
+			wantRequests:    1,
+			wantSynchronize: true,
+		},
+		{
+			name:            "synchronized UPDATE-matching changed update creates a synchronized request",
+			synchronized:    true,
+			matchesUpdate:   true,
+			current:         changed,
+			previous:        unchanged,
+			wantRequests:    1,
+			wantSynchronize: true,
+		},
+		{
+			name:            "unsynchronized UPDATE-matching no-op update still creates a request",
 			synchronized:    false,
+			matchesUpdate:   true,
 			current:         unchanged,
 			previous:        unchanged,
 			wantRequests:    1,
 			wantSynchronize: false,
 		},
 		{
-			name:            "unsynchronized changed update creates a request",
+			name:            "unsynchronized UPDATE-matching changed update creates a request",
 			synchronized:    false,
+			matchesUpdate:   true,
 			current:         changed,
+			previous:        unchanged,
+			wantRequests:    1,
+			wantSynchronize: false,
+		},
+		{
+			name:            "unsynchronized create-only no-op update still creates a request",
+			synchronized:    false,
+			matchesUpdate:   false,
+			current:         unchanged,
 			previous:        unchanged,
 			wantRequests:    1,
 			wantSynchronize: false,
@@ -514,7 +662,7 @@ func TestGenerateNamespacedPolicies_UpdateHandling(t *testing.T) {
 			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{
 				cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
 			})
-			assert.NoError(t, indexer.Add(testNamespacedGeneratingPolicy(namespace, "test-policy", tt.synchronized)))
+			assert.NoError(t, indexer.Add(testNamespacedGeneratingPolicy(namespace, "test-policy", tt.synchronized, tt.matchesUpdate)))
 			generator := &recordingURGenerator{}
 			h := New(generator, nil, policiesv1beta1listers.NewNamespacedGeneratingPolicyLister(indexer), "")
 

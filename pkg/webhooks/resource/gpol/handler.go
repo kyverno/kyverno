@@ -68,6 +68,26 @@ func withoutBookkeepingMetadata(object map[string]interface{}) map[string]interf
 	return normalized
 }
 
+// policyMayEvaluateUpdate reports whether any resource rule allows UPDATE. Such policies
+// must still receive the admission request because their match conditions or CEL
+// expressions can depend on request context and metadata normalized away above.
+func policyMayEvaluateUpdate(spec policiesv1beta1.GeneratingPolicySpec) bool {
+	if spec.MatchConstraints == nil || len(spec.MatchConstraints.ResourceRules) == 0 {
+		return true
+	}
+	for _, rule := range spec.MatchConstraints.ResourceRules {
+		if len(rule.Operations) == 0 {
+			return true
+		}
+		for _, operation := range rule.Operations {
+			if operation == admissionregistrationv1.Update || operation == admissionregistrationv1.OperationAll {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (h *handler) Generate(ctx context.Context, logger logr.Logger, request handlers.AdmissionRequest, _ string, _ time.Time) handlers.AdmissionResponse {
 	// Skip background generation for dry-run requests to honor the SideEffects: NoneOnDryRun contract.
 	if admissionutils.IsDryRun(request.AdmissionRequest) {
@@ -165,7 +185,7 @@ func (h *handler) generatePolicies(ctx context.Context, logger logr.Logger, requ
 			if request.Operation == admissionv1.Update {
 				synchronize = gpol.Spec.SynchronizationEnabled()
 			}
-			if synchronize && noOpUpdate {
+			if synchronize && !policyMayEvaluateUpdate(gpol.Spec) && noOpUpdate {
 				logger.V(4).Info("skipping no-op trigger update, object unchanged", "policy", policy, "trigger", triggerSpec.String())
 				continue
 			}
@@ -278,7 +298,7 @@ func (h *handler) generateNamespacedPolicies(ctx context.Context, logger logr.Lo
 			if request.Operation == admissionv1.Update {
 				synchronize = ngpol.Spec.SynchronizationEnabled()
 			}
-			if synchronize && noOpUpdate {
+			if synchronize && !policyMayEvaluateUpdate(ngpol.Spec) && noOpUpdate {
 				logger.V(4).Info("skipping no-op trigger update, object unchanged", "policy", policy, "namespace", namespace, "trigger", triggerSpec.String())
 				continue
 			}
