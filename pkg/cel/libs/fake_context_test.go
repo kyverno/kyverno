@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -402,4 +403,156 @@ func TestFakeContextProvider_ListResources(t *testing.T) {
 			assert.Equal(t, tt.wantIDs, itemIDs(got))
 		})
 	}
+}
+
+// A namespaced GeneratingPolicy passes its own namespace as the apply() argument, which satisfies
+// the namespace-boundary check, but a cluster-scoped resource still escapes that namespace. The
+// fake provider must reject it like the real one does, so an offline test cannot pass for a
+// generation the cluster would deny.
+func TestFakeGenerateResources_NamespacedPolicyRejectsClusterScoped(t *testing.T) {
+	cp := NewFakeContextProvider()
+	cp.SetRESTMapper(generateTestRESTMapper())
+	cp.SetGenerateContext("test-ngpol", "tenant-ns", "trigger", "default", "v1", "", "ConfigMap", "trigger-uid", false, false)
+
+	err := cp.GenerateResources("tenant-ns", []map[string]any{clusterRoleBinding()})
+	assert.Error(t, err, "namespaced policy must not generate a cluster-scoped resource")
+	assert.Contains(t, err.Error(), "cross-scope generation denied")
+	assert.Empty(t, cp.GetGeneratedResources())
+}
+
+// A namespaced resource generated into the policy namespace is still allowed.
+func TestFakeGenerateResources_NamespacedPolicyAllowsNamespaced(t *testing.T) {
+	cp := NewFakeContextProvider()
+	cp.SetRESTMapper(generateTestRESTMapper())
+	cp.SetGenerateContext("test-ngpol", "tenant-ns", "trigger", "default", "v1", "", "ConfigMap", "trigger-uid", false, false)
+
+	cm := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata":   map[string]any{"name": "data", "namespace": "tenant-ns"},
+	}
+	require.NoError(t, cp.GenerateResources("tenant-ns", []map[string]any{cm}))
+	require.Len(t, cp.GetGeneratedResources(), 1)
+	assert.Equal(t, "tenant-ns", cp.GetGeneratedResources()[0].GetNamespace())
+}
+
+// A cluster-scoped policy uses an empty namespace argument and may still generate cluster-scoped
+// resources.
+func TestFakeGenerateResources_ClusterScopedPolicyAllowsClusterScoped(t *testing.T) {
+	cp := NewFakeContextProvider()
+	cp.SetRESTMapper(generateTestRESTMapper())
+	cp.SetGenerateContext("test-gpol", "", "trigger", "", "v1", "", "Namespace", "trigger-uid", false, false)
+
+	require.NoError(t, cp.GenerateResources("", []map[string]any{clusterRoleBinding()}))
+	require.Len(t, cp.GetGeneratedResources(), 1)
+	assert.Empty(t, cp.GetGeneratedResources()[0].GetNamespace())
+}
+
+// A List containing a cluster-scoped item is subject to the same cross-scope check.
+func TestFakeGenerateResources_NamespacedPolicyRejectsClusterScopedListItem(t *testing.T) {
+	cp := NewFakeContextProvider()
+	cp.SetRESTMapper(generateTestRESTMapper())
+	cp.SetGenerateContext("test-ngpol", "tenant-ns", "trigger", "default", "v1", "", "ConfigMap", "trigger-uid", false, false)
+
+	list := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "List",
+		"items":      []any{clusterRoleBinding()},
+	}
+	err := cp.GenerateResources("tenant-ns", []map[string]any{list})
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "cross-scope generation denied")
+	assert.Empty(t, cp.GetGeneratedResources())
+}
+
+func fakeScopeTestRESTMapper() meta.RESTMapper {
+	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{
+		{Version: "v1"},
+		{Group: "rbac.authorization.k8s.io", Version: "v1"},
+	})
+	mapper.Add(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}, meta.RESTScopeNamespace)
+	mapper.Add(schema.GroupVersionKind{Version: "v1", Kind: "Namespace"}, meta.RESTScopeRoot)
+	mapper.Add(schema.GroupVersionKind{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "ClusterRoleBinding"}, meta.RESTScopeRoot)
+	return mapper
+}
+
+// A cluster-scoped policy may pass a non-empty namespace argument, but the cluster-scoped target
+// must not keep that namespace, for a single resource and for items of a typed List.
+func TestFakeGenerateResources_ClusterScopedPolicyClearsNamespace(t *testing.T) {
+	cp := NewFakeContextProvider()
+	cp.SetRESTMapper(fakeScopeTestRESTMapper())
+	cp.SetGenerateContext("test-gpol", "", "trigger", "tenant-ns", "v1", "", "ConfigMap", "trigger-uid", false, false)
+
+	require.NoError(t, cp.GenerateResources("tenant-ns", []map[string]any{clusterRoleBinding()}))
+	require.Len(t, cp.GetGeneratedResources(), 1)
+	assert.Empty(t, cp.GetGeneratedResources()[0].GetNamespace())
+
+	cp.ClearGeneratedResources()
+	list := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "NamespaceList",
+		"items": []any{
+			map[string]any{"metadata": map[string]any{"name": "ns-one"}},
+		},
+	}
+	require.NoError(t, cp.GenerateResources("tenant-ns", []map[string]any{list}))
+	require.Len(t, cp.GetGeneratedResources(), 1)
+	assert.Empty(t, cp.GetGeneratedResources()[0].GetNamespace())
+	assert.Equal(t, "Namespace", cp.GetGeneratedResources()[0].GetKind())
+	assert.Equal(t, "v1", cp.GetGeneratedResources()[0].GetAPIVersion())
+}
+
+// Items of a typed list may omit apiVersion and kind. They inherit them from the list so the scope
+// check sees the item's actual type.
+func TestFakeGenerateResources_NamespacedPolicyRejectsTypedClusterScopedList(t *testing.T) {
+	cp := NewFakeContextProvider()
+	cp.SetRESTMapper(fakeScopeTestRESTMapper())
+	cp.SetGenerateContext("test-ngpol", "tenant-ns", "trigger", "default", "v1", "", "ConfigMap", "trigger-uid", false, false)
+
+	list := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "NamespaceList",
+		"items": []any{
+			map[string]any{"metadata": map[string]any{"name": "should-not-exist"}},
+		},
+	}
+	err := cp.GenerateResources("tenant-ns", []map[string]any{list})
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "cross-scope generation denied")
+	assert.Empty(t, cp.GetGeneratedResources())
+}
+
+func TestFakeGenerateResources_NamespacedPolicyAllowsTypedNamespacedList(t *testing.T) {
+	cp := NewFakeContextProvider()
+	cp.SetRESTMapper(fakeScopeTestRESTMapper())
+	cp.SetGenerateContext("test-ngpol", "tenant-ns", "trigger", "default", "v1", "", "ConfigMap", "trigger-uid", false, false)
+
+	list := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMapList",
+		"items": []any{
+			map[string]any{"metadata": map[string]any{"name": "allowed"}},
+		},
+	}
+	require.NoError(t, cp.GenerateResources("tenant-ns", []map[string]any{list}))
+	require.Len(t, cp.GetGeneratedResources(), 1)
+	assert.Equal(t, "ConfigMap", cp.GetGeneratedResources()[0].GetKind())
+	assert.Equal(t, "tenant-ns", cp.GetGeneratedResources()[0].GetNamespace())
+}
+
+// When the offline mapper does not know a generated kind, a namespaced policy must not be assumed
+// to generate a namespaced resource; the scope is reported as indeterminate.
+func TestFakeGenerateResources_NamespacedPolicyRejectsUnknownScope(t *testing.T) {
+	cp := NewFakeContextProvider()
+	cp.SetRESTMapper(fakeScopeTestRESTMapper())
+	cp.SetGenerateContext("test-ngpol", "tenant-ns", "trigger", "default", "v1", "", "ConfigMap", "trigger-uid", false, false)
+
+	err := cp.GenerateResources("tenant-ns", []map[string]any{{
+		"apiVersion": "example.com/v1",
+		"kind":       "Widget",
+		"metadata":   map[string]any{"name": "widget"},
+	}})
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "unable to determine scope")
+	assert.Empty(t, cp.GetGeneratedResources())
 }

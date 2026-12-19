@@ -19,9 +19,18 @@ var apiGroupResources []byte
 
 // APIGroupResource for --crd flag
 var _apiGroupResources = sync.OnceValues(func() ([]*restmapper.APIGroupResources, error) {
-	var out []*restmapper.APIGroupResources
-	err := json.Unmarshal(apiGroupResources, &out)
-	return out, err
+	var decoded []*restmapper.APIGroupResources
+	if err := json.Unmarshal(apiGroupResources, &decoded); err != nil {
+		return nil, err
+	}
+	bundled, err := bundledCRDGroupResources()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*restmapper.APIGroupResources, 0, len(decoded)+len(bundled))
+	out = append(out, decoded...)
+	out = append(out, bundled...)
+	return out, nil
 })
 
 func Crds() (fs.FS, error) {
