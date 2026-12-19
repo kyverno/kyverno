@@ -550,11 +550,6 @@ func (c *controller) needsReconcile(
 			actual[key] = value
 		}
 	}
-	for key := range actual {
-		if _, ok := expected[key]; !ok {
-			return reportutils.GetResourceHash(reportMetadata), true, true, nil
-		}
-	}
 	if !datautils.DeepEqual(expected, actual) {
 		return reportutils.GetResourceHash(reportMetadata), true, false, nil
 	}
@@ -656,6 +651,15 @@ func (c *controller) reconcileReport(
 				}
 			}
 			label := policyNameToLabel[result.Policy]
+			if label == "" {
+				if staleLabel, ok := policyLabelFromResult(result); ok {
+					_, inActual := actual[staleLabel]
+					_, inExpected := expected[staleLabel]
+					if inActual && !inExpected {
+						continue
+					}
+				}
+			}
 			vapBindingLabel := policyNameToLabel[result.Properties["binding"]]
 			mapBindingLabel := policyNameToLabel[result.Properties["mapBinding"]]
 			if (label != "" && expected[label] == actual[label]) ||
@@ -729,6 +733,29 @@ func (c *controller) reconcileReport(
 		return c.storeReport(ctx, observed, desired)
 	}
 	return nil
+}
+
+func policyLabelFromResult(result openreportsv1alpha1.ReportResult) (string, bool) {
+	_, name, err := cache.SplitMetaNamespaceKey(result.Policy)
+	if err != nil || name == "" {
+		return "", false
+	}
+	switch result.Source {
+	case reportutils.SourceValidatingPolicy:
+		return reportutils.LabelPrefixValidatingPolicy + name, true
+	case reportutils.SourceImageValidatingPolicy:
+		return reportutils.LabelPrefixImageValidatingPolicy + name, true
+	case reportutils.SourceMutatingPolicy:
+		return reportutils.LabelPrefixMutatingPolicy + name, true
+	case reportutils.SourceGeneratingPolicy:
+		return reportutils.LabelPrefixGeneratingPolicy + name, true
+	case reportutils.SourceValidatingAdmissionPolicy:
+		return reportutils.LabelPrefixValidatingAdmissionPolicy + name, true
+	case reportutils.SourceMutatingAdmissionPolicy:
+		return reportutils.LabelPrefixMutatingAdmissionPolicy + name, true
+	default:
+		return "", false
+	}
 }
 
 func (c *controller) storeReport(ctx context.Context, observed, desired reportsv1.ReportInterface) error {
