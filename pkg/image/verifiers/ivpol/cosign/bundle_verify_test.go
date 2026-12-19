@@ -400,7 +400,7 @@ func Test_V3Bundle_KeyAttestor_InlineTrustedRoot_TlogIgnored(t *testing.T) {
 			attestor := &v1beta1.Attestor{Name: "test", Cosign: att}
 			v := NewVerifier(nil, logr.Discard())
 
-			cOpts, bundles, _, err := v.buildCheckOptsWithBundleDetection(context.TODO(), att, img)
+			cOpts, _, bundles, _, err := v.buildCheckOptsWithBundleDetection(context.TODO(), att, img)
 			require.NoError(t, err)
 			assert.True(t, cOpts.NewBundleFormat)
 			assert.NotEmpty(t, bundles)
@@ -443,7 +443,7 @@ func Test_V3Bundle_CertChainOnlyAttestor_InlineTrustedRoot_NoSignedTimestamps(t 
 	}
 	v := NewVerifier(nil, logr.Discard())
 
-	cOpts, bundles, _, err := v.buildCheckOptsWithBundleDetection(context.TODO(), att, img)
+	cOpts, _, bundles, _, err := v.buildCheckOptsWithBundleDetection(context.TODO(), att, img)
 	require.NoError(t, err)
 	assert.True(t, cOpts.NewBundleFormat)
 	assert.NotEmpty(t, bundles)
