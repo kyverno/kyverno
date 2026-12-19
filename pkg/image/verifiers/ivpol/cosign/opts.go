@@ -164,6 +164,37 @@ func checkOptions(ctx context.Context, att *v1beta1.Cosign, baseROpts []remote.O
 		opts.TrustedMaterial = trust.trustedRoot
 	}
 
+	// An inline trustedRoot carries its own Sigstore trust material, so it is
+	// honored on the fast path too: skipping TUF, Rekor and CTLog does not make
+	// the inline root unnecessary, and with no TUF-derived root to fall back to
+	// it is the only trust material available. Resolving before the TSA block
+	// below also lets a timestamping authority wrap an inline root. Without an
+	// inline root TrustedMaterial stays an untyped nil, so callers that branch on
+	// TrustedMaterial != nil (cosign's "a trusted root is required" guard, the
+	// TSA wrapping below, shouldUseSignedTimestamps) behave as before.
+	if skipSigstoreInfra && att.TrustedRoot != nil && att.TrustedRoot.Value != "" {
+		tr, err := parseInlineTrustedRoot(att.TrustedRoot.Value)
+		if err != nil {
+			return nil, fmt.Errorf("failed to resolve trusted material: %w", err)
+		}
+		opts.TrustedMaterial = tr
+	}
+
+	// cosign ignores RootCerts once TrustedMaterial is set, so a certificate
+	// attestor's certChain would no longer be enforced next to an inline
+	// trustedRoot, whether or not the transparency log is ignored. Keep it
+	// enforced by requiring signing certificates to chain to both. This runs
+	// before the TSA block below so a timestamping authority wraps the
+	// constrained material.
+	if opts.TrustedMaterial != nil && att.TrustedRoot != nil && att.TrustedRoot.Value != "" &&
+		att.Certificate != nil && att.Certificate.CertificateChain != nil && att.Certificate.CertificateChain.Value != "" {
+		constrained, err := newCertChainConstrainedMaterial(opts.TrustedMaterial, []byte(att.Certificate.CertificateChain.Value))
+		if err != nil {
+			return nil, err
+		}
+		opts.TrustedMaterial = constrained
+	}
+
 	if att.CTLog != nil {
 		opts.IgnoreSCT = att.CTLog.InsecureIgnoreSCT
 		opts.IgnoreTlog = att.CTLog.InsecureIgnoreTlog
@@ -243,12 +274,31 @@ func checkOptions(ctx context.Context, att *v1beta1.Cosign, baseROpts []remote.O
 			if err != nil {
 				return nil, fmt.Errorf("failed to load public key from %s: %w", att.Key.KMS, err)
 			}
+		} else {
+			// A key attestor with neither data nor kms carries no verifier material.
+			// data, kms and expression are all optional in the CRD with no one-of
+			// rule, and an expression is resolved into Data before checkOptions runs
+			// (variables.CompiledAttestor.Evaluate), so nothing can populate it later.
+			//
+			// This used to fail closed only incidentally: TrustedMaterial stayed nil
+			// on this path, so cosign's "a trusted root is required" guard tripped.
+			// Now that an inline trustedRoot is resolved here, the trusted root alone
+			// would satisfy that guard and cosign would attempt identity-based
+			// verification with no key and no identities configured, since Identities
+			// is only populated for a keyless attestor. Reject it explicitly instead.
+			//
+			// Only the key branch is checked. A certificate attestor legitimately
+			// leaves SigVerifier nil when it supplies certChain without a leaf cert,
+			// which is the identity-based configuration issue #17562 is about.
+			return nil, fmt.Errorf("key attestor requires one of data, kms or expression")
 		}
 		return opts, nil
 	}
 
 	if att.Certificate != nil {
-		if att.Certificate.Certificate != nil && att.Certificate.Certificate.Value != "" {
+		hasCert := att.Certificate.Certificate != nil && att.Certificate.Certificate.Value != ""
+		hasChain := att.Certificate.CertificateChain != nil && att.Certificate.CertificateChain.Value != ""
+		if hasCert {
 			// load cert and optionally a cert chain as a verifier
 			cert, err := certFromBytes([]byte(att.Certificate.Certificate.Value))
 			if err != nil {
@@ -287,6 +337,13 @@ func checkOptions(ctx context.Context, att *v1beta1.Cosign, baseROpts []remote.O
 				return nil, fmt.Errorf("failed to load certificates: %w", err)
 			}
 			opts.RootCerts = cp
+		}
+		if !hasCert && !hasChain {
+			// A certificate attestor with neither certificate nor certChain carries
+			// no verifier material, for the same reasons as the key attestor above:
+			// with an inline trustedRoot it would accept any certificate that
+			// chains to that root. A certChain-only attestor stays valid.
+			return nil, fmt.Errorf("certificate attestor requires a certificate or certChain")
 		}
 
 		return opts, nil
