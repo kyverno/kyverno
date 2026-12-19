@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: noop-downstream-ns
+  namespace: noop-sync-policy-ns
+data:
+  owner: noop-trigger

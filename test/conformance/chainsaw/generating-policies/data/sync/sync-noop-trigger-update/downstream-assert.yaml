@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: noop-downstream
+  namespace: sync-noop-trigger-update
+data:
+  owner: sync-noop-trigger-update

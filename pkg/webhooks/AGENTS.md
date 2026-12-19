@@ -18,9 +18,14 @@ by its own handler package under `pkg/webhooks/resource/`:
   `/mpol/*policies` / `/nmpol/*policies`.
 - `pkg/webhooks/resource/gpol` — `GeneratingPolicy`/`NamespacedGeneratingPolicy`, served at
   `/gpol/*policies` / `/ngpol/*policies`. For non-dry-run requests it calls `h.urGenerator.Apply`
-  (`pkg/webhooks/updaterequest/generator.go`) to queue background generation as an `UpdateRequest`;
-  a dry-run request returns immediately with no `UpdateRequest` created
-  (`admissionutils.IsDryRun(request.AdmissionRequest)` guard). See
+  (`pkg/webhooks/updaterequest/generator.go`) to queue background generation as an `UpdateRequest`.
+  Two cases create no `UpdateRequest`: a dry-run request returns immediately
+  (`admissionutils.IsDryRun(request.AdmissionRequest)` guard), and an `UPDATE` to a policy with
+  synchronization enabled whose source resource is not matched by an `UPDATE`-allowing resource
+  rule and whose trigger content is unchanged (ignoring `resourceVersion` and `managedFields`) is
+  skipped (`isNoOpUpdate` in `handler.go`). Policies that can evaluate `UPDATE` still receive the
+  request so request context and metadata-dependent expressions continue to run. Unsynchronized policies still
+  dispatch unchanged triggers. See
   [pkg/background/AGENTS.md](../background/AGENTS.md) for what happens after the `UpdateRequest` is
   created.
 
