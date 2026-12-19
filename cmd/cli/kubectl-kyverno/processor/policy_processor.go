@@ -793,17 +793,20 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 }
 
 func (p *PolicyProcessor) processGenerateResponse(response engineapi.EngineResponse, resourcePath string) error {
-	generatedResources := []*unstructured.Unstructured{}
 	for _, rule := range response.PolicyResponse.Rules {
-		gen := rule.GeneratedResources()
-		generatedResources = append(generatedResources, gen...)
-	}
-	for _, r := range generatedResources {
-		err := p.printOutput(r.Object, response, resourcePath, true)
-		if err != nil {
-			return fmt.Errorf("failed to print generate result (%w)", err)
+		if rule.Status() == engineapi.RuleStatusError {
+			// Do not render resources written before the error: the caller reports the error,
+			// and printing these alongside "Generation completed successfully." would present an
+			// incomplete generation as a successful one.
+			continue
 		}
-		fmt.Fprintf(p.Out, "\n\nGenerate:\nGeneration completed successfully.")
+		for _, r := range rule.GeneratedResources() {
+			err := p.printOutput(r.Object, response, resourcePath, true)
+			if err != nil {
+				return fmt.Errorf("failed to print generate result (%w)", err)
+			}
+			fmt.Fprintf(p.Out, "\n\nGenerate:\nGeneration completed successfully.")
+		}
 	}
 	return nil
 }

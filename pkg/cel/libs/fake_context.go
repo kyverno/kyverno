@@ -177,41 +177,56 @@ func (cp *FakeContextProvider) SetRESTMapper(restMapper meta.RESTMapper) {
 	cp.restMapper = restMapper
 }
 
-func (cp *FakeContextProvider) isNamespacedResource(apiVersion, kind string) bool {
-	if cp.restMapper == nil || apiVersion == "" || kind == "" {
-		return true
+// isNamespacedResource reports whether the generated resource is namespaced. When the offline
+// RESTMapper cannot resolve its scope and the policy is namespaced, it returns an error instead of
+// assuming namespaced: assuming namespaced would let a namespaced policy generate a cluster-scoped
+// resource that live discovery would reject.
+func (cp *FakeContextProvider) isNamespacedResource(apiVersion, kind string) (bool, error) {
+	if cp.restMapper == nil {
+		return true, nil
+	}
+	if apiVersion == "" || kind == "" {
+		if cp.policyNamespace != "" {
+			return false, fmt.Errorf("unable to determine scope of generated resource with apiVersion %q and kind %q", apiVersion, kind)
+		}
+		return true, nil
 	}
 	groupVersion, err := schema.ParseGroupVersion(apiVersion)
 	if err != nil {
-		return true
+		if cp.policyNamespace != "" {
+			return false, fmt.Errorf("unable to determine scope of generated resource %s/%s: %w", apiVersion, kind, err)
+		}
+		return true, nil
 	}
 	r, err := cp.restMapper.RESTMapping(schema.GroupKind{Group: groupVersion.Group, Kind: kind}, groupVersion.Version)
 	if err != nil || r.Scope == nil {
-		return true
+		if cp.policyNamespace != "" {
+			if err != nil {
+				return false, fmt.Errorf("unable to determine scope of generated resource %s/%s: %w", apiVersion, kind, err)
+			}
+			return false, fmt.Errorf("unable to determine scope of generated resource %s/%s: no REST scope", apiVersion, kind)
+		}
+		return true, nil
 	}
-	return r.Scope.Name() == meta.RESTScopeNameNamespace
+	return r.Scope.Name() == meta.RESTScopeNameNamespace, nil
 }
 
 func (cp *FakeContextProvider) GenerateResources(namespace string, dataList []map[string]any) error {
 	for _, data := range dataList {
 		resource := &unstructured.Unstructured{Object: data}
 
-		var items []*unstructured.Unstructured
-		if resource.IsList() {
-			resourceList, err := resource.ToList()
-			if err != nil {
-				return err
-			}
-			for i := range resourceList.Items {
-				items = append(items, &resourceList.Items[i])
-			}
-		} else {
-			items = append(items, resource)
+		items, err := generatedItems(resource)
+		if err != nil {
+			return err
 		}
 
 		for _, item := range items {
+			namespaced, err := cp.isNamespacedResource(item.GetAPIVersion(), item.GetKind())
+			if err != nil {
+				return err
+			}
 			targetNamespace := namespace
-			if !cp.isNamespacedResource(item.GetAPIVersion(), item.GetKind()) {
+			if !namespaced {
 				// A non-empty namespace means the call is scoped to a single namespace, which
 				// for a namespaced policy is its own namespace (enforced in the generator lib).
 				// Cluster-scoped resources have no namespace, so generating one would escape

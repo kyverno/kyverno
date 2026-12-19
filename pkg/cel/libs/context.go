@@ -284,17 +284,9 @@ func (cp *contextProvider) GenerateResourcesContext(ctx context.Context, namespa
 	for _, data := range dataList {
 		resource := &unstructured.Unstructured{Object: data}
 
-		var items []*unstructured.Unstructured
-		if resource.IsList() {
-			resourceList, err := resource.ToList()
-			if err != nil {
-				return err
-			}
-			for i := range resourceList.Items {
-				items = append(items, &resourceList.Items[i])
-			}
-		} else {
-			items = append(items, resource)
+		items, err := generatedItems(resource)
+		if err != nil {
+			return err
 		}
 
 		for _, item := range items {

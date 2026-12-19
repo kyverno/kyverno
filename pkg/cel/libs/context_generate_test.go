@@ -581,3 +581,43 @@ func TestGenerateResources_ServerSideApply_UnmanagedExistingResourceNotAdopted(t
 	assert.False(t, mock.applyCalled, "ApplyResource must not be called for unmanaged pre-existing resources")
 	assert.Empty(t, cp.GetGeneratedResources(), "unmanaged pre-existing resources must not be adopted")
 }
+
+func TestGenerateResources_NamespacedPolicyRejectsTypedClusterScopedList(t *testing.T) {
+	cp := &contextProvider{
+		cliEvaluation: true,
+		restMapper:    generateTestRESTMapper(),
+	}
+	cp.SetGenerateContext("test-ngpol", "tenant-ns", "trigger", "tenant-ns", "v1", "", "Namespace", "trigger-uid", false, false)
+
+	list := map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1",
+		"kind":       "ClusterRoleBindingList",
+		"items": []any{
+			map[string]any{"metadata": map[string]any{"name": "escalate"}},
+		},
+	}
+	err := cp.GenerateResources("tenant-ns", []map[string]any{list})
+	assert.Error(t, err, "namespaced policy must not generate a cluster-scoped typed list")
+	assert.Contains(t, err.Error(), "cross-scope generation denied")
+	assert.Empty(t, cp.GetGeneratedResources())
+}
+
+func TestGenerateResources_NamespacedPolicyAllowsTypedNamespacedList(t *testing.T) {
+	cp := &contextProvider{
+		cliEvaluation: true,
+		restMapper:    generateTestRESTMapper(),
+	}
+	cp.SetGenerateContext("test-ngpol", "tenant-ns", "trigger", "tenant-ns", "v1", "", "ConfigMap", "trigger-uid", false, false)
+
+	list := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMapList",
+		"items": []any{
+			map[string]any{"metadata": map[string]any{"name": "data"}},
+		},
+	}
+	require.NoError(t, cp.GenerateResources("tenant-ns", []map[string]any{list}))
+	require.Len(t, cp.GetGeneratedResources(), 1)
+	assert.Equal(t, "ConfigMap", cp.GetGeneratedResources()[0].GetKind())
+	assert.Equal(t, "tenant-ns", cp.GetGeneratedResources()[0].GetNamespace())
+}
