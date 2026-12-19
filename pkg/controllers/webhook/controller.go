@@ -951,7 +951,7 @@ func (c *controller) buildForJSONPoliciesMutation(cfg config.Configuration, caBu
 		nmpols,
 		c.celExpressionCache)...)
 	// Only the (namespaced) MutatingPolicy webhooks are reinvoked; the image
-	// verification webhooks below keep the API default.
+	// verification webhooks below use the same per-policy/controller timeout.
 	mutatingPolicyWebhooks := len(validate)
 
 	ivpols, err := c.getImageValidatingPolicies()
