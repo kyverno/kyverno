@@ -16,6 +16,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/webhooks/handlers"
 	"github.com/stretchr/testify/assert"
 	admissionv1 "k8s.io/api/admission/v1"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -250,29 +251,42 @@ func TestIsNoOpUpdate(t *testing.T) {
 	}
 }
 
-func testSynchronizedGeneratingPolicy(name string) *policiesv1beta1.GeneratingPolicy {
+func testGeneratingPolicySpec(synchronized bool) policiesv1beta1.GeneratingPolicySpec {
+	spec := policiesv1beta1.GeneratingPolicySpec{
+		MatchConstraints: &admissionregistrationv1.MatchResources{
+			ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+				RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+					Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Update},
+					Rule: admissionregistrationv1.Rule{
+						APIGroups:   []string{""},
+						APIVersions: []string{"v1"},
+						Resources:   []string{"configmaps"},
+					},
+				},
+			}},
+		},
+	}
+	if synchronized {
+		spec.EvaluationConfiguration = &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+			SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{
+				Enabled: ptr.To(true),
+			},
+		}
+	}
+	return spec
+}
+
+func testGeneratingPolicy(name string, synchronized bool) *policiesv1beta1.GeneratingPolicy {
 	return &policiesv1beta1.GeneratingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
-		Spec: policiesv1beta1.GeneratingPolicySpec{
-			EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
-				SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{
-					Enabled: ptr.To(true),
-				},
-			},
-		},
+		Spec:       testGeneratingPolicySpec(synchronized),
 	}
 }
 
-func testSynchronizedNamespacedGeneratingPolicy(namespace, name string) *policiesv1beta1.NamespacedGeneratingPolicy {
+func testNamespacedGeneratingPolicy(namespace, name string, synchronized bool) *policiesv1beta1.NamespacedGeneratingPolicy {
 	return &policiesv1beta1.NamespacedGeneratingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
-		Spec: policiesv1beta1.GeneratingPolicySpec{
-			EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
-				SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{
-					Enabled: ptr.To(true),
-				},
-			},
-		},
+		Spec:       testGeneratingPolicySpec(synchronized),
 	}
 }
 
@@ -296,22 +310,43 @@ func TestGeneratePolicies_UpdateHandling(t *testing.T) {
 	const changed = `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"test","namespace":"default"},"data":{"key":"changed"}}`
 
 	tests := []struct {
-		name         string
-		current      string
-		previous     string
-		wantRequests int
+		name            string
+		synchronized    bool
+		current         string
+		previous        string
+		wantRequests    int
+		wantSynchronize bool
 	}{
 		{
-			name:         "no-op update is skipped",
+			name:         "synchronized no-op update is skipped",
+			synchronized: true,
 			current:      unchanged,
 			previous:     unchanged,
 			wantRequests: 0,
 		},
 		{
-			name:         "changed update creates a synchronized request",
-			current:      changed,
-			previous:     unchanged,
-			wantRequests: 1,
+			name:            "synchronized changed update creates a synchronized request",
+			synchronized:    true,
+			current:         changed,
+			previous:        unchanged,
+			wantRequests:    1,
+			wantSynchronize: true,
+		},
+		{
+			name:            "unsynchronized no-op update still creates a request",
+			synchronized:    false,
+			current:         unchanged,
+			previous:        unchanged,
+			wantRequests:    1,
+			wantSynchronize: false,
+		},
+		{
+			name:            "unsynchronized changed update creates a request",
+			synchronized:    false,
+			current:         changed,
+			previous:        unchanged,
+			wantRequests:    1,
+			wantSynchronize: false,
 		},
 	}
 
@@ -320,7 +355,7 @@ func TestGeneratePolicies_UpdateHandling(t *testing.T) {
 			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{
 				cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
 			})
-			assert.NoError(t, indexer.Add(testSynchronizedGeneratingPolicy("test-policy")))
+			assert.NoError(t, indexer.Add(testGeneratingPolicy("test-policy", tt.synchronized)))
 			generator := &recordingURGenerator{}
 			h := New(generator, policiesv1beta1listers.NewGeneratingPolicyLister(indexer), nil, "")
 
@@ -335,7 +370,7 @@ func TestGeneratePolicies_UpdateHandling(t *testing.T) {
 				assert.Equal(t, kyvernov2.CELGenerate, requests[0].Type)
 				assert.Equal(t, "test-policy", requests[0].Policy)
 				assert.Len(t, requests[0].RuleContext, 1)
-				assert.True(t, requests[0].RuleContext[0].Synchronize)
+				assert.Equal(t, tt.wantSynchronize, requests[0].RuleContext[0].Synchronize)
 				assert.False(t, requests[0].RuleContext[0].DeleteDownstream)
 				assert.Equal(t, "test", requests[0].RuleContext[0].Trigger.Name)
 			}
@@ -349,22 +384,43 @@ func TestGenerateNamespacedPolicies_UpdateHandling(t *testing.T) {
 	const changed = `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"test","namespace":"tenant-a"},"data":{"key":"changed"}}`
 
 	tests := []struct {
-		name         string
-		current      string
-		previous     string
-		wantRequests int
+		name            string
+		synchronized    bool
+		current         string
+		previous        string
+		wantRequests    int
+		wantSynchronize bool
 	}{
 		{
-			name:         "no-op update is skipped",
+			name:         "synchronized no-op update is skipped",
+			synchronized: true,
 			current:      unchanged,
 			previous:     unchanged,
 			wantRequests: 0,
 		},
 		{
-			name:         "changed update creates a synchronized request",
-			current:      changed,
-			previous:     unchanged,
-			wantRequests: 1,
+			name:            "synchronized changed update creates a synchronized request",
+			synchronized:    true,
+			current:         changed,
+			previous:        unchanged,
+			wantRequests:    1,
+			wantSynchronize: true,
+		},
+		{
+			name:            "unsynchronized no-op update still creates a request",
+			synchronized:    false,
+			current:         unchanged,
+			previous:        unchanged,
+			wantRequests:    1,
+			wantSynchronize: false,
+		},
+		{
+			name:            "unsynchronized changed update creates a request",
+			synchronized:    false,
+			current:         changed,
+			previous:        unchanged,
+			wantRequests:    1,
+			wantSynchronize: false,
 		},
 	}
 
@@ -373,7 +429,7 @@ func TestGenerateNamespacedPolicies_UpdateHandling(t *testing.T) {
 			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{
 				cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
 			})
-			assert.NoError(t, indexer.Add(testSynchronizedNamespacedGeneratingPolicy(namespace, "test-policy")))
+			assert.NoError(t, indexer.Add(testNamespacedGeneratingPolicy(namespace, "test-policy", tt.synchronized)))
 			generator := &recordingURGenerator{}
 			h := New(generator, nil, policiesv1beta1listers.NewNamespacedGeneratingPolicyLister(indexer), "")
 
@@ -388,7 +444,7 @@ func TestGenerateNamespacedPolicies_UpdateHandling(t *testing.T) {
 				assert.Equal(t, kyvernov2.CELGenerate, requests[0].Type)
 				assert.Equal(t, "tenant-a/test-policy", requests[0].Policy)
 				assert.Len(t, requests[0].RuleContext, 1)
-				assert.True(t, requests[0].RuleContext[0].Synchronize)
+				assert.Equal(t, tt.wantSynchronize, requests[0].RuleContext[0].Synchronize)
 				assert.False(t, requests[0].RuleContext[0].DeleteDownstream)
 				assert.Equal(t, "test", requests[0].RuleContext[0].Trigger.Name)
 			}

@@ -20,8 +20,9 @@ by its own handler package under `pkg/webhooks/resource/`:
   `/gpol/*policies` / `/ngpol/*policies`. For non-dry-run requests it calls `h.urGenerator.Apply`
   (`pkg/webhooks/updaterequest/generator.go`) to queue background generation as an `UpdateRequest`.
   Two cases create no `UpdateRequest`: a dry-run request returns immediately
-  (`admissionutils.IsDryRun(request.AdmissionRequest)` guard), and an `UPDATE` whose `object` and
-  `oldObject` are semantically equal is skipped (`isNoOpUpdate` in `handler.go`). See
+  (`admissionutils.IsDryRun(request.AdmissionRequest)` guard), and an `UPDATE` to a policy with
+  synchronization enabled whose `object` and `oldObject` are semantically equal is skipped
+  (`isNoOpUpdate` in `handler.go`). Unsynchronized policies still dispatch unchanged triggers. See
   [pkg/background/AGENTS.md](../background/AGENTS.md) for what happens after the `UpdateRequest` is
   created.
 

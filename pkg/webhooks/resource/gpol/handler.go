@@ -140,13 +140,13 @@ func (h *handler) generatePolicies(ctx context.Context, logger logr.Logger, requ
 				}
 			}
 		} else {
-			if isNoOpUpdate(request.Operation, trigger, oldTrigger) {
-				logger.V(4).Info("skipping no-op trigger update, object unchanged", "policy", policy, "trigger", triggerSpec.String())
-				continue
-			}
 			synchronize := false
 			if request.Operation == admissionv1.Update {
 				synchronize = gpol.Spec.SynchronizationEnabled()
+			}
+			if synchronize && isNoOpUpdate(request.Operation, trigger, oldTrigger) {
+				logger.V(4).Info("skipping no-op trigger update, object unchanged", "policy", policy, "trigger", triggerSpec.String())
+				continue
 			}
 			logger.V(4).Info("creating the UR to generate downstream on trigger's operation", "operation", request.Operation, "policy", policy, "synchronize", synchronize)
 			urSpec := buildURSpecNew(kyvernov2.CELGenerate, policy, triggerSpec, false, synchronize)
@@ -252,13 +252,13 @@ func (h *handler) generateNamespacedPolicies(ctx context.Context, logger logr.Lo
 				}
 			}
 		} else {
-			if isNoOpUpdate(request.Operation, trigger, oldTrigger) {
-				logger.V(4).Info("skipping no-op trigger update, object unchanged", "policy", policy, "namespace", namespace, "trigger", triggerSpec.String())
-				continue
-			}
 			synchronize := false
 			if request.Operation == admissionv1.Update {
 				synchronize = ngpol.Spec.SynchronizationEnabled()
+			}
+			if synchronize && isNoOpUpdate(request.Operation, trigger, oldTrigger) {
+				logger.V(4).Info("skipping no-op trigger update, object unchanged", "policy", policy, "namespace", namespace, "trigger", triggerSpec.String())
+				continue
 			}
 			logger.V(4).Info("creating the UR to generate downstream on trigger's operation", "operation", request.Operation, "policy", policy, "namespace", namespace)
 			policyKey := namespace + "/" + policy
