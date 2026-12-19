@@ -61,7 +61,7 @@ test/                 # Tests
   policy/             #   Policy test fixtures
 docs/                 # Internal developer documentation
   dev/                #   API design, controllers, logging, feature flags, reports
-    proposals/        #   Kyverno Design Proposals and proposal lifecycle
+    kdp/              #   Kyverno Design Proposals (KDPs) and their lifecycle
 scripts/              # Build and CI scripts
 hack/                 # Code generation helpers
 ```
@@ -200,11 +200,10 @@ don't restate rules here.
 
 ## Design Proposals
 
-After the KDP handoff, new Kyverno Design Proposals (KDPs) live in
-`docs/dev/proposals/`. Until then, submit new proposals and substantive
-revisions to the separate `kyverno/KDP` repository. Start from
-`docs/dev/proposals/template.md` after the handoff and follow the lifecycle
-documented in `docs/dev/proposals/README.md`.
+Kyverno Design Proposals (KDPs) live in `docs/dev/kdp/<issue>-<short-name>/README.md`.
+Every KDP starts as a KDP issue. Write a KDP only after maintainers add the `kdp-required` label to that issue; the
+`KDP check` workflow fails a new KDP whose issue lacks the label. Start from `docs/dev/kdp/0000-template/` and follow `docs/dev/kdp/README.md`. The `kyverno/KDP` repository is
+historical and no longer takes proposals.
 
 Proposals guide design review and implementation. They are historical design
 records, not canonical post-release documentation, and may not be maintained
