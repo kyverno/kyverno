@@ -25,7 +25,7 @@ func Command() *cobra.Command {
 				return err
 			}
 			for _, expression := range expressions {
-				if err := printAst(cmd.OutOrStdout(), expression); err != nil {
+				if err := printAst(cmd.OutOrStdout(), cmd.ErrOrStderr(), expression); err != nil {
 					return err
 				}
 			}
@@ -72,8 +72,8 @@ func loadExpressions(cmd *cobra.Command, args []string, files []string) ([]strin
 		expressions = append(expressions, expression)
 	}
 	if len(expressions) == 0 {
-		fmt.Fprintln(cmd.OutOrStdout(), "Reading from terminal input.")
-		fmt.Fprintln(cmd.OutOrStdout(), "Enter a jmespath expression and hit Ctrl+D.")
+		fmt.Fprintln(cmd.ErrOrStderr(), "Reading from terminal input.")
+		fmt.Fprintln(cmd.ErrOrStderr(), "Enter a jmespath expression and hit Ctrl+D.")
 		data, err := readFile(cmd.InOrStdin())
 		if err != nil {
 			return nil, fmt.Errorf("failed to read file STDIN: %v", err)
@@ -85,7 +85,7 @@ func loadExpressions(cmd *cobra.Command, args []string, files []string) ([]strin
 
 // The following function has been adapted from
 // https://github.com/jmespath/jp/blob/54882e03bd277fc4475a677fab1d35eaa478b839/jp.go
-func printAst(out io.Writer, expression string) error {
+func printAst(out io.Writer, errOut io.Writer, expression string) error {
 	parser := gojmespath.NewParser()
 	parsed, err := parser.Parse(expression)
 	if err != nil {
@@ -94,7 +94,7 @@ func printAst(out io.Writer, expression string) error {
 		}
 		return err
 	}
-	fmt.Fprintln(out, "#", expression)
+	fmt.Fprintln(errOut, "#", expression)
 	fmt.Fprintln(out, parsed)
 	return nil
 }
