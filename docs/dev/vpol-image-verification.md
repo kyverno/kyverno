@@ -252,10 +252,10 @@ unless it meets these rules:
   non-empty field can't be only whitespace, even when its exact or regex
   counterpart is valid. Cosign checks a regex instead of the exact value when both
   are set, so setting both would drop the exact constraint. To accept every
-  subject, set `subjectRegExp: ".*"` explicitly. If you compute an exact value
-  and also set the regex, an empty exact value leaves only the regex, so check
-  in CEL that the computed value isn't empty, for example
-  `variables.repo != ""`.
+  subject, set `subjectRegExp: ".*"` explicitly. If you compute an exact value,
+  set only the exact field, so an empty result fails validation. Don't add the
+  regex field as a fallback: an empty exact value counts as unset, so the
+  regex alone applies.
 - A `certificate` sets `cert.value`, and a `notary` attestor sets `certs.value`.
   Neither value is blank.
 - No attestor sets an `expression` field or a keyless `subjectExpression`. Only ImageValidatingPolicy evaluates
