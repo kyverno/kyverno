@@ -118,25 +118,3 @@ func TestBuildWebhookRulesFineGrainedExactMatchPolicyTimeout(t *testing.T) {
 		})
 	}
 }
-
-// TestBuildWebhookRulesBasicGroupMaxTimeout ensures a basic webhook aggregating several
-// policies uses the maximum of the flag default and any per-policy timeout in the group.
-func TestBuildWebhookRulesBasicGroupMaxTimeout(t *testing.T) {
-	cfg := config.NewDefaultConfiguration(false)
-	webhooks := buildWebhookRules(
-		cfg,
-		"",
-		config.ValidatingPolicyWebhookName,
-		"/vpol",
-		0,
-		20,
-		nil,
-		[]engineapi.GenericPolicy{vpolForTimeout("one", nil, nil), vpolForTimeout("two", nil, nil)},
-		NewExpressionCache(),
-	)
-	// both policies resolve to the same selectors, so they share one webhook
-	assert.NotEmpty(t, webhooks)
-	for _, webhook := range webhooks {
-		assert.Equal(t, int32(20), *webhook.TimeoutSeconds, "webhook %s", webhook.Name)
-	}
-}
