@@ -190,3 +190,4 @@ code, API reference, tests, and user documentation define current behavior.
 | KDP | Title | Status |
 | --- | --- | --- |
 | [18479](18479-schema-driven-cel-processing/README.md) | Schema-driven CEL processing | Proposed |
+| [19350](19350-build-time-cel-engine-extensibility/README.md) | Build-time CEL engine extensibility | Draft |
