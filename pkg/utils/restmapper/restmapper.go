@@ -16,7 +16,6 @@ func GetRESTMapper(client dclient.Interface) (meta.RESTMapper, error) {
 
 	var restMapper meta.RESTMapper
 
-	var apiGroupResources []*restmapper.APIGroupResources
 	// check that it is not a fake client
 	isFake := false
 	if client != nil {
@@ -32,19 +31,15 @@ func GetRESTMapper(client dclient.Interface) (meta.RESTMapper, error) {
 		cachedDiscovery := memory.NewMemCacheClient(dc)
 		restMapper = restmapper.NewDeferredDiscoveryRESTMapper(cachedDiscovery)
 	} else {
-		processor := data.GetProcessor()
-		if processor != nil {
-			apiGroupResources1 := processor.GetResourceGroups()
-			if len(apiGroupResources1) > 0 {
-				apiGroupResources = append(apiGroupResources, apiGroupResources1...)
-			}
-		}
-		apiGroupResources2, err := data.APIGroupResources()
+		baseResources, err := data.APIGroupResources()
 		if err != nil {
 			return nil, err
 		}
-		apiGroupResources = append(apiGroupResources, apiGroupResources2...)
-		restMapper = restmapper.NewDiscoveryRESTMapper(apiGroupResources)
+		var suppliedResources []*restmapper.APIGroupResources
+		if processor := data.GetProcessor(); processor != nil {
+			suppliedResources = processor.GetResourceGroups()
+		}
+		restMapper = restmapper.NewDiscoveryRESTMapper(data.MergeAPIGroupResources(baseResources, suppliedResources))
 	}
 	return restMapper, nil
 }

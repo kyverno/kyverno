@@ -4,9 +4,13 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/restmapper"
 
+	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/data"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 )
 
@@ -46,4 +50,29 @@ func TestGetRESTMapper_FallbackForFakeClient(t *testing.T) {
 	mapper, err := GetRESTMapper(client)
 	assert.NoError(t, err)
 	assert.NotNil(t, mapper)
+}
+
+// A CRD supplied through --crd-paths can describe a kind that is also bundled with the CLI. The
+// supplied definition must override the bundled one without creating an ambiguous mapping.
+func TestGetRESTMapper_SuppliedCRDOverridesBundledWithoutAmbiguity(t *testing.T) {
+	previous := data.GetProcessor()
+	defer data.InjectProcessor(previous)
+
+	supplied := data.NewCRDProcessor([]*restmapper.APIGroupResources{{
+		Group: metav1.APIGroup{
+			Name:             "policies.kyverno.io",
+			Versions:         []metav1.GroupVersionForDiscovery{{GroupVersion: "policies.kyverno.io/v1", Version: "v1"}},
+			PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "policies.kyverno.io/v1", Version: "v1"},
+		},
+		VersionedResources: map[string][]metav1.APIResource{
+			"v1": {{Name: "validatingpolicies", Kind: "ValidatingPolicy", Namespaced: true}},
+		},
+	}})
+	data.InjectProcessor(supplied)
+
+	mapper, err := GetRESTMapper(dclient.NewEmptyFakeClient())
+	require.NoError(t, err)
+	mapping, err := mapper.RESTMapping(schema.GroupKind{Group: "policies.kyverno.io", Kind: "ValidatingPolicy"}, "v1")
+	require.NoError(t, err)
+	assert.Equal(t, meta.RESTScopeNameNamespace, mapping.Scope.Name(), "the supplied definition must win")
 }

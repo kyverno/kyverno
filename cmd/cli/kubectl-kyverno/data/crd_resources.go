@@ -4,12 +4,36 @@ import (
 	"io/fs"
 	"sync"
 
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	yaml "go.yaml.in/yaml/v3"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/restmapper"
-	"sigs.k8s.io/yaml"
 )
+
+// bundledCRDDiscovery holds only the discovery fields needed from a bundled CRD, so loading the
+// embedded CRDs does not decode their full OpenAPI schemas.
+type bundledCRDDiscovery struct {
+	Spec bundledCRDSpec `yaml:"spec"`
+}
+
+type bundledCRDSpec struct {
+	Group    string              `yaml:"group"`
+	Scope    string              `yaml:"scope"`
+	Names    bundledCRDNames     `yaml:"names"`
+	Versions []bundledCRDVersion `yaml:"versions"`
+}
+
+type bundledCRDNames struct {
+	Kind     string `yaml:"kind"`
+	Plural   string `yaml:"plural"`
+	Singular string `yaml:"singular"`
+}
+
+type bundledCRDVersion struct {
+	Name    string `yaml:"name"`
+	Served  bool   `yaml:"served"`
+	Storage bool   `yaml:"storage"`
+}
 
 // bundledCRDGroupResources builds RESTMapper resources from the CRDs bundled with the CLI
 // (Kyverno policy, exception, report and CLI kinds), so offline scope checks can resolve their
@@ -25,7 +49,7 @@ var bundledCRDGroupResources = sync.OnceValues(func() ([]*restmapper.APIGroupRes
 		if err != nil {
 			return nil, err
 		}
-		var crd apiextensionsv1.CustomResourceDefinition
+		var crd bundledCRDDiscovery
 		if err := yaml.Unmarshal(data, &crd); err != nil {
 			return nil, err
 		}
@@ -34,7 +58,7 @@ var bundledCRDGroupResources = sync.OnceValues(func() ([]*restmapper.APIGroupRes
 	return out, nil
 })
 
-func apiGroupResourcesFromBundledCRD(crd *apiextensionsv1.CustomResourceDefinition) *restmapper.APIGroupResources {
+func apiGroupResourcesFromBundledCRD(crd *bundledCRDDiscovery) *restmapper.APIGroupResources {
 	group := metav1.APIGroup{Name: crd.Spec.Group}
 	versioned := make(map[string][]metav1.APIResource, len(crd.Spec.Versions))
 	for _, v := range crd.Spec.Versions {
@@ -49,7 +73,7 @@ func apiGroupResourcesFromBundledCRD(crd *apiextensionsv1.CustomResourceDefiniti
 		versioned[v.Name] = []metav1.APIResource{{
 			Name:         crd.Spec.Names.Plural,
 			SingularName: crd.Spec.Names.Singular,
-			Namespaced:   crd.Spec.Scope == apiextensionsv1.NamespaceScoped,
+			Namespaced:   crd.Spec.Scope == "Namespaced",
 			Kind:         crd.Spec.Names.Kind,
 			Verbs:        metav1.Verbs{"get", "list", "watch", "create", "update", "patch", "delete", "deletecollection"},
 			Group:        crd.Spec.Group,

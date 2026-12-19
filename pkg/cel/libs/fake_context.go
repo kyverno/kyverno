@@ -187,35 +187,47 @@ func (cp *FakeContextProvider) isNamespacedResource(apiVersion, kind string) (bo
 	}
 	if apiVersion == "" || kind == "" {
 		if cp.policyNamespace != "" {
-			return false, fmt.Errorf("unable to determine scope of generated resource with apiVersion %q and kind %q", apiVersion, kind)
+			return false, indeterminateScopeError(apiVersion, kind, nil)
 		}
 		return true, nil
 	}
 	groupVersion, err := schema.ParseGroupVersion(apiVersion)
 	if err != nil {
 		if cp.policyNamespace != "" {
-			return false, fmt.Errorf("unable to determine scope of generated resource %s/%s: %w", apiVersion, kind, err)
+			return false, indeterminateScopeError(apiVersion, kind, err)
 		}
 		return true, nil
 	}
 	r, err := cp.restMapper.RESTMapping(schema.GroupKind{Group: groupVersion.Group, Kind: kind}, groupVersion.Version)
 	if err != nil || r.Scope == nil {
 		if cp.policyNamespace != "" {
-			if err != nil {
-				return false, fmt.Errorf("unable to determine scope of generated resource %s/%s: %w", apiVersion, kind, err)
-			}
-			return false, fmt.Errorf("unable to determine scope of generated resource %s/%s: no REST scope", apiVersion, kind)
+			return false, indeterminateScopeError(apiVersion, kind, err)
 		}
 		return true, nil
 	}
 	return r.Scope.Name() == meta.RESTScopeNameNamespace, nil
 }
 
+func indeterminateScopeError(apiVersion, kind string, cause error) error {
+	resource := kind
+	if apiVersion != "" {
+		if resource != "" {
+			resource = apiVersion + "/" + resource
+		} else {
+			resource = apiVersion
+		}
+	}
+	if cause != nil {
+		return fmt.Errorf("unable to determine scope of generated resource %s: %w; provide its CRD with --crd-paths (apply) or clusterResources (test)", resource, cause)
+	}
+	return fmt.Errorf("unable to determine scope of generated resource %s: no REST mapping in offline discovery; provide its CRD with --crd-paths (apply) or clusterResources (test)", resource)
+}
+
 func (cp *FakeContextProvider) GenerateResources(namespace string, dataList []map[string]any) error {
 	for _, data := range dataList {
 		resource := &unstructured.Unstructured{Object: data}
 
-		items, err := generatedItems(resource)
+		items, err := generatedItems(resource, cp.restMapper)
 		if err != nil {
 			return err
 		}

@@ -352,6 +352,6 @@ func addResourceGroups(resources []*restmapper.APIGroupResources) error {
 	if processor == nil {
 		panic("adding resource groups to a nil crd processor. exiting")
 	}
-	processor.UpdateResourceGroups(resources)
+	processor.UpdateResourceGroups(data.MergeAPIGroupResources(processor.GetResourceGroups(), resources))
 	return nil
 }

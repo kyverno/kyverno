@@ -27,10 +27,7 @@ var _apiGroupResources = sync.OnceValues(func() ([]*restmapper.APIGroupResources
 	if err != nil {
 		return nil, err
 	}
-	out := make([]*restmapper.APIGroupResources, 0, len(decoded)+len(bundled))
-	out = append(out, decoded...)
-	out = append(out, bundled...)
-	return out, nil
+	return MergeAPIGroupResources(decoded, bundled), nil
 })
 
 func Crds() (fs.FS, error) {

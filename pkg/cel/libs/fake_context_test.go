@@ -554,5 +554,41 @@ func TestFakeGenerateResources_NamespacedPolicyRejectsUnknownScope(t *testing.T)
 	}})
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "unable to determine scope")
+	assert.Contains(t, err.Error(), "--crd-paths")
 	assert.Empty(t, cp.GetGeneratedResources())
+}
+
+// A CRD may define a listKind that is not <kind>List; the item kind cannot be inferred from the
+// list kind safely, so untyped items are rejected instead of being assigned a guessed kind.
+func TestFakeGenerateResources_RejectsCustomListKindWithUntypedItems(t *testing.T) {
+	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Group: "example.com", Version: "v1"}})
+	mapper.Add(schema.GroupVersionKind{Group: "example.com", Version: "v1", Kind: "Cat"}, meta.RESTScopeNamespace)
+
+	cp := NewFakeContextProvider()
+	cp.SetRESTMapper(mapper)
+	cp.SetGenerateContext("test-gpol", "", "trigger", "default", "v1", "", "ConfigMap", "trigger-uid", false, false)
+
+	list := map[string]any{
+		"apiVersion": "example.com/v1",
+		"kind":       "FelineList",
+		"items": []any{
+			map[string]any{"metadata": map[string]any{"name": "felix"}},
+		},
+	}
+	err := cp.GenerateResources("tenant-ns", []map[string]any{list})
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "unable to determine item kind")
+	assert.Empty(t, cp.GetGeneratedResources())
+
+	// Items that carry their own type still work with a custom listKind.
+	list["items"] = []any{
+		map[string]any{
+			"apiVersion": "example.com/v1",
+			"kind":       "Cat",
+			"metadata":   map[string]any{"name": "felix"},
+		},
+	}
+	require.NoError(t, cp.GenerateResources("tenant-ns", []map[string]any{list}))
+	require.Len(t, cp.GetGeneratedResources(), 1)
+	assert.Equal(t, "Cat", cp.GetGeneratedResources()[0].GetKind())
 }

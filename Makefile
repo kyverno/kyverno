@@ -668,6 +668,10 @@ codegen-cli-crds: codegen-crds-cli
 	@cp config/crds/policies.kyverno.io/policies.kyverno.io_namespacedimagevalidatingpolicies.yaml cmd/cli/kubectl-kyverno/data/crds
 	@cp config/crds/policies.kyverno.io/policies.kyverno.io_deletingpolicies.yaml cmd/cli/kubectl-kyverno/data/crds
 	@cp config/crds/policies.kyverno.io/policies.kyverno.io_namespaceddeletingpolicies.yaml cmd/cli/kubectl-kyverno/data/crds
+	@cp config/crds/policyreport/wgpolicyk8s.io_clusterpolicyreports.yaml cmd/cli/kubectl-kyverno/data/crds
+	@cp config/crds/policyreport/wgpolicyk8s.io_policyreports.yaml cmd/cli/kubectl-kyverno/data/crds
+	@cp config/crds/reports/reports.kyverno.io_clusterephemeralreports.yaml cmd/cli/kubectl-kyverno/data/crds
+	@cp config/crds/reports/reports.kyverno.io_ephemeralreports.yaml cmd/cli/kubectl-kyverno/data/crds
 	@cp cmd/cli/kubectl-kyverno/config/crds/* cmd/cli/kubectl-kyverno/data/crds
 
 .PHONY: codegen-cli-docs

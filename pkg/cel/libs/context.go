@@ -284,7 +284,7 @@ func (cp *contextProvider) GenerateResourcesContext(ctx context.Context, namespa
 	for _, data := range dataList {
 		resource := &unstructured.Unstructured{Object: data}
 
-		items, err := generatedItems(resource)
+		items, err := generatedItems(resource, cp.restMapper)
 		if err != nil {
 			return err
 		}

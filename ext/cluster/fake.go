@@ -173,12 +173,12 @@ func (c fakeCluster) DClient(objects []runtime.Object) (dclient.Interface, error
 }
 
 func (c fakeCluster) RESTMapper(crds []*apiextensionsv1.CustomResourceDefinition) meta.RESTMapper {
-	apiGroupResources, _ := kdata.APIGroupResources()
+	base, _ := kdata.APIGroupResources()
+	overrides := make([]*restmapper.APIGroupResources, 0, len(crds))
 	for _, crd := range crds {
-		apiGroupResources = append(apiGroupResources, convertCRDToAPIGroupResources(crd))
+		overrides = append(overrides, convertCRDToAPIGroupResources(crd))
 	}
-
-	return restmapper.NewDiscoveryRESTMapper(apiGroupResources)
+	return restmapper.NewDiscoveryRESTMapper(kdata.MergeAPIGroupResources(base, overrides))
 }
 
 func (c fakeCluster) IsFake() bool {
