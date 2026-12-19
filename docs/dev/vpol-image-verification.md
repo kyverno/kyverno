@@ -248,8 +248,9 @@ unless it meets these rules:
 - A `key` sets exactly one of `data` or `kms`, and the value isn't blank.
 - A `keyless` attestor sets one or more identities, and each identity sets
   exactly one of `issuer` or `issuerRegExp`, and exactly one of `subject` or
-  `subjectRegExp`. No identity field that the attestor sets is blank, even when
-  its exact or regex counterpart is valid. Cosign checks a regex instead of the exact value when both
+  `subjectRegExp`. An empty identity field counts as unset, but a
+  non-empty field can't be only whitespace, even when its exact or regex
+  counterpart is valid. Cosign checks a regex instead of the exact value when both
   are set, so setting both would drop the exact constraint. To accept every
   subject, set `subjectRegExp: ".*"` explicitly.
 - A `certificate` sets `cert.value`, and a `notary` attestor sets `certs.value`.
