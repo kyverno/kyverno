@@ -37,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	kubescheme "k8s.io/client-go/kubernetes/scheme"
 	admissionregistrationv1listers "k8s.io/client-go/listers/admissionregistration/v1"
+	admissionregistrationv1beta1listers "k8s.io/client-go/listers/admissionregistration/v1beta1"
 	corev1listers "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
@@ -1416,5 +1417,691 @@ func TestReconcile_PartialPrunePreservesClassicKyvernoExceptionsAndBindings(t *t
 	slices.Sort(wantPolicies)
 	if !slices.Equal(gotPolicies, wantPolicies) {
 		t.Fatalf("expected preserved results %v and pruned removed nvpol/nivpol/nmpol, got %v", wantPolicies, gotPolicies)
+	}
+}
+
+func TestReconcile_NamespaceCollisionPrunesStaleNamespacedResult(t *testing.T) {
+	prevReportingCfg := reportutils.ReportingCfg
+	reportutils.ReportingCfg = nil
+	reportutils.NewReportingConfig([]string{"pass", "fail", "warn", "error", "skip"}, "validate")
+	t.Cleanup(func() {
+		reportutils.ReportingCfg = prevReportingCfg
+	})
+
+	const (
+		nodeName   = "cluster-node-r3"
+		nodeUID    = "cluster-node-uid-r3"
+		nsName     = "tenant-a"
+		cmName     = "tenant-a-cm-r3"
+		cmUID      = "tenant-a-cm-uid-r3"
+		forceDelay = time.Hour
+	)
+
+	node := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Node",
+		"metadata":   map[string]any{"name": nodeName},
+	}}
+	nodeHash := reportutils.CalculateResourceHash(*node)
+
+	nodeMatch := &admissionregistrationv1.MatchResources{
+		ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+			RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+				Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+				Rule: admissionregistrationv1.Rule{
+					APIGroups:   []string{""},
+					APIVersions: []string{"v1"},
+					Resources:   []string{"nodes"},
+				},
+			},
+		}},
+	}
+
+	clusterFoo := &policiesv1beta1.ValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "foo", ResourceVersion: "1"},
+		Spec: policiesv1beta1.ValidatingPolicySpec{
+			MatchConstraints: nodeMatch,
+			Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "cluster foo"}},
+		},
+	}
+	tenantFoo := &policiesv1beta1.NamespacedValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: nsName, ResourceVersion: "1"},
+		Spec: policiesv1beta1.ValidatingPolicySpec{
+			MatchConstraints: nodeMatch,
+			Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "tenant-a foo"}},
+		},
+	}
+	keptVAP := &admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "kept-vap",
+			ResourceVersion: "1",
+			Labels:          map[string]string{kyverno.LabelEnableVAPReporting: "true"},
+		},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
+			MatchConstraints: nodeMatch,
+			Validations:      []admissionregistrationv1.Validation{{Expression: "true"}},
+		},
+	}
+	keptVAPBinding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "kept-vap-binding", ResourceVersion: "1"},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+			PolicyName:        keptVAP.Name,
+			ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
+		},
+	}
+
+	fooLabel := reportutils.PolicyLabel(engineapi.NewValidatingPolicy(clusterFoo))
+	vapLabel := reportutils.PolicyLabel(engineapi.NewValidatingAdmissionPolicy(keptVAP))
+	vapBindingLabel := reportutils.ValidatingAdmissionPolicyBindingLabel(*keptVAPBinding)
+
+	clusterCases := []struct {
+		name      string
+		useMeta   bool
+		fooLabelV string
+	}{
+		{
+			name:      "matching resource version with full report in lister",
+			useMeta:   false,
+			fooLabelV: "1",
+		},
+		{
+			name:      "matching resource version with PartialObjectMetadata in lister",
+			useMeta:   true,
+			fooLabelV: "1",
+		},
+		{
+			name:      "partial reconcile triggered by another label difference still prunes tenant-a/foo",
+			useMeta:   false,
+			fooLabelV: "1",
+		},
+	}
+
+	for _, tc := range clusterCases {
+		t.Run(tc.name, func(t *testing.T) {
+			reportLabels := map[string]string{
+				reportutils.LabelResourceHash: nodeHash,
+				fooLabel:                      tc.fooLabelV,
+				vapLabel:                      "1",
+				vapBindingLabel:               "1",
+			}
+			if tc.name == "partial reconcile triggered by another label difference still prunes tenant-a/foo" {
+				reportLabels[reportutils.LabelPrefixValidatingPolicy+"removed-other"] = "1"
+			}
+			existingReport := &reportsv1.ClusterEphemeralReport{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            nodeUID,
+					ResourceVersion: "10",
+					Labels:          reportLabels,
+					Annotations: map[string]string{
+						annotationLastScanTime: time.Now().Format(time.RFC3339),
+					},
+				},
+				Spec: reportsv1.EphemeralReportSpec{
+					Results: []openreportsv1alpha1.ReportResult{
+						{
+							Source:      reportutils.SourceValidatingPolicy,
+							Policy:      "foo",
+							Result:      openreports.StatusFail,
+							Description: "cluster foo",
+						},
+						{
+							Source:      reportutils.SourceValidatingPolicy,
+							Policy:      "tenant-a/foo",
+							Result:      openreports.StatusFail,
+							Description: "stale tenant-a foo",
+						},
+						{
+							Source:      reportutils.SourceValidatingAdmissionPolicy,
+							Policy:      keptVAP.Name,
+							Properties:  map[string]string{"binding": keptVAPBinding.Name},
+							Result:      openreports.StatusPass,
+							Description: "kept admission policy result",
+						},
+					},
+				},
+			}
+
+			scheme := runtime.NewScheme()
+			if err := kubescheme.AddToScheme(scheme); err != nil {
+				t.Fatal(err)
+			}
+			fakeClient, err := dclient.NewFakeClient(scheme, map[schema.GroupVersionResource]string{}, node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "nodes"}}))
+
+			vpolIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			if err := vpolIndexer.Add(clusterFoo); err != nil {
+				t.Fatal(err)
+			}
+			nvpolIndexer := newTestPolicyIndexer()
+			if err := nvpolIndexer.Add(tenantFoo); err != nil {
+				t.Fatal(err)
+			}
+			vapIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			if err := vapIndexer.Add(keptVAP); err != nil {
+				t.Fatal(err)
+			}
+			vapBindingIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			if err := vapBindingIndexer.Add(keptVAPBinding); err != nil {
+				t.Fatal(err)
+			}
+			celpolexIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+			clusterReportIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			if tc.useMeta {
+				if err := clusterReportIndexer.Add(&metav1.PartialObjectMetadata{ObjectMeta: *existingReport.ObjectMeta.DeepCopy()}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := clusterReportIndexer.Add(existingReport.DeepCopy()); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			kyvernoClient := versionedfake.NewSimpleClientset(existingReport.DeepCopy())
+			queue := workqueue.NewTypedRateLimitingQueueWithConfig(
+				workqueue.DefaultTypedControllerRateLimiter[string](),
+				workqueue.TypedRateLimitingQueueConfig[string]{Name: "test-r3-ns-collision"},
+			)
+			t.Cleanup(queue.ShutDown)
+
+			recScanner := &recordingScanner{}
+			ctrl := &controller{
+				client:           fakeClient,
+				kyvernoClient:    kyvernoClient,
+				vpolLister:       policiesv1beta1listers.NewValidatingPolicyLister(vpolIndexer),
+				nvpolLister:      &countingNamespacedValidatingPolicyLister{indexer: nvpolIndexer},
+				vapLister:        admissionregistrationv1listers.NewValidatingAdmissionPolicyLister(vapIndexer),
+				vapBindingLister: admissionregistrationv1listers.NewValidatingAdmissionPolicyBindingLister(vapBindingIndexer),
+				celpolexListener: celengine.NewPolicyExceptionLister(
+					policiesv1beta1listers.NewPolicyExceptionLister(celpolexIndexer), "*",
+				),
+				cbgscanrLister: cache.NewGenericLister(
+					clusterReportIndexer,
+					schema.GroupVersionResource{Group: "reports.kyverno.io", Version: "v1", Resource: "clusterephemeralreports"}.GroupResource(),
+				),
+				metadataCache: &fakeMetadataCache{
+					resource: reportresource.Resource{Name: nodeName, Hash: nodeHash},
+					gvk:      schema.GroupVersionKind{Version: "v1", Kind: "Node"},
+					gvr:      schema.GroupVersionResource{Version: "v1", Resource: "nodes"},
+					exists:   true,
+				},
+				queue:         queue,
+				forceDelay:    forceDelay,
+				config:        config.NewDefaultConfiguration(false),
+				eventGen:      noopEventGen{},
+				policyReports: true,
+				scanner:       recScanner,
+			}
+
+			_, wantReconcile, full, err := ctrl.needsReconcile(
+				"",
+				nodeUID,
+				nodeHash,
+				[]admissionregistrationv1.ValidatingAdmissionPolicyBinding{*keptVAPBinding},
+				nil,
+				engineapi.NewValidatingPolicy(clusterFoo),
+				engineapi.NewValidatingAdmissionPolicy(keptVAP),
+			)
+			if err != nil {
+				t.Fatalf("needsReconcile: %v", err)
+			}
+			if !wantReconcile || full {
+				t.Fatalf("expected partial reconcile (reconcile=true, full=false) to prune tenant-a/foo, got reconcile=%v full=%v", wantReconcile, full)
+			}
+
+			if err := ctrl.reconcile(context.Background(), logr.Discard(), nodeUID, "", nodeUID); err != nil {
+				t.Fatalf("reconcile: %v", err)
+			}
+			if gotScanned := recScanner.snapshot(); len(gotScanned) != 0 {
+				t.Fatalf("expected unchanged foo and kept-vap not to be rescanned, got scanned=%v", gotScanned)
+			}
+
+			updated, err := kyvernoClient.ReportsV1().ClusterEphemeralReports().Get(context.Background(), nodeUID, metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("get updated cluster report: %v", err)
+			}
+			var gotPolicies []string
+			for _, r := range updated.Spec.Results {
+				gotPolicies = append(gotPolicies, r.Source+":"+r.Policy)
+			}
+			slices.Sort(gotPolicies)
+			wantPolicies := []string{
+				reportutils.SourceValidatingAdmissionPolicy + ":" + keptVAP.Name,
+				reportutils.SourceValidatingPolicy + ":foo",
+			}
+			slices.Sort(wantPolicies)
+			if !slices.Equal(gotPolicies, wantPolicies) {
+				t.Fatalf("expected cluster foo and kept-vap retained and tenant-a/foo pruned, want %v got %v", wantPolicies, gotPolicies)
+			}
+
+			// Refresh lister metadata with persisted report and confirm steady-state quiescence.
+			clusterReportIndexer = cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			if err := clusterReportIndexer.Add(&metav1.PartialObjectMetadata{ObjectMeta: *updated.ObjectMeta.DeepCopy()}); err != nil {
+				t.Fatal(err)
+			}
+			ctrl.cbgscanrLister = cache.NewGenericLister(
+				clusterReportIndexer,
+				schema.GroupVersionResource{Group: "reports.kyverno.io", Version: "v1", Resource: "clusterephemeralreports"}.GroupResource(),
+			)
+			_, wantReconcile, full, err = ctrl.needsReconcile(
+				"",
+				nodeUID,
+				nodeHash,
+				[]admissionregistrationv1.ValidatingAdmissionPolicyBinding{*keptVAPBinding},
+				nil,
+				engineapi.NewValidatingPolicy(clusterFoo),
+				engineapi.NewValidatingAdmissionPolicy(keptVAP),
+			)
+			if err != nil {
+				t.Fatalf("steady-state needsReconcile: %v", err)
+			}
+			if wantReconcile || full {
+				t.Fatalf("expected steady-state needsReconcile=(false,false) after pruning, got reconcile=%v full=%v", wantReconcile, full)
+			}
+		})
+	}
+
+	t.Run("namespaced report with PartialObjectMetadata lister prunes deleted tenant-a/foo while retaining cluster foo at matching RV", func(t *testing.T) {
+		cm := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "ConfigMap",
+			"metadata":   map[string]any{"name": cmName, "namespace": nsName},
+		}}
+		cmHash := reportutils.CalculateResourceHash(*cm)
+		cmMatch := &admissionregistrationv1.MatchResources{
+			ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+				RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+					Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+					Rule: admissionregistrationv1.Rule{
+						APIGroups:   []string{""},
+						APIVersions: []string{"v1"},
+						Resources:   []string{"configmaps"},
+					},
+				},
+			}},
+		}
+		clusterCMFoo := &policiesv1beta1.ValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "foo", ResourceVersion: "1"},
+			Spec: policiesv1beta1.ValidatingPolicySpec{
+				MatchConstraints: cmMatch,
+				Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "cluster cm foo"}},
+			},
+		}
+		tenantCMFoo := &policiesv1beta1.NamespacedValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: nsName, ResourceVersion: "1"},
+			Spec: policiesv1beta1.ValidatingPolicySpec{
+				MatchConstraints: cmMatch,
+				Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "tenant cm foo"}},
+			},
+		}
+
+		scheme := runtime.NewScheme()
+		if err := kubescheme.AddToScheme(scheme); err != nil {
+			t.Fatal(err)
+		}
+		fakeClient, err := dclient.NewFakeClient(scheme, map[schema.GroupVersionResource]string{}, cm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "configmaps"}}))
+
+		vpolIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+		if err := vpolIndexer.Add(clusterCMFoo); err != nil {
+			t.Fatal(err)
+		}
+		nvpolIndexer := newTestPolicyIndexer()
+		if err := nvpolIndexer.Add(tenantCMFoo); err != nil {
+			t.Fatal(err)
+		}
+		namespaceIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+		if err := namespaceIndexer.Add(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsName}}); err != nil {
+			t.Fatal(err)
+		}
+		celpolexIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+		reportIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+		initialReport := &reportsv1.EphemeralReport{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            cmUID,
+				Namespace:       nsName,
+				ResourceVersion: "1",
+			},
+		}
+		kyvernoClient := versionedfake.NewSimpleClientset(initialReport)
+		queue := workqueue.NewTypedRateLimitingQueueWithConfig(
+			workqueue.DefaultTypedControllerRateLimiter[string](),
+			workqueue.TypedRateLimitingQueueConfig[string]{Name: "test-r3-ns-report-collision"},
+		)
+		t.Cleanup(queue.ShutDown)
+
+		ctrl := &controller{
+			client:        fakeClient,
+			kyvernoClient: kyvernoClient,
+			vpolLister:    policiesv1beta1listers.NewValidatingPolicyLister(vpolIndexer),
+			nvpolLister:   &countingNamespacedValidatingPolicyLister{indexer: nvpolIndexer},
+			nsLister:      corev1listers.NewNamespaceLister(namespaceIndexer),
+			celpolexListener: celengine.NewPolicyExceptionLister(
+				policiesv1beta1listers.NewPolicyExceptionLister(celpolexIndexer), "*",
+			),
+			bgscanrLister: cache.NewGenericLister(
+				reportIndexer,
+				schema.GroupVersionResource{Group: "reports.kyverno.io", Version: "v1", Resource: "ephemeralreports"}.GroupResource(),
+			),
+			metadataCache: &fakeMetadataCache{
+				resource: reportresource.Resource{Name: cmName, Namespace: nsName, Hash: cmHash},
+				gvk:      schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"},
+				gvr:      schema.GroupVersionResource{Version: "v1", Resource: "configmaps"},
+				exists:   true,
+			},
+			queue:         queue,
+			forceDelay:    forceDelay,
+			config:        config.NewDefaultConfiguration(false),
+			eventGen:      noopEventGen{},
+			policyReports: true,
+		}
+
+		// Turn 1: full scan produces both "foo" and "tenant-a/foo" at RV=1.
+		key := nsName + "/" + cmUID
+		if err := ctrl.reconcile(context.Background(), logr.Discard(), key, nsName, cmUID); err != nil {
+			t.Fatalf("initial reconcile: %v", err)
+		}
+		turn1, err := kyvernoClient.ReportsV1().EphemeralReports(nsName).Get(context.Background(), cmUID, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get turn1 report: %v", err)
+		}
+		if len(turn1.Spec.Results) != 2 {
+			t.Fatalf("expected 2 results on turn1 (foo + tenant-a/foo), got %+v", turn1.Spec.Results)
+		}
+
+		// Mirror production metadata-only informer in bgscanrLister, then delete tenant-a/foo.
+		if err := reportIndexer.Add(&metav1.PartialObjectMetadata{ObjectMeta: *turn1.ObjectMeta.DeepCopy()}); err != nil {
+			t.Fatal(err)
+		}
+		if err := nvpolIndexer.Delete(tenantCMFoo); err != nil {
+			t.Fatal(err)
+		}
+		recScanner := &recordingScanner{}
+		ctrl.scanner = recScanner
+
+		if err := ctrl.reconcile(context.Background(), logr.Discard(), key, nsName, cmUID); err != nil {
+			t.Fatalf("turn2 reconcile after deleting tenant-a/foo: %v", err)
+		}
+		if gotScanned := recScanner.snapshot(); len(gotScanned) != 0 {
+			t.Fatalf("expected unchanged cluster foo not to be rescanned on turn2, got %v", gotScanned)
+		}
+		turn2, err := kyvernoClient.ReportsV1().EphemeralReports(nsName).Get(context.Background(), cmUID, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get turn2 report: %v", err)
+		}
+		if len(turn2.Spec.Results) != 1 || turn2.Spec.Results[0].Policy != "foo" {
+			t.Fatalf("expected only cluster foo after deleting tenant-a/foo, got %+v", turn2.Spec.Results)
+		}
+	})
+}
+
+func TestReconcile_SameNameDifferentKindAndBindingCollisionPruning(t *testing.T) {
+	prevReportingCfg := reportutils.ReportingCfg
+	reportutils.ReportingCfg = nil
+	reportutils.NewReportingConfig([]string{"pass", "fail", "warn", "error", "skip"}, "validate")
+	t.Cleanup(func() {
+		reportutils.ReportingCfg = prevReportingCfg
+	})
+
+	const (
+		nodeName   = "cluster-node-kind-r3"
+		nodeUID    = "cluster-node-uid-kind-r3"
+		forceDelay = time.Hour
+	)
+
+	node := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Node",
+		"metadata":   map[string]any{"name": nodeName},
+	}}
+	nodeHash := reportutils.CalculateResourceHash(*node)
+
+	nodeMatch := &admissionregistrationv1.MatchResources{
+		ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+			RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+				Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+				Rule: admissionregistrationv1.Rule{
+					APIGroups:   []string{""},
+					APIVersions: []string{"v1"},
+					Resources:   []string{"nodes"},
+				},
+			},
+		}},
+	}
+
+	remainingIVPol := &policiesv1beta1.ImageValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared", ResourceVersion: "1"},
+		Spec:       policiesv1beta1.ImageValidatingPolicySpec{MatchConstraints: nodeMatch},
+	}
+	keptVAP := &admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "kept-vap",
+			ResourceVersion: "1",
+			Labels:          map[string]string{kyverno.LabelEnableVAPReporting: "true"},
+		},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
+			MatchConstraints: nodeMatch,
+			Validations:      []admissionregistrationv1.Validation{{Expression: "true"}},
+		},
+	}
+	collidingVAPBinding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared-bind", ResourceVersion: "1"},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+			PolicyName:        keptVAP.Name,
+			ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
+		},
+	}
+	keptMAP := &admissionregistrationv1beta1.MutatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "kept-map",
+			ResourceVersion: "1",
+			Labels:          map[string]string{kyverno.LabelEnableVAPReporting: "true"},
+		},
+	}
+	collidingMAPBinding := &admissionregistrationv1beta1.MutatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared-map-bind", ResourceVersion: "1"},
+		Spec: admissionregistrationv1beta1.MutatingAdmissionPolicyBindingSpec{
+			PolicyName: keptMAP.Name,
+		},
+	}
+
+	cases := []struct {
+		name         string
+		reportLabels map[string]string
+		results      []openreportsv1alpha1.ReportResult
+		wantPolicies []string
+	}{
+		{
+			name: "removed ValidatingPolicy named shared is pruned while remaining ImageValidatingPolicy named shared is retained without rescan",
+			reportLabels: map[string]string{
+				reportutils.LabelResourceHash:                                               nodeHash,
+				reportutils.LabelPrefixValidatingPolicy + "shared":                          "1",
+				reportutils.PolicyLabel(engineapi.NewImageValidatingPolicy(remainingIVPol)): "1",
+				reportutils.PolicyLabel(engineapi.NewValidatingAdmissionPolicy(keptVAP)):    "1",
+				reportutils.ValidatingAdmissionPolicyBindingLabel(*collidingVAPBinding):     "1",
+				reportutils.PolicyLabel(engineapi.NewMutatingAdmissionPolicy(keptMAP)):      "1",
+				reportutils.MutatingAdmissionPolicyBindingLabel(collidingMAPBinding):        "1",
+			},
+			results: []openreportsv1alpha1.ReportResult{
+				{
+					Source:      reportutils.SourceValidatingPolicy,
+					Policy:      "shared",
+					Result:      openreports.StatusFail,
+					Description: "removed vpol shared",
+				},
+				{
+					Source:      reportutils.SourceImageValidatingPolicy,
+					Policy:      "shared",
+					Result:      openreports.StatusPass,
+					Description: "remaining ivpol shared",
+				},
+			},
+			wantPolicies: []string{
+				reportutils.SourceImageValidatingPolicy + ":shared",
+			},
+		},
+		{
+			name: "removed policies colliding with remaining VAP and MAP binding names are pruned without rescanning unchanged policies",
+			reportLabels: map[string]string{
+				reportutils.LabelResourceHash:                                               nodeHash,
+				reportutils.LabelPrefixValidatingPolicy + "shared-bind":                     "1",
+				reportutils.LabelPrefixMutatingPolicy + "shared-map-bind":                   "1",
+				reportutils.PolicyLabel(engineapi.NewImageValidatingPolicy(remainingIVPol)): "1",
+				reportutils.PolicyLabel(engineapi.NewValidatingAdmissionPolicy(keptVAP)):    "1",
+				reportutils.ValidatingAdmissionPolicyBindingLabel(*collidingVAPBinding):     "1",
+				reportutils.PolicyLabel(engineapi.NewMutatingAdmissionPolicy(keptMAP)):      "1",
+				reportutils.MutatingAdmissionPolicyBindingLabel(collidingMAPBinding):        "1",
+			},
+			results: []openreportsv1alpha1.ReportResult{
+				{
+					Source:      reportutils.SourceValidatingPolicy,
+					Policy:      "shared-bind",
+					Result:      openreports.StatusFail,
+					Description: "removed vpol colliding with VAP binding name",
+				},
+				{
+					Source:      reportutils.SourceMutatingPolicy,
+					Policy:      "shared-map-bind",
+					Result:      openreports.StatusFail,
+					Description: "removed mpol colliding with MAP binding name",
+				},
+				{
+					Source:      reportutils.SourceValidatingAdmissionPolicy,
+					Policy:      keptVAP.Name,
+					Properties:  map[string]string{"binding": collidingVAPBinding.Name},
+					Result:      openreports.StatusPass,
+					Description: "kept vap result",
+				},
+				{
+					Source:      reportutils.SourceMutatingAdmissionPolicy,
+					Policy:      keptMAP.Name,
+					Properties:  map[string]string{"mapBinding": collidingMAPBinding.Name},
+					Result:      openreports.StatusPass,
+					Description: "kept map result",
+				},
+			},
+			wantPolicies: []string{
+				reportutils.SourceMutatingAdmissionPolicy + ":" + keptMAP.Name,
+				reportutils.SourceValidatingAdmissionPolicy + ":" + keptVAP.Name,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			existingReport := &reportsv1.ClusterEphemeralReport{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            nodeUID,
+					ResourceVersion: "10",
+					Labels:          tc.reportLabels,
+					Annotations: map[string]string{
+						annotationLastScanTime: time.Now().Format(time.RFC3339),
+					},
+				},
+				Spec: reportsv1.EphemeralReportSpec{
+					Results: tc.results,
+				},
+			}
+
+			scheme := runtime.NewScheme()
+			if err := kubescheme.AddToScheme(scheme); err != nil {
+				t.Fatal(err)
+			}
+			fakeClient, err := dclient.NewFakeClient(scheme, map[schema.GroupVersionResource]string{}, node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "nodes"}}))
+
+			ivpolIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			if err := ivpolIndexer.Add(remainingIVPol); err != nil {
+				t.Fatal(err)
+			}
+			vapIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			if err := vapIndexer.Add(keptVAP); err != nil {
+				t.Fatal(err)
+			}
+			vapBindingIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			if err := vapBindingIndexer.Add(collidingVAPBinding); err != nil {
+				t.Fatal(err)
+			}
+			mapIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			if err := mapIndexer.Add(keptMAP); err != nil {
+				t.Fatal(err)
+			}
+			mapBindingIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			if err := mapBindingIndexer.Add(collidingMAPBinding); err != nil {
+				t.Fatal(err)
+			}
+			celpolexIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+			clusterReportIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			if err := clusterReportIndexer.Add(existingReport.DeepCopy()); err != nil {
+				t.Fatal(err)
+			}
+
+			kyvernoClient := versionedfake.NewSimpleClientset(existingReport.DeepCopy())
+			queue := workqueue.NewTypedRateLimitingQueueWithConfig(
+				workqueue.DefaultTypedControllerRateLimiter[string](),
+				workqueue.TypedRateLimitingQueueConfig[string]{Name: "test-r3-kind-collision"},
+			)
+			t.Cleanup(queue.ShutDown)
+
+			recScanner := &recordingScanner{}
+			ctrl := &controller{
+				client:           fakeClient,
+				kyvernoClient:    kyvernoClient,
+				ivpolLister:      policiesv1beta1listers.NewImageValidatingPolicyLister(ivpolIndexer),
+				vapLister:        admissionregistrationv1listers.NewValidatingAdmissionPolicyLister(vapIndexer),
+				vapBindingLister: admissionregistrationv1listers.NewValidatingAdmissionPolicyBindingLister(vapBindingIndexer),
+				mapLister:        admissionregistrationv1beta1listers.NewMutatingAdmissionPolicyLister(mapIndexer),
+				mapBindingLister: admissionregistrationv1beta1listers.NewMutatingAdmissionPolicyBindingLister(mapBindingIndexer),
+				celpolexListener: celengine.NewPolicyExceptionLister(
+					policiesv1beta1listers.NewPolicyExceptionLister(celpolexIndexer), "*",
+				),
+				cbgscanrLister: cache.NewGenericLister(
+					clusterReportIndexer,
+					schema.GroupVersionResource{Group: "reports.kyverno.io", Version: "v1", Resource: "clusterephemeralreports"}.GroupResource(),
+				),
+				metadataCache: &fakeMetadataCache{
+					resource: reportresource.Resource{Name: nodeName, Hash: nodeHash},
+					gvk:      schema.GroupVersionKind{Version: "v1", Kind: "Node"},
+					gvr:      schema.GroupVersionResource{Version: "v1", Resource: "nodes"},
+					exists:   true,
+				},
+				queue:         queue,
+				forceDelay:    forceDelay,
+				config:        config.NewDefaultConfiguration(false),
+				eventGen:      noopEventGen{},
+				policyReports: true,
+				scanner:       recScanner,
+			}
+
+			if err := ctrl.reconcile(context.Background(), logr.Discard(), nodeUID, "", nodeUID); err != nil {
+				t.Fatalf("reconcile: %v", err)
+			}
+			if gotScanned := recScanner.snapshot(); len(gotScanned) != 0 {
+				t.Fatalf("expected unchanged remaining policies not to be rescanned, got %v", gotScanned)
+			}
+
+			updated, err := kyvernoClient.ReportsV1().ClusterEphemeralReports().Get(context.Background(), nodeUID, metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("get updated cluster report: %v", err)
+			}
+			var gotPolicies []string
+			for _, r := range updated.Spec.Results {
+				gotPolicies = append(gotPolicies, r.Source+":"+r.Policy)
+			}
+			slices.Sort(gotPolicies)
+			wantPolicies := slices.Clone(tc.wantPolicies)
+			slices.Sort(wantPolicies)
+			if !slices.Equal(gotPolicies, wantPolicies) {
+				t.Fatalf("expected results %v after pruning colliding kind/binding names, got %v", wantPolicies, gotPolicies)
+			}
+		})
 	}
 }

@@ -2,6 +2,7 @@ package background
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"time"
 
@@ -51,11 +52,12 @@ import (
 
 const (
 	// Workers is the number of workers for this controller
-	Workers                = 2
-	ControllerName         = "background-scan-controller"
-	maxRetries             = 10
-	annotationLastScanTime = "audit.kyverno.io/last-scan-time"
-	enqueueDelay           = 30 * time.Second
+	Workers                  = 2
+	ControllerName           = "background-scan-controller"
+	maxRetries               = 10
+	annotationLastScanTime   = "audit.kyverno.io/last-scan-time"
+	annotationPolicyVersions = "audit.kyverno.io/policy-versions"
+	enqueueDelay             = 30 * time.Second
 )
 
 type controller struct {
@@ -103,6 +105,12 @@ type controller struct {
 
 	providerCache utils.ProviderCache
 	scanner       utils.Scanner
+}
+
+type resultPolicyIdentity struct {
+	identity  string
+	label     string
+	namespace string
 }
 
 func NewController(
@@ -534,23 +542,21 @@ func (c *controller) needsReconcile(
 		}
 	}
 	// if a policy or an exception changed, we need a partial reconcile
-	expected := map[string]string{}
-	for _, policy := range policies {
-		expected[reportutils.PolicyLabel(policy)] = policy.GetResourceVersion()
+	expectedIdentities, expectedLabels := buildExpectedPolicyState(vapBindings, mapBindings, policies...)
+	actualIdentities, actualLabels, hasActualIdentities := readActualPolicyState(reportMetadata)
+	if !datautils.DeepEqual(expectedLabels, actualLabels) {
+		return reportutils.GetResourceHash(reportMetadata), true, false, nil
 	}
-	for _, binding := range vapBindings {
-		expected[reportutils.ValidatingAdmissionPolicyBindingLabel(binding)] = binding.GetResourceVersion()
+	if hasActualIdentities && !datautils.DeepEqual(expectedIdentities, actualIdentities) {
+		return reportutils.GetResourceHash(reportMetadata), true, false, nil
 	}
-	for _, binding := range mapBindings {
-		expected[reportutils.MutatingAdmissionPolicyBindingLabel(&binding)] = binding.GetResourceVersion()
-	}
-	actual := map[string]string{}
-	for key, value := range reportMetadata.GetLabels() {
-		if reportutils.IsPolicyLabel(key) {
-			actual[key] = value
+	if report, ok := reportMetadata.(reportsv1.ReportInterface); ok {
+		for _, res := range report.GetResults() {
+			if isStaleResult(namespace, res, expectedIdentities, actualIdentities, actualLabels, hasActualIdentities) {
+				return reportutils.GetResourceHash(reportMetadata), true, false, nil
+			}
 		}
-	}
-	if !datautils.DeepEqual(expected, actual) {
+	} else if !hasActualIdentities && len(actualLabels) > 0 {
 		return reportutils.GetResourceHash(reportMetadata), true, false, nil
 	}
 	// no need to reconcile
@@ -594,77 +600,63 @@ func (c *controller) reconcileReport(
 		observed = reportutils.NewBackgroundScanReport(namespace, name, gvk, resource.Name, uid)
 	}
 	// build desired report
-	expected := map[string]string{}
-	for _, policy := range policies {
-		expected[reportutils.PolicyLabel(policy)] = policy.GetResourceVersion()
-	}
-	for _, binding := range vapBindings {
-		expected[reportutils.ValidatingAdmissionPolicyBindingLabel(binding)] = binding.GetResourceVersion()
-	}
-	for _, binding := range mapBindings {
-		expected[reportutils.MutatingAdmissionPolicyBindingLabel(&binding)] = binding.GetResourceVersion()
-	}
-	actual := map[string]string{}
-	for key, value := range observed.GetLabels() {
-		if reportutils.IsPolicyLabel(key) {
-			actual[key] = value
+	expectedIdentities, expectedLabels := buildExpectedPolicyState(vapBindings, mapBindings, policies...)
+	actualIdentities, actualLabels, hasActualIdentities := readActualPolicyState(observed)
+	actualVersion := func(identity, label string) (string, bool) {
+		if hasActualIdentities {
+			v, ok := actualIdentities[identity]
+			return v, ok
 		}
+		v, ok := actualLabels[label]
+		return v, ok
 	}
 	var ruleResults []openreportsv1alpha1.ReportResult
 	if !full {
-		policyNameToLabel := map[string]string{}
-		for _, policy := range policies {
-			var key string
-			if policy.AsValidatingAdmissionPolicy() != nil {
-				key = cache.MetaObjectToName(policy.AsValidatingAdmissionPolicy().GetDefinition()).String()
-			} else if policy.AsMutatingAdmissionPolicy() != nil {
-				key = cache.MetaObjectToName(policy.AsMutatingAdmissionPolicy().GetDefinition()).String()
-			} else if policy.AsValidatingPolicyLike() != nil {
-				key = cache.MetaObjectToName(policy.AsValidatingPolicyLike()).String()
-			} else if policy.AsImageValidatingPolicyLike() != nil {
-				key = cache.MetaObjectToName(policy.AsImageValidatingPolicyLike()).String()
-			} else if policy.AsMutatingPolicyLike() != nil {
-				key = cache.MetaObjectToName(policy.AsMutatingPolicyLike()).String()
-			}
-			policyNameToLabel[key] = reportutils.PolicyLabel(policy)
-		}
-		for _, binding := range vapBindings {
-			key := cache.MetaObjectToName(&binding).String()
-			policyNameToLabel[key] = reportutils.ValidatingAdmissionPolicyBindingLabel(binding)
-		}
-		for _, binding := range mapBindings {
-			key := cache.MetaObjectToName(&binding).String()
-			policyNameToLabel[key] = reportutils.MutatingAdmissionPolicyBindingLabel(&binding)
-		}
 		for _, result := range observed.GetResults() {
 			// The result is kept as it is if:
 			// 1. The Kyverno policy and its matched exceptions are unchanged
 			// 2. The ValidatingAdmissionPolicy and its matched binding are unchanged
+			if isStaleResult(namespace, result, expectedIdentities, actualIdentities, actualLabels, hasActualIdentities) {
+				continue
+			}
 			keepResult := true
 			exception := result.Properties["exceptions"]
 			exceptions := strings.Split(exception, ",")
 			for _, exception := range exceptions {
-				exceptionLabel := policyNameToLabel[exception]
-				if exceptionLabel != "" && expected[exceptionLabel] != actual[exceptionLabel] {
+				if exception == "" {
+					continue
+				}
+				exceptionLabel := reportutils.LabelPrefixPolicyException + exception
+				if _, ok := actualLabels[exceptionLabel]; ok && expectedLabels[exceptionLabel] != actualLabels[exceptionLabel] {
 					keepResult = false
 					break
 				}
 			}
-			label := policyNameToLabel[result.Policy]
-			if label == "" {
-				if staleLabel, ok := policyLabelFromResult(result); ok {
-					_, inActual := actual[staleLabel]
-					_, inExpected := expected[staleLabel]
-					if inActual && !inExpected {
-						continue
-					}
+			var policyUnchanged bool
+			if id, ok := policyIdentityFromResult(result); ok {
+				expectedRV, inExpected := expectedIdentities[id.identity]
+				actualRV, inActual := actualVersion(id.identity, id.label)
+				policyUnchanged = inExpected && inActual && expectedRV == actualRV
+			}
+			var vapBindingUnchanged bool
+			if result.Source == reportutils.SourceValidatingAdmissionPolicy {
+				if bindingName := result.Properties["binding"]; bindingName != "" {
+					bindingKey := reportutils.LabelPrefixValidatingAdmissionPolicyBinding + bindingName
+					expectedRV, inExpected := expectedIdentities[bindingKey]
+					actualRV, inActual := actualVersion(bindingKey, bindingKey)
+					vapBindingUnchanged = inExpected && inActual && expectedRV == actualRV
 				}
 			}
-			vapBindingLabel := policyNameToLabel[result.Properties["binding"]]
-			mapBindingLabel := policyNameToLabel[result.Properties["mapBinding"]]
-			if (label != "" && expected[label] == actual[label]) ||
-				(vapBindingLabel != "" && expected[vapBindingLabel] == actual[vapBindingLabel]) ||
-				(mapBindingLabel != "" && expected[mapBindingLabel] == actual[mapBindingLabel]) || keepResult {
+			var mapBindingUnchanged bool
+			if result.Source == reportutils.SourceMutatingAdmissionPolicy {
+				if bindingName := result.Properties["mapBinding"]; bindingName != "" {
+					bindingKey := reportutils.LabelPrefixMutatingAdmissionPolicyBinding + bindingName
+					expectedRV, inExpected := expectedIdentities[bindingKey]
+					actualRV, inActual := actualVersion(bindingKey, bindingKey)
+					mapBindingUnchanged = inExpected && inActual && expectedRV == actualRV
+				}
+			}
+			if policyUnchanged || vapBindingUnchanged || mapBindingUnchanged || keepResult {
 				ruleResults = append(ruleResults, result)
 			}
 		}
@@ -681,20 +673,23 @@ func (c *controller) reconcileReport(
 		reevaluate := false
 		if policy.AsValidatingAdmissionPolicy() != nil {
 			for _, binding := range vapBindings {
-				if actual[reportutils.ValidatingAdmissionPolicyBindingLabel(binding)] != binding.GetResourceVersion() {
+				bindingKey := reportutils.ValidatingAdmissionPolicyBindingLabel(binding)
+				if actualRV, ok := actualVersion(bindingKey, bindingKey); !ok || actualRV != binding.GetResourceVersion() {
 					reevaluate = true
 					break
 				}
 			}
 		} else if policy.AsMutatingAdmissionPolicy() != nil {
 			for _, binding := range mapBindings {
-				if actual[reportutils.MutatingAdmissionPolicyBindingLabel(&binding)] != binding.GetResourceVersion() {
+				bindingKey := reportutils.MutatingAdmissionPolicyBindingLabel(&binding)
+				if actualRV, ok := actualVersion(bindingKey, bindingKey); !ok || actualRV != binding.GetResourceVersion() {
 					reevaluate = true
 					break
 				}
 			}
 		}
-		if full || reevaluate || actual[reportutils.PolicyLabel(policy)] != policy.GetResourceVersion() {
+		actualRV, hasPolicyRV := actualVersion(policyIdentityKey(policy), reportutils.PolicyLabel(policy))
+		if full || reevaluate || !hasPolicyRV || actualRV != policy.GetResourceVersion() {
 			scanner := c.scanner
 			if scanner == nil {
 				scanner = utils.NewScanner(logger, c.config, c.client, c.gctxStore, c.mapper, c.secretLister, c.typeConverter, celengine.ExceptionScope(c.exceptionNamespace))
@@ -724,6 +719,7 @@ func (c *controller) reconcileReport(
 	for _, binding := range mapBindings {
 		reportutils.SetMutatingAdmissionPolicyBindingLabel(desired, binding)
 	}
+	setPolicyVersionsAnnotation(desired, expectedIdentities)
 	reportutils.SetResourceVersionLabels(desired, target)
 	reportutils.SetResults(desired, ruleResults...)
 	if full || !controllerutils.HasAnnotation(desired, annotationLastScanTime) {
@@ -735,27 +731,168 @@ func (c *controller) reconcileReport(
 	return nil
 }
 
-func policyLabelFromResult(result openreportsv1alpha1.ReportResult) (string, bool) {
-	_, name, err := cache.SplitMetaNamespaceKey(result.Policy)
-	if err != nil || name == "" {
-		return "", false
+func policyIdentityKey(policy engineapi.GenericPolicy) string {
+	return reportutils.PolicyLabelPrefix(policy) + cache.MetaObjectToName(policy).String()
+}
+
+func buildExpectedPolicyState(
+	vapBindings []admissionregistrationv1.ValidatingAdmissionPolicyBinding,
+	mapBindings []admissionregistrationv1beta1.MutatingAdmissionPolicyBinding,
+	policies ...engineapi.GenericPolicy,
+) (map[string]string, map[string]string) {
+	identities := make(map[string]string, len(policies)+len(vapBindings)+len(mapBindings))
+	labels := make(map[string]string, len(policies)+len(vapBindings)+len(mapBindings))
+	for _, policy := range policies {
+		rv := policy.GetResourceVersion()
+		identities[policyIdentityKey(policy)] = rv
+		labels[reportutils.PolicyLabel(policy)] = rv
 	}
+	for _, binding := range vapBindings {
+		key := reportutils.ValidatingAdmissionPolicyBindingLabel(binding)
+		rv := binding.GetResourceVersion()
+		identities[key] = rv
+		labels[key] = rv
+	}
+	for _, binding := range mapBindings {
+		key := reportutils.MutatingAdmissionPolicyBindingLabel(&binding)
+		rv := binding.GetResourceVersion()
+		identities[key] = rv
+		labels[key] = rv
+	}
+	return identities, labels
+}
+
+func readActualPolicyState(obj metav1.Object) (map[string]string, map[string]string, bool) {
+	labels := map[string]string{}
+	for key, value := range obj.GetLabels() {
+		if reportutils.IsPolicyLabel(key) {
+			labels[key] = value
+		}
+	}
+	if annotations := obj.GetAnnotations(); annotations != nil {
+		if raw, ok := annotations[annotationPolicyVersions]; ok {
+			parsed := map[string]string{}
+			if err := json.Unmarshal([]byte(raw), &parsed); err == nil {
+				return parsed, labels, true
+			}
+			return nil, labels, false
+		}
+	}
+	if len(labels) == 0 {
+		if report, ok := obj.(reportsv1.ReportInterface); ok {
+			for _, res := range report.GetResults() {
+				if _, mapped := policyIdentityFromResult(res); mapped {
+					return nil, labels, false
+				}
+			}
+		}
+		return map[string]string{}, labels, true
+	}
+	return nil, labels, false
+}
+
+func setPolicyVersionsAnnotation(report reportsv1.ReportInterface, identities map[string]string) {
+	if len(identities) == 0 {
+		if annotations := report.GetAnnotations(); annotations != nil {
+			delete(annotations, annotationPolicyVersions)
+		}
+		return
+	}
+	encoded, err := json.Marshal(identities)
+	if err != nil {
+		return
+	}
+	controllerutils.SetAnnotation(report, annotationPolicyVersions, string(encoded))
+}
+
+func isStaleResult(
+	reportNamespace string,
+	result openreportsv1alpha1.ReportResult,
+	expectedIdentities map[string]string,
+	actualIdentities map[string]string,
+	actualLabels map[string]string,
+	hasActualIdentities bool,
+) bool {
+	id, ok := policyIdentityFromResult(result)
+	if !ok {
+		return false
+	}
+	if id.namespace != "" && id.namespace != reportNamespace {
+		return true
+	}
+	if _, inExpected := expectedIdentities[id.identity]; inExpected {
+		return false
+	}
+	if hasActualIdentities {
+		_, inActual := actualIdentities[id.identity]
+		return inActual
+	}
+	_, inActual := actualLabels[id.label]
+	return inActual
+}
+
+func policyIdentityFromResult(result openreportsv1alpha1.ReportResult) (resultPolicyIdentity, bool) {
 	switch result.Source {
 	case reportutils.SourceValidatingPolicy:
-		return reportutils.LabelPrefixValidatingPolicy + name, true
+		ns, name, err := cache.SplitMetaNamespaceKey(result.Policy)
+		if err != nil || name == "" {
+			return resultPolicyIdentity{}, false
+		}
+		return resultPolicyIdentity{
+			identity:  reportutils.LabelPrefixValidatingPolicy + result.Policy,
+			label:     reportutils.LabelPrefixValidatingPolicy + name,
+			namespace: ns,
+		}, true
 	case reportutils.SourceImageValidatingPolicy:
-		return reportutils.LabelPrefixImageValidatingPolicy + name, true
+		ns, name, err := cache.SplitMetaNamespaceKey(result.Policy)
+		if err != nil || name == "" {
+			return resultPolicyIdentity{}, false
+		}
+		return resultPolicyIdentity{
+			identity:  reportutils.LabelPrefixImageValidatingPolicy + result.Policy,
+			label:     reportutils.LabelPrefixImageValidatingPolicy + name,
+			namespace: ns,
+		}, true
 	case reportutils.SourceMutatingPolicy:
-		return reportutils.LabelPrefixMutatingPolicy + name, true
+		ns, name, err := cache.SplitMetaNamespaceKey(result.Policy)
+		if err != nil || name == "" {
+			return resultPolicyIdentity{}, false
+		}
+		return resultPolicyIdentity{
+			identity:  reportutils.LabelPrefixMutatingPolicy + result.Policy,
+			label:     reportutils.LabelPrefixMutatingPolicy + name,
+			namespace: ns,
+		}, true
 	case reportutils.SourceGeneratingPolicy:
-		return reportutils.LabelPrefixGeneratingPolicy + name, true
+		ns, name, err := cache.SplitMetaNamespaceKey(result.Policy)
+		if err != nil || name == "" {
+			return resultPolicyIdentity{}, false
+		}
+		return resultPolicyIdentity{
+			identity:  reportutils.LabelPrefixGeneratingPolicy + result.Policy,
+			label:     reportutils.LabelPrefixGeneratingPolicy + name,
+			namespace: ns,
+		}, true
 	case reportutils.SourceValidatingAdmissionPolicy:
-		return reportutils.LabelPrefixValidatingAdmissionPolicy + name, true
+		if result.Policy == "" {
+			return resultPolicyIdentity{}, false
+		}
+		key := reportutils.LabelPrefixValidatingAdmissionPolicy + result.Policy
+		return resultPolicyIdentity{identity: key, label: key}, true
 	case reportutils.SourceMutatingAdmissionPolicy:
-		return reportutils.LabelPrefixMutatingAdmissionPolicy + name, true
+		if result.Policy == "" {
+			return resultPolicyIdentity{}, false
+		}
+		key := reportutils.LabelPrefixMutatingAdmissionPolicy + result.Policy
+		return resultPolicyIdentity{identity: key, label: key}, true
 	default:
-		return "", false
+		return resultPolicyIdentity{}, false
 	}
+}
+
+func policyLabelFromResult(result openreportsv1alpha1.ReportResult) (string, bool) {
+	id, ok := policyIdentityFromResult(result)
+	return id.label, ok
 }
 
 func (c *controller) storeReport(ctx context.Context, observed, desired reportsv1.ReportInterface) error {
