@@ -328,17 +328,16 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 	return webhooks
 }
 
-// policyWebhookTimeout returns the effective timeout for a policy's webhook: the larger of the
-// admission controller's default timeout (the --webhookTimeout flag) and the policy timeout,
-// capped at the maximum the API server accepts.
+// policyWebhookTimeout returns the effective timeout for a policy's webhook: the policy's
+// explicit timeout when set, or the admission controller's default timeout (--webhookTimeout)
+// as a fallback, capped at the maximum the API server accepts.
 func policyWebhookTimeout(defaultTimeout int32, p policiesv1beta1.GenericPolicy) int32 {
-	timeout := defaultTimeout
 	if p != nil {
-		if ts := p.GetTimeoutSeconds(); ts != nil && *ts > timeout {
-			timeout = *ts
+		if ts := p.GetTimeoutSeconds(); ts != nil {
+			return capTimeout(*ts)
 		}
 	}
-	return capTimeout(timeout)
+	return capTimeout(defaultTimeout)
 }
 
 // selectorGroup is a set of policies that resolve to the same namespace and object selectors and
