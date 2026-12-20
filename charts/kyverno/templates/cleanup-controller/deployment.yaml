@@ -148,6 +148,7 @@ spec:
               "globalContext"
               "logging"
               "namespacedPolicies"
+              "policyExceptions"
               "ttlController"
               "protectManagedResources"
             ) | nindent 12 }}
