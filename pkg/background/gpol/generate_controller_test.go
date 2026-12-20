@@ -2,6 +2,7 @@ package gpol
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 	"testing"
 	"time"
@@ -165,6 +166,58 @@ func (c *triggerClient) GetResource(_ context.Context, apiVersion string, kind s
 		return c.trigger.DeepCopy(), nil
 	}
 	return nil, nil
+}
+
+func TestProcessUR_DeleteDownstreamSkipsRejectedDelete(t *testing.T) {
+	policyName := "test-gpol"
+	trigger := makeUnstructured("", "", "v1", "ConfigMap", "trigger-cm", "tenant-a", "trigger-uid", nil)
+	raw, err := json.Marshal(trigger.UnstructuredContent())
+	require.NoError(t, err)
+	statusControl := &recordingStatusControl{}
+	controller := &CELGenerateController{
+		client: &triggerClient{
+			MockClient: &MockClient{},
+			trigger:    trigger,
+		},
+		watchManager:  &WatchManager{},
+		statusControl: statusControl,
+		eventGen:      testEventGen{},
+		log:           logging.WithName("test-gpol-controller"),
+	}
+	ur := &kyvernov2.UpdateRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "ur-rejected-delete"},
+		Spec: kyvernov2.UpdateRequestSpec{
+			Type:   kyvernov2.CELGenerate,
+			Policy: policyName,
+			RuleContext: []kyvernov2.RuleContext{{
+				Rule:             "rule",
+				DeleteDownstream: true,
+				Trigger: kyverno.ResourceSpec{
+					APIVersion: trigger.GetAPIVersion(),
+					Kind:       trigger.GetKind(),
+					Namespace:  trigger.GetNamespace(),
+					Name:       trigger.GetName(),
+					UID:        trigger.GetUID(),
+				},
+			}},
+			Context: kyvernov2.UpdateRequestSpecContext{
+				AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+					Operation: admissionv1.Delete,
+					AdmissionRequest: &admissionv1.AdmissionRequest{
+						Operation: admissionv1.Delete,
+						Name:      trigger.GetName(),
+						Namespace: trigger.GetNamespace(),
+						Kind:      metav1.GroupVersionKind{Version: "v1", Kind: "ConfigMap"},
+						OldObject: runtime.RawExtension{Raw: raw},
+					},
+				},
+			},
+		},
+	}
+
+	require.NoError(t, controller.ProcessUR(ur))
+	assert.True(t, statusControl.failed, "a rejected DELETE must not remove downstreams")
+	assert.Contains(t, statusControl.message, "still exists")
 }
 
 func TestProcessUR_FilteredTriggerSkipsEngine(t *testing.T) {

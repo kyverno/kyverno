@@ -180,6 +180,18 @@ func TestPlanGeneratingAdmissionDeleteMatchesNamedTriggerWithoutRequestName(t *t
 	assert.False(t, plan.deleteDownstream, "oldObject is available on DELETE, so this listed condition is a generate match")
 }
 
+func TestPlanGeneratingAdmissionWildcardDeleteCleansUpWhenSynchronized(t *testing.T) {
+	t.Parallel()
+	policy := cloneSecretPolicy(true, `object != null`)
+	policy.Spec.MatchConstraints.ResourceRules[0].Operations = []admissionregistrationv1.OperationType{
+		admissionregistrationv1.OperationAll,
+	}
+	source := secretObject("src", "source-secret")
+	plan := planGeneratingAdmission(context.Background(), policy, secretAdmission(admissionv1.Delete, "src", "source-secret"), unstructured.Unstructured{}, source)
+	assert.True(t, plan.queue)
+	assert.True(t, plan.deleteDownstream, "`*` matches DELETE, but synchronize still has to remove downstreams")
+}
+
 func TestPlanGeneratingAdmissionDeleteKeepsGenerateWhenEngineObjectMatches(t *testing.T) {
 	t.Parallel()
 	policy := cloneSecretPolicy(true, `object != null`)
@@ -330,6 +342,14 @@ func TestConditionsMatchTreatsRequestAsInconclusiveOnCleanup(t *testing.T) {
 	}}
 	elsewhere := secretObject("other", "source-secret")
 	assert.False(t, conditionsMatch(context.Background(), objectOnly, secretAdmission(admissionv1.Delete, "other", "source-secret"), &elsewhere, &elsewhere, matchCleanup))
+
+	mixed := []admissionregistrationv1.MatchCondition{
+		{Name: "on-create", Expression: `request.operation == "CREATE"`},
+		{Name: "source-namespace", Expression: `object.metadata.namespace == "src"`},
+	}
+	assert.False(t, conditionsMatch(context.Background(), mixed, secretAdmission(admissionv1.Delete, "other", "source-secret"), &elsewhere, &elsewhere, matchCleanup))
+	reversed := []admissionregistrationv1.MatchCondition{mixed[1], mixed[0]}
+	assert.False(t, conditionsMatch(context.Background(), reversed, secretAdmission(admissionv1.Delete, "other", "source-secret"), &elsewhere, &elsewhere, matchCleanup))
 }
 
 func TestPlanGeneratingAdmissionIgnoresKyvernoOnlyMatchCondition(t *testing.T) {

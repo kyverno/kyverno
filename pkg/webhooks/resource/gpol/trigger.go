@@ -71,18 +71,21 @@ func planGeneratingAdmission(
 			return admissionPlan{queue: true, synchronize: true}
 		}
 	case admissionv1.Delete:
-		// Generate only when the engine's own DELETE objects match. A listed
-		// DELETE that matches only after rebinding object to oldObject is not a
-		// generate: the engine would evaluate the empty object and leave
-		// downstreams in place.
-		if triggerMatches(ctx, constraints, conditions, request, &object, &oldObject, matchDeleteGenerate) {
+		// Generate only when a rule lists DELETE and the engine's own DELETE
+		// objects match. `*` matches DELETE at admission, but it is not a
+		// generate-on-delete rule: synchronize still has to remove downstreams.
+		// A listed DELETE that matches only after rebinding object to oldObject
+		// is not a generate: the engine would evaluate the empty object and
+		// leave downstreams in place.
+		listedDelete := listsDelete(constraints)
+		if listedDelete && triggerMatches(ctx, constraints, conditions, request, &object, &oldObject, matchDeleteGenerate) {
 			return admissionPlan{queue: true}
 		}
 		if sync && triggerMatches(ctx, constraints, conditions, request, &oldObject, &oldObject, matchCleanup) {
 			return admissionPlan{queue: true, deleteDownstream: true}
 		}
 		// A listed DELETE whose condition still errors must not hide a trigger.
-		if triggerMatches(ctx, constraints, conditions, request, &object, &oldObject, matchLive) {
+		if listedDelete && triggerMatches(ctx, constraints, conditions, request, &object, &oldObject, matchLive) {
 			return admissionPlan{queue: true}
 		}
 	default:
@@ -143,6 +146,15 @@ func triggerMatches(
 		return false
 	}
 	return conditionsMatch(ctx, conditions, request, candidate, oldObject, mode)
+}
+
+func listsDelete(constraints admissionregistrationv1.MatchResources) bool {
+	for _, rule := range constraints.ResourceRules {
+		if slices.Contains(rule.Operations, admissionregistrationv1.Delete) {
+			return true
+		}
+	}
+	return false
 }
 
 // widenOperations adds operation to every include and exclude rule so a name

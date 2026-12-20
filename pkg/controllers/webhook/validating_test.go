@@ -1326,6 +1326,22 @@ func TestBuildWebhookRules_GeneratingPolicyRegistersListedOperations(t *testing.
 			want: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update, admissionregistrationv1.Delete},
 		},
 		{
+			name: "synchronize create-only without conditions",
+			sync: true,
+			ops:  []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+			want: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update, admissionregistrationv1.Delete},
+		},
+		{
+			name: "synchronize create-only with match condition",
+			sync: true,
+			ops:  []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+			conditions: []admissionregistrationv1.MatchCondition{{
+				Name:       "source-namespace",
+				Expression: `object.metadata.namespace == "src"`,
+			}},
+			want: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update, admissionregistrationv1.Delete},
+		},
+		{
 			name: "listed connect is kept",
 			ops:  []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Connect},
 			want: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Connect},
