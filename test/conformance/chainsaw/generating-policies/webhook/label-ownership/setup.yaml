@@ -9,6 +9,12 @@ metadata:
   name: label-editor
   namespace: gpol-label-ownership
 ---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: trusted-controller
+  namespace: gpol-label-ownership
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -27,6 +33,9 @@ metadata:
 subjects:
 - kind: ServiceAccount
   name: label-editor
+  namespace: gpol-label-ownership
+- kind: ServiceAccount
+  name: trusted-controller
   namespace: gpol-label-ownership
 roleRef:
   apiGroup: rbac.authorization.k8s.io
@@ -67,6 +76,9 @@ metadata:
 subjects:
 - kind: ServiceAccount
   name: label-editor
+  namespace: gpol-label-ownership
+- kind: ServiceAccount
+  name: trusted-controller
   namespace: gpol-label-ownership
 roleRef:
   apiGroup: rbac.authorization.k8s.io

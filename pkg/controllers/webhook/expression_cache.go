@@ -3,6 +3,7 @@ package webhook
 import (
 	"crypto/sha256"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,33 +37,49 @@ func NewExpressionCache() *expressionCache {
 func (c *expressionCache) GetOrCompile(condition admissionregistrationv1.MatchCondition) *compiledExpression {
 	hash := c.hashMatchCondition(condition)
 
-	c.mu.RLock()
-	if cached, exists := c.cache[hash]; exists {
+	for {
+		c.mu.RLock()
+		if cached, exists := c.cache[hash]; exists {
+			c.mu.RUnlock()
+			return cached
+		}
+		// The compiler looks up only the trimmed expression for this condition.
+		key := strings.TrimSpace(condition.Expression)
+		isPreexisting := c.preexistingExpressions[key]
 		c.mu.RUnlock()
-		return cached
+
+		preexisting := map[string]bool{key: isPreexisting}
+		errors := compiler.CompileMatchConditionsWithKubernetesEnv([]admissionregistrationv1.MatchCondition{condition}, preexisting)
+
+		compiled := &compiledExpression{
+			expression: condition.Expression,
+			hash:       hash,
+			errors:     errors,
+			isValid:    len(errors) == 0,
+			compiledAt: time.Now(),
+			isStored:   isPreexisting,
+		}
+
+		if result := c.publish(compiled); result != nil {
+			return result
+		}
 	}
-	c.mu.RUnlock()
+}
 
-	c.mu.RLock()
-	isPreexisting := c.preexistingExpressions[condition.Expression]
-	c.mu.RUnlock()
-
-	errors := compiler.CompileMatchConditionsWithKubernetesEnv([]admissionregistrationv1.MatchCondition{condition}, c.preexistingExpressions)
-
-	compiled := &compiledExpression{
-		expression: condition.Expression,
-		hash:       hash,
-		errors:     errors,
-		isValid:    len(errors) == 0,
-		compiledAt: time.Now(),
-		isStored:   isPreexisting,
-	}
-
+// publish keeps an existing entry or returns nil to retry if the compiler's
+// stored status changed while the lock was released.
+func (c *expressionCache) publish(compiled *compiledExpression) *compiledExpression {
 	c.mu.Lock()
-	c.cache[hash] = compiled
-	c.preexistingExpressions[condition.Expression] = true
-	c.mu.Unlock()
-
+	defer c.mu.Unlock()
+	if existing, exists := c.cache[compiled.hash]; exists {
+		return existing
+	}
+	key := strings.TrimSpace(compiled.expression)
+	if c.preexistingExpressions[key] != compiled.isStored {
+		return nil
+	}
+	c.cache[compiled.hash] = compiled
+	c.preexistingExpressions[key] = true
 	return compiled
 }
 
@@ -116,7 +133,7 @@ func (c *expressionCache) AddExpression(condition admissionregistrationv1.MatchC
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	c.preexistingExpressions[condition.Expression] = true
+	c.preexistingExpressions[strings.TrimSpace(condition.Expression)] = true
 
 	hash := c.hashMatchCondition(condition)
 	errors := compiler.CompileMatchConditionsWithKubernetesEnv([]admissionregistrationv1.MatchCondition{condition}, c.preexistingExpressions)

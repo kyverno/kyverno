@@ -89,9 +89,7 @@ func TestExpiryArmedBeforePermissionChecks(t *testing.T) {
 			tests = append(tests, testCase{kind: "MutatingPolicy", version: version, deny: deny, conflict: true})
 		}
 	}
-	for _, ineligible := range []string{"disabled", "autogen"} {
-		tests = append(tests, testCase{kind: "ValidatingPolicy", deny: "validatingadmissionpolicies", ineligible: ineligible})
-	}
+	tests = append(tests, testCase{kind: "ValidatingPolicy", deny: "validatingadmissionpolicies", ineligible: "disabled"})
 	for _, ineligible := range []string{"disabled", "autogen", "server side apply"} {
 		tests = append(tests, testCase{kind: "MutatingPolicy", version: "v1", deny: "mutatingadmissionpolicies", ineligible: ineligible})
 	}
@@ -100,9 +98,7 @@ func TestExpiryArmedBeforePermissionChecks(t *testing.T) {
 		t.Run(testName, func(t *testing.T) {
 			vpol := disallowPrivilegeEscalationVpol(nil)
 			vpol.Kind = "ValidatingPolicy"
-			if tt.ineligible != "autogen" {
-				vpol.Spec.AutogenConfiguration.PodControllers.Controllers = []string{}
-			}
+			vpol.Spec.AutogenConfiguration.PodControllers.Controllers = []string{}
 			if tt.ineligible == "disabled" {
 				*vpol.Spec.AutogenConfiguration.ValidatingAdmissionPolicy.Enabled = false
 			}

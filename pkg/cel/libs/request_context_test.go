@@ -17,8 +17,8 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/kyverno/kyverno/api/kyverno"
 	"github.com/kyverno/kyverno/pkg/background/common"
+	"github.com/kyverno/kyverno/pkg/cel/libs/imagedata"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
-	"github.com/kyverno/sdk/extensions/cel/libs/imagedata"
 	"github.com/kyverno/sdk/extensions/cel/libs/resource"
 	"github.com/kyverno/sdk/extensions/imagedataloader"
 	"github.com/stretchr/testify/assert"
@@ -113,9 +113,10 @@ func TestRequestContext_GetImageData_HonorsDeadline(t *testing.T) {
 	})
 }
 
-func newImageEnv(t *testing.T, global Context, authOpts []remote.Option) *cel.Env {
+func newImageEnv(t *testing.T, global Context) *cel.Env {
 	t.Helper()
-	env, err := cel.NewEnv(imagedata.Lib(imagedata.Context{ContextInterface: global}, imagedata.Latest(), authOpts))
+	// nil keychains: the global credentials, as in the non-ivpol policy compilers
+	env, err := cel.NewEnv(imagedata.Lib(imagedata.Context{ContextInterface: global}, imagedata.Latest(), nil, nil, nil))
 	require.NoError(t, err)
 	return env
 }
@@ -134,7 +135,7 @@ func TestRequestContext_GetMetadata_MemoizedPerEvaluation(t *testing.T) {
 	reg := newTestRegistry(t, "a:v1", "b:v1")
 	provider, fetcher := newTestProvider(t)
 	// the compile-time global is the raw provider, as in the policy compilers
-	env := newImageEnv(t, provider, nil)
+	env := newImageEnv(t, provider)
 	a, b := reg.host+"/a:v1", reg.host+"/b:v1"
 	bind := func(ctx context.Context) map[string]any {
 		activation := map[string]any{}
@@ -217,7 +218,7 @@ func TestRequestContext_CloneDoesNotShareMemo(t *testing.T) {
 func TestRequestContext_ConcurrentEvaluationsKeepTheirOwnContext(t *testing.T) {
 	reg := newTestRegistry(t, "a:v1")
 	provider, fetcher := newTestProvider(t)
-	env := newImageEnv(t, provider, nil)
+	env := newImageEnv(t, provider)
 	image := reg.host + "/a:v1"
 	expr := `image.GetMetadata("` + image + `").manifest != null && image.GetMetadata("` + image + `").manifest != null`
 	reg.delay.Store(int64(200 * time.Millisecond))

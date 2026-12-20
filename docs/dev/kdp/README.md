@@ -1,0 +1,192 @@
+# Kyverno Design Proposals
+
+A Kyverno Design Proposal (KDP) records a substantial design decision before
+implementation starts. It gives the community a consistent way to review the
+design, build consensus, and keep the reasoning next to the code it shapes.
+
+Every KDP starts as a GitHub issue. Maintainers decide from the issue whether
+the idea needs a KDP. You write a KDP only after the issue has the
+`kdp-required` label.
+
+The [kyverno/KDP](https://github.com/kyverno/KDP) repository holds proposals
+written before this process. Those proposals are historical
+records; don't open new proposals or revisions there.
+
+## When to write a KDP
+
+Maintainers ask for a KDP when the discussion needs structure: several rounds
+of feedback, competing tradeoffs, broad stakeholder input, or a durable design
+record. Examples:
+
+- A new policy type, rule type, or CRD, or a change to an existing CRD.
+- A change to user-facing behavior of the admission, background, reports, or
+  cleanup controllers.
+- A new CLI command or a breaking change to an existing one.
+- A cross-cutting architectural change, such as a new controller or a new
+  storage backend.
+- A change to a project process, such as release, CI, or governance
+  automation.
+
+You don't need a KDP for:
+
+- Bug fixes.
+- Small features scoped to one component that the issue and pull request can
+  settle.
+- Documentation changes.
+- Dependency updates.
+- Refactoring that doesn't change public interfaces.
+
+## Where design information lives
+
+| Artifact | Purpose | When to use |
+| --- | --- | --- |
+| GitHub issue | Scope a bug, feature request, or idea | Always start here |
+| KDP issue | Propose an idea that may need a design review | You expect the change to need a KDP |
+| KDP | Reach agreement on a cross-cutting design | The KDP issue has the `kdp-required` label |
+| [Design note](../../designs/README.md) | Record the reasoning for a smaller change next to the code | The change doesn't need a KDP, but the reasoning is worth keeping |
+
+## Process
+
+```mermaid
+flowchart LR
+    A[KDP issue] -->|maintainers add kdp-required| B[KDP pull request]
+    A -->|closed as not planned| R[Declined]
+    B --> C[Review]
+    C -->|2 approvals| D[Final comment period]
+    D -->|majority of binding votes| E[Merged: accepted]
+    D -->|new arguments| C
+```
+
+### 1. Open a KDP issue
+
+Open a [KDP issue](https://github.com/kyverno/kyverno/issues/new?template=kdp.yaml)
+that describes the problem and your idea in brief. Keep it short: the issue
+helps maintainers decide whether the idea is worth a full design, not review
+the design itself.
+
+### 2. Wait for a maintainer decision
+
+Maintainers review KDP issues during triage:
+
+- To accept the idea for design review, a maintainer adds the `kdp-required`
+  label.
+- To decline the idea, a maintainer closes the issue as not planned and
+  explains why.
+- If the change doesn't need a KDP, a maintainer says so and you continue with
+  a regular pull request.
+
+The issue number becomes the KDP number. Maintainers don't assign numbers
+separately.
+
+### 3. Write the KDP
+
+Copy the template into a folder named after the issue number and a short
+description:
+
+```shell
+cp -r docs/dev/kdp/0000-template docs/dev/kdp/<issue-number>-<short-name>
+```
+
+Use lowercase letters, digits, and hyphens for `<short-name>`, for example
+`docs/dev/kdp/18479-schema-driven-cel-processing/`. Put the proposal in
+`README.md`, and add diagrams or appendices to the same folder. Prefer
+[Mermaid](https://mermaid.js.org/) diagrams to images.
+
+Fill in the front matter. Set `status: draft` while you iterate, and
+`status: proposed` when the KDP is ready for broad review.
+
+### 4. Open a pull request
+
+Open a pull request that adds the KDP folder and references the issue, for
+example `Refs #18479`. The pull request is where the review happens.
+
+The **KDP** check validates the front matter. For a new KDP, it also fails
+unless the issue in the front matter has the `kdp-required` label. If a
+maintainer adds the label after you open the pull request, re-run the check.
+
+### 5. Review and accept
+
+1. Incorporate feedback and obtain approvals from at least two maintainers.
+2. A maintainer adds the `final-comment-period` label to start a seven-day
+   final comment period (FCP). Maintainers can end the FCP early only with
+   unanimous agreement.
+3. Maintainers record binding votes on the pull request. A majority of binding
+   votes in favor accepts the KDP. A missing vote from a maintainer with a
+   binding vote counts as a vote in favor. Non-binding votes are welcome. If
+   someone raises substantial new arguments, the KDP returns to review.
+4. Before merging, the author sets `status: accepted`. A rejected KDP can also
+   merge with `status: rejected`, so the reasoning stays on record.
+
+Acceptance guides implementation, but it doesn't guarantee a release or a
+delivery date, and it doesn't replace API review, tests, documentation, or
+release notes.
+
+### Stale KDP requests
+
+If nobody opens a KDP pull request within 60 days of the `kdp-required`
+label, automation adds the `kdp-stale` label and comments on the issue. A
+comment on the issue resets the timer. After another 30 days without
+activity, automation removes `kdp-required` and `kdp-stale`. The issue stays
+open, and a maintainer can add `kdp-required` again when someone is ready to
+write the KDP. Add `no-stale` to exempt an issue.
+
+## Front matter
+
+Every KDP `README.md` starts with YAML front matter:
+
+```yaml
+---
+kdp: 18479
+issue: https://github.com/kyverno/kyverno/issues/18479
+title: Schema-driven CEL processing
+authors:
+  - "@github-handle"
+status: draft
+created: 2026-09-20
+updated: 2026-09-22
+supersedes: []
+superseded_by: null
+prs: []
+---
+```
+
+- `kdp`: the issue number. It must match the folder name.
+- `issue`: the KDP issue in this repository. For a new KDP, the issue must be
+  open and have the `kdp-required` label.
+- `title`: the KDP title.
+- `created` and `updated`: dates in `YYYY-MM-DD` format.
+- `authors`: GitHub handles of the authors, who own the KDP.
+- `status`: one of the statuses below.
+- `supersedes` and `superseded_by`: links between KDPs that replace each other.
+- `prs`: the KDP pull request, followed by implementation pull requests.
+
+## Status
+
+| Status | Meaning |
+| --- | --- |
+| `draft` | The author is still developing the KDP. Expect major changes. |
+| `proposed` | The KDP is ready for broad review. |
+| `accepted` | The KDP passed review and the FCP. |
+| `implementing` | Implementation is in progress. Link pull requests in `prs`. |
+| `implemented` | The feature shipped. Record the release when practical. |
+| `rejected` | Maintainers decided not to pursue the design. |
+| `withdrawn` | The author or maintainers stopped before a decision. |
+| `superseded` | Another KDP replaces this one. Set `superseded_by`. |
+
+## Maintaining a KDP
+
+A KDP is a design record, not user documentation. After a feature ships, the
+code, API reference, tests, and user documentation define current behavior.
+
+- Update an accepted KDP when an architectural or API decision changes
+  materially during implementation.
+- Don't edit an implemented KDP to track routine drift. Write a new KDP when a
+  later change introduces a substantial new design or reverses a decision.
+- If you change a KDP you didn't write, mention its authors in the pull
+  request.
+
+## Index
+
+| KDP | Title | Status |
+| --- | --- | --- |
+| [18479](18479-schema-driven-cel-processing/README.md) | Schema-driven CEL processing | Proposed |

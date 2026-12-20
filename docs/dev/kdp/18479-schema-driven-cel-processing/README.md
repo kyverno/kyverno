@@ -1,3 +1,18 @@
+---
+kdp: 18479
+issue: https://github.com/kyverno/kyverno/issues/18479
+title: Schema-driven CEL processing
+authors:
+  - "@JimBugwadia"
+status: proposed
+created: 2026-09-20
+updated: 2026-09-22
+supersedes: []
+superseded_by: null
+prs:
+  - https://github.com/kyverno/kyverno/pull/17721
+---
+
 # Meta
 [meta]: #meta
 
