@@ -403,9 +403,10 @@ func TestScaleDeploy(t *testing.T) {
 		}
 	})
 
-	t.Run("propagates deployment update errors", func(t *testing.T) {
-		updateErr := errors.New("update conflict")
-		deploy := &appsv1.Deployment{
+	t.Run("continues scaling after update errors and joins distinct errors", func(t *testing.T) {
+		errFirst := errors.New("first update failed")
+		errSecond := errors.New("second update failed")
+		deploy1 := &appsv1.Deployment{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "kyverno-admission-controller",
 				Namespace: "kyverno",
@@ -413,14 +414,59 @@ func TestScaleDeploy(t *testing.T) {
 			},
 			Spec: appsv1.DeploymentSpec{Replicas: int32Ptr(3)},
 		}
-		clientset := fake.NewClientset(deploy)
+		deploy2 := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "kyverno-background-controller",
+				Namespace: "kyverno",
+				Labels:    map[string]string{"app.kubernetes.io/part-of": "kyverno"},
+			},
+			Spec: appsv1.DeploymentSpec{Replicas: int32Ptr(2)},
+		}
+		deploy3 := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "kyverno-cleanup-controller",
+				Namespace: "kyverno",
+				Labels:    map[string]string{"app.kubernetes.io/part-of": "kyverno"},
+			},
+			Spec: appsv1.DeploymentSpec{Replicas: int32Ptr(1)},
+		}
+		clientset := fake.NewClientset(deploy1, deploy2, deploy3)
 		clientset.PrependReactor("update", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
-			return true, nil, updateErr
+			if action.GetSubresource() != "scale" {
+				return false, nil, nil
+			}
+			scale := action.(k8stesting.UpdateAction).GetObject().(*autoscalingv1.Scale)
+			switch scale.Name {
+			case deploy1.Name:
+				return true, nil, errFirst
+			case deploy2.Name:
+				return true, nil, errSecond
+			default:
+				obj, err := clientset.Tracker().Get(appsv1.SchemeGroupVersion.WithResource("deployments"), action.GetNamespace(), scale.Name)
+				if err != nil {
+					return true, nil, err
+				}
+				deploy := obj.(*appsv1.Deployment).DeepCopy()
+				replicas := scale.Spec.Replicas
+				deploy.Spec.Replicas = &replicas
+				if err := clientset.Tracker().Update(appsv1.SchemeGroupVersion.WithResource("deployments"), deploy, action.GetNamespace()); err != nil {
+					return true, nil, err
+				}
+				return true, scale, nil
+			}
 		})
 
 		err := scaleDeploy(context.Background(), clientset, "kyverno", "app.kubernetes.io/part-of=kyverno", 0)
-		if !errors.Is(err, updateErr) {
-			t.Fatalf("expected error %v, got %v", updateErr, err)
+		if !errors.Is(err, errFirst) || !errors.Is(err, errSecond) {
+			t.Fatalf("expected joined error containing %v and %v, got %v", errFirst, errSecond, err)
+		}
+
+		gotDeploy3, getErr := clientset.AppsV1().Deployments("kyverno").Get(context.Background(), deploy3.Name, metav1.GetOptions{})
+		if getErr != nil {
+			t.Fatalf("failed to get %s: %v", deploy3.Name, getErr)
+		}
+		if gotDeploy3.Spec.Replicas == nil || *gotDeploy3.Spec.Replicas != 0 {
+			t.Fatalf("expected %s replicas to be scaled to 0, got %v", deploy3.Name, gotDeploy3.Spec.Replicas)
 		}
 	})
 }
