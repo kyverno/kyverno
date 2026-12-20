@@ -1220,6 +1220,103 @@ func TestBuildWebhookRules_GeneratingPolicyKeepsKubernetesMatchConditions(t *tes
 	assert.Equal(t, "source-namespace", webhooks[0].MatchConditions[0].Name)
 	assert.Equal(t, `request.operation != 'CREATE' || (object.metadata.namespace == "src")`, webhooks[0].MatchConditions[0].Expression)
 	assert.NotContains(t, webhooks[0].MatchConditions[0].Expression, "resource.Get")
+	require.Len(t, webhooks[0].Rules, 1)
+	assert.ElementsMatch(t, []admissionregistrationv1.OperationType{
+		admissionregistrationv1.Create,
+		admissionregistrationv1.Update,
+		admissionregistrationv1.Delete,
+	}, webhooks[0].Rules[0].Operations)
+	assert.NotContains(t, webhooks[0].Rules[0].Operations, admissionregistrationv1.Connect)
+}
+
+func TestBuildWebhookRules_GeneratingPolicyRegistersListedOperations(t *testing.T) {
+	t.Parallel()
+	makeGpol := func(sync bool, ops []admissionregistrationv1.OperationType, conditions []admissionregistrationv1.MatchCondition) *policiesv1beta1.GeneratingPolicy {
+		spec := policiesv1beta1.GeneratingPolicySpec{
+			MatchConstraints: &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+					RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+						Operations: ops,
+						Rule: admissionregistrationv1.Rule{
+							APIGroups:   []string{""},
+							APIVersions: []string{"v1"},
+							Resources:   []string{"secrets"},
+						},
+					},
+				}},
+			},
+			MatchConditions: conditions,
+		}
+		if sync {
+			spec.EvaluationConfiguration = &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+				SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{
+					Enabled: ptr.To(true),
+				},
+			}
+		}
+		return &policiesv1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "clone-example"},
+			Spec:       spec,
+		}
+	}
+
+	tests := []struct {
+		name       string
+		sync       bool
+		ops        []admissionregistrationv1.OperationType
+		conditions []admissionregistrationv1.MatchCondition
+		want       []admissionregistrationv1.OperationType
+	}{
+		{
+			name: "listed create and update without synchronize",
+			ops:  []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+			want: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+		},
+		{
+			name: "synchronize adds delete",
+			sync: true,
+			ops:  []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+			want: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update, admissionregistrationv1.Delete},
+		},
+		{
+			name: "listed connect is kept",
+			ops:  []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Connect},
+			want: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Connect},
+		},
+		{
+			name: "basic webhook without match conditions",
+			ops:  []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+			want: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+		},
+		{
+			name: "star stays star",
+			ops:  []admissionregistrationv1.OperationType{admissionregistrationv1.OperationAll},
+			want: []admissionregistrationv1.OperationType{admissionregistrationv1.OperationAll},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			gpol := makeGpol(tt.sync, tt.ops, tt.conditions)
+			expressionCache := NewExpressionCache()
+			expressionCache.AddPolicyExpressions(gpol.GetMatchConditions())
+			webhooks := buildWebhookRules(
+				config.NewDefaultConfiguration(false),
+				"",
+				config.GeneratingPolicyWebhookName,
+				"/gpol",
+				0,
+				DefaultWebhookTimeout,
+				nil,
+				[]engineapi.GenericPolicy{engineapi.NewGeneratingPolicy(gpol)},
+				expressionCache,
+			)
+			require.Len(t, webhooks, 1)
+			require.Len(t, webhooks[0].Rules, 1)
+			assert.ElementsMatch(t, tt.want, webhooks[0].Rules[0].Operations)
+		})
+	}
 }
 
 func TestBuildWebhookRules_GeneratingPolicy_Autogen_TrailingComment(t *testing.T) {

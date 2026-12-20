@@ -89,16 +89,8 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 			}
 
 			if policy.AsGeneratingPolicy() != nil || policy.AsNamespacedGeneratingPolicy() != nil {
-				// all four operations including CONNECT are needed for generate.
 				for _, match := range p.GetMatchConstraints().ResourceRules {
-					rule := match.RuleWithOperations
-					rule.Operations = []admissionregistrationv1.OperationType{
-						admissionregistrationv1.Create,
-						admissionregistrationv1.Update,
-						admissionregistrationv1.Delete,
-						admissionregistrationv1.Connect,
-					}
-					webhook.Rules = append(webhook.Rules, rule)
+					webhook.Rules = append(webhook.Rules, generatingWebhookRule(policy, match))
 				}
 			} else {
 				for _, match := range p.GetMatchConstraints().ResourceRules {
@@ -296,16 +288,8 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 				}
 			}
 			if policy.AsGeneratingPolicy() != nil || policy.AsNamespacedGeneratingPolicy() != nil {
-				// all four operations including CONNECT are needed for generate.
 				for _, match := range p.GetMatchConstraints().ResourceRules {
-					rule := match.RuleWithOperations
-					rule.Operations = []admissionregistrationv1.OperationType{
-						admissionregistrationv1.Create,
-						admissionregistrationv1.Update,
-						admissionregistrationv1.Delete,
-						admissionregistrationv1.Connect,
-					}
-					webhookRules = append(webhookRules, rule)
+					webhookRules = append(webhookRules, generatingWebhookRule(policy, match))
 				}
 			} else {
 				for _, match := range p.GetMatchConstraints().ResourceRules {
@@ -476,6 +460,41 @@ func validConditions(celExpressionCache *expressionCache, conditions []admission
 		return conditions
 	}
 	return valid
+}
+
+// generatingWebhookRule keeps the operations the policy lists. CONNECT is
+// registered only when a rule lists it. Synchronize also needs UPDATE and
+// DELETE so a source change or deletion still reaches the handler.
+func generatingWebhookRule(policy engineapi.GenericPolicy, match admissionregistrationv1.NamedRuleWithOperations) admissionregistrationv1.RuleWithOperations {
+	rule := match.RuleWithOperations
+	sync := false
+	if spec := generatingPolicySpec(policy); spec != nil {
+		sync = spec.SynchronizationEnabled()
+	}
+	rule.Operations = generatingWebhookOperations(rule.Operations, sync)
+	return rule
+}
+
+func generatingWebhookOperations(ops []admissionregistrationv1.OperationType, sync bool) []admissionregistrationv1.OperationType {
+	if slices.Contains(ops, admissionregistrationv1.OperationAll) {
+		return []admissionregistrationv1.OperationType{admissionregistrationv1.OperationAll}
+	}
+	out := append([]admissionregistrationv1.OperationType{}, ops...)
+	if sync {
+		out = appendWebhookOperation(out, admissionregistrationv1.Update)
+		out = appendWebhookOperation(out, admissionregistrationv1.Delete)
+	}
+	if len(out) == 0 {
+		return []admissionregistrationv1.OperationType{admissionregistrationv1.Create}
+	}
+	return out
+}
+
+func appendWebhookOperation(ops []admissionregistrationv1.OperationType, op admissionregistrationv1.OperationType) []admissionregistrationv1.OperationType {
+	if slices.Contains(ops, op) {
+		return ops
+	}
+	return append(ops, op)
 }
 
 // generatingPolicySpec returns the spec if the policy is a GeneratingPolicy or a
