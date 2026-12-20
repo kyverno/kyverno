@@ -380,11 +380,51 @@ it changes behavior.
 ### Payload types
 
 Phase 1 replaces the closed list of evaluation modes with a `PayloadType`
-interface: a name, the CEL declarations for `object` and related variables, a
-decoder, and match semantics. `Kubernetes` and `JSON` become built-in payload
-types. `spec.evaluation.mode` keeps selecting the payload type, and ownership
-by mode, in `pkg/cel/policies/mode.go`, doesn't change. A distribution can
-compile in a Go payload type for a format that a schema can't describe.
+interface. `Kubernetes` and `JSON` become built-in payload types:
+
+```go
+type PayloadType interface {
+    Name() string                    // the spec.evaluation.mode value
+    Declarations(Scope) ([]cel.EnvOption, error)
+    Decode(ctx context.Context, raw []byte) (any, error)
+    Matching() Matching
+}
+
+type Matching int
+
+const (
+    MatchConstraints Matching = iota + 1 // matchConstraints and matchConditions apply
+    MatchConditionsOnly                  // only matchConditions apply
+)
+```
+
+- `Declarations` declares `object` and related variables for the policy's
+  scope. The environment builder installs them before library options, and
+  any function they register needs a traits table entry, the same as a
+  library's functions.
+- `Decode` turns the raw payload into the value bound to `object`. It must be
+  pure: no I/O and no writes. The host calls it with the request deadline,
+  and rejects a payload larger than the host's request size limit before
+  `Decode` runs. A decode error is an evaluation error, which the host
+  handles with the policy's failure policy, as it handles a CEL error today.
+  Like functions, decoders are trusted Go code, and the deadline is
+  cooperative.
+- `Matching` says which match fields of a policy apply. `Kubernetes` uses
+  `MatchConstraints`, and `JSON` uses `MatchConditionsOnly`, as they do
+  today.
+
+`spec.evaluation.mode` keeps selecting the payload type. The owned-mode list
+in `pkg/cel/policies/mode.go` becomes the payload type names in the extension
+set, so the webhook match conditions and `IsKyvernoEvaluationMode` include
+every payload type that a distribution adds. The extension set rejects a name
+that another controller owns, such as `Envoy` or `HTTP`. A policy with an
+unknown mode fails to compile, as it does today.
+
+Kyverno's admission and background controllers receive Kubernetes resources
+only, so in phase 1 a custom payload type is useful in hosts that receive
+other payloads: the CLI, and programs that embed the engine, such as an
+authorization server. A distribution can compile in a Go payload type for a
+format that a schema can't describe.
 
 ### Design requirements for later phases
 
@@ -538,7 +578,12 @@ own CLI.
 1. Add the `PayloadType` interface, and make `Kubernetes` and `JSON`, and
    `Schema` if KDP 18479 has shipped, built-in payload types.
 2. Let an extension set include payload types, so that a distribution can add
-   its own.
+   its own, and derive the owned-mode list in `pkg/cel/policies/mode.go` from
+   the extension set, with reserved names for modes that other controllers
+   own.
+
+Proof: existing tests pass without changes, and a test payload type compiles
+and evaluates a policy in the CLI.
 
 ## Migration (optional)
 
@@ -576,6 +621,9 @@ These apply to phase 1. Each later phase adds its own security section.
   native function that ignores its context, loops, or blocks. A faulty
   library can hold an admission request until the API server's webhook
   timeout applies the webhook's failure policy.
+- Payload decoders: a decoder runs before CEL, so the cost estimator doesn't
+  see it. The host enforces the request size limit before decoding and the
+  request deadline during decoding, and decoders must not do I/O.
 - Inconsistent hosts: if the hosts of a distribution use different extension
   sets, a policy can pass admission but fail in background scans. The
   startup fingerprint makes this visible, and the documented build uses one
