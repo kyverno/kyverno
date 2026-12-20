@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"sync"
@@ -2781,7 +2782,7 @@ func TestReconcile_LegacyLabellessReportCleanupAndQuiescence(t *testing.T) {
 		if !isStaleResult("", openreportsv1alpha1.ReportResult{
 			Source: reportutils.SourceGeneratingPolicy,
 			Policy: nsName + "/foreign-ngpol",
-		}, nil, nil, nil, false) {
+		}, nil, nil) {
 			t.Fatalf("T4: expected cross-namespace SourceGeneratingPolicy in cluster report to be marked stale")
 		}
 	})
@@ -2796,7 +2797,6 @@ func TestReconcile_LegacyLabellessReportCleanupAndQuiescence(t *testing.T) {
 		}
 		clusterFooGeneric := engineapi.NewValidatingPolicy(clusterFoo)
 		fooLabel := reportutils.PolicyLabel(clusterFooGeneric)
-		expectedIDs, _ := buildExpectedPolicyState(nil, nil, clusterFooGeneric)
 
 		existingReport := &reportsv1.ClusterEphemeralReport{
 			ObjectMeta: metav1.ObjectMeta{
@@ -2827,7 +2827,7 @@ func TestReconcile_LegacyLabellessReportCleanupAndQuiescence(t *testing.T) {
 				},
 			},
 		}
-		setPolicyVersionsAnnotation(existingReport, expectedIDs)
+		setPolicyVersionsAnnotation(existingReport, map[string]string{})
 
 		ctrl, kyvernoClient, recScanner := newClusterHarness(t, existingReport, clusterFoo)
 
@@ -2877,7 +2877,7 @@ func TestReconcile_LegacyLabellessReportCleanupAndQuiescence(t *testing.T) {
 		clusterFooGeneric := engineapi.NewValidatingPolicy(clusterFoo)
 		fooLabel := reportutils.PolicyLabel(clusterFooGeneric)
 		barLabel := reportutils.LabelPrefixValidatingPolicy + "bar"
-		expectedIDs, _ := buildExpectedPolicyState(nil, nil, clusterFooGeneric)
+		expectedIDs := map[string]string{}
 
 		listerVariants := []struct {
 			name    string
@@ -3006,7 +3006,7 @@ func TestReconcile_LegacyLabellessReportCleanupAndQuiescence(t *testing.T) {
 			},
 		}
 		liveGeneric := engineapi.NewValidatingPolicy(liveVPol)
-		expectedIDs, _ := buildExpectedPolicyState(nil, nil, liveGeneric)
+		expectedIDs := map[string]string{}
 
 		existingReport := &reportsv1.ClusterEphemeralReport{
 			ObjectMeta: metav1.ObjectMeta{
@@ -3060,13 +3060,16 @@ func TestReconcile_LegacyLabellessReportCleanupAndQuiescence(t *testing.T) {
 
 		// Do not assert an exact count for live: keepResult plus rescan on missing RV can append a fresh result alongside the retained one, which the aggregator deduplicates by Source/Policy/uid.
 		var liveCount, goneCount int
-		var retainedPreexistingLive bool
+		var retainedPreexistingLive, hasFreshScannedLive bool
 		for _, r := range updated.Spec.Results {
 			switch r.Policy {
 			case liveVPol.Name:
 				liveCount++
 				if r.Description == "preexisting live result" {
 					retainedPreexistingLive = true
+				}
+				if r.Result == openreports.StatusFail && r.Description == "live cluster policy violation" {
+					hasFreshScannedLive = true
 				}
 			case "gone":
 				goneCount++
@@ -3077,6 +3080,9 @@ func TestReconcile_LegacyLabellessReportCleanupAndQuiescence(t *testing.T) {
 		}
 		if liveCount < 1 || !retainedPreexistingLive {
 			t.Fatalf("T8: expected preexisting result of active policy %q not to be pruned (liveCount=%d, retainedPreexisting=%v), got %+v", liveVPol.Name, liveCount, retainedPreexistingLive, updated.Spec.Results)
+		}
+		if !hasFreshScannedLive {
+			t.Fatalf("T8: expected fresh failing scan result for %q with Description %q, got %+v", liveVPol.Name, "live cluster policy violation", updated.Spec.Results)
 		}
 
 		parsedAnn := map[string]string{}
@@ -3104,4 +3110,1875 @@ func TestReconcile_LegacyLabellessReportCleanupAndQuiescence(t *testing.T) {
 			t.Fatalf("T8: expected turn2 steady-state quiescence (reconcile=false, full=false), got reconcile=%v full=%v", wantReconcile2, full2)
 		}
 	})
+}
+
+type countingRealScanner struct {
+	mu      sync.Mutex
+	scanned []string
+	inner   reportcontrollerutils.Scanner
+}
+
+func newCountingRealScanner(client dclient.Interface, cfg config.Configuration) *countingRealScanner {
+	return &countingRealScanner{
+		inner: reportcontrollerutils.NewScanner(
+			logr.Discard(),
+			cfg,
+			client,
+			nil,
+			nil,
+			nil,
+			nil,
+			celengine.ExceptionScope("*"),
+		),
+	}
+}
+
+func (r *countingRealScanner) ScanResource(
+	ctx context.Context,
+	target unstructured.Unstructured,
+	gvr schema.GroupVersionResource,
+	subResource string,
+	ns *corev1.Namespace,
+	vapBindings []admissionregistrationv1.ValidatingAdmissionPolicyBinding,
+	mapBindings []admissionregistrationv1beta1.MutatingAdmissionPolicyBinding,
+	exceptions []*policiesv1beta1.PolicyException,
+	policies ...engineapi.GenericPolicy,
+) map[*engineapi.GenericPolicy]reportcontrollerutils.ScanResult {
+	r.mu.Lock()
+	for i := range policies {
+		r.scanned = append(r.scanned, reportutils.PolicyLabelPrefix(policies[i])+cache.MetaObjectToName(policies[i]).String())
+	}
+	r.mu.Unlock()
+	return r.inner.ScanResource(ctx, target, gvr, subResource, ns, vapBindings, mapBindings, exceptions, policies...)
+}
+
+func (r *countingRealScanner) snapshot() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cp := slices.Clone(r.scanned)
+	slices.Sort(cp)
+	return cp
+}
+
+func TestReconcile_PolicyVersionsAnnotationTracksCollidingLabels(t *testing.T) {
+	prevReportingCfg := reportutils.ReportingCfg
+	reportutils.ReportingCfg = nil
+	reportutils.NewReportingConfig([]string{"pass", "fail", "warn", "error", "skip"}, "validate")
+	t.Cleanup(func() {
+		reportutils.ReportingCfg = prevReportingCfg
+	})
+
+	const (
+		nsName     = "tenant-a"
+		otherNS    = "tenant-b"
+		cmName     = "tenant-a-cm-collision"
+		cmUID      = "tenant-a-cm-uid-collision"
+		forceDelay = time.Hour
+	)
+
+	cm := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata":   map[string]any{"name": cmName, "namespace": nsName},
+	}}
+	cmHash := reportutils.CalculateResourceHash(*cm)
+
+	cmMatch := &admissionregistrationv1.MatchResources{
+		ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+			RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+				Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+				Rule: admissionregistrationv1.Rule{
+					APIGroups:   []string{""},
+					APIVersions: []string{"v1"},
+					Resources:   []string{"configmaps"},
+				},
+			},
+		}},
+	}
+
+	type listerVariant struct {
+		name    string
+		useMeta bool
+	}
+	bothListers := []listerVariant{
+		{name: "full_ReportInterface_in_lister", useMeta: false},
+		{name: "PartialObjectMetadata_in_lister", useMeta: true},
+	}
+
+	newCollisionNamespacedHarness := func(
+		t *testing.T,
+		existingReport *reportsv1.EphemeralReport,
+		useMeta bool,
+		vpols []*policiesv1beta1.ValidatingPolicy,
+		nvpols []*policiesv1beta1.NamespacedValidatingPolicy,
+	) (*controller, *versionedfake.Clientset, *countingRealScanner) {
+		t.Helper()
+		scheme := runtime.NewScheme()
+		if err := kubescheme.AddToScheme(scheme); err != nil {
+			t.Fatal(err)
+		}
+		fakeClient, err := dclient.NewFakeClient(scheme, map[schema.GroupVersionResource]string{}, cm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "configmaps"}}))
+
+		vpolIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+		for _, vp := range vpols {
+			if err := vpolIndexer.Add(vp); err != nil {
+				t.Fatal(err)
+			}
+		}
+		nvpolIndexer := newTestPolicyIndexer()
+		for _, nvp := range nvpols {
+			if err := nvpolIndexer.Add(nvp); err != nil {
+				t.Fatal(err)
+			}
+		}
+		namespaceIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+		if err := namespaceIndexer.Add(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsName}}); err != nil {
+			t.Fatal(err)
+		}
+		celpolexIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+		reportIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+		if existingReport != nil {
+			if useMeta {
+				if err := reportIndexer.Add(&metav1.PartialObjectMetadata{ObjectMeta: *existingReport.ObjectMeta.DeepCopy()}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := reportIndexer.Add(existingReport.DeepCopy()); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+
+		var kyvernoClient *versionedfake.Clientset
+		if existingReport != nil {
+			kyvernoClient = versionedfake.NewSimpleClientset(existingReport.DeepCopy())
+		} else {
+			kyvernoClient = versionedfake.NewSimpleClientset()
+		}
+		queue := workqueue.NewTypedRateLimitingQueueWithConfig(
+			workqueue.DefaultTypedControllerRateLimiter[string](),
+			workqueue.TypedRateLimitingQueueConfig[string]{Name: "test-collision-ns"},
+		)
+		t.Cleanup(queue.ShutDown)
+
+		cfg := config.NewDefaultConfiguration(false)
+		scanCounter := newCountingRealScanner(fakeClient, cfg)
+		ctrl := &controller{
+			client:        fakeClient,
+			kyvernoClient: kyvernoClient,
+			vpolLister:    policiesv1beta1listers.NewValidatingPolicyLister(vpolIndexer),
+			nvpolLister:   &countingNamespacedValidatingPolicyLister{indexer: nvpolIndexer},
+			nsLister:      corev1listers.NewNamespaceLister(namespaceIndexer),
+			celpolexListener: celengine.NewPolicyExceptionLister(
+				policiesv1beta1listers.NewPolicyExceptionLister(celpolexIndexer), "*",
+			),
+			bgscanrLister: cache.NewGenericLister(
+				reportIndexer,
+				schema.GroupVersionResource{Group: "reports.kyverno.io", Version: "v1", Resource: "ephemeralreports"}.GroupResource(),
+			),
+			metadataCache: &fakeMetadataCache{
+				resource: reportresource.Resource{Name: cmName, Namespace: nsName, Hash: cmHash},
+				gvk:      schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"},
+				gvr:      schema.GroupVersionResource{Version: "v1", Resource: "configmaps"},
+				exists:   true,
+			},
+			queue:         queue,
+			forceDelay:    forceDelay,
+			config:        cfg,
+			eventGen:      noopEventGen{},
+			policyReports: true,
+			scanner:       scanCounter,
+		}
+		return ctrl, kyvernoClient, scanCounter
+	}
+
+	refreshNamespacedLister := func(t *testing.T, ctrl *controller, stored *reportsv1.EphemeralReport, useMeta bool) {
+		t.Helper()
+		idx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+		if useMeta {
+			if err := idx.Add(&metav1.PartialObjectMetadata{ObjectMeta: *stored.ObjectMeta.DeepCopy()}); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if err := idx.Add(stored.DeepCopy()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ctrl.bgscanrLister = cache.NewGenericLister(
+			idx,
+			schema.GroupVersionResource{Group: "reports.kyverno.io", Version: "v1", Resource: "ephemeralreports"}.GroupResource(),
+		)
+	}
+
+	decodePolicyVersions := func(t *testing.T, obj metav1.Object) map[string]string {
+		t.Helper()
+		raw, ok := obj.GetAnnotations()[annotationPolicyVersions]
+		if !ok {
+			t.Fatalf("missing %s annotation on %v", annotationPolicyVersions, obj.GetAnnotations())
+		}
+		out := map[string]string{}
+		if err := json.Unmarshal([]byte(raw), &out); err != nil {
+			t.Fatalf("invalid JSON in %s=%q: %v", annotationPolicyVersions, raw, err)
+		}
+		return out
+	}
+
+	t.Run("legacy_unannotated_collision_appears_equal_rvs", func(t *testing.T) {
+		// Equal resource versions on cluster foo and tenant-a/foo verify that legacy reports rescan both colliding policies instead of trusting the shared label.
+		const equalCollidingRV = "100"
+
+		clusterFoo := &policiesv1beta1.ValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "foo", ResourceVersion: equalCollidingRV},
+			Spec: policiesv1beta1.ValidatingPolicySpec{
+				MatchConstraints: cmMatch,
+				Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "fresh cluster foo"}},
+			},
+		}
+		tenantFoo := &policiesv1beta1.NamespacedValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: nsName, ResourceVersion: equalCollidingRV},
+			Spec: policiesv1beta1.ValidatingPolicySpec{
+				MatchConstraints: cmMatch,
+				Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "fresh tenant-a foo"}},
+			},
+		}
+		clusterFooGen := engineapi.NewValidatingPolicy(clusterFoo)
+		tenantFooGen := engineapi.NewNamespacedValidatingPolicy(tenantFoo)
+		fooLabel := reportutils.PolicyLabel(clusterFooGen)
+
+		for _, lv := range bothListers {
+			t.Run(lv.name, func(t *testing.T) {
+				existingReport := &reportsv1.EphemeralReport{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:            cmUID,
+						Namespace:       nsName,
+						ResourceVersion: "10",
+						Labels: map[string]string{
+							reportutils.LabelResourceHash: cmHash,
+							fooLabel:                      equalCollidingRV,
+						},
+						Annotations: map[string]string{
+							annotationLastScanTime: time.Now().Format(time.RFC3339),
+						},
+					},
+					Spec: reportsv1.EphemeralReportSpec{
+						Results: []openreportsv1alpha1.ReportResult{{
+							Source:      reportutils.SourceValidatingPolicy,
+							Policy:      "foo",
+							Result:      openreports.StatusFail,
+							Description: "stale cluster foo before collision",
+						}},
+					},
+				}
+
+				ctrl, kyvernoClient, scanCounter := newCollisionNamespacedHarness(
+					t, existingReport, lv.useMeta,
+					[]*policiesv1beta1.ValidatingPolicy{clusterFoo},
+					[]*policiesv1beta1.NamespacedValidatingPolicy{tenantFoo},
+				)
+
+				_, wantReconcile, full, err := ctrl.needsReconcile(nsName, cmUID, cmHash, nil, nil, clusterFooGen, tenantFooGen)
+				if err != nil {
+					t.Fatalf("needsReconcile: %v", err)
+				}
+				if !wantReconcile || full {
+					t.Fatalf("(%s): expected partial reconcile (true,false) when legacy label becomes ambiguous, got (%v,%v)", lv.name, wantReconcile, full)
+				}
+
+				key := nsName + "/" + cmUID
+				if err := ctrl.reconcile(context.Background(), logr.Discard(), key, nsName, cmUID); err != nil {
+					t.Fatalf("reconcile: %v", err)
+				}
+
+				wantScanned := []string{
+					reportutils.LabelPrefixValidatingPolicy + "foo",
+					reportutils.LabelPrefixValidatingPolicy + nsName + "/foo",
+				}
+				slices.Sort(wantScanned)
+				if gotScanned := scanCounter.snapshot(); !slices.Equal(gotScanned, wantScanned) {
+					t.Fatalf("(%s): expected both colliding identities scanned %v, got %v", lv.name, wantScanned, gotScanned)
+				}
+
+				stored, err := kyvernoClient.ReportsV1().EphemeralReports(nsName).Get(context.Background(), cmUID, metav1.GetOptions{})
+				if err != nil {
+					t.Fatalf("get stored report: %v", err)
+				}
+				var clusterDescs, tenantDescs []string
+				for _, r := range stored.Spec.Results {
+					switch r.Policy {
+					case "foo":
+						clusterDescs = append(clusterDescs, r.Description)
+					case nsName + "/foo":
+						tenantDescs = append(tenantDescs, r.Description)
+					}
+				}
+				if !slices.Equal(tenantDescs, []string{"fresh tenant-a foo"}) {
+					t.Fatalf("(%s): expected 1 fresh tenant-a/foo result, got %v (all=%+v)", lv.name, tenantDescs, stored.Spec.Results)
+				}
+				if !slices.Equal(clusterDescs, []string{"fresh cluster foo"}) {
+					t.Fatalf("(%s): expected cluster foo old result replaced (not duplicated), got %v (all=%+v)", lv.name, clusterDescs, stored.Spec.Results)
+				}
+
+				wantAnn := map[string]string{
+					reportutils.LabelPrefixValidatingPolicy + "foo":           equalCollidingRV,
+					reportutils.LabelPrefixValidatingPolicy + nsName + "/foo": equalCollidingRV,
+				}
+				if gotAnn := decodePolicyVersions(t, stored); !maps.Equal(gotAnn, wantAnn) {
+					t.Fatalf("(%s): expected annotation %v, got %v", lv.name, wantAnn, gotAnn)
+				}
+			})
+		}
+	})
+
+	t.Run("legacy_unannotated_collision_disappears_different_rvs", func(t *testing.T) {
+		// Cluster foo RV ("100") differs from deleted namespaced foo RV ("200") left on the shared label.
+		const (
+			clusterFooRV           = "100"
+			deletedNamespacedFooRV = "200"
+		)
+
+		clusterFoo := &policiesv1beta1.ValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "foo", ResourceVersion: clusterFooRV},
+			Spec: policiesv1beta1.ValidatingPolicySpec{
+				MatchConstraints: cmMatch,
+				Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "cluster foo rv100"}},
+			},
+		}
+		clusterFooGen := engineapi.NewValidatingPolicy(clusterFoo)
+		fooLabel := reportutils.PolicyLabel(clusterFooGen)
+
+		existingReport := &reportsv1.EphemeralReport{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            cmUID,
+				Namespace:       nsName,
+				ResourceVersion: "10",
+				Labels: map[string]string{
+					reportutils.LabelResourceHash: cmHash,
+					fooLabel:                      deletedNamespacedFooRV,
+				},
+				Annotations: map[string]string{
+					annotationLastScanTime: time.Now().Format(time.RFC3339),
+				},
+			},
+			Spec: reportsv1.EphemeralReportSpec{
+				Results: []openreportsv1alpha1.ReportResult{
+					{
+						Source:      reportutils.SourceValidatingPolicy,
+						Policy:      "foo",
+						Result:      openreports.StatusFail,
+						Description: "preexisting cluster foo",
+					},
+					{
+						Source:      reportutils.SourceValidatingPolicy,
+						Policy:      nsName + "/foo",
+						Result:      openreports.StatusFail,
+						Description: "deleted tenant-a foo",
+					},
+				},
+			},
+		}
+
+		ctrl, kyvernoClient, _ := newCollisionNamespacedHarness(
+			t, existingReport, true,
+			[]*policiesv1beta1.ValidatingPolicy{clusterFoo},
+			nil,
+		)
+
+		key := nsName + "/" + cmUID
+		if err := ctrl.reconcile(context.Background(), logr.Discard(), key, nsName, cmUID); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+
+		stored, err := kyvernoClient.ReportsV1().EphemeralReports(nsName).Get(context.Background(), cmUID, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get stored report: %v", err)
+		}
+		var clusterCount, tenantCount int
+		for _, r := range stored.Spec.Results {
+			switch r.Policy {
+			case "foo":
+				clusterCount++
+			case nsName + "/foo":
+				tenantCount++
+			}
+		}
+		if tenantCount != 0 {
+			t.Fatalf("expected deleted tenant-a/foo pruned, got %+v", stored.Spec.Results)
+		}
+		if clusterCount < 1 {
+			t.Fatalf("expected >= 1 result for surviving cluster foo, got %+v", stored.Spec.Results)
+		}
+		if rawAnn := stored.Annotations[annotationPolicyVersions]; rawAnn != "{}" {
+			t.Fatalf("expected bounded annotation %q once collision disappears, got %q", "{}", rawAnn)
+		}
+	})
+
+	t.Run("annotated_empty_collision_appears_equal_rvs", func(t *testing.T) {
+		// Equal resource versions on cluster foo and tenant-a/foo verify that an empty annotation triggers a rescan when a label collision appears.
+		const equalCollidingRV = "100"
+
+		clusterFoo := &policiesv1beta1.ValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "foo", ResourceVersion: equalCollidingRV},
+			Spec: policiesv1beta1.ValidatingPolicySpec{
+				MatchConstraints: cmMatch,
+				Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "fresh cluster foo"}},
+			},
+		}
+		tenantFoo := &policiesv1beta1.NamespacedValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: nsName, ResourceVersion: equalCollidingRV},
+			Spec: policiesv1beta1.ValidatingPolicySpec{
+				MatchConstraints: cmMatch,
+				Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "fresh tenant-a foo"}},
+			},
+		}
+		clusterFooGen := engineapi.NewValidatingPolicy(clusterFoo)
+		tenantFooGen := engineapi.NewNamespacedValidatingPolicy(tenantFoo)
+		fooLabel := reportutils.PolicyLabel(clusterFooGen)
+
+		for _, lv := range bothListers {
+			t.Run(lv.name, func(t *testing.T) {
+				existingReport := &reportsv1.EphemeralReport{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:            cmUID,
+						Namespace:       nsName,
+						ResourceVersion: "10",
+						Labels: map[string]string{
+							reportutils.LabelResourceHash: cmHash,
+							fooLabel:                      equalCollidingRV,
+						},
+						Annotations: map[string]string{
+							annotationLastScanTime:   time.Now().Format(time.RFC3339),
+							annotationPolicyVersions: "{}",
+						},
+					},
+					Spec: reportsv1.EphemeralReportSpec{
+						Results: []openreportsv1alpha1.ReportResult{{
+							Source:      reportutils.SourceValidatingPolicy,
+							Policy:      "foo",
+							Result:      openreports.StatusFail,
+							Description: "stale cluster foo before collision",
+						}},
+					},
+				}
+
+				ctrl, kyvernoClient, scanCounter := newCollisionNamespacedHarness(
+					t, existingReport, lv.useMeta,
+					[]*policiesv1beta1.ValidatingPolicy{clusterFoo},
+					[]*policiesv1beta1.NamespacedValidatingPolicy{tenantFoo},
+				)
+
+				_, wantReconcile, full, err := ctrl.needsReconcile(nsName, cmUID, cmHash, nil, nil, clusterFooGen, tenantFooGen)
+				if err != nil {
+					t.Fatalf("needsReconcile: %v", err)
+				}
+				if !wantReconcile || full {
+					t.Fatalf("(%s): expected partial reconcile (true,false) when collision appears on annotated {} report, got (%v,%v)", lv.name, wantReconcile, full)
+				}
+
+				key := nsName + "/" + cmUID
+				if err := ctrl.reconcile(context.Background(), logr.Discard(), key, nsName, cmUID); err != nil {
+					t.Fatalf("reconcile: %v", err)
+				}
+
+				wantScanned := []string{
+					reportutils.LabelPrefixValidatingPolicy + "foo",
+					reportutils.LabelPrefixValidatingPolicy + nsName + "/foo",
+				}
+				slices.Sort(wantScanned)
+				if gotScanned := scanCounter.snapshot(); !slices.Equal(gotScanned, wantScanned) {
+					t.Fatalf("(%s): expected both colliding identities scanned %v, got %v", lv.name, wantScanned, gotScanned)
+				}
+
+				stored, err := kyvernoClient.ReportsV1().EphemeralReports(nsName).Get(context.Background(), cmUID, metav1.GetOptions{})
+				if err != nil {
+					t.Fatalf("get stored report: %v", err)
+				}
+				var clusterDescs, tenantDescs []string
+				for _, r := range stored.Spec.Results {
+					switch r.Policy {
+					case "foo":
+						clusterDescs = append(clusterDescs, r.Description)
+					case nsName + "/foo":
+						tenantDescs = append(tenantDescs, r.Description)
+					}
+				}
+				if !slices.Equal(tenantDescs, []string{"fresh tenant-a foo"}) {
+					t.Fatalf("(%s): expected 1 fresh tenant-a/foo result, got %v (all=%+v)", lv.name, tenantDescs, stored.Spec.Results)
+				}
+				if !slices.Equal(clusterDescs, []string{"fresh cluster foo"}) {
+					t.Fatalf("(%s): expected cluster foo old result replaced (not duplicated), got %v (all=%+v)", lv.name, clusterDescs, stored.Spec.Results)
+				}
+
+				wantAnn := map[string]string{
+					reportutils.LabelPrefixValidatingPolicy + "foo":           equalCollidingRV,
+					reportutils.LabelPrefixValidatingPolicy + nsName + "/foo": equalCollidingRV,
+				}
+				if gotAnn := decodePolicyVersions(t, stored); !maps.Equal(gotAnn, wantAnn) {
+					t.Fatalf("(%s): expected annotation %v, got %v", lv.name, wantAnn, gotAnn)
+				}
+			})
+		}
+	})
+
+	t.Run("annotated_one_side_removed_no_rescan", func(t *testing.T) {
+		// Cluster foo has RV "100" while tenant-a/foo has RV "200" (written last to shared label foo="200").
+		const (
+			clusterFooRV = "100"
+			tenantFooRV  = "200"
+		)
+
+		clusterFoo := &policiesv1beta1.ValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "foo", ResourceVersion: clusterFooRV},
+			Spec: policiesv1beta1.ValidatingPolicySpec{
+				MatchConstraints: cmMatch,
+				Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "cluster foo rv100"}},
+			},
+		}
+		tenantFoo := &policiesv1beta1.NamespacedValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: nsName, ResourceVersion: tenantFooRV},
+			Spec: policiesv1beta1.ValidatingPolicySpec{
+				MatchConstraints: cmMatch,
+				Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "tenant-a foo rv200"}},
+			},
+		}
+		clusterFooGen := engineapi.NewValidatingPolicy(clusterFoo)
+		tenantFooGen := engineapi.NewNamespacedValidatingPolicy(tenantFoo)
+		fooLabel := reportutils.PolicyLabel(clusterFooGen)
+		initialAnnBytes, err := json.Marshal(map[string]string{
+			reportutils.LabelPrefixValidatingPolicy + "foo":           clusterFooRV,
+			reportutils.LabelPrefixValidatingPolicy + nsName + "/foo": tenantFooRV,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		makeInitialCollidingReport := func() *reportsv1.EphemeralReport {
+			return &reportsv1.EphemeralReport{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            cmUID,
+					Namespace:       nsName,
+					ResourceVersion: "10",
+					Labels: map[string]string{
+						reportutils.LabelResourceHash: cmHash,
+						fooLabel:                      tenantFooRV,
+					},
+					Annotations: map[string]string{
+						annotationLastScanTime:   time.Now().Format(time.RFC3339),
+						annotationPolicyVersions: string(initialAnnBytes),
+					},
+				},
+				Spec: reportsv1.EphemeralReportSpec{
+					Results: []openreportsv1alpha1.ReportResult{
+						{
+							Source:      reportutils.SourceValidatingPolicy,
+							Policy:      "foo",
+							Result:      openreports.StatusFail,
+							Description: "kept cluster foo",
+						},
+						{
+							Source:      reportutils.SourceValidatingPolicy,
+							Policy:      nsName + "/foo",
+							Result:      openreports.StatusFail,
+							Description: "kept tenant-a foo",
+						},
+					},
+				},
+			}
+		}
+
+		t.Run("i_tenant_foo_deleted_cluster_foo_kept_without_rescan", func(t *testing.T) {
+			for _, lv := range bothListers {
+				t.Run(lv.name, func(t *testing.T) {
+					ctrl, kyvernoClient, scanCounter := newCollisionNamespacedHarness(
+						t, makeInitialCollidingReport(), lv.useMeta,
+						[]*policiesv1beta1.ValidatingPolicy{clusterFoo},
+						nil,
+					)
+					_, wantReconcile, full, err := ctrl.needsReconcile(nsName, cmUID, cmHash, nil, nil, clusterFooGen)
+					if err != nil {
+						t.Fatalf("needsReconcile: %v", err)
+					}
+					if !wantReconcile || full {
+						t.Fatalf("(%s): expected partial reconcile (true,false), got (%v,%v)", lv.name, wantReconcile, full)
+					}
+					if err := ctrl.reconcile(context.Background(), logr.Discard(), nsName+"/"+cmUID, nsName, cmUID); err != nil {
+						t.Fatalf("reconcile: %v", err)
+					}
+					if gotScanned := scanCounter.snapshot(); len(gotScanned) != 0 {
+						t.Fatalf("(%s): expected 0 scanner calls for cluster foo (annotation entry wins over the shared label), got %v", lv.name, gotScanned)
+					}
+					stored, err := kyvernoClient.ReportsV1().EphemeralReports(nsName).Get(context.Background(), cmUID, metav1.GetOptions{})
+					if err != nil {
+						t.Fatalf("get stored report: %v", err)
+					}
+					if len(stored.Spec.Results) != 1 || stored.Spec.Results[0].Policy != "foo" || stored.Spec.Results[0].Description != "kept cluster foo" {
+						t.Fatalf("(%s): expected only kept cluster foo result, got %+v", lv.name, stored.Spec.Results)
+					}
+					if rawAnn := stored.Annotations[annotationPolicyVersions]; rawAnn != "{}" {
+						t.Fatalf("(%s): expected annotation %q, got %q", lv.name, "{}", rawAnn)
+					}
+				})
+			}
+		})
+
+		t.Run("ii_mirror_cluster_foo_deleted_tenant_foo_kept_without_rescan", func(t *testing.T) {
+			for _, lv := range bothListers {
+				t.Run(lv.name, func(t *testing.T) {
+					ctrl, kyvernoClient, scanCounter := newCollisionNamespacedHarness(
+						t, makeInitialCollidingReport(), lv.useMeta,
+						nil,
+						[]*policiesv1beta1.NamespacedValidatingPolicy{tenantFoo},
+					)
+					_, wantReconcile, full, err := ctrl.needsReconcile(nsName, cmUID, cmHash, nil, nil, tenantFooGen)
+					if err != nil {
+						t.Fatalf("needsReconcile: %v", err)
+					}
+					if !wantReconcile || full {
+						t.Fatalf("(%s): expected partial reconcile (true,false), got (%v,%v)", lv.name, wantReconcile, full)
+					}
+					if err := ctrl.reconcile(context.Background(), logr.Discard(), nsName+"/"+cmUID, nsName, cmUID); err != nil {
+						t.Fatalf("reconcile: %v", err)
+					}
+					if gotScanned := scanCounter.snapshot(); len(gotScanned) != 0 {
+						t.Fatalf("(%s): expected 0 scanner calls for tenant-a/foo, got %v", lv.name, gotScanned)
+					}
+					stored, err := kyvernoClient.ReportsV1().EphemeralReports(nsName).Get(context.Background(), cmUID, metav1.GetOptions{})
+					if err != nil {
+						t.Fatalf("get stored report: %v", err)
+					}
+					if len(stored.Spec.Results) != 1 || stored.Spec.Results[0].Policy != nsName+"/foo" || stored.Spec.Results[0].Description != "kept tenant-a foo" {
+						t.Fatalf("(%s): expected only kept tenant-a/foo result, got %+v", lv.name, stored.Spec.Results)
+					}
+					if rawAnn := stored.Annotations[annotationPolicyVersions]; rawAnn != "{}" {
+						t.Fatalf("(%s): expected annotation %q, got %q", lv.name, "{}", rawAnn)
+					}
+				})
+			}
+		})
+	})
+
+	t.Run("annotation_stays_bounded_with_many_policies", func(t *testing.T) {
+		// Standard RV string for synthetic scale test policies.
+		const scaleRV = "12345"
+
+		nonColliding := make([]engineapi.GenericPolicy, 0, 2000)
+		for i := range 500 {
+			nonColliding = append(nonColliding, engineapi.NewValidatingPolicy(&policiesv1beta1.ValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("cluster-vpol-%04d", i), ResourceVersion: scaleRV},
+			}))
+		}
+		for i := range 400 {
+			nonColliding = append(nonColliding, engineapi.NewImageValidatingPolicy(&policiesv1beta1.ImageValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("cluster-ivpol-%04d", i), ResourceVersion: scaleRV},
+			}))
+		}
+		for i := range 400 {
+			nonColliding = append(nonColliding, engineapi.NewMutatingPolicy(&policiesv1beta1.MutatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("cluster-mpol-%04d", i), ResourceVersion: scaleRV},
+			}))
+		}
+		for i := range 100 {
+			nonColliding = append(nonColliding, engineapi.NewValidatingAdmissionPolicy(&admissionregistrationv1.ValidatingAdmissionPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("cluster-vap-%04d", i), ResourceVersion: scaleRV},
+			}))
+		}
+		for i := range 200 {
+			nonColliding = append(nonColliding, engineapi.NewNamespacedValidatingPolicy(&policiesv1beta1.NamespacedValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("ns-nvpol-%04d", i), Namespace: nsName, ResourceVersion: scaleRV},
+			}))
+		}
+		for i := range 200 {
+			nonColliding = append(nonColliding, engineapi.NewNamespacedImageValidatingPolicy(&policiesv1beta1.NamespacedImageValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("ns-nivpol-%04d", i), Namespace: nsName, ResourceVersion: scaleRV},
+			}))
+		}
+		for i := range 200 {
+			nonColliding = append(nonColliding, engineapi.NewNamespacedMutatingPolicy(&policiesv1beta1.NamespacedMutatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("ns-nmpol-%04d", i), Namespace: nsName, ResourceVersion: scaleRV},
+			}))
+		}
+		if len(nonColliding) != 2000 {
+			t.Fatalf("expected 2000 non-colliding policies, got %d", len(nonColliding))
+		}
+
+		vapBindings := make([]admissionregistrationv1.ValidatingAdmissionPolicyBinding, 25)
+		for i := range vapBindings {
+			vapBindings[i] = admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("vap-bind-%02d", i), ResourceVersion: scaleRV},
+			}
+		}
+		mapBindings := make([]admissionregistrationv1beta1.MutatingAdmissionPolicyBinding, 25)
+		for i := range mapBindings {
+			mapBindings[i] = admissionregistrationv1beta1.MutatingAdmissionPolicyBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("map-bind-%02d", i), ResourceVersion: scaleRV},
+			}
+		}
+
+		fullIDs2000, _ := buildExpectedPolicyState(vapBindings, mapBindings, nonColliding...)
+		fullBytes2000, err := json.Marshal(fullIDs2000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		amb2000 := ambiguousPolicyIdentities(nonColliding...)
+		rep2000 := &reportsv1.EphemeralReport{}
+		setPolicyVersionsAnnotation(rep2000, amb2000)
+		got2000 := rep2000.Annotations[annotationPolicyVersions]
+		t.Logf("[2000 non-colliding + 50 bindings]: full_list_bytes=%d bounded_bytes=%d bounded_entries=%d", len(fullBytes2000), len(got2000), len(amb2000))
+		if got2000 != "{}" || len(amb2000) != 0 {
+			t.Fatalf("expected exact {} (0 entries) for 2000 non-colliding policies + bindings, got len=%d bytes=%d", len(amb2000), len(got2000))
+		}
+
+		with50Pairs := slices.Clone(nonColliding)
+		e2eVPols := make([]*policiesv1beta1.ValidatingPolicy, 0, 52)
+		e2eNVPols := make([]*policiesv1beta1.NamespacedValidatingPolicy, 0, 50)
+		for i := range 50 {
+			pairName := fmt.Sprintf("colliding-pair-%02d", i)
+			cvp := &policiesv1beta1.ValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: pairName, ResourceVersion: scaleRV},
+				Spec: policiesv1beta1.ValidatingPolicySpec{
+					MatchConstraints: cmMatch,
+					Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "cluster pair"}},
+				},
+			}
+			nvp := &policiesv1beta1.NamespacedValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: pairName, Namespace: nsName, ResourceVersion: scaleRV},
+				Spec: policiesv1beta1.ValidatingPolicySpec{
+					MatchConstraints: cmMatch,
+					Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "ns pair"}},
+				},
+			}
+			e2eVPols = append(e2eVPols, cvp)
+			e2eNVPols = append(e2eNVPols, nvp)
+			with50Pairs = append(with50Pairs, engineapi.NewValidatingPolicy(cvp), engineapi.NewNamespacedValidatingPolicy(nvp))
+		}
+		// Include two non-colliding policies in the reconcile pass to verify that non-colliding identities are omitted from the persisted annotation.
+		for i := range 2 {
+			e2eVPols = append(e2eVPols, &policiesv1beta1.ValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("distinct-extra-%d", i), ResourceVersion: scaleRV},
+				Spec: policiesv1beta1.ValidatingPolicySpec{
+					MatchConstraints: cmMatch,
+					Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "distinct extra"}},
+				},
+			})
+		}
+
+		fullIDs2100, _ := buildExpectedPolicyState(vapBindings, mapBindings, with50Pairs...)
+		fullBytes2100, err := json.Marshal(fullIDs2100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		amb2100 := ambiguousPolicyIdentities(with50Pairs...)
+		rep2100 := &reportsv1.EphemeralReport{}
+		setPolicyVersionsAnnotation(rep2100, amb2100)
+		got2100 := rep2100.Annotations[annotationPolicyVersions]
+		t.Logf("[2000 non-colliding + 50 colliding pairs + 50 bindings]: full_list_bytes=%d bounded_bytes=%d bounded_entries=%d", len(fullBytes2100), len(got2100), len(amb2100))
+		if len(amb2100) != 100 {
+			t.Fatalf("expected exactly 100 ambiguous entries for 2000 + 50 colliding pairs, got %d", len(amb2100))
+		}
+
+		initialE2EReport := &reportsv1.EphemeralReport{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            cmUID,
+				Namespace:       nsName,
+				ResourceVersion: "1",
+			},
+		}
+		ctrl, kyvernoClient, _ := newCollisionNamespacedHarness(t, initialE2EReport, true, e2eVPols, e2eNVPols)
+		if err := ctrl.reconcile(context.Background(), logr.Discard(), nsName+"/"+cmUID, nsName, cmUID); err != nil {
+			t.Fatalf("e2e 50-pair reconcile: %v", err)
+		}
+		storedE2E, err := kyvernoClient.ReportsV1().EphemeralReports(nsName).Get(context.Background(), cmUID, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get e2e 50-pair report: %v", err)
+		}
+		rawE2E := storedE2E.Annotations[annotationPolicyVersions]
+		parsedE2E := decodePolicyVersions(t, storedE2E)
+		t.Logf("[E2E reconcile 50 colliding pairs + 2 non-colliding]: bounded_bytes=%d bounded_entries=%d", len(rawE2E), len(parsedE2E))
+		if len(parsedE2E) != 100 {
+			t.Fatalf("expected exactly 100 annotation entries for 50 colliding pairs (+2 non-colliding), got %d", len(parsedE2E))
+		}
+	})
+
+	t.Run("annotation_listing_all_policies", func(t *testing.T) {
+		t.Run("i_all_rvs_equal_rewrites_bounded_without_rescan_and_quiesces", func(t *testing.T) {
+			// Non-colliding resource versions match across an annotation listing every policy, the report labels, and the live policies.
+			const (
+				fooRV = "100"
+				barRV = "200"
+			)
+			fooPol := &policiesv1beta1.ValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "foo", ResourceVersion: fooRV},
+				Spec: policiesv1beta1.ValidatingPolicySpec{
+					MatchConstraints: cmMatch,
+					Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "foo violation"}},
+				},
+			}
+			barPol := &policiesv1beta1.ValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "bar", ResourceVersion: barRV},
+				Spec: policiesv1beta1.ValidatingPolicySpec{
+					MatchConstraints: cmMatch,
+					Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "bar violation"}},
+				},
+			}
+			fooGen := engineapi.NewValidatingPolicy(fooPol)
+			barGen := engineapi.NewValidatingPolicy(barPol)
+			fullAnn, err := json.Marshal(map[string]string{
+				policyIdentityKey(fooGen): fooRV,
+				policyIdentityKey(barGen): barRV,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			existingReport := &reportsv1.EphemeralReport{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            cmUID,
+					Namespace:       nsName,
+					ResourceVersion: "10",
+					Labels: map[string]string{
+						reportutils.LabelResourceHash:   cmHash,
+						reportutils.PolicyLabel(fooGen): fooRV,
+						reportutils.PolicyLabel(barGen): barRV,
+					},
+					Annotations: map[string]string{
+						annotationLastScanTime:   time.Now().Format(time.RFC3339),
+						annotationPolicyVersions: string(fullAnn),
+					},
+				},
+				Spec: reportsv1.EphemeralReportSpec{
+					Results: []openreportsv1alpha1.ReportResult{
+						{Source: reportutils.SourceValidatingPolicy, Policy: "foo", Result: openreports.StatusFail, Description: "kept foo"},
+						{Source: reportutils.SourceValidatingPolicy, Policy: "bar", Result: openreports.StatusFail, Description: "kept bar"},
+					},
+				},
+			}
+
+			ctrl, kyvernoClient, scanCounter := newCollisionNamespacedHarness(
+				t, existingReport, true,
+				[]*policiesv1beta1.ValidatingPolicy{fooPol, barPol},
+				nil,
+			)
+			_, wantReconcile, full, err := ctrl.needsReconcile(nsName, cmUID, cmHash, nil, nil, fooGen, barGen)
+			if err != nil {
+				t.Fatalf("needsReconcile: %v", err)
+			}
+			if !wantReconcile || full {
+				t.Fatalf("expected one partial reconcile to rewrite annotation listing every policy to bounded set, got (%v,%v)", wantReconcile, full)
+			}
+			if err := ctrl.reconcile(context.Background(), logr.Discard(), nsName+"/"+cmUID, nsName, cmUID); err != nil {
+				t.Fatalf("reconcile: %v", err)
+			}
+			if gotScanned := scanCounter.snapshot(); len(gotScanned) != 0 {
+				t.Fatalf("expected 0 rescans when all RVs in annotation listing every policy match expected, got %v", gotScanned)
+			}
+			stored, err := kyvernoClient.ReportsV1().EphemeralReports(nsName).Get(context.Background(), cmUID, metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("get stored report: %v", err)
+			}
+			if rawAnn := stored.Annotations[annotationPolicyVersions]; rawAnn != "{}" {
+				t.Fatalf("expected rewritten bounded annotation %q, got %q", "{}", rawAnn)
+			}
+			refreshNamespacedLister(t, ctrl, stored, true)
+			_, wantReconcile2, full2, err := ctrl.needsReconcile(nsName, cmUID, cmHash, nil, nil, fooGen, barGen)
+			if err != nil {
+				t.Fatalf("turn2 needsReconcile: %v", err)
+			}
+			if wantReconcile2 || full2 {
+				t.Fatalf("expected quiescence after rewriting annotation listing every policy, got (%v,%v)", wantReconcile2, full2)
+			}
+		})
+
+		t.Run("ii_one_non_ambiguous_entry_rv_differs_rescanned_once", func(t *testing.T) {
+			// The annotation still records foo at RV "100" while the shared label holds "101" from a deleted peer and live foo is at "101", so the annotation entry forces a single rescan.
+			const (
+				oldFooAnnRV  = "100"
+				liveFooRV    = "101"
+				unchangedBar = "200"
+			)
+			fooPol := &policiesv1beta1.ValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "foo", ResourceVersion: liveFooRV},
+				Spec: policiesv1beta1.ValidatingPolicySpec{
+					MatchConstraints: cmMatch,
+					Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "fresh foo rv101"}},
+				},
+			}
+			barPol := &policiesv1beta1.ValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "bar", ResourceVersion: unchangedBar},
+				Spec: policiesv1beta1.ValidatingPolicySpec{
+					MatchConstraints: cmMatch,
+					Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "bar rv200"}},
+				},
+			}
+			fooGen := engineapi.NewValidatingPolicy(fooPol)
+			barGen := engineapi.NewValidatingPolicy(barPol)
+			fullAnn, err := json.Marshal(map[string]string{
+				policyIdentityKey(fooGen): oldFooAnnRV,
+				policyIdentityKey(barGen): unchangedBar,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			existingReport := &reportsv1.EphemeralReport{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            cmUID,
+					Namespace:       nsName,
+					ResourceVersion: "10",
+					Labels: map[string]string{
+						reportutils.LabelResourceHash:   cmHash,
+						reportutils.PolicyLabel(fooGen): liveFooRV,
+						reportutils.PolicyLabel(barGen): unchangedBar,
+					},
+					Annotations: map[string]string{
+						annotationLastScanTime:   time.Now().Format(time.RFC3339),
+						annotationPolicyVersions: string(fullAnn),
+					},
+				},
+				Spec: reportsv1.EphemeralReportSpec{
+					Results: []openreportsv1alpha1.ReportResult{
+						{Source: reportutils.SourceValidatingPolicy, Policy: "foo", Result: openreports.StatusFail, Description: "old foo rv100"},
+						{Source: reportutils.SourceValidatingPolicy, Policy: "bar", Result: openreports.StatusFail, Description: "kept bar rv200"},
+					},
+				},
+			}
+
+			ctrl, kyvernoClient, scanCounter := newCollisionNamespacedHarness(
+				t, existingReport, true,
+				[]*policiesv1beta1.ValidatingPolicy{fooPol, barPol},
+				nil,
+			)
+			if err := ctrl.reconcile(context.Background(), logr.Discard(), nsName+"/"+cmUID, nsName, cmUID); err != nil {
+				t.Fatalf("reconcile: %v", err)
+			}
+			wantScanned := []string{policyIdentityKey(fooGen)}
+			if gotScanned := scanCounter.snapshot(); !slices.Equal(gotScanned, wantScanned) {
+				t.Fatalf("expected only foo rescanned once (%v), got %v", wantScanned, gotScanned)
+			}
+			stored, err := kyvernoClient.ReportsV1().EphemeralReports(nsName).Get(context.Background(), cmUID, metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("get stored report: %v", err)
+			}
+			var fooCount int
+			var hasFreshFoo bool
+			for _, r := range stored.Spec.Results {
+				if r.Policy == "foo" {
+					fooCount++
+					if r.Description == "fresh foo rv101" {
+						hasFreshFoo = true
+					}
+				}
+			}
+			if fooCount < 1 || !hasFreshFoo {
+				t.Fatalf("expected >= 1 foo result including fresh scan, got %+v", stored.Spec.Results)
+			}
+			if rawAnn := stored.Annotations[annotationPolicyVersions]; rawAnn != "{}" {
+				t.Fatalf("expected rewritten bounded annotation %q, got %q", "{}", rawAnn)
+			}
+		})
+	})
+
+	t.Run("quiescence_after_legacy_and_annotated_reconciles", func(t *testing.T) {
+		// Equal RV string "100" for colliding pair and "50" for non-colliding policy to verify turn-2 quiescence across both listers.
+		const (
+			equalCollidingRV = "100"
+			soloRV           = "50"
+		)
+		clusterFoo := &policiesv1beta1.ValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "foo", ResourceVersion: equalCollidingRV},
+			Spec: policiesv1beta1.ValidatingPolicySpec{
+				MatchConstraints: cmMatch,
+				Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "cluster foo"}},
+			},
+		}
+		tenantFoo := &policiesv1beta1.NamespacedValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: nsName, ResourceVersion: equalCollidingRV},
+			Spec: policiesv1beta1.ValidatingPolicySpec{
+				MatchConstraints: cmMatch,
+				Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "tenant-a foo"}},
+			},
+		}
+		soloPol := &policiesv1beta1.ValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "solo", ResourceVersion: soloRV},
+			Spec: policiesv1beta1.ValidatingPolicySpec{
+				MatchConstraints: cmMatch,
+				Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "solo vpol"}},
+			},
+		}
+		clusterFooGen := engineapi.NewValidatingPolicy(clusterFoo)
+		tenantFooGen := engineapi.NewNamespacedValidatingPolicy(tenantFoo)
+		soloGen := engineapi.NewValidatingPolicy(soloPol)
+		fooLabel := reportutils.PolicyLabel(clusterFooGen)
+
+		for _, lv := range bothListers {
+			t.Run(lv.name, func(t *testing.T) {
+				for _, startAnnotated := range []bool{false, true} {
+					anns := map[string]string{annotationLastScanTime: time.Now().Format(time.RFC3339)}
+					if startAnnotated {
+						anns[annotationPolicyVersions] = "{}"
+					}
+					rep := &reportsv1.EphemeralReport{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:            cmUID,
+							Namespace:       nsName,
+							ResourceVersion: "10",
+							Labels:          map[string]string{reportutils.LabelResourceHash: cmHash, fooLabel: equalCollidingRV},
+							Annotations:     anns,
+						},
+						Spec: reportsv1.EphemeralReportSpec{
+							Results: []openreportsv1alpha1.ReportResult{{
+								Source:      reportutils.SourceValidatingPolicy,
+								Policy:      "foo",
+								Result:      openreports.StatusFail,
+								Description: "old cluster foo",
+							}},
+						},
+					}
+					ctrl, kyvernoClient, _ := newCollisionNamespacedHarness(
+						t, rep, lv.useMeta,
+						[]*policiesv1beta1.ValidatingPolicy{clusterFoo},
+						[]*policiesv1beta1.NamespacedValidatingPolicy{tenantFoo},
+					)
+					_, want1, full1, err := ctrl.needsReconcile(nsName, cmUID, cmHash, nil, nil, clusterFooGen, tenantFooGen)
+					if err != nil {
+						t.Fatalf("turn1 needsReconcile: %v", err)
+					}
+					if !want1 || full1 {
+						t.Fatalf("(%s, annotated=%v): expected turn1 partial reconcile, got (%v,%v)", lv.name, startAnnotated, want1, full1)
+					}
+					if err := ctrl.reconcile(context.Background(), logr.Discard(), nsName+"/"+cmUID, nsName, cmUID); err != nil {
+						t.Fatalf("turn1 reconcile: %v", err)
+					}
+					stored, err := kyvernoClient.ReportsV1().EphemeralReports(nsName).Get(context.Background(), cmUID, metav1.GetOptions{})
+					if err != nil {
+						t.Fatalf("get stored report: %v", err)
+					}
+					refreshNamespacedLister(t, ctrl, stored, lv.useMeta)
+					_, want2, full2, err := ctrl.needsReconcile(nsName, cmUID, cmHash, nil, nil, clusterFooGen, tenantFooGen)
+					if err != nil {
+						t.Fatalf("turn2 needsReconcile: %v", err)
+					}
+					if want2 || full2 {
+						t.Fatalf("(%s, annotated=%v): expected turn2 quiescence (false,false), got (%v,%v)", lv.name, startAnnotated, want2, full2)
+					}
+				}
+
+				// A report with no colliding policies persists "{}" so the next reconcile check sees a present annotation and stays quiescent.
+				soloRep := &reportsv1.EphemeralReport{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:            cmUID,
+						Namespace:       nsName,
+						ResourceVersion: "10",
+						Labels:          map[string]string{reportutils.LabelResourceHash: cmHash},
+						Annotations:     map[string]string{annotationLastScanTime: time.Now().Format(time.RFC3339)},
+					},
+				}
+				ctrlSolo, kyvernoClientSolo, _ := newCollisionNamespacedHarness(
+					t, soloRep, lv.useMeta,
+					[]*policiesv1beta1.ValidatingPolicy{soloPol},
+					nil,
+				)
+				if err := ctrlSolo.reconcile(context.Background(), logr.Discard(), nsName+"/"+cmUID, nsName, cmUID); err != nil {
+					t.Fatalf("solo turn1 reconcile: %v", err)
+				}
+				storedSolo, err := kyvernoClientSolo.ReportsV1().EphemeralReports(nsName).Get(context.Background(), cmUID, metav1.GetOptions{})
+				if err != nil {
+					t.Fatalf("get stored solo report: %v", err)
+				}
+				if gotAnn := storedSolo.Annotations[annotationPolicyVersions]; gotAnn != "{}" {
+					t.Fatalf("(%s): expected {} annotation persisted on non-colliding report, got %q", lv.name, gotAnn)
+				}
+				refreshNamespacedLister(t, ctrlSolo, storedSolo, lv.useMeta)
+				_, wantSolo2, fullSolo2, err := ctrlSolo.needsReconcile(nsName, cmUID, cmHash, nil, nil, soloGen)
+				if err != nil {
+					t.Fatalf("solo turn2 needsReconcile: %v", err)
+				}
+				if wantSolo2 || fullSolo2 {
+					t.Fatalf("(%s): expected non-colliding {} report to quiesce on turn2, got (%v,%v)", lv.name, wantSolo2, fullSolo2)
+				}
+			})
+		}
+	})
+
+	t.Run("colliding_annotated_single_side_rv_change", func(t *testing.T) {
+		// Initial colliding RVs: cluster foo="100", tenant-a/foo="200" (shared label holds "200").
+		const (
+			clusterRVInit = "100"
+			clusterRVNext = "101"
+			tenantRVInit  = "200"
+			tenantRVNext  = "201"
+		)
+		initAnnBytes, err := json.Marshal(map[string]string{
+			reportutils.LabelPrefixValidatingPolicy + "foo":           clusterRVInit,
+			reportutils.LabelPrefixValidatingPolicy + nsName + "/foo": tenantRVInit,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fooLabel := reportutils.LabelPrefixValidatingPolicy + "foo"
+
+		makeBaseReport := func() *reportsv1.EphemeralReport {
+			return &reportsv1.EphemeralReport{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            cmUID,
+					Namespace:       nsName,
+					ResourceVersion: "10",
+					Labels: map[string]string{
+						reportutils.LabelResourceHash: cmHash,
+						fooLabel:                      tenantRVInit,
+					},
+					Annotations: map[string]string{
+						annotationLastScanTime:   time.Now().Format(time.RFC3339),
+						annotationPolicyVersions: string(initAnnBytes),
+					},
+				},
+				Spec: reportsv1.EphemeralReportSpec{
+					Results: []openreportsv1alpha1.ReportResult{
+						{Source: reportutils.SourceValidatingPolicy, Policy: "foo", Result: openreports.StatusFail, Description: "cluster foo rv100"},
+						{Source: reportutils.SourceValidatingPolicy, Policy: nsName + "/foo", Result: openreports.StatusFail, Description: "tenant-a foo rv200"},
+					},
+				},
+			}
+		}
+
+		t.Run("i_only_cluster_foo_rv_changes", func(t *testing.T) {
+			clusterFoo := &policiesv1beta1.ValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "foo", ResourceVersion: clusterRVNext},
+				Spec: policiesv1beta1.ValidatingPolicySpec{
+					MatchConstraints: cmMatch,
+					Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "cluster foo rv101"}},
+				},
+			}
+			tenantFoo := &policiesv1beta1.NamespacedValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: nsName, ResourceVersion: tenantRVInit},
+				Spec: policiesv1beta1.ValidatingPolicySpec{
+					MatchConstraints: cmMatch,
+					Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "tenant-a foo rv200"}},
+				},
+			}
+			clusterGen := engineapi.NewValidatingPolicy(clusterFoo)
+			tenantGen := engineapi.NewNamespacedValidatingPolicy(tenantFoo)
+
+			for _, lv := range bothListers {
+				t.Run(lv.name, func(t *testing.T) {
+					ctrl, kyvernoClient, scanCounter := newCollisionNamespacedHarness(
+						t, makeBaseReport(), lv.useMeta,
+						[]*policiesv1beta1.ValidatingPolicy{clusterFoo},
+						[]*policiesv1beta1.NamespacedValidatingPolicy{tenantFoo},
+					)
+					_, wantReconcile, full, err := ctrl.needsReconcile(nsName, cmUID, cmHash, nil, nil, clusterGen, tenantGen)
+					if err != nil {
+						t.Fatalf("needsReconcile: %v", err)
+					}
+					if !wantReconcile || full {
+						t.Fatalf("(%s): expected partial reconcile when only cluster foo RV changed while shared label kept ns RV, got (%v,%v)", lv.name, wantReconcile, full)
+					}
+					if err := ctrl.reconcile(context.Background(), logr.Discard(), nsName+"/"+cmUID, nsName, cmUID); err != nil {
+						t.Fatalf("reconcile: %v", err)
+					}
+					wantScanned := []string{reportutils.LabelPrefixValidatingPolicy + "foo"}
+					if gotScanned := scanCounter.snapshot(); !slices.Equal(gotScanned, wantScanned) {
+						t.Fatalf("(%s): expected ONLY cluster foo rescanned (%v), got %v", lv.name, wantScanned, gotScanned)
+					}
+					stored, err := kyvernoClient.ReportsV1().EphemeralReports(nsName).Get(context.Background(), cmUID, metav1.GetOptions{})
+					if err != nil {
+						t.Fatalf("get stored report: %v", err)
+					}
+					var clusterDescs, tenantDescs []string
+					for _, r := range stored.Spec.Results {
+						switch r.Policy {
+						case "foo":
+							clusterDescs = append(clusterDescs, r.Description)
+						case nsName + "/foo":
+							tenantDescs = append(tenantDescs, r.Description)
+						}
+					}
+					if !slices.Equal(clusterDescs, []string{"cluster foo rv101"}) || !slices.Equal(tenantDescs, []string{"tenant-a foo rv200"}) {
+						t.Fatalf("(%s): expected 1 result per identity (cluster=%v, tenant=%v), all=%+v", lv.name, clusterDescs, tenantDescs, stored.Spec.Results)
+					}
+				})
+			}
+		})
+
+		t.Run("ii_mirror_only_namespaced_foo_rv_changes", func(t *testing.T) {
+			clusterFoo := &policiesv1beta1.ValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "foo", ResourceVersion: clusterRVInit},
+				Spec: policiesv1beta1.ValidatingPolicySpec{
+					MatchConstraints: cmMatch,
+					Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "cluster foo rv100"}},
+				},
+			}
+			tenantFoo := &policiesv1beta1.NamespacedValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: nsName, ResourceVersion: tenantRVNext},
+				Spec: policiesv1beta1.ValidatingPolicySpec{
+					MatchConstraints: cmMatch,
+					Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "tenant-a foo rv201"}},
+				},
+			}
+			clusterGen := engineapi.NewValidatingPolicy(clusterFoo)
+			tenantGen := engineapi.NewNamespacedValidatingPolicy(tenantFoo)
+
+			for _, lv := range bothListers {
+				t.Run(lv.name, func(t *testing.T) {
+					ctrl, kyvernoClient, scanCounter := newCollisionNamespacedHarness(
+						t, makeBaseReport(), lv.useMeta,
+						[]*policiesv1beta1.ValidatingPolicy{clusterFoo},
+						[]*policiesv1beta1.NamespacedValidatingPolicy{tenantFoo},
+					)
+					_, wantReconcile, full, err := ctrl.needsReconcile(nsName, cmUID, cmHash, nil, nil, clusterGen, tenantGen)
+					if err != nil {
+						t.Fatalf("needsReconcile: %v", err)
+					}
+					if !wantReconcile || full {
+						t.Fatalf("(%s): expected partial reconcile when namespaced foo RV changed, got (%v,%v)", lv.name, wantReconcile, full)
+					}
+					if err := ctrl.reconcile(context.Background(), logr.Discard(), nsName+"/"+cmUID, nsName, cmUID); err != nil {
+						t.Fatalf("reconcile: %v", err)
+					}
+					wantScanned := []string{reportutils.LabelPrefixValidatingPolicy + nsName + "/foo"}
+					if gotScanned := scanCounter.snapshot(); !slices.Equal(gotScanned, wantScanned) {
+						t.Fatalf("(%s): expected ONLY tenant-a/foo rescanned (%v), got %v", lv.name, wantScanned, gotScanned)
+					}
+					stored, err := kyvernoClient.ReportsV1().EphemeralReports(nsName).Get(context.Background(), cmUID, metav1.GetOptions{})
+					if err != nil {
+						t.Fatalf("get stored report: %v", err)
+					}
+					var clusterDescs, tenantDescs []string
+					for _, r := range stored.Spec.Results {
+						switch r.Policy {
+						case "foo":
+							clusterDescs = append(clusterDescs, r.Description)
+						case nsName + "/foo":
+							tenantDescs = append(tenantDescs, r.Description)
+						}
+					}
+					if !slices.Equal(clusterDescs, []string{"cluster foo rv100"}) || !slices.Equal(tenantDescs, []string{"tenant-a foo rv201"}) {
+						t.Fatalf("(%s): expected 1 result per identity (cluster=%v, tenant=%v), all=%+v", lv.name, clusterDescs, tenantDescs, stored.Spec.Results)
+					}
+				})
+			}
+		})
+	})
+
+	t.Run("colliding_annotated_both_sides_change_rv", func(t *testing.T) {
+		// Both colliding identities advance RV ("100" -> "101" and "200" -> "201").
+		const (
+			clusterRVInit = "100"
+			clusterRVNext = "101"
+			tenantRVInit  = "200"
+			tenantRVNext  = "201"
+		)
+		initAnnBytes, err := json.Marshal(map[string]string{
+			reportutils.LabelPrefixValidatingPolicy + "foo":           clusterRVInit,
+			reportutils.LabelPrefixValidatingPolicy + nsName + "/foo": tenantRVInit,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		clusterFoo := &policiesv1beta1.ValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "foo", ResourceVersion: clusterRVNext},
+			Spec: policiesv1beta1.ValidatingPolicySpec{
+				MatchConstraints: cmMatch,
+				Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "cluster foo rv101"}},
+			},
+		}
+		tenantFoo := &policiesv1beta1.NamespacedValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: nsName, ResourceVersion: tenantRVNext},
+			Spec: policiesv1beta1.ValidatingPolicySpec{
+				MatchConstraints: cmMatch,
+				Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "tenant-a foo rv201"}},
+			},
+		}
+		existingReport := &reportsv1.EphemeralReport{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            cmUID,
+				Namespace:       nsName,
+				ResourceVersion: "10",
+				Labels: map[string]string{
+					reportutils.LabelResourceHash:                   cmHash,
+					reportutils.LabelPrefixValidatingPolicy + "foo": tenantRVInit,
+				},
+				Annotations: map[string]string{
+					annotationLastScanTime:   time.Now().Format(time.RFC3339),
+					annotationPolicyVersions: string(initAnnBytes),
+				},
+			},
+			Spec: reportsv1.EphemeralReportSpec{
+				Results: []openreportsv1alpha1.ReportResult{
+					{Source: reportutils.SourceValidatingPolicy, Policy: "foo", Result: openreports.StatusFail, Description: "cluster foo rv100"},
+					{Source: reportutils.SourceValidatingPolicy, Policy: nsName + "/foo", Result: openreports.StatusFail, Description: "tenant-a foo rv200"},
+				},
+			},
+		}
+
+		ctrl, kyvernoClient, scanCounter := newCollisionNamespacedHarness(
+			t, existingReport, true,
+			[]*policiesv1beta1.ValidatingPolicy{clusterFoo},
+			[]*policiesv1beta1.NamespacedValidatingPolicy{tenantFoo},
+		)
+		if err := ctrl.reconcile(context.Background(), logr.Discard(), nsName+"/"+cmUID, nsName, cmUID); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		wantScanned := []string{
+			reportutils.LabelPrefixValidatingPolicy + "foo",
+			reportutils.LabelPrefixValidatingPolicy + nsName + "/foo",
+		}
+		slices.Sort(wantScanned)
+		if gotScanned := scanCounter.snapshot(); !slices.Equal(gotScanned, wantScanned) {
+			t.Fatalf("expected both sides rescanned once (%v), got %v", wantScanned, gotScanned)
+		}
+		stored, err := kyvernoClient.ReportsV1().EphemeralReports(nsName).Get(context.Background(), cmUID, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get stored report: %v", err)
+		}
+		var clusterDescs, tenantDescs []string
+		for _, r := range stored.Spec.Results {
+			switch r.Policy {
+			case "foo":
+				clusterDescs = append(clusterDescs, r.Description)
+			case nsName + "/foo":
+				tenantDescs = append(tenantDescs, r.Description)
+			}
+		}
+		if !slices.Equal(clusterDescs, []string{"cluster foo rv101"}) || !slices.Equal(tenantDescs, []string{"tenant-a foo rv201"}) {
+			t.Fatalf("expected 1 replaced result per side, got cluster=%v tenant=%v (all=%+v)", clusterDescs, tenantDescs, stored.Spec.Results)
+		}
+	})
+
+	t.Run("annotated_generating_policy_label_rule", func(t *testing.T) {
+		t.Run("i_keeps_same_namespace_generating_result_when_label_absent", func(t *testing.T) {
+			// Removed vpol label "1" triggers reconcile on an annotated "{}" report whose GeneratingPolicy label is absent.
+			const removedLabelRV = "1"
+			existingReport := &reportsv1.EphemeralReport{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            cmUID,
+					Namespace:       nsName,
+					ResourceVersion: "10",
+					Labels: map[string]string{
+						reportutils.LabelResourceHash:                         cmHash,
+						reportutils.LabelPrefixValidatingPolicy + "gone-vpol": removedLabelRV,
+					},
+					Annotations: map[string]string{
+						annotationLastScanTime:   time.Now().Format(time.RFC3339),
+						annotationPolicyVersions: "{}",
+					},
+				},
+				Spec: reportsv1.EphemeralReportSpec{
+					Results: []openreportsv1alpha1.ReportResult{{
+						Source:      reportutils.SourceGeneratingPolicy,
+						Policy:      nsName + "/keep-ngpol",
+						Result:      openreports.StatusPass,
+						Description: "annotated generating result without gpol label",
+					}},
+				},
+			}
+			ctrl, kyvernoClient, _ := newCollisionNamespacedHarness(t, existingReport, false, nil, nil)
+			if err := ctrl.reconcile(context.Background(), logr.Discard(), nsName+"/"+cmUID, nsName, cmUID); err != nil {
+				t.Fatalf("reconcile: %v", err)
+			}
+			stored, err := kyvernoClient.ReportsV1().EphemeralReports(nsName).Get(context.Background(), cmUID, metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("expected annotated report with GeneratingPolicy result (label absent) to survive, got err=%v", err)
+			}
+			if len(stored.Spec.Results) != 1 || stored.Spec.Results[0].Policy != nsName+"/keep-ngpol" {
+				t.Fatalf("expected GeneratingPolicy result preserved on annotated report when label absent, got %+v", stored.Spec.Results)
+			}
+		})
+
+		t.Run("ii_prunes_same_namespace_generating_result_when_label_present", func(t *testing.T) {
+			// When a GeneratingPolicy label remains on an annotated report after the policy is gone, isStaleResult marks the GeneratingPolicy result stale via that label.
+			const staleGPolLabelRV = "1"
+			existingReport := &reportsv1.EphemeralReport{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            cmUID,
+					Namespace:       nsName,
+					ResourceVersion: "10",
+					Labels: map[string]string{
+						reportutils.LabelResourceHash:                           cmHash,
+						reportutils.LabelPrefixGeneratingPolicy + "prune-ngpol": staleGPolLabelRV,
+					},
+					Annotations: map[string]string{
+						annotationLastScanTime:   time.Now().Format(time.RFC3339),
+						annotationPolicyVersions: "{}",
+					},
+				},
+				Spec: reportsv1.EphemeralReportSpec{
+					Results: []openreportsv1alpha1.ReportResult{
+						{
+							Source:      reportutils.SourceGeneratingPolicy,
+							Policy:      nsName + "/prune-ngpol",
+							Result:      openreports.StatusPass,
+							Description: "annotated generating result with gpol label present",
+						},
+						{
+							Source:      reportutils.SourceKyverno,
+							Policy:      nsName + "/classic-keep",
+							Result:      openreports.StatusPass,
+							Description: "classic result keeps report alive",
+						},
+					},
+				},
+			}
+			ctrl, kyvernoClient, _ := newCollisionNamespacedHarness(t, existingReport, false, nil, nil)
+			if err := ctrl.reconcile(context.Background(), logr.Discard(), nsName+"/"+cmUID, nsName, cmUID); err != nil {
+				t.Fatalf("reconcile: %v", err)
+			}
+			stored, err := kyvernoClient.ReportsV1().EphemeralReports(nsName).Get(context.Background(), cmUID, metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("get stored report: %v", err)
+			}
+			if len(stored.Spec.Results) != 1 || stored.Spec.Results[0].Policy != nsName+"/classic-keep" {
+				t.Fatalf("expected GeneratingPolicy result pruned when its gpol label is present on annotated report, got %+v", stored.Spec.Results)
+			}
+		})
+	})
+
+	t.Run("bindings_and_exceptions_with_bounded_annotation", func(t *testing.T) {
+		t.Run("i_annotation_excludes_bindings_and_vap_binding_rv_change_triggers_rescan", func(t *testing.T) {
+			// Initial RV "1" for VAP, MAP, VPol, and bindings; VAP binding then advances to "2".
+			const (
+				initRV        = "1"
+				nextBindingRV = "2"
+			)
+			vpol := &policiesv1beta1.ValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "binding-test-vpol", ResourceVersion: initRV},
+				Spec: policiesv1beta1.ValidatingPolicySpec{
+					MatchConstraints: cmMatch,
+					Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "binding test vpol"}},
+				},
+			}
+			vap := &admissionregistrationv1.ValidatingAdmissionPolicy{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            "binding-test-vap",
+					ResourceVersion: initRV,
+					Labels:          map[string]string{kyverno.LabelEnableVAPReporting: "true"},
+				},
+				Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
+					MatchConstraints: cmMatch,
+					Validations:      []admissionregistrationv1.Validation{{Expression: "true"}},
+				},
+			}
+			vapBind := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: "binding-test-vap-bind", ResourceVersion: initRV},
+				Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+					PolicyName:        vap.Name,
+					ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
+				},
+			}
+			mapPol := &admissionregistrationv1beta1.MutatingAdmissionPolicy{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            "binding-test-map",
+					ResourceVersion: initRV,
+					Labels:          map[string]string{kyverno.LabelEnableVAPReporting: "true"},
+				},
+			}
+			mapBind := &admissionregistrationv1beta1.MutatingAdmissionPolicyBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: "binding-test-map-bind", ResourceVersion: initRV},
+				Spec:       admissionregistrationv1beta1.MutatingAdmissionPolicyBindingSpec{PolicyName: mapPol.Name},
+			}
+
+			existingReport := &reportsv1.EphemeralReport{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            cmUID,
+					Namespace:       nsName,
+					ResourceVersion: "10",
+					Labels:          map[string]string{reportutils.LabelResourceHash: cmHash},
+					Annotations:     map[string]string{annotationLastScanTime: time.Now().Format(time.RFC3339)},
+				},
+				Spec: reportsv1.EphemeralReportSpec{
+					Results: []openreportsv1alpha1.ReportResult{{
+						Source:      reportutils.SourceKyverno,
+						Policy:      nsName + "/classic-keep-bind",
+						Result:      openreports.StatusPass,
+						Description: "classic result",
+					}},
+				},
+			}
+
+			ctrl, kyvernoClient, _ := newCollisionNamespacedHarness(t, existingReport, true, []*policiesv1beta1.ValidatingPolicy{vpol}, nil)
+			vapIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			if err := vapIdx.Add(vap); err != nil {
+				t.Fatal(err)
+			}
+			vapBindIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			if err := vapBindIdx.Add(vapBind); err != nil {
+				t.Fatal(err)
+			}
+			mapIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			if err := mapIdx.Add(mapPol); err != nil {
+				t.Fatal(err)
+			}
+			mapBindIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			if err := mapBindIdx.Add(mapBind); err != nil {
+				t.Fatal(err)
+			}
+			ctrl.vapLister = admissionregistrationv1listers.NewValidatingAdmissionPolicyLister(vapIdx)
+			ctrl.vapBindingLister = admissionregistrationv1listers.NewValidatingAdmissionPolicyBindingLister(vapBindIdx)
+			ctrl.mapLister = admissionregistrationv1beta1listers.NewMutatingAdmissionPolicyLister(mapIdx)
+			ctrl.mapBindingLister = admissionregistrationv1beta1listers.NewMutatingAdmissionPolicyBindingLister(mapBindIdx)
+			rec1 := &recordingScanner{}
+			ctrl.scanner = rec1
+
+			if err := ctrl.reconcile(context.Background(), logr.Discard(), nsName+"/"+cmUID, nsName, cmUID); err != nil {
+				t.Fatalf("turn1 reconcile: %v", err)
+			}
+			stored1, err := kyvernoClient.ReportsV1().EphemeralReports(nsName).Get(context.Background(), cmUID, metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("get turn1 report: %v", err)
+			}
+			if rawAnn := stored1.Annotations[annotationPolicyVersions]; rawAnn != "{}" {
+				t.Fatalf("annotation must never contain binding keys or non-colliding policies, want {}, got %q", rawAnn)
+			}
+
+			// Refresh lister with bounded "{}" report and advance ONLY the VAP binding RV ("1" -> "2").
+			refreshNamespacedLister(t, ctrl, stored1, true)
+			vapBindNext := vapBind.DeepCopy()
+			vapBindNext.ResourceVersion = nextBindingRV
+			if err := vapBindIdx.Update(vapBindNext); err != nil {
+				t.Fatal(err)
+			}
+			rec2 := &recordingScanner{}
+			ctrl.scanner = rec2
+
+			_, want2, full2, err := ctrl.needsReconcile(
+				nsName, cmUID, cmHash,
+				[]admissionregistrationv1.ValidatingAdmissionPolicyBinding{*vapBindNext},
+				[]admissionregistrationv1beta1.MutatingAdmissionPolicyBinding{*mapBind},
+				engineapi.NewValidatingPolicy(vpol),
+				engineapi.NewValidatingAdmissionPolicy(vap),
+				engineapi.NewMutatingAdmissionPolicy(mapPol),
+			)
+			if err != nil {
+				t.Fatalf("turn2 needsReconcile: %v", err)
+			}
+			if !want2 || full2 {
+				t.Fatalf("expected VAP binding RV change to trigger partial reconcile, got (%v,%v)", want2, full2)
+			}
+			if err := ctrl.reconcile(context.Background(), logr.Discard(), nsName+"/"+cmUID, nsName, cmUID); err != nil {
+				t.Fatalf("turn2 reconcile: %v", err)
+			}
+			wantScanned := []string{reportutils.LabelPrefixValidatingAdmissionPolicy + vap.Name}
+			if gotScanned := rec2.snapshot(); !slices.Equal(gotScanned, wantScanned) {
+				t.Fatalf("expected VAP rescanned via binding label key (%v), got %v", wantScanned, gotScanned)
+			}
+		})
+
+		t.Run("ii_exception_label_change_drops_kept_result_with_bounded_annotation", func(t *testing.T) {
+			// Stale exception label RV "1" differs from expected (removed) on a report annotated "{}".
+			const oldExcRV = "1"
+			existingReport := &reportsv1.EphemeralReport{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            cmUID,
+					Namespace:       nsName,
+					ResourceVersion: "10",
+					Labels: map[string]string{
+						reportutils.LabelResourceHash:                      cmHash,
+						reportutils.LabelPrefixPolicyException + "exc-old": oldExcRV,
+					},
+					Annotations: map[string]string{
+						annotationLastScanTime:   time.Now().Format(time.RFC3339),
+						annotationPolicyVersions: "{}",
+					},
+				},
+				Spec: reportsv1.EphemeralReportSpec{
+					Results: []openreportsv1alpha1.ReportResult{
+						{
+							Source:      reportutils.SourceKyverno,
+							Policy:      nsName + "/excepted-pol",
+							Properties:  map[string]string{"exceptions": "exc-old"},
+							Result:      openreports.StatusSkip,
+							Description: "kept result bound to changed exception label",
+						},
+						{
+							Source:      reportutils.SourceKyverno,
+							Policy:      nsName + "/unaffected-pol",
+							Result:      openreports.StatusPass,
+							Description: "unaffected classic result",
+						},
+					},
+				},
+			}
+			ctrl, kyvernoClient, _ := newCollisionNamespacedHarness(t, existingReport, true, nil, nil)
+			if err := ctrl.reconcile(context.Background(), logr.Discard(), nsName+"/"+cmUID, nsName, cmUID); err != nil {
+				t.Fatalf("reconcile: %v", err)
+			}
+			stored, err := kyvernoClient.ReportsV1().EphemeralReports(nsName).Get(context.Background(), cmUID, metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("get stored report: %v", err)
+			}
+			if len(stored.Spec.Results) != 1 || stored.Spec.Results[0].Policy != nsName+"/unaffected-pol" {
+				t.Fatalf("expected exception-bound kept result dropped when exception label changed, got %+v", stored.Spec.Results)
+			}
+			if rawAnn := stored.Annotations[annotationPolicyVersions]; rawAnn != "{}" {
+				t.Fatalf("expected bounded annotation {}, got %q", rawAnn)
+			}
+		})
+	})
+
+	t.Run("duplicate_policy_delivery_not_ambiguous", func(t *testing.T) {
+		// Delivering the same policy identity more than once (in a slice or across v1beta1 and v1 MutatingAdmissionPolicy listers) records a single identity per label and stays non-ambiguous.
+		const dupRV = "1"
+		vp := engineapi.NewValidatingPolicy(&policiesv1beta1.ValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "dup-vpol", ResourceVersion: dupRV},
+		})
+		if got := ambiguousPolicyIdentities(vp, vp); len(got) != 0 {
+			t.Fatalf("expected same policy twice in slice not to be ambiguous, got %v", got)
+		}
+
+		mapBeta := &admissionregistrationv1beta1.MutatingAdmissionPolicy{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "dup-map",
+				ResourceVersion: dupRV,
+				Labels:          map[string]string{kyverno.LabelEnableVAPReporting: "true"},
+			},
+		}
+		mapV1 := &admissionregistrationv1.MutatingAdmissionPolicy{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "dup-map",
+				ResourceVersion: dupRV,
+				Labels:          map[string]string{kyverno.LabelEnableVAPReporting: "true"},
+			},
+		}
+
+		existingReport := &reportsv1.EphemeralReport{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            cmUID,
+				Namespace:       nsName,
+				ResourceVersion: "10",
+				Labels:          map[string]string{reportutils.LabelResourceHash: cmHash},
+				Annotations:     map[string]string{annotationLastScanTime: time.Now().Format(time.RFC3339)},
+			},
+			Spec: reportsv1.EphemeralReportSpec{
+				Results: []openreportsv1alpha1.ReportResult{{
+					Source:      reportutils.SourceKyverno,
+					Policy:      nsName + "/classic-keep-dup",
+					Result:      openreports.StatusPass,
+					Description: "keeps report persisted",
+				}},
+			},
+		}
+		ctrl, kyvernoClient, _ := newCollisionNamespacedHarness(t, existingReport, true, nil, nil)
+		betaIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+		if err := betaIdx.Add(mapBeta); err != nil {
+			t.Fatal(err)
+		}
+		v1Idx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+		if err := v1Idx.Add(mapV1); err != nil {
+			t.Fatal(err)
+		}
+		ctrl.mapLister = admissionregistrationv1beta1listers.NewMutatingAdmissionPolicyLister(betaIdx)
+		ctrl.mapV1Lister = admissionregistrationv1listers.NewMutatingAdmissionPolicyLister(v1Idx)
+		ctrl.scanner = &recordingScanner{}
+
+		if err := ctrl.reconcile(context.Background(), logr.Discard(), nsName+"/"+cmUID, nsName, cmUID); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		stored, err := kyvernoClient.ReportsV1().EphemeralReports(nsName).Get(context.Background(), cmUID, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get stored report: %v", err)
+		}
+		if rawAnn := stored.Annotations[annotationPolicyVersions]; rawAnn != "{}" {
+			t.Fatalf("expected annotation {} when same MAP is delivered by mapLister and mapV1Lister, got %q", rawAnn)
+		}
+	})
+
+	t.Run("foreign_namespace_generating_policy_pruned_in_namespaced_report", func(t *testing.T) {
+		// On an annotated report with no policy labels, the namespace check in isStaleResult prunes a GeneratingPolicy result from another namespace.
+		existingReport := &reportsv1.EphemeralReport{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            cmUID,
+				Namespace:       nsName,
+				ResourceVersion: "10",
+				Labels:          map[string]string{reportutils.LabelResourceHash: cmHash},
+				Annotations: map[string]string{
+					annotationLastScanTime:   time.Now().Format(time.RFC3339),
+					annotationPolicyVersions: "{}",
+				},
+			},
+			Spec: reportsv1.EphemeralReportSpec{
+				Results: []openreportsv1alpha1.ReportResult{
+					{
+						Source:      reportutils.SourceGeneratingPolicy,
+						Policy:      otherNS + "/foreign-ngpol",
+						Result:      openreports.StatusPass,
+						Description: "foreign namespace generating policy result",
+					},
+					{
+						Source:      reportutils.SourceGeneratingPolicy,
+						Policy:      nsName + "/local-ngpol",
+						Result:      openreports.StatusPass,
+						Description: "same namespace generating policy result",
+					},
+				},
+			},
+		}
+
+		ctrl, kyvernoClient, _ := newCollisionNamespacedHarness(t, existingReport, false, nil, nil)
+		_, wantReconcile, full, err := ctrl.needsReconcile(nsName, cmUID, cmHash, nil, nil)
+		if err != nil {
+			t.Fatalf("needsReconcile: %v", err)
+		}
+		if !wantReconcile || full {
+			t.Fatalf("expected partial reconcile triggered by foreign-namespace GeneratingPolicy result, got (%v,%v)", wantReconcile, full)
+		}
+		if err := ctrl.reconcile(context.Background(), logr.Discard(), nsName+"/"+cmUID, nsName, cmUID); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		stored, err := kyvernoClient.ReportsV1().EphemeralReports(nsName).Get(context.Background(), cmUID, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get stored report: %v", err)
+		}
+		if len(stored.Spec.Results) != 1 || stored.Spec.Results[0].Policy != nsName+"/local-ngpol" {
+			t.Fatalf("expected foreign-namespace GeneratingPolicy pruned and local kept, got %+v", stored.Spec.Results)
+		}
+	})
+
+	t.Run("non_ambiguous_rv_change_preserves_preexisting_keepResult_alongside_rescan", func(t *testing.T) {
+		// Document existing keepResult behavior (not a desired invariant of this change): the old result stays next to the fresh scan and aggregation keeps the latest per key via mergeLatestResult.
+		const (
+			oldSoloRV = "1"
+			newSoloRV = "2"
+		)
+		soloPol := &policiesv1beta1.ValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "solo-keep", ResourceVersion: newSoloRV},
+			Spec: policiesv1beta1.ValidatingPolicySpec{
+				MatchConstraints: cmMatch,
+				Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "fresh solo rv2 violation"}},
+			},
+		}
+		soloLabel := reportutils.PolicyLabel(engineapi.NewValidatingPolicy(soloPol))
+
+		existingReport := &reportsv1.EphemeralReport{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            cmUID,
+				Namespace:       nsName,
+				ResourceVersion: "10",
+				Labels: map[string]string{
+					reportutils.LabelResourceHash: cmHash,
+					soloLabel:                     oldSoloRV,
+				},
+				Annotations: map[string]string{
+					annotationLastScanTime:   time.Now().Format(time.RFC3339),
+					annotationPolicyVersions: "{}",
+				},
+			},
+			Spec: reportsv1.EphemeralReportSpec{
+				Results: []openreportsv1alpha1.ReportResult{{
+					Source:      reportutils.SourceValidatingPolicy,
+					Policy:      soloPol.Name,
+					Result:      openreports.StatusFail,
+					Description: "preexisting solo rv1 result",
+				}},
+			},
+		}
+
+		ctrl, kyvernoClient, _ := newCollisionNamespacedHarness(t, existingReport, true, []*policiesv1beta1.ValidatingPolicy{soloPol}, nil)
+		if err := ctrl.reconcile(context.Background(), logr.Discard(), nsName+"/"+cmUID, nsName, cmUID); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		stored, err := kyvernoClient.ReportsV1().EphemeralReports(nsName).Get(context.Background(), cmUID, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get stored report: %v", err)
+		}
+		var hasPreexisting, hasFresh bool
+		for _, r := range stored.Spec.Results {
+			if r.Policy == soloPol.Name {
+				if r.Description == "preexisting solo rv1 result" {
+					hasPreexisting = true
+				}
+				if r.Description == "fresh solo rv2 violation" {
+					hasFresh = true
+				}
+			}
+		}
+		if !hasPreexisting || !hasFresh {
+			t.Fatalf("expected both pre-existing keepResult (got=%v) and fresh rescan result (got=%v) for non-ambiguous RV change, results=%+v", hasPreexisting, hasFresh, stored.Spec.Results)
+		}
+	})
+}
+
+func TestAmbiguousPolicyIdentities(t *testing.T) {
+	sameVPol := engineapi.NewValidatingPolicy(&policiesv1beta1.ValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "foo", ResourceVersion: "10"},
+	})
+
+	cases := []struct {
+		name     string
+		policies []engineapi.GenericPolicy
+		want     map[string]string
+	}{
+		{
+			name: "image_validating_policy_cluster_and_namespaced_collide",
+			policies: []engineapi.GenericPolicy{
+				engineapi.NewImageValidatingPolicy(&policiesv1beta1.ImageValidatingPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: "foo", ResourceVersion: "11"},
+				}),
+				engineapi.NewNamespacedImageValidatingPolicy(&policiesv1beta1.NamespacedImageValidatingPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "tenant-a", ResourceVersion: "22"},
+				}),
+			},
+			want: map[string]string{
+				reportutils.LabelPrefixImageValidatingPolicy + "foo":          "11",
+				reportutils.LabelPrefixImageValidatingPolicy + "tenant-a/foo": "22",
+			},
+		},
+		{
+			name: "mutating_policy_cluster_and_namespaced_collide",
+			policies: []engineapi.GenericPolicy{
+				engineapi.NewMutatingPolicy(&policiesv1beta1.MutatingPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: "foo", ResourceVersion: "33"},
+				}),
+				engineapi.NewNamespacedMutatingPolicy(&policiesv1beta1.NamespacedMutatingPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "tenant-a", ResourceVersion: "44"},
+				}),
+			},
+			want: map[string]string{
+				reportutils.LabelPrefixMutatingPolicy + "foo":          "33",
+				reportutils.LabelPrefixMutatingPolicy + "tenant-a/foo": "44",
+			},
+		},
+		{
+			name: "different_policy_families_same_name_do_not_collide",
+			policies: []engineapi.GenericPolicy{
+				engineapi.NewValidatingPolicy(&policiesv1beta1.ValidatingPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: "foo", ResourceVersion: "10"},
+				}),
+				engineapi.NewImageValidatingPolicy(&policiesv1beta1.ImageValidatingPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: "foo", ResourceVersion: "20"},
+				}),
+			},
+			want: map[string]string{},
+		},
+		{
+			name:     "same_validating_policy_twice_not_ambiguous",
+			policies: []engineapi.GenericPolicy{sameVPol, sameVPol},
+			want:     map[string]string{},
+		},
+		{
+			name: "validating_policy_cluster_and_namespaced_keep_distinct_rvs",
+			policies: []engineapi.GenericPolicy{
+				engineapi.NewValidatingPolicy(&policiesv1beta1.ValidatingPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: "foo", ResourceVersion: "100"},
+				}),
+				engineapi.NewNamespacedValidatingPolicy(&policiesv1beta1.NamespacedValidatingPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "tenant-a", ResourceVersion: "200"},
+				}),
+			},
+			want: map[string]string{
+				reportutils.LabelPrefixValidatingPolicy + "foo":          "100",
+				reportutils.LabelPrefixValidatingPolicy + "tenant-a/foo": "200",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ambiguousPolicyIdentities(tc.policies...)
+			if !maps.Equal(got, tc.want) {
+				t.Fatalf("ambiguousPolicyIdentities() = %v, want %v", got, tc.want)
+			}
+		})
+	}
 }

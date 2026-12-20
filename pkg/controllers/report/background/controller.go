@@ -543,16 +543,21 @@ func (c *controller) needsReconcile(
 	}
 	// if a policy or an exception changed, we need a partial reconcile
 	expectedIdentities, expectedLabels := buildExpectedPolicyState(vapBindings, mapBindings, policies...)
+	ambiguousIdentities := ambiguousPolicyIdentities(policies...)
 	actualIdentities, actualLabels, hasActualIdentities := readActualPolicyState(reportMetadata)
 	if !datautils.DeepEqual(expectedLabels, actualLabels) {
 		return reportutils.GetResourceHash(reportMetadata), true, false, nil
 	}
-	if hasActualIdentities && !datautils.DeepEqual(expectedIdentities, actualIdentities) {
+	if hasActualIdentities {
+		if !datautils.DeepEqual(ambiguousIdentities, actualIdentities) {
+			return reportutils.GetResourceHash(reportMetadata), true, false, nil
+		}
+	} else if len(ambiguousIdentities) > 0 {
 		return reportutils.GetResourceHash(reportMetadata), true, false, nil
 	}
 	if report, ok := reportMetadata.(reportsv1.ReportInterface); ok {
 		for _, res := range report.GetResults() {
-			if isStaleResult(namespace, res, expectedIdentities, actualIdentities, actualLabels, hasActualIdentities) {
+			if isStaleResult(namespace, res, expectedIdentities, actualLabels) {
 				return reportutils.GetResourceHash(reportMetadata), true, false, nil
 			}
 		}
@@ -601,11 +606,19 @@ func (c *controller) reconcileReport(
 	}
 	// build desired report
 	expectedIdentities, expectedLabels := buildExpectedPolicyState(vapBindings, mapBindings, policies...)
+	ambiguousIdentities := ambiguousPolicyIdentities(policies...)
 	actualIdentities, actualLabels, hasActualIdentities := readActualPolicyState(observed)
+	// Consult a valid annotation entry before ambiguity or labels: policies are appended
+	// cluster-first and SetPolicyLabel is last-write-wins, so when a colliding namespaced
+	// policy is deleted the surviving cluster policy's label still holds the namespaced RV.
 	actualVersion := func(identity, label string) (string, bool) {
 		if hasActualIdentities {
-			v, ok := actualIdentities[identity]
-			return v, ok
+			if v, ok := actualIdentities[identity]; ok {
+				return v, true
+			}
+		}
+		if _, isAmbiguous := ambiguousIdentities[identity]; isAmbiguous {
+			return "", false
 		}
 		v, ok := actualLabels[label]
 		return v, ok
@@ -616,7 +629,7 @@ func (c *controller) reconcileReport(
 			// The result is kept as it is if:
 			// 1. The Kyverno policy and its matched exceptions are unchanged
 			// 2. The ValidatingAdmissionPolicy and its matched binding are unchanged
-			if isStaleResult(namespace, result, expectedIdentities, actualIdentities, actualLabels, hasActualIdentities) {
+			if isStaleResult(namespace, result, expectedIdentities, actualLabels) {
 				continue
 			}
 			keepResult := true
@@ -637,6 +650,9 @@ func (c *controller) reconcileReport(
 				expectedRV, inExpected := expectedIdentities[id.identity]
 				actualRV, inActual := actualVersion(id.identity, id.label)
 				policyUnchanged = inExpected && inActual && expectedRV == actualRV
+				if _, isAmbiguous := ambiguousIdentities[id.identity]; isAmbiguous && !policyUnchanged {
+					continue
+				}
 			}
 			var vapBindingUnchanged bool
 			if result.Source == reportutils.SourceValidatingAdmissionPolicy {
@@ -719,7 +735,9 @@ func (c *controller) reconcileReport(
 	for _, binding := range mapBindings {
 		reportutils.SetMutatingAdmissionPolicyBindingLabel(desired, binding)
 	}
-	setPolicyVersionsAnnotation(desired, expectedIdentities)
+	// The annotation grows only with the number of same-name cluster/namespaced policy
+	// pairs in the report's namespace; it is {} in the common case.
+	setPolicyVersionsAnnotation(desired, ambiguousIdentities)
 	reportutils.SetResourceVersionLabels(desired, target)
 	reportutils.SetResults(desired, ruleResults...)
 	if full || !controllerutils.HasAnnotation(desired, annotationLastScanTime) {
@@ -733,6 +751,29 @@ func (c *controller) reconcileReport(
 
 func policyIdentityKey(policy engineapi.GenericPolicy) string {
 	return reportutils.PolicyLabelPrefix(policy) + cache.MetaObjectToName(policy).String()
+}
+
+// ambiguousPolicyIdentities returns identity -> resource version for policies whose report label is shared by two or more distinct identities.
+func ambiguousPolicyIdentities(policies ...engineapi.GenericPolicy) map[string]string {
+	byLabel := make(map[string]map[string]string, len(policies))
+	for _, policy := range policies {
+		label := reportutils.PolicyLabel(policy)
+		perLabel, ok := byLabel[label]
+		if !ok {
+			perLabel = make(map[string]string, 2)
+			byLabel[label] = perLabel
+		}
+		perLabel[policyIdentityKey(policy)] = policy.GetResourceVersion()
+	}
+	ambiguous := map[string]string{}
+	for _, perLabel := range byLabel {
+		if len(perLabel) >= 2 {
+			for id, rv := range perLabel {
+				ambiguous[id] = rv
+			}
+		}
+	}
+	return ambiguous
 }
 
 func buildExpectedPolicyState(
@@ -806,9 +847,7 @@ func isStaleResult(
 	reportNamespace string,
 	result openreportsv1alpha1.ReportResult,
 	expectedIdentities map[string]string,
-	actualIdentities map[string]string,
 	actualLabels map[string]string,
-	hasActualIdentities bool,
 ) bool {
 	id, ok := policyIdentityFromResult(result)
 	if !ok {
@@ -820,11 +859,8 @@ func isStaleResult(
 	if _, inExpected := expectedIdentities[id.identity]; inExpected {
 		return false
 	}
-	if hasActualIdentities {
-		_, inActual := actualIdentities[id.identity]
-		return inActual
-	}
-	// Pre-annotation partial reconciles stripped removed policy labels while retaining results; reconcile lists all mapped sources except GeneratingPolicy.
+	// Background reconcile never lists GeneratingPolicy, so GeneratingPolicy results
+	// stay tracked by their report label in both annotated and unannotated reports.
 	if result.Source != reportutils.SourceGeneratingPolicy {
 		return true
 	}
