@@ -16,9 +16,13 @@
 # - The status is written through the API by pull_request_target and scheduled
 #   runs, which use this file from the default branch. Workflows from forks get
 #   a read-only token, so they can't write it.
-# - There is no review trigger, because a pull_request_review run would use the
-#   pull request's own copy of this file. The scheduled sweep picks up new
-#   approvals instead; run the workflow by hand to update a status sooner.
+# - There is no review or manual trigger: a pull_request_review run would use
+#   the pull request's own copy of this file, and workflow_dispatch can run any
+#   branch's copy. The scheduled sweep picks up new approvals instead.
+# - An approval counts only for the commit it was given on, and renames count
+#   for both the old and the new path.
+# - Pull requests that share a head commit share the status, so the strictest
+#   result among them is written.
 #
 # The script is tested by .github/tests/kdp-approval.test.mjs, which reads the
 # first `script: |` block of this file.
@@ -34,7 +38,6 @@ on:
       - ready_for_review
   schedule:
     - cron: '*/10 * * * *'
-  workflow_dispatch: {}
 
 permissions: {}
 
@@ -88,8 +91,8 @@ jobs:
 
             const PR_FIELDS = `
               number headRefOid
-              files(first: 100) { pageInfo { hasNextPage } nodes { path } }
-              reviews(last: 100) { nodes { state author { login __typename } } }
+              files(first: 100) { pageInfo { hasNextPage } nodes { path changeType } }
+              reviews(last: 100) { pageInfo { hasPreviousPage } nodes { state commit { oid } author { login __typename } } }
               commits(last: 1) { nodes { commit { status { context(name: "${STATUS_CONTEXT}") { state description } } } } }
             `;
 
@@ -99,8 +102,10 @@ jobs:
                 number: node.number,
                 sha: node.headRefOid,
                 files: node.files.nodes.map(f => f.path),
-                moreFiles: node.files.pageInfo.hasNextPage,
-                reviews: node.reviews.nodes,
+                // The GraphQL file list has no previous path for renames.
+                needRestFiles: node.files.pageInfo.hasNextPage || node.files.nodes.some(f => f.changeType === 'RENAMED'),
+                reviews: node.reviews.nodes.map(r => ({ state: r.state, oid: r.commit?.oid, login: r.author?.login, type: r.author?.__typename })),
+                moreReviews: node.reviews.pageInfo.hasPreviousPage,
                 current: status ? { state: status.state.toLowerCase(), description: status.description } : null,
               };
             }
@@ -138,14 +143,33 @@ jobs:
             }
 
             async function changedFiles(pr) {
-              if (!pr.moreFiles) return pr.files;
+              if (!pr.needRestFiles) return pr.files;
               const files = await github.paginate(github.rest.pulls.listFiles, {
                 owner, repo, pull_number: pr.number, per_page: 100,
               });
-              return files.map(f => f.filename);
+              return files.flatMap(f => (f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]));
             }
 
-            function want(pr, files, approvers) {
+            async function allReviews(pr) {
+              if (!pr.moreReviews) return pr.reviews;
+              const reviews = await github.paginate(github.rest.pulls.listReviews, {
+                owner, repo, pull_number: pr.number, per_page: 100,
+              });
+              return reviews.map(r => ({ state: r.state, oid: r.commit_id, login: r.user?.login, type: r.user?.type }));
+            }
+
+            /** Other open pull requests whose head is the same commit. */
+            async function siblings(pr) {
+              const associated = await github.paginate(github.rest.repos.listPullRequestsAssociatedWithCommit, {
+                owner, repo, commit_sha: pr.sha, per_page: 100,
+              });
+              const numbers = associated
+                .filter(p => p.state === 'open' && p.head.sha === pr.sha && p.number !== pr.number)
+                .map(p => p.number);
+              return Promise.all(numbers.map(getPr));
+            }
+
+            function want(pr, files, reviews, approvers) {
               if (!files.some(f => GATED.some(match => match(f)))) {
                 return { state: 'success', description: 'No KDP changes' };
               }
@@ -154,14 +178,15 @@ jobs:
               }
               // The latest approving or blocking review of each person decides.
               const latest = new Map();
-              for (const r of pr.reviews) {
-                const login = r.author?.login;
-                if (!login || r.author.__typename === 'Bot' || login.endsWith('[bot]')) continue;
+              for (const r of reviews) {
+                const login = r.login;
+                if (!login || r.type === 'Bot' || login.endsWith('[bot]')) continue;
                 if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state)) continue;
-                latest.set(login.toLowerCase(), { login, state: r.state });
+                latest.set(login.toLowerCase(), { login, state: r.state, oid: r.oid });
               }
+              // An approval counts only for the commit it was given on.
               const approved = [...latest.values()]
-                .filter(r => r.state === 'APPROVED' && approvers.has(r.login.toLowerCase()))
+                .filter(r => r.state === 'APPROVED' && r.oid === pr.sha && approvers.has(r.login.toLowerCase()))
                 .map(r => `@${r.login}`);
               if (approved.length > 0) {
                 return { state: 'success', description: `Approved by KDP approver ${approved.join(', ')}`.slice(0, 140) };
@@ -169,15 +194,27 @@ jobs:
               return { state: 'pending', description: `Needs an approval from a KDP approver (${APPROVERS_FILE})` };
             }
 
+            const RANK = { failure: 2, pending: 1, success: 0 };
             const approvers = await readApprovers();
-            const prs = context.eventName === 'pull_request_target'
-              ? [await getPr(context.payload.pull_request.number)]
-              : await listOpenPrs();
+            let prs;
+            if (context.eventName === 'pull_request_target') {
+              const pr = await getPr(context.payload.pull_request.number);
+              prs = [pr, ...(await siblings(pr))];
+            } else {
+              prs = await listOpenPrs();
+            }
+
+            // A status belongs to a commit, so pull requests that share a head commit
+            // get the strictest result among them.
+            const bySha = new Map();
+            for (const pr of prs) {
+              const status = want(pr, await changedFiles(pr), await allReviews(pr), approvers);
+              const prev = bySha.get(pr.sha);
+              if (!prev || RANK[status.state] > RANK[prev.status.state]) bySha.set(pr.sha, { pr, status });
+            }
 
             let written = 0;
-            for (const pr of prs) {
-              const files = await changedFiles(pr);
-              const status = want(pr, files, approvers);
+            for (const { pr, status } of bySha.values()) {
               if (pr.current && pr.current.state === status.state && pr.current.description === status.description) continue;
               // Space out writes: the first sweep writes a status on every open pull request.
               if (written > 0) await new Promise(resolve => setTimeout(resolve, WRITE_DELAY_MS));

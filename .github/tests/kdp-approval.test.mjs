@@ -8,11 +8,11 @@ const source = inlineScript('.github/workflows/kdp-approval.yaml');
 process.env.WRITE_DELAY_MS = '0';
 
 const APPROVERS = '# core maintainers\n@alice\nBob  # lead\n\nrenovate[bot]\n';
-const review = (login, state, type = 'User') => ({ state, author: { login, __typename: type } });
-const pr = (number, files, { reviews = [], current = null, moreFiles = false } = {}) => ({
-  number, headRefOid: `sha${number}`,
-  files: { pageInfo: { hasNextPage: moreFiles }, nodes: files.map(path => ({ path })) },
-  reviews: { nodes: reviews },
+const review = (login, state, { type = 'User', oid = null } = {}) => ({ state, oid, author: { login, __typename: type } });
+const pr = (number, files, { reviews = [], current = null, moreFiles = false, moreReviews = false, sha = `sha${number}`, renamed = [] } = {}) => ({
+  number, headRefOid: sha,
+  files: { pageInfo: { hasNextPage: moreFiles }, nodes: [...files.map(path => ({ path, changeType: 'MODIFIED' })), ...renamed.map(path => ({ path, changeType: 'RENAMED' }))] },
+  reviews: { pageInfo: { hasPreviousPage: moreReviews }, nodes: reviews.map(r => ({ state: r.state, author: r.author, commit: { oid: r.oid ?? sha } })) },
   commits: { nodes: [{ commit: { status: current ? { context: current } : null } }] },
 });
 
@@ -22,7 +22,7 @@ const pr = (number, files, { reviews = [], current = null, moreFiles = false } =
  * @param prs        GraphQL pull request nodes
  * @param restFiles  number -> files from the REST API, for PRs with more than 100 files
  */
-async function run({ event = 'schedule', approvers = APPROVERS, prs = [], restFiles = {} }) {
+async function run({ event = 'schedule', approvers = APPROVERS, prs = [], restFiles = {}, restReviews = {}, associated = [] }) {
   const core = fakeCore();
   const statuses = [];
   const github = {
@@ -36,6 +36,7 @@ async function run({ event = 'schedule', approvers = APPROVERS, prs = [], restFi
     rest: {
       repos: {
         get: async () => ({ data: { default_branch: 'main' } }),
+        listPullRequestsAssociatedWithCommit: async () => ({ data: associated }),
         getContent: async a => {
           assert.equal(a.ref, 'main');
           assert.equal(a.path, '.github/KDP_APPROVERS');
@@ -48,7 +49,8 @@ async function run({ event = 'schedule', approvers = APPROVERS, prs = [], restFi
         },
       },
       pulls: {
-        listFiles: async a => ({ data: (restFiles[a.pull_number] || []).map(filename => ({ filename })) }),
+        listFiles: async a => ({ data: (restFiles[a.pull_number] || []).map(f => (typeof f === 'string' ? { filename: f } : f)) }),
+        listReviews: async a => ({ data: restReviews[a.pull_number] || [] }),
       },
     },
   };
@@ -85,9 +87,9 @@ test('an approval from someone not listed does not count', async () => {
 
 test('bot approvals never count, even when listed', async () => {
   const { statuses } = await run({ prs: [pr(1, [KDP], { reviews: [
-    review('coderabbitai', 'APPROVED', 'Bot'),
-    review('renovate[bot]', 'APPROVED', 'Bot'),
-    review('alice', 'APPROVED', 'Bot'),
+    review('coderabbitai', 'APPROVED', { type: 'Bot' }),
+    review('renovate[bot]', 'APPROVED', { type: 'Bot' }),
+    review('alice', 'APPROVED', { type: 'Bot' }),
   ] })] });
   assert.equal(statuses[0].state, 'pending');
 });
@@ -128,4 +130,39 @@ test('pull requests with more than 100 files are read through the REST API', asy
 test('a pull_request_target run checks only that pull request', async () => {
   const { statuses } = await run({ event: 'pull_request_target', prs: [pr(7, [KDP], { reviews: [review('alice', 'APPROVED')] })] });
   assert.deepEqual(statuses, [{ sha: 'sha7', state: 'success', description: 'Approved by KDP approver @alice' }]);
+});
+
+test('an approval of an earlier commit does not count', async () => {
+  const { statuses } = await run({ prs: [pr(1, [KDP], { reviews: [review('alice', 'APPROVED', { oid: 'oldsha' })] })] });
+  assert.equal(statuses[0].state, 'pending');
+});
+
+test('renaming a gated file out of its path still needs approval', async () => {
+  const { statuses } = await run({
+    prs: [pr(1, [], { renamed: ['docs/old/README.md'] })],
+    restFiles: { 1: [{ filename: 'docs/old/README.md', previous_filename: KDP }] },
+  });
+  assert.equal(statuses[0].state, 'pending');
+});
+
+test('pull requests that share a head commit get the strictest status', async () => {
+  const { statuses } = await run({ prs: [pr(1, [KDP], { sha: 'same' }), pr(2, ['README.md'], { sha: 'same' })] });
+  assert.deepEqual(statuses, [{ sha: 'same', state: 'pending', description: 'Needs an approval from a KDP approver (.github/KDP_APPROVERS)' }]);
+});
+
+test('a pull_request_target run also checks open pull requests on the same commit', async () => {
+  const { statuses } = await run({
+    event: 'pull_request_target',
+    prs: [pr(1, ['README.md'], { sha: 'same' }), pr(2, [KDP], { sha: 'same' })],
+    associated: [{ number: 2, state: 'open', head: { sha: 'same' } }, { number: 3, state: 'closed', head: { sha: 'same' } }],
+  });
+  assert.deepEqual(statuses.map(s => s.state), ['pending']);
+});
+
+test('more than 100 reviews are read through the REST API', async () => {
+  const { statuses } = await run({
+    prs: [pr(1, [KDP], { moreReviews: true })],
+    restReviews: { 1: [{ state: 'APPROVED', commit_id: 'sha1', user: { login: 'alice', type: 'User' } }] },
+  });
+  assert.equal(statuses[0].state, 'success');
 });

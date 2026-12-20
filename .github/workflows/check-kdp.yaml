@@ -208,7 +208,7 @@ jobs:
               const parts = folderOf(f.filename);
               if (!parts || f.status === 'removed') continue;
               if (parts.length === 1) {
-                if (parts[0] !== 'README.md') problems.push(`${f.filename}: files directly in ${ROOT} other than README.md are not allowed; put each KDP in its own folder`);
+                if (!['README.md', 'AGENTS.md'].includes(parts[0])) problems.push(`${f.filename}: files directly in ${ROOT} other than README.md and AGENTS.md are not allowed; put each KDP in its own folder`);
                 continue;
               }
               const [folder] = parts;
