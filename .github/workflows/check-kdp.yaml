@@ -7,6 +7,8 @@
 #   the number of the kyverno/kyverno issue that proposed it.
 # - The README.md starts with YAML front matter: kdp, issue, authors, status,
 #   title, created, updated, and optional supersedes, superseded_by, and prs.
+# - A change to status: accepted needs the final-comment-period label on the
+#   pull request for at least 7 days.
 # - A new KDP folder is accepted only when its issue is open and carries the kdp-required
 #   label, which maintainers apply after agreeing that the idea needs a KDP.
 #   Changes to existing KDPs only need valid front matter.
@@ -30,6 +32,9 @@ on:
       - edited
       - reopened
       - synchronize
+      # Re-check when the final-comment-period label is added or removed.
+      - labeled
+      - unlabeled
 
 permissions: {}
 
@@ -54,6 +59,9 @@ jobs:
             const ROOT = 'docs/dev/kdp/';
             const TEMPLATE = '0000-template';
             const LABEL = 'kdp-required';
+            const FCP_LABEL = 'final-comment-period';
+            const FCP_DAYS = 7;
+            const ACCEPTED = ['accepted', 'implementing', 'implemented'];
             const FOLDER = /^([1-9][0-9]*)-[a-z0-9]+(-[a-z0-9]+)*$/;
             const STATUSES = ['draft', 'proposed', 'accepted', 'implementing', 'implemented',
               'rejected', 'withdrawn', 'superseded'];
@@ -147,6 +155,35 @@ jobs:
               return problems;
             }
 
+            async function readBase(path) {
+              try {
+                const { data } = await github.rest.repos.getContent({ owner, repo, path, ref: pr.base.sha });
+                return Buffer.from(data.content, data.encoding || 'base64').toString('utf8');
+              } catch (e) {
+                if (e.status === 404) return null;
+                throw e;
+              }
+            }
+
+            // When the final-comment-period label was last added to this pull request, or null.
+            let fcpStart;
+            async function fcpStartedAt() {
+              if (fcpStart !== undefined) return fcpStart;
+              const labels = (pr.labels || []).map(l => (typeof l === 'string' ? l : l.name));
+              fcpStart = null;
+              if (!labels.includes(FCP_LABEL)) return fcpStart;
+              const events = await github.paginate(github.rest.issues.listEvents, {
+                owner, repo, issue_number: pr.number, per_page: 100,
+              });
+              for (const ev of events) {
+                if (ev.event === 'labeled' && ev.label?.name === FCP_LABEL) {
+                  const at = Date.parse(ev.created_at);
+                  if (fcpStart === null || at > fcpStart) fcpStart = at;
+                }
+              }
+              return fcpStart;
+            }
+
             async function readFile(path) {
               try {
                 const { data } = await github.rest.repos.getContent({
@@ -209,6 +246,25 @@ jobs:
                 continue;
               }
               for (const p of validate(folder, number, fm)) problems.push(`${path}: ${p}`);
+              // accepted, implementing, and implemented all need an accepted KDP.
+              if (ACCEPTED.includes(fm.data.status)) {
+                const before = isNew ? null : await readBase(path);
+                const was = before === null ? null : parseFrontMatter(before).data?.status;
+                if (!ACCEPTED.includes(was)) {
+                  const started = await fcpStartedAt();
+                  if (started === null) {
+                    problems.push(`${path}: status changes to ${fm.data.status}, but this pull request doesn't have the ${FCP_LABEL} label; a core maintainer adds it to start the ${FCP_DAYS}-day final comment period`);
+                  } else {
+                    const left = started + FCP_DAYS * 24 * 60 * 60 * 1000 - Date.now();
+                    if (left > 0) {
+                      const end = new Date(started + FCP_DAYS * 24 * 60 * 60 * 1000).toISOString().slice(0, 16).replace('T', ' ');
+                      problems.push(`${path}: the final comment period ends at ${end} UTC; re-run this check after that`);
+                    } else {
+                      core.info(`${path}: accepted after a final comment period of at least ${FCP_DAYS} days.`);
+                    }
+                  }
+                }
+              }
               if (!isNew) {
                 core.info(`${path}: existing KDP, front matter checked.`);
                 continue;
