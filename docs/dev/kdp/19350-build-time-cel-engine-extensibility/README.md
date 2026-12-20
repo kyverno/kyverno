@@ -204,22 +204,46 @@ type Library interface {
     Name() string                    // "karta"
     Version() *version.Version
     Applies(PolicyType, PayloadType) bool
-    Traits() Traits
-    EnvOptions(Dependencies) ([]cel.EnvOption, error)
+    Types(Dependencies) ([]cel.EnvOption, error)     // types and constants only
+    Functions(Dependencies) ([]Function, error)
+}
+
+type Function struct {
+    Name      string
+    Overloads []Overload
+}
+
+type Overload struct {
+    ID      string
+    Args    []*cel.Type
+    Result  *cel.Type
+    Traits  Traits
+    Handler func(context.Context, ...ref.Val) ref.Val
 }
 
 type Traits struct {
     ReadOnly      bool // never writes to the cluster or external systems
     ExternalCalls bool // counts against the request budget
     NotRepeatable bool // excluded from trace re-runs
-    Cost          checker.CostEstimator
+    Cost          checker.FunctionEstimator
 }
 ```
 
-`Traits` declares behavior that Kyverno's compiler enforces today through
-hardcoded checks. For example, a library that makes external calls is charged
-against the request budget, and a library that must not run twice is skipped
-when a trace re-runs an expression.
+A library declares every function overload with its own `Traits`, and the
+host, not the library, builds the `cel.Function` options. The host wraps each
+handler, so the guards that Kyverno's compiler applies today through hardcoded
+checks apply to every overload of every library:
+
+- An overload with `ExternalCalls` is charged against the request budget.
+- An overload with `NotRepeatable` is skipped when a trace re-runs an
+  expression.
+- Every handler receives a context that carries the request deadline.
+- `Cost` feeds the static cost estimate for that overload.
+
+`Types` returns only type and constant declarations. After the host builds an
+environment, it compares the declared functions with the functions in the
+environment, and fails the build if a library added a function it didn't
+declare through `Functions`.
 
 A library asks for dependencies by key, and the host supplies them:
 
@@ -259,6 +283,41 @@ Each controller evaluates only the policies whose `engine` matches its own
 engine class. Policies without `engine` belong to stock Kyverno, so existing
 policies keep working.
 
+#### Library versions
+
+A policy requests a library by major version (`v1`) or by major and minor
+version (`v1.2`). A registered library satisfies the request when its major
+version is the same and its minor version is the same or higher. A registry
+holds at most one version of each major version of a library, and
+registration fails if a distribution registers two. A policy that requests a
+version the registry can't satisfy reports `LibraryNotFound`.
+
+#### Engine ownership
+
+A distribution registers its engine class with a cluster-scoped `EngineClass`
+resource, which works like `IngressClass`. The default engine class is
+implicit and has no `EngineClass`. Ownership is enforced at three points:
+
+- Policy admission: every distribution, including stock Kyverno, registers a
+  policy validation webhook. The webhook rejects a policy whose `engine` names
+  an engine class without an `EngineClass` resource, so a typo fails at
+  creation instead of leaving a policy unenforced. The webhook compiles only
+  the policies of its own engine class, which a match condition on
+  `spec.evaluation.engine` selects. The existing match condition on
+  `spec.evaluation.mode` gets the same treatment.
+- Immutability: `engine` is immutable after creation. To move a policy to
+  another engine class, you delete and recreate it, which requires permission
+  to delete the policy.
+- Policy controllers: each controller loads and compiles only the policies of
+  its own engine class. It builds its resource webhook configurations only
+  from those policies, so stock Kyverno never compiles or applies a policy
+  that names another engine class.
+
+If an `EngineClass` is deleted while policies still name it, every controller
+sets `Ready=False` with reason `EngineClassNotFound` on those policies. This is
+the only status a controller writes for a policy outside its engine class.
+The update is idempotent, so controllers don't conflict.
+
 A controller reports a clear status instead of a raw compile error when it
 can't compile a policy:
 
@@ -291,7 +350,8 @@ separate review.
 
 ### Phase A: registry and environment builder
 
-1. Add the `Library` interface, `Traits`, and `Dependencies` to the SDK.
+1. Add the `Library` interface, `Function`, `Overload`, `Traits`, and
+   `Dependencies` to the SDK.
 2. Wrap each built-in library in the interface. The existing libraries already
    expose `LibraryName`, `CompileOptions`, and `ProgramOptions`, so each
    wrapper is small. The `readOnly` option recently added to the `resource`
@@ -320,9 +380,13 @@ and CEL cost estimates for existing test policies don't change.
    `pkg/cel/policies/vpol` into the SDK, together with the matching, autogen,
    and exception packages they use. Kyverno imports them back.
 2. Add `spec.evaluation.engine` and `spec.evaluation.libraries` to the policy
-   APIs (see [CRD changes](#crd-changes-optional)), with the status reasons
-   described above.
-3. Export the CLI root command with options, so a distribution builds its own
+   APIs, and add the `EngineClass` resource (see
+   [CRD changes](#crd-changes-optional)), with the status reasons described
+   above.
+3. Add the engine class to the policy webhook match conditions and to the
+   policy controllers, and validate `engine` against `EngineClass` resources,
+   as described in [Engine ownership](#engine-ownership).
+4. Export the CLI root command with options, so a distribution builds its own
    CLI, and remove the global context assignments from the CLI.
 
 At the end of phase B, a distribution can add libraries to `ValidatingPolicy`
@@ -384,14 +448,25 @@ and test those policies with its own CLI.
   authors. The compiler uses them to apply the same guards it applies to
   built-in libraries, and the conformance kit tests them, but it can't prove
   them for arbitrary code.
-- Engine class: a policy with an `engine` value that no controller serves is
-  not enforced. Creating a policy already requires permission to create it,
-  and that permission is the same as permission to leave a policy out, so the
-  field adds no new way to avoid enforcement. Controllers report policies for
-  unknown engine classes so that a typo doesn't go unnoticed.
-- Admission failure behavior: each distribution registers its own webhook
-  configurations with its own failure policy. A distribution that is down
-  affects only the policies of its engine class.
+- Engine class: the policy validation webhook rejects an `engine` value that
+  has no `EngineClass`, and `engine` is immutable, so a principal can't
+  disable an existing policy by moving it to an unserved engine class. Only
+  cluster administrators should have permission to create and delete
+  `EngineClass` resources. Deleting an `EngineClass` marks its policies
+  `EngineClassNotFound` (see [Engine ownership](#engine-ownership)).
+- Admission failure behavior: the API server calls every webhook whose
+  configuration matches a request. Separate webhook configurations don't
+  isolate outages by engine class. A distribution's resource webhooks match
+  only the resources that its own policies select. If the distribution is
+  unavailable, a webhook with `failurePolicy: Fail` rejects every request it
+  matches, including requests that policies of other engine classes also
+  govern. A webhook with `failurePolicy: Ignore` lets those requests through
+  without the distribution's policies, which is fail-open. Operators choose
+  the failure policy for each distribution with this tradeoff in mind, as
+  they do for any admission controller.
+- Undeclared functions: the environment builder fails if a library adds a
+  function that it didn't declare with traits, so a library can't bypass the
+  request budget or trace guards.
 
 ## Drawbacks
 
@@ -479,6 +554,21 @@ spec:
         version: v1
 ```
 
-Add the `LibraryNotFound` and `PayloadTypeNotFound` reasons to the `Ready`
-condition. A controller doesn't update the status of a policy that belongs to
-another engine class.
+Make `engine` immutable with a CEL validation rule (`self == oldSelf`).
+
+Add the `LibraryNotFound`, `PayloadTypeNotFound`, and `EngineClassNotFound`
+reasons to the `Ready` condition. A controller doesn't update the status of a
+policy that belongs to another engine class, except to set
+`EngineClassNotFound`.
+
+Add a cluster-scoped `EngineClass` resource:
+
+```yaml
+apiVersion: policies.kyverno.io/v1
+kind: EngineClass
+metadata:
+  name: karta
+spec:
+  # The controller that serves this engine class.
+  controller: example.com/karta-kyverno
+```
