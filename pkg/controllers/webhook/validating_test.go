@@ -1208,6 +1208,7 @@ func TestBuildWebhookRules_GeneratingPolicyKeepsKubernetesMatchConditions(t *tes
 		config.GeneratingPolicyWebhookName,
 		"/gpol",
 		0,
+		DefaultWebhookTimeout,
 		nil,
 		[]engineapi.GenericPolicy{engineapi.NewGeneratingPolicy(gpol)},
 		NewExpressionCache(),
