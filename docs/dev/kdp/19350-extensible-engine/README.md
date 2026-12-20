@@ -398,10 +398,13 @@ const (
 )
 ```
 
-- `Declarations` declares `object` and related variables for the policy's
-  scope. The environment builder installs them before library options, and
-  any function they register needs a traits table entry, the same as a
-  library's functions.
+- `Declarations` declares `object`, related variables, and their types for
+  the policy's scope. It must not register functions. A payload type that
+  needs helper functions ships them in a companion `Library`, which has a
+  traits table. The environment builder installs payload declarations before
+  library options, and its traits table check fails on any function that no
+  library declares, so a function registered by a payload type fails
+  closed.
 - `Decode` turns the raw payload into the value bound to `object`. It must be
   pure: no I/O and no writes. The host calls it with the request deadline,
   and rejects a payload larger than the host's request size limit before
