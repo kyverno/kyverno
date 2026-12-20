@@ -9,11 +9,11 @@ process.env.WRITE_DELAY_MS = '0';
 
 const APPROVERS = '# core maintainers\n@alice\nBob  # lead\n\nrenovate[bot]\n';
 const review = (login, state, { type = 'User', oid = null } = {}) => ({ state, oid, author: { login, __typename: type } });
-const pr = (number, files, { reviews = [], current = null, moreFiles = false, moreReviews = false, sha = `sha${number}`, renamed = [] } = {}) => ({
+const pr = (number, files, { reviews = [], current = null, moreFiles = false, moreReviews = false, sha = `sha${number}`, renamed = [], currentOid = null } = {}) => ({
   number, headRefOid: sha,
   files: { pageInfo: { hasNextPage: moreFiles }, nodes: [...files.map(path => ({ path, changeType: 'MODIFIED' })), ...renamed.map(path => ({ path, changeType: 'RENAMED' }))] },
   reviews: { pageInfo: { hasPreviousPage: moreReviews }, nodes: reviews.map(r => ({ state: r.state, author: r.author, commit: { oid: r.oid ?? sha } })) },
-  commits: { nodes: [{ commit: { status: current ? { context: current } : null } }] },
+  commits: { nodes: [{ commit: { oid: currentOid ?? sha, status: current ? { context: current } : null } }] },
 });
 
 /**
@@ -165,4 +165,9 @@ test('more than 100 reviews are read through the REST API', async () => {
     restReviews: { 1: [{ state: 'APPROVED', commit_id: 'sha1', user: { login: 'alice', type: 'User' } }] },
   });
   assert.equal(statuses[0].state, 'success');
+});
+
+test('a status read from the previous head commit is ignored', async () => {
+  const { statuses } = await run({ prs: [pr(1, ['README.md'], { current: { state: 'SUCCESS', description: 'No KDP changes' }, currentOid: 'oldsha' })] });
+  assert.deepEqual(statuses, [{ sha: 'sha1', state: 'success', description: 'No KDP changes' }]);
 });

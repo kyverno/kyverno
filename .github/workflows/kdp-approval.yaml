@@ -93,11 +93,14 @@ jobs:
               number headRefOid
               files(first: 100) { pageInfo { hasNextPage } nodes { path changeType } }
               reviews(last: 100) { pageInfo { hasPreviousPage } nodes { state commit { oid } author { login __typename } } }
-              commits(last: 1) { nodes { commit { status { context(name: "${STATUS_CONTEXT}") { state description } } } } }
+              commits(last: 1) { nodes { commit { oid status { context(name: "${STATUS_CONTEXT}") { state description } } } } }
             `;
 
             function toPr(node) {
-              const status = node.commits.nodes[0]?.commit.status?.context || null;
+              // Right after a push, commits(last: 1) can still return the previous head; its
+              // status says nothing about the new commit.
+              const last = node.commits.nodes[0]?.commit;
+              const status = last && last.oid === node.headRefOid ? last.status?.context || null : null;
               return {
                 number: node.number,
                 sha: node.headRefOid,
