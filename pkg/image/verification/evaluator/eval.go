@@ -39,16 +39,20 @@ func Evaluate(ctx context.Context, ivpols []*CompiledImageValidatingPolicy, requ
 func EvaluateWithTrace(ctx context.Context, ivpols []*CompiledImageValidatingPolicy, request interface{}, admissionAttr admission.Attributes, namespace runtime.Object, lister corev1listers.SecretLister, tracing bool) (map[string]*EvaluationResult, error) {
 	// leave remote and name options blank, each compiled policy will provide
 	// its own credentials or the default global ones.
-	ictx, err := imagedataloader.NewImageContext(lister, nil, nil)
-	if err != nil {
-		return nil, err
+	newImageContext := func() (imagedataloader.ImageContext, error) {
+		return imagedataloader.NewImageContext(lister, nil, nil)
 	}
-	return evaluateWith(ctx, ictx, ivpols, request, admissionAttr, namespace, lister, tracing)
+	return evaluateWith(ctx, newImageContext, ivpols, request, admissionAttr, namespace, lister, tracing)
 }
 
-// evaluateWith is EvaluateWithTrace with the image context passed in, so tests can supply one
-// that never reaches a registry.
-func evaluateWith(ctx context.Context, ictx imagedataloader.ImageContext, ivpols []*CompiledImageValidatingPolicy, request interface{}, admissionAttr admission.Attributes, namespace runtime.Object, lister corev1listers.SecretLister, tracing bool) (map[string]*EvaluationResult, error) {
+// evaluateWith is EvaluateWithTrace with the image contexts made by newImageContext, so tests
+// can supply one that never reaches a registry.
+//
+// Each policy gets its own image context, as in the admission engine. A verification records the
+// payload it verified on the image's ImageData, where extractPayload reads it, so a shared
+// context would let a policy read a payload that only another policy, with other attestors,
+// verified. The verification results that required reads are shared on purpose.
+func evaluateWith(ctx context.Context, newImageContext func() (imagedataloader.ImageContext, error), ivpols []*CompiledImageValidatingPolicy, request interface{}, admissionAttr admission.Attributes, namespace runtime.Object, lister corev1listers.SecretLister, tracing bool) (map[string]*EvaluationResult, error) {
 	// A shared CEL cost budget for every policy this call evaluates (requestbudget.Ensure
 	// is a no-op if the webhook handler already set one on ctx).
 	ctx, _ = requestbudget.Ensure(ctx)
@@ -93,6 +97,10 @@ func evaluateWith(ctx context.Context, ictx imagedataloader.ImageContext, ivpols
 			return nil, fmt.Errorf("failed to compile policy %v", errList)
 		}
 
+		ictx, err := newImageContext()
+		if err != nil {
+			return nil, err
+		}
 		result, err := p.Evaluate(ctx, ictx, nil, verifications, admissionAttr, request, namespace, isAdmissionRequest, requestMapFn, nil)
 		if err != nil {
 			if !tracing {
@@ -119,9 +127,12 @@ func evaluateWith(ctx context.Context, ictx imagedataloader.ImageContext, ivpols
 			if result.Trace != nil {
 				// the validations passed, then required turned the result into a failure; no
 				// single expression decided that, so the verdict carries only the message
+				// the error names images and platform digests, so it is redacted with the
+				// verification calls
 				result.Trace.Verdict = trace.VerdictTrace{
-					Status:  trace.VerdictFail,
-					Message: "every validation passed, but validationConfigurations.required failed: " + err.Error(),
+					Status:      trace.VerdictFail,
+					Message:     "every validation passed, but validationConfigurations.required failed: " + err.Error(),
+					Diagnostics: err.Error(),
 				}
 			}
 		}

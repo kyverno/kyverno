@@ -9,8 +9,16 @@ Rules:
      link set in the PR sidebar. GitHub's own parse (closingIssuesReferences) is the source of truth.
   2. If any linked issue in this repository carries the `triage` label or a `triage:*` label, the PR is closed.
 
-Exempt: bot authors, cherry-pick PRs into release-* branches whose source PR is merged, and PRs opened before this
-check first landed on the default branch (no retroactive enforcement).
+Exempt: bot authors, backports into release-* branches whose source PR is merged into the default branch, and PRs
+opened before this check first landed on the default branch (no retroactive enforcement).
+
+A backport names its source PR in one of two ways:
+  - A same-repository `cherry-pick-<pr>-*` head branch, as the cherry-pick bot creates.
+  - A `#<pr>` reference in a title that also says `cherry-pick` or `backport`, as manual backports from forks use,
+    for example `fix: thing (Cherry-pick #1234)`. GitHub doesn't parse closing keywords on PRs into non-default branches, so these
+    PRs can't satisfy rule 1, and linking the original issue from the sidebar can trip rule 2 on an issue that was
+    already resolved on the default branch.
+A title reference only exempts the PR from this check. Merging into a release branch still requires maintainer review.
 """
 
 import argparse
@@ -22,6 +30,10 @@ import time
 
 MARKER = "<!-- pr-linked-issue-check -->"
 CHERRY_PICK_HEAD = re.compile(r"^cherry-pick-(\d+)-")
+TITLE_PR_REF = re.compile(r"(?<![\w/])#(\d+)\b")
+# A bare `#<number>` may name an issue, so title references count only next to an explicit backport marker.
+BACKPORT_MARKER = re.compile(r"\b(cherry[- ]?pick(ed|s)?|back[- ]?port(ed|s)?)\b", re.IGNORECASE)
+MAX_BACKPORT_SOURCES = 10
 WORKFLOW_PATH = ".github/workflows/pr-linked-issue.yaml"
 
 PR_QUERY = """
@@ -29,6 +41,7 @@ query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       number
+      title
       state
       createdAt
       baseRefName
@@ -77,6 +90,27 @@ def cherry_pick_source(pr, repo):
     return int(match.group(1)) if match else None
 
 
+def backport_sources(pr, repo):
+    """Return candidate source PR numbers for a PR into a release-* branch, in order and without duplicates.
+
+    Callers must confirm that a candidate is merged into the default branch before treating the PR as a backport.
+    """
+    if not pr["baseRefName"].startswith("release-"):
+        return []
+    sources = []
+    branch_source = cherry_pick_source(pr, repo)
+    if branch_source is not None:
+        sources.append(branch_source)
+    title = pr.get("title") or ""
+    if not BACKPORT_MARKER.search(title):
+        return sources
+    for match in TITLE_PR_REF.finditer(title):
+        number = int(match.group(1))
+        if number != pr["number"] and number not in sources:
+            sources.append(number)
+    return sources[:MAX_BACKPORT_SOURCES]
+
+
 def evaluate(pr, repo, source_merged=False, enforce_after=None):
     """Decide the outcome for a PR. Pure function: no I/O.
 
@@ -88,7 +122,8 @@ def evaluate(pr, repo, source_merged=False, enforce_after=None):
     author = pr.get("author") or {}
     if author.get("__typename") == "Bot" or (author.get("login") or "").endswith("[bot]"):
         return EXEMPT, []
-    if cherry_pick_source(pr, repo) is not None and source_merged:
+    # source_merged means a source from backport_sources() is merged into the default branch.
+    if pr["baseRefName"].startswith("release-") and source_merged:
         return EXEMPT, []
 
     issues = pr["closingIssuesReferences"]["nodes"]
@@ -123,7 +158,9 @@ def message(outcome, issues):
             "(https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/"
             "linking-a-pull-request-to-an-issue).\n\n"
             "If no issue exists yet, open one first. This check runs again when you edit the PR description or push "
-            "a commit. Linking from the sidebar doesn't rerun it, so edit the description or push afterward."
+            "a commit. Linking from the sidebar doesn't rerun it, so edit the description or push afterward.\n\n"
+            "If this PR backports a merged PR into a `release-*` branch, reference the source PR in the title "
+            "together with `Cherry-pick` or `backport` instead, for example `fix: thing (Cherry-pick #1234)`."
         )
     if outcome == NOT_OPEN:
         links = "\n".join(f"- {i['url']}" for i in issues)
@@ -175,11 +212,13 @@ def fetch_pr(repo, number):
     return pr
 
 
-def is_merged(repo, number):
+def is_merged_into(repo, number, base):
+    """Report whether PR `number` is merged into branch `base`. An unknown number counts as not merged."""
     try:
-        return json.loads(gh("api", f"repos/{repo}/pulls/{number}")).get("merged") is True
+        data = json.loads(gh("api", f"repos/{repo}/pulls/{number}"))
     except subprocess.CalledProcessError:
         return False
+    return data.get("merged") is True and (data.get("base") or {}).get("ref") == base
 
 
 def enforcement_start(repo):
@@ -226,6 +265,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True, help="owner/name")
     parser.add_argument("--pr", required=True, type=int)
+    parser.add_argument("--default-branch", default="main", help="branch that backport sources must be merged into")
     parser.add_argument("--retries", type=int, default=3, help="re-reads when no linked issue is found yet")
     parser.add_argument("--retry-delay", type=float, default=5.0)
     args = parser.parse_args(argv)
@@ -236,8 +276,9 @@ def main(argv=None):
         return 0
 
     enforce_after = enforcement_start(args.repo)
-    source = cherry_pick_source(pr, args.repo)
-    source_merged = source is not None and is_merged(args.repo, source)
+    source_merged = any(
+        is_merged_into(args.repo, source, args.default_branch) for source in backport_sources(pr, args.repo)
+    )
 
     outcome, issues = evaluate(pr, args.repo, source_merged, enforce_after)
     # GitHub parses the PR description asynchronously, so a just-edited body can briefly show no linked issue.

@@ -1,0 +1,35 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: secret-scope
+spec:
+  concurrent: false
+  steps:
+  - name: create namespace
+    try:
+    - create:
+        file: namespace.yaml
+  - name: create policy
+    use:
+      template: ../../../_step-templates/create-policy.yaml
+      with:
+        bindings:
+        - name: file
+          value: policy.yaml
+  - name: wait-namespaced-validating-policy-ready
+    use:
+      template: ../../../_step-templates/namespaced-validating-policy-ready.yaml
+      with:
+        bindings:
+        - name: name
+          value: foreign-pull-secret
+        - name: namespace
+          value: vpol-secret-scope
+  - name: reject a pull secret in another namespace
+    try:
+    - create:
+        file: configmap.yaml
+        expect:
+        - check:
+            (contains($error, 'instead of policy namespace')): true
