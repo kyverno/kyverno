@@ -8,8 +8,8 @@ Every KDP starts as a GitHub issue. Maintainers decide from the issue whether
 the idea needs a KDP. You write a KDP only after the issue has the
 `kdp-required` label.
 
-The [kyverno/KDP](https://github.com/kyverno/KDP) repository holds proposals
-written before this process. Those proposals are historical
+The archived [kyverno/KDP](https://github.com/kyverno/KDP) repository holds
+proposals written before this process. Those proposals are historical
 records; don't open new proposals or revisions there.
 
 ## When to write a KDP

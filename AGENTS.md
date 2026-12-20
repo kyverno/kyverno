@@ -203,7 +203,7 @@ don't restate rules here.
 Kyverno Design Proposals (KDPs) live in `docs/dev/kdp/<issue>-<short-name>/README.md`.
 Every KDP starts as a KDP issue. Write a KDP only after maintainers add the `kdp-required` label to that issue; the
 `KDP check` workflow fails a new KDP whose issue lacks the label. Start from `docs/dev/kdp/0000-template/` and follow `docs/dev/kdp/README.md`. The `kyverno/KDP` repository is
-historical and no longer takes proposals. A KDP merges after a 7-day final comment period and one approval from
+archived. A KDP merges after a 7-day final comment period and one approval from
 `@kyverno/kyverno-core-maintainers`; AI reviews are advisory and don't count as approvals.
 
 Proposals guide design review and implementation. They are historical design

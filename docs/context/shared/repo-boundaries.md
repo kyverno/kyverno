@@ -8,7 +8,7 @@ Kyverno Design Proposals live in this repository under
 | Repo | What it holds | Why it's separate |
 |---|---|---|
 | [`kyverno/api`](https://github.com/kyverno/api) | The `policies.kyverno.io` CEL-policy CRD Go types (ValidatingPolicy, MutatingPolicy, GeneratingPolicy, DeletingPolicy, ImageValidatingPolicy, PolicyException) | Deliberate: lets external Go projects import Kyverno's API types without pulling in the full controller codebase and its dependency tree. No backfilled ADR exists yet for this decision. |
-| [`kyverno/KDP`](https://github.com/kyverno/KDP) | Historical Kyverno Design Proposals | Kept as a historical record and no longer accepts proposals. New KDPs go in `docs/dev/kdp/` in this repo. |
+| [`kyverno/KDP`](https://github.com/kyverno/KDP) | Historical Kyverno Design Proposals | Archived as a historical record. New KDPs go in `docs/dev/kdp/` in this repo. |
 | [`kyverno/website`](https://github.com/kyverno/website) | User-facing documentation (kyverno.io) | User docs have their own build/publish pipeline and audience; `README.md`/`CONTRIBUTING.md` already point PRs with doc impact there. |
 | [`kyverno/community`](https://github.com/kyverno/community) | Governance, Code of Conduct, Security policy, Maintainers/Contributors lists, `AI_USAGE_POLICY.md` | Org-wide policy shared across all `kyverno/*` repos, not specific to this codebase. `GOVERNANCE.md`, `SECURITY.md`, `MAINTAINERS.md`, `CONTRIBUTORS.md`, `CODE_OF_CONDUCT.md` in this repo are intentionally thin redirects here. |
 | [`kyverno/chainsaw`](https://github.com/kyverno/chainsaw) | The declarative e2e test tool | `test/conformance/chainsaw/` depends on it as a tool, but chainsaw itself is a general-purpose Kubernetes testing project with its own users beyond Kyverno. |
