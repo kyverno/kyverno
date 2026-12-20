@@ -298,9 +298,10 @@ const (
 
 `Effects` and `Repeat` are separate because a function can read without side
 effects and still not be repeatable. The built-in libraries map to the
-current behavior: `resource.Get` and `resource.List`, image metadata,
-`random`, and `time.now` are `NotRepeatable`, as they are in today's
-not-repeatable list.
+current behavior: every function in today's not-repeatable list
+(`http.Get`, `http.Post`, `resource.Get`, `resource.List`, `resource.Post`,
+`image.GetMetadata`, the image verification functions, `random`, and
+`time.now`) is `NotRepeatable`.
 
 A library still returns `cel.EnvOption` values, so the built-in libraries,
 which use native types, closures, and registration order, wrap without
