@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,8 +62,9 @@ func (er EngineResponse) GetPatches() []jsonpatch.JsonPatchOperation {
 }
 
 type MutatingPolicyResponse struct {
-	Policy policiesv1beta1.MutatingPolicyLike
-	Rules  []engineapi.RuleResponse
+	Policy          policiesv1beta1.MutatingPolicyLike
+	Rules           []engineapi.RuleResponse
+	PatchedResource *unstructured.Unstructured
 	// Trace explains how this policy reached its result. It is nil unless the policy was
 	// compiled with tracing on, so callers must nil-check it. Mirrors vpol's
 	// ValidatingPolicyResponse.Trace (pkg/cel/engine/response.go).
@@ -100,6 +102,12 @@ func (e *engineImpl) Evaluate(ctx context.Context, attr admission.Attributes, re
 		Resource: object,
 	}
 
+	// Use the target's namespace: the trigger request can be in a different one.
+	var namespace *corev1.Namespace
+	if ns := attr.GetNamespace(); ns != "" && e.nsResolver != nil {
+		namespace = e.nsResolver(ns)
+	}
+
 	// The request here is loop-invariant (attr is rebuilt per policy below,
 	// but the underlying admission request is not), so the `request` CEL
 	// activation value is built at most once for the whole loop instead of
@@ -116,26 +124,27 @@ func (e *engineImpl) Evaluate(ctx context.Context, attr admission.Attributes, re
 	})
 
 	for _, mpol := range mpols {
-		if predicate != nil && predicate(mpol.Policy) {
-			r, patched := e.handlePolicy(ctx, mpol, attr, request, nil, requestMapFn, true)
-			response.Policies = append(response.Policies, r)
-			if patched != nil {
-				response.PatchedResource = patched
-				// Update attr to use the patched resource for the next policy evaluation
-				attr = admission.NewAttributesRecord(
-					patched,
-					attr.GetOldObject(),
-					attr.GetKind(),
-					attr.GetNamespace(),
-					attr.GetName(),
-					attr.GetResource(),
-					attr.GetSubresource(),
-					attr.GetOperation(),
-					nil,
-					attr.IsDryRun(),
-					attr.GetUserInfo(),
-				)
-			}
+		if predicate != nil && !predicate(mpol.Policy) {
+			continue
+		}
+		r, patched := e.handlePolicy(ctx, mpol, attr, request, namespace, requestMapFn, true, nil)
+		response.Policies = append(response.Policies, r)
+		if patched != nil {
+			response.PatchedResource = patched
+			// Update attr to use the patched resource for the next policy evaluation
+			attr = admission.NewAttributesRecord(
+				patched,
+				attr.GetOldObject(),
+				attr.GetKind(),
+				attr.GetNamespace(),
+				attr.GetName(),
+				attr.GetResource(),
+				attr.GetSubresource(),
+				attr.GetOperation(),
+				nil,
+				attr.IsDryRun(),
+				attr.GetUserInfo(),
+			)
 		}
 	}
 	annotateTraces(response.Policies, response.Resource)
@@ -148,6 +157,33 @@ func (e *engineImpl) Handle(ctx context.Context, request engine.EngineRequest, p
 	ctx, _ = requestbudget.Ensure(ctx)
 	var response EngineResponse
 	mpols := e.provider.Fetch(ctx, false)
+	if request.JsonPayload != nil {
+		response.Resource = request.JsonPayload
+		response.PatchedResource = request.JsonPayload.DeepCopy()
+		for _, mpol := range mpols {
+			if predicate != nil && !predicate(mpol.Policy) {
+				continue
+			}
+			result, patched := e.handlePolicy(ctx, mpol, nil, request.Request, nil, nil, false, response.PatchedResource)
+			if patched != nil {
+				response.PatchedResource = patched
+			}
+			for _, rule := range result.Rules {
+				if rule.Status() == engineapi.RuleStatusError {
+					response.PatchedResource = nil
+					response.Policies = append(response.Policies, result)
+					annotateTraces(response.Policies, response.Resource)
+					return response, fmt.Errorf("JSON policy %s: %s", PolicyKey(mpol.Policy), rule.Message())
+				}
+			}
+			if patched != nil {
+				result.PatchedResource = response.PatchedResource.DeepCopy()
+			}
+			response.Policies = append(response.Policies, result)
+		}
+		annotateTraces(response.Policies, response.Resource)
+		return response, nil
+	}
 
 	object, oldObject, err := admissionutils.ExtractResources(nil, request.Request)
 	if err != nil {
@@ -182,10 +218,11 @@ func (e *engineImpl) Handle(ctx context.Context, request engine.EngineRequest, p
 	// is rebuilt per policy with the patched object), so the `request` CEL
 	// activation value - including its object/oldObject, which derive from
 	// this same original request via BuildNormalizedRequestMap's own
-	// ExtractResources call (not attr's per-policy patched object) - is
-	// built at most once for the whole loop, lazily: a request matching zero
-	// policies below never invokes the func, so it never pays the build
-	// cost. sync.OnceValues memoizes on first actual invocation.
+	// ExtractResources call - is built at most once until a policy patches the
+	// object, lazily: a request matching zero policies below never invokes the
+	// func, so it never pays the build cost. sync.OnceValues memoizes on first
+	// actual invocation. After a patch, withPatchedObject swaps in the patched
+	// request.object so it keeps matching object.
 	requestMapFn := sync.OnceValues(func() (map[string]any, error) {
 		return celcompiler.BuildNormalizedRequestMap(&request.Request)
 	})
@@ -194,10 +231,12 @@ func (e *engineImpl) Handle(ctx context.Context, request engine.EngineRequest, p
 		if predicate != nil && !predicate(mpol.Policy) {
 			continue
 		}
-		ruleResponse, patchedResource := e.handlePolicy(ctx, mpol, attr, request.Request, namespace, requestMapFn, false)
+		ruleResponse, patchedResource := e.handlePolicy(ctx, mpol, attr, request.Request, namespace, requestMapFn, false, nil)
 		response.Policies = append(response.Policies, ruleResponse)
 		if patchedResource != nil {
 			response.PatchedResource = patchedResource
+			// request.object has to follow object, or a later policy reads two different resources
+			requestMapFn = withPatchedObject(requestMapFn, patchedResource)
 			// Update attr to use the patched resource for the next policy evaluation
 			attr = admission.NewAttributesRecord(
 				patchedResource,
@@ -216,6 +255,21 @@ func (e *engineImpl) Handle(ctx context.Context, request engine.EngineRequest, p
 	}
 	annotateTraces(response.Policies, response.Resource)
 	return response, nil
+}
+
+// withPatchedObject returns a request map builder whose request.object is the patched
+// resource and whose other fields are base's. The map is copied, never edited, because base's
+// result is shared with every consumer; the patched resource is aliased, like the original.
+func withPatchedObject(base func() (map[string]any, error), patched *unstructured.Unstructured) func() (map[string]any, error) {
+	return sync.OnceValues(func() (map[string]any, error) {
+		requestMap, err := base()
+		if err != nil || requestMap == nil {
+			return requestMap, err
+		}
+		requestMap = maps.Clone(requestMap)
+		requestMap["object"] = patched.Object
+		return requestMap, nil
+	})
 }
 
 // annotateTraces fills in the policy and resource header of every trace. handlePolicy cannot do
@@ -240,7 +294,7 @@ func annotateTraces(policies []MutatingPolicyResponse, resource *unstructured.Un
 	}
 }
 
-func (e *engineImpl) handlePolicy(ctx context.Context, mpol Policy, attr admission.Attributes, request admissionv1.AdmissionRequest, namespace *corev1.Namespace, requestMapFn func() (map[string]any, error), target bool) (MutatingPolicyResponse, *unstructured.Unstructured) {
+func (e *engineImpl) handlePolicy(ctx context.Context, mpol Policy, attr admission.Attributes, request admissionv1.AdmissionRequest, namespace *corev1.Namespace, requestMapFn func() (map[string]any, error), target bool, jsonPayload *unstructured.Unstructured) (MutatingPolicyResponse, *unstructured.Unstructured) {
 	ruleResponse := MutatingPolicyResponse{
 		Policy: mpol.Policy,
 		Rules:  []engineapi.RuleResponse{},
@@ -255,7 +309,7 @@ func (e *engineImpl) handlePolicy(ctx context.Context, mpol Policy, attr admissi
 	// is itself the trigger, so its matchConditions must still be evaluated - not skipped in
 	// favor of the near-always-empty targetMatchConditions.
 	hasExplicitTarget := len(targetConstraints.ResourceRules) > 0 || targetConstraints.Expression != ""
-	if e.matcher != nil {
+	if e.matcher != nil && jsonPayload == nil {
 		constraints := mpol.Policy.GetMatchConstraints()
 		if target && hasExplicitTarget {
 			constraints = targetConstraints.MatchResources
@@ -278,23 +332,26 @@ func (e *engineImpl) handlePolicy(ctx context.Context, mpol Policy, attr admissi
 			return ruleResponse, nil
 		}
 	} else if tracing {
-		// unlike vpol, mpol has no JSON-payload mode: a nil matcher means a mutate-existing engine
-		// (the CLI's and the background controller's), whose caller already picked this resource
 		reason := "evaluated without a matcher (mutate-existing), so matchConstraints were not checked here"
-		if target && hasExplicitTarget {
+		if jsonPayload != nil {
+			reason = "evaluated against a JSON payload, so no matchConstraints apply"
+		} else if target && hasExplicitTarget {
 			reason = "mutate-existing target, selected by the policy's targetMatchConstraints before evaluation"
 		}
 		scope = trace.ScopeTrace{Applied: true, Reason: reason}
 	}
 	if mpol.ExtractionMode {
-		// Mutating a custom workload CRD correctly requires writing the
-		// patch back into the parent object at the extracted template's
-		// path, not the top level - not implemented yet. Skip rather than
-		// apply the policy's Pod-shaped ApplyConfiguration to the literal
-		// admitted object, which would produce a meaningless or broken
-		// patch. ValidatingPolicy/ImageValidatingPolicy extraction-mode
-		// targets are unaffected - this only concerns mutation.
-		const msg = "extraction mode: mutation for custom workload CRDs is not yet supported"
+		// A target is in extraction mode when autogen cannot place the
+		// policy's mutations at the workload's pod template: a custom workload
+		// CRD, or a built-in controller whose expressions the pod template
+		// rewrite cannot convert (an unconvertible mutation, or object read
+		// through an alias). Writing the patch back into the parent object at
+		// the extracted template's path is not implemented yet. Skip rather
+		// than apply the policy's Pod-shaped mutation to the literal admitted
+		// object, which would produce a meaningless or broken patch.
+		// ValidatingPolicy/ImageValidatingPolicy extraction-mode targets are
+		// unaffected - this only concerns mutation.
+		const msg = "extraction mode: the policy's mutations cannot be applied at this workload's pod template, so the workload is not mutated"
 		ruleResponse.Rules = append(ruleResponse.Rules, engineapi.RuleSkip("", engineapi.Mutation, msg, nil).WithStats(engineapi.NewExecutionStats(startTime, time.Now())))
 		if tracing {
 			ruleResponse.Trace = &trace.Decision{Scope: scope, Verdict: trace.VerdictTrace{Status: trace.VerdictSkip, Message: msg}}
@@ -302,7 +359,9 @@ func (e *engineImpl) handlePolicy(ctx context.Context, mpol Policy, attr admissi
 		return ruleResponse, nil
 	}
 	var result *compiler.EvaluationResult
-	if target && hasExplicitTarget {
+	if jsonPayload != nil {
+		result = mpol.CompiledPolicy.EvaluateJSON(ctx, jsonPayload)
+	} else if target && hasExplicitTarget {
 		result = mpol.CompiledPolicy.EvaluateTarget(ctx, attr, namespace, request, e.typeConverter, requestMapFn, e.contextProvider)
 	} else {
 		result = mpol.CompiledPolicy.Evaluate(ctx, attr, namespace, request, e.typeConverter, requestMapFn, e.contextProvider)

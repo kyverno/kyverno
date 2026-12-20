@@ -11,7 +11,7 @@ import (
 	"github.com/google/cel-go/common/types"
 	"github.com/google/cel-go/common/types/ref"
 	"github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
-	kyvernov1 "github.com/kyverno/kyverno/api/kyverno/v1"
+	"github.com/kyverno/kyverno/api/kyverno"
 	kyvernov2 "github.com/kyverno/kyverno/api/kyverno/v2"
 	"github.com/kyverno/kyverno/ext/wildcard"
 	"github.com/kyverno/kyverno/pkg/admissionpolicy"
@@ -19,6 +19,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/breaker"
 	"github.com/kyverno/kyverno/pkg/cel/compiler"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
+	celpolicies "github.com/kyverno/kyverno/pkg/cel/policies"
 	mpolengine "github.com/kyverno/kyverno/pkg/cel/policies/mpol/engine"
 	"github.com/kyverno/kyverno/pkg/cel/requestbudget"
 	"github.com/kyverno/kyverno/pkg/client/clientset/versioned"
@@ -118,6 +119,12 @@ func (p *processor) Process(ur *kyvernov2.UpdateRequest) error {
 	mpol, err := p.GetPolicy(ur)
 	if mpol == nil {
 		return err
+	}
+	// the policy can move to another controller, such as Kyverno Authz, after the request was created;
+	// complete the request so it isn't retried against a policy the engine no longer compiles
+	if !celpolicies.IsKyvernoOwned(mpol.GetSpec()) {
+		logger.V(2).Info("skipping update request for a mutating policy owned by another controller", "ur", ur.GetName(), "policy", ur.Spec.GetPolicyKey())
+		return updateURStatus(p.statusControl, *ur, nil, nil)
 	}
 	// The request for a new policy can arrive before the engine has compiled that policy; return an
 	// error so it is retried with backoff, since evaluating now would match nothing and complete it
@@ -533,7 +540,7 @@ func collectGVK(client dclient.Interface, mapper meta.RESTMapper, m admissionreg
 	return result, multierr.Combine(errs...)
 }
 
-func updateURStatus(statusControl common.StatusControlInterface, ur kyvernov2.UpdateRequest, err error, genResources []kyvernov1.ResourceSpec) error {
+func updateURStatus(statusControl common.StatusControlInterface, ur kyvernov2.UpdateRequest, err error, genResources []kyverno.ResourceSpec) error {
 	if err != nil {
 		if _, err := statusControl.Failed(ur.GetName(), err.Error(), genResources); err != nil {
 			return err
@@ -638,7 +645,7 @@ func (p *processor) getTargetsFromExpression(ctx context.Context, ur *kyvernov2.
 	if !pol.CompiledPolicy.MatchesConditions(ctx, attr, ar, nil, nil, p.context) {
 		return nil, nil
 	}
-	unstructuredResources, err := pol.CompiledPolicy.EvaluateTargetExpression(ctx, attr, ar, nil)
+	unstructuredResources, err := pol.CompiledPolicy.EvaluateTargetExpression(ctx, attr, ar, nil, p.context)
 	if err != nil {
 		return nil, err
 	}
@@ -700,7 +707,8 @@ func (p *processor) getTargetsFromExpression(ctx context.Context, ur *kyvernov2.
 }
 
 func (p *processor) getResourcesFromExpression(ctx context.Context, expr, policyNs string, data map[string]interface{}) (map[string]interface{}, error) {
-	e, err := BuildMpolTargetEvalEnv(libs.GetLibsCtx(), policyNs)
+	libsCtx := libs.GetLibsCtx()
+	e, err := BuildMpolTargetEvalEnv(libsCtx, policyNs)
 	if err != nil {
 		return nil, err
 	}
@@ -716,6 +724,7 @@ func (p *processor) getResourcesFromExpression(ctx context.Context, expr, policy
 	if err != nil {
 		return nil, err
 	}
+	libs.BindRequestContext(ctx, libsCtx, data)
 	out, _, err := prog.ContextEval(ctx, data)
 	if err != nil {
 		return nil, err

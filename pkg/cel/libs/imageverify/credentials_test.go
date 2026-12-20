@@ -16,6 +16,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/config"
+	"github.com/kyverno/kyverno/pkg/registryconfig"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -49,13 +50,16 @@ func TestFactoryCredentialsObserveSecretRotation(t *testing.T) {
 	}
 	update("first")
 	policy := &policiesv1beta1.ImageValidatingPolicy{Spec: policiesv1beta1.ImageValidatingPolicySpec{Credentials: &policiesv1beta1.Credentials{Secrets: []string{"registry"}, AllowInsecureRegistry: true}}}
-	ivFuncs := NewIvFuncs(logr.Discard(), policy, corev1listers.NewSecretLister(indexer), types.DefaultTypeAdapter, nil)
+	ivFuncs := mustNewIvFuncs(t, logr.Discard(), policy, corev1listers.NewSecretLister(indexer), types.DefaultTypeAdapter, nil)
 	ref, err := name.ParseReference(host+"/image:tag", ivFuncs.nameOpts...)
 	require.NoError(t, err)
 	check := func() error {
-		opts := append([]remote.Option{}, ivFuncs.authOpts...)
+		opts, _, err := registryconfig.RemoteOptions(context.Background(), ref.String(), ivFuncs.nameOpts, ivFuncs.transport, ivFuncs.keychains...)
+		if err != nil {
+			return err
+		}
 		opts = append(opts, remote.WithContext(context.Background()))
-		_, err := remote.Head(ref, opts...)
+		_, err = remote.Head(ref, opts...)
 		return err
 	}
 	require.NoError(t, check())

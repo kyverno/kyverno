@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime/debug"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/cel/libs"
 	"github.com/kyverno/kyverno/pkg/cel/libs/imageverify"
 	"github.com/kyverno/kyverno/pkg/cel/matching"
+	celpolicies "github.com/kyverno/kyverno/pkg/cel/policies"
 	"github.com/kyverno/kyverno/pkg/cel/requestbudget"
 	"github.com/kyverno/kyverno/pkg/cel/trace"
 	"github.com/kyverno/kyverno/pkg/config"
@@ -25,7 +27,6 @@ import (
 	"github.com/kyverno/kyverno/pkg/logging"
 	admissionutils "github.com/kyverno/kyverno/pkg/utils/admission"
 	"github.com/kyverno/sdk/extensions/imagedataloader"
-	"golang.org/x/exp/maps"
 	"gomodules.xyz/jsonpatch/v2"
 	admissionv1 "k8s.io/api/admission/v1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
@@ -49,6 +50,10 @@ type Engine interface {
 }
 
 type NamespaceResolver = engine.NamespaceResolver
+
+// newActivationBuilder constructs the ActivationBuilder for an admission review.
+// Overridden in tests to verify memoized activation assembly behavior.
+var newActivationBuilder = celcompiler.NewActivationBuilder
 
 type engineImpl struct {
 	provider        Provider
@@ -234,6 +239,8 @@ func (e *engineImpl) HandleMutating(ctx context.Context, request EngineRequest, 
 	return response, patches, nil
 }
 
+// handleMutation applies image digest mutation for matching policies during admission review,
+// reusing the shared activation builder across evaluations when supported by the compiled policy.
 func (e *engineImpl) handleMutation(
 	ctx context.Context,
 	policies []Policy,
@@ -256,12 +263,15 @@ func (e *engineImpl) handleMutation(
 	requestMapFn := sync.OnceValues(func() (map[string]any, error) {
 		return celcompiler.BuildRawRequestMap(request)
 	})
+	activationBuilder := newActivationBuilder(attr, request, namespace, requestMapFn, celcompiler.BuildRawRequestMap)
 
 	var patches []jsonpatch.JsonPatchOperation
 	var responses []eval.ImageVerifyPolicyResponse
 	seen := map[string]bool{}
 	for _, ivpol := range policies {
-		if ivpol.ExtractionMode {
+		// apps and batch hold no pod templates other than the built-in controllers
+		pinTemplates := ivpol.PinTemplates && (request.Resource.Group == "apps" || request.Resource.Group == "batch")
+		if ivpol.ExtractionMode && !pinTemplates {
 			// Digest-pinning mutation for extraction-mode targets would need
 			// to write the patch back into the parent object at the
 			// extracted template's path, not the top level - not
@@ -296,11 +306,18 @@ func (e *engineImpl) handleMutation(
 				Policy:     ivpol.Policy,
 				Actions:    ivpol.Actions,
 				Exceptions: ivpol.Exceptions,
-				Result:     *engineapi.RuleError("mutateDigest", engineapi.ImageVerify, "failed to update digest", fmt.Errorf("compiled policy is missing"), nil),
+				Result:     *engineapi.RuleError("mutateDigest", engineapi.ImageVerify, "failed to update digest", ivpol.compilationError(), nil),
 			})
 			continue
 		}
-		polPatches, err := compiled.MutateDigest(ctx, ictx, imageverifycache.DisabledImageVerifyCache(), nil, attr, request, namespace, resource, requestMapFn, e.configuration, libctx)
+		var polPatches []jsonpatch.JsonPatchOperation
+		if pinTemplates {
+			polPatches, err = e.mutateExtractedIv(ctx, compiled, ictx, attr, request, namespace, resource, libctx)
+		} else if aware, ok := compiled.(eval.ActivationAwareCompiledPolicy); ok {
+			polPatches, err = aware.MutateDigestWithActivation(ctx, ictx, nil, nil, attr, request, namespace, resource, activationBuilder, requestMapFn, e.configuration, libctx)
+		} else {
+			polPatches, err = compiled.MutateDigest(ctx, ictx, nil, nil, attr, request, namespace, resource, requestMapFn, e.configuration, libctx)
+		}
 		if err != nil {
 			// Record the failure as a policy result and carry on with the remaining
 			// policies rather than returning an error, which would abandon their
@@ -329,6 +346,56 @@ func (e *engineImpl) handleMutation(
 		}
 	}
 	return patches, responses, nil
+}
+
+// mutateExtractedIv pins digests the way evaluateExtractedIv validates: the match conditions see
+// the Pod synthesized from each pod template and the exceptions see the workload. Patches are
+// moved back under the template's path.
+func (e *engineImpl) mutateExtractedIv(
+	ctx context.Context,
+	compiled eval.CompiledPolicy,
+	imgCtx imagedataloader.ImageContext,
+	attr admission.Attributes,
+	request *admissionv1.AdmissionRequest,
+	namespace runtime.Object,
+	resource unstructured.Unstructured,
+	libctx libs.Context,
+) ([]jsonpatch.JsonPatchOperation, error) {
+	oldObj, _ := attr.GetOldObject().(*unstructured.Unstructured)
+	oldByPath := map[string]extract.Extracted{}
+	if oldObj != nil {
+		for _, t := range extract.ExtractPodTemplates(oldObj.Object) {
+			oldByPath[t.Path] = t
+		}
+	}
+	workloadRequest := sync.OnceValues(func() (map[string]any, error) {
+		return celcompiler.BuildRawRequestMap(request)
+	})
+	var patches []jsonpatch.JsonPatchOperation
+	var errs []error
+	for _, tpl := range extract.ExtractPodTemplates(resource.Object) {
+		var oldTpl *extract.Extracted
+		if o, ok := oldByPath[tpl.Path]; ok {
+			oldTpl = &o
+		}
+		synthAttr := extract.SynthesizePodAttributes(&tpl, oldTpl, attr)
+		pod, ok := synthAttr.GetObject().(*unstructured.Unstructured)
+		if !ok {
+			continue
+		}
+		tplCtx := celcompiler.WithExceptionTarget(ctx, extract.ExceptionTarget(&tpl, oldTpl, &resource, oldObj, workloadRequest))
+		podPatches, err := compiled.MutateDigest(tplCtx, imgCtx, nil, nil, synthAttr, extract.SynthesizePodAdmissionRequest(request, synthAttr), namespace, *pod, nil, e.configuration, libctx)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		// built-in controllers have no list on the way to their template, so the path is dotted
+		prefix := "/" + strings.ReplaceAll(tpl.Path, ".", "/")
+		for _, p := range podPatches {
+			p.Path = prefix + p.Path
+			patches = append(patches, p)
+		}
+	}
+	return patches, errors.Join(errs...)
 }
 
 // evaluateExtractedIv mirrors vpol's evaluateExtracted: instead of evaluating
@@ -387,28 +454,35 @@ func (e *engineImpl) evaluateExtractedIv(
 		// evaluated
 		lastSkipped, lastExempt *eval.EvaluationResult
 	)
+	originalRequest, _ := request.(*admissionv1.AdmissionRequest)
+	// exceptions match the workload's own admission request, not the synthesized Pod's; built
+	// at most once, and only if an exception is evaluated
+	workloadRequest := sync.OnceValues(func() (map[string]any, error) {
+		return celcompiler.BuildRawRequestMap(originalRequest)
+	})
 	for _, tpl := range templates {
 		var otherTpl *extract.Extracted
 		if o, ok := otherByPath[tpl.Path]; ok {
 			otherTpl = &o
 		}
-		var synthAttr admission.Attributes
+		newTpl, oldTpl := &tpl, otherTpl
 		if usingOld {
 			// The template found belongs to oldObject; keep it there so the
 			// synthesized Pod mirrors a real DELETE (object nil, oldObject set).
-			synthAttr = extract.SynthesizePodAttributes(otherTpl, &tpl, attr)
-		} else {
-			synthAttr = extract.SynthesizePodAttributes(&tpl, otherTpl, attr)
+			newTpl, oldTpl = otherTpl, &tpl
 		}
-		originalRequest, _ := request.(*admissionv1.AdmissionRequest)
+		synthAttr := extract.SynthesizePodAttributes(newTpl, oldTpl, attr)
 		synthRequest := extract.SynthesizePodAdmissionRequest(originalRequest, synthAttr)
+		// The policy evaluates the synthesized Pod, but its exceptions keep
+		// matching the workload, as they do for the built-in pod controllers.
+		tplCtx := celcompiler.WithExceptionTarget(ctx, extract.ExceptionTarget(newTpl, oldTpl, newObj, oldObj, workloadRequest))
 		// nil requestMapFn: the synthesized request embeds a different
 		// object/oldObject than the outer hoisted map, so it must be rebuilt from
 		// scratch for each synthetic Pod (see prepareK8sData's nil-fallback). This
 		// is still exactly one build per template -- Evaluate calls prepareK8sData
 		// once per call -- not one per (matchConditions + exceptions) as it would
 		// be if match still assembled its own data.
-		result, err := compiled.Evaluate(ctx, imgCtx, cache, results, synthAttr, synthRequest, namespace, true, nil, libctx)
+		result, err := compiled.Evaluate(tplCtx, imgCtx, cache, results, synthAttr, synthRequest, namespace, true, nil, libctx)
 		if err != nil {
 			err = fmt.Errorf("pod template at %s: %w", tpl.Path, err)
 			// result is nil here unless tracing is on, in which case it carries what was traced
@@ -452,14 +526,19 @@ func (e *engineImpl) evaluateExtractedIv(
 		}
 		last = result
 	}
-	if last == nil {
-		if len(allExceptions) > 0 {
-			exempt := &eval.EvaluationResult{Exceptions: allExceptions, MatchedImages: allMatchedImages}
-			if lastExempt != nil {
-				exempt.Trace = lastExempt.Trace
-			}
-			return exempt, nil
+	// No template failed. An exempted template outranks a passing one: the
+	// workload is only admitted because of the exception, so it must still be
+	// reported, the same as when the exempted template is the only one.
+	// MatchedImages holds the images of the templates that passed, so required
+	// is still enforced for them.
+	if len(allExceptions) > 0 {
+		exempt := &eval.EvaluationResult{Exceptions: allExceptions, MatchedImages: allMatchedImages}
+		if lastExempt != nil {
+			exempt.Trace = lastExempt.Trace
 		}
+		return exempt, nil
+	}
+	if last == nil {
 		if lastSkipped != nil {
 			return lastSkipped, nil
 		}
@@ -503,7 +582,15 @@ func (e *engineImpl) handleValidation(
 	if err != nil {
 		return nil, err
 	}
-	return maps.Values(responses), nil
+	out := make([]eval.ImageVerifyPolicyResponse, 0, len(responses))
+	for _, pol := range policies {
+		key := policyKey(pol.Policy)
+		if resp, ok := responses[key]; ok {
+			delete(responses, key)
+			out = append(out, resp)
+		}
+	}
+	return out, nil
 }
 
 func (e *engineImpl) filterPolicies(
@@ -535,6 +622,7 @@ func (e *engineImpl) filterPolicies(
 		if traced {
 			scope = trace.ScopeTrace{Applied: matches && err == nil, Reason: matching.Explain(pol.Policy.GetSpec().MatchConstraints, attr, namespace, matches)}
 		}
+		key := policyKey(pol.Policy)
 		if err != nil {
 			response.Result = *engineapi.RuleError("match", engineapi.ImageVerify, "failed to execute matching", err, nil)
 			if traced {
@@ -543,7 +631,7 @@ func (e *engineImpl) filterPolicies(
 					Verdict: trace.VerdictTrace{Status: trace.VerdictError, Message: err.Error()},
 				}, pol, attr)
 			}
-			results[pol.Policy.GetName()] = response
+			results[key] = response
 			continue
 		}
 		if matches {
@@ -552,17 +640,17 @@ func (e *engineImpl) filterPolicies(
 			continue
 		}
 		if includeUnmatched {
-			results[pol.Policy.GetName()] = response
+			results[key] = response
 		} else if traced {
 			// a traced policy that did not apply is kept, with an empty Result, for its trace. Its
 			// autogen variants share its name and come after it, so keep the first: the policy as
 			// written, not a generated variant; an evaluated variant replaces it below.
-			if _, seen := results[pol.Policy.GetName()]; !seen {
+			if _, seen := results[key]; !seen {
 				response.Trace = withTraceHeader(&trace.Decision{
 					Scope:   scope,
 					Verdict: trace.VerdictTrace{Status: trace.VerdictSkip, Message: "the policy does not apply to this resource"},
 				}, pol, attr)
-				results[pol.Policy.GetName()] = response
+				results[key] = response
 			}
 		}
 	}
@@ -597,6 +685,8 @@ func withTraceHeader(d *trace.Decision, pol Policy, attr admission.Attributes) *
 	return d
 }
 
+// evaluatePolicies evaluates matching image validation policies concurrently against
+// the admission request, sharing memoized Kubernetes activation data across non-extraction policies.
 func (e *engineImpl) evaluatePolicies(
 	ctx context.Context,
 	policies []Policy,
@@ -613,6 +703,7 @@ func (e *engineImpl) evaluatePolicies(
 	requestMapFn := sync.OnceValues(func() (map[string]any, error) {
 		return celcompiler.BuildRawRequestMap(request)
 	})
+	activationBuilder := newActivationBuilder(attr, request, namespace, requestMapFn, celcompiler.BuildRawRequestMap)
 	// Shared by every policy evaluated below, so required sees cross-policy evidence.
 	verifications := imageverify.NewImageVerificationResults()
 
@@ -682,7 +773,7 @@ func (e *engineImpl) evaluatePolicies(
 			}()
 
 			if evaluation.compiled == nil {
-				evaluation.err = fmt.Errorf("compiled policy is missing")
+				evaluation.err = ivpol.compilationError()
 				return
 			}
 
@@ -690,6 +781,8 @@ func (e *engineImpl) evaluatePolicies(
 
 			if ivpol.ExtractionMode {
 				evaluation.result, evaluation.err = e.evaluateExtractedIv(ctx, evaluation.compiled, ictx, e.ivCache, verifications, attr, request, namespace, libctx)
+			} else if aware, ok := evaluation.compiled.(eval.ActivationAwareCompiledPolicy); ok {
+				evaluation.result, evaluation.err = aware.EvaluateWithActivation(ctx, ictx, e.ivCache, verifications, attr, request, namespace, true, activationBuilder, requestMapFn, libctx)
 			} else {
 				evaluation.result, evaluation.err = evaluation.compiled.Evaluate(ctx, ictx, e.ivCache, verifications, attr, request, namespace, true, requestMapFn, libctx)
 			}
@@ -717,6 +810,7 @@ func (e *engineImpl) evaluatePolicies(
 			response.Trace = withTraceHeader(d, ivpol, attr)
 		}
 
+		key := policyKey(ivpol.Policy)
 		if evaluation.err != nil {
 			response.Result = *engineapi.RuleError("evaluation", engineapi.ImageVerify, "failed to evaluate policy", evaluation.err, nil)
 			response.Result = response.Result.WithStats(engineapi.NewExecutionStats(startTime, time.Now()))
@@ -726,7 +820,7 @@ func (e *engineImpl) evaluatePolicies(
 			} else {
 				attach(&trace.Decision{Verdict: trace.VerdictTrace{Status: trace.VerdictError, Message: evaluation.err.Error()}})
 			}
-			responses[ivpol.Policy.GetName()] = response
+			storeResponse(responses, key, response)
 			continue
 		}
 		result := evaluation.result
@@ -737,23 +831,37 @@ func (e *engineImpl) evaluatePolicies(
 			// only returned with tracing on: a match condition excluded the resource. It has no
 			// Result, exactly like the nil case, and is kept only for its trace.
 			attach(result.Trace)
-			responses[ivpol.Policy.GetName()] = response
+			storeResponse(responses, key, response)
 			continue
 		}
 		if len(result.Exceptions) > 0 {
 			exceptions := make([]engineapi.GenericException, 0, len(result.Exceptions))
 			var keys []string
 			for i := range result.Exceptions {
-				key, err := cache.MetaNamespaceKeyFunc(result.Exceptions[i])
+				exKey, err := cache.MetaNamespaceKeyFunc(result.Exceptions[i])
 				if err != nil {
-					response.Result = *engineapi.RuleError("exception", engineapi.Validation, "failed to compute exception key", err, nil)
+					response.Result = *engineapi.RuleError("exception", engineapi.ImageVerify, "failed to compute exception key", err, nil)
 					continue
 				}
-				keys = append(keys, key)
+				keys = append(keys, exKey)
 				exceptions = append(exceptions, engineapi.NewCELPolicyException(result.Exceptions[i]))
 			}
 			if response.Result.Name() == "" {
-				response.Result = *engineapi.RuleSkip("exception", engineapi.Validation, "rule is skipped due to policy exception: "+strings.Join(keys, ", "), nil).WithExceptions(exceptions)
+				response.Result = *engineapi.RuleSkip("exception", engineapi.ImageVerify, "rule is skipped due to policy exception: "+strings.Join(keys, ", "), nil).WithExceptions(exceptions)
+				// extraction mode only: the images of the pod templates that were evaluated
+				// and passed, next to the exempted ones. The exception does not cover them,
+				// so required still applies to them.
+				if len(result.MatchedImages) > 0 {
+					pendingRequired = append(pendingRequired, pendingRequiredCheck{
+						key:              key,
+						name:             ivpol.Policy.GetName(),
+						compiled:         evaluation.compiled,
+						images:           result.MatchedImages,
+						auditAnnotations: result.AuditAnnotations,
+						startTime:        startTime,
+						partlyExempted:   true,
+					})
+				}
 			}
 			if result.Trace != nil {
 				// the verdict follows the rule reported above
@@ -769,7 +877,8 @@ func (e *engineImpl) evaluatePolicies(
 			} else if result.Result {
 				response.Result = *engineapi.RulePass(ruleName, engineapi.ImageVerify, "success", result.AuditAnnotations)
 				pendingRequired = append(pendingRequired, pendingRequiredCheck{
-					name:             ivpol.Policy.GetName(),
+					key:              key,
+					name:             ruleName,
 					compiled:         evaluation.compiled,
 					images:           result.MatchedImages,
 					auditAnnotations: result.AuditAnnotations,
@@ -781,7 +890,7 @@ func (e *engineImpl) evaluatePolicies(
 		}
 		attach(result.Trace)
 		response.Result = response.Result.WithStats(engineapi.NewExecutionStats(startTime, time.Now()))
-		responses[ivpol.Policy.GetName()] = response
+		storeResponse(responses, key, response)
 	}
 	enforceRequired(pendingRequired, responses, verifications)
 	return responses, nil
@@ -790,11 +899,15 @@ func (e *engineImpl) evaluatePolicies(
 // pendingRequiredCheck defers a passing policy's required check until every
 // policy in the request has contributed its verifications.
 type pendingRequiredCheck struct {
+	key              string
 	name             string
 	compiled         eval.CompiledPolicy
 	images           []string
 	auditAnnotations map[string]string
 	startTime        time.Time
+	// partlyExempted is set when an exception exempted some pod templates but not the ones
+	// these images come from, so the exception's skip must not shield them from required
+	partlyExempted bool
 }
 
 // enforceRequired turns a policy that passed its validations into a failure when
@@ -805,8 +918,8 @@ func enforceRequired(checks []pendingRequiredCheck, responses map[string]eval.Im
 		if err == nil {
 			continue
 		}
-		response, ok := responses[check.name]
-		if !ok {
+		response, ok := responses[check.key]
+		if !ok || isFailure(response) || (response.Result.Status() == engineapi.RuleStatusSkip && !check.partlyExempted) {
 			continue
 		}
 		result := *engineapi.RuleFail(check.name, engineapi.ImageVerify, err.Error(), check.auditAnnotations)
@@ -814,11 +927,53 @@ func enforceRequired(checks []pendingRequiredCheck, responses map[string]eval.Im
 		if response.Trace != nil {
 			// the validations passed, then required turned the result into a failure; no single
 			// expression decided that, so the verdict carries only the message
+			// the error names images and platform digests, so it is redacted with the verification
+			// calls
 			response.Trace.Verdict = trace.VerdictTrace{
-				Status:  trace.VerdictFail,
-				Message: "every validation passed, but validationConfigurations.required failed: " + err.Error(),
+				Status:      trace.VerdictFail,
+				Message:     "every validation passed, but validationConfigurations.required failed: " + err.Error(),
+				Diagnostics: err.Error(),
 			}
 		}
-		responses[check.name] = response
+		responses[check.key] = response
 	}
+}
+
+func policyKey(p policiesv1beta1.ImageValidatingPolicyLike) string {
+	return celpolicies.PolicyKey(p)
+}
+
+func isFailure(resp eval.ImageVerifyPolicyResponse) bool {
+	status := resp.Result.Status()
+	return status == engineapi.RuleStatusFail || status == engineapi.RuleStatusError
+}
+
+func storeResponse(responses map[string]eval.ImageVerifyPolicyResponse, key string, resp eval.ImageVerifyPolicyResponse) {
+	if existing, exists := responses[key]; !exists || shouldReplaceResponse(existing, resp) {
+		responses[key] = resp
+	}
+}
+
+func responseRank(resp eval.ImageVerifyPolicyResponse) int {
+	if resp.Result.Name() == "" {
+		return 0
+	}
+	switch resp.Result.Status() {
+	case engineapi.RuleStatusSkip:
+		return 1
+	case engineapi.RuleStatusPass:
+		return 2
+	case engineapi.RuleStatusFail, engineapi.RuleStatusError:
+		return 3
+	default:
+		return 0
+	}
+}
+
+// shouldReplaceResponse determines whether a subsequent evaluation response for the same
+// policy (e.g. overlapping autogen variants) should replace an existing response.
+// Rankings follow empty (0) < skip (1) < pass (2) < fail/error (3), ensuring failures
+// are never masked and pass takes precedence over skip.
+func shouldReplaceResponse(existing, candidate eval.ImageVerifyPolicyResponse) bool {
+	return responseRank(candidate) >= responseRank(existing)
 }

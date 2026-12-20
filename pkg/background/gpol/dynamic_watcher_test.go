@@ -10,13 +10,14 @@ import (
 	"time"
 
 	"github.com/kyverno/kyverno/api/kyverno"
-	v1 "github.com/kyverno/kyverno/api/kyverno/v1"
+
 	"github.com/kyverno/kyverno/pkg/background/common"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/kyverno/kyverno/pkg/logging"
 	reportutils "github.com/kyverno/kyverno/pkg/utils/report"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -65,6 +66,7 @@ type MockClient struct {
 	err      error
 	deleteFn func(ctx context.Context, apiVersion, kind, namespace, name string, dryRun bool, options metav1.DeleteOptions) error
 	createFn func(ctx context.Context, apiVersion, kind, namespace string, obj interface{}, dryRun bool) (*unstructured.Unstructured, error)
+	getFn    func(ctx context.Context, apiVersion, kind, namespace, name string) (*unstructured.Unstructured, error)
 	updateFn func(obj interface{})
 	applied  []string
 	applyFn  func(fieldManager string, obj interface{})
@@ -92,6 +94,9 @@ func (m *MockClient) RawAbsPath(ctx context.Context, path string, method string,
 	return nil, nil
 }
 func (m *MockClient) GetResource(ctx context.Context, apiVersion string, kind string, namespace, name string, subresources ...string) (*unstructured.Unstructured, error) {
+	if m.getFn != nil {
+		return m.getFn(ctx, apiVersion, kind, namespace, name)
+	}
 	return nil, nil
 }
 func (m *MockClient) PatchResource(ctx context.Context, apiVersion string, kind string, namespace, name string, path []byte) (*unstructured.Unstructured, error) {
@@ -429,7 +434,7 @@ func TestSyncWatchers_StaleRefCountRemovedWhenWatcherMissing(t *testing.T) {
 func TestSyncWatchers_GVRDropIsTriggerScoped(t *testing.T) {
 	cmGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}
 	secretGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}
-	triggerA := &v1.ResourceSpec{UID: "uid-trigger-a"}
+	triggerA := &kyverno.ResourceSpec{UID: "uid-trigger-a"}
 
 	cmA := makeUnstructured("1", "", "v1", "ConfigMap", "cm-a", "ns-a", "uid-cm-a", map[string]string{
 		common.GeneratePolicyLabel:     "p1",
@@ -486,7 +491,7 @@ func TestSyncWatchers_GVRDropIsTriggerScoped(t *testing.T) {
 	assert.ElementsMatch(t, []schema.GroupVersionResource{cmGVR, secretGVR}, wm.policyRefs["p1"])
 
 	// once trigger B's resources are gone too, dropping the GVR stops the watcher
-	wm.DeleteDownstreams("p1", &v1.ResourceSpec{UID: "uid-trigger-b"})
+	wm.DeleteDownstreams("p1", &kyverno.ResourceSpec{UID: "uid-trigger-b"})
 	err = wm.SyncWatchers("p1", triggerA, []*unstructured.Unstructured{secretA}, false)
 	require.NoError(t, err)
 	_, exists = wm.dynamicWatchers[cmGVR]
@@ -505,6 +510,7 @@ func TestWatchManager_GetDownstreams(t *testing.T) {
 			Name:      obj.GetName(),
 			Namespace: obj.GetNamespace(),
 			Labels:    obj.GetLabels(),
+			Hash:      "kept",
 			Data:      obj,
 		}
 	}
@@ -640,7 +646,7 @@ func TestDeleteDownstreams(t *testing.T) {
 		policyName     string
 		policyRefs     map[string][]schema.GroupVersionResource
 		dynamicW       map[schema.GroupVersionResource]*watcher
-		trigger        *v1.ResourceSpec
+		trigger        *kyverno.ResourceSpec
 		clientErr      error
 		wantDeleted    []string
 		wantCacheSizes map[schema.GroupVersionResource]int
@@ -677,7 +683,7 @@ func TestDeleteDownstreams(t *testing.T) {
 			name:       "trigger UID does not match",
 			policyName: "p1",
 			policyRefs: map[string][]schema.GroupVersionResource{"p1": {gvr1}},
-			trigger:    &v1.ResourceSpec{UID: triggerUID},
+			trigger:    &kyverno.ResourceSpec{UID: triggerUID},
 			dynamicW: map[schema.GroupVersionResource]*watcher{
 				gvr1: {metadataCache: map[types.UID]Resource{
 					"uid1": makeCached(makeUnstructured("", "apps", "v1", "Pod", "res1", "ns1", "uid1", map[string]string{
@@ -712,7 +718,7 @@ func TestDeleteDownstreams(t *testing.T) {
 			name:       "trigger UID matches deletes only those",
 			policyName: "p1",
 			policyRefs: map[string][]schema.GroupVersionResource{"p1": {gvr1}},
-			trigger:    &v1.ResourceSpec{UID: triggerUID},
+			trigger:    &kyverno.ResourceSpec{UID: triggerUID},
 			dynamicW: map[schema.GroupVersionResource]*watcher{
 				gvr1: {metadataCache: map[types.UID]Resource{
 					"uid1": makeCached(makeUnstructured("", "apps", "v1", "Pod", "res1", "ns1", "uid1", map[string]string{
@@ -750,6 +756,23 @@ func TestDeleteDownstreams(t *testing.T) {
 			},
 			wantDeleted:    []string{"Pod/ns1/res1"},
 			wantCacheSizes: map[schema.GroupVersionResource]int{gvr1: 1},
+		},
+		{
+			name:       "not found drops the cache entry",
+			policyName: "p1",
+			policyRefs: map[string][]schema.GroupVersionResource{"p1": {gvr1}},
+			clientErr:  apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, "res1"),
+			dynamicW: map[schema.GroupVersionResource]*watcher{
+				gvr1: {metadataCache: map[types.UID]Resource{
+					"uid1": makeCached(makeUnstructured("", "apps", "v1", "Pod", "res1", "ns1", "uid1", map[string]string{
+						common.GeneratePolicyLabel: "p1",
+					}), map[string]string{
+						common.GeneratePolicyLabel: "p1",
+					}),
+				}},
+			},
+			wantDeleted:    []string{"Pod/ns1/res1"},
+			wantCacheSizes: map[schema.GroupVersionResource]int{gvr1: 0},
 		},
 	}
 
@@ -859,7 +882,7 @@ func TestCleanupStaleDownstreams(t *testing.T) {
 				log:             logging.WithName("test"),
 			}
 
-			wm.CleanupStaleDownstreams("p1", &v1.ResourceSpec{UID: triggerUID}, tt.desired)
+			wm.CleanupStaleDownstreams("p1", &kyverno.ResourceSpec{UID: triggerUID}, tt.desired)
 
 			assert.ElementsMatch(t, tt.wantDeleted, client.deleted)
 			for gvr, wantSize := range tt.wantCacheSizes {
@@ -867,6 +890,57 @@ func TestCleanupStaleDownstreams(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCleanupStaleDownstreams_NotFoundDropsCache(t *testing.T) {
+	gvr1 := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}
+	labels := map[string]string{
+		common.GeneratePolicyLabel:     "p1",
+		common.GenerateTriggerUIDLabel: "trigger-123",
+	}
+	obj := makeUnstructured("", "", "v1", "ConfigMap", "cm-old", "ns1", "uid1", labels)
+	wm := &WatchManager{
+		log: logging.WithName("test"),
+		client: &MockClient{
+			err: apierrors.NewNotFound(schema.GroupResource{Resource: "configmaps"}, "cm-old"),
+		},
+		policyRefs: map[string][]schema.GroupVersionResource{"p1": {gvr1}},
+		dynamicWatchers: map[schema.GroupVersionResource]*watcher{
+			gvr1: {metadataCache: map[types.UID]Resource{
+				"uid1": {
+					Name:      obj.GetName(),
+					Namespace: obj.GetNamespace(),
+					Labels:    labels,
+					Data:      obj,
+				},
+			}},
+		},
+	}
+
+	wm.CleanupStaleDownstreams("p1", &kyverno.ResourceSpec{UID: "trigger-123"}, nil)
+
+	assert.Empty(t, wm.dynamicWatchers[gvr1].metadataCache)
+}
+
+func TestGetDownstreamsSkipsEmptyHash(t *testing.T) {
+	gvr1 := schema.GroupVersionResource{Group: "g", Version: "v1", Resource: "res1"}
+	labels := map[string]string{common.GeneratePolicyLabel: "p1"}
+	live := makeUnstructured("", "apps", "v1", "Pod", "live", "ns1", "uid1", labels)
+	retired := makeUnstructured("", "apps", "v1", "Pod", "retired", "ns1", "uid2", labels)
+	wm := &WatchManager{
+		log:        logging.WithName("test"),
+		policyRefs: map[string][]schema.GroupVersionResource{"p1": {gvr1}},
+		dynamicWatchers: map[schema.GroupVersionResource]*watcher{
+			gvr1: {metadataCache: map[types.UID]Resource{
+				"uid1": {Name: live.GetName(), Namespace: live.GetNamespace(), Labels: labels, Hash: "kept", Data: live},
+				"uid2": {Name: retired.GetName(), Namespace: retired.GetNamespace(), Labels: labels, Hash: "", Data: retired},
+			}},
+		},
+	}
+
+	got := wm.GetDownstreams("p1")
+	require.Len(t, got, 1)
+	assert.Equal(t, "live", got[0].GetName())
 }
 
 func TestRemoveWatchersForPolicy(t *testing.T) {
@@ -1112,6 +1186,11 @@ func TestHandleDelete_SourceDeleted(t *testing.T) {
 			deleteErr:     fmt.Errorf("permission denied"),
 			wantCacheSize: 1,
 		},
+		{
+			name:          "delete not found: downstream removed from cache",
+			deleteErr:     apierrors.NewNotFound(schema.GroupResource{Resource: "networkpolicies"}, "np-default"),
+			wantCacheSize: 0,
+		},
 	}
 
 	for _, tt := range tests {
@@ -1308,6 +1387,45 @@ func TestHandleDelete_DownstreamRecreatedAfterRepeatedDeletions(t *testing.T) {
 
 		wm.handleDelete(downstream, gvr)
 		assert.Contains(t, cache, types.UID("uid-1"), "cache entry must be kept when recreation fails")
+	})
+
+	t.Run("missing namespace drops the cache entry", func(t *testing.T) {
+		client := &MockClient{
+			createFn: func(_ context.Context, _, _, _ string, _ interface{}, _ bool) (*unstructured.Unstructured, error) {
+				return nil, fmt.Errorf("namespace is gone")
+			},
+			getFn: func(_ context.Context, _, kind, _, name string) (*unstructured.Unstructured, error) {
+				return nil, apierrors.NewNotFound(schema.GroupResource{Resource: "namespaces"}, name)
+			},
+		}
+		wm := newWatchManager(client, seedCache())
+		cache := wm.dynamicWatchers[gvr].metadataCache
+
+		wm.handleDelete(downstream, gvr)
+		assert.NotContains(t, cache, types.UID("uid-1"))
+	})
+
+	t.Run("cluster scoped create failure keeps the cache entry", func(t *testing.T) {
+		cluster := downstream.DeepCopy()
+		cluster.SetNamespace("")
+		client := &MockClient{
+			createFn: func(_ context.Context, _, _, _ string, _ interface{}, _ bool) (*unstructured.Unstructured, error) {
+				return nil, apierrors.NewNotFound(schema.GroupResource{Resource: "namespaces"}, "default")
+			},
+		}
+		cache := map[types.UID]Resource{
+			cluster.GetUID(): {
+				Name:      cluster.GetName(),
+				Namespace: "",
+				Labels:    cluster.GetLabels(),
+				Hash:      reportutils.CalculateResourceHash(*cluster),
+				Data:      cluster,
+			},
+		}
+		wm := newWatchManager(client, cache)
+
+		wm.handleDelete(cluster, gvr)
+		assert.Contains(t, wm.dynamicWatchers[gvr].metadataCache, cluster.GetUID())
 	})
 
 	t.Run("nil created object keeps the cache entry under the old UID", func(t *testing.T) {
@@ -2410,4 +2528,249 @@ func TestHandleUpdate_SourcePropagationErrorKeepsCache(t *testing.T) {
 
 	require.Len(t, mc.applied, 1)
 	assert.Equal(t, entry, wm.dynamicWatchers[gvr].metadataCache["ds-uid"])
+}
+
+func TestDownstreamOwnerReferences(t *testing.T) {
+	srcOwner := metav1.OwnerReference{APIVersion: "v1", Kind: "ConfigMap", Name: "owner", UID: "src-owner-uid"}
+	dsOwner := metav1.OwnerReference{APIVersion: "v1", Kind: "ConfigMap", Name: "ds-owner", UID: "ds-owner-uid"}
+	tests := []struct {
+		name         string
+		sourceNS     string
+		sourceRefs   []metav1.OwnerReference
+		downstreamNS string
+		dsRefs       []metav1.OwnerReference
+		want         []metav1.OwnerReference
+	}{
+		{name: "cross namespace drops the source's references", sourceNS: "source", sourceRefs: []metav1.OwnerReference{srcOwner}, downstreamNS: "target", want: nil},
+		{name: "cross namespace keeps the downstream's references", sourceNS: "source", sourceRefs: []metav1.OwnerReference{srcOwner}, downstreamNS: "target", dsRefs: []metav1.OwnerReference{dsOwner}, want: []metav1.OwnerReference{dsOwner}},
+		{name: "same namespace carries the source's references", sourceNS: "shared", sourceRefs: []metav1.OwnerReference{srcOwner}, downstreamNS: "shared", want: []metav1.OwnerReference{srcOwner}},
+		{name: "same namespace merges both", sourceNS: "shared", sourceRefs: []metav1.OwnerReference{srcOwner}, downstreamNS: "shared", dsRefs: []metav1.OwnerReference{dsOwner}, want: []metav1.OwnerReference{dsOwner, srcOwner}},
+		{name: "same namespace does not duplicate a shared owner", sourceNS: "shared", sourceRefs: []metav1.OwnerReference{srcOwner}, downstreamNS: "shared", dsRefs: []metav1.OwnerReference{srcOwner}, want: []metav1.OwnerReference{srcOwner}},
+		{name: "cluster-scoped source carries the source's references", sourceRefs: []metav1.OwnerReference{srcOwner}, want: []metav1.OwnerReference{srcOwner}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			src := makeUnstructured("", "", "v1", "Secret", "credentials", tt.sourceNS, "src-uid", nil)
+			src.SetOwnerReferences(tt.sourceRefs)
+			ds := makeUnstructured("", "", "v1", "Secret", "credentials", tt.downstreamNS, "ds-uid", nil)
+			ds.SetOwnerReferences(tt.dsRefs)
+			assert.Equal(t, tt.want, downstreamOwnerReferences(src, ds))
+		})
+	}
+}
+
+// TestHandleUpdate_SourcePropagation_OwnerReferences is the regression test for
+// https://github.com/kyverno/kyverno/issues/18671: propagating a changed source must not carry its
+// namespaced owner into another namespace, where the garbage collector would delete the downstream.
+// The cached copy is checked too, since a deleted downstream is recreated from it.
+func TestHandleUpdate_SourcePropagation_OwnerReferences(t *testing.T) {
+	gvr := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}
+	srcOwner := metav1.OwnerReference{APIVersion: "v1", Kind: "ConfigMap", Name: "owner", UID: "src-owner-uid"}
+	dsOwner := metav1.OwnerReference{APIVersion: "v1", Kind: "ConfigMap", Name: "ds-owner", UID: "ds-owner-uid"}
+	src := makeUnstructured("500", "", "v1", "Secret", "credentials", "source", "src-uid", nil)
+	src.SetOwnerReferences([]metav1.OwnerReference{srcOwner})
+	src.Object["data"] = map[string]interface{}{"foo": "YWZ0ZXIh"}
+	labels := map[string]string{common.GenerateSourceUIDLabel: "src-uid"}
+	// The same-namespace downstream is listed first, so a source shared between downstreams
+	// would carry its owner into the cross-namespace one.
+	sameNS := makeUnstructured("305", "", "v1", "Secret", "credentials-copy", "source", "same-uid", labels)
+	crossNS := makeUnstructured("306", "", "v1", "Secret", "credentials", "target", "cross-uid", labels)
+	crossNS.SetOwnerReferences([]metav1.OwnerReference{dsOwner})
+
+	captured := map[string]*unstructured.Unstructured{}
+	mc := &MockClient{
+		updateFn: func(obj interface{}) {
+			u := obj.(*unstructured.Unstructured)
+			captured[u.GetNamespace()] = u.DeepCopy()
+		},
+		listItems: []unstructured.Unstructured{*sameNS, *crossNS},
+	}
+	wm := &WatchManager{
+		log:    logging.WithName("test"),
+		client: mc,
+		dynamicWatchers: map[schema.GroupVersionResource]*watcher{
+			gvr: {metadataCache: map[types.UID]Resource{
+				"same-uid":  {Name: "credentials-copy", Namespace: "source", Labels: labels, Hash: "stale", Data: sameNS},
+				"cross-uid": {Name: "credentials", Namespace: "target", Labels: labels, Hash: "stale", Data: crossNS},
+			}},
+		},
+	}
+
+	wm.handleUpdate(src, gvr)
+
+	require.Len(t, captured, 2)
+	assert.Equal(t, []metav1.OwnerReference{srcOwner}, captured["source"].GetOwnerReferences(),
+		"a same-namespace downstream carries the source's owner")
+	assert.Equal(t, []metav1.OwnerReference{dsOwner}, captured["target"].GetOwnerReferences(),
+		"a cross-namespace downstream keeps only its own owner")
+	assert.Equal(t, map[string]interface{}{"foo": "YWZ0ZXIh"}, captured["target"].Object["data"],
+		"the source's content is still propagated")
+	// The cache holds the copy a deleted downstream is recreated from. Check both entries, since a
+	// copy shared between downstreams would leave the first entry with the last one's metadata.
+	cache := wm.dynamicWatchers[gvr].metadataCache
+	sameCached, crossCached := cache["same-uid"].Data, cache["cross-uid"].Data
+	require.NotNil(t, sameCached)
+	require.NotNil(t, crossCached)
+	assert.Equal(t, "credentials-copy", sameCached.GetName())
+	assert.Equal(t, "source", sameCached.GetNamespace())
+	assert.Equal(t, []metav1.OwnerReference{srcOwner}, sameCached.GetOwnerReferences(),
+		"the cached same-namespace copy carries the source's owner")
+	assert.Equal(t, "credentials", crossCached.GetName())
+	assert.Equal(t, "target", crossCached.GetNamespace())
+	assert.Equal(t, []metav1.OwnerReference{dsOwner}, crossCached.GetOwnerReferences(),
+		"the cached cross-namespace copy has no source owner")
+	assert.Equal(t, []metav1.OwnerReference{srcOwner}, src.GetOwnerReferences(), "the watched source is not modified")
+
+	// Mutating one cached copy must not reach the other copy or the source.
+	sameCached.SetOwnerReferences(nil)
+	sameCached.Object["data"].(map[string]interface{})["foo"] = "changed"
+	assert.Equal(t, []metav1.OwnerReference{dsOwner}, crossCached.GetOwnerReferences())
+	assert.Equal(t, map[string]interface{}{"foo": "YWZ0ZXIh"}, crossCached.Object["data"])
+	assert.Equal(t, []metav1.OwnerReference{srcOwner}, src.GetOwnerReferences())
+	assert.Equal(t, map[string]interface{}{"foo": "YWZ0ZXIh"}, src.Object["data"])
+}
+
+// clonedConfigMap returns a ConfigMap clone of repro-src/ca the way it looks in namespace ns
+// after Kyverno generated it. Each clone carries its own trigger label, so a clone restored
+// with another clone's metadata is told apart by its labels as well as its namespace.
+func clonedConfigMap(ns string, uid types.UID, value string) *unstructured.Unstructured {
+	labels := map[string]string{
+		kyverno.LabelAppManagedBy:      kyverno.ValueKyvernoApp,
+		common.GenerateSourceUIDLabel:  "src-uid",
+		common.GeneratePolicyLabel:     "repro-clone",
+		common.GenerateTriggerUIDLabel: ns + "-uid",
+	}
+	u := makeUnstructured("100", "", "v1", "ConfigMap", "ca", ns, uid, labels)
+	u.Object["data"] = map[string]interface{}{"ca.crt": value}
+	return u
+}
+
+var cloneNamespaces = []string{"a-target", "b-target", "c-target"}
+
+// propagatedClones sets up three synchronized clones of repro-src/ca, updates the source to v2
+// and returns the watch manager after the update was propagated. Every write the mock client
+// receives is recorded in writes, as a copy taken at the time of the call.
+func propagatedClones(t *testing.T, serverSideApply bool) (*WatchManager, schema.GroupVersionResource, *MockClient, *[]*unstructured.Unstructured) {
+	t.Helper()
+	gvr := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
+	cache := map[types.UID]Resource{}
+	var listed []unstructured.Unstructured
+	for _, ns := range cloneNamespaces {
+		ds := clonedConfigMap(ns, types.UID(ns+"-clone-uid"), "v1")
+		listed = append(listed, *ds)
+		cache[ds.GetUID()] = Resource{
+			Name:            ds.GetName(),
+			Namespace:       ds.GetNamespace(),
+			Labels:          ds.GetLabels(),
+			Hash:            reportutils.CalculateResourceHash(*ds),
+			Data:            ds.DeepCopy(),
+			ServerSideApply: serverSideApply,
+		}
+	}
+	writes := &[]*unstructured.Unstructured{}
+	record := func(obj interface{}) {
+		if u, ok := obj.(*unstructured.Unstructured); ok {
+			*writes = append(*writes, u.DeepCopy())
+		}
+	}
+	mc := &MockClient{
+		listItems: listed,
+		updateFn:  record,
+		applyFn:   func(_ string, obj interface{}) { record(obj) },
+		createFn: func(_ context.Context, _, _, _ string, obj interface{}, _ bool) (*unstructured.Unstructured, error) {
+			record(obj)
+			return nil, nil
+		},
+	}
+	wm := &WatchManager{
+		log:             logging.WithName("test"),
+		client:          mc,
+		dynamicWatchers: map[schema.GroupVersionResource]*watcher{gvr: {metadataCache: cache}},
+	}
+
+	src := makeUnstructured("500", "", "v1", "ConfigMap", "ca", "repro-src", "src-uid", nil)
+	src.Object["data"] = map[string]interface{}{"ca.crt": "v2"}
+	wm.handleUpdate(src, gvr)
+
+	// precondition: the update reached every clone
+	var written []string
+	for _, w := range *writes {
+		written = append(written, w.GetNamespace())
+		value, _, _ := unstructured.NestedString(w.Object, "data", "ca.crt")
+		require.Equal(t, "v2", value, "%s gets the updated source content", w.GetNamespace())
+	}
+	require.ElementsMatch(t, cloneNamespaces, written, "the source update is propagated to every clone")
+
+	*writes = nil
+	mc.applied, mc.created, mc.updated = nil, nil, nil
+	return wm, gvr, mc, writes
+}
+
+// TestHandleUpdate_SourcePropagation_EveryDownstreamSelfHeals is the regression test for
+// https://github.com/kyverno/kyverno/issues/18487. After a source update is propagated to several
+// downstreams, each downstream's cache entry holds its own desired state, so a deleted downstream
+// is recreated in its own namespace and a modified one is reverted in place.
+func TestHandleUpdate_SourcePropagation_EveryDownstreamSelfHeals(t *testing.T) {
+	for _, serverSideApply := range []bool{false, true} {
+		t.Run(fmt.Sprintf("serverSideApply=%t", serverSideApply), func(t *testing.T) {
+			t.Run("each cache entry holds its own downstream", func(t *testing.T) {
+				wm, gvr, _, _ := propagatedClones(t, serverSideApply)
+				cache := wm.dynamicWatchers[gvr].metadataCache
+				for _, ns := range cloneNamespaces {
+					expected := clonedConfigMap(ns, "", "v2")
+					entry := cache[types.UID(ns+"-clone-uid")]
+					require.NotNil(t, entry.Data)
+					assert.Equal(t, ns, entry.Data.GetNamespace(), "the cached desired state of %s is its own", ns)
+					assert.Equal(t, expected.GetLabels(), entry.Data.GetLabels(), "the cached desired state of %s keeps its own labels", ns)
+					value, _, _ := unstructured.NestedString(entry.Data.Object, "data", "ca.crt")
+					assert.Equal(t, "v2", value)
+				}
+			})
+
+			t.Run("deleted clone is recreated in its own namespace", func(t *testing.T) {
+				wm, gvr, mc, writes := propagatedClones(t, serverSideApply)
+
+				wm.handleDelete(clonedConfigMap("a-target", "a-target-clone-uid", "v2"), gvr)
+
+				require.Len(t, *writes, 1, "the deleted clone is recreated")
+				recreated := (*writes)[0]
+				assert.Equal(t, "a-target", recreated.GetNamespace())
+				assert.Equal(t, "ca", recreated.GetName())
+				assert.Equal(t, "a-target-uid", recreated.GetLabels()[common.GenerateTriggerUIDLabel])
+				value, _, _ := unstructured.NestedString(recreated.Object, "data", "ca.crt")
+				assert.Equal(t, "v2", value)
+				if serverSideApply {
+					assert.Equal(t, []string{"ConfigMap/a-target/ca"}, mc.applied)
+					assert.Empty(t, mc.created)
+				} else {
+					assert.Equal(t, []string{"ConfigMap/a-target"}, mc.created)
+					assert.Empty(t, mc.applied)
+				}
+			})
+
+			t.Run("modified clone is reverted in place", func(t *testing.T) {
+				wm, gvr, mc, writes := propagatedClones(t, serverSideApply)
+
+				tampered := clonedConfigMap("b-target", "b-target-clone-uid", "tampered")
+				tampered.SetResourceVersion("900")
+				wm.handleUpdate(tampered, gvr)
+
+				require.Len(t, *writes, 1, "the modified clone is reverted")
+				reverted := (*writes)[0]
+				assert.Equal(t, "b-target", reverted.GetNamespace())
+				assert.Equal(t, "ca", reverted.GetName())
+				assert.Equal(t, "b-target-uid", reverted.GetLabels()[common.GenerateTriggerUIDLabel])
+				value, _, _ := unstructured.NestedString(reverted.Object, "data", "ca.crt")
+				assert.Equal(t, "v2", value)
+				if serverSideApply {
+					assert.Equal(t, []string{"ConfigMap/b-target/ca"}, mc.applied)
+					assert.Empty(t, mc.updated)
+				} else {
+					assert.Equal(t, []string{"ConfigMap/b-target"}, mc.updated)
+					assert.Empty(t, mc.applied)
+					assert.Equal(t, "900", reverted.GetResourceVersion(), "the revert carries the live resourceVersion")
+				}
+			})
+		})
+	}
 }

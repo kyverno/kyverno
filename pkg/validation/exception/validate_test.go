@@ -2,13 +2,14 @@ package exception
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/logging"
-	admissionutils "github.com/kyverno/kyverno/pkg/utils/admission"
 	"gotest.tools/v3/assert"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func Test_Validate(t *testing.T) {
@@ -68,10 +69,90 @@ func Test_Validate(t *testing.T) {
 	}
 	for _, c := range tc {
 		t.Run(c.name, func(t *testing.T) {
-			polex, err := admissionutils.UnmarshalPolicyException(c.args.resource)
+			var meta metav1.PartialObjectMetadata
+			err := json.Unmarshal(c.args.resource, &meta)
 			assert.NilError(t, err)
-			warnings := ValidateNamespace(context.Background(), logging.GlobalLogger(), polex.GetNamespace(), c.args.opts)
+			warnings := ValidateNamespace(context.Background(), logging.GlobalLogger(), meta.GetNamespace(), c.args.opts)
 			assert.Assert(t, len(warnings) == c.want)
+		})
+	}
+}
+
+func Test_ValidateScopeReachNamespaces(t *testing.T) {
+	polex := func(ns, kind string, namespaces ...string) *policiesv1beta1.PolicyException {
+		return &policiesv1beta1.PolicyException{
+			ObjectMeta: metav1.ObjectMeta{Name: "polex", Namespace: ns},
+			Spec: policiesv1beta1.PolicyExceptionSpec{
+				PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "vpol-1", Kind: kind}},
+				Namespaces: namespaces,
+			},
+		}
+	}
+	const nvpol = "NamespacedValidatingPolicy"
+	all := ValidationOptions{Enabled: true, Namespace: "*"}
+	testCases := []struct {
+		name  string
+		polex *policiesv1beta1.PolicyException
+		opts  ValidationOptions
+		want  []string
+	}{{
+		name:  "no namespaces is admitted",
+		polex: polex("a", nvpol),
+		opts:  all,
+	}, {
+		name:  "own namespace is admitted",
+		polex: polex("a", nvpol, "a"),
+		opts:  all,
+	}, {
+		name:  "foreign entry is rejected",
+		polex: polex("a", nvpol, "b"),
+		opts:  all,
+		want: []string{
+			`spec.namespaces[0]: Invalid value: "b": exceptionNamespace is "*": a namespaced policy only accepts exceptions from its own namespace, so this entry must equal the exception namespace "a"`,
+		},
+	}, {
+		name:  "own plus foreign entry rejects only the foreign one",
+		polex: polex("a", nvpol, "a", "b", "c"),
+		opts:  all,
+		want: []string{
+			`spec.namespaces[1]: Invalid value: "b": exceptionNamespace is "*": a namespaced policy only accepts exceptions from its own namespace, so this entry must equal the exception namespace "a"`,
+			`spec.namespaces[2]: Invalid value: "c": exceptionNamespace is "*": a namespaced policy only accepts exceptions from its own namespace, so this entry must equal the exception namespace "a"`,
+		},
+	}, {
+		name:  "cluster-scoped ref is admitted",
+		polex: polex("a", "ValidatingPolicy", "b"),
+		opts:  all,
+	}, {
+		name: "mixed namespaced and cluster-scoped refs reject the foreign entry",
+		polex: func() *policiesv1beta1.PolicyException {
+			p := polex("a", nvpol, "a", "b")
+			p.Spec.PolicyRefs = append(p.Spec.PolicyRefs, policiesv1beta1.PolicyRef{Name: "vpol-2", Kind: "ValidatingPolicy"})
+			return p
+		}(),
+		opts: all,
+		want: []string{
+			`spec.namespaces[1]: Invalid value: "b": exceptionNamespace is "*": a namespaced policy only accepts exceptions from its own namespace, so this entry must equal the exception namespace "a"`,
+		},
+	}, {
+		name:  "concrete namespace is unchanged",
+		polex: polex("central", nvpol, "b"),
+		opts:  ValidationOptions{Enabled: true, Namespace: "central"},
+	}, {
+		name:  "unset namespace is unchanged",
+		polex: polex("a", nvpol, "b"),
+		opts:  ValidationOptions{Enabled: true},
+	}, {
+		name:  "disabled is unchanged",
+		polex: polex("a", nvpol, "b"),
+		opts:  ValidationOptions{Enabled: false, Namespace: "*"},
+	}}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []string
+			for _, e := range ValidateScopeReachNamespaces(tc.polex, tc.opts) {
+				got = append(got, e.Error())
+			}
+			assert.DeepEqual(t, tc.want, got)
 		})
 	}
 }
@@ -199,6 +280,59 @@ func Test_ValidateCompensatingControlExpressions(t *testing.T) {
 			}
 			assert.Equal(t, 1, len(errs))
 			assert.Equal(t, tc.wantField, errs[0].Field)
+		})
+	}
+}
+
+func Test_ValidateScopeReach(t *testing.T) {
+	namespacedRef := []policiesv1beta1.PolicyRef{{Name: "require-team-label", Kind: "NamespacedValidatingPolicy"}}
+	clusterRef := []policiesv1beta1.PolicyRef{{Name: "cluster-require-owner-label", Kind: "ValidatingPolicy"}}
+
+	testCases := []struct {
+		name string
+		opts ValidationOptions
+		refs []policiesv1beta1.PolicyRef
+		want int
+	}{
+		{
+			name: "disabled: no warning regardless of scope",
+			opts: ValidationOptions{Enabled: false, Namespace: "*"},
+			refs: namespacedRef,
+			want: 0,
+		},
+		{
+			name: "concrete scope: no warning, central namespace covers the exception",
+			opts: ValidationOptions{Enabled: true, Namespace: "kyverno"},
+			refs: namespacedRef,
+			want: 0,
+		},
+		{
+			name: "unset scope: no warning here, ValidateNamespace already covers it",
+			opts: ValidationOptions{Enabled: true, Namespace: ""},
+			refs: namespacedRef,
+			want: 0,
+		},
+		{
+			name: "all-namespaces scope targeting a namespaced policy: warns, no central namespace exists",
+			opts: ValidationOptions{Enabled: true, Namespace: "*"},
+			refs: namespacedRef,
+			want: 1,
+		},
+		{
+			name: "all-namespaces scope targeting a cluster-scoped policy: no warning, documented reach",
+			opts: ValidationOptions{Enabled: true, Namespace: "*"},
+			refs: clusterRef,
+			want: 0,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			polex := &policiesv1beta1.PolicyException{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-b"},
+				Spec:       policiesv1beta1.PolicyExceptionSpec{PolicyRefs: tc.refs},
+			}
+			warnings := ValidateScopeReach(polex, tc.opts)
+			assert.Equal(t, tc.want, len(warnings))
 		})
 	}
 }

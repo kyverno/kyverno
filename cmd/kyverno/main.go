@@ -20,6 +20,7 @@ import (
 	celengine "github.com/kyverno/kyverno/pkg/cel/engine"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
 	"github.com/kyverno/kyverno/pkg/cel/matching"
+	celpolicies "github.com/kyverno/kyverno/pkg/cel/policies"
 	ivpolengine "github.com/kyverno/kyverno/pkg/cel/policies/ivpol/engine"
 	mpolcompiler "github.com/kyverno/kyverno/pkg/cel/policies/mpol/compiler"
 	mpolengine "github.com/kyverno/kyverno/pkg/cel/policies/mpol/engine"
@@ -31,13 +32,11 @@ import (
 	"github.com/kyverno/kyverno/pkg/config"
 	"github.com/kyverno/kyverno/pkg/controllers/admissionpolicygenerator"
 	"github.com/kyverno/kyverno/pkg/controllers/certmanager"
-	genericloggingcontroller "github.com/kyverno/kyverno/pkg/controllers/generic/logging"
 	genericwebhookcontroller "github.com/kyverno/kyverno/pkg/controllers/generic/webhook"
 	globalcontextcontroller "github.com/kyverno/kyverno/pkg/controllers/globalcontext"
 	legacypolicymetricscontroller "github.com/kyverno/kyverno/pkg/controllers/metrics/legacypolicy"
-	policymetricscontroller "github.com/kyverno/kyverno/pkg/controllers/metrics/policy"
+	policyexceptionmetricscontroller "github.com/kyverno/kyverno/pkg/controllers/metrics/policyexception"
 	updaterequestmetricscontroller "github.com/kyverno/kyverno/pkg/controllers/metrics/updaterequest"
-	policycachecontroller "github.com/kyverno/kyverno/pkg/controllers/policycache"
 	policystatuscontroller "github.com/kyverno/kyverno/pkg/controllers/policystatus"
 	webhookcontroller "github.com/kyverno/kyverno/pkg/controllers/webhook"
 	"github.com/kyverno/kyverno/pkg/deprecations"
@@ -50,28 +49,25 @@ import (
 	"github.com/kyverno/kyverno/pkg/leaderelection"
 	"github.com/kyverno/kyverno/pkg/logging"
 	"github.com/kyverno/kyverno/pkg/metrics"
-	"github.com/kyverno/kyverno/pkg/policycache"
 	"github.com/kyverno/kyverno/pkg/tls"
 	"github.com/kyverno/kyverno/pkg/toggle"
+	admissionutils "github.com/kyverno/kyverno/pkg/utils/admission"
 	"github.com/kyverno/kyverno/pkg/utils/generator"
-	kubeutils "github.com/kyverno/kyverno/pkg/utils/kube"
 	runtimeutils "github.com/kyverno/kyverno/pkg/utils/runtime"
 	"github.com/kyverno/kyverno/pkg/validation/exception"
 	"github.com/kyverno/kyverno/pkg/webhooks"
 	webhookscelexception "github.com/kyverno/kyverno/pkg/webhooks/celexception"
-	webhooksexception "github.com/kyverno/kyverno/pkg/webhooks/exception"
 	webhooksglobalcontext "github.com/kyverno/kyverno/pkg/webhooks/globalcontext"
+	"github.com/kyverno/kyverno/pkg/webhooks/handlers"
 	webhookspolicy "github.com/kyverno/kyverno/pkg/webhooks/policy"
-	webhooksresource "github.com/kyverno/kyverno/pkg/webhooks/resource"
 	"github.com/kyverno/kyverno/pkg/webhooks/resource/gpol"
 	"github.com/kyverno/kyverno/pkg/webhooks/resource/ivpol"
 	"github.com/kyverno/kyverno/pkg/webhooks/resource/mpol"
 	"github.com/kyverno/kyverno/pkg/webhooks/resource/vpol"
 	webhookgenerate "github.com/kyverno/kyverno/pkg/webhooks/updaterequest"
+	admissionv1 "k8s.io/api/admission/v1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
-	apiserver "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
-	"k8s.io/apimachinery/pkg/labels"
 	kruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/discovery/cached/memory"
@@ -108,32 +104,6 @@ func showWarnings(ctx context.Context, logger logr.Logger) {
 	if toggle.FromContext(ctx).ForceFailurePolicyIgnore() {
 		logger.V(2).Info("'ForceFailurePolicyIgnore' is enabled, all policies with policy failures will be set to Ignore")
 	}
-}
-
-func sanityChecks(apiserverClient apiserver.Interface) error {
-	return kubeutils.CRDsInstalled(apiserverClient, "clusterpolicies.kyverno.io", "policies.kyverno.io")
-}
-
-func createNonLeaderControllers(
-	kyvernoInformer kyvernoinformer.SharedInformerFactory,
-	dynamicClient dclient.Interface,
-	policyCache policycache.Cache,
-) ([]internal.Controller, func(context.Context) error) {
-	policyCacheController := policycachecontroller.NewController(
-		dynamicClient,
-		policyCache,
-		kyvernoInformer.Kyverno().V1().ClusterPolicies(),
-		kyvernoInformer.Kyverno().V1().Policies(),
-	)
-	return []internal.Controller{
-			internal.NewController(policycachecontroller.ControllerName, policyCacheController, policycachecontroller.Workers),
-		},
-		func(ctx context.Context) error {
-			if err := policyCacheController.WarmUp(); err != nil {
-				return err
-			}
-			return nil
-		}
 }
 
 func createrLeaderControllers(
@@ -179,8 +149,6 @@ func createrLeaderControllers(
 		kyvernoClient,
 		kubeInformer.Admissionregistration().V1().MutatingWebhookConfigurations(),
 		kubeInformer.Admissionregistration().V1().ValidatingWebhookConfigurations(),
-		kyvernoInformer.Kyverno().V1().ClusterPolicies(),
-		kyvernoInformer.Kyverno().V1().Policies(),
 		kyvernoInformer.Policies().V1beta1().ValidatingPolicies(),
 		kyvernoInformer.Policies().V1beta1().NamespacedValidatingPolicies(),
 		kyvernoInformer.Policies().V1beta1().GeneratingPolicies(),
@@ -215,15 +183,7 @@ func createrLeaderControllers(
 		servicePort,
 		nil,
 		[]admissionregistrationv1.RuleWithOperations{{
-			Rule: admissionregistrationv1.Rule{
-				APIGroups: []string{"kyverno.io"},
-				// v2 is the storage version for policyexceptions.kyverno.io; v2alpha1 is kept
-				// here for backwards compatibility even though no v2alpha1 PolicyException type
-				// has ever existed. Without v2, a "kyverno.io/v2" PolicyException (the version
-				// most manifests actually use) never reaches this webhook at all.
-				APIVersions: []string{"v2", "v2alpha1", "v2beta1"},
-				Resources:   []string{"policyexceptions"},
-			},
+			Rule: deprecations.LegacyExceptionRule,
 			Operations: []admissionregistrationv1.OperationType{
 				admissionregistrationv1.Create,
 				admissionregistrationv1.Update,
@@ -233,6 +193,10 @@ func createrLeaderControllers(
 		genericwebhookcontroller.None,
 		configuration,
 		caSecretName,
+		// This is one of the two legacy denial configurations pinned by decision 1 of the
+		// #17708 design: no ConfigMap matchConditions, so a documented "skip this principal"
+		// value cannot exempt anyone from the 1.20 legacy-write denial.
+		genericwebhookcontroller.WithoutConfigMatchConditions(),
 	)
 	celExceptionWebhookController := genericwebhookcontroller.NewController(
 		celExceptionWebhookControllerName,
@@ -259,6 +223,8 @@ func createrLeaderControllers(
 		genericwebhookcontroller.None,
 		configuration,
 		caSecretName,
+		// exceptions owned by another controller, such as Kyverno Authz, must not be validated, or blocked, by Kyverno
+		genericwebhookcontroller.WithMatchConditions(celpolicies.ExceptionEvaluationModeMatchCondition()),
 	)
 	gctxWebhookController := genericwebhookcontroller.NewController(
 		gctxWebhookControllerName,
@@ -350,12 +316,10 @@ func createrLeaderControllers(
 			kubeClient,
 			kyvernoClient,
 			dynamicClient.Discovery(),
-			kyvernoInformer.Kyverno().V1().ClusterPolicies(),
 			kyvernoInformer.Policies().V1beta1().ValidatingPolicies(),
 			kyvernoInformer.Policies().V1beta1().NamespacedValidatingPolicies(),
 			kyvernoInformer.Policies().V1beta1().MutatingPolicies(),
 			kyvernoInformer.Policies().V1beta1().NamespacedMutatingPolicies(),
-			kyvernoInformer.Kyverno().V2().PolicyExceptions(),
 			kyvernoInformer.Policies().V1beta1().PolicyExceptions(),
 			vapInformer,
 			vapBindingInformer,
@@ -388,6 +352,7 @@ func main() {
 		webhookRegistrationTimeout      time.Duration
 		admissionReports                bool
 		dumpPayload                     bool
+		enableDecisionTraces            bool
 		servicePort                     int
 		webhookServerHost               string
 		webhookServerPort               int
@@ -396,8 +361,6 @@ func main() {
 		maxAPICallResponseLength        int64
 		apiCallTimeout                  time.Duration
 		renewBefore                     time.Duration
-		maxAuditWorkers                 int
-		maxAuditCapacity                int
 		maxAdmissionReports             int
 		maxGlobalContextEntries         int
 		controllerRuntimeMetricsAddress string
@@ -405,6 +368,7 @@ func main() {
 	)
 	flagset := flag.NewFlagSet("kyverno", flag.ExitOnError)
 	flagset.BoolVar(&dumpPayload, "dumpPayload", false, "Set this flag to activate/deactivate debug mode.")
+	flagset.BoolVar(&enableDecisionTraces, "enableDecisionTraces", false, "Set this flag to 'true' to log a decision trace for every ValidatingPolicy, MutatingPolicy and ImageValidatingPolicy admission decision: which expressions ran and what they resolved to. FAIL and ERROR decisions are logged at verbosity 2, PASS and SKIP decisions at verbosity 3, and policies that did not apply to the resource at verbosity 4. This is a debug mode: every expression is evaluated a second time to explain it, and the trace contains values read from the admitted resource (no values that may come from a Secret are logged).")
 	flagset.IntVar(&webhookTimeout, "webhookTimeout", webhookcontroller.DefaultWebhookTimeout, "Timeout for webhook configurations (number of seconds, integer).")
 	flagset.IntVar(&maxQueuedEvents, "maxQueuedEvents", 1000, "Maximum events to be queued.")
 	flagset.StringVar(&omitEvents, "omitEvents", "", "Set this flag to a comma sperated list of PolicyViolation, PolicyApplied, PolicyError, PolicySkipped to disable events, e.g. --omitEvents=PolicyApplied,PolicyViolation")
@@ -413,14 +377,15 @@ func main() {
 	flagset.BoolVar(&excludeBootstrapResources, "excludeBootstrapResources", false, "Set this flag to 'true' to exclude cluster bootstrap resources (Node, CertificateSigningRequest) from Fail resource webhooks, avoiding a webhook deadlock when the cluster restarts with no Kyverno pods running. Policies targeting these resources are not enforced while this is enabled.")
 	flagset.DurationVar(&webhookRegistrationTimeout, "webhookRegistrationTimeout", 120*time.Second, "Timeout for webhook registration, e.g., 30s, 1m, 5m.")
 	flagset.Func(toggle.ProtectManagedResourcesFlagName, toggle.ProtectManagedResourcesDescription, toggle.ProtectManagedResources.Parse)
+	flagset.Func(toggle.ProtectGenerationLabelsFlagName, toggle.ProtectGenerationLabelsDescription, toggle.ProtectGenerationLabels.Parse)
 	flagset.Func(toggle.ForceFailurePolicyIgnoreFlagName, toggle.ForceFailurePolicyIgnoreDescription, toggle.ForceFailurePolicyIgnore.Parse)
 	flagset.Func(toggle.GenerateValidatingAdmissionPolicyFlagName, toggle.GenerateValidatingAdmissionPolicyDescription, toggle.GenerateValidatingAdmissionPolicy.Parse)
 	flagset.Func(toggle.GenerateMutatingAdmissionPolicyFlagName, toggle.GenerateMutatingAdmissionPolicyDescription, toggle.GenerateMutatingAdmissionPolicy.Parse)
 	flagset.Func(toggle.DumpMutatePatchesFlagName, toggle.DumpMutatePatchesDescription, toggle.DumpMutatePatches.Parse)
 	flagset.Func(toggle.AllowHTTPInNamespacedPoliciesFlagName, toggle.AllowHTTPInNamespacedPoliciesDescription, toggle.AllowHTTPInNamespacedPolicies.Parse)
+	flagset.Func(toggle.EnableMultiArchImageVerificationFlagName, toggle.EnableMultiArchImageVerificationDescription, toggle.EnableMultiArchImageVerification.Parse)
 	flagset.Func(toggle.HTTPBlocklistFlagName, toggle.HTTPBlocklistDescription, toggle.HTTPBlocklist.Parse)
 	flagset.Func(toggle.HTTPAllowlistFlagName, toggle.HTTPAllowlistDescription, toggle.HTTPAllowlist.Parse)
-	flagset.Func(toggle.BlockLegacyPolicyAPIsFlagName, toggle.BlockLegacyPolicyAPIsDescription, toggle.BlockLegacyPolicyAPIs.Parse)
 	flagset.BoolVar(&admissionReports, "admissionReports", true, "Enable or disable admission reports.")
 	flagset.IntVar(&servicePort, "servicePort", 443, "Port used by the Kyverno Service resource and for webhook configurations.")
 	flagset.StringVar(&webhookServerHost, "webhookServerHost", "", "Host used by the webhook server. If not set, it will default to [::] for IPv6 or 0.0.0.0 for IPv4.")
@@ -433,8 +398,6 @@ func main() {
 	flagset.Int64Var(&maxAPICallResponseLength, "maxAPICallResponseLength", 10*1000*1000, "Configure the value of maximum allowed GET response size from API Calls")
 	flagset.DurationVar(&apiCallTimeout, "apiCallTimeout", 30*time.Second, "Timeout for HTTP API calls made by policies. A value of 0 means no timeout.")
 	flagset.DurationVar(&renewBefore, "renewBefore", 15*24*time.Hour, "The certificate renewal time before expiration")
-	flagset.IntVar(&maxAuditWorkers, "maxAuditWorkers", 8, "Maximum number of workers for audit policy processing")
-	flagset.IntVar(&maxAuditCapacity, "maxAuditCapacity", 1000, "Maximum capacity of the audit policy task queue")
 	flagset.IntVar(&maxAdmissionReports, "maxAdmissionReports", 10000, "Maximum number of admission reports before we stop creating new ones")
 	flagset.IntVar(&maxGlobalContextEntries, "maxGlobalContextEntries", 0, "Maximum number of entries in the global context store. When the limit is reached, new entries are rejected and retried. A value of 0 means unbounded.")
 	flagset.StringVar(&controllerRuntimeMetricsAddress, "controllerRuntimeMetricsAddress", "", `Bind address for controller-runtime metrics server. It will be defaulted to ":8080" if unspecified. Set this to "0" to disable the metrics server.`)
@@ -451,6 +414,7 @@ func main() {
 		internal.WithCosign(),
 		internal.WithRegistryClient(),
 		internal.WithImageVerifyCache(),
+		internal.WithImageDataCache(),
 		internal.WithLeaderElection(),
 		internal.WithKyvernoClient(),
 		internal.WithDynamicClient(),
@@ -469,6 +433,15 @@ func main() {
 	// Validate HTTP blocklist/allowlist flags at startup (fail-fast).
 	if err := celcompiler.ValidateHTTPFlags(); err != nil {
 		fmt.Fprintf(os.Stderr, "invalid HTTP flag configuration: %v\n", err)
+		os.Exit(1)
+	}
+	// Validate the webhook timeout flag: Kubernetes requires 1 <= TimeoutSeconds <= 30.
+	if webhookTimeout < 1 {
+		fmt.Fprintf(os.Stderr, "invalid webhookTimeout flag: %d (must be >= 1, default %d)\n", webhookTimeout, webhookcontroller.DefaultWebhookTimeout)
+		os.Exit(1)
+	}
+	if webhookTimeout > 30 {
+		fmt.Fprintf(os.Stderr, "invalid webhookTimeout flag: %d (must be <= 30, max %d)\n", webhookTimeout, 30)
 		os.Exit(1)
 	}
 	var wg wait.Group
@@ -511,17 +484,12 @@ func main() {
 		// THIS IS AN UGLY FIX
 		// ELSE KYAML IS NOT THREAD SAFE
 		kyamlopenapi.Schema()
-		// check we can run
-		if err := sanityChecks(setup.ApiServerClient); err != nil {
-			setup.Logger.Error(err, "sanity checks failed")
-			os.Exit(1)
-		}
 		// informer factories
 		kubeInformer := kubeinformers.NewSharedInformerFactory(setup.KubeClient, setup.ResyncPeriod)
 		kubeKyvernoInformer := kubeinformers.NewSharedInformerFactoryWithOptions(setup.KubeClient, setup.ResyncPeriod, kubeinformers.WithNamespace(config.KyvernoNamespace()))
 		kyvernoInformer := kyvernoinformer.NewSharedInformerFactory(setup.KyvernoClient, setup.ResyncPeriod)
 		informerHealth := health.NewTracker(setup.Logger.WithName("informer-health"), clock.RealClock{})
-		registerAdmissionInformers(kyvernoInformer, setup.KyvernoClient, informerHealth, internal.PolicyExceptionEnabled())
+		registerAdmissionInformers(kyvernoInformer, setup.KyvernoClient, informerHealth)
 		certRenewer := tls.NewCertRenewer(
 			setup.KubeClient.CoreV1().Secrets(config.KyvernoNamespace()),
 			tls.CertRenewalInterval,
@@ -535,8 +503,13 @@ func main() {
 			caSecretName,
 			tlsSecretName,
 			keyAlgorithm,
-		)
-		policyCache := policycache.NewCache()
+		).WithCAPublishedCheck(tls.WebhookCAPublished(
+			setup.KubeClient.AdmissionregistrationV1().ValidatingWebhookConfigurations(),
+			setup.KubeClient.AdmissionregistrationV1().MutatingWebhookConfigurations(),
+			serverIP,
+			config.KyvernoNamespace(),
+			config.KyvernoServiceName(),
+		))
 		notifyChan := make(chan string)
 		stateRecorder := webhookcontroller.NewStateRecorder(notifyChan)
 		eventGenerator := event.NewEventGenerator(
@@ -565,58 +538,39 @@ func main() {
 			),
 			globalcontextcontroller.Workers,
 		)
-		polexCache, polexController := internal.NewExceptionSelector(setup.Logger, kyvernoInformer)
 		eventController := internal.NewController(
 			event.ControllerName,
 			eventGenerator,
 			event.Workers,
 		)
-		// this controller only subscribe to events, nothing is returned...
-		policymetricscontroller.NewController(
-			kyvernoInformer.Kyverno().V1().ClusterPolicies(),
-			kyvernoInformer.Kyverno().V1().Policies(),
-			&wg,
-		)
 		updaterequestmetricscontroller.NewController(
 			kyvernoInformer.Kyverno().V2().UpdateRequests(),
 		)
-		// kyverno_legacy_policies_total gauge: only the legacy kinds natively watched
-		// by the admission controller through synced listers -- ClusterPolicy, Policy,
-		// and legacy PolicyException when policy exceptions are enabled. CleanupPolicy
-		// and ClusterCleanupPolicy are gauged by the cleanup-controller instead, which
-		// natively watches those kinds.
-		legacyPolicyCounters := map[string]deprecations.KindCounter{
-			"ClusterPolicy": func() (int, error) {
-				pols, err := kyvernoInformer.Kyverno().V1().ClusterPolicies().Lister().List(labels.Everything())
-				return len(pols), err
-			},
-			"Policy": func() (int, error) {
-				pols, err := kyvernoInformer.Kyverno().V1().Policies().Lister().List(labels.Everything())
-				return len(pols), err
-			},
+		// Registers the PolicyException lister before the informer start below; skipped if the CRD is absent.
+		if internal.PolicyExceptionEnabled() && !internal.MetricsExportDisabled() {
+			policyexceptionmetricscontroller.NewController(
+				setup.KubeClient.Discovery(),
+				kyvernoInformer.Policies().V1beta1().PolicyExceptions(),
+				func(ns string) bool { return metrics.GetManager().Config().CheckNamespace(ns) },
+			)
 		}
-		if internal.PolicyExceptionEnabled() {
-			legacyPolicyCounters["PolicyException"] = func() (int, error) {
-				polexs, err := kyvernoInformer.Kyverno().V2().PolicyExceptions().Lister().List(labels.Everything())
-				return len(polexs), err
-			}
-		} else {
-			setup.Logger.V(2).Info("policy exceptions are disabled, skipping legacy PolicyException count for kyverno_legacy_policies_total")
+		// kyverno_legacy_policies_total gauge: ClusterPolicy, Policy, and legacy
+		// PolicyException, read from metadata-only lists refreshed every 30s.
+		// CleanupPolicy and ClusterCleanupPolicy are gauged by the
+		// cleanup-controller instead. Not constructed at all when metrics export is
+		// disabled, so there's no refresh loop to generate the metadata List traffic.
+		var legacyPolicyController internal.Controller
+		if !internal.MetricsExportDisabled() {
+			legacyPolicyController = internal.NewController(
+				legacypolicymetricscontroller.ControllerName,
+				legacypolicymetricscontroller.NewController(
+					metrics.GetLegacyPolicyMetrics(),
+					"kyverno.io",
+					deprecations.MetadataKindCounters(setup.MetadataClient, "ClusterPolicy", "Policy", "PolicyException"),
+				),
+				legacypolicymetricscontroller.Workers,
+			)
 		}
-		legacypolicymetricscontroller.NewController(metrics.GetLegacyPolicyMetrics(), "kyverno.io", legacyPolicyCounters)
-		// log policy changes
-		genericloggingcontroller.NewController(
-			setup.Logger.WithName("policy"),
-			"Policy",
-			kyvernoInformer.Kyverno().V1().Policies(),
-			genericloggingcontroller.CheckGeneration,
-		)
-		genericloggingcontroller.NewController(
-			setup.Logger.WithName("cluster-policy"),
-			"ClusterPolicy",
-			kyvernoInformer.Kyverno().V1().ClusterPolicies(),
-			genericloggingcontroller.CheckGeneration,
-		)
 		runtime := runtimeutils.NewRuntime(
 			setup.Logger.WithName("runtime-checks"),
 			serverIP,
@@ -624,37 +578,10 @@ func main() {
 			certRenewer,
 			informerHealth.Ready,
 		)
-		// engine
-		engine := internal.NewEngine(
-			signalCtx,
-			setup.Logger,
-			setup.Configuration,
-			setup.Jp,
-			setup.KyvernoDynamicClient,
-			setup.ImageVerifyCacheClient,
-			setup.KubeClient,
-			setup.KyvernoClient,
-			setup.RegistrySecretLister,
-			apicall.NewAPICallConfiguration(maxAPICallResponseLength, apiCallTimeout),
-			polexCache,
-			gcstore,
-		)
-		// create non leader controllers
-		nonLeaderControllers, nonLeaderBootstrap := createNonLeaderControllers(
-			kyvernoInformer,
-			setup.KyvernoDynamicClient,
-			policyCache,
-		)
 		// start informers and wait for cache sync
 		if !internal.StartInformersAndWaitForCacheSync(signalCtx, setup.Logger, kyvernoInformer, kubeInformer, kubeKyvernoInformer) {
 			setup.Logger.Error(errors.New("failed to wait for cache sync"), "failed to wait for cache sync")
 			os.Exit(1)
-		}
-		// bootstrap non leader controllers
-		if nonLeaderBootstrap != nil {
-			if err := nonLeaderBootstrap(signalCtx); err != nil {
-				setup.Logger.Error(err, "warning: failed to bootstrap non leader controllers")
-			}
 		}
 		// setup leader election
 		le, err := leaderelection.New(
@@ -727,7 +654,7 @@ func main() {
 			setup.Logger.Error(err, "failed to initialize leader election")
 			os.Exit(1)
 		}
-		urGenerator := generator.NewUpdateRequestGenerator(setup.Configuration, setup.MetadataClient)
+		urGenerator := generator.NewUpdateRequestGenerator(setup.Configuration, kyvernoInformer.Kyverno().V2().UpdateRequests().Lister())
 		// create webhooks server
 		urgen := webhookgenerate.NewGenerator(
 			setup.KyvernoClient,
@@ -785,25 +712,33 @@ func main() {
 			// without the exception, and never gets retried.
 			celExceptionLister := celengine.NewManagerPolicyExceptionLister(mgr.GetClient(), internal.ExceptionNamespace())
 			// create compiler
-			compiler := vpolcompiler.NewCompiler()
+			// with --enableDecisionTraces the policies are compiled for tracing, and the vpol, mpol and
+			// ivpol handlers log the trace of every decision
+			// the image verification CEL functions use the registry secrets and share the
+			// verification cache with ImageValidatingPolicy
+			compiler := vpolcompiler.NewCompilerWithTrace(
+				enableDecisionTraces,
+				vpolcompiler.WithImageVerification(setup.RegistrySecretLister, setup.ImageVerifyCacheClient),
+			)
 			// create vpolProvider
 			vpolProvider, err := vpolengine.NewKubeProvider(
 				compiler,
 				mgr,
 				celExceptionLister,
 				internal.PolicyExceptionEnabled(),
+				vpolengine.WithPolicyCachedCondition(),
 			)
 			if err != nil {
 				setup.Logger.Error(err, "failed to create vpol provider")
 				os.Exit(1)
 			}
-			ivpolProvider, err := ivpolengine.NewKubeProvider(iveval.NewCompiler(setup.RegistrySecretLister), mgr, celExceptionLister, internal.PolicyExceptionEnabled())
+			ivpolProvider, err := ivpolengine.NewKubeProvider(iveval.NewCompilerWithTrace(setup.RegistrySecretLister, enableDecisionTraces), mgr, celExceptionLister, internal.PolicyExceptionEnabled())
 			if err != nil {
 				setup.Logger.Error(err, "failed to create ivpol provider")
 				os.Exit(1)
 			}
-			mpolcompiler := mpolcompiler.NewCompiler()
-			mpolProvider, typeConverter, err := mpolengine.NewKubeProvider(signalCtx, mpolcompiler, contextProvider, mgr, setup.KubeClient.Discovery().OpenAPIV3(), celExceptionLister, internal.PolicyExceptionEnabled())
+			mpolcompiler := mpolcompiler.NewCompilerWithTrace(enableDecisionTraces)
+			mpolProvider, typeConverter, err := mpolengine.NewKubeProvider(signalCtx, mpolcompiler, contextProvider, mgr, setup.KubeClient.Discovery().OpenAPIV3(), celExceptionLister, internal.PolicyExceptionEnabled(), mpolengine.WithPolicyCachedCondition())
 			if err != nil {
 				setup.Logger.Error(err, "failed to create mpol provider")
 				os.Exit(1)
@@ -822,6 +757,22 @@ func main() {
 			if !mgr.GetCache().WaitForCacheSync(ctx) {
 				defer cancel()
 				setup.Logger.Error(err, "failed to create policy provider")
+				os.Exit(1)
+			}
+			// Compile all pre-existing CEL policies before the webhook server starts serving.
+			// WaitForCacheSync only guarantees the raw objects are in the cache, not that the
+			// reconcile workqueues have compiled them, so without this admission requests
+			// arriving right after startup would not be checked against these policies.
+			if err := vpolProvider.WarmUp(ctx); err != nil {
+				setup.Logger.Error(err, "failed to warm up vpol provider")
+				os.Exit(1)
+			}
+			if err := ivpolProvider.WarmUp(ctx); err != nil {
+				setup.Logger.Error(err, "failed to warm up ivpol provider")
+				os.Exit(1)
+			}
+			if err := mpolProvider.WarmUp(ctx); err != nil {
+				setup.Logger.Error(err, "failed to warm up mpol provider")
 				os.Exit(1)
 			}
 			vpolEngine = vpolengine.NewMetricWrapper(vpolengine.NewEngine(
@@ -886,26 +837,6 @@ func main() {
 			}))
 		}
 
-		resourceHandlers := webhooksresource.NewHandlers(
-			engine,
-			setup.KyvernoDynamicClient,
-			setup.KyvernoClient,
-			setup.Configuration,
-			setup.MetricsManager,
-			policyCache,
-			nsLister,
-			kyvernoInformer.Kyverno().V2().UpdateRequests().Lister().UpdateRequests(config.KyvernoNamespace()),
-			kyvernoInformer.Kyverno().V1().ClusterPolicies(),
-			kyvernoInformer.Kyverno().V1().Policies(),
-			urgen,
-			eventGenerator,
-			admissionReports,
-			backgroundServiceAccountName,
-			reportsServiceAccountName,
-			setup.Jp,
-			maxAuditWorkers,
-			maxAuditCapacity,
-		)
 		voplHandlers := vpol.New(
 			vpolEngine,
 			contextProvider,
@@ -921,10 +852,6 @@ func main() {
 			eventGenerator,
 		)
 		gpolHandlers := gpol.New(urgen, kyvernoInformer.Policies().V1beta1().GeneratingPolicies().Lister(), kyvernoInformer.Policies().V1beta1().NamespacedGeneratingPolicies().Lister(), backgroundServiceAccountName)
-		exceptionHandlers := webhooksexception.NewHandlers(exception.ValidationOptions{
-			Enabled:   internal.PolicyExceptionEnabled(),
-			Namespace: internal.ExceptionNamespace(),
-		})
 		mpolHandlers := mpol.New(contextProvider, mpolEngine, setup.KyvernoClient, setup.ReportingConfiguration, urgen, backgroundServiceAccountName, eventGenerator)
 		celExceptionHandlers := webhookscelexception.NewHandlers(exception.ValidationOptions{
 			Enabled:   internal.PolicyExceptionEnabled(),
@@ -938,21 +865,25 @@ func main() {
 				Validation: webhooks.HandlerFunc(policyHandlers.Validate),
 			},
 			webhooks.ResourceHandlers{
-				Mutation:                          webhooks.HandlerFunc(resourceHandlers.Mutate),
-				ImageVerificationPoliciesMutation: webhooks.HandlerFunc(ivpolHandlers.MutateClustered),
+				ImageVerificationPoliciesMutation:           webhooks.HandlerFunc(ivpolHandlers.MutateClustered),
 				NamespacedImageVerificationPoliciesMutation: webhooks.HandlerFunc(ivpolHandlers.MutateNamespaced),
-				MutatingPolicies:                    webhooks.HandlerFunc(mpolHandlers.MutateClustered),
-				NamespacedMutatingPolicies:          webhooks.HandlerFunc(mpolHandlers.MutateNamespaced),
-				Validation:                          webhooks.HandlerFunc(resourceHandlers.Validate),
-				ValidatingPolicies:                  webhooks.HandlerFunc(voplHandlers.ValidateClustered),
-				NamespacedValidatingPolicies:        webhooks.HandlerFunc(voplHandlers.ValidateNamespaced),
-				ImageVerificationPolicies:           webhooks.HandlerFunc(ivpolHandlers.ValidateClustered),
-				NamespacedImageVerificationPolicies: webhooks.HandlerFunc(ivpolHandlers.ValidateNamespaced),
-				GeneratingPolicies:                  webhooks.HandlerFunc(gpolHandlers.Generate),
-				NamespacedGeneratingPolicies:        webhooks.HandlerFunc(gpolHandlers.GenerateNamespaced),
+				MutatingPolicies:                            webhooks.HandlerFunc(mpolHandlers.MutateClustered),
+				NamespacedMutatingPolicies:                  webhooks.HandlerFunc(mpolHandlers.MutateNamespaced),
+				ValidatingPolicies:                          webhooks.HandlerFunc(voplHandlers.ValidateClustered),
+				NamespacedValidatingPolicies:                webhooks.HandlerFunc(voplHandlers.ValidateNamespaced),
+				ImageVerificationPolicies:                   webhooks.HandlerFunc(ivpolHandlers.ValidateClustered),
+				NamespacedImageVerificationPolicies:         webhooks.HandlerFunc(ivpolHandlers.ValidateNamespaced),
+				GeneratingPolicies:                          webhooks.HandlerFunc(gpolHandlers.Generate),
+				NamespacedGeneratingPolicies:                webhooks.HandlerFunc(gpolHandlers.GenerateNamespaced),
 			},
+			// Legacy kyverno.io PolicyException writes are denied one layer up by
+			// handlers.WithLegacyPolicyDenial(); this inner handler only ever sees
+			// requests already allowed through (DELETE, finalizer-removal UPDATE), so it
+			// is success-only, same shape as policyHandlers.Mutate.
 			webhooks.ExceptionHandlers{
-				Validation: webhooks.HandlerFunc(exceptionHandlers.Validate),
+				Validation: webhooks.HandlerFunc(func(_ context.Context, _ logr.Logger, request handlers.AdmissionRequest, _ string, _ time.Time) admissionv1.AdmissionResponse {
+					return admissionutils.ResponseSuccess(request.UID)
+				}),
 			},
 			webhooks.CELExceptionHandlers{
 				Validation: webhooks.HandlerFunc(celExceptionHandlers.Validate),
@@ -995,11 +926,8 @@ func main() {
 		// start non leader controllers
 		eventController.Run(signalCtx, setup.Logger, &wg)
 		gceController.Run(signalCtx, setup.Logger, &wg)
-		if polexController != nil {
-			polexController.Run(signalCtx, setup.Logger, &wg)
-		}
-		for _, controller := range nonLeaderControllers {
-			controller.Run(signalCtx, setup.Logger.WithName("controllers"), &wg)
+		if legacyPolicyController != nil {
+			legacyPolicyController.Run(signalCtx, setup.Logger, &wg)
 		}
 		// start leader election
 		le.Run(signalCtx)

@@ -3,14 +3,15 @@ package evaluator
 import (
 	"context"
 	"fmt"
+	nethttp "net/http"
 	"slices"
 	"strings"
 
 	"github.com/google/cel-go/cel"
 	"github.com/google/cel-go/common/types"
 	"github.com/google/cel-go/common/types/ref"
+	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
-	"github.com/google/go-containerregistry/pkg/v1/remote"
 	policiesv1alpha1 "github.com/kyverno/api/api/policies.kyverno.io/v1alpha1"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	engine "github.com/kyverno/kyverno/pkg/cel/compiler"
@@ -21,13 +22,14 @@ import (
 	"github.com/kyverno/kyverno/pkg/config"
 	imageverifycache "github.com/kyverno/kyverno/pkg/image/verification/cache"
 	"github.com/kyverno/kyverno/pkg/image/verification/variables"
+	"github.com/kyverno/kyverno/pkg/logging"
+	"github.com/kyverno/kyverno/pkg/registryconfig"
 	apiutils "github.com/kyverno/kyverno/pkg/utils/api"
 	"github.com/kyverno/sdk/extensions/cel/libs/globalcontext"
 	"github.com/kyverno/sdk/extensions/cel/libs/http"
-	"github.com/kyverno/sdk/extensions/cel/libs/imagedata"
-	"github.com/kyverno/sdk/extensions/cel/libs/resource"
 	"github.com/kyverno/sdk/extensions/cel/utils"
 	"github.com/kyverno/sdk/extensions/imagedataloader"
+	"github.com/kyverno/sdk/extensions/regcreds"
 	"go.uber.org/multierr"
 	"gomodules.xyz/jsonpatch/v2"
 	admissionv1 "k8s.io/api/admission/v1"
@@ -37,6 +39,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apiserver/pkg/admission"
 	"k8s.io/apiserver/pkg/cel/lazy"
+	corev1listers "k8s.io/client-go/listers/core/v1"
 )
 
 type EvaluationResult struct {
@@ -70,6 +73,18 @@ type CompiledPolicy interface {
 	MutateDigest(context.Context, imagedataloader.ImageContext, imageverifycache.Client, *imageverify.ImageVerificationResults, admission.Attributes, interface{}, runtime.Object, unstructured.Unstructured, func() (map[string]any, error), config.Configuration, libs.Context) ([]jsonpatch.JsonPatchOperation, error)
 }
 
+// ActivationAwareCompiledPolicy is an optional extension of CompiledPolicy for policies
+// that support evaluating with a precomputed ActivationBuilder.
+type ActivationAwareCompiledPolicy interface {
+	CompiledPolicy
+	// EvaluateWithActivation evaluates the compiled policy using an optional precomputed
+	// ActivationBuilder. When activationBuilder is nil, standard activation is prepared.
+	EvaluateWithActivation(context.Context, imagedataloader.ImageContext, imageverifycache.Client, *imageverify.ImageVerificationResults, admission.Attributes, interface{}, runtime.Object, bool, engine.ActivationBuilder, func() (map[string]any, error), libs.Context) (*EvaluationResult, error)
+	// MutateDigestWithActivation computes image digest mutation patches using an optional
+	// precomputed ActivationBuilder. When activationBuilder is nil, standard activation is prepared.
+	MutateDigestWithActivation(context.Context, imagedataloader.ImageContext, imageverifycache.Client, *imageverify.ImageVerificationResults, admission.Attributes, interface{}, runtime.Object, unstructured.Unstructured, engine.ActivationBuilder, func() (map[string]any, error), config.Configuration, libs.Context) ([]jsonpatch.JsonPatchOperation, error)
+}
+
 type compiledPolicy struct {
 	namespace            string
 	failurePolicy        admissionregistrationv1.FailurePolicyType
@@ -81,8 +96,10 @@ type compiledPolicy struct {
 	attestors            []*variables.CompiledAttestor
 	attestationList      map[string]string
 	auditAnnotations     map[string]cel.Program
-	authOpts             []remote.Option
+	keychains            []authn.Keychain
+	lister               corev1listers.SecretLister
 	nameOpts             []name.Option
+	transport            nethttp.RoundTripper
 	exceptions           []engine.Exception
 	variables            map[string]cel.Program
 	validationConfig     policiesv1alpha1.ValidationConfiguration
@@ -98,12 +115,35 @@ func (c *compiledPolicy) Tracing() bool {
 	return c.trace
 }
 
+// Evaluate evaluates the policy against admission data using standard activation preparation.
 func (c *compiledPolicy) Evaluate(ctx context.Context, imgCtx imagedataloader.ImageContext, cache imageverifycache.Client, results *imageverify.ImageVerificationResults, attr admission.Attributes, request interface{}, namespace runtime.Object, isK8s bool, requestMapFn func() (map[string]any, error), context libs.Context) (*EvaluationResult, error) {
-	data, err := prepareK8sData(attr, request, namespace, isK8s, requestMapFn)
+	return c.EvaluateWithActivation(ctx, imgCtx, cache, results, attr, request, namespace, isK8s, nil, requestMapFn, context)
+}
+
+// EvaluateWithActivation evaluates the policy against admission data using an optional ActivationBuilder.
+func (c *compiledPolicy) EvaluateWithActivation(ctx context.Context, imgCtx imagedataloader.ImageContext, cache imageverifycache.Client, results *imageverify.ImageVerificationResults, attr admission.Attributes, request interface{}, namespace runtime.Object, isK8s bool, activationBuilder engine.ActivationBuilder, requestMapFn func() (map[string]any, error), context libs.Context) (*EvaluationResult, error) {
+	data, err := prepareK8sDataWithActivation(attr, request, namespace, isK8s, activationBuilder, requestMapFn)
 	if err != nil {
 		return nil, err
 	}
-	boundRuntime := imageverify.NewRuntimeForPolicy(ctx, c.ivFuncs, imgCtx, cache, results)
+	var pullSecrets []string
+	var resourceNamespace string
+	if isK8s {
+		resource, _ := attr.GetObject().(*unstructured.Unstructured)
+		if resource == nil || len(resource.Object) == 0 {
+			resource, _ = attr.GetOldObject().(*unstructured.Unstructured)
+		}
+		// this is a kubernetes resource. take out its pull secrets so we can
+		// try them while resolving the image
+		if resource != nil {
+			pullSecrets = apiutils.ExtractImagePullSecrets(*resource)
+			resourceNamespace = resource.GetNamespace()
+		}
+	}
+	boundRuntime := imageverify.NewRuntimeForPolicy(ctx, c.ivFuncs, imgCtx, cache, results, pullSecrets, resourceNamespace)
+	if c.trace {
+		boundRuntime.EnableVerificationTrace()
+	}
 	data[imageverify.RuntimeKey] = boundRuntime
 	// override the compile-time http context so reused programs see this call's CLI HTTP mocks
 	if context != nil {
@@ -142,7 +182,17 @@ func (c *compiledPolicy) Evaluate(ctx context.Context, imgCtx imagedataloader.Im
 				})
 			}
 		}
-		return &trace.Decision{Match: matchTraces, Variables: variableTraces, Images: imagesTrace, Validations: validations, Verdict: verdict}
+		verifications, omitted := boundRuntime.VerificationTrace()
+		return &trace.Decision{
+			Match:                matchTraces,
+			Variables:            variableTraces,
+			Images:               imagesTrace,
+			Verifications:        verifications,
+			VerificationsOmitted: omitted,
+			AttestorExpressions:  slices.ContainsFunc(c.attestors, (*variables.CompiledAttestor).UsesExpressions),
+			Validations:          validations,
+			Verdict:              verdict,
+		}
 	}
 	// failed is every error return from here on: unchanged without tracing, and with tracing the
 	// error stays the second return value while the result carries what was traced before it
@@ -184,17 +234,26 @@ func (c *compiledPolicy) Evaluate(ctx context.Context, imgCtx imagedataloader.Im
 		if !c.trace {
 			return nil, nil
 		}
-		return &EvaluationResult{Skipped: true, Trace: &trace.Decision{
-			Match:   matchTraces,
-			Verdict: trace.VerdictTrace{Status: trace.VerdictSkip, Message: skipMessage(len(matchTraces), excludedBy, erroredMatches)},
-		}}, nil
+		// decision() keeps the verifications a match condition made, and whether
+		// their detail is redacted.
+		verdict = trace.VerdictTrace{Status: trace.VerdictSkip, Message: skipMessage(len(matchTraces), excludedBy, erroredMatches)}
+		return &EvaluationResult{Skipped: true, Trace: decision()}, nil
 	}
 	// check if the resource matches an exception
 	if len(c.exceptions) > 0 {
+		// extraction mode matches exceptions against the workload, not the synthesized Pod
+		exceptionData, err := engine.ExceptionActivation(ctx, data)
+		if err != nil {
+			return failed(err)
+		}
 		matchedExceptions := make([]*policiesv1beta1.PolicyException, 0)
 		fullExemptionFound := false
 		for _, polex := range c.exceptions {
-			match, err := c.match(ctx, data, polex.MatchConditions, nil)
+			// Compiled exceptions can expire without a policy or exception update.
+			if polex.IsExpired() {
+				continue
+			}
+			match, err := c.match(ctx, exceptionData, polex.MatchConditions, nil)
 			if err != nil {
 				if fullExemptionFound {
 					// exception already granted; a broken later exception must not negate it
@@ -254,8 +313,8 @@ func (c *compiledPolicy) Evaluate(ctx context.Context, imgCtx imagedataloader.Im
 		// The activation overrides the Lib's cel.Globals binding, so confine here too
 		// or a namespaced policy would reach the raw context at evaluation time.
 		data[engine.GlobalContextKey] = globalcontext.Context{ContextInterface: engine.ConfineGlobalContext(context, c.namespace)}
-		data[engine.ImageDataKey] = imagedata.Context{ContextInterface: context} // the thing that actually does the fetching and validation of images
-		data[engine.ResourceKey] = resource.Context{ContextInterface: context}
+		// binds the image and resource keys to a view of the context scoped to this evaluation
+		libs.BindRequestContext(ctx, context, data)
 	}
 
 	var gvr *metav1.GroupVersionResource
@@ -301,7 +360,7 @@ func (c *compiledPolicy) Evaluate(ctx context.Context, imgCtx imagedataloader.Im
 
 	// when we get here, we will be initialized with the global opts from the compiled policy
 	// or from the credentials configured on the policy itself. the latter replaces the first
-	result, err := c.checkDigests(imgList)
+	result, err := c.checkDigests(c.needDigest(attr, filteredImages))
 	if err != nil {
 		return failed(err)
 	}
@@ -367,7 +426,7 @@ func (c *compiledPolicy) Evaluate(ctx context.Context, imgCtx imagedataloader.Im
 			}
 			message += diagnostics
 			ran(i, trace.VerdictFail)
-			verdict.Status, verdict.Message = trace.VerdictFail, message
+			verdict.Status, verdict.Message, verdict.Diagnostics = trace.VerdictFail, message, diagnostics
 			auditAnnotations, err := c.evaluateAuditAnnotations(ctx, data)
 			if err != nil {
 				return failed(err)
@@ -395,6 +454,24 @@ func (c *compiledPolicy) Evaluate(ctx context.Context, imgCtx imagedataloader.Im
 	}
 	// required is enforced by the caller via EnforceRequired, not here
 	return &EvaluationResult{Result: true, AuditAnnotations: auditAnnotations, MatchedImages: imgList, Trace: decision()}, nil
+}
+
+// needDigest returns the images that must carry a digest: all of them, except those an UPDATE
+// left unchanged in the well-known fields. What the policy's own extractors read cannot be traced
+// to a field, so it is never exempt.
+func (c *compiledPolicy) needDigest(attr admission.Attributes, images map[string][]string) []string {
+	_, unchanged := unchangedImages(attr)
+	custom := c.imageExtractors.ForResource(nil)
+	var need []string
+	for category, list := range images {
+		_, own := custom[category]
+		for _, image := range list {
+			if own || !unchanged.Has(image) {
+				need = append(need, image)
+			}
+		}
+	}
+	return need
 }
 
 func (c *compiledPolicy) checkDigests(imgList []string) (*EvaluationResult, error) {
@@ -433,6 +510,9 @@ func (c *compiledPolicy) EnforceRequired(images []string, verifications *imageve
 		if verified {
 			continue
 		}
+		if missing := verifications.UnverifiedPlatforms(image); len(missing) > 0 {
+			return fmt.Errorf("image %s is not verified: checks with an arch argument didn't cover platform images %s", image, strings.Join(missing, ", "))
+		}
 		if attempted {
 			return fmt.Errorf("image %s failed signature or attestation verification", image)
 		}
@@ -443,8 +523,9 @@ func (c *compiledPolicy) EnforceRequired(images []string, verifications *imageve
 
 // MutateDigest pins the tag of every image matched by the policy's matchImageReferences
 // to its resolved digest, provided the image does not already carry a digest. It only
-// applies to images extracted from well-known container fields (containers, initContainers,
-// ephemeralContainers) of the resource, mirroring the built-in CEL image extractors.
+// applies to images extracted from the well-known fields of the resource (containers,
+// initContainers, ephemeralContainers and image volumes), mirroring the built-in CEL image
+// extractors.
 //
 // An image that cannot be resolved is an error, not a silent skip: the caller records it
 // against the policy and the webhook denies the request when the policy's validationActions
@@ -453,6 +534,7 @@ func (c *compiledPolicy) EnforceRequired(images []string, verifications *imageve
 // Resolution is per image. The returned patches cover every image that could be pinned even
 // when the returned error is non-nil, so one unresolvable image does not cost the others their
 // digest, matching how ClusterPolicy pins each image independently.
+// MutateDigest generates digest mutation patches using standard activation preparation.
 func (c *compiledPolicy) MutateDigest(
 	ctx context.Context,
 	imgCtx imagedataloader.ImageContext,
@@ -466,11 +548,30 @@ func (c *compiledPolicy) MutateDigest(
 	cfg config.Configuration,
 	libctx libs.Context,
 ) ([]jsonpatch.JsonPatchOperation, error) {
-	data, err := prepareK8sData(attr, request, namespace, isK8s(request), requestMapFn)
+	return c.MutateDigestWithActivation(ctx, imgCtx, cache, results, attr, request, namespace, resource, nil, requestMapFn, cfg, libctx)
+}
+
+// MutateDigestWithActivation generates digest mutation patches using an optional ActivationBuilder.
+func (c *compiledPolicy) MutateDigestWithActivation(
+	ctx context.Context,
+	imgCtx imagedataloader.ImageContext,
+	cache imageverifycache.Client,
+	results *imageverify.ImageVerificationResults,
+	attr admission.Attributes,
+	request interface{},
+	namespace runtime.Object,
+	resource unstructured.Unstructured,
+	activationBuilder engine.ActivationBuilder,
+	requestMapFn func() (map[string]any, error),
+	cfg config.Configuration,
+	libctx libs.Context,
+) ([]jsonpatch.JsonPatchOperation, error) {
+	data, err := prepareK8sDataWithActivation(attr, request, namespace, isK8s(request), activationBuilder, requestMapFn)
 	if err != nil {
 		return nil, err
 	}
-	data[imageverify.RuntimeKey] = imageverify.NewRuntimeForPolicy(ctx, c.ivFuncs, imgCtx, cache, results)
+
+	data[imageverify.RuntimeKey] = imageverify.NewRuntimeForPolicy(ctx, c.ivFuncs, imgCtx, cache, results, apiutils.ExtractImagePullSecrets(resource), resource.GetNamespace())
 	// override the compile-time http context so reused programs see this call's CLI HTTP mocks
 	if libctx != nil {
 		data["http"] = http.Context{ContextInterface: libs.NewMockAwareHTTPContext(engine.NewLazyCELHTTPContext(c.namespace), libctx.GetHTTPMocks())}
@@ -482,11 +583,19 @@ func (c *compiledPolicy) MutateDigest(
 	if !matched {
 		return nil, nil
 	}
+	exceptionData, err := engine.ExceptionActivation(ctx, data)
+	if err != nil {
+		return nil, err
+	}
 	// skip mutation only for a full exemption (no Images / AllowedValues). Partial
 	// exceptions must not skip digest pinning for the whole resource — same rule as
 	// Evaluate, so validating and mutating paths stay aligned.
 	for _, polex := range c.exceptions {
-		match, err := c.match(ctx, data, polex.MatchConditions, nil)
+		// Recheck on every admission: the compiled policy may outlive this exception.
+		if polex.IsExpired() {
+			continue
+		}
+		match, err := c.match(ctx, exceptionData, polex.MatchConditions, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -498,12 +607,24 @@ func (c *compiledPolicy) MutateDigest(
 		}
 	}
 
-	// images are extracted from the well-known container fields directly (rather than
-	// through the policy's CEL image extractors) because we need the JSON pointer to the
-	// image reference within the resource in order to build a patch
-	imagesByCategory, err := apiutils.ExtractImagesFromResource(resource, nil, cfg)
+	// images are extracted from the well-known image fields directly (rather than through
+	// the policy's CEL image extractors) because we need the JSON pointer to the image
+	// reference within the resource in order to build a patch
+	imagesByCategory, err := apiutils.ExtractImagesFromResource(resource, cfg)
 	if err != nil {
 		return nil, err
+	}
+
+	unchanged, _ := unchangedImages(attr)
+	// the policy's credentials come first, then the resource's imagePullSecrets,
+	// the same order the verification runtime uses
+	keychains := slices.Clone(c.keychains)
+	if c.lister != nil {
+		for _, secret := range apiutils.ExtractImagePullSecrets(resource) {
+			if secret != "" {
+				keychains = append(keychains, regcreds.NewSecretsKeychain(c.lister, resource.GetNamespace(), logging.WithName("ivpol/mutateDigest"), secret))
+			}
+		}
 	}
 
 	var patches []jsonpatch.JsonPatchOperation
@@ -514,13 +635,22 @@ func (c *compiledPolicy) MutateDigest(
 				// already pinned to a digest, nothing to do
 				continue
 			}
+			if unchanged.Has(info.Pointer) {
+				continue
+			}
 			image := info.String()
 			if apply, err := matching.MatchImage(ctx, image, c.matchImageReferences...); err != nil {
 				return nil, err
 			} else if !apply {
 				continue
 			}
-			data, err := imgCtx.Get(ctx, image, imageverify.WithRequestContext(ctx, c.authOpts), c.nameOpts)
+			opts, nameOpts, err := registryconfig.RemoteOptions(ctx, image, c.nameOpts, c.transport, keychains...)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("failed to parse image reference %s: %w", image, err))
+				continue
+			}
+
+			data, err := imgCtx.Get(ctx, image, imageverify.WithRequestContext(ctx, opts), nameOpts)
 			if err != nil {
 				// Record the failure and carry on: an image that cannot be resolved must not
 				// cost the images that can their digest. ClusterPolicy pins each image
@@ -604,11 +734,7 @@ func (p *compiledPolicy) match(
 // requestMapFn is a memoized request-map builder shared across every policy in the
 // admission request; pass nil to build the map from request instead (JSON mode,
 // ExtractionMode synthetic requests). The request map MUST be treated as immutable.
-//
-// TODO(#17586): this helper is a twin of vpol's prepareK8sData
-// (pkg/cel/policies/vpol/compiler/eval.go). Both should move behind a shared
-// choke point in pkg/cel/compiler so a fourth engine cannot reintroduce the
-// per-policy rebuild this design eliminates here and in #17572.
+// prepareK8sData assembles evaluation data using standard activation preparation.
 func prepareK8sData(
 	attr admission.Attributes,
 	request interface{},
@@ -616,36 +742,36 @@ func prepareK8sData(
 	isK8s bool,
 	requestMapFn func() (map[string]any, error),
 ) (map[string]any, error) {
-	data := map[string]any{}
+	return prepareK8sDataWithActivation(attr, request, namespace, isK8s, nil, requestMapFn)
+}
+
+// prepareK8sDataWithActivation assembles CEL activation data using an optional precomputed
+// ActivationBuilder. When activationBuilder is nil, it falls back to PrepareK8sActivation.
+func prepareK8sDataWithActivation(
+	attr admission.Attributes,
+	request interface{},
+	namespace runtime.Object,
+	isK8s bool,
+	activationBuilder engine.ActivationBuilder,
+	requestMapFn func() (map[string]any, error),
+) (map[string]any, error) {
 	if !isK8s {
-		data[engine.ObjectKey] = request
-		return data, nil
+		return map[string]any{
+			engine.ObjectKey: request,
+		}, nil
 	}
-	namespaceVal, err := utils.ObjectToResolveVal(namespace)
-	if err != nil {
-		return nil, fmt.Errorf("failed to prepare namespace variable for evaluation: %w", err)
-	}
-	objectVal, err := utils.ObjectToResolveVal(attr.GetObject())
-	if err != nil {
-		return nil, fmt.Errorf("failed to prepare object variable for evaluation: %w", err)
-	}
-	oldObjectVal, err := utils.ObjectToResolveVal(attr.GetOldObject())
-	if err != nil {
-		return nil, fmt.Errorf("failed to prepare oldObject variable for evaluation: %w", err)
-	}
-	var requestMap map[string]any
-	if requestMapFn != nil {
-		requestMap, err = requestMapFn()
+	var (
+		activation engine.ActivationData
+		err        error
+	)
+	if activationBuilder != nil {
+		activation, err = activationBuilder()
 	} else {
 		admissionReq, _ := request.(*admissionv1.AdmissionRequest)
-		requestMap, err = engine.BuildRawRequestMap(admissionReq)
+		activation, err = engine.PrepareK8sActivation(attr, admissionReq, namespace, requestMapFn, engine.BuildRawRequestMap)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("failed to prepare request variable for evaluation: %w", err)
+		return nil, err
 	}
-	data[engine.NamespaceObjectKey] = namespaceVal
-	data[engine.RequestKey] = requestMap
-	data[engine.ObjectKey] = objectVal
-	data[engine.OldObjectKey] = oldObjectVal
-	return data, nil
+	return activation.ToMap(), nil
 }

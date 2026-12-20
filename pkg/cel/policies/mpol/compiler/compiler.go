@@ -3,6 +3,7 @@ package compiler
 import (
 	"fmt"
 	"reflect"
+	"strings"
 
 	cel "github.com/google/cel-go/cel"
 	celcommon "github.com/google/cel-go/common"
@@ -10,15 +11,17 @@ import (
 	"github.com/google/cel-go/common/types"
 	"github.com/google/cel-go/ext"
 	"github.com/google/cel-go/parser"
+	policieskyvernoio "github.com/kyverno/api/api/policies.kyverno.io"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	compiler "github.com/kyverno/kyverno/pkg/cel/compiler"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
 	"github.com/kyverno/kyverno/pkg/cel/libs/gzip"
+	"github.com/kyverno/kyverno/pkg/cel/libs/imagedata"
+	"github.com/kyverno/kyverno/pkg/registryconfig"
 	"github.com/kyverno/sdk/extensions/cel/libs/globalcontext"
 	"github.com/kyverno/sdk/extensions/cel/libs/hash"
 	"github.com/kyverno/sdk/extensions/cel/libs/http"
 	"github.com/kyverno/sdk/extensions/cel/libs/image"
-	"github.com/kyverno/sdk/extensions/cel/libs/imagedata"
 	"github.com/kyverno/sdk/extensions/cel/libs/json"
 	"github.com/kyverno/sdk/extensions/cel/libs/math"
 	"github.com/kyverno/sdk/extensions/cel/libs/random"
@@ -64,6 +67,21 @@ func NewCompilerWithTrace(trace bool) Compiler {
 type compilerImpl struct{ trace bool }
 
 func (c *compilerImpl) Compile(policy policiesv1beta1.MutatingPolicyLike, exceptions []*policiesv1beta1.PolicyException) (*Policy, field.ErrorList) {
+	path := field.NewPath("spec")
+	if policy == nil || (reflect.ValueOf(policy).Kind() == reflect.Pointer && reflect.ValueOf(policy).IsNil()) {
+		return nil, field.ErrorList{field.Required(path, "policy is required")}
+	}
+	spec := policy.GetSpec()
+	if spec == nil {
+		return nil, field.ErrorList{field.Required(path, "spec is required")}
+	}
+	if spec.EvaluationMode() == policieskyvernoio.EvaluationModeJSON {
+		return c.compileForJSON(policy, exceptions)
+	}
+	return c.compileForKubernetes(policy, exceptions)
+}
+
+func (c *compilerImpl) compileForKubernetes(policy policiesv1beta1.MutatingPolicyLike, exceptions []*policiesv1beta1.PolicyException) (*Policy, field.ErrorList) {
 	var allErrs field.ErrorList
 	libCtx := libs.GetLibsCtx()
 
@@ -178,6 +196,7 @@ func (c *compilerImpl) Compile(policy policiesv1beta1.MutatingPolicyLike, except
 	}
 
 	return &Policy{
+		independentVariables:        objectIndependentVariables(extendedCompiler, spec.Variables),
 		matchConditions:             matchConditions,
 		targetMatchConditions:       targetMatchConditions,
 		targetExpression:            targetExpression,
@@ -243,7 +262,10 @@ func (c *compilerImpl) newExtendedEnv(libCtx libs.Context, namespace string) (*c
 		imagedata.Lib(
 			imagedata.Context{ContextInterface: libCtx},
 			imagedata.Latest(),
-			nil, // this policy doesn't have a way to specify extra registry credentials, only the ivpol does.
+			// this policy doesn't have a way to specify registry credentials, only the ivpol does.
+			nil, // global credentials: the context provider fetches and caches with them
+			registryconfig.Global().NameOptions(),
+			registryconfig.Global().Transport(),
 		),
 		hash.Lib(
 			hash.Latest(),
@@ -341,7 +363,8 @@ func referencesVariables(expr celast.Expr) bool {
 		if found || node == nil {
 			return
 		}
-		if node.Kind() == celast.IdentKind && node.AsIdent() == "variables" {
+		// the parser keeps the leading dot of a root-qualified name such as .variables
+		if node.Kind() == celast.IdentKind && strings.TrimPrefix(node.AsIdent(), ".") == "variables" {
 			found = true
 		}
 	}))

@@ -13,14 +13,20 @@ import (
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/cel/compiler"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
+	"github.com/kyverno/kyverno/pkg/cel/libs/imageverify"
 	"github.com/kyverno/kyverno/pkg/cel/trace"
+	imageverifycache "github.com/kyverno/kyverno/pkg/image/verification/cache"
+	apiutils "github.com/kyverno/kyverno/pkg/utils/api"
 	"github.com/kyverno/sdk/extensions/cel/utils"
+	"github.com/kyverno/sdk/extensions/imagedataloader"
 	"go.uber.org/multierr"
 	admissionv1 "k8s.io/api/admission/v1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apiserver/pkg/admission"
 	"k8s.io/apiserver/pkg/cel/lazy"
+	corev1listers "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 )
 
@@ -41,6 +47,19 @@ type Policy struct {
 	trace                 bool
 	tracedMatchConditions []compiler.TracedProgram
 	tracedVariables       map[string]compiler.TracedProgram
+
+	imageVerification *imageVerification
+}
+
+// imageVerification holds what a policy needs to bind the image verification CEL
+// functions to each evaluation.
+type imageVerification struct {
+	funcs   *imageverify.IvFuncs
+	secrets corev1listers.SecretLister
+	cache   imageverifycache.Client
+	// kubernetes is set for Kubernetes evaluation mode, where the object's pod
+	// spec imagePullSecrets are tried for registry access, as in IVPOL
+	kubernetes bool
 }
 
 func (p *Policy) MatchConstraints() *admissionregistrationv1.MatchResources {
@@ -53,6 +72,27 @@ func (p *Policy) Tracing() bool {
 	return p.trace
 }
 
+// EvaluateWithActivation evaluates a policy against a resource using an optional precomputed
+// ActivationBuilder. When activationBuilder is nil, standard activation is prepared.
+func (p *Policy) EvaluateWithActivation(
+	ctx context.Context,
+	json any,
+	attr admission.Attributes,
+	request *admissionv1.AdmissionRequest,
+	namespace runtime.Object,
+	activationBuilder compiler.ActivationBuilder,
+	requestMapFn func() (map[string]any, error),
+	context libs.Context,
+) (*EvaluationResult, error) {
+	switch p.mode {
+	case policieskyvernoio.EvaluationModeJSON:
+		return p.evaluateJson(ctx, json)
+	default:
+		return p.evaluateKubernetes(ctx, attr, request, namespace, activationBuilder, requestMapFn, context)
+	}
+}
+
+// Evaluate evaluates a policy against a resource using default activation preparation.
 func (p *Policy) Evaluate(
 	ctx context.Context,
 	json any,
@@ -62,12 +102,7 @@ func (p *Policy) Evaluate(
 	requestMapFn func() (map[string]any, error),
 	context libs.Context,
 ) (*EvaluationResult, error) {
-	switch p.mode {
-	case policieskyvernoio.EvaluationModeJSON:
-		return p.evaluateJson(ctx, json)
-	default:
-		return p.evaluateKubernetes(ctx, attr, request, namespace, requestMapFn, context)
-	}
+	return p.EvaluateWithActivation(ctx, json, attr, request, namespace, nil, requestMapFn, context)
 }
 
 func (p *Policy) evaluateJson(
@@ -81,15 +116,17 @@ func (p *Policy) evaluateJson(
 	return p.evaluateWithData(ctx, data)
 }
 
+// evaluateKubernetes evaluates a Kubernetes-mode policy with the given activation builder.
 func (p *Policy) evaluateKubernetes(
 	ctx context.Context,
 	attr admission.Attributes,
 	request *admissionv1.AdmissionRequest,
 	namespace runtime.Object,
+	activationBuilder compiler.ActivationBuilder,
 	requestMapFn func() (map[string]any, error),
 	context libs.Context,
 ) (*EvaluationResult, error) {
-	data, err := prepareK8sData(attr, request, namespace, requestMapFn, context)
+	data, err := prepareK8sDataWithActivation(attr, request, namespace, activationBuilder, requestMapFn, context)
 	if err != nil {
 		return nil, err
 	}
@@ -111,13 +148,24 @@ func (p *Policy) evaluateWithData(
 		compiler.OldObjectKey:       data.OldObject,
 		compiler.RequestKey:         data.Request,
 	}
+	libs.BindRequestContext(ctx, data.Context, dataNew)
+	p.bindImageVerification(ctx, dataNew, data.Object, data.OldObject)
 	// check if the resource matches an exception
 	var refused *RefusedException
 	if len(p.exceptions) > 0 {
+		// extraction mode matches exceptions against the workload, not the synthesized Pod
+		exceptionData, err := compiler.ExceptionActivation(ctx, dataNew)
+		if err != nil {
+			return nil, err
+		}
 		matchedExceptions := make([]*policiesv1beta1.PolicyException, 0)
 		fullExemptionFound := false
 		for _, polex := range p.exceptions {
-			match, err := p.match(ctx, dataNew, polex.MatchConditions, nil)
+			// Compiled exceptions can expire without a policy or exception update.
+			if polex.IsExpired() {
+				continue
+			}
+			match, err := p.match(ctx, exceptionData, polex.MatchConditions, nil)
 			if err != nil {
 				if fullExemptionFound {
 					// exception already granted; a broken later exception must not negate it
@@ -131,7 +179,7 @@ func (p *Policy) evaluateWithData(
 			// controls gate the bypass, not the resource: one that fails grants nothing, another
 			// exception may still cover it, and if none does the policy runs as usual. Only the
 			// first refusal is kept, deterministic because exceptions are compiled sorted.
-			if refusal := p.evaluateExceptionValidations(ctx, dataNew, polex); refusal != nil {
+			if refusal := p.evaluateExceptionValidations(ctx, exceptionData, polex); refusal != nil {
 				if refused == nil {
 					refused = refusal
 				}
@@ -341,7 +389,10 @@ func buildExpressionTrace(ast *cel.Ast, out ref.Val, details *cel.EvalDetails, e
 	if ast != nil {
 		source = ast.Source().Content()
 	}
-	return trace.Build(source, ast, out, details)
+	et := trace.Build(source, ast, out, details)
+	// an expression with an external or non-repeatable call is never re-run to explain it
+	et.NoBreakdown = compiler.NoBreakdownReason(ast)
+	return et
 }
 
 // resolveMessage returns the message to report for a failed validation, preferring
@@ -459,4 +510,39 @@ func (p *Policy) match(
 	} else {
 		return false, err
 	}
+}
+
+// bindImageVerification binds a request-scoped runtime for the image verification
+// CEL functions to the activation, as ImageValidatingPolicy does: registry calls
+// use ctx, verified attestations stay with this evaluation, and verdicts go to the
+// shared verification cache. The image context is created only when a function
+// first needs it, so policies that don't verify images pay nothing.
+func (p *Policy) bindImageVerification(ctx context.Context, activation map[string]any, object, oldObject any) {
+	if p.imageVerification == nil {
+		return
+	}
+	secrets := p.imageVerification.secrets
+	imgCtx := imageverify.NewLazyImageContext(func() (imagedataloader.ImageContext, error) {
+		return imagedataloader.NewImageContext(secrets, nil, nil)
+	})
+	var pullSecrets []string
+	var namespace string
+	if p.imageVerification.kubernetes {
+		if resource := admittedResource(object, oldObject); resource != nil {
+			pullSecrets = apiutils.ExtractImagePullSecrets(*resource)
+			namespace = resource.GetNamespace()
+		}
+	}
+	activation[imageverify.RuntimeKey] = imageverify.NewRuntimeForPolicy(ctx, p.imageVerification.funcs, imgCtx, p.imageVerification.cache, nil, pullSecrets, namespace)
+}
+
+// admittedResource returns the object, or the old object on delete, as an
+// unstructured resource.
+func admittedResource(object, oldObject any) *unstructured.Unstructured {
+	for _, obj := range []any{object, oldObject} {
+		if m, ok := obj.(map[string]any); ok && len(m) != 0 {
+			return &unstructured.Unstructured{Object: m}
+		}
+	}
+	return nil
 }

@@ -8,6 +8,7 @@ import (
 	"github.com/go-logr/logr"
 	policiesv1alpha1 "github.com/kyverno/api/api/policies.kyverno.io/v1alpha1"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	celengine "github.com/kyverno/kyverno/pkg/cel/engine"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
 	"github.com/kyverno/kyverno/pkg/cel/libs/imageverify"
 	"github.com/kyverno/kyverno/pkg/cel/matching"
@@ -81,12 +82,12 @@ func TestPanicInPolicyDeniesAdmissionWithoutCrashing(t *testing.T) {
 			Validations:          []admissionregistrationv1.Validation{{Expression: "true"}},
 		},
 	}
-	provider, err := ivpolengine.NewProvider(panickingCompiler{panicMsg: "injected panic while evaluating policy"}, []policiesv1beta1.ImageValidatingPolicyLike{policy}, nil)
+	provider, err := ivpolengine.NewProvider(panickingCompiler{panicMsg: "injected panic while evaluating policy"}, []policiesv1beta1.ImageValidatingPolicyLike{policy}, nil, celengine.ExceptionScopeAll)
 	require.NoError(t, err)
 	namespaceResolver := func(s string) *corev1.Namespace {
 		return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: s}}
 	}
-	engine := ivpolengine.NewEngine(provider, namespaceResolver, matching.NewMatcher(), nil, imageverifycache.DisabledImageVerifyCache(), config.NewDefaultConfiguration(false))
+	engine := ivpolengine.NewEngine(provider, namespaceResolver, matching.NewMatcher(), nil, nil, config.NewDefaultConfiguration(false))
 	h := New(engine, libs.NewFakeContextProvider(), nil, false, event.NewFake())
 	request := admissionv1.AdmissionRequest{
 		UID: "panic-test", Name: "web", Namespace: "default", Operation: admissionv1.Create,

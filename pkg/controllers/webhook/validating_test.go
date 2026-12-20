@@ -2,19 +2,25 @@ package webhook
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/cel-go/cel"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/api/kyverno"
 	policiesv1beta1listers "github.com/kyverno/kyverno/pkg/client/listers/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/config"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	admissionregistrationv1alpha1 "k8s.io/api/admissionregistration/v1alpha1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/validation"
 	coordinationv1listers "k8s.io/client-go/listers/coordination/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/ptr"
@@ -322,6 +328,7 @@ func TestBuildWebhookRules_ValidatingPolicy(t *testing.T) {
 				config.ValidatingPolicyWebhookName,
 				"/vpol",
 				0,
+				DefaultWebhookTimeout,
 				nil,
 				vpols,
 				expressionCache,
@@ -450,6 +457,7 @@ func TestBuildWebhookRules_NamespacedValidatingPolicy(t *testing.T) {
 				config.NamespacedValidatingPolicyWebhookName,
 				"/nvpol",
 				0,
+				DefaultWebhookTimeout,
 				nil,
 				nvpols,
 				expressionCache,
@@ -512,7 +520,7 @@ func TestBuildWebhookRules_FineGrained_DeterministicOrdering(t *testing.T) {
 		return buildWebhookRules(
 			config.NewDefaultConfiguration(false),
 			"", webhookName, queryPath,
-			0, nil, generic, cache,
+			0, DefaultWebhookTimeout, nil, generic, cache,
 		)
 	}
 	vpolA := engineapi.NewValidatingPolicy(&policiesv1beta1.ValidatingPolicy{
@@ -771,6 +779,7 @@ func TestBuildWebhookRules_ImageValidatingPolicy(t *testing.T) {
 				config.ImageValidatingPolicyValidateWebhookName,
 				"/ivpol/validate",
 				0,
+				DefaultWebhookTimeout,
 				nil,
 				ivpols,
 				expressionCache,
@@ -855,6 +864,7 @@ func TestBuildWebhookRules_ImageValidatingPolicy_EphemeralContainers(t *testing.
 			config.ImageValidatingPolicyValidateWebhookName,
 			"/ivpol/validate",
 			0,
+			DefaultWebhookTimeout,
 			nil,
 			ivpols,
 			expressionCache,
@@ -1034,6 +1044,7 @@ func TestBuildWebhookRules_GeneratingPolicyWebhookNamesDoNotCollide(t *testing.T
 		config.GeneratingPolicyWebhookName,
 		"/gpol",
 		0,
+		DefaultWebhookTimeout,
 		nil,
 		[]engineapi.GenericPolicy{engineapi.NewGeneratingPolicy(gpol)},
 		expressionCache,
@@ -1044,6 +1055,7 @@ func TestBuildWebhookRules_GeneratingPolicyWebhookNamesDoNotCollide(t *testing.T
 		config.NamespacedGeneratingPolicyWebhookName,
 		"/ngpol",
 		0,
+		DefaultWebhookTimeout,
 		nil,
 		[]engineapi.GenericPolicy{engineapi.NewNamespacedGeneratingPolicy(ngpol)},
 		expressionCache,
@@ -1057,7 +1069,10 @@ func TestBuildWebhookRules_GeneratingPolicyWebhookNamesDoNotCollide(t *testing.T
 }
 
 func TestBuildWebhookRules_GeneratingPolicyMatchConditionsOnlyFilterCreate(t *testing.T) {
-	makeGpol := func(name string, syncEnabled bool) *policiesv1beta1.GeneratingPolicy {
+	makeGpol := func(name string, syncEnabled bool, expr string) *policiesv1beta1.GeneratingPolicy {
+		if expr == "" {
+			expr = `object.metadata.?labels["opt-in"].orValue("") == "true"`
+		}
 		spec := policiesv1beta1.GeneratingPolicySpec{
 			MatchConstraints: &admissionregistrationv1.MatchResources{
 				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
@@ -1073,7 +1088,7 @@ func TestBuildWebhookRules_GeneratingPolicyMatchConditionsOnlyFilterCreate(t *te
 			},
 			MatchConditions: []admissionregistrationv1.MatchCondition{{
 				Name:       "opt-in",
-				Expression: `object.metadata.?labels["opt-in"].orValue("") == "true"`,
+				Expression: expr,
 			}},
 		}
 		if syncEnabled {
@@ -1092,6 +1107,7 @@ func TestBuildWebhookRules_GeneratingPolicyMatchConditionsOnlyFilterCreate(t *te
 	tests := []struct {
 		name               string
 		syncEnabled        bool
+		expression         string
 		expectedExpression string
 	}{
 		{
@@ -1107,11 +1123,17 @@ func TestBuildWebhookRules_GeneratingPolicyMatchConditionsOnlyFilterCreate(t *te
 			syncEnabled:        false,
 			expectedExpression: `object.metadata.?labels["opt-in"].orValue("") == "true"`,
 		},
+		{
+			name:               "synchronize enabled with trailing comment inserts newline before closing parenthesis",
+			syncEnabled:        true,
+			expression:         `object.metadata.?labels["opt-in"].orValue("") == "true" // check opt-in`,
+			expectedExpression: "request.operation != 'CREATE' || (object.metadata.?labels[\"opt-in\"].orValue(\"\") == \"true\" // check opt-in\n)",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			gpol := makeGpol("gpol-optin", tt.syncEnabled)
+			gpol := makeGpol("gpol-optin", tt.syncEnabled, tt.expression)
 			expressionCache := NewExpressionCache()
 			expressionCache.AddPolicyExpressions(gpol.GetMatchConditions())
 			webhooks := buildWebhookRules(
@@ -1120,6 +1142,7 @@ func TestBuildWebhookRules_GeneratingPolicyMatchConditionsOnlyFilterCreate(t *te
 				config.GeneratingPolicyWebhookName,
 				"/gpol",
 				0,
+				DefaultWebhookTimeout,
 				nil,
 				[]engineapi.GenericPolicy{engineapi.NewGeneratingPolicy(gpol)},
 				expressionCache,
@@ -1128,6 +1151,82 @@ func TestBuildWebhookRules_GeneratingPolicyMatchConditionsOnlyFilterCreate(t *te
 			assert.Len(t, webhooks[0].MatchConditions, 1)
 			assert.Equal(t, "opt-in", webhooks[0].MatchConditions[0].Name)
 			assert.Equal(t, tt.expectedExpression, webhooks[0].MatchConditions[0].Expression)
+
+			// Verify wrapped expression compiles cleanly in CEL
+			env, err := cel.NewEnv(
+				cel.OptionalTypes(),
+				cel.Variable("object", cel.MapType(cel.StringType, cel.DynType)),
+				cel.Variable("request", cel.MapType(cel.StringType, cel.DynType)),
+			)
+			assert.NoError(t, err)
+			ast, issues := env.Compile(webhooks[0].MatchConditions[0].Expression)
+			assert.NoError(t, issues.Err(), fmt.Sprintf("expression failed to compile: %s", webhooks[0].MatchConditions[0].Expression))
+			assert.NotNil(t, ast)
+		})
+	}
+}
+
+func TestBuildWebhookRules_GeneratingPolicy_Autogen_TrailingComment(t *testing.T) {
+	for _, syncEnabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("syncEnabled=%v", syncEnabled), func(t *testing.T) {
+			spec := policiesv1beta1.GeneratingPolicySpec{
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+							Rule: admissionregistrationv1.Rule{
+								APIGroups:   []string{""},
+								APIVersions: []string{"v1"},
+								Resources:   []string{"pods"},
+							},
+						},
+					}},
+				},
+				MatchConditions: []admissionregistrationv1.MatchCondition{{
+					Name:       "opt-in",
+					Expression: `object.metadata.?labels["opt-in"].orValue("") == "true" // check opt-in`,
+				}},
+			}
+			if syncEnabled {
+				spec.EvaluationConfiguration = &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+					SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{
+						Enabled: ptr.To(true),
+					},
+				}
+			}
+			gpol := &policiesv1beta1.GeneratingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "gpol-optin"},
+				Spec:       spec,
+			}
+			expressionCache := NewExpressionCache()
+			expressionCache.AddPolicyExpressions(gpol.GetMatchConditions())
+			webhooks := buildWebhookRules(
+				config.NewDefaultConfiguration(false),
+				"",
+				config.GeneratingPolicyWebhookName,
+				"/gpol",
+				0,
+				30,
+				nil,
+				[]engineapi.GenericPolicy{engineapi.NewGeneratingPolicy(gpol)},
+				expressionCache,
+			)
+			assert.Len(t, webhooks, 1)
+			assert.NotEmpty(t, webhooks[0].MatchConditions)
+			for _, mc := range webhooks[0].MatchConditions {
+				if !syncEnabled {
+					assert.Contains(t, mc.Expression, "// check opt-in\n)")
+				}
+				env, err := cel.NewEnv(
+					cel.OptionalTypes(),
+					cel.Variable("object", cel.MapType(cel.StringType, cel.DynType)),
+					cel.Variable("request", cel.MapType(cel.StringType, cel.DynType)),
+				)
+				assert.NoError(t, err)
+				ast, issues := env.Compile(mc.Expression)
+				assert.NoError(t, issues.Err(), fmt.Sprintf("autogen expression failed to compile: %s", mc.Expression))
+				assert.NotNil(t, ast)
+			}
 		})
 	}
 }
@@ -1183,9 +1282,9 @@ func TestBuildWebhookRules_MutatingPolicyWebhookNamesDoNotCollide(t *testing.T) 
 	expressionCache := NewExpressionCache()
 	cfg := config.NewDefaultConfiguration(false)
 
-	mpolWebhooks := buildWebhookRules(cfg, "", config.MutatingPolicyWebhookName, "/mpol", 0, nil,
+	mpolWebhooks := buildWebhookRules(cfg, "", config.MutatingPolicyWebhookName, "/mpol", 0, DefaultWebhookTimeout, nil,
 		[]engineapi.GenericPolicy{engineapi.NewMutatingPolicy(mpol)}, expressionCache)
-	nmpolWebhooks := buildWebhookRules(cfg, "", config.NamespacedMutatingPolicyWebhookName, "/nmpol", 0, nil,
+	nmpolWebhooks := buildWebhookRules(cfg, "", config.NamespacedMutatingPolicyWebhookName, "/nmpol", 0, DefaultWebhookTimeout, nil,
 		[]engineapi.GenericPolicy{engineapi.NewNamespacedMutatingPolicy(nmpol)}, expressionCache)
 
 	assert.Len(t, mpolWebhooks, 1)
@@ -1196,6 +1295,125 @@ func TestBuildWebhookRules_MutatingPolicyWebhookNamesDoNotCollide(t *testing.T) 
 	assert.NotEqual(t, mpolWebhooks[0].Name, nmpolWebhooks[0].Name)
 	// the namespaced one is still pinned to its own namespace
 	assert.Equal(t, []string{"longhorn-system"}, nmpolWebhooks[0].NamespaceSelector.MatchExpressions[0].Values)
+}
+
+// TestBuildWebhookRules_MutatingPolicyBuiltInVersionPrecondition covers the
+// complete path from ResolveMutatingConfig to CreateMatchConditions. A wildcard
+// API version must not become an exact comparison such as "apps/*", which no
+// admitted object ever carries; a concrete version must keep its exact
+// comparison.
+func TestBuildWebhookRules_MutatingPolicyBuiltInVersionPrecondition(t *testing.T) {
+	tests := []struct {
+		name       string
+		controller string
+		version    string
+		wantExpr   string
+		wantKind   string
+		wantGroup  string
+		wantRes    string
+	}{
+		{
+			name:       "wildcard version matches every version in the group",
+			controller: "deployments.*.apps",
+			version:    "*",
+			wantExpr:   "(object.apiVersion.startsWith('apps/') && object.kind =='Deployment')",
+			wantKind:   "Deployment",
+			wantGroup:  "apps",
+			wantRes:    "deployments",
+		},
+		{
+			name:       "concrete version keeps exact matching",
+			controller: "deployments.v1.apps",
+			version:    "v1",
+			wantExpr:   "(object.apiVersion == 'apps/v1' && object.kind =='Deployment')",
+			wantKind:   "Deployment",
+			wantGroup:  "apps",
+			wantRes:    "deployments",
+		},
+		{
+			name:       "historical version generates exact matching condition and rule",
+			controller: "cronjobs.v1beta1.batch",
+			version:    "v1beta1",
+			wantExpr:   "(object.apiVersion == 'batch/v1beta1' && object.kind =='CronJob')",
+			wantKind:   "CronJob",
+			wantGroup:  "batch",
+			wantRes:    "cronjobs",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mpol := &policiesv1beta1.MutatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "built-in-version"},
+				Spec: policiesv1beta1.MutatingPolicySpec{
+					MatchConstraints: &admissionregistrationv1.MatchResources{
+						ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+							RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+								Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+								Rule: admissionregistrationv1.Rule{
+									APIGroups:   []string{""},
+									APIVersions: []string{"v1"},
+									Resources:   []string{"pods"},
+								},
+							},
+						}},
+					},
+					MatchConditions: []admissionregistrationv1.MatchCondition{{
+						Name:       "check",
+						Expression: "object.metadata.name != ''",
+					}},
+					Mutations: []admissionregistrationv1alpha1.Mutation{{
+						ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{
+							Expression: `Object{spec: Object.spec{containers: []}}`,
+						},
+					}},
+					AutogenConfiguration: &policiesv1beta1.MutatingPolicyAutogenConfiguration{
+						PodControllers: &policiesv1beta1.PodControllersGenerationConfiguration{
+							Controllers: []string{tt.controller},
+						},
+					},
+				},
+			}
+
+			expressionCache := NewExpressionCache()
+			expressionCache.AddPolicyExpressions(mpol.Spec.MatchConditions)
+			webhooks := buildWebhookRules(
+				config.NewDefaultConfiguration(false),
+				"", config.MutatingPolicyWebhookName, "/mpol",
+				0, DefaultWebhookTimeout, nil,
+				[]engineapi.GenericPolicy{engineapi.NewMutatingPolicy(mpol)},
+				expressionCache,
+			)
+			require.Len(t, webhooks, 1)
+
+			var targetCondition string
+			for _, mc := range webhooks[0].MatchConditions {
+				if strings.Contains(mc.Expression, tt.wantKind) {
+					targetCondition = mc.Expression
+				}
+				env, err := cel.NewEnv(
+					cel.OptionalTypes(),
+					cel.Variable("object", cel.MapType(cel.StringType, cel.DynType)),
+					cel.Variable("request", cel.MapType(cel.StringType, cel.DynType)),
+				)
+				require.NoError(t, err)
+				_, issues := env.Compile(mc.Expression)
+				assert.NoError(t, issues.Err(), "expression failed to compile: %s", mc.Expression)
+			}
+			require.NotEmpty(t, targetCondition, "expected an autogenerated match condition for %s", tt.wantKind)
+			assert.Contains(t, targetCondition, tt.wantExpr)
+			assert.NotContains(t, targetCondition, "apps/*")
+			assert.NotContains(t, targetCondition, "batch/*")
+
+			var foundRule bool
+			for _, rule := range webhooks[0].Rules {
+				if slices.Contains(rule.APIGroups, tt.wantGroup) && slices.Contains(rule.Resources, tt.wantRes) {
+					assert.Contains(t, rule.APIVersions, tt.version)
+					foundRule = true
+				}
+			}
+			assert.True(t, foundRule, "expected an autogenerated %s/%s resource rule with version %s", tt.wantGroup, tt.wantRes, tt.version)
+		})
+	}
 }
 
 func TestResolveNamespaceSelector(t *testing.T) {
@@ -1266,7 +1484,7 @@ func TestBuildWebhookRules_NamespacedPoliciesInDifferentNamespaces(t *testing.T)
 
 	webhooks := buildWebhookRules(
 		config.NewDefaultConfiguration(false),
-		"", config.NamespacedValidatingPolicyWebhookName, "/nvpol", 0, nil,
+		"", config.NamespacedValidatingPolicyWebhookName, "/nvpol", 0, DefaultWebhookTimeout, nil,
 		[]engineapi.GenericPolicy{teamA, teamB},
 		NewExpressionCache(),
 	)
@@ -1326,6 +1544,7 @@ func TestBuildWebhookRules_PoliciesWithDifferentSelectorsGetSeparateWebhooks(t *
 		config.ValidatingPolicyWebhookName,
 		"/vpol",
 		0,
+		DefaultWebhookTimeout,
 		nil,
 		policies,
 		NewExpressionCache(),
@@ -1385,6 +1604,7 @@ func TestBuildWebhookRules_PoliciesSharingSelectorsShareAWebhook(t *testing.T) {
 		config.ValidatingPolicyWebhookName,
 		"/vpol",
 		0,
+		DefaultWebhookTimeout,
 		nil,
 		policies,
 		NewExpressionCache(),
@@ -1436,6 +1656,7 @@ func TestBuildWebhookRules_NamespacedPoliciesInSameNamespaceShareAWebhook(t *tes
 		config.NamespacedValidatingPolicyWebhookName,
 		"/nvpol",
 		0,
+		DefaultWebhookTimeout,
 		nil,
 		policies,
 		NewExpressionCache(),
@@ -1528,7 +1749,8 @@ func TestBuildForJSONPolicies_ImageValidatingPolicyWebhookNamesDoNotCollide(t *t
 	cfg := config.NewDefaultConfiguration(false)
 
 	validating := &admissionregistrationv1.ValidatingWebhookConfiguration{}
-	assert.NoError(t, c.buildForJSONPoliciesValidation(cfg, nil, validating))
+	_, err := c.buildForJSONPoliciesValidation(cfg, nil, validating)
+	assert.NoError(t, err)
 	var validatingNames []string
 	for _, w := range validating.Webhooks {
 		validatingNames = append(validatingNames, w.Name)
@@ -1539,7 +1761,8 @@ func TestBuildForJSONPolicies_ImageValidatingPolicyWebhookNamesDoNotCollide(t *t
 	}, validatingNames)
 
 	mutating := &admissionregistrationv1.MutatingWebhookConfiguration{}
-	assert.NoError(t, c.buildForJSONPoliciesMutation(cfg, nil, mutating))
+	_, err = c.buildForJSONPoliciesMutation(cfg, nil, mutating)
+	assert.NoError(t, err)
 	var mutatingNames []string
 	for _, w := range mutating.Webhooks {
 		mutatingNames = append(mutatingNames, w.Name)
@@ -1548,4 +1771,72 @@ func TestBuildForJSONPolicies_ImageValidatingPolicyWebhookNamesDoNotCollide(t *t
 		config.ImageValidatingPolicyMutateWebhookName + "-fail",
 		config.NamespacedImageValidatingPolicyMutateWebhookName + "-fail",
 	}, mutatingNames)
+}
+
+func TestBuildWebhookRules_FineGrained_SharedCollisionTracking(t *testing.T) {
+	// Create a ValidatingPolicy with two conditions:
+	// 1. "defaults-" + 50 'a's (triggers autogen for Pod with prefix "autogen")
+	// 2. 50 'a's (triggers autogen for controllers with prefix "autogen-defaults")
+	// Without shared tracking across calls on the webhook, both produce the identical name.
+	vpol := &policiesv1beta1.ValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "test-shared-collision",
+		},
+		Spec: policiesv1beta1.ValidatingPolicySpec{
+			MatchConstraints: &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{
+					{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+							Rule: admissionregistrationv1.Rule{
+								APIGroups:   []string{""},
+								APIVersions: []string{"v1"},
+								Resources:   []string{"pods"},
+							},
+						},
+					},
+				},
+			},
+			MatchConditions: []admissionregistrationv1.MatchCondition{
+				{
+					Name:       "defaults-" + strings.Repeat("a", 50),
+					Expression: "true",
+				},
+				{
+					Name:       strings.Repeat("a", 50),
+					Expression: "true",
+				},
+			},
+			Validations: []admissionregistrationv1.Validation{
+				{
+					Expression: "true",
+				},
+			},
+		},
+	}
+
+	expressionCache := NewExpressionCache()
+	expressionCache.AddPolicyExpressions(vpol.GetMatchConditions())
+	webhooks := buildWebhookRules(
+		config.NewDefaultConfiguration(false),
+		"",
+		config.ValidatingPolicyWebhookName,
+		"/vpol",
+		0,
+		DefaultWebhookTimeout,
+		nil,
+		[]engineapi.GenericPolicy{engineapi.NewValidatingPolicy(vpol)},
+		expressionCache,
+	)
+
+	require.Len(t, webhooks, 1)
+	assert.NotEmpty(t, webhooks[0].MatchConditions)
+
+	seen := sets.New[string]()
+	for _, mc := range webhooks[0].MatchConditions {
+		assert.False(t, seen.Has(mc.Name), "duplicate matchCondition name found on webhook: %s", mc.Name)
+		seen.Insert(mc.Name)
+		assert.LessOrEqual(t, len(mc.Name), 63)
+		assert.Empty(t, validation.IsQualifiedName(mc.Name))
+	}
 }

@@ -10,9 +10,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/kyverno/kyverno/pkg/admissionpolicy"
-	kyvernov1informers "github.com/kyverno/kyverno/pkg/client/informers/externalversions/kyverno/v1"
 	policiesv1beta1informers "github.com/kyverno/kyverno/pkg/client/informers/externalversions/policies.kyverno.io/v1beta1"
-	kyvernov1listers "github.com/kyverno/kyverno/pkg/client/listers/kyverno/v1"
 	policiesv1beta1listers "github.com/kyverno/kyverno/pkg/client/listers/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	metaclient "github.com/kyverno/kyverno/pkg/clients/metadata"
@@ -29,9 +27,9 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/watch"
 	admissionregistrationv1informers "k8s.io/client-go/informers/admissionregistration/v1"
 	admissionregistrationv1alpha1informers "k8s.io/client-go/informers/admissionregistration/v1alpha1"
@@ -50,6 +48,8 @@ const (
 	Workers        = 1
 	ControllerName = "resource-report-controller"
 	maxRetries     = 5
+	// resyncKey is the queue key of a periodic re-evaluation
+	resyncKey = "resync"
 )
 
 type Resource struct {
@@ -63,6 +63,8 @@ type EventType string
 const (
 	Added    EventType = "ADDED"
 	Modified EventType = "MODIFIED"
+	// Replayed is a resource a restarted watcher hands out again; it is not new
+	Replayed EventType = "REPLAYED"
 	Deleted  EventType = "DELETED"
 	Stopped  EventType = "STOPPED"
 )
@@ -93,8 +95,6 @@ type controller struct {
 	client dclient.Interface
 
 	// listers
-	polLister      kyvernov1listers.PolicyLister
-	cpolLister     kyvernov1listers.ClusterPolicyLister
 	vpolLister     policiesv1beta1listers.ValidatingPolicyLister
 	nvpolLister    policiesv1beta1listers.NamespacedValidatingPolicyLister
 	mpolLister     policiesv1beta1listers.MutatingPolicyLister
@@ -118,8 +118,6 @@ type controller struct {
 
 func NewController(
 	client dclient.Interface,
-	polInformer kyvernov1informers.PolicyInformer,
-	cpolInformer kyvernov1informers.ClusterPolicyInformer,
 	vpolInformer policiesv1beta1informers.ValidatingPolicyInformer,
 	nvpolInformer policiesv1beta1informers.NamespacedValidatingPolicyInformer,
 	mpolInformer policiesv1beta1informers.MutatingPolicyInformer,
@@ -133,9 +131,7 @@ func NewController(
 	metaClient metaclient.UpstreamInterface,
 ) Controller {
 	c := controller{
-		client:     client,
-		polLister:  polInformer.Lister(),
-		cpolLister: cpolInformer.Lister(),
+		client: client,
 		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
 			workqueue.DefaultTypedControllerRateLimiter[any](),
 			workqueue.TypedRateLimitingQueueConfig[any]{Name: ControllerName},
@@ -145,36 +141,42 @@ func NewController(
 	}
 	if vpolInformer != nil {
 		c.vpolLister = vpolInformer.Lister()
+		c.refreshOnResync(vpolInformer.Informer())
 		if _, _, err := controllerutils.AddDefaultEventHandlers(logger, vpolInformer.Informer(), c.queue); err != nil {
 			logger.Error(err, "failed to register event handlers")
 		}
 	}
 	if nvpolInformer != nil {
 		c.nvpolLister = nvpolInformer.Lister()
+		c.refreshOnResync(nvpolInformer.Informer())
 		if _, _, err := controllerutils.AddDefaultEventHandlers(logger, nvpolInformer.Informer(), c.queue); err != nil {
 			logger.Error(err, "failed to register event handlers")
 		}
 	}
 	if mpolInformer != nil {
 		c.mpolLister = mpolInformer.Lister()
+		c.refreshOnResync(mpolInformer.Informer())
 		if _, _, err := controllerutils.AddDefaultEventHandlers(logger, mpolInformer.Informer(), c.queue); err != nil {
 			logger.Error(err, "failed to register event handlers")
 		}
 	}
 	if nmpolInformer != nil {
 		c.nmpolLister = nmpolInformer.Lister()
+		c.refreshOnResync(nmpolInformer.Informer())
 		if _, _, err := controllerutils.AddDefaultEventHandlers(logger, nmpolInformer.Informer(), c.queue); err != nil {
 			logger.Error(err, "failed to register event handlers")
 		}
 	}
 	if ivpolInformer != nil {
 		c.ivpolLister = ivpolInformer.Lister()
+		c.refreshOnResync(ivpolInformer.Informer())
 		if _, _, err := controllerutils.AddDefaultEventHandlers(logger, ivpolInformer.Informer(), c.queue); err != nil {
 			logger.Error(err, "failed to register event handlers")
 		}
 	}
 	if nivpolInformer != nil {
 		c.nivpolLister = nivpolInformer.Lister()
+		c.refreshOnResync(nivpolInformer.Informer())
 		if _, _, err := controllerutils.AddDefaultEventHandlers(logger, nivpolInformer.Informer(), c.queue); err != nil {
 			logger.Error(err, "failed to register event handlers")
 		}
@@ -203,14 +205,19 @@ func NewController(
 			logger.Error(err, "failed to register event handlers")
 		}
 	}
-	if _, _, err := controllerutils.AddDefaultEventHandlers(logger, polInformer.Informer(), c.queue); err != nil {
-		logger.Error(err, "failed to register event handlers")
-	}
-	if _, _, err := controllerutils.AddDefaultEventHandlers(logger, cpolInformer.Informer(), c.queue); err != nil {
-		logger.Error(err, "failed to register event handlers")
-	}
 	c.watchDeathChan = make(chan schema.GroupVersionResource, 100)
 	return &c
+}
+
+// refreshOnResync re-evaluates the watched kinds on a policy informer's resync. A policy target whose
+// CRD is registered after the policy changes no object, so nothing else would start watching it.
+func (c *controller) refreshOnResync(informer cache.SharedInformer) {
+	if err := controllerutils.AddResyncHandler(informer, func(metav1.Object) {
+		// one key for every policy, as each reconcile covers all of them
+		c.queue.Add(resyncKey)
+	}); err != nil {
+		logger.Error(err, "failed to register resync handler")
+	}
 }
 
 func (c *controller) Warmup(ctx context.Context) error {
@@ -300,14 +307,26 @@ func (c *controller) AddEventHandler(eventHandler EventHandler) {
 	}
 }
 
+func listResourceHashes(ctx context.Context, list func(context.Context, metav1.ListOptions) (*unstructured.UnstructuredList, error)) (map[types.UID]Resource, string, error) {
+	return controllerutils.ListIndexByUID(ctx, metav1.ListOptions{}, list, func(item runtime.Object) (types.UID, Resource) {
+		obj := item.(*unstructured.Unstructured)
+		return obj.GetUID(), Resource{
+			Hash:      reportutils.CalculateResourceHash(*obj),
+			Namespace: obj.GetNamespace(),
+			Name:      obj.GetName(),
+		}
+	})
+}
+
 func (c *controller) startWatcher(ctx context.Context, logger logr.Logger, gvr schema.GroupVersionResource, gvk schema.GroupVersionKind, errChan chan schema.GroupVersionResource) (*watcher, error) {
-	hashes := map[types.UID]Resource{}
+	var hashes map[types.UID]Resource
 	var resourceVersion string
 
 	w, ok := c.dynamicWatchers[gvr]
 	// if we never started a watcher for this resource before, list the resources initially
 	if !ok {
-		objs, err := c.client.GetDynamicInterface().Resource(gvr).List(ctx, metav1.ListOptions{})
+		var err error
+		hashes, resourceVersion, err = listResourceHashes(ctx, c.client.GetDynamicInterface().Resource(gvr).List)
 		if err != nil {
 			if apierrors.IsForbidden(err) {
 				logger.Error(err, "reports-controller is missing RBAC to list/watch this resource - "+
@@ -317,16 +336,6 @@ func (c *controller) startWatcher(ctx context.Context, logger logr.Logger, gvr s
 				logger.Error(err, "failed to list resources")
 			}
 			return nil, err
-		}
-		resourceVersion = objs.GetResourceVersion()
-		for _, obj := range objs.Items {
-			uid := obj.GetUID()
-			hash := reportutils.CalculateResourceHash(obj)
-			hashes[uid] = Resource{
-				Hash:      hash,
-				Namespace: obj.GetNamespace(),
-				Name:      obj.GetName(),
-			}
 		}
 		// we started watcher for this resource before, use the previously existing hashes
 	} else {
@@ -338,8 +347,12 @@ func (c *controller) startWatcher(ctx context.Context, logger logr.Logger, gvr s
 		resourceVersion = metadata.GetResourceVersion()
 		hashes = w.hashes
 	}
+	eventType := Added
+	if ok {
+		eventType = Replayed
+	}
 	for uid := range hashes {
-		c.notify(Added, uid, gvk, hashes[uid])
+		c.notify(eventType, uid, gvk, hashes[uid])
 	}
 
 	logger = logger.WithValues("resourceVersion", resourceVersion)
@@ -408,20 +421,7 @@ func kindsFromPolicyAndAutogen(matchConstraints *admissionregistrationv1.MatchRe
 func (c *controller) updateDynamicWatchers(ctx context.Context) error {
 	c.lock.Lock()
 	defer c.lock.Unlock()
-	clusterPolicies, err := utils.FetchClusterPolicies(c.cpolLister)
-	if err != nil {
-		return err
-	}
-	policies, err := utils.FetchPolicies(c.polLister, metav1.NamespaceAll)
-	if err != nil {
-		return err
-	}
-	kinds := utils.BuildKindSet(logger, utils.RemoveNonValidationPolicies(append(clusterPolicies, policies...)...)...)
 	gvkToGvr := map[schema.GroupVersionKind]schema.GroupVersionResource{}
-	for _, policyKind := range sets.List(kinds) {
-		group, version, kind, subresource := kubeutils.ParseKindSelector(policyKind)
-		c.addGVKToGVRMapping(group, version, kind, subresource, gvkToGvr)
-	}
 	restMapper, err := restmapper.GetRESTMapper(c.client)
 	if err != nil {
 		return err

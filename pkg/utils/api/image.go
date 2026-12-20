@@ -5,9 +5,7 @@ import (
 	"strconv"
 	"strings"
 
-	kyvernov1 "github.com/kyverno/kyverno/api/kyverno/v1"
 	"github.com/kyverno/kyverno/pkg/config"
-	"github.com/kyverno/kyverno/pkg/engine/jmespath"
 	"github.com/kyverno/kyverno/pkg/logging"
 	imageutils "github.com/kyverno/kyverno/pkg/utils/image"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -20,33 +18,37 @@ type ImageInfo struct {
 	ImagePullSecrets []string `json:"imagePullSecrets"`
 }
 
-var (
-	podExtractors               = BuildStandardExtractors("spec")
-	podControllerExtractors     = BuildStandardExtractors("spec", "template", "spec")
-	cronjobControllerExtractors = BuildStandardExtractors("spec", "jobTemplate", "spec", "template", "spec")
-	registeredExtractors        = map[string][]imageExtractor{
-		"Pod":                   podExtractors,
-		"DaemonSet":             podControllerExtractors,
-		"Deployment":            podControllerExtractors,
-		"ReplicaSet":            podControllerExtractors,
-		"ReplicationController": podControllerExtractors,
-		"StatefulSet":           podControllerExtractors,
-		"CronJob":               cronjobControllerExtractors,
-		"Job":                   podControllerExtractors,
+// podSpecPaths are the locations of the pod spec in each kind. registeredExtractors is built from it.
+var podSpecPaths = map[string][]string{
+	"Pod":                   {"spec"},
+	"DaemonSet":             {"spec", "template", "spec"},
+	"Deployment":            {"spec", "template", "spec"},
+	"ReplicaSet":            {"spec", "template", "spec"},
+	"ReplicationController": {"spec", "template", "spec"},
+	"StatefulSet":           {"spec", "template", "spec"},
+	"Job":                   {"spec", "template", "spec"},
+	"CronJob":               {"spec", "jobTemplate", "spec", "template", "spec"},
+}
+
+// registeredExtractors are the image extractors of each kind, built from its pod spec path.
+var registeredExtractors = func() map[string][]imageExtractor {
+	m := make(map[string][]imageExtractor, len(podSpecPaths))
+	for kind, path := range podSpecPaths {
+		m[kind] = BuildStandardExtractors(path...)
 	}
-)
+	return m
+}()
 
 type imageExtractor struct {
-	Fields   []string
-	Key      string
-	Value    string
-	Name     string
-	JMESPath string
+	Fields []string
+	Key    string
+	Value  string
+	Name   string
 }
 
 func (i *imageExtractor) ExtractFromResource(resource interface{}, cfg config.Configuration) (map[string]ImageInfo, error) {
 	imageInfo := map[string]ImageInfo{}
-	if err := extract(resource, []string{}, i.Key, i.Value, i.Fields, i.JMESPath, &imageInfo, cfg, []string{}); err != nil {
+	if err := extract(resource, []string{}, i.Key, i.Value, i.Fields, &imageInfo, cfg, []string{}); err != nil {
 		return nil, err
 	}
 	return imageInfo, nil
@@ -58,7 +60,6 @@ func extract(
 	keyPath string,
 	valuePath string,
 	fields []string,
-	jmesPath string,
 	imageInfos *map[string]ImageInfo,
 	cfg config.Configuration,
 	pullSecrets []string,
@@ -72,11 +73,11 @@ func extract(
 			for i, v := range typedObj {
 				switch v.(type) {
 				case map[string]interface{}:
-					if err := extract(v, append(path, strconv.Itoa(i)), keyPath, valuePath, fields[1:], jmesPath, imageInfos, cfg, pullSecrets); err != nil {
+					if err := extract(v, append(path, strconv.Itoa(i)), keyPath, valuePath, fields[1:], imageInfos, cfg, pullSecrets); err != nil {
 						return err
 					}
 				case []interface{}:
-					if err := extract(v, append(path, strconv.Itoa(i)), keyPath, valuePath, fields, jmesPath, imageInfos, cfg, pullSecrets); err != nil {
+					if err := extract(v, append(path, strconv.Itoa(i)), keyPath, valuePath, fields, imageInfos, cfg, pullSecrets); err != nil {
 						return err
 					}
 				}
@@ -86,7 +87,7 @@ func extract(
 			for i, v := range typedObj {
 				switch v.(type) {
 				case map[string]interface{}, []interface{}:
-					if err := extract(v, append(path, i), keyPath, valuePath, fields[1:], jmesPath, imageInfos, cfg, pullSecrets); err != nil {
+					if err := extract(v, append(path, i), keyPath, valuePath, fields[1:], imageInfos, cfg, pullSecrets); err != nil {
 						return err
 					}
 				}
@@ -122,23 +123,6 @@ func extract(
 			logging.V(4).Info("image information is not present", "pointer", pointer)
 			return nil
 		}
-		if jmesPath != "" {
-			// TODO: should be injected
-			jp := jmespath.New(cfg)
-			q, err := jp.Query(jmesPath)
-			if err != nil {
-				return fmt.Errorf("invalid jmespath %s: %v", jmesPath, err)
-			}
-			result, err := q.Search(value)
-			if err != nil {
-				return fmt.Errorf("failed to apply jmespath %s: %v", jmesPath, err)
-			}
-			resultStr, ok := result.(string)
-			if !ok {
-				return fmt.Errorf("jmespath %s must produce a string, but produced %v", jmesPath, result)
-			}
-			value = resultStr
-		}
 		if imageInfo, err := imageutils.GetImageInfo(value, cfg); err != nil {
 			return fmt.Errorf("invalid image '%s' (%s)", value, err.Error())
 		} else {
@@ -148,11 +132,11 @@ func extract(
 		return nil
 	}
 	currentPath := fields[0]
-	return extract(output[currentPath], append(path, currentPath), keyPath, valuePath, fields[1:], jmesPath, imageInfos, cfg, pullSecrets)
+	return extract(output[currentPath], append(path, currentPath), keyPath, valuePath, fields[1:], imageInfos, cfg, pullSecrets)
 }
 
 func BuildStandardExtractors(tags ...string) []imageExtractor {
-	extractors := make([]imageExtractor, 0, 3)
+	extractors := make([]imageExtractor, 0, 4)
 	for _, tag := range []string{"initContainers", "containers", "ephemeralContainers"} {
 		t := make([]string, 0, len(tags)+1+1)
 		t = append(t, tags...)
@@ -160,52 +144,27 @@ func BuildStandardExtractors(tags ...string) []imageExtractor {
 		t = append(t, "*")
 		extractors = append(extractors, imageExtractor{Fields: t, Key: "name", Value: "image", Name: tag})
 	}
+	// Image volumes (spec.volumes[*].image.reference) are pulled from a registry like
+	// container images, and the workload reads their files. The reference sits one
+	// level below the volume, so the extractor descends into `image` and reads
+	// `reference`, keyed by its JSON pointer since `image` carries no name. Volumes
+	// without an `image` field are skipped.
+	v := make([]string, 0, len(tags)+3)
+	v = append(v, tags...)
+	v = append(v, "volumes", "*", "image")
+	extractors = append(extractors, imageExtractor{Fields: v, Key: "", Value: "reference", Name: "imageVolumes"})
 	return extractors
 }
 
-func lookupImageExtractor(kind string, configs kyvernov1.ImageExtractorConfigs) []imageExtractor {
-	if configs != nil {
-		if extractorConfigs, ok := configs[kind]; ok {
-			extractors := make([]imageExtractor, 0, len(extractorConfigs))
-			for _, c := range extractorConfigs {
-				fields := func(input []string) []string {
-					output := []string{}
-					for _, i := range input {
-						o := strings.Trim(i, " ")
-						if o != "" {
-							output = append(output, o)
-						}
-					}
-					return output
-				}(strings.Split(c.Path, "/"))
-				name := c.Name
-				if name == "" {
-					name = "custom"
-				}
-				value := c.Value
-				if value == "" {
-					value = fields[len(fields)-1]
-					fields = fields[:len(fields)-1]
-				}
-				extractors = append(extractors, imageExtractor{
-					Fields:   fields,
-					Key:      c.Key,
-					Name:     name,
-					Value:    value,
-					JMESPath: c.JMESPath,
-				})
-			}
-			return extractors
-		}
-	}
+func lookupImageExtractor(kind string) []imageExtractor {
 	return registeredExtractors[kind]
 }
 
-func ExtractImagesFromResource(resource unstructured.Unstructured, configs kyvernov1.ImageExtractorConfigs, cfg config.Configuration) (map[string]map[string]ImageInfo, error) {
+func ExtractImagesFromResource(resource unstructured.Unstructured, cfg config.Configuration) (map[string]map[string]ImageInfo, error) {
 	infos := map[string]map[string]ImageInfo{}
 
 	// Extract images using existing logic (imagePullSecrets are now part of ImageInfo struct)
-	extractors := lookupImageExtractor(resource.GetKind(), configs)
+	extractors := lookupImageExtractor(resource.GetKind())
 	if extractors != nil && len(extractors) == 0 {
 		return nil, fmt.Errorf("no extractors found for %s", resource.GetKind())
 	}
@@ -217,4 +176,26 @@ func ExtractImagesFromResource(resource unstructured.Unstructured, configs kyver
 		}
 	}
 	return infos, nil
+}
+
+// ExtractImagePullSecrets returns the names in the pod spec's imagePullSecrets.
+// They apply to every image of the resource. Kinds without a known pod spec return nil.
+func ExtractImagePullSecrets(resource unstructured.Unstructured) []string {
+	path, ok := podSpecPaths[resource.GetKind()]
+	if !ok {
+		return nil
+	}
+	secrets, found, err := unstructured.NestedSlice(resource.Object, append(path, "imagePullSecrets")...)
+	if err != nil || !found {
+		return nil
+	}
+	var names []string
+	for _, secret := range secrets {
+		if secretMap, ok := secret.(map[string]any); ok {
+			if name, ok := secretMap["name"].(string); ok && name != "" && !strings.Contains(name, "/") {
+				names = append(names, name)
+			}
+		}
+	}
+	return names
 }

@@ -2,25 +2,30 @@ package evaluator
 
 import (
 	"context"
+	nethttp "net/http"
 
 	"github.com/google/cel-go/cel"
-	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/name"
 	policieskyvernoio "github.com/kyverno/api/api/policies.kyverno.io"
 	"github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	engine "github.com/kyverno/kyverno/pkg/cel/compiler"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
 	"github.com/kyverno/kyverno/pkg/cel/libs/gzip"
+	"github.com/kyverno/kyverno/pkg/cel/libs/imagedata"
 	"github.com/kyverno/kyverno/pkg/cel/libs/imageverify"
 	"github.com/kyverno/kyverno/pkg/config"
+	imagecredentials "github.com/kyverno/kyverno/pkg/image/verification/credentials"
 	ivpolvar "github.com/kyverno/kyverno/pkg/image/verification/variables"
 	"github.com/kyverno/kyverno/pkg/logging"
+	"github.com/kyverno/kyverno/pkg/registryconfig"
 	"github.com/kyverno/kyverno/pkg/toggle"
+	kubeutils "github.com/kyverno/kyverno/pkg/utils/kube"
 	"github.com/kyverno/sdk/extensions/cel/libs/globalcontext"
 	"github.com/kyverno/sdk/extensions/cel/libs/hash"
 	"github.com/kyverno/sdk/extensions/cel/libs/http"
 	"github.com/kyverno/sdk/extensions/cel/libs/image"
-	"github.com/kyverno/sdk/extensions/cel/libs/imagedata"
 	"github.com/kyverno/sdk/extensions/cel/libs/json"
 	"github.com/kyverno/sdk/extensions/cel/libs/math"
 	"github.com/kyverno/sdk/extensions/cel/libs/random"
@@ -29,8 +34,6 @@ import (
 	"github.com/kyverno/sdk/extensions/cel/libs/transform"
 	"github.com/kyverno/sdk/extensions/cel/libs/user"
 	"github.com/kyverno/sdk/extensions/cel/libs/yaml"
-	"github.com/kyverno/sdk/extensions/regcreds"
-	"github.com/kyverno/sdk/extensions/registryclient"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/apimachinery/pkg/util/version"
 	apiservercel "k8s.io/apiserver/pkg/cel"
@@ -65,17 +68,34 @@ type compilerImpl struct {
 }
 
 func (c *compilerImpl) Compile(ivpolicy policiesv1beta1.ImageValidatingPolicyLike, exceptions []*policiesv1beta1.PolicyException) (CompiledPolicy, field.ErrorList) {
-	var allErrs field.ErrorList
-
-	spec := ivpolicy.GetSpec()
-
-	// by default, try to use the options built globally from flags
-	authOpts, nameOpts := registryclient.GlobalOptsOrDefault(context.Background())
-	if spec.Credentials != nil {
-		authOpts, nameOpts = regcreds.RemoteOptsFromIvpolCredentials(c.lister, *spec.Credentials, config.KyvernoNamespace(), logging.GlobalLogger())
+	ivpolicy, allErrs := imagecredentials.ScopePolicy(ivpolicy)
+	if len(allErrs) != 0 {
+		return nil, allErrs
 	}
 
-	ivpolEnvSet, variablesProvider, err := c.createBaseIvpolEnv(libs.GetLibsCtx(), ivpolicy, authOpts)
+	lister := kubeutils.ScopeSecretLister(c.lister, ivpolicy.GetNamespace())
+	// A bare Secret name belongs to the policy's own namespace, and only a
+	// cluster-scoped policy falls back to Kyverno's. ScopePolicy has already
+	// rewritten namespaced references to canonical namespace/name, so this is
+	// belt-and-braces today, but it keeps a future path that reaches
+	// RemoteOptions without ScopePolicy from silently resolving bare names in
+	// the installation namespace again.
+	credentialNamespace := kubeutils.CredentialNamespace(lister, config.KyvernoNamespace())
+	spec := ivpolicy.GetSpec()
+
+	// by default, use the credentials configured globally from flags; a policy
+	// with its own credentials replaces them
+	cfg := registryconfig.Global()
+	keychains, nameOpts := cfg.Keychains(), cfg.NameOptions()
+	// the imagedata lib takes nil keychains for the global credentials, so its results can be cached
+	var imagedataKeychains []authn.Keychain
+	if spec.Credentials != nil {
+		keychains = imagecredentials.Keychains(lister, *spec.Credentials, credentialNamespace, logging.GlobalLogger())
+		nameOpts = imagecredentials.NameOptions(*spec.Credentials)
+		imagedataKeychains = keychains
+	}
+
+	ivpolEnvSet, variablesProvider, err := c.createBaseIvpolEnv(libs.GetLibsCtx(), ivpolicy, imagedataKeychains, nameOpts, cfg.Transport())
 	if err != nil {
 		return nil, append(allErrs, field.InternalError(nil, err))
 	}
@@ -181,6 +201,11 @@ func (c *compilerImpl) Compile(ivpolicy policiesv1beta1.ImageValidatingPolicyLik
 		return nil, allErrs
 	}
 
+	ivFuncs, err := imageverify.NewIvFuncs(logging.WithName("ivpol/imageverify").WithValues("policy", ivpolicy.GetName(), "namespace", ivpolicy.GetNamespace()), ivpolicy, lister, env.CELTypeAdapter(), matchImageReferences)
+	if err != nil {
+		return nil, field.ErrorList{field.InternalError(path, err)}
+	}
+
 	return &compiledPolicy{
 		namespace:             ivpolicy.GetNamespace(),
 		failurePolicy:         ivpolicy.GetFailurePolicy(toggle.FromContext(context.TODO()).ForceFailurePolicyIgnore()),
@@ -193,18 +218,20 @@ func (c *compilerImpl) Compile(ivpolicy policiesv1beta1.ImageValidatingPolicyLik
 		attestors:             compiledAttestors,
 		attestationList:       getAttestations(spec.Attestations),
 		nameOpts:              nameOpts,
-		authOpts:              authOpts,
+		keychains:             keychains,
+		lister:                lister,
+		transport:             cfg.Transport(),
 		exceptions:            compiledExceptions,
 		variables:             variables,
 		validationConfig:      spec.ValidationConfigurations,
 		trace:                 c.trace,
 		tracedMatchConditions: tracedMatchConditions,
 		tracedVariables:       tracedVariables,
-		ivFuncs:               imageverify.NewIvFuncs(logging.WithName("ivpol/imageverify").WithValues("policy", ivpolicy.GetName(), "namespace", ivpolicy.GetNamespace()), ivpolicy, c.lister, env.CELTypeAdapter(), matchImageReferences),
+		ivFuncs:               ivFuncs,
 	}, nil
 }
 
-func (c *compilerImpl) createBaseIvpolEnv(libsctx libs.Context, ivpol policiesv1beta1.ImageValidatingPolicyLike, remoteOpts []remote.Option) (*environment.EnvSet, *engine.VariablesProvider, error) {
+func (c *compilerImpl) createBaseIvpolEnv(libsctx libs.Context, ivpol policiesv1beta1.ImageValidatingPolicyLike, keychains []authn.Keychain, nameOpts []name.Option, transport nethttp.RoundTripper) (*environment.EnvSet, *engine.VariablesProvider, error) {
 	baseOpts := engine.DefaultEnvOptions()
 	baseOpts = append(baseOpts,
 		cel.Variable(engine.ResourceKey, resource.ContextType),
@@ -250,7 +277,9 @@ func (c *compilerImpl) createBaseIvpolEnv(libsctx libs.Context, ivpol policiesv1
 		imagedata.Lib(
 			imagedata.Context{ContextInterface: libsctx},
 			imagedata.Latest(),
-			remoteOpts,
+			keychains,
+			nameOpts,
+			transport,
 		),
 		imageverify.Lib(),
 		resource.Lib(
@@ -300,7 +329,7 @@ func (c *compilerImpl) createBaseIvpolEnv(libsctx libs.Context, ivpol policiesv1
 			IntroducedVersion: ivpolCompilerVersion,
 			EnvOptions:        baseOpts,
 		},
-		// libaries
+		// libraries
 		environment.VersionedOptions{
 			IntroducedVersion: ivpolCompilerVersion,
 			EnvOptions:        libEnvOpts,

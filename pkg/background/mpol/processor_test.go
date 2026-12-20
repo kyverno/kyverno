@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
-	kyvernov1 "github.com/kyverno/kyverno/api/kyverno/v1"
+	"github.com/kyverno/kyverno/api/kyverno"
 	kyvernov2 "github.com/kyverno/kyverno/api/kyverno/v2"
 	"github.com/kyverno/kyverno/pkg/background/common"
 	"github.com/kyverno/kyverno/pkg/cel/engine"
@@ -53,16 +53,16 @@ type fakeStatusControl struct {
 	successCalled bool
 }
 
-func (f *fakeStatusControl) Failed(name, msg string, genResources []kyvernov1.ResourceSpec) (*kyvernov2.UpdateRequest, error) {
+func (f *fakeStatusControl) Failed(name, msg string, genResources []kyverno.ResourceSpec) (*kyvernov2.UpdateRequest, error) {
 	f.failedCalled = true
 	f.failedMsg = msg
 	return &kyvernov2.UpdateRequest{}, nil
 }
-func (f *fakeStatusControl) Success(name string, genResources []kyvernov1.ResourceSpec) (*kyvernov2.UpdateRequest, error) {
+func (f *fakeStatusControl) Success(name string, genResources []kyverno.ResourceSpec) (*kyvernov2.UpdateRequest, error) {
 	f.successCalled = true
 	return &kyvernov2.UpdateRequest{}, nil
 }
-func (f *fakeStatusControl) Skip(name string, genResources []kyvernov1.ResourceSpec) (*kyvernov2.UpdateRequest, error) {
+func (f *fakeStatusControl) Skip(name string, genResources []kyverno.ResourceSpec) (*kyvernov2.UpdateRequest, error) {
 	f.successCalled = true
 	return &kyvernov2.UpdateRequest{}, nil
 }
@@ -240,6 +240,39 @@ func TestProcess_FilteredTargetSkipsEngine(t *testing.T) {
 				AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{},
 			},
 		},
+	}
+
+	assert.NoError(t, p.Process(ur))
+	eng.AssertNotCalled(t, "Evaluate")
+	assert.True(t, sc.successCalled)
+	assert.False(t, sc.failedCalled)
+}
+
+func TestProcess_PolicyOwnedByAnotherControllerCompletes(t *testing.T) {
+	kyvernoClient := fake.NewSimpleClientset(
+		&policiesv1beta1.MutatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "authz-pol"},
+			Spec: policiesv1beta1.MutatingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.MutatingPolicyEvaluationConfiguration{Mode: "Envoy"},
+			},
+		},
+	)
+	eng := &fakeEngine{}
+	sc := &fakeStatusControl{}
+	p := NewProcessor(
+		dclient.NewEmptyFakeClient(),
+		kyvernoClient,
+		eng,
+		meta.NewDefaultRESTMapper([]schema.GroupVersion{{Group: "", Version: "v1"}}),
+		&libs.FakeContextProvider{},
+		sc,
+		event.NewFake(),
+		nil,
+	)
+
+	ur := &kyvernov2.UpdateRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "ur-authz", Namespace: "default"},
+		Spec:       kyvernov2.UpdateRequestSpec{Policy: "authz-pol"},
 	}
 
 	assert.NoError(t, p.Process(ur))

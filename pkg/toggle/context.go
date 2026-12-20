@@ -8,19 +8,24 @@ var defaults Toggles = defaultToggles{}
 
 type Toggles interface {
 	ProtectManagedResources() bool
+	ProtectGenerationLabels() bool
 	ForceFailurePolicyIgnore() bool
 	EnableDeferredLoading() bool
 	GenerateValidatingAdmissionPolicy() bool
 	GenerateMutatingAdmissionPolicy() bool
 	DumpMutatePatches() bool
 	AllowHTTPInNamespacedPolicies() bool
-	BlockLegacyPolicyAPIs() bool
+	EnableMultiArchImageVerification() bool
 }
 
 type defaultToggles struct{}
 
 func (defaultToggles) ProtectManagedResources() bool {
 	return ProtectManagedResources.Enabled()
+}
+
+func (defaultToggles) ProtectGenerationLabels() bool {
+	return ProtectGenerationLabels.Enabled()
 }
 
 func (defaultToggles) ForceFailurePolicyIgnore() bool {
@@ -47,8 +52,8 @@ func (defaultToggles) AllowHTTPInNamespacedPolicies() bool {
 	return AllowHTTPInNamespacedPolicies.Enabled()
 }
 
-func (defaultToggles) BlockLegacyPolicyAPIs() bool {
-	return BlockLegacyPolicyAPIs.Enabled()
+func (defaultToggles) EnableMultiArchImageVerification() bool {
+	return EnableMultiArchImageVerification.Enabled()
 }
 
 type contextKey struct{}
