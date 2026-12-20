@@ -119,10 +119,13 @@ maintainer adds the label after you open the pull request, re-run the check.
 4. After the FCP, the author sets `status: accepted`. The **KDP check** fails
    a change to `accepted`, `implementing`, or `implemented` until the pull
    request has had the `final-comment-period` label for seven days.
-5. One approval from a core maintainer merges the KDP. The repository ruleset
-   requires that approval for changes under `docs/dev/kdp/`, and
-   [CODEOWNERS](../../../CODEOWNERS) assigns the review. A rejected KDP can
-   also merge with `status: rejected`, so the reasoning stays on record.
+5. One approval from a core maintainer merges the KDP. The required
+   **KDP approval** status stays pending until someone listed in
+   [`.github/KDP_APPROVERS`](../../../.github/KDP_APPROVERS) approves the
+   latest commit, and [CODEOWNERS](../../../CODEOWNERS) assigns the review.
+   The status updates within about 10 minutes of an approval; to update it
+   sooner, run the **KDP approval** workflow by hand. A rejected KDP can also
+   merge with `status: rejected`, so the reasoning stays on record.
 
 Acceptance guides implementation, but it doesn't guarantee a release or a
 delivery date, and it doesn't replace API review, tests, documentation, or
@@ -182,8 +185,20 @@ prs: []
 
 ## Maintaining a KDP
 
-A KDP is a design record, not user documentation. After a feature ships, the
-code, API reference, tests, and user documentation define current behavior.
+A KDP is a point-in-time design record, not a description of the current
+design. It records what was proposed and why, as of its `updated` date. The
+code drifts from it over time, and that's expected.
+
+When you need current behavior, use these sources, most authoritative first:
+
+1. The code and its tests.
+2. The API types in `api/` and the generated CRDs.
+3. Developer docs in `docs/dev/` and active notes in `docs/designs/`.
+4. User docs on [kyverno.io](https://kyverno.io).
+5. KDPs, for the reasoning behind a design.
+
+If a KDP disagrees with the code, the code is right. Don't change code to
+match a KDP; fix the code only when the behavior is a bug on its own terms.
 
 - Update an accepted KDP when an architectural or API decision changes
   materially during implementation.

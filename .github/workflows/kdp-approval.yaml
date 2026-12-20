@@ -1,0 +1,190 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+
+# Reports a "KDP approval" commit status on every open pull request. A pull
+# request that changes a Kyverno Design Proposal (docs/dev/kdp/) or the KDP
+# approval rules needs an approval from a login listed in
+# .github/KDP_APPROVERS; every other pull request gets a success status. The
+# process is described in docs/dev/kdp/README.md.
+#
+# To enforce it, mark the "KDP approval" status as required in the branch
+# ruleset.
+#
+# - The approver list is read from the default branch, never from the pull
+#   request, so a pull request can't add its own approver.
+# - Only the latest review from each listed approver counts, and only if it is
+#   an approval. Bots are never approvers: AI reviews stay advisory.
+# - The status is written through the API by pull_request_target and scheduled
+#   runs, which use this file from the default branch. Workflows from forks get
+#   a read-only token, so they can't write it.
+# - There is no review trigger, because a pull_request_review run would use the
+#   pull request's own copy of this file. The scheduled sweep picks up new
+#   approvals instead; run the workflow by hand to update a status sooner.
+#
+# The script is tested by .github/tests/kdp-approval.test.mjs, which reads the
+# first `script: |` block of this file.
+
+name: KDP approval
+
+on:
+  pull_request_target:
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - ready_for_review
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch: {}
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request_target' && github.event.pull_request.number || 'sweep' }}
+  cancel-in-progress: true
+
+jobs:
+  approval:
+    name: Sync KDP approval status
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    steps:
+      # No checkout: under pull_request_target this job holds a write token, so
+      # it never runs code from the pull request.
+      - name: Sync status
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const STATUS_CONTEXT = 'KDP approval';
+            const WRITE_DELAY_MS = Number(process.env.WRITE_DELAY_MS ?? 250);
+            const APPROVERS_FILE = '.github/KDP_APPROVERS';
+            const GATED = [
+              path => path.startsWith('docs/dev/kdp/'),
+              path => path === APPROVERS_FILE,
+              path => path === '.github/workflows/kdp-approval.yaml',
+            ];
+            const { owner, repo } = context.repo;
+            const targetUrl = `https://github.com/${owner}/${repo}/blob/HEAD/docs/dev/kdp/README.md#5-review-and-accept`;
+
+            async function readApprovers() {
+              const { data: repoInfo } = await github.rest.repos.get({ owner, repo });
+              let text;
+              try {
+                const { data } = await github.rest.repos.getContent({
+                  owner, repo, path: APPROVERS_FILE, ref: repoInfo.default_branch,
+                });
+                text = Buffer.from(data.content, data.encoding || 'base64').toString('utf8');
+              } catch (e) {
+                if (e.status !== 404) throw e;
+                return new Set();
+              }
+              return new Set(text.split('\n')
+                .map(l => l.replace(/#.*/, '').trim().replace(/^@/, '').toLowerCase())
+                .filter(l => l !== '' && !l.endsWith('[bot]')));
+            }
+
+            const PR_FIELDS = `
+              number headRefOid
+              files(first: 100) { pageInfo { hasNextPage } nodes { path } }
+              reviews(last: 100) { nodes { state author { login __typename } } }
+              commits(last: 1) { nodes { commit { status { context(name: "${STATUS_CONTEXT}") { state description } } } } }
+            `;
+
+            function toPr(node) {
+              const status = node.commits.nodes[0]?.commit.status?.context || null;
+              return {
+                number: node.number,
+                sha: node.headRefOid,
+                files: node.files.nodes.map(f => f.path),
+                moreFiles: node.files.pageInfo.hasNextPage,
+                reviews: node.reviews.nodes,
+                current: status ? { state: status.state.toLowerCase(), description: status.description } : null,
+              };
+            }
+
+            async function listOpenPrs() {
+              const prs = [];
+              let cursor = null;
+              do {
+                const res = await github.graphql(
+                  `query($owner: String!, $repo: String!, $cursor: String) {
+                    repository(owner: $owner, name: $repo) {
+                      pullRequests(states: OPEN, first: 50, after: $cursor) {
+                        pageInfo { hasNextPage endCursor }
+                        nodes { ${PR_FIELDS} }
+                      }
+                    }
+                  }`,
+                  { owner, repo, cursor }
+                );
+                const page = res.repository.pullRequests;
+                prs.push(...page.nodes.map(toPr));
+                cursor = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
+              } while (cursor);
+              return prs;
+            }
+
+            async function getPr(number) {
+              const res = await github.graphql(
+                `query($owner: String!, $repo: String!, $number: Int!) {
+                  repository(owner: $owner, name: $repo) { pullRequest(number: $number) { ${PR_FIELDS} } }
+                }`,
+                { owner, repo, number }
+              );
+              return toPr(res.repository.pullRequest);
+            }
+
+            async function changedFiles(pr) {
+              if (!pr.moreFiles) return pr.files;
+              const files = await github.paginate(github.rest.pulls.listFiles, {
+                owner, repo, pull_number: pr.number, per_page: 100,
+              });
+              return files.map(f => f.filename);
+            }
+
+            function want(pr, files, approvers) {
+              if (!files.some(f => GATED.some(match => match(f)))) {
+                return { state: 'success', description: 'No KDP changes' };
+              }
+              if (approvers.size === 0) {
+                return { state: 'failure', description: `No KDP approvers are listed in ${APPROVERS_FILE}` };
+              }
+              // The latest approving or blocking review of each person decides.
+              const latest = new Map();
+              for (const r of pr.reviews) {
+                const login = r.author?.login;
+                if (!login || r.author.__typename === 'Bot' || login.endsWith('[bot]')) continue;
+                if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state)) continue;
+                latest.set(login.toLowerCase(), { login, state: r.state });
+              }
+              const approved = [...latest.values()]
+                .filter(r => r.state === 'APPROVED' && approvers.has(r.login.toLowerCase()))
+                .map(r => `@${r.login}`);
+              if (approved.length > 0) {
+                return { state: 'success', description: `Approved by KDP approver ${approved.join(', ')}`.slice(0, 140) };
+              }
+              return { state: 'pending', description: `Needs an approval from a KDP approver (${APPROVERS_FILE})` };
+            }
+
+            const approvers = await readApprovers();
+            const prs = context.eventName === 'pull_request_target'
+              ? [await getPr(context.payload.pull_request.number)]
+              : await listOpenPrs();
+
+            let written = 0;
+            for (const pr of prs) {
+              const files = await changedFiles(pr);
+              const status = want(pr, files, approvers);
+              if (pr.current && pr.current.state === status.state && pr.current.description === status.description) continue;
+              // Space out writes: the first sweep writes a status on every open pull request.
+              if (written > 0) await new Promise(resolve => setTimeout(resolve, WRITE_DELAY_MS));
+              await github.rest.repos.createCommitStatus({
+                owner, repo, sha: pr.sha, context: STATUS_CONTEXT, target_url: targetUrl, ...status,
+              });
+              written++;
+              core.info(`#${pr.number}: ${status.state} — ${status.description}`);
+            }
+            core.info(`Checked ${prs.length} pull request(s), wrote ${written} status(es), ${approvers.size} approver(s) listed.`);
