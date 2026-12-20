@@ -30,6 +30,7 @@ func printCheckResult(
 	ctx := context.Background()
 	testCount := 1
 	for _, check := range checks {
+		matched := false
 		// filter engine responses
 		var matchingEngineResponses []engineapi.EngineResponse
 		for _, engineresponses := range responses.Trigger {
@@ -129,6 +130,7 @@ func printCheckResult(
 						row.Reason = errs.ToAggregate().Error()
 						rc.Fail++
 					}
+					matched = true
 					resultsTable.Add(row)
 					testCount++
 				}
@@ -160,10 +162,20 @@ func printCheckResult(
 						row.Reason = "The assertion succeeded but was expected to fail"
 						rc.Fail++
 					}
+					matched = true
 					resultsTable.Add(row)
 					testCount++
 				}
 			}
+		}
+		if !matched {
+			rc.Fail++
+			var row table.Row
+			row.ID = testCount
+			row.Result = color.ResultFail()
+			row.Reason = "Check matched no engine response"
+			resultsTable.Add(row)
+			testCount++
 		}
 	}
 	return nil

@@ -67,6 +67,7 @@ assert: {status: fail, message: "The label ` + "`team`" + ` is required."}`,
 	}, {
 		name:  "no match",
 		check: `{match: {policy: {metadata: {name: other}}}, assert: {status: fail}}`,
+		wantFail: 1,
 	}, {
 		name:    "invalid expression",
 		check:   `{assert: {(length(message)): 29}}`,
