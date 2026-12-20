@@ -65,6 +65,27 @@ var (
 // - helm review labels / selectors
 // - supports certs in cronjob
 
+// newConfiguration returns the cleanup controller configuration. It enables the PolicyException
+// flags because the deleting policy engine reads them.
+func newConfiguration(flagset *flag.FlagSet) internal.Configuration {
+	return internal.NewConfiguration(
+		internal.WithProfiling(),
+		internal.WithMetrics(),
+		internal.WithTracing(),
+		internal.WithKubeconfig(),
+		internal.WithPolicyExceptions(),
+		internal.WithLeaderElection(),
+		internal.WithKyvernoClient(),
+		internal.WithKyvernoDynamicClient(),
+		internal.WithEventsClient(),
+		internal.WithConfigMapCaching(),
+		internal.WithDeferredLoading(),
+		internal.WithMetadataClient(),
+		internal.WithFlagSets(flagset),
+		internal.WithRestConfig(),
+	)
+}
+
 func main() {
 	var (
 		dumpPayload                  bool
@@ -104,22 +125,7 @@ func main() {
 	flagset.IntVar(&maxGlobalContextEntries, "maxGlobalContextEntries", 0, "Maximum number of entries in the global context store. When the limit is reached, new entries are rejected and retried. A value of 0 means unbounded.")
 	flagset.BoolVar(&disableCertManagerController, "disableCertManagerController", false, "Disable the in-process certificate manager controller.")
 	// config
-	appConfig := internal.NewConfiguration(
-		internal.WithProfiling(),
-		internal.WithMetrics(),
-		internal.WithTracing(),
-		internal.WithKubeconfig(),
-		internal.WithPolicyExceptions(),
-		internal.WithLeaderElection(),
-		internal.WithKyvernoClient(),
-		internal.WithKyvernoDynamicClient(),
-		internal.WithEventsClient(),
-		internal.WithConfigMapCaching(),
-		internal.WithDeferredLoading(),
-		internal.WithMetadataClient(),
-		internal.WithFlagSets(flagset),
-		internal.WithRestConfig(),
-	)
+	appConfig := newConfiguration(flagset)
 	// parse flags
 	internal.ParseFlags(appConfig)
 	apicall.SetScopedTokenClientTimeout(apiCallTimeout)
