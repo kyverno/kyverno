@@ -1,7 +1,7 @@
 ---
 kdp: 19350
 issue: https://github.com/kyverno/kyverno/issues/19350
-title: Build-time CEL engine extensibility
+title: Extensible Kyverno engine
 authors:
   - "@JimBugwadia"
 status: draft
@@ -13,13 +13,14 @@ prs:
   - https://github.com/kyverno/kyverno/pull/19352
 ---
 
-# KDP 19350: Build-time CEL engine extensibility
+# KDP 19350: Extensible Kyverno engine
 
 - [Overview](#overview)
 - [Definitions](#definitions)
 - [Motivation](#motivation)
 - [Goals and non-goals](#goals-and-non-goals)
 - [Proposal](#proposal)
+- [Relationship to KDP 18479](#relationship-to-kdp-18479)
 - [Implementation](#implementation)
 - [Migration (optional)](#migration-optional)
 - [Security considerations](#security-considerations)
@@ -27,42 +28,59 @@ prs:
 - [Alternatives](#alternatives)
 - [Prior art](#prior-art)
 - [Unresolved questions](#unresolved-questions)
-- [Future work](#future-work)
 
 ## Overview
 
-Kyverno's CEL policy engines use a fixed set of CEL libraries, a fixed set of
-evaluation modes, and startup code that other programs can't import. To add a
-CEL function or a payload type today, you either change Kyverno itself or copy
+The Kyverno engine uses a fixed set of CEL libraries, a fixed set of payload
+types, and startup code that other programs can't import. To add a CEL
+function or a payload type today, you either change Kyverno itself or copy
 large parts of it into a separate server.
 
-This KDP lets you build your own Kyverno distribution: the standard Kyverno
-controllers and CLI, compiled with extra CEL libraries and payload types that
-you write in Go. The stock Kyverno binaries become the default distribution,
-built through the same extension points. Your distribution replaces stock
-Kyverno in a cluster. This KDP doesn't change any policy API.
+This KDP makes the Kyverno engine extensible. You add capabilities through two
+extension points, libraries and payload types, and Kyverno applies the same
+cost limits, request budgets, and guards to every extension. Extensions are
+delivered in phases:
+
+1. Build time: you compile Go libraries and payload types into your own
+   Kyverno distribution, which replaces stock Kyverno in a cluster.
+2. Declarative runtime: you add functions written in CEL as cluster
+   resources, without building a distribution.
+3. Sandboxed runtime: you add logic that CEL can't express as signed WASM
+   modules.
+4. Side by side: you run several distributions in one cluster.
+
+This KDP specifies phase 1 in full, and outlines phases 2 through 4. You're
+asked to accept the extension model and phase 1. Each later phase needs an
+amendment to this KDP, or a follow-up KDP, before implementation starts.
+Phase 1 adds no policy API fields or resources.
 
 ### Key concepts
 
-A Kyverno distribution is a set of binaries (the controllers and the CLI) that
-you build with one extension set. The extension set holds libraries and
-payload types. A library is a versioned bundle of CEL types, variables,
-constants, and functions, and each function overload declares its effects,
-which the host uses to apply request budgets, trace re-run rules, and runtime
-cost limits. The host supplies the dependencies that a library needs, such as
-a Kubernetes client. A payload type defines what `object` is and how it's
-decoded and matched. `Kubernetes` and `JSON` are built in, and schema-driven
-types from [KDP 18479](../18479-schema-driven-cel-processing/README.md) plug in
-the same way. For each policy, the environment builder combines the base
-environment with the libraries that apply to the policy's scope, and the
-policy type's compiler and evaluator use the result.
+The Kyverno engine compiles and evaluates policies in CEL environments that
+the environment builder creates. An extension set holds the extensions the
+engine can use: libraries and payload types. A library is a versioned bundle
+of CEL types, variables, constants, and functions, and each function overload
+declares its effects and repeatability, which the engine uses to apply request
+budgets, trace re-run rules, and runtime cost limits. The host supplies the
+dependencies that a library needs, such as a Kubernetes client. A payload type
+defines what `object` is and how it's decoded and matched. For each policy,
+the environment builder combines the base environment with the extensions that
+apply to the policy's scope. In phase 1, a Kyverno distribution is a set of
+binaries (the controllers and the CLI) built with one extension set.
 
 ## Definitions
 
+- Engine: the Kyverno CEL policy engine as a whole: the environment builder,
+  the compiler and evaluator for each policy type, the guards, and the
+  runtime cost limits.
+- Extension: a library or a payload type that adds to the engine.
 - Library: a named, versioned set of CEL functions, types, variables, and
   constants, for example `http`, `resource`, or a third-party `karta` library.
-- Extension set: the libraries and payload types that a distribution is built
-  with. It's an in-memory Go value, not a container registry.
+- Payload type: what a policy evaluates, together with the CEL declarations of
+  `object` and related variables. `Kubernetes` and `JSON` are the payload
+  types that exist today, as evaluation modes.
+- Extension set: the extensions available to the engine. It's an in-memory Go
+  value, not a container registry.
 - Scope: what the environment builder knows about the policy it builds an
   environment for: the policy type, payload type, policy namespace, and
   compatibility version.
@@ -70,15 +88,10 @@ policy type's compiler and evaluator use the result.
   reads, external calls, or writes.
 - Dependencies: runtime services that a library needs, such as a Kubernetes
   client, the global context store, or image data. A host supplies them.
-- Payload type: what a policy evaluates, together with the CEL declarations of
-  `object` and related variables. Kubernetes resources and JSON are the two
-  payload types that exist today, as evaluation modes.
-- Host: a process that compiles and evaluates policies, such as the admission
-  controller, the background controller, the reports controller, the cleanup
-  controller, or the CLI.
+- Host: a process that runs the engine, such as the admission controller, the
+  background controller, the reports controller, the cleanup controller, or
+  the CLI.
 - Distribution: the set of host binaries built with one extension set.
-- Engine: the compiler and evaluator for one policy type, such as
-  `ValidatingPolicy`.
 
 There are three kinds of version in this KDP:
 
@@ -143,25 +156,25 @@ obstacles:
 
 Goals:
 
-- Let you add CEL libraries and payload types to a Kyverno build with Go code,
-  without changing Kyverno.
-- Let a distribution run the standard controllers and CLI, with the standard
-  policy types, as soon as the first phase ships.
+- Define one extension model for the engine, with two extension points:
+  libraries and payload types.
 - Apply Kyverno's cost limits, request budgets, and trace guards to every
-  library, including third-party libraries.
-- Keep the behavior of the stock Kyverno binaries unchanged.
+  extension, however it's delivered.
+- Phase 1: let you add libraries and payload types with Go code at build time,
+  and run the standard controllers and CLI with them, without changing
+  Kyverno.
+- Phase 1: keep the behavior of the stock Kyverno binaries unchanged.
+- Phase 1: meet the [design requirements](#design-requirements-for-later-phases)
+  that phases 2 through 4 depend on.
 
 Non-goals:
 
-- Running a custom distribution next to stock Kyverno in the same cluster.
-  See [Future work](#future-work).
-- Changing any policy API. This KDP adds no fields and no resources.
-- Loading libraries at runtime, including `CELFunctions` resources, WASM
-  modules, and Go plugins.
+- New policy types or new hosts as extension points.
 - Adding any third-party library, such as a Karta library, to Kyverno core.
 - Defining the schema-driven payload type, which
   [KDP 18479](../18479-schema-driven-cel-processing/README.md) covers.
-- Moving the policy compilers and engines into the SDK.
+- Moving the policy compilers and evaluators into the SDK.
+- Specifying phases 2 through 4 in enough detail to implement them.
 
 ## Proposal
 
@@ -175,19 +188,21 @@ flowchart TB
         G[Guards and runtime cost]
     end
     subgraph KY["kyverno/kyverno"]
-        BL[Built-in libraries]
-        E[Policy engines]
+        BL[Built-in libraries and payload types]
+        E[Policy type compilers and evaluators]
         M["cmd/* Main(opts...)"]
     end
     BL --> I
     E --> B
     B --> G
     M --> E
-    S["Your extension set: built-ins + your libraries"] --> M
-    D["Your distribution: controllers + CLI"] --> M
+    S["Extension set"] --> M
+    P1["Phase 1: Go extensions, compiled in"] --> S
+    P2["Phase 2: CELFunctions resources"] -.-> S
+    P3["Phase 3: WASM modules"] -.-> S
 ```
 
-### Build a distribution
+### Phase 1: build a distribution
 
 Each Kyverno binary exports its `main` as a function that takes options. You
 write one small program for each binary that you need, all with the same
@@ -248,7 +263,7 @@ decided during implementation.
 
 ### Write a library
 
-Phase A defines one interface for libraries. The built-in libraries implement
+Phase 1 defines one interface for libraries. The built-in libraries implement
 it first:
 
 ```go
@@ -364,31 +379,119 @@ it changes behavior.
 
 ### Payload types
 
-Phase C replaces the closed list of evaluation modes with a `PayloadType`
+Phase 1 replaces the closed list of evaluation modes with a `PayloadType`
 interface: a name, the CEL declarations for `object` and related variables, a
 decoder, and match semantics. `Kubernetes` and `JSON` become built-in payload
-types, and the payload type from
-[KDP 18479](../18479-schema-driven-cel-processing/README.md) becomes another
-implementation. `spec.evaluation.mode` keeps selecting the payload type, and
-ownership by mode, in `pkg/cel/policies/mode.go`, doesn't change.
+types. `spec.evaluation.mode` keeps selecting the payload type, and ownership
+by mode, in `pkg/cel/policies/mode.go`, doesn't change. A distribution can
+compile in a Go payload type for a format that a schema can't describe.
+
+### Design requirements for later phases
+
+Phase 1 meets these requirements so that phases 2 through 4 don't need to
+redesign it:
+
+- Rebuild on change: the environment builder can rebuild the environments of
+  affected policies when the extension set changes. Phase 1 never changes an
+  extension set after startup, but the builder doesn't assume that it can't.
+  Runtime `PayloadSchema` resources from
+  [KDP 18479](../18479-schema-driven-cel-processing/README.md) are the first
+  case that needs this.
+- One set of guards: the traits table check, name rules, runtime cost floor,
+  and guard decorator apply to every extension, whether it's compiled in,
+  declared as a resource, or loaded as a module.
+- Room for a stricter tier: the `Library` interface allows a data-only tier,
+  in which the host builds every function from declarations, so that runtime
+  extensions can't register code outside the traits table.
+- Typed arguments from schemas: a function's argument and result types can
+  refer to types that a payload type declares, so that phase 2 functions can
+  work on schema-defined payloads.
+
+### Phase 2: declarative runtime extensions (outline)
+
+You add functions to the engine without building a distribution, with a
+`CELFunctions`-style resource. Function bodies are written in CEL, can have
+overloads for each resource type, and are inlined into policies when they're
+compiled. No new code runs in the process, and the existing cost estimator
+sees every call. Policies declare the libraries and versions they need, so
+that a missing or changed library is a clear policy error.
+
+For Karta, this phase can cover static helpers such as
+`karta.podTemplates(object)` without a custom binary, because each catalog
+definition uses fixed paths for each resource type.
+
+Questions this phase must answer: who can define functions and how RBAC
+applies, versioning and compatibility, namespacing of function names, cycle
+detection between functions, and how a function change triggers
+recompilation.
+
+### Phase 3: sandboxed runtime extensions (outline)
+
+You add logic that CEL can't express as WASM modules, distributed as signed
+OCI artifacts. Modules use the data-only declaration tier, run with fuel and
+memory limits, and receive dependencies only as explicit capabilities.
+
+Questions this phase must answer: the WASM runtime, the supply chain trust
+model, cost estimates for code that Kyverno can't inspect, and how modules
+are cached and updated.
+
+### Phase 4: side-by-side engines (outline)
+
+You run several distributions in one cluster, each owning its own policies.
+This needs an ownership field on policies and policy exceptions that extends
+the ownership check by `spec.evaluation.mode` in `pkg/cel/policies/mode.go`.
+
+Questions this phase must answer: webhook failure behavior when one
+distribution is down, how background scans, reports, cleanup, and
+`ValidatingAdmissionPolicy` generation respect ownership, how unknown owners
+are detected without making policy admission depend on timing, and whether
+admins register distributions with a cluster resource.
+
+## Relationship to KDP 18479
+
+[KDP 18479](../18479-schema-driven-cel-processing/README.md) proposes the
+`PayloadSchema` resource and `spec.evaluation.mode: Schema` with a
+`schemaRef`. It's the declarative runtime extension for payload types, as
+phase 2 is for functions:
+
+| Delivery | Libraries (functions) | Payload types (schemas) |
+| --- | --- | --- |
+| Build time | Phase 1: Go libraries compiled into a distribution | Phase 1: Go payload types compiled into a distribution |
+| Declarative at runtime | Phase 2: `CELFunctions` resources | KDP 18479: `PayloadSchema` and `mode: Schema` |
+| Sandboxed code at runtime | Phase 3: WASM modules | Phase 3: WASM decoders, if needed |
+
+- `Schema` is a built-in payload type whose instances come from
+  `PayloadSchema` resources.
+- KDP 18479 doesn't wait for this KDP. If it ships first, it adds `Schema` as
+  a third Kyverno-owned mode, and phase 1 moves `Kubernetes`, `JSON`, and
+  `Schema` behind the `PayloadType` interface without a behavior change. If
+  phase 1 ships first, `Schema` is the first new payload type.
+- Both KDPs share the rebuild-on-change requirement. A changed
+  `PayloadSchema` rebuilds the environments of the policies that use it.
+- Karta's targets are Kubernetes resources, which the `Kubernetes` payload
+  type already types, so Karta needs libraries rather than KDP 18479.
+  Integrations that evaluate other payloads, such as kyverno-authz and nono,
+  need KDP 18479.
 
 ## Implementation
 
-Each phase ships on its own. Phases A1 through A3 change no behavior. The
-extension API stays in an experimental package until the SDK publishes tagged
-releases.
+Phase 1 ships in steps. Each step ships on its own, and steps 1a through 1c
+change no behavior. The extension API stays in an experimental package until
+the SDK publishes tagged releases.
 
-### Phase A1: extension API in the SDK
+### Step 1a: extension API in the SDK
 
-1. Add `Library`, `Scope`, `FunctionTraits`, `Effects`, `RuntimeCost`,
-   dependency keys, and `extensions.Set` to an experimental SDK package.
+1. Add `Library`, `Scope`, `FunctionTraits`, `Effects`, `Repeat`,
+   `RuntimeCost`, dependency keys, and `extensions.Set` to an experimental SDK
+   package.
 2. Add the environment builder, with the traits table check, name rules, and
    option ordering.
 
 Proof: unit tests for the builder, including a library with an undeclared
-overload, a library with `EffectsUnset`, and a duplicate name.
+overload, a library with `EffectsUnset` or `RepeatUnset`, and a duplicate
+name.
 
-### Phase A2: one base environment
+### Step 1b: one base environment
 
 1. Align the `cel-go` versions of `kyverno/sdk` and `kyverno/kyverno`.
 2. Move the base environment from `pkg/cel/compiler` into the SDK as the only
@@ -402,7 +505,7 @@ Proof: existing unit, conformance, and Chainsaw tests pass without changes,
 and runtime cost results for the existing cost regression tests don't
 change.
 
-### Phase A3: Kyverno adopts the extension API
+### Step 1c: Kyverno adopts the extension API
 
 1. Wrap each built-in library in the `Library` interface, with its traits
    table.
@@ -413,9 +516,9 @@ change.
    pass image registry settings explicitly instead of through
    `registryconfig.Global()`.
 
-Proof: the same as phase A2.
+Proof: the same as step 1b.
 
-### Phase B: distributions
+### Step 1d: distributions
 
 1. Export each binary under `cmd/` as `Main(opts...)`, with an option for the
    extension set, and remove the global context assignments from the CLI.
@@ -426,29 +529,31 @@ Proof: the same as phase A2.
    traits table, runtime cost, and behavior when a trace re-runs an
    expression.
 
-At the end of phase B, a distribution can add libraries to every CEL policy
-type, run in a cluster, and test its policies with its own CLI.
+Exit criterion: a distribution with a third-party library, such as Karta,
+runs in a cluster in place of stock Kyverno, and tests its policies with its
+own CLI.
 
-### Phase C: payload types
+### Step 1e: payload types
 
-1. Add the `PayloadType` interface, and make `Kubernetes` and `JSON` built-in
-   payload types.
+1. Add the `PayloadType` interface, and make `Kubernetes` and `JSON`, and
+   `Schema` if KDP 18479 has shipped, built-in payload types.
 2. Let an extension set include payload types, so that a distribution can add
-   the payload type from
-   [KDP 18479](../18479-schema-driven-cel-processing/README.md).
+   its own.
 
 ## Migration (optional)
 
 - Policy authors: no changes.
 - Cluster operators: no changes for stock Kyverno.
 - SDK consumers, such as kyverno-authz: Go APIs move between packages, and the
-  global library context is removed. Each phase lists the moved packages in
+  global library context is removed. Each step lists the moved packages in
   its release notes, and the old packages remain as deprecated aliases for one
   minor release where practical.
 
 ## Security considerations
 
-- Stock Kyverno: phases A1 through A3 only restructure code, so the stock
+These apply to phase 1. Each later phase adds its own security section.
+
+- Stock Kyverno: steps 1a through 1c only restructure code, so the stock
   binaries keep the same libraries, cost limits, and guards. The proofs check
   that runtime cost results don't change.
 - Third-party code: a distribution runs third-party Go code in the admission
@@ -462,7 +567,7 @@ type, run in a cluster, and test its policies with its own CLI.
   The builder rejects missing or unset entries, and the interpreter decorator
   applies guards to every call, so a library can't skip guards by omission or
   by registering a function in an option closure. It can't prove that a
-  function marked `Pure` or `Repeatable` behaves that way. The conformance kit tests the claims it can.
+  function marked `Pure` or `Repeatable` behaves that way.
 - Runtime cost: a library can raise the runtime cost of its functions but not
   lower it below the generic rule, so a library can't make an expression look
   cheaper than Kyverno would price it.
@@ -480,12 +585,13 @@ type, run in a cluster, and test its policies with its own CLI.
 
 - The SDK becomes a public extension API. Kyverno maintainers commit to
   versioning it, starting with an experimental package.
-- Phase A2 moves about 3,500 lines of cost and guard code that makes security
+- Step 1b moves about 3,500 lines of cost and guard code that makes security
   decisions, across two repositories.
 - Distributions must match the `cel-go` and Kubernetes versions of Kyverno,
   which can cause dependency conflicts for library authors.
-- A distribution replaces stock Kyverno, so you can't try a library on a
-  subset of policies in a cluster that already runs stock Kyverno.
+- Until phase 4, a distribution replaces stock Kyverno, so you can't try a
+  library on a subset of policies in a cluster that already runs stock
+  Kyverno.
 
 ## Alternatives
 
@@ -494,22 +600,21 @@ type, run in a cluster, and test its policies with its own CLI.
 - Add each ecosystem library to core: simplest for users, but increases
   dependencies and attack surface, and couples Kyverno releases to other
   projects.
-- Side-by-side distributions now: an ownership field on every policy type, a
-  cluster-scoped class resource, and liveness checks. The first user doesn't
-  need it, and it changes v1 policy APIs. See [Future work](#future-work).
-- Move the policy compilers and engines into the SDK: lets a program reuse
+- Start with runtime extensions: phases 2 and 3 need the same environment
+  builder, dependency, and trait foundations, plus answers about supply chain
+  trust and cost for code Kyverno can't inspect. Building the foundations
+  first, at build time, lowers the risk.
+- Side by side first: an ownership field on every policy type, a cluster
+  resource for each distribution, and liveness checks. The first user doesn't
+  need it, and it changes v1 policy APIs, so it's phase 4.
+- Move the policy compilers and evaluators into the SDK: lets a program reuse
   them without importing `kyverno/kyverno`, but drags in the engine API,
   metrics, toggles, and report packages, with two-repository changes against
   an untagged SDK. Exported `Main` functions give distributions the same
   reuse for less.
-- Data-only library declarations: the host builds every function from data,
-  so no library can register code outside the traits table. It's stricter
-  than the traits table check, but the built-in libraries can't adopt it
-  without rewrites. It can become a stricter tier for runtime extensions.
-- Start with runtime extensions, such as a `CELFunctions` resource or WASM:
-  these need the same environment builder, dependency, and trait
-  foundations, plus answers about supply chain trust and cost for code
-  Kyverno can't inspect.
+- Data-only library declarations in phase 1: stricter than the traits table
+  check, but the built-in libraries can't adopt them without rewrites. They
+  become the tier for runtime extensions.
 - Go plugins: they work only on Linux with cgo, need identical toolchain and
   dependency versions, and can't be unloaded.
 - External calls: an integration exposes an HTTP service that policies call.
@@ -526,7 +631,10 @@ type, run in a cluster, and test its policies with its own CLI.
 - Kubernetes scheduler framework: out-of-tree plugins are compiled into a
   custom scheduler binary that replaces the default one.
 - Open Policy Agent: custom built-in functions are registered in Go and
-  compiled into a custom OPA binary.
+  compiled into a custom OPA binary, and WASM compiles policies for sandboxed
+  evaluation.
+- Envoy: native filters are compiled in, and WASM filters load at runtime,
+  the same split as phases 1 and 3.
 - `cel-go`: the `cel.Library` interface and versioned extension libraries,
   which this KDP builds on.
 
@@ -539,6 +647,7 @@ Before acceptance:
   `resource.Post` and needs its own deprecation path.
 - Should the experimental extension package live in `kyverno/sdk` or in
   `kyverno/kyverno` until the SDK publishes tagged releases?
+- Should phases 2 through 4 be amendments to this KDP, or separate KDPs?
 
 During implementation:
 
@@ -546,21 +655,9 @@ During implementation:
 - Whether the built-in libraries adopt function prefixes in a later
   compatibility version.
 
-## Future work
+Out of scope for phase 1:
 
-These need their own KDPs, and build on this one:
-
-- Side-by-side distributions: running a distribution next to stock Kyverno,
-  with an ownership field on policies and policy exceptions, extending the
-  ownership check in `pkg/cel/policies/mode.go`. It must also cover webhook
-  failure behavior, background scans, reports, cleanup, and
-  `ValidatingAdmissionPolicy` generation.
-- Policy library requirements: a policy field that lists the libraries and
-  versions a policy needs, for runtime extensions where the library set can
-  change.
-- Runtime extensions: `CELFunctions` resources and WASM modules, possibly with
-  a data-only declaration tier.
-- Moving the policy engines into the SDK, if programs outside the Kyverno
-  binaries need them.
+- Policy fields for library requirements, which phase 2 adds.
+- Any ownership field or resource, which phase 4 adds.
 - A builder that generates a distribution, its images, and Helm values from a
   manifest of library modules.
