@@ -213,9 +213,44 @@ func TestPlanGeneratingAdmissionCleanupTreatsObjectChangeAsInconclusive(t *testi
 	assert.True(t, deleted.queue)
 	assert.True(t, deleted.deleteDownstream)
 
+	rootQualified := cloneSecretPolicy(true, `.object.metadata.resourceVersion != .oldObject.metadata.resourceVersion`)
+	deletedRoot := planGeneratingAdmission(context.Background(), rootQualified, secretAdmission(admissionv1.Delete, "src", "source-secret"), unstructured.Unstructured{}, source)
+	assert.True(t, deletedRoot.queue)
+	assert.True(t, deletedRoot.deleteDownstream)
+
 	other := secretObject("src", "unrelated")
 	skipped := planGeneratingAdmission(context.Background(), policy, secretAdmission(admissionv1.Delete, "src", "unrelated"), unstructured.Unstructured{}, other)
 	assert.False(t, skipped.queue)
+}
+
+func TestPlanGeneratingAdmissionDeleteListedKeepsGenerateWhenAdmissionCannotDecide(t *testing.T) {
+	t.Parallel()
+	source := secretObject("src", "source-secret")
+	request := secretAdmission(admissionv1.Delete, "src", "source-secret")
+
+	namespacePolicy := cloneSecretPolicy(true, `namespaceObject.metadata.name == "src"`)
+	namespacePolicy.Spec.MatchConstraints.ResourceRules[0].Operations = []admissionregistrationv1.OperationType{
+		admissionregistrationv1.Delete,
+	}
+	deleted := planGeneratingAdmission(context.Background(), namespacePolicy, request, unstructured.Unstructured{}, source)
+	assert.True(t, deleted.queue)
+	assert.False(t, deleted.deleteDownstream, "a namespace condition the worker can evaluate must not become cleanup")
+
+	rootQualified := cloneSecretPolicy(true, `.namespaceObject.metadata.name == "src"`)
+	rootQualified.Spec.MatchConstraints.ResourceRules[0].Operations = []admissionregistrationv1.OperationType{
+		admissionregistrationv1.Delete,
+	}
+	deletedRoot := planGeneratingAdmission(context.Background(), rootQualified, request, unstructured.Unstructured{}, source)
+	assert.True(t, deletedRoot.queue)
+	assert.False(t, deletedRoot.deleteDownstream)
+
+	kyvernoOnly := cloneSecretPolicy(true, `resource.Get("v1", "secrets", "src", "source-secret") != null`)
+	kyvernoOnly.Spec.MatchConstraints.ResourceRules[0].Operations = []admissionregistrationv1.OperationType{
+		admissionregistrationv1.Delete,
+	}
+	deletedKyvernoOnly := planGeneratingAdmission(context.Background(), kyvernoOnly, request, unstructured.Unstructured{}, source)
+	assert.True(t, deletedKyvernoOnly.queue)
+	assert.False(t, deletedKyvernoOnly.deleteDownstream, "a Kyverno-only condition must not let cleanup replace listed DELETE generation")
 }
 
 func TestPlanGeneratingAdmissionDeleteListedFallsBackWhenEngineObjectMisses(t *testing.T) {
@@ -256,7 +291,7 @@ func TestPlanGeneratingAdmissionCleanupHonorsExcludeRules(t *testing.T) {
 	policy.Spec.MatchConstraints.ExcludeResourceRules = []admissionregistrationv1.NamedRuleWithOperations{{
 		ResourceNames: []string{"skip-me"},
 		RuleWithOperations: admissionregistrationv1.RuleWithOperations{
-			Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+			Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Delete},
 			Rule: admissionregistrationv1.Rule{
 				APIGroups:   []string{""},
 				APIVersions: []string{"v1"},
@@ -271,6 +306,28 @@ func TestPlanGeneratingAdmissionCleanupHonorsExcludeRules(t *testing.T) {
 
 	source := secretObject("src", "source-secret")
 	deleted := planGeneratingAdmission(context.Background(), policy, secretAdmission(admissionv1.Delete, "src", "source-secret"), unstructured.Unstructured{}, source)
+	assert.True(t, deleted.queue)
+	assert.True(t, deleted.deleteDownstream)
+}
+
+func TestPlanGeneratingAdmissionCleanupKeepsUpdateOnlyExcludeFromBlockingDelete(t *testing.T) {
+	t.Parallel()
+	policy := cloneSecretPolicy(true, `object.metadata.namespace == "src"`)
+	policy.Spec.MatchConstraints.ResourceRules[0].ResourceNames = nil
+	policy.Spec.MatchConstraints.ExcludeResourceRules = []admissionregistrationv1.NamedRuleWithOperations{{
+		ResourceNames: []string{"skip-me"},
+		RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+			Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Update},
+			Rule: admissionregistrationv1.Rule{
+				APIGroups:   []string{""},
+				APIVersions: []string{"v1"},
+				Resources:   []string{"secrets"},
+			},
+		},
+	}}
+
+	excludedOnUpdate := secretObject("src", "skip-me")
+	deleted := planGeneratingAdmission(context.Background(), policy, secretAdmission(admissionv1.Delete, "src", "skip-me"), unstructured.Unstructured{}, excludedOnUpdate)
 	assert.True(t, deleted.queue)
 	assert.True(t, deleted.deleteDownstream)
 }
@@ -323,6 +380,11 @@ func TestPlanGeneratingAdmissionDeleteKeepsTriggerWhenConditionReadsRequest(t *t
 	other := secretObject("other", "unrelated")
 	unrelated := planGeneratingAdmission(context.Background(), policy, secretAdmission(admissionv1.Delete, "other", "unrelated"), unstructured.Unstructured{}, other)
 	assert.False(t, unrelated.queue)
+
+	rootQualified := cloneSecretPolicy(true, `.request.operation == "CREATE" && .object.metadata.namespace == "src"`)
+	deletedRoot := planGeneratingAdmission(context.Background(), rootQualified, secretAdmission(admissionv1.Delete, "src", "source-secret"), unstructured.Unstructured{}, source)
+	assert.True(t, deletedRoot.queue)
+	assert.True(t, deletedRoot.deleteDownstream)
 }
 
 func TestConditionsMatchTreatsRequestAsInconclusiveOnCleanup(t *testing.T) {

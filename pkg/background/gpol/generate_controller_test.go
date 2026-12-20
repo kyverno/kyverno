@@ -236,91 +236,61 @@ func deleteDownstreamUR(t *testing.T, name, policyName string, trigger *unstruct
 	}
 }
 
-func TestProcessUR_DeleteDownstreamSkipsRejectedDelete(t *testing.T) {
-	policyName := "test-gpol"
-	trigger := makeUnstructured("", "", "v1", "ConfigMap", "trigger-cm", "tenant-a", "trigger-uid", nil)
-	downstream := makeUnstructured("", "", "v1", "ConfigMap", "generated-cm", "tenant-a", "downstream-uid", map[string]string{
-		common.GeneratePolicyLabel:     policyName,
-		common.GenerateTriggerUIDLabel: string(trigger.GetUID()),
-	})
-	client := &triggerClient{
-		MockClient: &MockClient{},
-		trigger:    trigger,
-	}
-	wm := deleteDownstreamWatchManager(client, policyName, downstream)
-	statusControl := &recordingStatusControl{}
-	controller := &CELGenerateController{
-		client:        client,
-		watchManager:  wm,
-		statusControl: statusControl,
-		eventGen:      testEventGen{},
-		log:           logging.WithName("test-gpol-controller"),
-	}
+func TestProcessUR_DeleteDownstream(t *testing.T) {
+	configMapGVR := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
+	tests := []struct {
+		name          string
+		triggerLabels map[string]string
+		gone          bool
+		wantDeleted   bool
+	}{{
+		name: "rejected delete keeps downstream",
+	}, {
+		name:          "rejected delete of generated trigger keeps downstream",
+		triggerLabels: map[string]string{common.GeneratePolicyLabel: "source-gpol"},
+	}, {
+		name:        "confirmed delete removes downstream",
+		gone:        true,
+		wantDeleted: true,
+	}}
 
-	require.NoError(t, controller.ProcessUR(deleteDownstreamUR(t, "ur-rejected-delete", policyName, trigger)))
-	assert.True(t, statusControl.failed, "a rejected DELETE must not remove downstreams")
-	assert.Contains(t, statusControl.message, "still exists")
-	assert.Empty(t, client.deleted)
-	assert.Contains(t, wm.dynamicWatchers[schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}].metadataCache, downstream.GetUID())
-}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			policyName := "test-gpol"
+			trigger := makeUnstructured("", "", "v1", "ConfigMap", "trigger-cm", "tenant-a", "trigger-uid", tt.triggerLabels)
+			downstream := makeUnstructured("", "", "v1", "ConfigMap", "generated-cm", "tenant-a", "downstream-uid", map[string]string{
+				common.GeneratePolicyLabel:     policyName,
+				common.GenerateTriggerUIDLabel: string(trigger.GetUID()),
+			})
+			client := &triggerClient{
+				MockClient: &MockClient{},
+				trigger:    trigger,
+				gone:       tt.gone,
+			}
+			wm := deleteDownstreamWatchManager(client, policyName, downstream)
+			statusControl := &recordingStatusControl{}
+			controller := &CELGenerateController{
+				client:        client,
+				watchManager:  wm,
+				statusControl: statusControl,
+				eventGen:      testEventGen{},
+				log:           logging.WithName("test-gpol-controller"),
+			}
 
-func TestProcessUR_DeleteDownstreamSkipsRejectedLabeledTriggerDelete(t *testing.T) {
-	policyName := "test-gpol"
-	trigger := makeUnstructured("", "", "v1", "ConfigMap", "trigger-cm", "tenant-a", "trigger-uid", map[string]string{
-		common.GeneratePolicyLabel: "source-gpol",
-	})
-	downstream := makeUnstructured("", "", "v1", "ConfigMap", "generated-cm", "tenant-a", "downstream-uid", map[string]string{
-		common.GeneratePolicyLabel:     policyName,
-		common.GenerateTriggerUIDLabel: string(trigger.GetUID()),
-	})
-	client := &triggerClient{
-		MockClient: &MockClient{},
-		trigger:    trigger,
+			require.NoError(t, controller.ProcessUR(deleteDownstreamUR(t, "ur-delete-downstream", policyName, trigger)))
+			if tt.wantDeleted {
+				assert.False(t, statusControl.failed, "a confirmed DELETE must clean up downstreams: %s", statusControl.message)
+				assert.True(t, statusControl.success)
+				assert.Equal(t, []string{"ConfigMap/tenant-a/generated-cm"}, client.deleted)
+				assert.NotContains(t, wm.dynamicWatchers[configMapGVR].metadataCache, downstream.GetUID())
+				return
+			}
+			assert.True(t, statusControl.failed, "a rejected DELETE must not remove downstreams")
+			assert.Contains(t, statusControl.message, "still exists")
+			assert.Empty(t, client.deleted)
+			assert.Contains(t, wm.dynamicWatchers[configMapGVR].metadataCache, downstream.GetUID())
+		})
 	}
-	wm := deleteDownstreamWatchManager(client, policyName, downstream)
-	statusControl := &recordingStatusControl{}
-	controller := &CELGenerateController{
-		client:        client,
-		watchManager:  wm,
-		statusControl: statusControl,
-		eventGen:      testEventGen{},
-		log:           logging.WithName("test-gpol-controller"),
-	}
-
-	require.NoError(t, controller.ProcessUR(deleteDownstreamUR(t, "ur-rejected-labeled-delete", policyName, trigger)))
-	assert.True(t, statusControl.failed, "a rejected DELETE of a generated trigger must not remove downstreams")
-	assert.Contains(t, statusControl.message, "still exists")
-	assert.Empty(t, client.deleted)
-	assert.Contains(t, wm.dynamicWatchers[schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}].metadataCache, downstream.GetUID())
-}
-
-func TestProcessUR_DeleteDownstreamRemovesDownstreamsAfterConfirmedDelete(t *testing.T) {
-	policyName := "test-gpol"
-	trigger := makeUnstructured("", "", "v1", "ConfigMap", "trigger-cm", "tenant-a", "trigger-uid", nil)
-	downstream := makeUnstructured("", "", "v1", "ConfigMap", "generated-cm", "tenant-a", "downstream-uid", map[string]string{
-		common.GeneratePolicyLabel:     policyName,
-		common.GenerateTriggerUIDLabel: string(trigger.GetUID()),
-	})
-	client := &triggerClient{
-		MockClient: &MockClient{},
-		trigger:    trigger,
-		gone:       true,
-	}
-	wm := deleteDownstreamWatchManager(client, policyName, downstream)
-	statusControl := &recordingStatusControl{}
-	controller := &CELGenerateController{
-		client:        client,
-		watchManager:  wm,
-		statusControl: statusControl,
-		eventGen:      testEventGen{},
-		log:           logging.WithName("test-gpol-controller"),
-	}
-
-	require.NoError(t, controller.ProcessUR(deleteDownstreamUR(t, "ur-confirmed-delete", policyName, trigger)))
-	assert.False(t, statusControl.failed, "a confirmed DELETE must clean up downstreams: %s", statusControl.message)
-	assert.True(t, statusControl.success)
-	assert.Equal(t, []string{"ConfigMap/tenant-a/generated-cm"}, client.deleted)
-	assert.NotContains(t, wm.dynamicWatchers[schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}].metadataCache, downstream.GetUID())
 }
 
 func TestProcessUR_FilteredTriggerSkipsEngine(t *testing.T) {

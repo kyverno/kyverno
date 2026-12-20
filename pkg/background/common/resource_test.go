@@ -330,6 +330,19 @@ func TestGetTrigger_DeleteOperation_LabeledTriggerConfirmedDelete(t *testing.T) 
 	assert.Equal(t, types.UID("deleted-uid-123"), result.GetUID())
 }
 
+func TestGetTrigger_DeleteOperation_LabeledNonTriggerFetchesOriginalTrigger(t *testing.T) {
+	client := newFakeClientWithNamespace("source-ns", "trigger-uid", nil)
+	spec := makeNamespaceSpec("source-ns", "trigger-uid")
+	urSpec := deleteURSpec(`{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"generated-ns","uid":"generated-uid","labels":{"generate.kyverno.io/policy-name":"source-gpol"}}}`, spec)
+
+	result, err := GetTrigger(client, urSpec, 0, logr.Discard())
+
+	assert.NoError(t, err)
+	assert.NotNil(t, result, "deleting a generated non-trigger must still resolve the original trigger")
+	assert.Equal(t, "source-ns", result.GetName())
+	assert.Equal(t, types.UID("trigger-uid"), result.GetUID())
+}
+
 func TestGetTrigger_DeleteOperation_TransientLookupError(t *testing.T) {
 	client := &fakeListClient{
 		Interface:      dclient.NewEmptyFakeClient(),

@@ -82,7 +82,9 @@ func deletedObjectIsTrigger(obj unstructured.Unstructured, spec kyverno.Resource
 	if spec.UID != "" && obj.GetUID() != "" {
 		return spec.UID == obj.GetUID()
 	}
-	return spec.Name == obj.GetName() && spec.Namespace == obj.GetNamespace() && (spec.Kind == "" || spec.Kind == obj.GetKind())
+	return spec.Name == obj.GetName() &&
+		spec.Namespace == obj.GetNamespace() &&
+		(spec.Kind == "" || spec.Kind == obj.GetKind())
 }
 
 func getTriggerForUpdateOperation(client dclient.Interface, spec kyvernov2.UpdateRequestSpec, i int, logger logr.Logger) (*unstructured.Unstructured, error) {

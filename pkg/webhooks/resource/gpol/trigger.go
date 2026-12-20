@@ -3,6 +3,7 @@ package gpol
 import (
 	"context"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/google/cel-go/cel"
@@ -39,8 +40,8 @@ type admissionPlan struct {
 // checks happen here, before an UpdateRequest is written.
 //
 // A check that cannot be evaluated (a Kyverno-only CEL function, a namespace
-// selector) does not exclude the request. The background engine still matches
-// before it generates.
+// selector, a namespaceObject condition) does not exclude the request. The
+// background engine still matches before it generates.
 func planGeneratingAdmission(
 	ctx context.Context,
 	policy policiesv1beta1.GeneratingPolicyLike,
@@ -109,7 +110,8 @@ var (
 	matchLive = matchMode{enforceOperation: true, retryEmptyObject: true, failOpen: true}
 	// matchCleanup looks at the previous object and ignores the listed operation.
 	matchCleanup = matchMode{cleanup: true, retryEmptyObject: true, failOpen: true}
-	// matchDeleteGenerate requires a definite match on the engine DELETE objects.
+	// matchDeleteGenerate requires a definite evaluation match on the engine
+	// DELETE objects. Compile failures and namespaceObject conditions are skipped.
 	matchDeleteGenerate = matchMode{enforceOperation: true}
 )
 
@@ -157,13 +159,13 @@ func listsDelete(constraints admissionregistrationv1.MatchResources) bool {
 	return false
 }
 
-// widenOperations adds operation to every include and exclude rule so a name
-// and selector check still runs when synchronize observes an operation the
-// policy did not list.
+// widenOperations adds operation to include rules so a name and selector check
+// still runs when synchronize observes an operation the policy did not list.
+// Exclude rules stay as written: an UPDATE-only exclude must not hide DELETE
+// cleanup for a resource that generated on CREATE.
 func widenOperations(in admissionregistrationv1.MatchResources, operation admissionregistrationv1.OperationType) admissionregistrationv1.MatchResources {
 	out := in.DeepCopy()
 	widenRuleOperations(out.ResourceRules, operation)
-	widenRuleOperations(out.ExcludeResourceRules, operation)
 	return *out
 }
 
@@ -212,8 +214,9 @@ func constraintsMatch(
 var triggerMatcher = matching.NewMatcher()
 
 // conditionsMatch is false only when a match condition evaluates to false.
-// A condition that cannot be compiled or evaluated here is ignored so a
-// Kyverno-only function cannot hide a real trigger from synchronize.
+// A condition that cannot be compiled here, or that reads namespaceObject, is
+// ignored so a Kyverno-only function or a missing namespace cannot hide a real
+// trigger. Evaluation errors still follow mode.failOpen.
 //
 // On the cleanup path the admission operation is no longer the one that
 // created the trigger. A condition that reads request is inconclusive there:
@@ -243,11 +246,15 @@ func conditionsMatch(
 		if mode.cleanup && (referencesRequest(condition.Expression) || referencesObjectChange(condition.Expression)) {
 			continue
 		}
+		if referencesIdent(condition.Expression, compiler.NamespaceObjectKey) {
+			// Admission has no namespace object. The worker resolves it before
+			// it generates, so a namespace condition must not decide here.
+			continue
+		}
 		program, ok := compileMatchCondition(condition.Expression)
 		if !ok {
-			if !mode.failOpen {
-				return false
-			}
+			// A Kyverno-only function cannot be compiled in this pre-filter.
+			// Skipping it leaves the decision to the worker.
 			continue
 		}
 		result, err := evalMatchCondition(evalCtx, program, activation)
@@ -378,7 +385,7 @@ func referencesObjectChange(expression string) bool {
 }
 
 func referencesIdent(expression, ident string) bool {
-	env, err := getRequestIdentParseEnv()
+	env, err := matchConditionEnv()
 	if err != nil {
 		return true
 	}
@@ -391,24 +398,12 @@ func referencesIdent(expression, ident string) bool {
 		if found || node == nil {
 			return
 		}
-		if node.Kind() == celast.IdentKind && node.AsIdent() == ident {
+		if node.Kind() == celast.IdentKind && strings.TrimPrefix(node.AsIdent(), ".") == ident {
+			// The parser keeps the leading dot of a root-qualified name such as .object.
 			found = true
 		}
 	}))
 	return found
-}
-
-var (
-	parsedRequestEnv     *cel.Env
-	errParsedRequestEnv  error
-	parsedRequestEnvOnce sync.Once
-)
-
-func getRequestIdentParseEnv() (*cel.Env, error) {
-	parsedRequestEnvOnce.Do(func() {
-		parsedRequestEnv, errParsedRequestEnv = cel.NewEnv(cel.OptionalTypes())
-	})
-	return parsedRequestEnv, errParsedRequestEnv
 }
 
 func compileMatchCondition(expression string) (cel.Program, bool) {

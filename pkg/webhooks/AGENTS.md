@@ -23,7 +23,8 @@ by its own handler package under `pkg/webhooks/resource/`:
   when a rule lists `DELETE` and the engine admission objects match. `*` is not a generate-on-delete
   rule. Otherwise, with synchronize, it checks the previous object so downstream resources can be
   removed. A DELETE match condition that errors because `object` is empty is retried against the
-  deleted resource on that cleanup path.
+  deleted resource on that cleanup path. Conditions that read `namespaceObject` are left to the
+  worker, because this handler has no namespace object.
   An UPDATE that stops matching uses the same previous-object check. A request that is
   not a trigger creates no `UpdateRequest`. A dry-run request
   returns immediately with no `UpdateRequest` created

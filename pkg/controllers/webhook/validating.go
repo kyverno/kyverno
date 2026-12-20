@@ -23,6 +23,7 @@ import (
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 )
 
@@ -59,11 +60,12 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 			}
 			usedConditionNames := sets.New[string]()
 			matchConditions := webhookMatchConditions(webhookPolicyConditions(policy, expressionCache, p.GetMatchConditions()))
-			if spec := generatingPolicySpec(policy); spec != nil && spec.SynchronizationEnabled() {
-				// For synchronize-enabled generating policies, match conditions must only
-				// filter CREATE requests at the API server. UPDATE and DELETE requests
-				// must always reach Kyverno so that a trigger that stops matching the
-				// policy can have its downstream resources cleaned up.
+			if generatingMatchConditionsFilterCreateOnly(policy) {
+				// Match conditions must only filter CREATE when the webhook can
+				// also receive UPDATE or DELETE. Kubernetes sets object to null
+				// on DELETE, so an object condition would error before Kyverno
+				// runs. Synchronize also needs those requests so a trigger that
+				// stops matching can have its downstream resources cleaned up.
 				matchConditions = restrictMatchConditionsToCreate(matchConditions)
 			}
 			if ok := autogen.CanAutoGen(ptr.To(p.GetMatchConstraints())); ok {
@@ -459,10 +461,10 @@ func compilableConditions(celExpressionCache *expressionCache, conditions []admi
 	if err != nil {
 		logger.V(6).Info("skip building the webhook with Kubernetes unknown match conditions", "error", err.ToAggregate().Error())
 	}
-	if len(valid) == 0 {
-		if len(conditions) == 0 {
-			return conditions
-		}
+	if keepPartial && !webhookSafeMatchConditions(valid) {
+		// Expression failures are safe to drop. A retained list the API server
+		// would reject, such as more than 64 conditions or duplicate names,
+		// must not be registered.
 		return nil
 	}
 	if len(valid) == len(conditions) {
@@ -472,6 +474,20 @@ func compilableConditions(celExpressionCache *expressionCache, conditions []admi
 		return valid
 	}
 	return nil
+}
+
+func webhookSafeMatchConditions(conditions []admissionregistrationv1.MatchCondition) bool {
+	if len(conditions) > 64 {
+		return false
+	}
+	names := sets.New[string]()
+	for _, condition := range conditions {
+		if len(validation.IsQualifiedName(condition.Name)) > 0 || names.Has(condition.Name) {
+			return false
+		}
+		names.Insert(condition.Name)
+	}
+	return true
 }
 
 // generatingWebhookRule keeps the operations the policy lists. CONNECT is
@@ -521,12 +537,31 @@ func generatingPolicySpec(policy engineapi.GenericPolicy) *policiesv1beta1.Gener
 	return nil
 }
 
+// generatingMatchConditionsFilterCreateOnly reports whether generating-policy
+// match conditions must be limited to CREATE. Synchronize registers UPDATE and
+// DELETE, and a listed DELETE or wildcard also delivers those operations.
+func generatingMatchConditionsFilterCreateOnly(policy engineapi.GenericPolicy) bool {
+	spec := generatingPolicySpec(policy)
+	if spec == nil {
+		return false
+	}
+	if spec.SynchronizationEnabled() {
+		return true
+	}
+	for _, rule := range extractGenericPolicy(policy).GetMatchConstraints().ResourceRules {
+		ops := generatingWebhookOperations(rule.Operations, false)
+		if slices.Contains(ops, admissionregistrationv1.Delete) || slices.Contains(ops, admissionregistrationv1.OperationAll) {
+			return true
+		}
+	}
+	return false
+}
+
 // restrictMatchConditionsToCreate rewrites match conditions so that they only
 // filter CREATE admission requests, letting all other operations through to
-// Kyverno. This is required for synchronize-enabled generating policies: a
-// trigger UPDATE that no longer satisfies the match conditions (or a DELETE of
-// such a trigger) must still be observed so the previously generated downstream
-// resources can be deleted.
+// Kyverno. This is required when a generating webhook can receive UPDATE or
+// DELETE: a trigger UPDATE that no longer satisfies the match conditions, or a
+// DELETE whose object is null, must still reach Kyverno.
 func restrictMatchConditionsToCreate(conditions []admissionregistrationv1.MatchCondition) []admissionregistrationv1.MatchCondition {
 	if len(conditions) == 0 {
 		return conditions
