@@ -180,6 +180,7 @@ func main() {
     admission.Run(
         admission.WithRegistry(registry),
         admission.WithEngineClass("karta"),
+        admission.WithController("example.com/karta-kyverno"),
     )
 }
 ```
@@ -204,8 +205,14 @@ type Library interface {
     Name() string                    // "karta"
     Version() *version.Version
     Applies(PolicyType, PayloadType) bool
-    Types(Dependencies) ([]cel.EnvOption, error)     // types and constants only
+    Types(Dependencies) ([]cel.EnvOption, error)     // types, constants, variables
     Functions(Dependencies) ([]Function, error)
+    Bindings(Dependencies) (Binder, error)            // request-scoped values
+}
+
+// Binder supplies the values of a library's variables for one evaluation.
+type Binder interface {
+    Bind(ctx context.Context, req RequestContext) (map[string]any, error)
 }
 
 type Function struct {
@@ -240,7 +247,11 @@ checks apply to every overload of every library:
 - Every handler receives a context that carries the request deadline.
 - `Cost` feeds the static cost estimate for that overload.
 
-`Types` returns only type and constant declarations. After the host builds an
+`Types` returns only type, constant, and variable declarations. `Bindings`
+returns the values for those variables on each evaluation. The built-in
+libraries move their current `ProgramOptions` and request-scoped globals, such
+as `http`, `json`, `yaml`, `resource`, and `globalContext`, to `Bindings`
+without changing behavior. A library without variables returns `nil`. After the host builds an
 environment, it compares the declared functions with the functions in the
 environment, and fails the build if a library added a function it didn't
 declare through `Functions`.
@@ -290,21 +301,39 @@ version (`v1.2`). A registered library satisfies the request when its major
 version is the same and its minor version is the same or higher. A registry
 holds at most one version of each major version of a library, and
 registration fails if a distribution registers two. A policy that requests a
-version the registry can't satisfy reports `LibraryNotFound`.
+version the registry can't satisfy is rejected at admission (see
+[Engine ownership](#engine-ownership)).
 
 #### Engine ownership
 
 A distribution registers its engine class with a cluster-scoped `EngineClass`
 resource, which works like `IngressClass`. The default engine class is
-implicit and has no `EngineClass`. Ownership is enforced at three points:
+implicit and has no `EngineClass`.
 
-- Policy admission: every distribution, including stock Kyverno, registers a
-  policy validation webhook. The webhook rejects a policy whose `engine` names
-  an engine class without an `EngineClass` resource, so a typo fails at
-  creation instead of leaving a policy unenforced. The webhook compiles only
-  the policies of its own engine class, which a match condition on
-  `spec.evaluation.engine` selects. The existing match condition on
-  `spec.evaluation.mode` gets the same treatment.
+A distribution has a stable controller name, set with
+`admission.WithController`. It serves an engine class only when the
+`EngineClass` with that name exists and its `spec.controller` equals the
+distribution's controller name. Otherwise, the distribution serves no
+policies, sets `Served=False` on the `EngineClass` with reason
+`ControllerMismatch`, and reports the error in its logs and readiness probe.
+Replicas of one distribution share a controller name and use leader election
+as Kyverno does today. Two different distributions can't both serve one
+engine class, because only one controller name matches.
+
+Ownership is enforced at these points:
+
+- Engine validation: every distribution, including stock Kyverno, registers
+  an engine-agnostic policy validation webhook without an engine match
+  condition. It checks only that `engine` is empty or names an existing
+  `EngineClass`, so a typo such as `engine: typo` is rejected even though no
+  engine-specific webhook matches it. Every distribution runs the same check,
+  so the result doesn't depend on which distributions are installed.
+- Policy compilation: each distribution also registers an engine-specific
+  policy validation webhook, selected by a match condition on
+  `spec.evaluation.engine` and by the existing condition on
+  `spec.evaluation.mode`. It compiles the policy on create and update, and
+  rejects it if the registry can't satisfy a library requirement
+  (`LibraryNotFound`) or the policy doesn't compile.
 - Immutability: `engine` is immutable after creation. To move a policy to
   another engine class, you delete and recreate it, which requires permission
   to delete the policy.
@@ -312,6 +341,13 @@ implicit and has no `EngineClass`. Ownership is enforced at three points:
   its own engine class. It builds its resource webhook configurations only
   from those policies, so stock Kyverno never compiles or applies a policy
   that names another engine class.
+
+A policy can still fail to compile after admission, for example if a
+distribution is downgraded to a build without a library. The controller then
+keeps the policy's resource webhook rules and treats the policy as an error
+according to its failure policy. With `Fail`, matching requests are rejected,
+so a missing library never turns into a skipped policy. The controller also
+sets `Ready=False` with the reason.
 
 If an `EngineClass` is deleted while policies still name it, every controller
 sets `Ready=False` with reason `EngineClassNotFound` on those policies. This is
@@ -331,6 +367,14 @@ status:
 ```
 
 The CLI reports the same error.
+
+#### Policy exceptions
+
+`PolicyException` gets the same optional, immutable `engine` field, and the
+same webhook routing. An exception applies only to policies of its own engine
+class, and each controller loads only the exceptions of its engine class. A
+policy name in an exception resolves only within that engine class, so an
+exception for stock Kyverno can't apply to a custom distribution's policy.
 
 ### Adoption
 
@@ -556,6 +600,8 @@ spec:
 
 Make `engine` immutable with a CEL validation rule (`self == oldSelf`).
 
+Add the same optional, immutable `spec.engine` field to `PolicyException`.
+
 Add the `LibraryNotFound`, `PayloadTypeNotFound`, and `EngineClassNotFound`
 reasons to the `Ready` condition. A controller doesn't update the status of a
 policy that belongs to another engine class, except to set
@@ -569,6 +615,11 @@ kind: EngineClass
 metadata:
   name: karta
 spec:
-  # The controller that serves this engine class.
+  # The controller name of the distribution that serves this engine class.
+  # It must match the name the distribution is built with.
   controller: example.com/karta-kyverno
+status:
+  conditions:
+    - type: Served
+      status: "True"
 ```
