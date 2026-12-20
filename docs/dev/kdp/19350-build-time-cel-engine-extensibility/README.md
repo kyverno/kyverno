@@ -205,14 +205,22 @@ type Library interface {
     Name() string                    // "karta"
     Version() *version.Version
     Applies(PolicyType, PayloadType) bool
-    Types(Dependencies) ([]cel.EnvOption, error)     // types, constants, variables
+    Declarations(Dependencies) (Declarations, error)
     Functions(Dependencies) ([]Function, error)
     Bindings(Dependencies) (Binder, error)            // request-scoped values
 }
 
+// Declarations holds data only. The host turns it into environment options.
+type Declarations struct {
+    Types     []*types.Type
+    Variables []Variable  // name and type
+    Constants []Constant  // name and value
+}
+
 // Binder supplies the values of a library's variables for one evaluation.
+// Bind performs value lookup only: no I/O and no writes.
 type Binder interface {
-    Bind(ctx context.Context, req RequestContext) (map[string]any, error)
+    Bind(req RequestContext) (map[string]any, error)
 }
 
 type Function struct {
@@ -244,17 +252,27 @@ checks apply to every overload of every library:
 - An overload with `ExternalCalls` is charged against the request budget.
 - An overload with `NotRepeatable` is skipped when a trace re-runs an
   expression.
-- Every handler receives a context that carries the request deadline.
+- Every handler receives a context that carries the request deadline. CEL
+  native callbacks receive only `ref.Val` arguments, so the host binds the
+  context to a hidden activation variable for each evaluation, the same way
+  Kyverno binds request-scoped values today, and the wrapper passes it to
+  the handler. The host also evaluates programs with `ContextEval` so that
+  comprehensions stop at the deadline.
 - `Cost` feeds the static cost estimate for that overload.
 
-`Types` returns only type, constant, and variable declarations. `Bindings`
-returns the values for those variables on each evaluation. The built-in
-libraries move their current `ProgramOptions` and request-scoped globals, such
-as `http`, `json`, `yaml`, `resource`, and `globalContext`, to `Bindings`
-without changing behavior. A library without variables returns `nil`. After the host builds an
-environment, it compares the declared functions with the functions in the
-environment, and fails the build if a library added a function it didn't
-declare through `Functions`.
+A library never passes a raw `cel.EnvOption` or `cel.ProgramOption` to the
+host. `Declarations` is data only, so the only way to add executable code is
+through `Functions`, where every overload carries traits.
+
+`Bindings` returns the values of declared variables for each evaluation. A
+binder only looks up values. Any operation with side effects, such as an HTTP
+request or a resource read, is a declared function overload. For example,
+the built-in `http` variable binds a client handle, and its methods, such as
+`http.Get`, are overloads with `ExternalCalls`. The built-in libraries move
+their current `ProgramOptions` and request-scoped globals (`http`, `json`,
+`yaml`, `resource`, and `globalContext`) to this split without changing
+behavior. Bind runs under the request deadline, and the conformance kit checks
+that a binder makes no calls.
 
 A library asks for dependencies by key, and the host supplies them:
 
@@ -291,8 +309,12 @@ spec:
 ```
 
 Each controller evaluates only the policies whose `engine` matches its own
-engine class. Policies without `engine` belong to stock Kyverno, so existing
-policies keep working.
+engine class. `engine` applies only within the evaluation modes that Kyverno
+owns today: empty, `Kubernetes`, and `JSON`. Policies in other modes, such as
+`Envoy`, stay with the controllers that own those modes, and the policy
+validation webhook rejects `engine` on them. Within Kyverno-owned modes,
+policies without `engine` belong to stock Kyverno, so existing policies keep
+working.
 
 #### Library versions
 
@@ -313,21 +335,26 @@ implicit and has no `EngineClass`.
 A distribution has a stable controller name, set with
 `admission.WithController`. It serves an engine class only when the
 `EngineClass` with that name exists and its `spec.controller` equals the
-distribution's controller name. Otherwise, the distribution serves no
-policies, sets `Served=False` on the `EngineClass` with reason
-`ControllerMismatch`, and reports the error in its logs and readiness probe.
+distribution's controller name. `spec.controller` is immutable. The matching
+controller sets `Served=True` on the `EngineClass` while it runs, and
+`Served=False` when it shuts down. Only the matching controller writes that
+condition. A distribution whose name doesn't match serves no policies and
+reports the mismatch only in its own logs, events, and readiness probe.
 Replicas of one distribution share a controller name and use leader election
 as Kyverno does today. Two different distributions can't both serve one
 engine class, because only one controller name matches.
 
 Ownership is enforced at these points:
 
-- Engine validation: every distribution, including stock Kyverno, registers
-  an engine-agnostic policy validation webhook without an engine match
-  condition. It checks only that `engine` is empty or names an existing
-  `EngineClass`, so a typo such as `engine: typo` is rejected even though no
-  engine-specific webhook matches it. Every distribution runs the same check,
-  so the result doesn't depend on which distributions are installed.
+- Engine validation: one engine-agnostic policy validation webhook, without
+  an engine match condition, checks that `engine` is empty or names an
+  `EngineClass` with `Served=True`. A typo such as `engine: typo`, or an
+  engine class whose distribution was removed, is rejected even though no
+  engine-specific webhook matches it. This KDP proposes that stock Kyverno
+  owns this webhook with `failurePolicy: Fail`, so an outage of a custom
+  distribution never blocks writes to stock policies. Which component owns
+  this check when stock Kyverno isn't installed is an
+  [unresolved question](#unresolved-questions).
 - Policy compilation: each distribution also registers an engine-specific
   policy validation webhook, selected by a match condition on
   `spec.evaluation.engine` and by the existing condition on
@@ -420,11 +447,13 @@ and CEL cost estimates for existing test policies don't change.
 
 ### Phase B: policy compilers in the SDK, engine class, and CLI
 
-1. Move the compiler and engine for `ValidatingPolicy` from
+1. Move the compiler and engine for `ValidatingPolicy` and
+   `NamespacedValidatingPolicy` from
    `pkg/cel/policies/vpol` into the SDK, together with the matching, autogen,
    and exception packages they use. Kyverno imports them back.
-2. Add `spec.evaluation.engine` and `spec.evaluation.libraries` to the policy
-   APIs, and add the `EngineClass` resource (see
+2. Add `spec.evaluation.engine` and `spec.evaluation.libraries` to
+   `ValidatingPolicy`, `NamespacedValidatingPolicy`, and `PolicyException`,
+   and add the `EngineClass` resource (see
    [CRD changes](#crd-changes-optional)), with the status reasons described
    above.
 3. Add the engine class to the policy webhook match conditions and to the
@@ -439,7 +468,10 @@ and test those policies with its own CLI.
 ### Phase C: other policy types and payload types
 
 1. Move the compilers and engines for `MutatingPolicy`, `DeletingPolicy`,
-   `GeneratingPolicy`, and `ImageValidatingPolicy` into the SDK.
+   `GeneratingPolicy`, and `ImageValidatingPolicy` into the SDK, and add the
+   `engine` and `libraries` fields to each policy type in the same release
+   that a distribution can serve it. A field is never added to a policy type
+   before its compiler is in the SDK.
 2. Replace the closed list of evaluation modes with a `PayloadType` interface
    that provides a name, the CEL declarations for `object` and related
    variables, a decoder, and match semantics. `Kubernetes` and `JSON` become
@@ -508,9 +540,10 @@ and test those policies with its own CLI.
   without the distribution's policies, which is fail-open. Operators choose
   the failure policy for each distribution with this tradeoff in mind, as
   they do for any admission controller.
-- Undeclared functions: the environment builder fails if a library adds a
-  function that it didn't declare with traits, so a library can't bypass the
-  request budget or trace guards.
+- Undeclared functions: a library can add executable code only through
+  declared function overloads with traits, because declarations and bindings
+  are data only. A library can't bypass the request budget, trace, or
+  deadline guards.
 
 ## Drawbacks
 
@@ -558,6 +591,9 @@ and test those policies with its own CLI.
 
 Before acceptance:
 
+- Which component owns engine validation when stock Kyverno isn't installed:
+  a small shared validator in the SDK, or a designated distribution.
+
 - Should phases C and D stay in this KDP, or move to separate KDPs once phases
   A and B are accepted?
 - The name and placement of the engine class field, and whether it belongs in
@@ -582,8 +618,9 @@ Out of scope:
 ## CRD changes (optional)
 
 Add two optional fields to the `evaluation` configuration of
-`ValidatingPolicy`, `MutatingPolicy`, `DeletingPolicy`, `GeneratingPolicy`,
-`ImageValidatingPolicy`, and their namespaced variants:
+`ValidatingPolicy` and `NamespacedValidatingPolicy` in phase B, and of
+`MutatingPolicy`, `DeletingPolicy`, `GeneratingPolicy`,
+`ImageValidatingPolicy`, and their namespaced variants in phase C:
 
 ```yaml
 spec:
@@ -616,7 +653,7 @@ metadata:
   name: karta
 spec:
   # The controller name of the distribution that serves this engine class.
-  # It must match the name the distribution is built with.
+  # It must match the name the distribution is built with. Immutable.
   controller: example.com/karta-kyverno
 status:
   conditions:
