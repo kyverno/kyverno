@@ -9,7 +9,8 @@ created: 2026-12-19
 updated: 2026-12-19
 supersedes: []
 superseded_by: null
-prs: []
+prs:
+  - https://github.com/kyverno/kyverno/pull/19352
 ---
 
 # KDP 19350: Build-time CEL engine extensibility
