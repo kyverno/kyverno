@@ -26,7 +26,7 @@ import (
 	"k8s.io/utils/ptr"
 )
 
-func buildWebhookRules(cfg config.Configuration, server, name, queryPath string, servicePort int32, caBundle []byte, policies []engineapi.GenericPolicy, expressionCache *expressionCache) []admissionregistrationv1.ValidatingWebhook {
+func buildWebhookRules(cfg config.Configuration, server, name, queryPath string, servicePort, defaultTimeout int32, caBundle []byte, policies []engineapi.GenericPolicy, expressionCache *expressionCache) []admissionregistrationv1.ValidatingWebhook {
 	var fineGrained, basic []engineapi.GenericPolicy
 	for _, policy := range policies {
 		p := extractGenericPolicy(policy)
@@ -161,9 +161,7 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 			if p.GetMatchConstraints().MatchPolicy != nil && *p.GetMatchConstraints().MatchPolicy == admissionregistrationv1.Exact {
 				webhook.MatchPolicy = p.GetMatchConstraints().MatchPolicy
 			}
-			if p.GetTimeoutSeconds() != nil {
-				webhook.TimeoutSeconds = p.GetTimeoutSeconds()
-			}
+			webhook.TimeoutSeconds = ptr.To(policyWebhookTimeout(defaultTimeout, p))
 			if p.GetFailurePolicy(toggle.FromContext(context.TODO()).ForceFailurePolicyIgnore()) == admissionregistrationv1.Ignore {
 				webhook.FailurePolicy = ptr.To(admissionregistrationv1.Ignore)
 				webhook.Name = uniqueName(generateName(name+"-ignore-finegrained", p), usedWebhookNames)
@@ -206,6 +204,9 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 		}
 		slices.Sort(names)
 		dynamicPath := path.Join(names...)
+		// basic webhooks aggregate policies that do not set a per-policy timeout, so the
+		// admission controller's default timeout (the --webhookTimeout flag) applies
+		webhookTimeout := capTimeout(defaultTimeout)
 		webhookIgnore := admissionregistrationv1.ValidatingWebhook{
 			Name:                    name + "-ignore" + group.suffix,
 			ClientConfig:            newClientConfig(server, servicePort, caBundle, path.Join(queryPath, dynamicPath)),
@@ -214,6 +215,7 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 			AdmissionReviewVersions: []string{"v1"},
 			NamespaceSelector:       group.namespaceSelector,
 			ObjectSelector:          group.objectSelector,
+			TimeoutSeconds:          &webhookTimeout,
 		}
 		webhookFail := admissionregistrationv1.ValidatingWebhook{
 			Name:                    name + "-fail" + group.suffix,
@@ -223,6 +225,7 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 			AdmissionReviewVersions: []string{"v1"},
 			NamespaceSelector:       group.namespaceSelector,
 			ObjectSelector:          group.objectSelector,
+			TimeoutSeconds:          &webhookTimeout,
 		}
 
 		for _, policy := range basic {
@@ -336,6 +339,18 @@ func appendRulesWithOperations(rules []admissionregistrationv1.RuleWithOperation
 		rules = append(rules, match.RuleWithOperations)
 	}
 	return rules
+}
+
+// policyWebhookTimeout returns the effective timeout for a policy's webhook: the policy's
+// explicit timeout when set, or the admission controller's default timeout (--webhookTimeout)
+// as a fallback, capped at the maximum the API server accepts.
+func policyWebhookTimeout(defaultTimeout int32, p policiesv1beta1.GenericPolicy) int32 {
+	if p != nil {
+		if ts := p.GetTimeoutSeconds(); ts != nil {
+			return capTimeout(*ts)
+		}
+	}
+	return capTimeout(defaultTimeout)
 }
 
 // selectorGroup is a set of policies that resolve to the same namespace and object selectors and

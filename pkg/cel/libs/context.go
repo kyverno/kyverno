@@ -59,6 +59,7 @@ type Context interface {
 }
 
 type generateContext struct {
+	initialized        bool
 	policyName         string
 	policyNamespace    string
 	triggerName        string
@@ -273,6 +274,10 @@ func (cp *contextProvider) GenerateResources(namespace string, dataList []map[st
 }
 
 func (cp *contextProvider) GenerateResourcesContext(ctx context.Context, namespace string, dataList []map[string]any) error {
+	// An explicitly configured cluster policy also has an empty namespace.
+	if !cp.genCtx.initialized {
+		return errors.New("generate context is not initialized")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -541,6 +546,7 @@ func (cp *contextProvider) SetGenerateContext(
 	cp.genCtx.triggerUID = triggerUID
 	cp.genCtx.restoreCache = restoreCache
 	cp.genCtx.useServerSideApply = useServerSideApply
+	cp.genCtx.initialized = true
 }
 
 // acknowledgedResourceKey ignores served API version but preserves the group,

@@ -1027,27 +1027,46 @@ class RetryAndGates(unittest.TestCase):
                 retained.main()
             mock.assert_not_called()
 
+    def retained_responses(self, event, artifacts):
+        responses = [json.dumps([{"artifacts": artifacts}])]
+        if event == "workflow_dispatch":
+            # Dispatch checks for existing tags and previous runs before inspecting retries.
+            responses.extend([json.dumps([]), json.dumps([{"workflow_runs": []}])])
+        return responses
+
+    def retained_env(self, event, attempt):
+        return patch.dict(os.environ, {
+            "GITHUB_REPOSITORY": "kyverno/kyverno",
+            "GITHUB_RUN_ID": "1",
+            "GITHUB_EVENT_NAME": event,
+            "GITHUB_RUN_ATTEMPT": attempt,
+            "RELEASE_TAG": "v1.20.2",
+            "RELEASE_SHA": SHA,
+        }, clear=True)
+
     def test_orphaned_derived_artifacts_never_mix_with_a_rebuilt_candidate(self):
         for name in retained.NAMES[1:]:
-            pages = [{"artifacts": [{"name": name, "expired": False}]}]
-            with self.subTest(name=name), patch.object(retained, "output", return_value=json.dumps(pages)), \
-                    patch.dict(os.environ, {"GITHUB_REPOSITORY": "kyverno/kyverno", "GITHUB_RUN_ID": "1"}), \
-                    patch.object(retained.subprocess, "run") as rebuild:
-                with self.assertRaisesRegex(ValueError, "without their sealed candidate"):
-                    retained.main()
-                rebuild.assert_not_called()
+            for event in ("push", "workflow_dispatch"):
+                responses = self.retained_responses(event, [{"name": name, "expired": False}])
+                with self.subTest(name=name, event=event), self.retained_env(event, "1"), \
+                        patch.object(retained, "output", side_effect=responses), \
+                        patch.object(retained.subprocess, "run") as rebuild:
+                    with self.assertRaisesRegex(ValueError, "without their sealed candidate"):
+                        retained.main()
+                    rebuild.assert_not_called()
 
     def test_missing_candidate_after_successful_retention_never_rebuilds(self):
         history = [{"jobs": [{"steps": [{
             "name": "Retain immutable release candidate", "conclusion": "success",
         }]}]}]
-        with patch.object(retained, "output", side_effect=[json.dumps([{"artifacts": []}]), json.dumps(history)]), \
-                patch.dict(os.environ, {"GITHUB_REPOSITORY": "kyverno/kyverno",
-                                        "GITHUB_RUN_ID": "1", "GITHUB_RUN_ATTEMPT": "2"}), \
-                patch.object(retained.subprocess, "run") as rebuild:
-            with self.assertRaisesRegex(ValueError, "candidate disappeared"):
-                retained.main()
-            rebuild.assert_not_called()
+        for event in ("push", "workflow_dispatch"):
+            responses = self.retained_responses(event, []) + [json.dumps(history)]
+            with self.subTest(event=event), self.retained_env(event, "2"), \
+                    patch.object(retained, "output", side_effect=responses), \
+                    patch.object(retained.subprocess, "run") as rebuild:
+                with self.assertRaisesRegex(ValueError, "candidate disappeared"):
+                    retained.main()
+                rebuild.assert_not_called()
 
     def test_new_dispatch_for_prior_tag_and_sha_never_rebuilds(self):
         prior_run = {
