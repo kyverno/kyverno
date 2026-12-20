@@ -11,6 +11,7 @@ import (
 	"os"
 	"time"
 
+	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -127,7 +128,6 @@ func runScaleDeploy() {
 
 	if err := scaleDeploy(context.Background(), clientset, namespace, label, replicas); err != nil {
 		fmt.Println(err)
-		os.Exit(1)
 	}
 }
 
@@ -149,12 +149,19 @@ func scaleDeploy(ctx context.Context, clientset kubernetes.Interface, namespace,
 	}
 
 	var errs []error
+	// #nosec G115
+	replicaI32 := int32(replicas)
 	for _, d := range depls.Items {
-		// #nosec G115
-		replicaI32 := int32(replicas)
-		d.Spec.Replicas = &replicaI32
-		_, err := clientset.AppsV1().Deployments(namespace).Update(ctx, &d, metav1.UpdateOptions{})
-		if err != nil {
+		scale := &autoscalingv1.Scale{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      d.Name,
+				Namespace: namespace,
+			},
+			Spec: autoscalingv1.ScaleSpec{
+				Replicas: replicaI32,
+			},
+		}
+		if _, err := clientset.AppsV1().Deployments(namespace).UpdateScale(ctx, d.Name, scale, metav1.UpdateOptions{}); err != nil {
 			errs = append(errs, fmt.Errorf("failed to scale deployment %v to %d: %w", d.Name, replicas, err))
 		}
 	}

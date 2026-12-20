@@ -15,6 +15,7 @@ import (
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -333,9 +334,33 @@ func TestScaleDeploy(t *testing.T) {
 				}
 
 				clientset := fake.NewClientset(matchDeploy, otherLabelDeploy, otherNSDeploy)
+				var scaleUpdates []*autoscalingv1.Scale
+				clientset.PrependReactor("update", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					if action.GetSubresource() != "scale" {
+						return false, nil, nil
+					}
+					updateAction := action.(k8stesting.UpdateAction)
+					scale := updateAction.GetObject().(*autoscalingv1.Scale)
+					scaleUpdates = append(scaleUpdates, scale)
+					obj, err := clientset.Tracker().Get(appsv1.SchemeGroupVersion.WithResource("deployments"), action.GetNamespace(), scale.Name)
+					if err != nil {
+						return true, nil, err
+					}
+					deploy := obj.(*appsv1.Deployment).DeepCopy()
+					replicas := scale.Spec.Replicas
+					deploy.Spec.Replicas = &replicas
+					if err := clientset.Tracker().Update(appsv1.SchemeGroupVersion.WithResource("deployments"), deploy, action.GetNamespace()); err != nil {
+						return true, nil, err
+					}
+					return true, scale, nil
+				})
 
 				if err := scaleDeploy(context.Background(), clientset, "kyverno", "app.kubernetes.io/part-of=kyverno", targetReplicas); err != nil {
 					t.Fatalf("scaleDeploy returned unexpected error: %v", err)
+				}
+
+				if len(scaleUpdates) != 1 || scaleUpdates[0].Name != matchDeploy.Name || scaleUpdates[0].ResourceVersion != "" {
+					t.Fatalf("expected 1 UpdateScale call for %q without resourceVersion, got %+v", matchDeploy.Name, scaleUpdates)
 				}
 
 				gotMatch, err := clientset.AppsV1().Deployments("kyverno").Get(context.Background(), matchDeploy.Name, metav1.GetOptions{})
