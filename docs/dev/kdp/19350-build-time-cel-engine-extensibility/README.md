@@ -335,10 +335,13 @@ implicit and has no `EngineClass`.
 A distribution has a stable controller name, set with
 `admission.WithController`. It serves an engine class only when the
 `EngineClass` with that name exists and its `spec.controller` equals the
-distribution's controller name. `spec.controller` is immutable. The matching
-controller sets `Served=True` on the `EngineClass` while it runs, and
-`Served=False` when it shuts down. Only the matching controller writes that
-condition. A distribution whose name doesn't match serves no policies and
+distribution's controller name. `spec.controller` is immutable. The leader of the
+matching controller renews a `coordination.k8s.io` `Lease` named in the `EngineClass`
+status while it runs, and sets `Served=True` with the lease's renew time.
+The engine validation webhook treats a class as served only when
+`Served=True` and the lease was renewed within its duration, so a crashed,
+OOM-killed, or removed distribution stops counting as served without a
+clean shutdown. Only the matching controller writes that condition. A distribution whose name doesn't match serves no policies and
 reports the mismatch only in its own logs, events, and readiness probe.
 Replicas of one distribution share a controller name and use leader election
 as Kyverno does today. Two different distributions can't both serve one
@@ -348,7 +351,8 @@ Ownership is enforced at these points:
 
 - Engine validation: one engine-agnostic policy validation webhook, without
   an engine match condition, checks that `engine` is empty or names an
-  `EngineClass` with `Served=True`. A typo such as `engine: typo`, or an
+  `EngineClass` that is served, which means `Served=True` and a current
+  lease. A typo such as `engine: typo`, or an
   engine class whose distribution was removed, is rejected even though no
   engine-specific webhook matches it. This KDP proposes that stock Kyverno
   owns this webhook with `failurePolicy: Fail`, so an outage of a custom
@@ -542,8 +546,14 @@ and test those policies with its own CLI.
   they do for any admission controller.
 - Undeclared functions: a library can add executable code only through
   declared function overloads with traits, because declarations and bindings
-  are data only. A library can't bypass the request budget, trace, or
-  deadline guards.
+  are data only. A library can't bypass the request budget or trace guards.
+- Deadline enforcement is cooperative. `ContextEval` stops CEL evaluation,
+  but it can't interrupt a native handler that ignores its context, loops,
+  or blocks. A faulty or untrusted library can still hold an admission
+  request until the API server's webhook timeout applies the webhook's
+  failure policy. The conformance kit tests that handlers honor
+  cancellation, and operators should trust the code in a distribution as
+  they trust any admission controller.
 
 ## Drawbacks
 
@@ -635,9 +645,22 @@ spec:
         version: v1
 ```
 
-Make `engine` immutable with a CEL validation rule (`self == oldSelf`).
+Make `engine` immutable, including adding or removing it. A rule on the
+field itself doesn't run when either value is absent, so the rule sits on
+`spec`:
 
-Add the same optional, immutable `spec.engine` field to `PolicyException`.
+```yaml
+x-kubernetes-validations:
+  - rule: >-
+      (has(self.evaluation) && has(self.evaluation.engine)) ==
+      (has(oldSelf.evaluation) && has(oldSelf.evaluation.engine)) &&
+      (!has(self.evaluation) || !has(self.evaluation.engine) ||
+       self.evaluation.engine == oldSelf.evaluation.engine)
+    message: spec.evaluation.engine is immutable
+```
+
+Add the same optional, immutable `spec.engine` field to `PolicyException`,
+with the equivalent presence-aware rule on `spec`.
 
 Add the `LibraryNotFound`, `PayloadTypeNotFound`, and `EngineClassNotFound`
 reasons to the `Ready` condition. A controller doesn't update the status of a
