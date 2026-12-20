@@ -153,6 +153,21 @@ func TestPlanGeneratingAdmissionDeleteSkipsUnrelatedWhenObjectConditionErrors(t 
 	assert.False(t, matched.deleteDownstream)
 }
 
+func TestPlanGeneratingAdmissionDeleteQueuesWhenRetryStillErrors(t *testing.T) {
+	t.Parallel()
+	policy := cloneSecretPolicy(true, `object.metadata.labels.missing == "yes"`)
+	policy.Spec.MatchConstraints.ResourceRules[0].Operations = []admissionregistrationv1.OperationType{
+		admissionregistrationv1.Create,
+		admissionregistrationv1.Update,
+		admissionregistrationv1.Delete,
+	}
+
+	source := secretObject("src", "source-secret")
+	plan := planGeneratingAdmission(context.Background(), policy, secretAdmission(admissionv1.Delete, "src", "source-secret"), unstructured.Unstructured{}, source)
+	assert.True(t, plan.queue, "an evaluation error on both the empty object and the deleted resource must not hide a trigger")
+	assert.False(t, plan.deleteDownstream)
+}
+
 func TestPlanGeneratingAdmissionDeleteMatchesNamedTriggerWithoutRequestName(t *testing.T) {
 	t.Parallel()
 	policy := cloneSecretPolicy(true, `oldObject.metadata.namespace == "src"`)
