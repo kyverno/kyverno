@@ -11,6 +11,8 @@ import (
 	"os"
 	"time"
 
+	autoscalingv1 "k8s.io/api/autoscaling/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -65,23 +67,35 @@ func runDeleteWebhooks() {
 		os.Exit(1)
 	}
 
-	mwCfgs, err := clientset.AdmissionregistrationV1().MutatingWebhookConfigurations().List(context.Background(), metav1.ListOptions{LabelSelector: label})
-	if err != nil {
-		fmt.Printf("Failed to fetch mutating webhook configurations: %v\n", err)
+	if err := deleteWebhooks(context.Background(), clientset, label); err != nil {
+		fmt.Println(err)
 		os.Exit(1)
+	}
+}
+
+func deleteWebhooks(ctx context.Context, clientset kubernetes.Interface, label string) error {
+	var errs []error
+
+	mwCfgs, err := clientset.AdmissionregistrationV1().MutatingWebhookConfigurations().List(ctx, metav1.ListOptions{LabelSelector: label})
+	if err != nil {
+		return fmt.Errorf("failed to fetch mutating webhook configurations: %w", err)
 	}
 	for _, mw := range mwCfgs.Items {
-		_ = clientset.AdmissionregistrationV1().MutatingWebhookConfigurations().Delete(context.Background(), mw.Name, metav1.DeleteOptions{})
+		if err := clientset.AdmissionregistrationV1().MutatingWebhookConfigurations().Delete(ctx, mw.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			errs = append(errs, fmt.Errorf("failed to delete mutating webhook configuration %q: %w", mw.Name, err))
+		}
 	}
 
-	vwCfgs, err := clientset.AdmissionregistrationV1().ValidatingWebhookConfigurations().List(context.Background(), metav1.ListOptions{LabelSelector: label})
+	vwCfgs, err := clientset.AdmissionregistrationV1().ValidatingWebhookConfigurations().List(ctx, metav1.ListOptions{LabelSelector: label})
 	if err != nil {
-		fmt.Printf("Failed to fetch validating webhook configurations: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("failed to fetch validating webhook configurations: %w", err)
 	}
 	for _, vw := range vwCfgs.Items {
-		_ = clientset.AdmissionregistrationV1().ValidatingAdmissionPolicies().Delete(context.Background(), vw.Name, metav1.DeleteOptions{})
+		if err := clientset.AdmissionregistrationV1().ValidatingWebhookConfigurations().Delete(ctx, vw.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			errs = append(errs, fmt.Errorf("failed to delete validating webhook configuration %q: %w", vw.Name, err))
+		}
 	}
+	return errors.Join(errs...)
 }
 
 func runScaleDeploy() {
@@ -101,8 +115,8 @@ func runScaleDeploy() {
 		os.Exit(1)
 	}
 
-	if replicas < 0 || replicas > math.MaxInt32 {
-		fmt.Printf("passed replica count is not in the allowed range, must be between zero and %d. got: %d\n", math.MaxInt32, replicas)
+	if err := validateReplicas(replicas); err != nil {
+		fmt.Println(err)
 		os.Exit(1)
 	}
 
@@ -112,21 +126,46 @@ func runScaleDeploy() {
 		os.Exit(1)
 	}
 
-	depls, err := clientset.AppsV1().Deployments(namespace).List(context.Background(), metav1.ListOptions{LabelSelector: label})
-	if err != nil {
-		fmt.Printf("Failed to fetch deployments with the specified label (%v): %v\n", label, err)
-		os.Exit(1)
+	if err := scaleDeploy(context.Background(), clientset, namespace, label, replicas); err != nil {
+		fmt.Println(err)
+	}
+}
+
+func validateReplicas(replicas int) error {
+	if replicas < 0 || replicas > math.MaxInt32 {
+		return fmt.Errorf("passed replica count is not in the allowed range, must be between zero and %d. got: %d", math.MaxInt32, replicas)
+	}
+	return nil
+}
+
+func scaleDeploy(ctx context.Context, clientset kubernetes.Interface, namespace, label string, replicas int) error {
+	if err := validateReplicas(replicas); err != nil {
+		return err
 	}
 
+	depls, err := clientset.AppsV1().Deployments(namespace).List(ctx, metav1.ListOptions{LabelSelector: label})
+	if err != nil {
+		return fmt.Errorf("failed to fetch deployments with the specified label (%v): %w", label, err)
+	}
+
+	var errs []error
+	// #nosec G115
+	replicaI32 := int32(replicas)
 	for _, d := range depls.Items {
-		// #nosec G115
-		replicaI32 := int32(replicas)
-		d.Spec.Replicas = &replicaI32
-		_, err := clientset.AppsV1().Deployments(namespace).Update(context.Background(), &d, metav1.UpdateOptions{})
-		if err != nil {
-			fmt.Printf("failed to scale deployment %v to zero: %v\n", d.Name, err)
+		scale := &autoscalingv1.Scale{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      d.Name,
+				Namespace: namespace,
+			},
+			Spec: autoscalingv1.ScaleSpec{
+				Replicas: replicaI32,
+			},
+		}
+		if _, err := clientset.AppsV1().Deployments(namespace).UpdateScale(ctx, d.Name, scale, metav1.UpdateOptions{}); err != nil {
+			errs = append(errs, fmt.Errorf("failed to scale deployment %v to %d: %w", d.Name, replicas, err))
 		}
 	}
+	return errors.Join(errs...)
 }
 
 func runCheckEndpoints() {
@@ -238,34 +277,40 @@ func runCheckHTTP() {
 		},
 	}
 
+	if err := checkHTTP(ctx, client, url, 5*time.Second); err != nil {
+		fmt.Println(err)
+		os.Exit(1)
+	}
+}
+
+func checkHTTP(ctx context.Context, client *http.Client, url string, retryInterval time.Duration) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		fmt.Printf("error building request: %s", err.Error())
-		os.Exit(1)
+		return fmt.Errorf("error building request: %w", err)
 	}
 
 	for {
 		select {
 		case <-ctx.Done():
-			fmt.Printf("timeout waiting for endpoint %s to become ready\n", url)
-			os.Exit(1)
+			return fmt.Errorf("timeout waiting for endpoint %s to become ready: %w", url, ctx.Err())
 		default:
 			resp, err := client.Do(req)
 			if err != nil {
 				fmt.Printf("Failed to fetch: %s\n", err.Error())
-				time.Sleep(time.Second * 5)
-				continue
+			} else {
+				fmt.Printf("HTTP Status: %s\n", resp.Status)
+				resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					return nil
+				}
+				fmt.Printf("Endpoint returned non-OK status: %d\n", resp.StatusCode)
 			}
 
-			fmt.Printf("HTTP Status: %s\n", resp.Status)
-			if resp.StatusCode != http.StatusOK {
-				resp.Body.Close()
-				fmt.Printf("Endpoint returned non-OK status: %d\n", resp.StatusCode)
-				time.Sleep(time.Second * 5)
-				continue
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("timeout waiting for endpoint %s to become ready: %w", url, ctx.Err())
+			case <-time.After(retryInterval):
 			}
-			resp.Body.Close()
-			return
 		}
 	}
 }
