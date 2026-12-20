@@ -92,7 +92,7 @@ jobs:
             const PR_FIELDS = `
               number headRefOid
               files(first: 100) { pageInfo { hasNextPage } nodes { path changeType } }
-              reviews(last: 100) { pageInfo { hasPreviousPage } nodes { state commit { oid } author { login __typename } } }
+              reviews(last: 100) { pageInfo { hasPreviousPage } nodes { state submittedAt commit { oid } author { login __typename } } }
               commits(last: 1) { nodes { commit { oid status { context(name: "${STATUS_CONTEXT}") { state description } } } } }
             `;
 
@@ -107,7 +107,7 @@ jobs:
                 files: node.files.nodes.map(f => f.path),
                 // The GraphQL file list has no previous path for renames.
                 needRestFiles: node.files.pageInfo.hasNextPage || node.files.nodes.some(f => f.changeType === 'RENAMED'),
-                reviews: node.reviews.nodes.map(r => ({ state: r.state, oid: r.commit?.oid, login: r.author?.login, type: r.author?.__typename })),
+                reviews: node.reviews.nodes.map(r => ({ state: r.state, at: r.submittedAt, oid: r.commit?.oid, login: r.author?.login, type: r.author?.__typename })),
                 moreReviews: node.reviews.pageInfo.hasPreviousPage,
                 current: status ? { state: status.state.toLowerCase(), description: status.description } : null,
               };
@@ -150,6 +150,10 @@ jobs:
               const files = await github.paginate(github.rest.pulls.listFiles, {
                 owner, repo, pull_number: pr.number, per_page: 100,
               });
+              // The REST list follows the pull request, not a commit: if the head moved since it
+              // was read, the files may belong to another commit. Skip it; the next run sees it.
+              const { data: now } = await github.rest.pulls.get({ owner, repo, pull_number: pr.number });
+              if (now.head.sha !== pr.sha) return null;
               return files.flatMap(f => (f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]));
             }
 
@@ -158,15 +162,19 @@ jobs:
               const reviews = await github.paginate(github.rest.pulls.listReviews, {
                 owner, repo, pull_number: pr.number, per_page: 100,
               });
-              return reviews.map(r => ({ state: r.state, oid: r.commit_id, login: r.user?.login, type: r.user?.type }));
+              return reviews.map(r => ({ state: r.state, at: r.submitted_at, oid: r.commit_id, login: r.user?.login, type: r.user?.type }));
             }
 
-            /** Other open pull requests whose head is the same commit. */
+            /**
+             * Other open pull requests whose head is the same commit. Read from the open pull
+             * requests: the commit-association API omits open ones once the commit is on the
+             * default branch.
+             */
             async function siblings(pr) {
-              const associated = await github.paginate(github.rest.repos.listPullRequestsAssociatedWithCommit, {
-                owner, repo, commit_sha: pr.sha, per_page: 100,
+              const open = await github.paginate(github.rest.pulls.list, {
+                owner, repo, state: 'open', per_page: 100,
               });
-              const numbers = associated
+              const numbers = open
                 .filter(p => p.state === 'open' && p.head.sha === pr.sha && p.number !== pr.number)
                 .map(p => p.number);
               return Promise.all(numbers.map(getPr));
@@ -181,7 +189,9 @@ jobs:
               }
               // The latest approving or blocking review of each person decides.
               const latest = new Map();
-              for (const r of reviews) {
+              // Oldest first, whatever order the API returned.
+              const ordered = [...reviews].sort((a, b) => Date.parse(a.at || 0) - Date.parse(b.at || 0));
+              for (const r of ordered) {
                 const login = r.login;
                 if (!login || r.type === 'Bot' || login.endsWith('[bot]')) continue;
                 if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state)) continue;
@@ -211,7 +221,12 @@ jobs:
             // get the strictest result among them.
             const bySha = new Map();
             for (const pr of prs) {
-              const status = want(pr, await changedFiles(pr), await allReviews(pr), approvers);
+              const files = await changedFiles(pr);
+              if (files === null) {
+                core.info(`#${pr.number}: head moved while reading; skipped`);
+                continue;
+              }
+              const status = want(pr, files, await allReviews(pr), approvers);
               const prev = bySha.get(pr.sha);
               if (!prev || RANK[status.state] > RANK[prev.status.state]) bySha.set(pr.sha, { pr, status });
             }
