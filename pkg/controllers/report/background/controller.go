@@ -556,7 +556,7 @@ func (c *controller) needsReconcile(
 				return reportutils.GetResourceHash(reportMetadata), true, false, nil
 			}
 		}
-	} else if !hasActualIdentities && len(actualLabels) > 0 {
+	} else if !hasActualIdentities {
 		return reportutils.GetResourceHash(reportMetadata), true, false, nil
 	}
 	// no need to reconcile
@@ -785,18 +785,15 @@ func readActualPolicyState(obj metav1.Object) (map[string]string, map[string]str
 					return nil, labels, false
 				}
 			}
+			return map[string]string{}, labels, true
 		}
-		return map[string]string{}, labels, true
 	}
 	return nil, labels, false
 }
 
 func setPolicyVersionsAnnotation(report reportsv1.ReportInterface, identities map[string]string) {
-	if len(identities) == 0 {
-		if annotations := report.GetAnnotations(); annotations != nil {
-			delete(annotations, annotationPolicyVersions)
-		}
-		return
+	if identities == nil {
+		identities = map[string]string{}
 	}
 	encoded, err := json.Marshal(identities)
 	if err != nil {
@@ -826,6 +823,10 @@ func isStaleResult(
 	if hasActualIdentities {
 		_, inActual := actualIdentities[id.identity]
 		return inActual
+	}
+	// Pre-annotation partial reconciles stripped removed policy labels while retaining results; reconcile lists all mapped sources except GeneratingPolicy.
+	if result.Source != reportutils.SourceGeneratingPolicy {
+		return true
 	}
 	_, inActual := actualLabels[id.label]
 	return inActual
