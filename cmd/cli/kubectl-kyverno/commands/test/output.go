@@ -30,6 +30,7 @@ func printCheckResult(
 	ctx := context.Background()
 	testCount := 1
 	for _, check := range checks {
+		rowsBefore := len(resultsTable.RawRows)
 		// filter engine responses
 		var matchingEngineResponses []engineapi.EngineResponse
 		for _, engineresponses := range responses.Trigger {
@@ -164,6 +165,25 @@ func printCheckResult(
 					testCount++
 				}
 			}
+		}
+		if len(resultsTable.RawRows) == rowsBefore {
+			// The check's selectors matched no engine response, so none of its
+			// assertions ran. Report that as a failure instead of dropping the
+			// check silently: a check that asserted nothing must not read as a
+			// check that passed.
+			resultsTable.Add(table.Row{
+				RowCompact: table.RowCompact{
+					ID:        testCount,
+					Policy:    color.Policy("", ""),
+					Rule:      color.Rule(""),
+					Resource:  color.Resource("", "", ""),
+					IsFailure: true,
+					Result:    color.ResultFail(),
+					Reason:    "check matched no engine responses",
+				},
+			})
+			rc.Fail++
+			testCount++
 		}
 	}
 	return nil
