@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/apis/v1alpha1"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/fix"
@@ -60,6 +61,7 @@ func (o options) execute(out io.Writer, dirs ...string) error {
 				continue
 			}
 			fixed := *testCase.Test
+			fixed.GlobalContextEntries = slices.Clone(testCase.Test.GlobalContextEntries)
 			if fixed.ObjectMeta.Name == "" && fixed.Name == "" {
 				fmt.Fprintln(out, "  "+color.Warning("WARNING:")+" name is not set")
 				fixed.ObjectMeta.Name = filepath.Base(testCase.Path)
