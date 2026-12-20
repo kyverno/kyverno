@@ -19,10 +19,10 @@ by its own handler package under `pkg/webhooks/resource/`:
 - `pkg/webhooks/resource/gpol` — `GeneratingPolicy`/`NamespacedGeneratingPolicy`, served at
   `/gpol/*policies` / `/ngpol/*policies`. For non-dry-run requests it calls `h.urGenerator.Apply`
   (`pkg/webhooks/updaterequest/generator.go`) only for a named policy whose admission plan queues
-  the request. The plan checks `resourceNames` and match conditions. On DELETE it first matches
-  the same admission objects the generating engine uses. If that is not a match, and synchronize
-  is enabled, it checks the previous object so downstream resources can be removed. A DELETE
-  match condition that errors because `object` is empty is retried against the deleted resource.
+  the request. The plan checks `resourceNames` and match conditions. On DELETE it generates only
+  when the engine admission objects match. Otherwise, with synchronize, it checks the previous
+  object so downstream resources can be removed. A DELETE match condition that errors because
+  `object` is empty is retried against the deleted resource on that cleanup path.
   An UPDATE that stops matching uses the same previous-object check. A request that is
   not a trigger creates no `UpdateRequest`. A dry-run request
   returns immediately with no `UpdateRequest` created

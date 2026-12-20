@@ -30,7 +30,7 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 	var fineGrained, basic []engineapi.GenericPolicy
 	for _, policy := range policies {
 		p := extractGenericPolicy(policy)
-		if validConditions(expressionCache, p.GetMatchConditions()) != nil {
+		if webhookPolicyConditions(policy, expressionCache, p.GetMatchConditions()) != nil {
 			fineGrained = append(fineGrained, policy)
 		} else if p.GetMatchConstraints().MatchPolicy != nil && *p.GetMatchConstraints().MatchPolicy == admissionregistrationv1.Exact {
 			fineGrained = append(fineGrained, policy)
@@ -58,7 +58,7 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 				AdmissionReviewVersions: []string{"v1"},
 			}
 			usedConditionNames := sets.New[string]()
-			matchConditions := webhookMatchConditions(validConditions(expressionCache, p.GetMatchConditions()))
+			matchConditions := webhookMatchConditions(webhookPolicyConditions(policy, expressionCache, p.GetMatchConditions()))
 			if spec := generatingPolicySpec(policy); spec != nil && spec.SynchronizationEnabled() {
 				// For synchronize-enabled generating policies, match conditions must only
 				// filter CREATE requests at the API server. UPDATE and DELETE requests
@@ -440,6 +440,18 @@ func mergeLabelSelectors(a, b *metav1.LabelSelector) *metav1.LabelSelector {
 }
 
 func validConditions(celExpressionCache *expressionCache, conditions []admissionregistrationv1.MatchCondition) []admissionregistrationv1.MatchCondition {
+	return compilableConditions(celExpressionCache, conditions, false)
+}
+
+// webhookPolicyConditions keeps a compilable subset only for generating
+// policies. One Kyverno-only function used to drop the rest, so a generating
+// policy whose other conditions were ordinary object checks was registered
+// with no match conditions at all. Other kinds stay all-or-nothing.
+func webhookPolicyConditions(policy engineapi.GenericPolicy, celExpressionCache *expressionCache, conditions []admissionregistrationv1.MatchCondition) []admissionregistrationv1.MatchCondition {
+	return compilableConditions(celExpressionCache, conditions, generatingPolicySpec(policy) != nil)
+}
+
+func compilableConditions(celExpressionCache *expressionCache, conditions []admissionregistrationv1.MatchCondition, keepPartial bool) []admissionregistrationv1.MatchCondition {
 	if celExpressionCache == nil {
 		return nil
 	}
@@ -447,9 +459,6 @@ func validConditions(celExpressionCache *expressionCache, conditions []admission
 	if err != nil {
 		logger.V(6).Info("skip building the webhook with Kubernetes unknown match conditions", "error", err.ToAggregate().Error())
 	}
-	// Keep every condition the API server can compile. One Kyverno-only function
-	// used to drop the rest, so a policy whose other conditions were ordinary
-	// object checks was registered with no match conditions at all.
 	if len(valid) == 0 {
 		if len(conditions) == 0 {
 			return conditions
@@ -459,7 +468,10 @@ func validConditions(celExpressionCache *expressionCache, conditions []admission
 	if len(valid) == len(conditions) {
 		return conditions
 	}
-	return valid
+	if keepPartial {
+		return valid
+	}
+	return nil
 }
 
 // generatingWebhookRule keeps the operations the policy lists. CONNECT is

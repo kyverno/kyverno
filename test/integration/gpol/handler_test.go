@@ -954,8 +954,7 @@ func TestGenerateFullFlow_MatchConditionFalse_NoGeneration(t *testing.T) {
 	createGpolWithCleanup(t, policy)
 	waitForGpolInLister(t, "gen-restricted-only")
 
-	processor := framework.NewURProcessor(gpolEngine, gpolProvider, testEnv.ContextProvider)
-	mock := framework.NewProcessingURGenerator(processor)
+	mock := &framework.MockURGenerator{}
 	h := gpol.New(mock, gpolLister, ngpolLister, "")
 
 	triggerPodJSON := []byte(`{

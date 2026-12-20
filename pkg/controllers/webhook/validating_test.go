@@ -1229,6 +1229,53 @@ func TestBuildWebhookRules_GeneratingPolicyKeepsKubernetesMatchConditions(t *tes
 	assert.NotContains(t, webhooks[0].Rules[0].Operations, admissionregistrationv1.Connect)
 }
 
+func TestBuildWebhookRules_ValidatingPolicyDropsMixedMatchConditions(t *testing.T) {
+	t.Parallel()
+	vpol := &policiesv1beta1.ValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "check-example"},
+		Spec: policiesv1beta1.ValidatingPolicySpec{
+			MatchConstraints: &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+					RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+						Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+						Rule: admissionregistrationv1.Rule{
+							APIGroups:   []string{""},
+							APIVersions: []string{"v1"},
+							Resources:   []string{"secrets"},
+						},
+					},
+				}},
+			},
+			MatchConditions: []admissionregistrationv1.MatchCondition{
+				{
+					Name:       "source-namespace",
+					Expression: `object.metadata.namespace == "src"`,
+				},
+				{
+					Name:       "load-source",
+					Expression: `resource.Get("v1", "secrets", "src", "source-secret") != null`,
+				},
+			},
+		},
+	}
+
+	webhooks := buildWebhookRules(
+		config.NewDefaultConfiguration(false),
+		"",
+		config.ValidatingPolicyWebhookName,
+		"/vpol",
+		0,
+		DefaultWebhookTimeout,
+		nil,
+		[]engineapi.GenericPolicy{engineapi.NewValidatingPolicy(vpol)},
+		NewExpressionCache(),
+	)
+
+	require.Len(t, webhooks, 1)
+	assert.NotContains(t, webhooks[0].Name, "finegrained")
+	assert.Empty(t, webhooks[0].MatchConditions)
+}
+
 func TestBuildWebhookRules_GeneratingPolicyRegistersListedOperations(t *testing.T) {
 	t.Parallel()
 	makeGpol := func(sync bool, ops []admissionregistrationv1.OperationType, conditions []admissionregistrationv1.MatchCondition) *policiesv1beta1.GeneratingPolicy {

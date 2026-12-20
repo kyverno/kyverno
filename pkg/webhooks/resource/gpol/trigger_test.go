@@ -117,14 +117,14 @@ func TestPlanGeneratingAdmissionDeleteUsesEngineObjectBinding(t *testing.T) {
 	source := secretObject("src", "source-secret")
 	request := secretAdmission(admissionv1.Delete, "src", "source-secret")
 
-	nullPolicy := cloneSecretPolicy(true, `object == null`)
+	nullPolicy := cloneSecretPolicy(false, `object == null`)
 	nullPolicy.Spec.MatchConstraints.ResourceRules[0].Operations = []admissionregistrationv1.OperationType{
 		admissionregistrationv1.Delete,
 	}
 	deletedNull := planGeneratingAdmission(context.Background(), nullPolicy, request, unstructured.Unstructured{}, source)
 	assert.False(t, deletedNull.queue, "the generating engine sees DELETE object as {}, not null")
 
-	presentPolicy := cloneSecretPolicy(true, `object != null`)
+	presentPolicy := cloneSecretPolicy(false, `object != null`)
 	presentPolicy.Spec.MatchConstraints.ResourceRules[0].Operations = []admissionregistrationv1.OperationType{
 		admissionregistrationv1.Delete,
 	}
@@ -150,7 +150,7 @@ func TestPlanGeneratingAdmissionDeleteSkipsUnrelatedWhenObjectConditionErrors(t 
 	source := secretObject("src", "source-secret")
 	matched := planGeneratingAdmission(context.Background(), policy, secretAdmission(admissionv1.Delete, "src", "source-secret"), unstructured.Unstructured{}, source)
 	assert.True(t, matched.queue)
-	assert.False(t, matched.deleteDownstream)
+	assert.True(t, matched.deleteDownstream)
 }
 
 func TestPlanGeneratingAdmissionDeleteQueuesWhenRetryStillErrors(t *testing.T) {
@@ -165,7 +165,7 @@ func TestPlanGeneratingAdmissionDeleteQueuesWhenRetryStillErrors(t *testing.T) {
 	source := secretObject("src", "source-secret")
 	plan := planGeneratingAdmission(context.Background(), policy, secretAdmission(admissionv1.Delete, "src", "source-secret"), unstructured.Unstructured{}, source)
 	assert.True(t, plan.queue, "an evaluation error on both the empty object and the deleted resource must not hide a trigger")
-	assert.False(t, plan.deleteDownstream)
+	assert.True(t, plan.deleteDownstream)
 }
 
 func TestPlanGeneratingAdmissionDeleteMatchesNamedTriggerWithoutRequestName(t *testing.T) {
@@ -177,7 +177,32 @@ func TestPlanGeneratingAdmissionDeleteMatchesNamedTriggerWithoutRequestName(t *t
 	source := secretObject("src", "source-secret")
 	plan := planGeneratingAdmission(context.Background(), policy, secretAdmission(admissionv1.Delete, "src", ""), unstructured.Unstructured{}, source)
 	assert.True(t, plan.queue)
-	assert.False(t, plan.deleteDownstream)
+	assert.False(t, plan.deleteDownstream, "oldObject is available on DELETE, so this listed condition is a generate match")
+}
+
+func TestPlanGeneratingAdmissionDeleteKeepsGenerateWhenEngineObjectMatches(t *testing.T) {
+	t.Parallel()
+	policy := cloneSecretPolicy(true, `object != null`)
+	policy.Spec.MatchConstraints.ResourceRules[0].Operations = []admissionregistrationv1.OperationType{
+		admissionregistrationv1.Delete,
+	}
+	source := secretObject("src", "source-secret")
+	plan := planGeneratingAdmission(context.Background(), policy, secretAdmission(admissionv1.Delete, "src", "source-secret"), unstructured.Unstructured{}, source)
+	assert.True(t, plan.queue)
+	assert.False(t, plan.deleteDownstream, "synchronize must not replace a listed DELETE that the engine object matches")
+}
+
+func TestPlanGeneratingAdmissionCleanupTreatsObjectChangeAsInconclusive(t *testing.T) {
+	t.Parallel()
+	policy := cloneSecretPolicy(true, `object.metadata.resourceVersion != oldObject.metadata.resourceVersion`)
+	source := secretObject("src", "source-secret")
+	deleted := planGeneratingAdmission(context.Background(), policy, secretAdmission(admissionv1.Delete, "src", "source-secret"), unstructured.Unstructured{}, source)
+	assert.True(t, deleted.queue)
+	assert.True(t, deleted.deleteDownstream)
+
+	other := secretObject("src", "unrelated")
+	skipped := planGeneratingAdmission(context.Background(), policy, secretAdmission(admissionv1.Delete, "src", "unrelated"), unstructured.Unstructured{}, other)
+	assert.False(t, skipped.queue)
 }
 
 func TestPlanGeneratingAdmissionDeleteListedFallsBackWhenEngineObjectMisses(t *testing.T) {
@@ -209,6 +234,32 @@ func TestPlanGeneratingAdmissionDeleteListedFallsBackWhenEngineObjectMisses(t *t
 	other := secretObject("other", "unrelated")
 	unrelated := planGeneratingAdmission(context.Background(), unrelatedPolicy, secretAdmission(admissionv1.Delete, "other", "unrelated"), unstructured.Unstructured{}, other)
 	assert.False(t, unrelated.queue)
+}
+
+func TestPlanGeneratingAdmissionCleanupHonorsExcludeRules(t *testing.T) {
+	t.Parallel()
+	policy := cloneSecretPolicy(true, `object.metadata.namespace == "src"`)
+	policy.Spec.MatchConstraints.ResourceRules[0].ResourceNames = nil
+	policy.Spec.MatchConstraints.ExcludeResourceRules = []admissionregistrationv1.NamedRuleWithOperations{{
+		ResourceNames: []string{"skip-me"},
+		RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+			Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+			Rule: admissionregistrationv1.Rule{
+				APIGroups:   []string{""},
+				APIVersions: []string{"v1"},
+				Resources:   []string{"secrets"},
+			},
+		},
+	}}
+
+	excluded := secretObject("src", "skip-me")
+	skipped := planGeneratingAdmission(context.Background(), policy, secretAdmission(admissionv1.Delete, "src", "skip-me"), unstructured.Unstructured{}, excluded)
+	assert.False(t, skipped.queue)
+
+	source := secretObject("src", "source-secret")
+	deleted := planGeneratingAdmission(context.Background(), policy, secretAdmission(admissionv1.Delete, "src", "source-secret"), unstructured.Unstructured{}, source)
+	assert.True(t, deleted.queue)
+	assert.True(t, deleted.deleteDownstream)
 }
 
 func TestPlanGeneratingAdmissionDeleteUsesRuleThatMatchedTheResource(t *testing.T) {
@@ -270,15 +321,15 @@ func TestConditionsMatchTreatsRequestAsInconclusiveOnCleanup(t *testing.T) {
 	source := secretObject("src", "source-secret")
 	request := secretAdmission(admissionv1.Delete, "src", "source-secret")
 
-	assert.False(t, conditionsMatch(context.Background(), conditions, request, &source, &source, false))
-	assert.True(t, conditionsMatch(context.Background(), conditions, request, &source, &source, true))
+	assert.False(t, conditionsMatch(context.Background(), conditions, request, &source, &source, matchLive))
+	assert.True(t, conditionsMatch(context.Background(), conditions, request, &source, &source, matchCleanup))
 
 	objectOnly := []admissionregistrationv1.MatchCondition{{
 		Name:       "source-namespace",
 		Expression: `object.metadata.namespace == "src"`,
 	}}
 	elsewhere := secretObject("other", "source-secret")
-	assert.False(t, conditionsMatch(context.Background(), objectOnly, secretAdmission(admissionv1.Delete, "other", "source-secret"), &elsewhere, &elsewhere, true))
+	assert.False(t, conditionsMatch(context.Background(), objectOnly, secretAdmission(admissionv1.Delete, "other", "source-secret"), &elsewhere, &elsewhere, matchCleanup))
 }
 
 func TestPlanGeneratingAdmissionIgnoresKyvernoOnlyMatchCondition(t *testing.T) {

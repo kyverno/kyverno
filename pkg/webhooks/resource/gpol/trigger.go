@@ -58,43 +58,61 @@ func planGeneratingAdmission(
 
 	switch request.Operation {
 	case admissionv1.Create:
-		if triggerMatches(ctx, constraints, conditions, request, &object, &oldObject, true, false) {
+		if triggerMatches(ctx, constraints, conditions, request, &object, &oldObject, matchLive) {
 			return admissionPlan{queue: true}
 		}
 	case admissionv1.Update:
-		if triggerMatches(ctx, constraints, conditions, request, &object, &oldObject, true, false) {
+		if triggerMatches(ctx, constraints, conditions, request, &object, &oldObject, matchLive) {
 			return admissionPlan{queue: true, synchronize: sync}
 		}
 		// The live object no longer matches. If the previous object did, synchronize
 		// still has to delete the downstream resources it created for this trigger.
-		if sync && triggerMatches(ctx, constraints, conditions, request, &oldObject, &oldObject, false, true) {
+		if sync && triggerMatches(ctx, constraints, conditions, request, &oldObject, &oldObject, matchCleanup) {
 			return admissionPlan{queue: true, synchronize: true}
 		}
 	case admissionv1.Delete:
-		// Match the same objects the generating engine uses. DELETE leaves object
-		// empty, which CEL sees as {}, not null.
-		if triggerMatches(ctx, constraints, conditions, request, &object, &oldObject, true, false) {
+		// Generate only when the engine's own DELETE objects match. A listed
+		// DELETE that matches only after rebinding object to oldObject is not a
+		// generate: the engine would evaluate the empty object and leave
+		// downstreams in place.
+		if triggerMatches(ctx, constraints, conditions, request, &object, &oldObject, matchDeleteGenerate) {
 			return admissionPlan{queue: true}
 		}
-		// The engine-object match failed. DELETE may be unlisted, or a listed
-		// DELETE condition may be false on the empty object. If the previous
-		// object was a trigger, synchronize still has to delete downstream.
-		if sync && triggerMatches(ctx, constraints, conditions, request, &oldObject, &oldObject, false, true) {
+		if sync && triggerMatches(ctx, constraints, conditions, request, &oldObject, &oldObject, matchCleanup) {
 			return admissionPlan{queue: true, deleteDownstream: true}
 		}
+		// A listed DELETE whose condition still errors must not hide a trigger.
+		if triggerMatches(ctx, constraints, conditions, request, &object, &oldObject, matchLive) {
+			return admissionPlan{queue: true}
+		}
 	default:
-		if triggerMatches(ctx, constraints, conditions, request, &object, &oldObject, true, false) {
+		if triggerMatches(ctx, constraints, conditions, request, &object, &oldObject, matchLive) {
 			return admissionPlan{queue: true}
 		}
 	}
 	return admissionPlan{}
 }
 
+// matchMode selects how strictly a candidate is treated as a generate trigger.
+type matchMode struct {
+	enforceOperation bool
+	cleanup          bool
+	retryEmptyObject bool
+	failOpen         bool
+}
+
+var (
+	// matchLive requires the listed operation and treats an evaluation error as a match.
+	matchLive = matchMode{enforceOperation: true, retryEmptyObject: true, failOpen: true}
+	// matchCleanup looks at the previous object and ignores the listed operation.
+	matchCleanup = matchMode{cleanup: true, retryEmptyObject: true, failOpen: true}
+	// matchDeleteGenerate requires a definite match on the engine DELETE objects.
+	matchDeleteGenerate = matchMode{enforceOperation: true}
+)
+
 // triggerMatches reports whether candidate is a resource this policy generates
-// from. enforceOperation requires the admission operation to be one the rule
-// lists; synchronize passes false so a trigger deleted or updated out of its
-// rule is still recognized. cleanup is the synchronize path that looks at the
-// previous object while the admission operation is UPDATE or DELETE.
+// from. matchLive requires the listed operation. matchCleanup ignores that
+// operation so a trigger deleted or updated out of its rule is still recognized.
 func triggerMatches(
 	ctx context.Context,
 	constraints admissionregistrationv1.MatchResources,
@@ -102,8 +120,7 @@ func triggerMatches(
 	request admissionv1.AdmissionRequest,
 	candidate *unstructured.Unstructured,
 	oldObject *unstructured.Unstructured,
-	enforceOperation bool,
-	cleanup bool,
+	mode matchMode,
 ) bool {
 	constraintObject := candidate
 	if constraintObject == nil {
@@ -114,7 +131,7 @@ func triggerMatches(
 		constraintOld = &unstructured.Unstructured{}
 	}
 	matchConstraints := constraints
-	if !enforceOperation {
+	if !mode.enforceOperation {
 		matchConstraints = widenOperations(constraints, admissionregistrationv1.OperationType(request.Operation))
 	}
 	matched, err := constraintsMatch(&matchConstraints, request, constraintObject, constraintOld)
@@ -125,21 +142,27 @@ func triggerMatches(
 	if !matched {
 		return false
 	}
-	return conditionsMatch(ctx, conditions, request, candidate, oldObject, cleanup)
+	return conditionsMatch(ctx, conditions, request, candidate, oldObject, mode)
 }
 
-// widenOperations adds operation to every resource rule so a name and selector
-// check still runs when synchronize observes an operation the policy did not list.
+// widenOperations adds operation to every include and exclude rule so a name
+// and selector check still runs when synchronize observes an operation the
+// policy did not list.
 func widenOperations(in admissionregistrationv1.MatchResources, operation admissionregistrationv1.OperationType) admissionregistrationv1.MatchResources {
 	out := in.DeepCopy()
-	for i := range out.ResourceRules {
-		ops := out.ResourceRules[i].Operations
+	widenRuleOperations(out.ResourceRules, operation)
+	widenRuleOperations(out.ExcludeResourceRules, operation)
+	return *out
+}
+
+func widenRuleOperations(rules []admissionregistrationv1.NamedRuleWithOperations, operation admissionregistrationv1.OperationType) {
+	for i := range rules {
+		ops := rules[i].Operations
 		if slices.Contains(ops, admissionregistrationv1.OperationAll) || slices.Contains(ops, operation) {
 			continue
 		}
-		out.ResourceRules[i].Operations = append(append([]admissionregistrationv1.OperationType{}, ops...), operation)
+		rules[i].Operations = append(append([]admissionregistrationv1.OperationType{}, ops...), operation)
 	}
-	return *out
 }
 
 func constraintsMatch(
@@ -183,35 +206,40 @@ var triggerMatcher = matching.NewMatcher()
 // On the cleanup path the admission operation is no longer the one that
 // created the trigger. A condition that reads request is inconclusive there:
 // request.operation == "CREATE" was true when the downstream resources were
-// generated and is false on the delete that must remove them.
+// generated and is false on the delete that must remove them. A condition that
+// compares object and oldObject is inconclusive for the same reason: cleanup
+// binds both to the previous object.
 func conditionsMatch(
 	ctx context.Context,
 	conditions []admissionregistrationv1.MatchCondition,
 	request admissionv1.AdmissionRequest,
 	object *unstructured.Unstructured,
 	oldObject *unstructured.Unstructured,
-	cleanup bool,
+	mode matchMode,
 ) bool {
 	if len(conditions) == 0 {
 		return true
 	}
 	activation, err := conditionActivation(request, object, oldObject)
 	if err != nil {
-		return true
+		return mode.failOpen
 	}
 	// The worker outlives the HTTP request. Drop cancellation and keep the
 	// request cost budget that admission already attached to ctx.
 	evalCtx := context.WithoutCancel(ctx)
 	for _, condition := range conditions {
-		if cleanup && referencesRequest(condition.Expression) {
+		if mode.cleanup && (referencesRequest(condition.Expression) || referencesObjectChange(condition.Expression)) {
 			continue
 		}
 		program, ok := compileMatchCondition(condition.Expression)
 		if !ok {
+			if !mode.failOpen {
+				return false
+			}
 			continue
 		}
 		result, err := evalMatchCondition(evalCtx, program, activation)
-		if err != nil && emptyObject(object) && !emptyObject(oldObject) {
+		if err != nil && mode.retryEmptyObject && emptyObject(object) && !emptyObject(oldObject) {
 			// DELETE leaves object empty, so object.metadata errors. The
 			// generating engine sees that empty object and errors too. Rebind
 			// object to the deleted resource so this pre-filter can still
@@ -221,6 +249,9 @@ func conditionsMatch(
 			}
 		}
 		if err != nil {
+			if !mode.failOpen {
+				return false
+			}
 			continue
 		}
 		if !result {
@@ -324,6 +355,17 @@ func matchConditionEnv() (*cel.Env, error) {
 // An expression that cannot be parsed is treated as if it does, so cleanup
 // does not drop a trigger on a condition this pre-filter cannot understand.
 func referencesRequest(expression string) bool {
+	return referencesIdent(expression, compiler.RequestKey)
+}
+
+// referencesObjectChange reports whether expression reads both object and
+// oldObject. Cleanup binds both to the previous object, so that comparison
+// cannot reconstruct the match that created the downstream resources.
+func referencesObjectChange(expression string) bool {
+	return referencesIdent(expression, compiler.ObjectKey) && referencesIdent(expression, compiler.OldObjectKey)
+}
+
+func referencesIdent(expression, ident string) bool {
 	env, err := getRequestIdentParseEnv()
 	if err != nil {
 		return true
@@ -337,7 +379,7 @@ func referencesRequest(expression string) bool {
 		if found || node == nil {
 			return
 		}
-		if node.Kind() == celast.IdentKind && node.AsIdent() == compiler.RequestKey {
+		if node.Kind() == celast.IdentKind && node.AsIdent() == ident {
 			found = true
 		}
 	}))
