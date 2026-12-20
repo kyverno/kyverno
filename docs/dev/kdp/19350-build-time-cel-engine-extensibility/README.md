@@ -679,7 +679,21 @@ spec:
   # It must match the name the distribution is built with. Immutable.
   controller: example.com/karta-kyverno
 status:
+  # The Lease the leader renews. The controller creates it in its own
+  # namespace, named after the engine class.
+  lease:
+    namespace: karta-kyverno
+    name: engineclass-karta
   conditions:
     - type: Served
       status: "True"
+      reason: LeaseCurrent
+      lastTransitionTime: "2026-12-19T00:00:00Z"
 ```
+
+The engine validation webhook reads the `Lease` named in `status.lease`. It
+treats the class as served when `Served=True` and
+`spec.renewTime + spec.leaseDurationSeconds` of that `Lease` is later than the
+current time. If `status.lease` is missing, or the `Lease` doesn't exist, the
+class isn't served. The webhook's service account needs `get` on `Lease`
+resources in the namespaces that `EngineClass` statuses name.
