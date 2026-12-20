@@ -71,16 +71,15 @@ func planGeneratingAdmission(
 			return admissionPlan{queue: true, synchronize: true}
 		}
 	case admissionv1.Delete:
-		// DELETE carries the trigger in oldObject. Match that object, and do not
-		// require the policy to have listed DELETE: synchronize observes deletion
-		// of a trigger whose rule only names CREATE or UPDATE.
-		if !triggerMatches(ctx, constraints, conditions, request, &oldObject, &oldObject, false, true) {
-			return admissionPlan{}
-		}
-		if operationListed(constraints, admissionregistrationv1.Delete) {
+		// Match the same objects the generating engine uses. DELETE leaves object
+		// empty, which CEL sees as {}, not null.
+		if triggerMatches(ctx, constraints, conditions, request, &object, &oldObject, true, false) {
 			return admissionPlan{queue: true}
 		}
-		if sync {
+		// The engine-object match failed. DELETE may be unlisted, or a listed
+		// DELETE condition may be false on the empty object. If the previous
+		// object was a trigger, synchronize still has to delete downstream.
+		if sync && triggerMatches(ctx, constraints, conditions, request, &oldObject, &oldObject, false, true) {
 			return admissionPlan{queue: true, deleteDownstream: true}
 		}
 	default:
@@ -106,17 +105,19 @@ func triggerMatches(
 	enforceOperation bool,
 	cleanup bool,
 ) bool {
-	if candidate == nil {
-		candidate = &unstructured.Unstructured{}
+	constraintObject := candidate
+	if constraintObject == nil {
+		constraintObject = &unstructured.Unstructured{}
 	}
-	if oldObject == nil {
-		oldObject = &unstructured.Unstructured{}
+	constraintOld := oldObject
+	if constraintOld == nil {
+		constraintOld = &unstructured.Unstructured{}
 	}
 	matchConstraints := constraints
 	if !enforceOperation {
 		matchConstraints = widenOperations(constraints, admissionregistrationv1.OperationType(request.Operation))
 	}
-	matched, err := constraintsMatch(&matchConstraints, request, candidate, oldObject)
+	matched, err := constraintsMatch(&matchConstraints, request, constraintObject, constraintOld)
 	if err != nil {
 		// A matcher failure is not proof that the resource is not a trigger.
 		matched = true
@@ -125,15 +126,6 @@ func triggerMatches(
 		return false
 	}
 	return conditionsMatch(ctx, conditions, request, candidate, oldObject, cleanup)
-}
-
-func operationListed(constraints admissionregistrationv1.MatchResources, operation admissionregistrationv1.OperationType) bool {
-	for _, rule := range constraints.ResourceRules {
-		if slices.Contains(rule.Operations, admissionregistrationv1.OperationAll) || slices.Contains(rule.Operations, operation) {
-			return true
-		}
-	}
-	return false
 }
 
 // widenOperations adds operation to every resource rule so a name and selector
@@ -164,14 +156,8 @@ func constraintsMatch(
 		copied.NamespaceSelector = nil
 		constraints = copied
 	}
-	name := request.Name
-	if name == "" {
-		name = object.GetName()
-	}
-	namespace := request.Namespace
-	if namespace == "" {
-		namespace = object.GetNamespace()
-	}
+	name := requestName(request, object, oldObject)
+	namespace := requestNamespace(request, object, oldObject)
 	attr := admission.NewAttributesRecord(
 		object,
 		oldObject,
@@ -224,11 +210,16 @@ func conditionsMatch(
 		if !ok {
 			continue
 		}
-		out, _, err := program.ContextEval(evalCtx, activation)
-		if err != nil {
-			continue
+		result, err := evalMatchCondition(evalCtx, program, activation)
+		if err != nil && emptyObject(object) && !emptyObject(oldObject) {
+			// DELETE leaves object empty, so object.metadata errors. The
+			// generating engine sees that empty object and errors too. Rebind
+			// object to the deleted resource so this pre-filter can still
+			// exclude an unrelated delete instead of treating the error as a match.
+			if retry, retryErr := conditionActivation(request, oldObject, oldObject); retryErr == nil {
+				result, err = evalMatchCondition(evalCtx, program, retry)
+			}
 		}
-		result, err := celutils.ConvertToNative[bool](out)
 		if err != nil {
 			continue
 		}
@@ -239,23 +230,23 @@ func conditionsMatch(
 	return true
 }
 
-func conditionActivation(request admissionv1.AdmissionRequest, object, oldObject runtime.Object) (map[string]any, error) {
-	name := request.Name
-	namespace := request.Namespace
-	if u, ok := object.(*unstructured.Unstructured); ok && u != nil {
-		if name == "" {
-			name = u.GetName()
-		}
-		if namespace == "" {
-			namespace = u.GetNamespace()
-		}
+func evalMatchCondition(ctx context.Context, program cel.Program, activation map[string]any) (bool, error) {
+	out, _, err := program.ContextEval(ctx, activation)
+	if err != nil {
+		return false, err
 	}
+	return celutils.ConvertToNative[bool](out)
+}
+
+func conditionActivation(request admissionv1.AdmissionRequest, object, oldObject runtime.Object) (map[string]any, error) {
+	unstructuredObject, _ := object.(*unstructured.Unstructured)
+	unstructuredOld, _ := oldObject.(*unstructured.Unstructured)
 	attr := admission.NewAttributesRecord(
 		object,
 		oldObject,
 		schema.GroupVersionKind(request.Kind),
-		namespace,
-		name,
+		requestNamespace(request, unstructuredObject, unstructuredOld),
+		requestName(request, unstructuredObject, unstructuredOld),
 		schema.GroupVersionResource(request.Resource),
 		request.SubResource,
 		admission.Operation(request.Operation),
@@ -270,15 +261,51 @@ func conditionActivation(request admissionv1.AdmissionRequest, object, oldObject
 	return activation.ToMap(), nil
 }
 
+func requestName(request admissionv1.AdmissionRequest, object, oldObject *unstructured.Unstructured) string {
+	if request.Name != "" {
+		return request.Name
+	}
+	if object != nil && object.GetName() != "" {
+		return object.GetName()
+	}
+	if oldObject != nil {
+		return oldObject.GetName()
+	}
+	return ""
+}
+
+func requestNamespace(request admissionv1.AdmissionRequest, object, oldObject *unstructured.Unstructured) string {
+	if request.Namespace != "" {
+		return request.Namespace
+	}
+	if object != nil && object.GetNamespace() != "" {
+		return object.GetNamespace()
+	}
+	if oldObject != nil {
+		return oldObject.GetNamespace()
+	}
+	return ""
+}
+
+func emptyObject(object *unstructured.Unstructured) bool {
+	return object == nil || object.Object == nil
+}
+
 var (
 	conditionEnvOnce sync.Once
 	conditionEnv     *cel.Env
 	errConditionEnv  error
 
 	conditionPrograms sync.Mutex
-	conditionCache    = map[string]cel.Program{}
-	conditionMisses   = map[string]struct{}{}
+	conditionCache    = map[string]compiledCondition{}
 )
+
+const maxConditionPrograms = 1024
+
+type compiledCondition struct {
+	program cel.Program
+	ok      bool
+}
 
 func matchConditionEnv() (*cel.Env, error) {
 	conditionEnvOnce.Do(func() {
@@ -332,26 +359,35 @@ func getRequestIdentParseEnv() (*cel.Env, error) {
 
 func compileMatchCondition(expression string) (cel.Program, bool) {
 	conditionPrograms.Lock()
-	defer conditionPrograms.Unlock()
-	if program, ok := conditionCache[expression]; ok {
-		return program, true
+	if cached, ok := conditionCache[expression]; ok {
+		conditionPrograms.Unlock()
+		return cached.program, cached.ok
 	}
-	if _, ok := conditionMisses[expression]; ok {
-		return nil, false
-	}
+	conditionPrograms.Unlock()
+
+	compiled := compiledCondition{}
 	env, err := matchConditionEnv()
-	if err != nil {
-		conditionMisses[expression] = struct{}{}
-		return nil, false
+	if err == nil {
+		program, errs := compiler.CompileMatchCondition(field.NewPath("spec").Child("matchConditions"), env, admissionregistrationv1.MatchCondition{
+			Name:       "match",
+			Expression: expression,
+		})
+		if len(errs) == 0 && program != nil {
+			compiled = compiledCondition{program: program, ok: true}
+		}
 	}
-	program, errs := compiler.CompileMatchCondition(field.NewPath("spec").Child("matchConditions"), env, admissionregistrationv1.MatchCondition{
-		Name:       "match",
-		Expression: expression,
-	})
-	if len(errs) > 0 || program == nil {
-		conditionMisses[expression] = struct{}{}
-		return nil, false
+
+	conditionPrograms.Lock()
+	defer conditionPrograms.Unlock()
+	if cached, ok := conditionCache[expression]; ok {
+		return cached.program, cached.ok
 	}
-	conditionCache[expression] = program
-	return program, true
+	if len(conditionCache) >= maxConditionPrograms {
+		for key := range conditionCache {
+			delete(conditionCache, key)
+			break
+		}
+	}
+	conditionCache[expression] = compiled
+	return compiled.program, compiled.ok
 }
