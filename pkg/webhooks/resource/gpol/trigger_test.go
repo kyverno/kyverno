@@ -208,6 +208,7 @@ func TestPlanGeneratingAdmissionCleanupTreatsObjectChangeAsInconclusive(t *testi
 	t.Parallel()
 	policy := cloneSecretPolicy(true, `object.metadata.resourceVersion != oldObject.metadata.resourceVersion`)
 	source := secretObject("src", "source-secret")
+	source.SetResourceVersion("1")
 	deleted := planGeneratingAdmission(context.Background(), policy, secretAdmission(admissionv1.Delete, "src", "source-secret"), unstructured.Unstructured{}, source)
 	assert.True(t, deleted.queue)
 	assert.True(t, deleted.deleteDownstream)

@@ -54,7 +54,9 @@ func getTriggerForDeleteOperation(client dclient.Interface, spec kyvernov2.Updat
 	}
 	labels := oldResource.GetLabels()
 	resourceSpec := spec.RuleContext[i].Trigger
-	if labels[GeneratePolicyLabel] != "" {
+	// A generated resource can itself be the trigger. Looking it up live would
+	// treat a rejected DELETE as success and a confirmed DELETE as NotFound.
+	if labels[GeneratePolicyLabel] != "" && !deletedObjectIsTrigger(oldResource, resourceSpec) {
 		// non-trigger deletion, get trigger from ur spec
 		logger.V(4).Info("non-trigger resource is deleted, fetching the trigger from the UR spec", "trigger", spec.Resource.String())
 		return GetResource(client, resourceSpec, spec, logger)
@@ -74,6 +76,13 @@ func getTriggerForDeleteOperation(client dclient.Interface, spec kyvernov2.Updat
 			oldResource.GetAPIVersion(), oldResource.GetKind(), oldResource.GetNamespace(), oldResource.GetName(), oldResource.GetUID())
 	}
 	return &oldResource, nil
+}
+
+func deletedObjectIsTrigger(obj unstructured.Unstructured, spec kyverno.ResourceSpec) bool {
+	if spec.UID != "" && obj.GetUID() != "" {
+		return spec.UID == obj.GetUID()
+	}
+	return spec.Name == obj.GetName() && spec.Namespace == obj.GetNamespace() && (spec.Kind == "" || spec.Kind == obj.GetKind())
 }
 
 func getTriggerForUpdateOperation(client dclient.Interface, spec kyvernov2.UpdateRequestSpec, i int, logger logr.Logger) (*unstructured.Unstructured, error) {

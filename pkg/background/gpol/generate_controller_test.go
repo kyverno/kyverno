@@ -26,6 +26,7 @@ import (
 	admissionv1 "k8s.io/api/admission/v1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -156,9 +157,13 @@ func (r *recordingStatusControl) Skip(string, []kyverno.ResourceSpec) (*kyvernov
 type triggerClient struct {
 	*MockClient
 	trigger *unstructured.Unstructured
+	gone    bool
 }
 
 func (c *triggerClient) GetResource(_ context.Context, apiVersion string, kind string, namespace, name string, _ ...string) (*unstructured.Unstructured, error) {
+	if c.gone {
+		return nil, apierrors.NewNotFound(schema.GroupResource{Resource: "configmaps"}, name)
+	}
 	if c.trigger.GetAPIVersion() == apiVersion &&
 		c.trigger.GetKind() == kind &&
 		c.trigger.GetNamespace() == namespace &&
@@ -168,24 +173,39 @@ func (c *triggerClient) GetResource(_ context.Context, apiVersion string, kind s
 	return nil, nil
 }
 
-func TestProcessUR_DeleteDownstreamSkipsRejectedDelete(t *testing.T) {
-	policyName := "test-gpol"
-	trigger := makeUnstructured("", "", "v1", "ConfigMap", "trigger-cm", "tenant-a", "trigger-uid", nil)
+func deleteDownstreamWatchManager(client dclient.Interface, policyName string, downstream *unstructured.Unstructured) *WatchManager {
+	configMapGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}
+	return &WatchManager{
+		client: client,
+		dynamicWatchers: map[schema.GroupVersionResource]*watcher{
+			configMapGVR: {
+				watcher: watch.NewFake(),
+				metadataCache: map[types.UID]Resource{
+					downstream.GetUID(): {
+						Name:      downstream.GetName(),
+						Namespace: downstream.GetNamespace(),
+						Labels:    downstream.GetLabels(),
+						Data:      downstream,
+					},
+				},
+			},
+		},
+		policyRefs: map[string][]schema.GroupVersionResource{
+			policyName: {configMapGVR},
+		},
+		refCount: map[schema.GroupVersionResource]int{
+			configMapGVR: 1,
+		},
+		log: logging.WithName("test-watch-manager"),
+	}
+}
+
+func deleteDownstreamUR(t *testing.T, name, policyName string, trigger *unstructured.Unstructured) *kyvernov2.UpdateRequest {
+	t.Helper()
 	raw, err := json.Marshal(trigger.UnstructuredContent())
 	require.NoError(t, err)
-	statusControl := &recordingStatusControl{}
-	controller := &CELGenerateController{
-		client: &triggerClient{
-			MockClient: &MockClient{},
-			trigger:    trigger,
-		},
-		watchManager:  &WatchManager{},
-		statusControl: statusControl,
-		eventGen:      testEventGen{},
-		log:           logging.WithName("test-gpol-controller"),
-	}
-	ur := &kyvernov2.UpdateRequest{
-		ObjectMeta: metav1.ObjectMeta{Name: "ur-rejected-delete"},
+	return &kyvernov2.UpdateRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
 		Spec: kyvernov2.UpdateRequestSpec{
 			Type:   kyvernov2.CELGenerate,
 			Policy: policyName,
@@ -214,10 +234,93 @@ func TestProcessUR_DeleteDownstreamSkipsRejectedDelete(t *testing.T) {
 			},
 		},
 	}
+}
 
-	require.NoError(t, controller.ProcessUR(ur))
+func TestProcessUR_DeleteDownstreamSkipsRejectedDelete(t *testing.T) {
+	policyName := "test-gpol"
+	trigger := makeUnstructured("", "", "v1", "ConfigMap", "trigger-cm", "tenant-a", "trigger-uid", nil)
+	downstream := makeUnstructured("", "", "v1", "ConfigMap", "generated-cm", "tenant-a", "downstream-uid", map[string]string{
+		common.GeneratePolicyLabel:     policyName,
+		common.GenerateTriggerUIDLabel: string(trigger.GetUID()),
+	})
+	client := &triggerClient{
+		MockClient: &MockClient{},
+		trigger:    trigger,
+	}
+	wm := deleteDownstreamWatchManager(client, policyName, downstream)
+	statusControl := &recordingStatusControl{}
+	controller := &CELGenerateController{
+		client:        client,
+		watchManager:  wm,
+		statusControl: statusControl,
+		eventGen:      testEventGen{},
+		log:           logging.WithName("test-gpol-controller"),
+	}
+
+	require.NoError(t, controller.ProcessUR(deleteDownstreamUR(t, "ur-rejected-delete", policyName, trigger)))
 	assert.True(t, statusControl.failed, "a rejected DELETE must not remove downstreams")
 	assert.Contains(t, statusControl.message, "still exists")
+	assert.Empty(t, client.deleted)
+	assert.Contains(t, wm.dynamicWatchers[schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}].metadataCache, downstream.GetUID())
+}
+
+func TestProcessUR_DeleteDownstreamSkipsRejectedLabeledTriggerDelete(t *testing.T) {
+	policyName := "test-gpol"
+	trigger := makeUnstructured("", "", "v1", "ConfigMap", "trigger-cm", "tenant-a", "trigger-uid", map[string]string{
+		common.GeneratePolicyLabel: "source-gpol",
+	})
+	downstream := makeUnstructured("", "", "v1", "ConfigMap", "generated-cm", "tenant-a", "downstream-uid", map[string]string{
+		common.GeneratePolicyLabel:     policyName,
+		common.GenerateTriggerUIDLabel: string(trigger.GetUID()),
+	})
+	client := &triggerClient{
+		MockClient: &MockClient{},
+		trigger:    trigger,
+	}
+	wm := deleteDownstreamWatchManager(client, policyName, downstream)
+	statusControl := &recordingStatusControl{}
+	controller := &CELGenerateController{
+		client:        client,
+		watchManager:  wm,
+		statusControl: statusControl,
+		eventGen:      testEventGen{},
+		log:           logging.WithName("test-gpol-controller"),
+	}
+
+	require.NoError(t, controller.ProcessUR(deleteDownstreamUR(t, "ur-rejected-labeled-delete", policyName, trigger)))
+	assert.True(t, statusControl.failed, "a rejected DELETE of a generated trigger must not remove downstreams")
+	assert.Contains(t, statusControl.message, "still exists")
+	assert.Empty(t, client.deleted)
+	assert.Contains(t, wm.dynamicWatchers[schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}].metadataCache, downstream.GetUID())
+}
+
+func TestProcessUR_DeleteDownstreamRemovesDownstreamsAfterConfirmedDelete(t *testing.T) {
+	policyName := "test-gpol"
+	trigger := makeUnstructured("", "", "v1", "ConfigMap", "trigger-cm", "tenant-a", "trigger-uid", nil)
+	downstream := makeUnstructured("", "", "v1", "ConfigMap", "generated-cm", "tenant-a", "downstream-uid", map[string]string{
+		common.GeneratePolicyLabel:     policyName,
+		common.GenerateTriggerUIDLabel: string(trigger.GetUID()),
+	})
+	client := &triggerClient{
+		MockClient: &MockClient{},
+		trigger:    trigger,
+		gone:       true,
+	}
+	wm := deleteDownstreamWatchManager(client, policyName, downstream)
+	statusControl := &recordingStatusControl{}
+	controller := &CELGenerateController{
+		client:        client,
+		watchManager:  wm,
+		statusControl: statusControl,
+		eventGen:      testEventGen{},
+		log:           logging.WithName("test-gpol-controller"),
+	}
+
+	require.NoError(t, controller.ProcessUR(deleteDownstreamUR(t, "ur-confirmed-delete", policyName, trigger)))
+	assert.False(t, statusControl.failed, "a confirmed DELETE must clean up downstreams: %s", statusControl.message)
+	assert.True(t, statusControl.success)
+	assert.Equal(t, []string{"ConfigMap/tenant-a/generated-cm"}, client.deleted)
+	assert.NotContains(t, wm.dynamicWatchers[schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}].metadataCache, downstream.GetUID())
 }
 
 func TestProcessUR_FilteredTriggerSkipsEngine(t *testing.T) {

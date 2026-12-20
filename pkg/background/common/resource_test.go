@@ -305,6 +305,31 @@ func TestGetTrigger_DeleteOperation_RejectedDelete(t *testing.T) {
 	assert.Nil(t, result)
 }
 
+func TestGetTrigger_DeleteOperation_LabeledTriggerRejectedDelete(t *testing.T) {
+	labels := map[string]string{GeneratePolicyLabel: "source-gpol", "layer": "business"}
+	client := newFakeClientWithNamespace("test-ns", "same-uid-111", labels)
+	spec := makeNamespaceSpec("test-ns", "same-uid-111")
+	urSpec := deleteURSpec(`{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"test-ns","uid":"same-uid-111","labels":{"generate.kyverno.io/policy-name":"source-gpol","layer":"business"}}}`, spec)
+
+	result, err := GetTrigger(client, urSpec, 0, logr.Discard())
+
+	assert.Error(t, err, "a rejected delete of a generated trigger must not look like a live trigger")
+	assert.ErrorContains(t, err, "still exists")
+	assert.Nil(t, result)
+}
+
+func TestGetTrigger_DeleteOperation_LabeledTriggerConfirmedDelete(t *testing.T) {
+	client := &fakeListClient{Interface: dclient.NewEmptyFakeClient()}
+	spec := makeNamespaceSpec("deleted-ns", "deleted-uid-123")
+	urSpec := deleteURSpec(`{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"deleted-ns","uid":"deleted-uid-123","labels":{"generate.kyverno.io/policy-name":"source-gpol"}}}`, spec)
+
+	result, err := GetTrigger(client, urSpec, 0, logr.Discard())
+
+	assert.NoError(t, err)
+	assert.NotNil(t, result, "a confirmed delete of a generated trigger must still return the oldObject")
+	assert.Equal(t, types.UID("deleted-uid-123"), result.GetUID())
+}
+
 func TestGetTrigger_DeleteOperation_TransientLookupError(t *testing.T) {
 	client := &fakeListClient{
 		Interface:      dclient.NewEmptyFakeClient(),
