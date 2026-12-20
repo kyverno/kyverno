@@ -272,6 +272,7 @@ type FunctionTraits struct {
     Function   string
     OverloadID string
     Effects    Effects             // required; the builder rejects EffectsUnset
+    Repeat     Repeat              // required; the builder rejects RepeatUnset
     Cost       RuntimeCost         // optional; nil uses the generic cost rule
 }
 
@@ -282,9 +283,24 @@ const (
     Pure                 // computes a value only
     Reads                // reads cluster or cached state
     ExternalCalls        // calls outside the process; counts against the request budget
-    Writes               // changes cluster or external state; not repeatable
+    Writes               // changes cluster or external state
+)
+
+// Repeat says whether a trace re-run may call the overload again.
+type Repeat int
+
+const (
+    RepeatUnset   Repeat = iota
+    Repeatable           // same inputs give the same result, with no side effects
+    NotRepeatable        // may return a different result or have side effects
 )
 ```
+
+`Effects` and `Repeat` are separate because a function can read without side
+effects and still not be repeatable. The built-in libraries map to the
+current behavior: `resource.Get` and `resource.List`, image metadata,
+`random`, and `time.now` are `NotRepeatable`, as they are in today's
+not-repeatable list.
 
 A library still returns `cel.EnvOption` values, so the built-in libraries,
 which use native types, closures, and registration order, wrap without
@@ -293,15 +309,19 @@ bypass:
 
 - Traits table: every function that a library's options register must have an
   entry in `Functions` for each overload. After it builds an environment, the
-  builder compares the registered functions with the table, and fails if any
-  overload has no entry or has `EffectsUnset`. A forgotten trait fails closed.
+  builder lists every overload in the environment with `cel.Env.Functions()`,
+  including overloads that an option closure registered, and fails if any
+  overload has no entry, or has `EffectsUnset` or `RepeatUnset`. A forgotten
+  or hidden function fails closed.
 - Names: a third-party library's functions and variables must start with the
   library name, such as `karta.podTemplates`. The builder rejects duplicate
   names across libraries. Built-in libraries keep their current names.
-- Guards: the builder feeds the traits table into the guard decorator and the
-  not-repeatable list that today name built-in functions. `ExternalCalls`
-  counts against the request budget. `Writes` and `ExternalCalls` aren't
-  repeated when a trace re-runs an expression.
+- Guards: guards don't wrap handlers. The guard decorator is an interpreter
+  decorator, so it sees every function call in a compiled program, however
+  the function was registered. The builder feeds the traits table into the
+  decorator and the not-repeatable list that today name built-in functions.
+  `ExternalCalls` counts against the request budget, and `NotRepeatable`
+  overloads aren't called again when a trace re-runs an expression.
 - Runtime cost: `RuntimeCost` plugs into Kyverno's runtime cost estimator
   (`pkg/cel/compiler/cost.go`), not into the static checker. A library can
   price a call higher than the generic rule, but never lower.
@@ -438,9 +458,10 @@ type, run in a cluster, and test its policies with its own CLI.
   accounts, so a distribution's Helm values must grant only what its libraries
   need.
 - Declared effects: a library's traits table is a claim made by its author.
-  The builder rejects missing or unset entries, so a library can't skip
-  guards by omission, but it can't prove that a function marked `Pure` makes
-  no calls. The conformance kit tests the claims it can.
+  The builder rejects missing or unset entries, and the interpreter decorator
+  applies guards to every call, so a library can't skip guards by omission or
+  by registering a function in an option closure. It can't prove that a
+  function marked `Pure` or `Repeatable` behaves that way. The conformance kit tests the claims it can.
 - Runtime cost: a library can raise the runtime cost of its functions but not
   lower it below the generic rule, so a library can't make an expression look
   cheaper than Kyverno would price it.
