@@ -50,6 +50,13 @@ on:
       - KDP review event
     types:
       - completed
+  # A new approver list or workflow on the default branch re-checks every open pull request.
+  push:
+    branches:
+      - main
+    paths:
+      - .github/KDP_APPROVERS
+      - .github/workflows/kdp-approval.yaml
   schedule:
     - cron: '*/10 * * * *'
 
