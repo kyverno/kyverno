@@ -1,7 +1,6 @@
 package processor
 
 import (
-	"encoding/json"
 	"fmt"
 
 	"github.com/go-git/go-billy/v5"
@@ -9,6 +8,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/cel/libs"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	gctxstore "github.com/kyverno/kyverno/pkg/globalcontext/store"
+	celutils "github.com/kyverno/sdk/extensions/cel/utils"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/client-go/informers"
 )
@@ -76,12 +76,11 @@ func NewContextProvider(dclient dclient.Interface, restMapper meta.RESTMapper, f
 			}
 		}
 		for _, imgData := range ctx.ContextSpec.Images {
-			raw, err := json.Marshal(imgData)
+			// the same conversion the image data loader applies, so that the keys handed to
+			// image.GetMetadata (including platforms[].reference and platform.architecture)
+			// match the ones of a loaded image
+			asMap, err := celutils.GetValue(imgData)
 			if err != nil {
-				return nil, err
-			}
-			var asMap map[string]any
-			if err := json.Unmarshal(raw, &asMap); err != nil {
 				return nil, err
 			}
 			fakeContextProvider.AddImageData(imgData.Image, asMap)

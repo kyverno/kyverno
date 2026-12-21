@@ -118,6 +118,7 @@ func (c *compilerImpl) createGpolEnv(libsctx libs.Context, namespace string, ext
 					resource.Context{ContextInterface: libsctx},
 					namespace,
 					resource.Latest(),
+					false,
 				),
 				image.Lib(
 					image.Latest(),
@@ -162,6 +163,7 @@ func (c *compilerImpl) createGpolEnv(libsctx libs.Context, namespace string, ext
 				http.Lib(
 					http.Context{ContextInterface: libs.NewMockAwareHTTPContext(compiler.NewLazyCELHTTPContext(namespace), libsctx.GetHTTPMocks())},
 					http.Latest(),
+					false,
 				),
 			},
 		},

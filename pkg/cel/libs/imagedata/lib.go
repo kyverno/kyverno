@@ -79,7 +79,22 @@ func (c *lib) extendEnv(env *cel.Env) (*cel.Env, error) {
 			),
 		}
 	}
-	// build our function overloads
+	// build our function overloads.
+	//
+	// GetMetadata returns the image descriptor as a map: the reference fields (image,
+	// resolvedImage, registry, repository, tag, digest) and, for a single-platform image,
+	// manifest and config. An index exposes its entries under platforms (reference, digest,
+	// mediaType, size, platform.os/architecture/variant). A multi-entry index has no top-level
+	// config or manifest; an index with one image entry may expose both and platforms.
+	// If an index has more than 128 total entries or 32 platform entries, platforms is omitted
+	// and platformsOmitted explains why. Policies requiring all entries must reject that case,
+	// rather than treating missing platforms as a single-platform image. For example, with
+	// variables.image set to image.GetMetadata(ref), a validation expression can use:
+	//
+	// !has(variables.image.platformsOmitted) &&
+	//   (has(variables.image.platforms)
+	//     ? variables.image.platforms.all(p, image.GetMetadata(p.reference).config.os == "linux")
+	//     : variables.image.config.os == "linux")
 	libraryDecls := map[string][]cel.FunctionOpt{
 		"GetMetadata": buildGetMetadataOverloads("pascal"),
 	}
