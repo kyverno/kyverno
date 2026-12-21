@@ -712,14 +712,17 @@ define generate_crd
 	@echo "{{- end }}" >> ./charts/kyverno/charts/crds/templates/$(3)/$(1)
 endef
 
+# Try a command up to 3 times, waiting a bit longer after each failure
+RETRY = sh -c 'for i in 1 2 3; do "$$@" && exit 0; [ $$i -lt 3 ] && sleep $$((i*5)); done; exit 1' retry
+
 .PHONY: helm-setup-dependency-charts
 helm-setup-dependency-charts: $(HELM) ## Add dependency helm repos and build dependencies
 ifneq ($(RELEASE_MODE),true)
 	@echo Setting up helm dependencies... >&2
-	@$(HELM) repo add openreports https://openreports.github.io/reports-api
-	@$(HELM) repo add reports-server https://kyverno.github.io/reports-server
-	@$(HELM) repo add kyverno-api https://kyverno.github.io/api
-	@$(HELM) dependency update ./charts/kyverno
+	@$(RETRY) $(HELM) repo add openreports https://openreports.github.io/reports-api
+	@$(RETRY) $(HELM) repo add reports-server https://kyverno.github.io/reports-server
+	@$(RETRY) $(HELM) repo add kyverno-api https://kyverno.github.io/api
+	@$(RETRY) $(HELM) dependency update ./charts/kyverno
 else
 	@test -f .release/plan.json || (echo "Missing retained release workspace" >&2; exit 1)
 endif
