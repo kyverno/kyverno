@@ -164,6 +164,27 @@ func (cp *FakeContextProvider) GetResource(apiVersion, resource, namespace, name
 	return resourced, nil
 }
 
+// PostResourceMatcher reports whether a request body posted through resource.Post
+// matches a PostResourceMock.
+type PostResourceMatcher func(body map[string]any) (bool, error)
+
+// PostResourceMock is a canned response for resource.Post in offline evaluation.
+type PostResourceMock struct {
+	APIVersion string
+	Resource   string
+	Namespace  string
+	// Match selects the request bodies this mock answers. Nil matches any body.
+	Match PostResourceMatcher
+	// Response is the object returned to the policy.
+	Response map[string]any
+}
+
+// AddPostResourceMock registers a mock for resource.Post. Mocks are checked in the
+// order they were added and the first match wins.
+func (cp *FakeContextProvider) AddPostResourceMock(mock PostResourceMock) {
+	// TODO: not implemented yet
+}
+
 func (cp *FakeContextProvider) PostResource(string, string, string, map[string]any) (*unstructured.Unstructured, error) {
 	panic("not implemented")
 }
