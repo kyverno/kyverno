@@ -101,7 +101,9 @@ func NewKubeProvider(
 	// autogen.KindResolver) for irregular plurals like "jobsets" -> "JobSet".
 	autogen.BareNameResolver = autogen.RESTMapperBareNameResolver(mgr.GetRESTMapper())
 	autogen.KindResolver = autogen.RESTMapperKindResolver(mgr.GetRESTMapper())
-	if polexEnabled {
+	// the index is backed by the manager's cache, so registering it would start an informer for the
+	// namespaced kind even while namespaced policies are disabled
+	if polexEnabled && namespacedPoliciesEnabled() {
 		if err := engine.RegisterNamespacedPolicyNameIndex(context.Background(), mgr.GetFieldIndexer(), &policiesv1beta1.NamespacedImageValidatingPolicy{}); err != nil {
 			return nil, err
 		}

@@ -206,9 +206,12 @@ func (r *reconciler) WarmUp(ctx context.Context) error {
 	if err := r.client.List(ctx, &ivpols); err != nil {
 		return err
 	}
+	// listing through the cache starts an informer, so skip the namespaced kind while it is disabled
 	var nivpols policiesv1beta1.NamespacedImageValidatingPolicyList
-	if err := r.client.List(ctx, &nivpols); err != nil {
-		return err
+	if namespacedPoliciesEnabled() {
+		if err := r.client.List(ctx, &nivpols); err != nil {
+			return err
+		}
 	}
 	keys := make([]client.ObjectKey, 0, len(ivpols.Items)+len(nivpols.Items))
 	for i := range ivpols.Items {

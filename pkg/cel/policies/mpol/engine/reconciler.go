@@ -191,9 +191,12 @@ func (r *reconciler) WarmUp(ctx context.Context) error {
 	if err := r.client.List(ctx, &mpols); err != nil {
 		return err
 	}
+	// listing through the cache starts an informer, so skip the namespaced kind while it is disabled
 	var nmpols policiesv1beta1.NamespacedMutatingPolicyList
-	if err := r.client.List(ctx, &nmpols); err != nil {
-		return err
+	if namespacedPoliciesEnabled() {
+		if err := r.client.List(ctx, &nmpols); err != nil {
+			return err
+		}
 	}
 	keys := make([]client.ObjectKey, 0, len(mpols.Items)+len(nmpols.Items))
 	for i := range mpols.Items {
