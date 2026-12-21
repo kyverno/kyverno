@@ -72,9 +72,8 @@ func ApplyMutatingJSONPatchCEL(data []byte, config string) []byte {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return data
 	}
-	specRepl, metaRepl := mutatingTemplatePaths(config)
-	roots := [][]byte{[]byte("object"), []byte("oldObject")}
-	rewritten := rewriteMutatingCEL(data, roots, specRepl, metaRepl)
+	_, metaRepl := mutatingTemplatePaths(config)
+	rewritten := ApplyMutatingSelectorCEL(data, config)
 	prefix := strconv.Quote("/" + strings.ReplaceAll(strings.TrimSuffix(metaRepl, ".metadata"), ".", "/"))
 	movePointer := func(pointer string) string {
 		under := func(root string) string {
@@ -93,6 +92,12 @@ func ApplyMutatingJSONPatchCEL(data []byte, config string) []byte {
 	out.WriteString(movePointer("patch.from"))
 	out.WriteString(") : optional.none(), ?value: patch.?value})")
 	return out.Bytes()
+}
+
+func ApplyMutatingSelectorCEL(data []byte, config string) []byte {
+	specRepl, metaRepl := mutatingTemplatePaths(config)
+	roots := [][]byte{[]byte("object"), []byte("oldObject")}
+	return rewriteMutatingCEL(data, roots, specRepl, metaRepl)
 }
 
 // QualifyMutatingMetadataType rewrites the dynamic object type name of a

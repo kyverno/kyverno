@@ -130,6 +130,17 @@ func TestEvaluateAutogenJSONPatchMovesToPodTemplate(t *testing.T) {
 			assert.Equal(t, "Always", nested(t, template, "spec", "containers", "0", "imagePullPolicy"))
 		},
 	}, {
+		name:       "nested object constructors in a variable keep their pod type names",
+		expression: `[JSONPatch{op: "replace", path: "", value: variables.pod}]`,
+		variables: []admissionregistrationv1.Variable{{Name: "pod", Expression: `Object{
+  metadata: Object.metadata{labels: {"app": "replaced"}},
+  spec: Object.spec{containers: object.spec.containers}
+}`}},
+		check: func(t *testing.T, workload, template map[string]any) {
+			assert.Equal(t, map[string]any{"app": "replaced"}, nested(t, template, "metadata", "labels"))
+			assert.Equal(t, map[string]any{"app": "workload"}, nested(t, workload, "metadata", "labels"))
+		},
+	}, {
 		name:       "whole pod spec compared with test",
 		expression: `[JSONPatch{op: "test", path: "/spec", value: object.spec}, JSONPatch{op: "add", path: "/spec/restartPolicy", value: "Never"}]`,
 		check: func(t *testing.T, _, template map[string]any) {

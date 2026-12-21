@@ -291,8 +291,8 @@ func convertVariables(spec *policiesv1beta1.MutatingPolicySpec, config string, p
 
 	typedSelectors := typedVariableSelectors(spec.Variables)
 	for i, variable := range spec.Variables {
-		podShaped[i] = string(autogen.ApplyMutatingCEL([]byte(variable.Expression), config))
-		templateShaped[i] = string(autogen.QualifyMutatingMetadataType([]byte(podShaped[i]), config))
+		podShaped[i] = string(autogen.ApplyMutatingSelectorCEL([]byte(variable.Expression), config))
+		templateShaped[i] = string(autogen.QualifyMutatingMetadataType(autogen.ApplyMutatingCEL([]byte(variable.Expression), config), config))
 
 		varDeps := sets.New[string]()
 		typedReads, _ := typedSelectors([]byte(variable.Expression))

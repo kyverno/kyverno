@@ -1634,6 +1634,46 @@ func TestAutogenAuditAnnotationReadsSplitVariable(t *testing.T) {
 	assert.Equal(t, "string(variables.meta.labels.containers)", generated.AuditAnnotations[0].ValueExpression)
 }
 
+func TestAutogenVariableKeepsConstructorTypesPerConsumer(t *testing.T) {
+	variable := `Object{spec: Object.spec{containers: object.spec.containers}}`
+	patch := admissionregistrationv1alpha1.Mutation{JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: `[JSONPatch{op: "add", path: "/metadata/annotations/shape", value: variables.shape}]`}}
+	apply := admissionregistrationv1alpha1.Mutation{ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: `Object{spec: variables.shape.spec}`}}
+	tests := []struct {
+		name      string
+		mutations []admissionregistrationv1alpha1.Mutation
+		expected  []string
+	}{{
+		name:      "read by a JSONPatch only",
+		mutations: []admissionregistrationv1alpha1.Mutation{patch},
+		expected:  []string{`Object{spec: Object.spec{containers: object.spec.template.spec.containers}}`},
+	}, {
+		name:      "read by an ApplyConfiguration only",
+		mutations: []admissionregistrationv1alpha1.Mutation{apply},
+		expected:  []string{`Object{spec: Object.spec.template.spec{containers: object.spec.template.spec.containers}}`},
+	}, {
+		name:      "read by both",
+		mutations: []admissionregistrationv1alpha1.Mutation{patch, apply},
+		expected: []string{
+			`Object{spec: Object.spec{containers: object.spec.template.spec.containers}}`,
+			`Object{spec: Object.spec.template.spec{containers: object.spec.template.spec.containers}}`,
+		},
+	}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			policy := newMutatingPolicyForController([]string{"deployments"}, tt.mutations)
+			policy.Spec.Variables = []admissionregistrationv1.Variable{{Name: "shape", Expression: variable}}
+			result, err := Autogen(policy)
+			require.NoError(t, err)
+			require.Contains(t, result, autogen.AutogenDefaults)
+			var got []string
+			for _, v := range result[autogen.AutogenDefaults].Spec.Variables {
+				got = append(got, v.Expression)
+			}
+			assert.Equal(t, tt.expected, got)
+		})
+	}
+}
+
 func TestAutogenAliasedObjectFallsBackToExtraction(t *testing.T) {
 	labelCount := func(read string) []admissionregistrationv1alpha1.Mutation {
 		return []admissionregistrationv1alpha1.Mutation{{ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{
