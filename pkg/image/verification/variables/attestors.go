@@ -25,10 +25,10 @@ type CompiledAttestor struct {
 	subjectProgs map[int]cel.Program
 }
 
-// UsesExpressions reports whether the attestor's key, certificates, or trusted root come from a
-// CEL expression.
+// UsesExpressions reports whether the attestor's key, certificates, trusted root,
+// or keyless subject expressions come from a CEL expression.
 func (c *CompiledAttestor) UsesExpressions() bool {
-	return c.keyProg != nil || c.certProg != nil || c.certChainProg != nil || c.notaryCertProg != nil || c.notaryTSACertProg != nil || c.trustedRootProg != nil
+	return c.keyProg != nil || c.certProg != nil || c.certChainProg != nil || c.notaryCertProg != nil || c.notaryTSACertProg != nil || c.trustedRootProg != nil || len(c.subjectProgs) > 0
 }
 
 func CompileAttestors(path *field.Path, att []v1beta1.Attestor, env *cel.Env) ([]*CompiledAttestor, field.ErrorList) {
