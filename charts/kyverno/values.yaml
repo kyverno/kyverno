@@ -78,9 +78,11 @@ upgrade:
 
   # -- Installing or upgrading is blocked when namespaced policies (`NamespacedValidatingPolicy`,
   # `NamespacedMutatingPolicy`, `NamespacedGeneratingPolicy`, `NamespacedImageValidatingPolicy`,
-  # `NamespacedDeletingPolicy`) exist on the cluster while `features.namespacedPolicies.enabled` is false.
+  # `NamespacedDeletingPolicy`) exist on the cluster while namespaced policies are disabled for any deployed
+  # controller (`features.namespacedPolicies.enabled` merged with that controller's `featuresOverride`).
   # Setting this to true does not restore enforcement, it only acknowledges that those policies are not
-  # enforced. Set `features.namespacedPolicies.enabled` to true to keep enforcing them.
+  # enforced. Set `features.namespacedPolicies.enabled` to true, and remove any
+  # `<controller>.featuresOverride.namespacedPolicies.enabled=false`, to keep enforcing them.
   # This disables both the render-time check and the `namespacedPolicyCheck` hook Job.
   acknowledgeNamespacedPoliciesNotEnforced: false
 
@@ -1036,6 +1038,9 @@ features:
     # NamespacedGeneratingPolicy, NamespacedImageValidatingPolicy and NamespacedDeletingPolicy).
     # Namespaced policies are authored by namespace tenants; disable them if your cluster doesn't use them.
     # A future release disables them by default, so set this explicitly to keep them enabled.
+    # While disabled, existing namespaced policies are kept but not enforced, and report `ready: false`
+    # with a `NamespacedPoliciesEnabled=False` condition. A controller's
+    # `featuresOverride.namespacedPolicies.enabled` overrides this value for that controller.
     enabled: true
   policyExceptions:
     # -- Enables the feature
