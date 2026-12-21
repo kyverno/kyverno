@@ -181,6 +181,7 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			Exceptions:     rewrittenExceptions,
 			Actions:        actions,
 			ExtractionMode: config == ivpolautogen.ExtractionReplacementsRef,
+			PinTemplates:   config == ivpolautogen.ExtractionReplacementsRef && ivpolautogen.Aliased(*policy.GetSpec()),
 		})
 	}
 	r.lock.Lock()

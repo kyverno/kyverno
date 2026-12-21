@@ -78,6 +78,7 @@ func NewProvider(compiler eval.Compiler, policies []policiesv1beta1.ImageValidat
 				Policy:         autogenPolicy,
 				Exceptions:     rewrittenExceptions,
 				ExtractionMode: config == ivpolautogen.ExtractionReplacementsRef,
+				PinTemplates:   config == ivpolautogen.ExtractionReplacementsRef && ivpolautogen.Aliased(*p.GetSpec()),
 			})
 		}
 	}

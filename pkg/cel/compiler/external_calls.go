@@ -25,6 +25,14 @@ var notRepeatableCalls = []struct {
 	{"list_resources_", "resource.List"},
 	{"resource_post_", "resource.Post"},
 	{"imagedata_get_", "image.GetMetadata"},
+	// The image verification functions (pkg/cel/libs/imageverify) compile to member calls on
+	// the verification runtime. They reach registries and record into the request's
+	// verification results, so a re-run could verify again and record a result the decision
+	// never made.
+	{"__verifyImageSignatures_", "verifyImageSignatures"},
+	{"__verifyAttestationSignatures_", "verifyAttestationSignatures"},
+	{"__getImageData_", "getImageData"},
+	{"__extractPayload_", "extractPayload"},
 	{"random_string_", "random"},
 	{"time_now", "time.now"},
 }

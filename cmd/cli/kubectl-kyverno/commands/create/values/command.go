@@ -91,11 +91,12 @@ func parseNamespaceSelector(in string) *v1alpha1.NamespaceSelector {
 }
 
 func parseKeyValue(in string) (string, string) {
-	parts := strings.Split(in, "=")
-	if len(parts) == 2 {
-		return parts[0], parts[1]
+	// split on the first `=` only, the value itself may contain `=`
+	key, value, ok := strings.Cut(in, "=")
+	if !ok {
+		return "", ""
 	}
-	return "", ""
+	return key, value
 }
 
 func parseRule(in string) *v1alpha1.Policy {

@@ -10,6 +10,10 @@ spec:
         resources: ["pods"]
   schedule: "*/1 * * * *"
   conditions:
+    # a multi-platform image exposes its entries under platforms, a single-platform image exposes config
     - name: arch-check
       expression: >
-        object.spec.containers.all(c, image.GetMetadata(c.image).config.architecture == "amd64")
+        object.spec.containers.all(c,
+          has(image.GetMetadata(c.image).platforms)
+            ? image.GetMetadata(c.image).platforms.exists(p, p.platform.architecture == "amd64")
+            : image.GetMetadata(c.image).config.architecture == "amd64")

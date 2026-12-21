@@ -410,6 +410,7 @@ The default audience is Kyverno-specific so leaked tokens are not accepted by th
 | config.generateSuccessEvents | bool | `false` | Generate success events. |
 | config.successEventActions | string | "" (empty, all success events are emitted when generateSuccessEvents is true) | Comma-separated list of event actions for which success events should be generated. When set, only success events matching the specified actions are emitted. Requires `generateSuccessEvents` to be `true`. Valid values: "Resource Mutated", "Resource Passed", "Resource Generated", "Resource Cleaned Up". Example: "Resource Mutated" or "Resource Mutated,Resource Generated". |
 | config.maxContextSize | string | 2Mi | Maximum cumulative size of context data during policy evaluation. Supports Kubernetes quantity format (e.g., 100Mi, 2Gi) or plain bytes (e.g., 2097152). Limits memory used by context variables to prevent unbounded growth. Increase if policies legitimately need large context data (e.g., processing large ConfigMaps). Set to 0 to disable the limit (not recommended for production). |
+| config.generateLabelTrustedUsernames | list | `[]` | Exact usernames trusted to set Kyverno generation labels on CREATE (for example, downstream controllers that copy parent labels onto child resources). A listed username bypasses generation-label protection on CREATE for every resource kind, not only child resources, so it can pre-create labeled objects that Kyverno later treats as its own downstream resources (for example, on cache restore). Only list cluster-trusted controller service accounts, never tenant accounts. |
 | config.resourceFilters | list | See [values.yaml](values.yaml) | Resource types to be skipped by the Kyverno policy engine. Make sure to surround each entry in quotes so that it doesn't get parsed as a nested YAML list. These are joined together without spaces, run through `tpl`, and the result is set in the config map. |
 | config.updateRequestThreshold | int | `1000` | Sets the threshold for the total number of UpdateRequests generated for mutateExisitng and generate policies. |
 | config.enableUpdateRequestCleanup | bool | `false` | Enable cleanup of UpdateRequests. |
@@ -477,6 +478,7 @@ The default audience is Kyverno-specific so leaked tokens are not accepted by th
 | features.protectGenerationLabels.enabled | bool | `true` | Enables generation label protection webhook |
 | features.registryClient.allowInsecure | bool | `false` | Allow insecure registry |
 | features.registryClient.credentialHelpers | list | `["default","google","amazon","azure","github"]` | Enable registry client helpers |
+| features.registryClient.responseHeaderTimeout | string | `"0s"` | Timeout for waiting for response headers from image registries. A value of 0s means no timeout. |
 | features.ttlController.reconciliationInterval | string | `"1m"` | Reconciliation interval for the label based cleanup manager |
 | features.tuf.enabled | bool | `false` | Enables the feature |
 | features.tuf.root | string | `nil` | Path to Tuf root |

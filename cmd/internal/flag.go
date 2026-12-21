@@ -58,9 +58,10 @@ var (
 	tufRoot             string
 	tufRootRaw          string
 	// registry client
-	imagePullSecrets          string
-	allowInsecureRegistry     bool
-	registryCredentialHelpers string
+	imagePullSecrets              string
+	allowInsecureRegistry         bool
+	registryCredentialHelpers     string
+	registryResponseHeaderTimeout time.Duration
 	// leader election
 	leaderElectionRetryPeriod time.Duration
 	// cleanupServer port and host for listening address
@@ -71,6 +72,7 @@ var (
 	// image verify cache
 	imageVerifyCacheEnabled     bool
 	imageVerifyCacheTTLDuration time.Duration
+	imageVerifyNegativeCacheTTL time.Duration
 	imageVerifyCacheMaxSize     int64
 	// image data cache
 	imageDataCacheEnabled        bool
@@ -170,12 +172,14 @@ func initRegistryClientFlags() {
 	flag.StringVar(&imagePullSecrets, "imagePullSecrets", "", "Secret resource names for image registry access credentials.")
 	flag.StringVar(&registryCredentialHelpers, "registryCredentialHelpers", "", "Credential helpers to enable (default,google,amazon,azure,github). No helpers are added when this flag is empty.")
 	flag.Int64Var(&imageVerifyPayloadLimit, "imageVerifyPayloadLimit", 0, "Maximum decompressed size in bytes of a sigstore bundle or attestation payload read during image validating policy verification. Raise it to verify payloads larger than the 10000000 byte default, such as large SBOM attestations. 0 keeps the default.")
+	flag.DurationVar(&registryResponseHeaderTimeout, "registryResponseHeaderTimeout", 0, "Timeout for waiting for response headers from image registries. 0 means no timeout.")
 }
 
 func initImageVerifyCacheFlags() {
 	flag.BoolVar(&imageVerifyCacheEnabled, "imageVerifyCacheEnabled", true, "Enable a TTL cache for verified images.")
 	flag.Int64Var(&imageVerifyCacheMaxSize, "imageVerifyCacheMaxSize", imageverifycache.DefaultMaxSize, "Maximum size of the TTL cache in bytes. Each entry is charged the size of the attestation payloads it stores plus a small fixed overhead, so actual memory use is somewhat higher than this value. Default is 10485760 (10 MiB). 0 sets the value to default.")
 	flag.DurationVar(&imageVerifyCacheTTLDuration, "imageVerifyCacheTTLDuration", 60*time.Minute, "Maximum TTL value for a cache expressed as duration. Default is 60m. 0 sets the value to default.")
+	flag.DurationVar(&imageVerifyNegativeCacheTTL, "imageVerifyNegativeCacheTTL", 0, "TTL for caching deterministic negative image verification verdicts (for example, unsigned images). 0 disables negative caching.")
 }
 
 func initImageDataCacheFlags() {

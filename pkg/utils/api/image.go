@@ -18,21 +18,26 @@ type ImageInfo struct {
 	ImagePullSecrets []string `json:"imagePullSecrets"`
 }
 
-var (
-	podExtractors               = BuildStandardExtractors("spec")
-	podControllerExtractors     = BuildStandardExtractors("spec", "template", "spec")
-	cronjobControllerExtractors = BuildStandardExtractors("spec", "jobTemplate", "spec", "template", "spec")
-	registeredExtractors        = map[string][]imageExtractor{
-		"Pod":                   podExtractors,
-		"DaemonSet":             podControllerExtractors,
-		"Deployment":            podControllerExtractors,
-		"ReplicaSet":            podControllerExtractors,
-		"ReplicationController": podControllerExtractors,
-		"StatefulSet":           podControllerExtractors,
-		"CronJob":               cronjobControllerExtractors,
-		"Job":                   podControllerExtractors,
+// podSpecPaths are the locations of the pod spec in each kind. registeredExtractors is built from it.
+var podSpecPaths = map[string][]string{
+	"Pod":                   {"spec"},
+	"DaemonSet":             {"spec", "template", "spec"},
+	"Deployment":            {"spec", "template", "spec"},
+	"ReplicaSet":            {"spec", "template", "spec"},
+	"ReplicationController": {"spec", "template", "spec"},
+	"StatefulSet":           {"spec", "template", "spec"},
+	"Job":                   {"spec", "template", "spec"},
+	"CronJob":               {"spec", "jobTemplate", "spec", "template", "spec"},
+}
+
+// registeredExtractors are the image extractors of each kind, built from its pod spec path.
+var registeredExtractors = func() map[string][]imageExtractor {
+	m := make(map[string][]imageExtractor, len(podSpecPaths))
+	for kind, path := range podSpecPaths {
+		m[kind] = BuildStandardExtractors(path...)
 	}
-)
+	return m
+}()
 
 type imageExtractor struct {
 	Fields []string
@@ -131,7 +136,7 @@ func extract(
 }
 
 func BuildStandardExtractors(tags ...string) []imageExtractor {
-	extractors := make([]imageExtractor, 0, 3)
+	extractors := make([]imageExtractor, 0, 4)
 	for _, tag := range []string{"initContainers", "containers", "ephemeralContainers"} {
 		t := make([]string, 0, len(tags)+1+1)
 		t = append(t, tags...)
@@ -139,6 +144,15 @@ func BuildStandardExtractors(tags ...string) []imageExtractor {
 		t = append(t, "*")
 		extractors = append(extractors, imageExtractor{Fields: t, Key: "name", Value: "image", Name: tag})
 	}
+	// Image volumes (spec.volumes[*].image.reference) are pulled from a registry like
+	// container images, and the workload reads their files. The reference sits one
+	// level below the volume, so the extractor descends into `image` and reads
+	// `reference`, keyed by its JSON pointer since `image` carries no name. Volumes
+	// without an `image` field are skipped.
+	v := make([]string, 0, len(tags)+3)
+	v = append(v, tags...)
+	v = append(v, "volumes", "*", "image")
+	extractors = append(extractors, imageExtractor{Fields: v, Key: "", Value: "reference", Name: "imageVolumes"})
 	return extractors
 }
 
@@ -162,4 +176,26 @@ func ExtractImagesFromResource(resource unstructured.Unstructured, cfg config.Co
 		}
 	}
 	return infos, nil
+}
+
+// ExtractImagePullSecrets returns the names in the pod spec's imagePullSecrets.
+// They apply to every image of the resource. Kinds without a known pod spec return nil.
+func ExtractImagePullSecrets(resource unstructured.Unstructured) []string {
+	path, ok := podSpecPaths[resource.GetKind()]
+	if !ok {
+		return nil
+	}
+	secrets, found, err := unstructured.NestedSlice(resource.Object, append(path, "imagePullSecrets")...)
+	if err != nil || !found {
+		return nil
+	}
+	var names []string
+	for _, secret := range secrets {
+		if secretMap, ok := secret.(map[string]any); ok {
+			if name, ok := secretMap["name"].(string); ok && name != "" && !strings.Contains(name, "/") {
+				names = append(names, name)
+			}
+		}
+	}
+	return names
 }
