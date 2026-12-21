@@ -173,11 +173,14 @@ jobs:
             const withPrevious = files =>
               files.flatMap(f => (f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]));
 
-            /** path -> blob SHA for a commit, or null when GitHub truncated the tree. */
+            /**
+             * path -> mode and object SHA of every non-directory entry of a commit, so content,
+             * mode, and type changes all count; null when GitHub truncated the tree.
+             */
             async function treeOf(sha) {
               const { data } = await github.rest.git.getTree({ owner, repo, tree_sha: sha, recursive: 'true' });
               if (data.truncated) return null;
-              return new Map(data.tree.filter(e => e.type === 'blob').map(e => [e.path, e.sha]));
+              return new Map(data.tree.filter(e => e.type !== 'tree').map(e => [e.path, `${e.type}:${e.mode}:${e.sha}`]));
             }
 
             /**

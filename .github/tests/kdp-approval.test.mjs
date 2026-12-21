@@ -40,7 +40,10 @@ async function run({ event = 'schedule', approvers = APPROVERS, prs = [], restFi
           assert.equal(a.recursive, 'true');
           const t = trees[a.tree_sha];
           if (t === 'truncated') return { data: { truncated: true, tree: [] } };
-          return { data: { truncated: false, tree: Object.entries(t || {}).map(([path, sha]) => ({ path, sha, type: 'blob' })) } };
+          return { data: { truncated: false, tree: Object.entries(t || {}).map(([path, v]) => {
+            const [sha, mode = '100644'] = v.split('@');
+            return { path, sha, mode, type: 'blob' };
+          }) } };
         },
       },
       repos: {
@@ -262,4 +265,10 @@ test('a workflow_run from a review re-checks the open pull requests on that comm
 test('files beyond the first 100 are read by comparing the base and head commits', async () => {
   const { statuses } = await run({ prs: [pr(1, ['a.go'], { moreFiles: true })], restFiles: { 1: ['a.go', 'b.go'] } });
   assert.equal(statuses[0].state, 'success');
+});
+
+test('a mode-only change to a gated path counts in the tree diff', async () => {
+  const { statuses } = await run({ prs: [pr(1, ['a.go'], { moreFiles: true })], restFiles: { 1: 300 },
+    trees: { mergebase: { [KDP]: 'k1' }, sha1: { [KDP]: 'k1@100755' } } });
+  assert.equal(statuses[0].state, 'pending');
 });
