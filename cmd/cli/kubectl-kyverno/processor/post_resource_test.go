@@ -1,8 +1,10 @@
 package processor
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
@@ -201,6 +203,7 @@ spec:
       status:
         allowed: false
 `
+	warnings := captureWarnings(t)
 	cp, err := NewContextProvider(nil, nil, nil, writeContext(t, content), false, true, nil, nil)
 	require.NoError(t, err)
 
@@ -211,6 +214,7 @@ spec:
 	allowed, _, err := unstructured.NestedBool(out.Object, "status", "allowed")
 	require.NoError(t, err)
 	assert.False(t, allowed)
+	assert.Contains(t, warnings.String(), "postResources[0].match skipped", "a skipped match is never silent")
 
 	out, err = cp.PostResource("authorization.k8s.io/v1", "subjectaccessreviews", "", sar("system:serviceaccount:team-a:deployer", "x"))
 	require.NoError(t, err)
@@ -229,4 +233,86 @@ func TestNewContextProvider_PostResources_ClusterClient(t *testing.T) {
 	noMocks := "apiVersion: cli.kyverno.io/v1alpha1\nkind: Context\nmetadata:\n  name: empty\nspec: {}\n"
 	_, err = NewContextProvider(dclient.NewEmptyFakeClient(), nil, nil, writeContext(t, noMocks), false, false, nil, nil)
 	require.NoError(t, err, "a context file w/o postResources keeps today's behavior")
+}
+
+func captureWarnings(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := postResourceWarnings
+	postResourceWarnings = &buf
+	postResourceWarned.Clear()
+	t.Cleanup(func() {
+		postResourceWarnings = prev
+		postResourceWarned.Clear()
+	})
+	return &buf
+}
+
+const catchAllDeny = `
+  - apiVersion: authorization.k8s.io/v1
+    resource: subjectaccessreviews
+    response:
+      status:
+        allowed: false
+`
+
+func contextWithMatch(match string) string {
+	return `apiVersion: cli.kyverno.io/v1alpha1
+kind: Context
+metadata:
+  name: broken
+spec:
+  postResources:
+  - apiVersion: authorization.k8s.io/v1
+    resource: subjectaccessreviews
+    match:
+      ` + match + `
+    response:
+      status:
+        allowed: true
+` + catchAllDeny
+}
+
+func TestNewContextProvider_PostResources_SyntaxErrorFailsLoad(t *testing.T) {
+	content := contextWithMatch(`"(object.spec.user.startsWith('system:)": true`)
+	_, err := NewContextProvider(nil, nil, nil, writeContext(t, content), false, true, nil, nil)
+	require.Error(t, err, "a match expression that doesn't compile must fail the load")
+	assert.Contains(t, err.Error(), "postResources[0].match")
+	assert.Contains(t, err.Error(), "invalid expression")
+}
+
+func TestNewContextProvider_PostResources_TypoWarns(t *testing.T) {
+	warnings := captureWarnings(t)
+	// spec.usr is a typo for spec.user: it compiles, then hits a missing key on every body
+	content := contextWithMatch(`"(object.spec.usr.startsWith('system:serviceaccount:team-a:'))": true`)
+	cp, err := NewContextProvider(nil, nil, nil, writeContext(t, content), false, true, nil, nil)
+	require.NoError(t, err)
+
+	for range 2 {
+		out, err := cp.PostResource("authorization.k8s.io/v1", "subjectaccessreviews", "", sar("system:serviceaccount:team-a:deployer", "x"))
+		require.NoError(t, err)
+		allowed, _, err := unstructured.NestedBool(out.Object, "status", "allowed")
+		require.NoError(t, err)
+		assert.False(t, allowed, "the catch-all answers")
+	}
+
+	lines := strings.Split(strings.TrimSpace(warnings.String()), "\n")
+	require.Len(t, lines, 1, "the same skip should warn once, got: %q", warnings.String())
+	assert.Contains(t, lines[0], "postResources[0].match skipped")
+	assert.Contains(t, lines[0], "no such key: usr")
+}
+
+func TestNewContextProvider_PostResources_OtherEvalErrorAborts(t *testing.T) {
+	warnings := captureWarnings(t)
+	// spec.user is a number here, so startsWith has no overload: not a missing key
+	content := contextWithMatch(`"(object.spec.user.startsWith('x'))": true`)
+	cp, err := NewContextProvider(nil, nil, nil, writeContext(t, content), false, true, nil, nil)
+	require.NoError(t, err)
+
+	_, err = cp.PostResource("authorization.k8s.io/v1", "subjectaccessreviews", "", map[string]any{
+		"spec": map[string]any{"user": int64(42)},
+	})
+	require.Error(t, err, "an evaluation error other than a missing key must not fall through to the catch-all")
+	assert.Contains(t, err.Error(), "failed to match POST mock 0")
+	assert.Empty(t, warnings.String())
 }

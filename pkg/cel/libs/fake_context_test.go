@@ -280,11 +280,10 @@ func TestFakeContextProvider_PostResource_MatcherError(t *testing.T) {
 	})
 	_, err := postAllowed(t, cp, "authorization.k8s.io/v1", "subjectaccessreviews", "", sarBody("alice"))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "no POST mock")
 	assert.Contains(t, err.Error(), "boom")
 }
 
-func TestFakeContextProvider_PostResource_MatcherErrorFallsThrough(t *testing.T) {
+func TestFakeContextProvider_PostResource_MatcherErrorAborts(t *testing.T) {
 	cp := NewFakeContextProvider()
 	cp.AddPostResourceMock(PostResourceMock{
 		APIVersion: "authorization.k8s.io/v1",
@@ -299,9 +298,10 @@ func TestFakeContextProvider_PostResource_MatcherErrorFallsThrough(t *testing.T)
 		Resource:   "subjectaccessreviews",
 		Response:   sarResponse(false),
 	})
-	allowed, err := postAllowed(t, cp, "authorization.k8s.io/v1", "subjectaccessreviews", "", map[string]any{"kind": "SubjectAccessReview"})
-	require.NoError(t, err, "a later catch-all should answer when an earlier match errors")
-	assert.False(t, allowed)
+	_, err := postAllowed(t, cp, "authorization.k8s.io/v1", "subjectaccessreviews", "", map[string]any{"kind": "SubjectAccessReview"})
+	require.Error(t, err, "a match error must not fall through to a later catch-all")
+	assert.Contains(t, err.Error(), "failed to match POST mock 0")
+	assert.Contains(t, err.Error(), "no such key: spec")
 }
 
 func TestFakeContextProvider_PostResource_InvalidArguments(t *testing.T) {

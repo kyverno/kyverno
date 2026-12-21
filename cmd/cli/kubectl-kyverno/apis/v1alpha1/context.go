@@ -41,7 +41,9 @@ type PostResource struct {
 	// +optional
 	Namespace string `json:"namespace,omitempty"`
 	// Match is an assertion tree over the posted body, using the same syntax as checks[].match
-	// in a Test. Omit it to match any body.
+	// in a Test. Omit it to match any body. Expressions are compiled when the context file
+	// loads. An expression that reads a key the body doesn't have skips this entry with a
+	// warning; any other evaluation error fails the call.
 	// +optional
 	// +kubebuilder:pruning:PreserveUnknownFields
 	Match *kyverno.Any `json:"match,omitempty"`

@@ -1946,7 +1946,9 @@ github.com/kyverno/kyverno/api/kyverno.Any
 <td>
 <em>(Optional)</em>
 <p>Match is an assertion tree over the posted body, using the same syntax as checks[].match
-in a Test. Omit it to match any body.</p>
+in a Test. Omit it to match any body. Expressions are compiled when the context file
+loads. An expression that reads a key the body doesn&rsquo;t have skips this entry with a
+warning; any other evaluation error fails the call.</p>
 </td>
 </tr>
 <tr>

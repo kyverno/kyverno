@@ -5,11 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"strings"
+	"sync"
 
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/apis/v1alpha1"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/assert"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
 	utiljson "k8s.io/apimachinery/pkg/util/json"
+	k8sfield "k8s.io/apimachinery/pkg/util/validation/field"
 )
 
 // newPostResourceMock converts a context file postResources entry into a mock for the
@@ -36,16 +41,46 @@ func newPostResourceMock(i int, in v1alpha1.PostResource) (libs.PostResourceMock
 		Response:   response,
 	}
 	if in.Match != nil && in.Match.Value != nil {
+		if errs := assert.Validate(context.TODO(), k8sfield.NewPath(field, "match"), in.Match.Value); len(errs) > 0 {
+			return libs.PostResourceMock{}, errs.ToAggregate()
+		}
 		assertion := assert.Parse(context.TODO(), in.Match.Value)
 		mock.Match = func(body map[string]any) (bool, error) {
 			errs, err := assert.Assert(context.TODO(), nil, assertion, body, nil)
 			if err != nil {
+				// An expression that reads a field the body doesn't have can't match it.
+				// Skip the mock so a later one can answer, but say so: the same error
+				// comes from a typo'd field name, and a silent skip would hide that.
+				if isMissingKey(err) {
+					warnPostResourceSkip(field, err)
+					return false, nil
+				}
 				return false, err
 			}
 			return len(errs) == 0, nil
 		}
 	}
 	return mock, nil
+}
+
+// isMissingKey reports whether a CEL evaluation error came from reading a map key
+// that isn't there. The assert package flattens the CEL error into a field error,
+// so the message is all that's left to check.
+func isMissingKey(err error) bool {
+	return strings.Contains(err.Error(), "no such key: ")
+}
+
+// postResourceWarnings is where skipped match warnings go. Tests swap it out.
+var postResourceWarnings io.Writer = os.Stderr
+
+var postResourceWarned sync.Map
+
+func warnPostResourceSkip(field string, err error) {
+	msg := fmt.Sprintf("Warning: %s.match skipped: %v (guard optional fields with has() if this is expected)", field, err)
+	if _, seen := postResourceWarned.LoadOrStore(msg, struct{}{}); seen {
+		return
+	}
+	fmt.Fprintln(postResourceWarnings, msg)
 }
 
 // toJSONObject round-trips a decoded YAML value through JSON so numbers come back as

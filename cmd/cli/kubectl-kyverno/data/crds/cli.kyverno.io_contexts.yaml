@@ -140,7 +140,9 @@ spec:
                     match:
                       description: |-
                         Match is an assertion tree over the posted body, using the same syntax as checks[].match
-                        in a Test. Omit it to match any body.
+                        in a Test. Omit it to match any body. Expressions are compiled when the context file
+                        loads. An expression that reads a key the body doesn't have skips this entry with a
+                        warning; any other evaluation error fails the call.
                       type: object
                       x-kubernetes-preserve-unknown-fields: true
                     namespace:
