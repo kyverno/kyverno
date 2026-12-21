@@ -1,0 +1,13 @@
+apiVersion: policies.kyverno.io/v1alpha1
+kind: PolicyException
+metadata:
+  name: allow-exempted-pod
+  namespace: default
+spec:
+  policyRefs:
+    - name: ivpol-exception-pass
+      kind: ImageValidatingPolicy
+  matchConditions:
+    - name: check-name
+      expression: "object.metadata.name == 'exempted-pod'"
+  reportResult: pass

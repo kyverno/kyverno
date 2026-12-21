@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +27,7 @@ import (
 	eval "github.com/kyverno/kyverno/pkg/image/verification/evaluator"
 	"github.com/kyverno/kyverno/pkg/logging"
 	admissionutils "github.com/kyverno/kyverno/pkg/utils/admission"
+	reportutils "github.com/kyverno/kyverno/pkg/utils/report"
 	"github.com/kyverno/sdk/extensions/imagedataloader"
 	"gomodules.xyz/jsonpatch/v2"
 	admissionv1 "k8s.io/api/admission/v1"
@@ -837,6 +839,9 @@ func (e *engineImpl) evaluatePolicies(
 		if len(result.Exceptions) > 0 {
 			exceptions := make([]engineapi.GenericException, 0, len(result.Exceptions))
 			var keys []string
+			// as in the other CEL engines, the exception with the highest polex.kyverno.io/priority
+			// decides how the exemption is reported, the first one when none is labelled
+			var highestPriority, selected int
 			for i := range result.Exceptions {
 				exKey, err := cache.MetaNamespaceKeyFunc(result.Exceptions[i])
 				if err != nil {
@@ -845,9 +850,19 @@ func (e *engineImpl) evaluatePolicies(
 				}
 				keys = append(keys, exKey)
 				exceptions = append(exceptions, engineapi.NewCELPolicyException(result.Exceptions[i]))
+				if val, ok := result.Exceptions[i].GetLabels()[reportutils.LabelPolicyExceptionPriority]; ok {
+					if p, err := strconv.Atoi(val); err == nil && p > highestPriority {
+						highestPriority = p
+						selected = i
+					}
+				}
 			}
 			if response.Result.Name() == "" {
-				response.Result = *engineapi.RuleSkip("exception", engineapi.ImageVerify, "rule is skipped due to policy exception: "+strings.Join(keys, ", "), nil).WithExceptions(exceptions)
+				if result.Exceptions[selected].Spec.ReportResult == string(engineapi.RuleStatusPass) {
+					response.Result = *engineapi.RulePass("exception", engineapi.ImageVerify, "rule is passed due to policy exception: "+strings.Join(keys, ", "), nil).WithExceptions(exceptions)
+				} else {
+					response.Result = *engineapi.RuleSkip("exception", engineapi.ImageVerify, "rule is skipped due to policy exception: "+strings.Join(keys, ", "), nil).WithExceptions(exceptions)
+				}
 				// extraction mode only: the images of the pod templates that were evaluated
 				// and passed, next to the exempted ones. The exception does not cover them,
 				// so required still applies to them.
@@ -866,7 +881,10 @@ func (e *engineImpl) evaluatePolicies(
 			if result.Trace != nil {
 				// the verdict follows the rule reported above
 				result.Trace.Verdict = trace.VerdictTrace{Status: trace.VerdictSkip, Message: response.Result.Message()}
-				if response.Result.Status() == engineapi.RuleStatusError {
+				switch response.Result.Status() {
+				case engineapi.RuleStatusPass:
+					result.Trace.Verdict.Status = trace.VerdictPass
+				case engineapi.RuleStatusError:
 					result.Trace.Verdict.Status = trace.VerdictError
 				}
 			}

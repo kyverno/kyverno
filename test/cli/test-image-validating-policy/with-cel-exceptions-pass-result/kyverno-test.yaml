@@ -1,0 +1,24 @@
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: kyverno-test
+policies:
+- policy.yaml
+exceptions:
+- exception.yaml
+resources:
+- resources.yaml
+results:
+# the exception asks for pass, so the exempted pod is reported as pass, not skip
+- isImageValidatingPolicy: true
+  kind: Pod
+  policy: ivpol-exception-pass
+  resources:
+  - exempted-pod
+  result: pass
+- isImageValidatingPolicy: true
+  kind: Pod
+  policy: ivpol-exception-pass
+  resources:
+  - not-exempted-pod
+  result: fail

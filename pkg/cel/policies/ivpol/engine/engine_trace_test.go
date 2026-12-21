@@ -90,6 +90,8 @@ func TestHandleValidating_Tracing(t *testing.T) {
 		request    engine.EngineRequest
 		required   bool
 		exception  bool
+		// reportResult is set on the exception
+		reportResult string
 		// wantRule is the reported rule status, empty when no rule is reported at all
 		wantRule    engineapi.RuleStatus
 		wantApplied bool
@@ -140,6 +142,16 @@ func TestHandleValidating_Tracing(t *testing.T) {
 		wantApplied: true,
 		wantVerdict: trace.VerdictSkip,
 		wantMessage: "rule is skipped due to policy exception: default/allow-web",
+	}, {
+		name:         "exempted by an exception reported as pass",
+		validation:   "false",
+		request:      podRequest("Pod", "pods", "default"),
+		exception:    true,
+		reportResult: "pass",
+		wantRule:     engineapi.RuleStatusPass,
+		wantApplied:  true,
+		wantVerdict:  trace.VerdictPass,
+		wantMessage:  "rule is passed due to policy exception: default/allow-web",
 	}}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -152,6 +164,7 @@ func TestHandleValidating_Tracing(t *testing.T) {
 					Spec: policiesv1beta1.PolicyExceptionSpec{
 						PolicyRefs:      []policiesv1beta1.PolicyRef{{Name: policy.Name, Kind: "ImageValidatingPolicy"}},
 						MatchConditions: []admissionregistrationv1.MatchCondition{{Name: "is-web", Expression: "object.metadata.name == 'web'"}},
+						ReportResult:    tt.reportResult,
 					},
 				})
 				policy.Kind = "ImageValidatingPolicy"
