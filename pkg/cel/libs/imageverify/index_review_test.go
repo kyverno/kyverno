@@ -28,7 +28,10 @@ func Test_full_index_failure_is_cached(t *testing.T) {
 	cache, err := imageverifycache.New(imageverifycache.WithMaxSize(0), imageverifycache.WithTTLDuration(0), imageverifycache.WithNegativeTTLDuration(time.Minute))
 	require.NoError(t, err)
 	require.Equal(t, int64(0), it.verifySignatures(it.runtimeWithCache(t, cache)))
-	found, _, _, err := cache.GetNegative(it.image, it.attestors, nil, "")
+	// The runtime runs with the multi-arch fallback on, which is part of the scope.
+	scope, ok := negativeCacheScope(nil, it.base.policy, "", true)
+	require.True(t, ok)
+	found, _, _, err := cache.GetNegative(it.image, it.attestors, nil, scope)
 	require.NoError(t, err)
 	assert.True(t, found)
 }

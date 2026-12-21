@@ -15,6 +15,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	imageverifycache "github.com/kyverno/kyverno/pkg/image/verification/cache"
+	"github.com/kyverno/kyverno/pkg/toggle"
 )
 
 type negDiag struct {
@@ -26,15 +27,18 @@ type negDiag struct {
 // registry credentials that produced it. That is the policy's credentials and
 // the resource's image pull secrets with their namespace, since both feed the
 // keychains a verification uses. A verdict reached with one set of credentials
-// isn't reused with another.
-func negativeCacheScope(creds *v1beta1.Credentials, policy v1beta1.ImageValidatingPolicyLike, pullSecrets string) (string, bool) {
-	if creds == nil && pullSecrets == "" {
+// isn't reused with another. It also records whether the multi-arch fallback
+// was on: an index that fails without the fallback can pass with it, so a
+// verdict reached with it off isn't reused with it on.
+func negativeCacheScope(creds *v1beta1.Credentials, policy v1beta1.ImageValidatingPolicyLike, pullSecrets string, multiArchFallback bool) (string, bool) {
+	if creds == nil && pullSecrets == "" && !multiArchFallback {
 		return "", true
 	}
 	encoded, err := json.Marshal(struct {
-		Credentials *v1beta1.Credentials `json:"credentials,omitempty"`
-		PullSecrets string               `json:"pullSecrets,omitempty"`
-	}{creds, pullSecrets})
+		Credentials       *v1beta1.Credentials `json:"credentials,omitempty"`
+		PullSecrets       string               `json:"pullSecrets,omitempty"`
+		MultiArchFallback bool                 `json:"multiArchFallback,omitempty"`
+	}{creds, pullSecrets, multiArchFallback})
 	if err != nil {
 		return "", false
 	}
@@ -146,4 +150,10 @@ func isTransientVerifyError(err error) bool {
 		}
 	}
 	return false
+}
+
+// negativeScope returns the negative cache scope for this request.
+func (f *IvFuncs) negativeScope() (string, bool) {
+	fallback := toggle.FromContext(f.requestContext()).EnableMultiArchImageVerification()
+	return negativeCacheScope(f.creds, f.policy, f.pullSecretScope, fallback)
 }
