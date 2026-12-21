@@ -22,6 +22,29 @@ type ContextSpec struct {
 	// deprecate, use ClusterResource to define Kubernetes specific resources
 	Resources []unstructured.Unstructured `json:"resources,omitempty"`
 	Images    []ImageData                 `json:"images,omitempty"`
+	// PostResources mocks resource.Post calls made by CEL policies.
+	// Entries are checked in order and the first match wins.
+	// +optional
+	PostResources []PostResource `json:"postResources,omitempty"`
+}
+
+// PostResource is a canned response for resource.Post.
+type PostResource struct {
+	// APIVersion is the API version passed to resource.Post, e.g. authorization.k8s.io/v1.
+	APIVersion string `json:"apiVersion"`
+	// Resource is the resource passed to resource.Post, e.g. subjectaccessreviews.
+	Resource string `json:"resource"`
+	// Namespace is the namespace passed to resource.Post. Empty matches cluster-scoped calls only.
+	// +optional
+	Namespace string `json:"namespace,omitempty"`
+	// Match is an assertion tree over the posted body, using the same syntax as checks[].match
+	// in a Test. Omit it to match any body.
+	// +optional
+	// +kubebuilder:pruning:PreserveUnknownFields
+	Match *kyverno.Any `json:"match,omitempty"`
+	// Response is the object returned to the policy.
+	// +kubebuilder:pruning:PreserveUnknownFields
+	Response *kyverno.Any `json:"response"`
 }
 
 type ImageData struct {

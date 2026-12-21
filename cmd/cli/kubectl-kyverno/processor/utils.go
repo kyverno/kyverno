@@ -85,6 +85,13 @@ func NewContextProvider(dclient dclient.Interface, restMapper meta.RESTMapper, f
 			}
 			fakeContextProvider.AddImageData(imgData.Image, asMap)
 		}
+		for i, postResource := range ctx.ContextSpec.PostResources {
+			mock, err := newPostResourceMock(i, postResource)
+			if err != nil {
+				return nil, err
+			}
+			fakeContextProvider.AddPostResourceMock(mock)
+		}
 	}
 
 	if len(globalContextEntries) > 0 {
