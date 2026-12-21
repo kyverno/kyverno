@@ -1017,7 +1017,7 @@ func (f *IvFuncs) cachedFailure(cacheKey, image string, attestors []v1beta1.Atte
 	if f.ivCache == nil || len(attestors) == 0 {
 		return false, 0
 	}
-	scope, ok := negativeCacheScope(f.creds, f.policy, f.pullSecretScope)
+	scope, ok := f.negativeScope()
 	if !ok {
 		return false, 0
 	}
@@ -1049,7 +1049,7 @@ func (f *IvFuncs) cacheFailure(image string, attestors []v1beta1.Attestor, attes
 	if f.ivCache == nil || len(attestors) == 0 || hasTransientDiag(failures) {
 		return
 	}
-	scope, ok := negativeCacheScope(f.creds, f.policy, f.pullSecretScope)
+	scope, ok := f.negativeScope()
 	if !ok {
 		return
 	}

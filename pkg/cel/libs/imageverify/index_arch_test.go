@@ -358,3 +358,24 @@ func Test_arch_payload_needs_this_attestation_on_the_index(t *testing.T) {
 	assert.Equal(t, map[string]any{"signed": true, "by": "vendor", "doc": "vendor"}, extract("sbom-vendor"))
 	assert.Contains(t, fmt.Sprint(extract("sbom-internal")), "was not verified", "the internal attestation never verified")
 }
+
+// A failure cached with the multi-arch fallback off isn't reused with it on:
+// the platform images can verify where the index alone failed.
+func Test_negative_cache_scoped_to_multi_arch_fallback(t *testing.T) {
+	t.Parallel()
+	it := newIndexTest(t, false)
+	it.attach(t, it.children[0], `{"signed":true}`)
+	it.attach(t, it.children[1], `{"signed":true}`)
+	it.image = it.repo.Digest(it.index.String()).String()
+	cache, err := imageverifycache.New(imageverifycache.WithMaxSize(0), imageverifycache.WithTTLDuration(0), imageverifycache.WithNegativeTTLDuration(time.Minute))
+	require.NoError(t, err)
+	runtime := func(enabled bool) *IvFuncs {
+		imgCtx, err := imagedataloader.NewImageContext(nil, nil, nil)
+		require.NoError(t, err)
+		ctx := toggle.NewContext(context.Background(), indexChildrenToggles{enabled: enabled})
+		return NewRuntimeForPolicy(ctx, it.base, imgCtx, cache, NewImageVerificationResults(), nil, "").functions
+	}
+
+	require.Equal(t, int64(0), it.verifyAttestations(runtime(false)), "the index alone has no SBOM")
+	assert.Equal(t, int64(1), it.verifyAttestations(runtime(true)), "the cached failure without the fallback isn't reused")
+}
