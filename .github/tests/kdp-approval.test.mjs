@@ -22,7 +22,7 @@ const pr = (number, files, { reviews = [], current = null, moreFiles = false, mo
  * @param prs        GraphQL pull request nodes
  * @param restFiles  number -> files from the REST API, for PRs with more than 100 files
  */
-async function run({ event = 'schedule', approvers = APPROVERS, prs = [], restFiles = {}, restReviews = {}, associated = [], movedHeads = {}, payload = {}, listedFiles = {}, restHead = {} }) {
+async function run({ event = 'schedule', approvers = APPROVERS, prs = [], restFiles = {}, restReviews = {}, associated = [], movedHeads = {}, payload = {}, listedFiles = {}, restHead = {}, trees = {} }) {
   const core = fakeCore();
   const statuses = [];
   const github = {
@@ -35,6 +35,14 @@ async function run({ event = 'schedule', approvers = APPROVERS, prs = [], restFi
       return { repository: { pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: prs } } };
     },
     rest: {
+      git: {
+        getTree: async a => {
+          assert.equal(a.recursive, 'true');
+          const t = trees[a.tree_sha];
+          if (t === 'truncated') return { data: { truncated: true, tree: [] } };
+          return { data: { truncated: false, tree: Object.entries(t || {}).map(([path, sha]) => ({ path, sha, type: 'blob' })) } };
+        },
+      },
       repos: {
         get: async () => ({ data: { default_branch: 'main' } }),
         compareCommitsWithBasehead: async a => {
@@ -42,7 +50,7 @@ async function run({ event = 'schedule', approvers = APPROVERS, prs = [], restFi
           assert.equal(base, 'basesha');
           const node = prs.find(p => p.headRefOid === head);
           const files = restFiles[node.number] || [];
-          return { data: { files: (typeof files === 'number' ? Array.from({ length: files }, (_, i) => `f${i}`) : files).map(f => (typeof f === 'string' ? { filename: f } : f)) } };
+          return { data: { merge_base_commit: { sha: 'mergebase' }, files: (typeof files === 'number' ? Array.from({ length: files }, (_, i) => `f${i}`) : files).map(f => (typeof f === 'string' ? { filename: f } : f)) } };
         },
         getContent: async a => {
           assert.equal(a.ref, 'main');
@@ -57,7 +65,7 @@ async function run({ event = 'schedule', approvers = APPROVERS, prs = [], restFi
       },
       pulls: {
         listReviews: async a => ({ data: restReviews[a.pull_number] || [] }),
-        listFiles: async a => {
+        unusedListFiles: async a => {
           const files = listedFiles[a.pull_number] || [];
           return { data: (typeof files === 'number' ? Array.from({ length: files }, (_, i) => `g${i}`) : files).map(f => (typeof f === 'string' ? { filename: f } : f)) };
         },
@@ -200,21 +208,45 @@ test('a pull request whose head moves before the status is written is skipped', 
   assert.deepEqual(statuses, []);
 });
 
-test('a diff at the pull request file limit fails closed', async () => {
-  const { statuses } = await run({ prs: [pr(1, ['a.go'], { moreFiles: true })], restFiles: { 1: 300 }, listedFiles: { 1: 3000 } });
+test('a large diff with a gated path in the first 300 files needs approval', async () => {
+  const { statuses } = await run({ prs: [pr(1, ['a.go'], { moreFiles: true })], restFiles: { 1: [KDP, ...Array.from({ length: 299 }, (_, i) => `f${i}`)] } });
   assert.equal(statuses[0].state, 'pending');
 });
 
-test('a diff beyond the compare limit is read from the pull request file list', async () => {
-  const { statuses } = await run({ prs: [pr(1, ['a.go'], { moreFiles: true })], restFiles: { 1: 300 }, listedFiles: { 1: ['a.go', KDP] } });
-  assert.equal(statuses[0].state, 'pending');
-  const clean = await run({ prs: [pr(2, ['a.go'], { moreFiles: true })], restFiles: { 2: 300 }, listedFiles: { 2: 500 } });
+test('beyond the compare limit, the merge base and head trees decide', async () => {
+  const base = { 'a.go': '1', [KDP]: 'k1', 'old.go': '2' };
+  const gated = await run({ prs: [pr(1, ['a.go'], { moreFiles: true })], restFiles: { 1: 300 },
+    trees: { mergebase: base, sha1: { 'a.go': '1', [KDP]: 'k2', 'old.go': '2' } } });
+  assert.equal(gated.statuses[0].state, 'pending');
+  const deleted = await run({ prs: [pr(2, ['a.go'], { moreFiles: true })], restFiles: { 2: 300 },
+    trees: { mergebase: base, sha2: { 'a.go': '1', 'old.go': '2' } } });
+  assert.equal(deleted.statuses[0].state, 'pending');
+  const clean = await run({ prs: [pr(3, ['a.go'], { moreFiles: true })], restFiles: { 3: 300 },
+    trees: { mergebase: base, sha3: { 'a.go': '9', [KDP]: 'k1', 'old.go': '2', 'new.go': '3' } } });
   assert.equal(clean.statuses[0].state, 'success');
 });
 
-test('a head that moves while the pull request file list is read is skipped', async () => {
-  const { statuses } = await run({ prs: [pr(1, ['a.go'], { moreFiles: true })], restFiles: { 1: 300 }, listedFiles: { 1: 500 }, restHead: { 1: 'newsha' } });
-  assert.deepEqual(statuses, []);
+test('a truncated tree fails closed', async () => {
+  const { statuses } = await run({ prs: [pr(1, ['a.go'], { moreFiles: true })], restFiles: { 1: 300 }, trees: { mergebase: 'truncated', sha1: {} } });
+  assert.equal(statuses[0].state, 'pending');
+});
+
+test('changes to the review event workflow are gated', async () => {
+  const { statuses } = await run({ prs: [pr(1, ['.github/workflows/kdp-review-event.yaml'])] });
+  assert.equal(statuses[0].state, 'pending');
+});
+
+test('a workflow_run matches the reviewed pull request by head branch and repository', async () => {
+  const { statuses } = await run({
+    event: 'workflow_run',
+    payload: { workflow_run: { head_sha: 'mergesha', head_branch: 'feature', head_repository: { full_name: 'fork/kyverno' } } },
+    prs: [pr(5, [KDP], { reviews: [review('alice', 'DISMISSED')], current: { state: 'SUCCESS', description: 'Approved by KDP approver @alice' } })],
+    associated: [
+      { number: 5, state: 'open', head: { sha: 'sha5', ref: 'feature', repo: { full_name: 'fork/kyverno' } } },
+      { number: 6, state: 'open', head: { sha: 'other', ref: 'feature', repo: { full_name: 'other/kyverno' } } },
+    ],
+  });
+  assert.deepEqual(statuses.map(s => [s.sha, s.state]), [['sha5', 'pending']]);
 });
 
 test('a workflow_run from a review re-checks the open pull requests on that commit', async () => {

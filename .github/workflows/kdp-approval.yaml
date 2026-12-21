@@ -28,8 +28,8 @@
 # - Each pull request is re-read just before its status is written, and runs
 #   are serialized, so a result from older reads never replaces a newer one.
 # - Files come from the GraphQL snapshot, or from comparing the exact base and
-#   head commits for up to 300 files, or from the pull request file list beyond
-#   that. A diff at GitHub's 3000-file limit needs an approval.
+#   head commits for up to 300 files, or from the full trees of the merge base
+#   and head beyond that. If a tree is too large to read, an approval is needed.
 #
 # The script is tested by .github/tests/kdp-approval.test.mjs, which reads the
 # first `script: |` block of this file.
@@ -88,6 +88,7 @@ jobs:
               path => path.startsWith('docs/dev/kdp/'),
               path => path === APPROVERS_FILE,
               path => path === '.github/workflows/kdp-approval.yaml',
+              path => path === '.github/workflows/kdp-review-event.yaml',
             ];
             const { owner, repo } = context.repo;
             const targetUrl = `https://github.com/${owner}/${repo}/blob/HEAD/docs/dev/kdp/README.md#5-review-and-accept`;
@@ -166,35 +167,40 @@ jobs:
               return toPr(res.repository.pullRequest);
             }
 
-            // The compare API returns at most 300 files, all on the first page; the pull request
-            // file list returns at most 3000.
+            // The compare API returns at most 300 files.
             const COMPARE_LIMIT = 300;
-            const FILE_LIMIT = 3000;
 
             const withPrevious = files =>
               files.flatMap(f => (f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]));
 
+            /** path -> blob SHA for a commit, or null when GitHub truncated the tree. */
+            async function treeOf(sha) {
+              const { data } = await github.rest.git.getTree({ owner, repo, tree_sha: sha, recursive: 'true' });
+              if (data.truncated) return null;
+              return new Map(data.tree.filter(e => e.type === 'blob').map(e => [e.path, e.sha]));
+            }
+
             /**
-             * Changed paths, with the previous path of renamed files, or 'too-many' when GitHub's
-             * file limit may have cut the list short, or null when the head moved while reading.
+             * Changed paths, with the previous path of renamed files, or 'too-many' when the list
+             * can't be read completely. Every source is bound to the exact base and head commits
+             * read with the pull request, so a later push can't change the answer.
              */
             async function changedFiles(pr) {
               if (!pr.needRestFiles) return pr.files;
-              // Comparing the exact base and head commits can't pick up a later push.
               const { data } = await github.rest.repos.compareCommitsWithBasehead({
-                owner, repo, basehead: `${pr.baseSha}...${pr.sha}`, per_page: 1,
+                owner, repo, basehead: `${pr.baseSha}...${pr.sha}`,
               });
-              const compared = data.files || [];
-              if (compared.length < COMPARE_LIMIT) return withPrevious(compared);
-              // Larger diffs: the pull request file list follows the pull request, so check that
-              // the head didn't move while reading it.
-              const files = await github.paginate(github.rest.pulls.listFiles, {
-                owner, repo, pull_number: pr.number, per_page: 100,
-              });
-              if (files.length >= FILE_LIMIT) return 'too-many';
-              const { data: now } = await github.rest.pulls.get({ owner, repo, pull_number: pr.number });
-              if (now.head.sha !== pr.sha) return null;
-              return withPrevious(files);
+              const compared = withPrevious(data.files || []);
+              if ((data.files || []).length < COMPARE_LIMIT) return compared;
+              // The compare list may be cut short. A gated path in it settles the answer;
+              // otherwise compare the full trees of the merge base and the head.
+              if (compared.some(f => GATED.some(match => match(f)))) return compared;
+              const [base, head] = await Promise.all([treeOf(data.merge_base_commit.sha), treeOf(pr.sha)]);
+              if (!base || !head) return 'too-many';
+              const changed = [];
+              for (const [path, blob] of head) if (base.get(path) !== blob) changed.push(path);
+              for (const path of base.keys()) if (!head.has(path)) changed.push(path);
+              return changed;
             }
 
             async function allReviews(pr) {
@@ -255,8 +261,19 @@ jobs:
               const pr = await getPr(context.payload.pull_request.number);
               prs = [pr, ...(await siblings(pr))];
             } else if (context.eventName === 'workflow_run') {
-              // A review on some commit: re-check the open pull requests with that head.
-              prs = await siblings({ sha: context.payload.workflow_run.head_sha, number: null });
+              // A review on some pull request: re-check the open pull requests from that head
+              // branch and repository, or with that head commit.
+              const run = context.payload.workflow_run;
+              const open = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 });
+              const numbers = open
+                .filter(p => p.head.sha === run.head_sha ||
+                  (run.head_branch && run.head_repository?.full_name &&
+                    p.head.ref === run.head_branch && p.head.repo?.full_name === run.head_repository.full_name))
+                .map(p => p.number);
+              const found = await Promise.all(numbers.map(getPr));
+              const shas = new Set(found.map(p => p.sha));
+              prs = [...found, ...open.filter(p => shas.has(p.head.sha) && !numbers.includes(p.number))
+                .map(p => ({ number: p.number, sha: p.head.sha }))];
             } else {
               prs = await listOpenPrs();
             }
@@ -268,7 +285,6 @@ jobs:
 
             async function evaluate(pr) {
               const files = await changedFiles(pr);
-              if (files === null) return null;
               return want(pr, files, await allReviews(pr), approvers);
             }
 
@@ -282,18 +298,9 @@ jobs:
                 continue;
               }
               let status = null;
-              let moved = false;
               for (const pr of fresh) {
                 const s = await evaluate(pr);
-                if (s === null) {
-                  moved = true;
-                  break;
-                }
                 if (!status || RANK[s.state] > RANK[status.state]) status = s;
-              }
-              if (moved) {
-                core.info(`${sha.slice(0, 7)}: a head moved while reading files; the next run updates it`);
-                continue;
               }
               const current = fresh[0].current;
               if (current && current.state === status.state && current.description === status.description) continue;
