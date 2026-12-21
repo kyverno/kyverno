@@ -25,7 +25,7 @@ type negDiag struct {
 
 // negativeCacheScope returns the scope a negative verdict is cached under: the
 // registry credentials that produced it. That is the policy's credentials and
-// the resource's image pull secrets with their namespace, since both feed the
+// the resource's image pull secrets, in order, with their namespace, since both feed the
 // keychains a verification uses. A verdict reached with one set of credentials
 // isn't reused with another. It also records whether the multi-arch fallback
 // was on: an index that fails without the fallback can pass with it, so a
@@ -51,20 +51,20 @@ func negativeCacheScope(creds *v1beta1.Credentials, policy v1beta1.ImageValidati
 }
 
 // pullSecretScope names the image pull secrets of a resource for the negative
-// cache scope: the namespace and the sorted, distinct secret names, or "" when
-// there are none.
+// cache scope: the namespace and the secret names in the order the keychains try
+// them, without empty names or repeats, or "" when there are none. Order matters:
+// the first secret that authenticates is the one used.
 func pullSecretScope(namespace string, pullSecrets []string) string {
 	var names []string
 	for _, s := range pullSecrets {
-		if s != "" {
+		if s != "" && !slices.Contains(names, s) {
 			names = append(names, s)
 		}
 	}
 	if len(names) == 0 {
 		return ""
 	}
-	slices.Sort(names)
-	return namespace + "/" + strings.Join(slices.Compact(names), ",")
+	return namespace + "/" + strings.Join(names, ",")
 }
 
 func hasTransientDiag(diags []negDiag) bool {
