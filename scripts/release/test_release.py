@@ -542,37 +542,44 @@ class LocalArtifacts(unittest.TestCase):
                 expected.insert(0, "dependency build ./charts/kyverno")
             self.assertEqual(commands.read_text().splitlines(), expected)
 
-    def run_flaky_helm(self, target, failures):
+    def run_flaky_helm(self, target, failing, failures):
         helm = self.path / "helm"
         helm.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> helm-commands\n'
-                        f'test "$(wc -l < helm-commands)" -gt {failures}\n')
+                        f'if [ "$*" = {shlex.quote(failing)} ]; then\n'
+                        f'  test "$(grep -cxF "$*" helm-commands)" -gt {failures}\nfi\n')
         helm.chmod(0o755)
         sleep = self.path / "sleep"
-        sleep.write_text("#!/bin/sh\nexit 0\n")
+        sleep.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> sleep-delays\n')
         sleep.chmod(0o755)
-        commands = self.path / "helm-commands"
+        commands, delays = self.path / "helm-commands", self.path / "sleep-delays"
         commands.unlink(missing_ok=True)
+        delays.unlink(missing_ok=True)
         process = subprocess.run(
             ["make", "-f", str(ROOT / "Makefile"), target, f"HELM={helm}", "RELEASE_MODE="],
             env={**os.environ, "PATH": f"{self.path}{os.pathsep}{os.environ['PATH']}"},
             capture_output=True, text=True, timeout=30,
         )
-        return process, commands.read_text().splitlines()
+        return (process, commands.read_text().splitlines().count(failing),
+                delays.read_text().splitlines())
 
-    def test_helm_retry_recovers_after_one_failure(self):
-        for target in ("helm-test", "helm-setup-dependency-charts"):
-            with self.subTest(target=target):
-                process, commands = self.run_flaky_helm(target, 1)
+    def test_helm_retries_each_command(self):
+        setup = "helm-setup-dependency-charts"
+        sites = [
+            (setup, "repo add openreports https://openreports.github.io/reports-api"),
+            (setup, "repo add reports-server https://kyverno.github.io/reports-server"),
+            (setup, "repo add kyverno-api https://kyverno.github.io/api"),
+            (setup, "dependency update ./charts/kyverno"),
+            ("helm-test", "dependency build ./charts/kyverno"),
+        ]
+        for target, command in sites:
+            with self.subTest(command=command, case="recovers"):
+                process, attempts, delays = self.run_flaky_helm(target, command, 1)
                 self.assertEqual(process.returncode, 0, process.stderr)
-                self.assertEqual(commands[0], commands[1])
-
-    def test_helm_retry_fails_after_three_attempts(self):
-        for target in ("helm-test", "helm-setup-dependency-charts"):
-            with self.subTest(target=target):
-                process, commands = self.run_flaky_helm(target, 99)
+                self.assertEqual((attempts, delays), (2, ["5"]))
+            with self.subTest(command=command, case="exhausted"):
+                process, attempts, delays = self.run_flaky_helm(target, command, 99)
                 self.assertNotEqual(process.returncode, 0)
-                self.assertEqual(len(commands), 3)
-                self.assertEqual(len(set(commands)), 1)
+                self.assertEqual((attempts, delays), (3, ["5", "10"]))
 
     def test_make_image_overrides_match_the_native_aliases_retained_by_the_builder(self):
         metadata = release.plan("v1.20.2-rc.3", SHA, MAPPING)
