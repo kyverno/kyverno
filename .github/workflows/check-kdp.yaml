@@ -13,8 +13,9 @@
 #   label, which maintainers apply after agreeing that the idea needs a KDP.
 #   Changes to existing KDPs only need valid front matter.
 #
-# The job runs on every pull request, with no paths filter, so that it can be a
-# required check. It passes at once when no KDP files changed. After a
+# The job runs on every pull request to main, with no paths filter, so that it
+# can be a required check. KDPs land only on main, so release branches neither
+# run nor require it. It passes at once when no KDP files changed. After a
 # maintainer labels the issue, re-run the check.
 #
 # The script is tested by .github/tests/check-kdp.test.mjs, which reads the
@@ -26,7 +27,6 @@ on:
   pull_request:
     branches:
       - main
-      - release-*
     types:
       - opened
       - edited
