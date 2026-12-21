@@ -99,6 +99,13 @@ runs:
         config: ${{ inputs.kind-config }}
     # deploy kyverno
     - name: Download kyverno images archive
+      id: download-kyverno-images-archive
+      continue-on-error: true
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        name: kyverno.tar
+    - name: Download kyverno images archive (retry)
+      if: steps.download-kyverno-images-archive.outcome == 'failure'
       uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
       with:
         name: kyverno.tar
@@ -177,9 +184,19 @@ runs:
           --shard-index ${{ inputs.shard-index }} \
           --shard-count ${{ inputs.shard-count }}
     - name: Retain per-test release results
+      id: retain-per-test-release-results
+      continue-on-error: true
       if: always() && env.RELEASE_CANDIDATE == 'true'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
       with:
+        name: release-conformance-${{ github.job }}-${{ inputs.k8s-version }}-${{ strategy.job-index }}-${{ github.run_attempt }}
+        path: conformance-results
+        retention-days: 90
+    - name: Retain per-test release results (retry)
+      if: always() && env.RELEASE_CANDIDATE == 'true' && steps.retain-per-test-release-results.outcome == 'failure'
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        overwrite: true
         name: release-conformance-${{ github.job }}-${{ inputs.k8s-version }}-${{ strategy.job-index }}-${{ github.run_attempt }}
         path: conformance-results
         retention-days: 90
@@ -204,7 +221,20 @@ runs:
         echo "artifact=$name" >> "$GITHUB_OUTPUT"
         echo "diagnostics=${name/#e2e-reports-/diagnostics-}" >> "$GITHUB_OUTPUT"
     - name: Upload reports
+      id: upload-reports
+      continue-on-error: true
       if: always() && steps.reports.outputs.artifact != ''
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: ${{ steps.reports.outputs.artifact }}
+        path: conformance-results
+        # A re-run attempt replaces the reports of the failed attempt, so the
+        # summary shows the latest result of each job.
+        overwrite: true
+        retention-days: 14
+        if-no-files-found: ignore
+    - name: Upload reports (retry)
+      if: always() && steps.reports.outputs.artifact != '' && steps.upload-reports.outcome == 'failure'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
       with:
         name: ${{ steps.reports.outputs.artifact }}

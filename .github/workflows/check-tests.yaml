@@ -56,8 +56,18 @@ jobs:
           set -e
           VERSION=${{ github.ref_name }} make docker-save-image-all
       - name: Upload
+        id: upload
+        continue-on-error: true
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
+          name: kyverno.tar
+          path: kyverno.tar
+          if-no-files-found: error
+      - name: Upload (retry)
+        if: steps.upload.outcome == 'failure'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          overwrite: true
           name: kyverno.tar
           path: kyverno.tar
           if-no-files-found: error
@@ -76,8 +86,18 @@ jobs:
           set -e
           VERSION=${{ github.ref_name }} make build-cli
       - name: Upload
+        id: upload
+        continue-on-error: true
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
+          name: kubectl-kyverno
+          path: cmd/cli/kubectl-kyverno/kubectl-kyverno
+          if-no-files-found: error
+      - name: Upload (retry)
+        if: steps.upload.outcome == 'failure'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          overwrite: true
           name: kubectl-kyverno
           path: cmd/cli/kubectl-kyverno/kubectl-kyverno
           if-no-files-found: error
@@ -295,6 +315,14 @@ jobs:
           persist-credentials: false
           sparse-checkout: scripts/e2e
       - name: Download reports
+        id: download-reports
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: e2e-reports-*
+          path: e2e-reports
+      - name: Download reports (retry)
+        if: steps.download-reports.outcome == 'failure'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: e2e-reports-*
