@@ -10,7 +10,7 @@ process.env.WRITE_DELAY_MS = '0';
 const APPROVERS = '# core maintainers\n@alice\nBob  # lead\n\nrenovate[bot]\n';
 const review = (login, state, { type = 'User', oid = null, at = null } = {}) => ({ state, oid, at, author: { login, __typename: type } });
 const pr = (number, files, { reviews = [], current = null, moreFiles = false, moreReviews = false, sha = `sha${number}`, renamed = [], currentOid = null } = {}) => ({
-  number, headRefOid: sha,
+  number, headRefOid: sha, baseRefOid: 'basesha',
   files: { pageInfo: { hasNextPage: moreFiles }, nodes: [...files.map(path => ({ path, changeType: 'MODIFIED' })), ...renamed.map(path => ({ path, changeType: 'RENAMED' }))] },
   reviews: { pageInfo: { hasPreviousPage: moreReviews }, nodes: reviews.map((r, i) => ({ state: r.state, submittedAt: r.at ?? new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString(), author: r.author, commit: { oid: r.oid ?? sha } })) },
   commits: { nodes: [{ commit: { oid: currentOid ?? sha, status: current ? { context: current } : null } }] },
@@ -22,20 +22,28 @@ const pr = (number, files, { reviews = [], current = null, moreFiles = false, mo
  * @param prs        GraphQL pull request nodes
  * @param restFiles  number -> files from the REST API, for PRs with more than 100 files
  */
-async function run({ event = 'schedule', approvers = APPROVERS, prs = [], restFiles = {}, restReviews = {}, associated = [], movedHeads = {} }) {
+async function run({ event = 'schedule', approvers = APPROVERS, prs = [], restFiles = {}, restReviews = {}, associated = [], movedHeads = {}, payload = {} }) {
   const core = fakeCore();
   const statuses = [];
   const github = {
-    paginate: async (fn, args) => (await fn(args)).data,
+    paginate: async (fn, args, map) => { const res = await fn(args); return map ? map(res) : res.data; },
     graphql: async (query, vars) => {
       if (query.includes('pullRequest(number')) {
-        return { repository: { pullRequest: prs.find(p => p.number === vars.number) } };
+        const node = prs.find(p => p.number === vars.number);
+        return { repository: { pullRequest: movedHeads[vars.number] ? { ...node, headRefOid: movedHeads[vars.number] } : node } };
       }
       return { repository: { pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: prs } } };
     },
     rest: {
       repos: {
         get: async () => ({ data: { default_branch: 'main' } }),
+        compareCommitsWithBasehead: async a => {
+          const [base, head] = a.basehead.split('...');
+          assert.equal(base, 'basesha');
+          const node = prs.find(p => p.headRefOid === head);
+          const files = restFiles[node.number] || [];
+          return { data: { files: (typeof files === 'number' ? Array.from({ length: files }, (_, i) => `f${i}`) : files).map(f => (typeof f === 'string' ? { filename: f } : f)) } };
+        },
         getContent: async a => {
           assert.equal(a.ref, 'main');
           assert.equal(a.path, '.github/KDP_APPROVERS');
@@ -48,19 +56,17 @@ async function run({ event = 'schedule', approvers = APPROVERS, prs = [], restFi
         },
       },
       pulls: {
-        listFiles: async a => ({ data: (restFiles[a.pull_number] || []).map(f => (typeof f === 'string' ? { filename: f } : f)) }),
         listReviews: async a => ({ data: restReviews[a.pull_number] || [] }),
         list: async a => {
           assert.equal(a.state, 'open');
           return { data: associated };
         },
-        get: async a => ({ data: { head: { sha: movedHeads[a.pull_number] || prs.find(p => p.number === a.pull_number).headRefOid } } }),
       },
     },
   };
   const context = {
     eventName: event, repo: { owner: 'kyverno', repo: 'kyverno' },
-    payload: event === 'pull_request_target' ? { pull_request: { number: prs[0].number } } : {},
+    payload: event === 'pull_request_target' ? { pull_request: { number: prs[0].number }, ...payload } : payload,
   };
   await runScript(source, { github, context, core, Buffer, process });
   return { statuses, log: core.log };
@@ -184,7 +190,17 @@ test('reviews are ordered by submission time, not by API order', async () => {
   assert.equal(statuses[0].state, 'pending');
 });
 
-test('a pull request whose head moves while its files are read is skipped', async () => {
-  const { statuses } = await run({ prs: [pr(1, ['a.go'], { moreFiles: true })], restFiles: { 1: ['a.go'] }, movedHeads: { 1: 'newsha' } });
+test('a pull request whose head moves before the status is written is skipped', async () => {
+  const { statuses } = await run({ prs: [pr(1, ['README.md'])], movedHeads: { 1: 'newsha' } });
   assert.deepEqual(statuses, []);
+});
+
+test('a diff at the file limit fails closed', async () => {
+  const { statuses } = await run({ prs: [pr(1, ['a.go'], { moreFiles: true })], restFiles: { 1: 3000 } });
+  assert.equal(statuses[0].state, 'pending');
+});
+
+test('files beyond the first 100 are read by comparing the base and head commits', async () => {
+  const { statuses } = await run({ prs: [pr(1, ['a.go'], { moreFiles: true })], restFiles: { 1: ['a.go', 'b.go'] } });
+  assert.equal(statuses[0].state, 'success');
 });

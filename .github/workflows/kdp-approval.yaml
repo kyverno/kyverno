@@ -23,6 +23,10 @@
 #   for both the old and the new path.
 # - Pull requests that share a head commit share the status, so the strictest
 #   result among them is written.
+# - Each pull request is re-read just before its status is written, and runs
+#   are serialized, so a result from older reads never replaces a newer one.
+# - Files come from the GraphQL snapshot, or from comparing the exact base and
+#   head commits. A diff at GitHub's 3000-file limit needs an approval.
 #
 # The script is tested by .github/tests/kdp-approval.test.mjs, which reads the
 # first `script: |` block of this file.
@@ -36,18 +40,25 @@ on:
       - reopened
       - synchronize
       - ready_for_review
+      # A new base branch changes the diff.
+      - edited
   schedule:
     - cron: '*/10 * * * *'
 
 permissions: {}
 
+# One writer at a time, so a slower run can't overwrite a newer result. A queued
+# run can be replaced by a later one; the sweep then covers what it missed, and
+# until then a missing status blocks merging rather than allowing it.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request_target' && github.event.pull_request.number || 'sweep' }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 jobs:
   approval:
     name: Sync KDP approval status
+    # Title and body edits don't change the diff; base changes do.
+    if: github.event.action != 'edited' || github.event.changes.base
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -90,7 +101,7 @@ jobs:
             }
 
             const PR_FIELDS = `
-              number headRefOid
+              number headRefOid baseRefOid
               files(first: 100) { pageInfo { hasNextPage } nodes { path changeType } }
               reviews(last: 100) { pageInfo { hasPreviousPage } nodes { state submittedAt commit { oid } author { login __typename } } }
               commits(last: 1) { nodes { commit { oid status { context(name: "${STATUS_CONTEXT}") { state description } } } } }
@@ -104,6 +115,7 @@ jobs:
               return {
                 number: node.number,
                 sha: node.headRefOid,
+                baseSha: node.baseRefOid,
                 files: node.files.nodes.map(f => f.path),
                 // The GraphQL file list has no previous path for renames.
                 needRestFiles: node.files.pageInfo.hasNextPage || node.files.nodes.some(f => f.changeType === 'RENAMED'),
@@ -145,15 +157,20 @@ jobs:
               return toPr(res.repository.pullRequest);
             }
 
+            // GitHub lists at most this many files for a diff.
+            const FILE_LIMIT = 3000;
+
+            /**
+             * Changed paths, with the previous path of renamed files. The REST list compares the
+             * exact base and head commits read with the pull request, so a later push can't change
+             * it. Returns 'too-many' when GitHub's file limit may have cut the list short.
+             */
             async function changedFiles(pr) {
               if (!pr.needRestFiles) return pr.files;
-              const files = await github.paginate(github.rest.pulls.listFiles, {
-                owner, repo, pull_number: pr.number, per_page: 100,
-              });
-              // The REST list follows the pull request, not a commit: if the head moved since it
-              // was read, the files may belong to another commit. Skip it; the next run sees it.
-              const { data: now } = await github.rest.pulls.get({ owner, repo, pull_number: pr.number });
-              if (now.head.sha !== pr.sha) return null;
+              const files = await github.paginate(github.rest.repos.compareCommitsWithBasehead, {
+                owner, repo, basehead: `${pr.baseSha}...${pr.sha}`, per_page: 100,
+              }, res => res.data.files || []);
+              if (files.length >= FILE_LIMIT) return 'too-many';
               return files.flatMap(f => (f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]));
             }
 
@@ -181,7 +198,8 @@ jobs:
             }
 
             function want(pr, files, reviews, approvers) {
-              if (!files.some(f => GATED.some(match => match(f)))) {
+              // Fail closed when the file list may be incomplete.
+              if (files !== 'too-many' && !files.some(f => GATED.some(match => match(f)))) {
                 return { state: 'success', description: 'No KDP changes' };
               }
               if (approvers.size === 0) {
@@ -217,29 +235,38 @@ jobs:
               prs = await listOpenPrs();
             }
 
-            // A status belongs to a commit, so pull requests that share a head commit
-            // get the strictest result among them.
-            const bySha = new Map();
-            for (const pr of prs) {
+            // A status belongs to a commit, so pull requests that share a head commit get the
+            // strictest result among them.
+            const groups = new Map();
+            for (const pr of prs) groups.set(pr.sha, [...(groups.get(pr.sha) || []), pr.number]);
+
+            async function evaluate(pr) {
               const files = await changedFiles(pr);
-              if (files === null) {
-                core.info(`#${pr.number}: head moved while reading; skipped`);
-                continue;
-              }
-              const status = want(pr, files, await allReviews(pr), approvers);
-              const prev = bySha.get(pr.sha);
-              if (!prev || RANK[status.state] > RANK[prev.status.state]) bySha.set(pr.sha, { pr, status });
+              return want(pr, files, await allReviews(pr), approvers);
             }
 
             let written = 0;
-            for (const { pr, status } of bySha.values()) {
-              if (pr.current && pr.current.state === status.state && pr.current.description === status.description) continue;
+            for (const [sha, numbers] of groups) {
+              // Re-read every pull request just before deciding, so a result computed from older
+              // reads never overwrites a newer one.
+              const fresh = await Promise.all(numbers.map(getPr));
+              if (fresh.some(pr => pr.sha !== sha)) {
+                core.info(`${sha.slice(0, 7)}: a head moved while checking; the next run updates it`);
+                continue;
+              }
+              let status = null;
+              for (const pr of fresh) {
+                const s = await evaluate(pr);
+                if (!status || RANK[s.state] > RANK[status.state]) status = s;
+              }
+              const current = fresh[0].current;
+              if (current && current.state === status.state && current.description === status.description) continue;
               // Space out writes: the first sweep writes a status on every open pull request.
               if (written > 0) await new Promise(resolve => setTimeout(resolve, WRITE_DELAY_MS));
               await github.rest.repos.createCommitStatus({
-                owner, repo, sha: pr.sha, context: STATUS_CONTEXT, target_url: targetUrl, ...status,
+                owner, repo, sha, context: STATUS_CONTEXT, target_url: targetUrl, ...status,
               });
               written++;
-              core.info(`#${pr.number}: ${status.state} — ${status.description}`);
+              core.info(`#${numbers.join(', #')}: ${status.state} — ${status.description}`);
             }
             core.info(`Checked ${prs.length} pull request(s), wrote ${written} status(es), ${approvers.size} approver(s) listed.`);
