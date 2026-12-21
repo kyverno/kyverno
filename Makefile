@@ -975,6 +975,7 @@ test-cli-local-mpols: $(CLI_BIN) ## Run local CLI MPOL tests
 test-cli-local-ivpols: $(CLI_BIN) ## Run local CLI IVPOL tests
 	@echo Running local cli ivpol tests... >&2
 	@$(CLI_BIN) test ./test/cli/test-image-validating-policy
+	@FLAG_ENABLE_MULTI_ARCH_IMAGE_VERIFICATION=true $(CLI_BIN) test ./test/cli/test-ivpol-multi-arch-fallback
 
 .PHONY: test-cli-local-dpols
 test-cli-local-dpols: $(CLI_BIN) ## Run local CLI IVPOL tests
@@ -1034,6 +1035,11 @@ verify-policies-psa-version: $(HELM) ## Verify the policies chart renders the PS
 verify-policies-sysctls: $(HELM) ## Verify the restrict-sysctls allow-list matches PSA for each Kubernetes version (no cluster needed)
 	@echo Verify restrict-sysctls allow-list... >&2
 	@HELM=$(HELM) ./scripts/verify-policies-sysctls.sh
+
+.PHONY: verify-policies-autogen
+verify-policies-autogen: $(HELM) ## Verify the autogenControllers value maps to the ValidatingPolicy autogen controllers (no cluster needed)
+	@echo Verify policies autogen controllers... >&2
+	@HELM=$(HELM) ./scripts/verify-policies-autogen.sh
 
 .PHONY: verify-legacy-policy-gate
 verify-legacy-policy-gate: helm-setup-dependency-charts ## Verify the legacy-policy Helm gate blocks and opts out correctly (needs a reachable cluster as the current kube context)
@@ -1248,7 +1254,7 @@ rollout-all: rollout-cleanup-controller rollout-reports-controller rollout-admis
 ###########
 
 .PHONY: dev-lab-ingress-ngingx
-dev-lab-ingress-ngingx: ## Deploy ingress-ngingx
+dev-lab-ingress-ngingx: ## Deploy ingress-ngingx (create the cluster with KIND_CONFIG=ingress)
 	@echo Install ingress-ngingx... >&2
 	@kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/main/deploy/static/provider/kind/deploy.yaml
 	@sleep 15

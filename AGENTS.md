@@ -61,7 +61,7 @@ test/                 # Tests
   policy/             #   Policy test fixtures
 docs/                 # Internal developer documentation
   dev/                #   API design, controllers, logging, feature flags, reports
-    proposals/        #   Kyverno Design Proposals and proposal lifecycle
+    kdp/              #   Kyverno Design Proposals (KDPs) and their lifecycle
 scripts/              # Build and CI scripts
 hack/                 # Code generation helpers
 ```
@@ -182,7 +182,8 @@ working in that area: [`api/`](./api/AGENTS.md), [`pkg/engine/`](./pkg/engine/AG
 [`pkg/clients/`](./pkg/clients/AGENTS.md), [`pkg/admissionpolicy/`](./pkg/admissionpolicy/AGENTS.md), [`pkg/toggle/`](./pkg/toggle/AGENTS.md),
 [`pkg/controllers/`](./pkg/controllers/AGENTS.md), [`pkg/event/`](./pkg/event/AGENTS.md), [`pkg/config/`](./pkg/config/AGENTS.md),
 [`pkg/deprecations/`](./pkg/deprecations/AGENTS.md), [`pkg/utils/admission/`](./pkg/utils/admission/AGENTS.md),
-[`pkg/utils/kube/`](./pkg/utils/kube/AGENTS.md), [`pkg/tls/`](./pkg/tls/AGENTS.md),
+[`pkg/utils/kube/`](./pkg/utils/kube/AGENTS.md), [`pkg/utils/api/`](./pkg/utils/api/AGENTS.md),
+[`pkg/tls/`](./pkg/tls/AGENTS.md),
 [`cmd/cli/kubectl-kyverno/exception/`](./cmd/cli/kubectl-kyverno/exception/AGENTS.md),
 [`cmd/cli/kubectl-kyverno/commands/test/`](./cmd/cli/kubectl-kyverno/commands/test/AGENTS.md),
 [`cmd/cli/kubectl-kyverno/output/color/`](./cmd/cli/kubectl-kyverno/output/color/AGENTS.md). Every claim in them is grounded in code actually read in the
@@ -199,11 +200,11 @@ don't restate rules here.
 
 ## Design Proposals
 
-After the KDP handoff, new Kyverno Design Proposals (KDPs) live in
-`docs/dev/proposals/`. Until then, submit new proposals and substantive
-revisions to the separate `kyverno/KDP` repository. Start from
-`docs/dev/proposals/template.md` after the handoff and follow the lifecycle
-documented in `docs/dev/proposals/README.md`.
+Kyverno Design Proposals (KDPs) live in `docs/dev/kdp/<issue>-<short-name>/README.md`.
+Every KDP starts as a KDP issue. Write a KDP only after maintainers add the `kdp-required` label to that issue; the
+`KDP check` workflow fails a new KDP whose issue lacks the label. Start from `docs/dev/kdp/0000-template/` and follow `docs/dev/kdp/README.md`. The `kyverno/KDP` repository is
+archived. A KDP merges after a 7-day final comment period and one approval from
+`@kyverno/kyverno-core-maintainers`; AI reviews are advisory and don't count as approvals.
 
 Proposals guide design review and implementation. They are historical design
 records, not canonical post-release documentation, and may not be maintained

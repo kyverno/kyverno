@@ -21,3 +21,12 @@
 /pkg/deprecations       @Rohanraj123 @kyverno/kyverno-core-maintainers
 /pkg/cel                @aerosouund @realshuting @liuxu623 @rx18-eng @kyverno/kyverno-core-maintainers
 /pkg/admissionpolicy    @aerosouund @kyverno/kyverno-core-maintainers 
+
+# Kyverno Design Proposals and the automation that gates them. Only the core
+# maintainers own these paths; the last matching pattern wins, so these lines
+# override /docs and the default above.
+/docs/dev/kdp/                       @kyverno/kyverno-core-maintainers
+/CODEOWNERS                          @kyverno/kyverno-core-maintainers
+/.coderabbit.yaml                    @kyverno/kyverno-core-maintainers
+/.github/workflows/check-kdp.yaml    @kyverno/kyverno-core-maintainers
+/.github/workflows/kdp-stale.yaml    @kyverno/kyverno-core-maintainers

@@ -383,6 +383,7 @@ func main() {
 	flagset.Func(toggle.GenerateMutatingAdmissionPolicyFlagName, toggle.GenerateMutatingAdmissionPolicyDescription, toggle.GenerateMutatingAdmissionPolicy.Parse)
 	flagset.Func(toggle.DumpMutatePatchesFlagName, toggle.DumpMutatePatchesDescription, toggle.DumpMutatePatches.Parse)
 	flagset.Func(toggle.AllowHTTPInNamespacedPoliciesFlagName, toggle.AllowHTTPInNamespacedPoliciesDescription, toggle.AllowHTTPInNamespacedPolicies.Parse)
+	flagset.Func(toggle.EnableMultiArchImageVerificationFlagName, toggle.EnableMultiArchImageVerificationDescription, toggle.EnableMultiArchImageVerification.Parse)
 	flagset.Func(toggle.HTTPBlocklistFlagName, toggle.HTTPBlocklistDescription, toggle.HTTPBlocklist.Parse)
 	flagset.Func(toggle.HTTPAllowlistFlagName, toggle.HTTPAllowlistDescription, toggle.HTTPAllowlist.Parse)
 	flagset.BoolVar(&admissionReports, "admissionReports", true, "Enable or disable admission reports.")
@@ -432,6 +433,15 @@ func main() {
 	// Validate HTTP blocklist/allowlist flags at startup (fail-fast).
 	if err := celcompiler.ValidateHTTPFlags(); err != nil {
 		fmt.Fprintf(os.Stderr, "invalid HTTP flag configuration: %v\n", err)
+		os.Exit(1)
+	}
+	// Validate the webhook timeout flag: Kubernetes requires 1 <= TimeoutSeconds <= 30.
+	if webhookTimeout < 1 {
+		fmt.Fprintf(os.Stderr, "invalid webhookTimeout flag: %d (must be >= 1, default %d)\n", webhookTimeout, webhookcontroller.DefaultWebhookTimeout)
+		os.Exit(1)
+	}
+	if webhookTimeout > 30 {
+		fmt.Fprintf(os.Stderr, "invalid webhookTimeout flag: %d (must be <= 30, max %d)\n", webhookTimeout, 30)
 		os.Exit(1)
 	}
 	var wg wait.Group
@@ -704,7 +714,12 @@ func main() {
 			// create compiler
 			// with --enableDecisionTraces the policies are compiled for tracing, and the vpol, mpol and
 			// ivpol handlers log the trace of every decision
-			compiler := vpolcompiler.NewCompilerWithTrace(enableDecisionTraces)
+			// the image verification CEL functions use the registry secrets and share the
+			// verification cache with ImageValidatingPolicy
+			compiler := vpolcompiler.NewCompilerWithTrace(
+				enableDecisionTraces,
+				vpolcompiler.WithImageVerification(setup.RegistrySecretLister, setup.ImageVerifyCacheClient),
+			)
 			// create vpolProvider
 			vpolProvider, err := vpolengine.NewKubeProvider(
 				compiler,

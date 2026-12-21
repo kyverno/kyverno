@@ -44,19 +44,19 @@ spec:
         expect:
         - check:
             (contains($error, 'pods in ns-a must carry a team label')): true
-  - name: foreign exception in ns-b does not exempt ns-a
+  - name: foreign exception in ns-b is rejected at admission
     try:
     - create:
         file: exception-foreign.yaml
-    - sleep:
-        duration: 5s
+        expect:
+        - check:
+            (contains($error, 'spec.namespaces[0]')): true
+            (contains($error, 'must equal the exception namespace "ns-b"')): true
     - create:
         file: pod.yaml
         expect:
         - check:
             (contains($error, 'pods in ns-a must carry a team label')): true
-    - delete:
-        file: exception-foreign.yaml
   - name: own-namespace exception admits
     try:
     - create:

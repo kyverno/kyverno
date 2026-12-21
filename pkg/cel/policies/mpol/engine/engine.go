@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"sync"
@@ -217,10 +218,11 @@ func (e *engineImpl) Handle(ctx context.Context, request engine.EngineRequest, p
 	// is rebuilt per policy with the patched object), so the `request` CEL
 	// activation value - including its object/oldObject, which derive from
 	// this same original request via BuildNormalizedRequestMap's own
-	// ExtractResources call (not attr's per-policy patched object) - is
-	// built at most once for the whole loop, lazily: a request matching zero
-	// policies below never invokes the func, so it never pays the build
-	// cost. sync.OnceValues memoizes on first actual invocation.
+	// ExtractResources call - is built at most once until a policy patches the
+	// object, lazily: a request matching zero policies below never invokes the
+	// func, so it never pays the build cost. sync.OnceValues memoizes on first
+	// actual invocation. After a patch, withPatchedObject swaps in the patched
+	// request.object so it keeps matching object.
 	requestMapFn := sync.OnceValues(func() (map[string]any, error) {
 		return celcompiler.BuildNormalizedRequestMap(&request.Request)
 	})
@@ -233,6 +235,8 @@ func (e *engineImpl) Handle(ctx context.Context, request engine.EngineRequest, p
 		response.Policies = append(response.Policies, ruleResponse)
 		if patchedResource != nil {
 			response.PatchedResource = patchedResource
+			// request.object has to follow object, or a later policy reads two different resources
+			requestMapFn = withPatchedObject(requestMapFn, patchedResource)
 			// Update attr to use the patched resource for the next policy evaluation
 			attr = admission.NewAttributesRecord(
 				patchedResource,
@@ -251,6 +255,21 @@ func (e *engineImpl) Handle(ctx context.Context, request engine.EngineRequest, p
 	}
 	annotateTraces(response.Policies, response.Resource)
 	return response, nil
+}
+
+// withPatchedObject returns a request map builder whose request.object is the patched
+// resource and whose other fields are base's. The map is copied, never edited, because base's
+// result is shared with every consumer; the patched resource is aliased, like the original.
+func withPatchedObject(base func() (map[string]any, error), patched *unstructured.Unstructured) func() (map[string]any, error) {
+	return sync.OnceValues(func() (map[string]any, error) {
+		requestMap, err := base()
+		if err != nil || requestMap == nil {
+			return requestMap, err
+		}
+		requestMap = maps.Clone(requestMap)
+		requestMap["object"] = patched.Object
+		return requestMap, nil
+	})
 }
 
 // annotateTraces fills in the policy and resource header of every trace. handlePolicy cannot do

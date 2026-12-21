@@ -1,0 +1,61 @@
+name: "Kyverno Design Proposal (KDP)"
+description: Propose a substantial change that may need a design review. Maintainers decide whether it needs a KDP.
+title: "[KDP] "
+labels: ["kind/kdp", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe your idea in brief. Maintainers use this issue to decide whether the idea needs a Kyverno Design Proposal (KDP). If it does, they add the `kdp-required` label, and you can open a pull request that adds `docs/dev/kdp/<issue-number>-<short-name>/README.md`. See the [KDP process](https://github.com/kyverno/kyverno/blob/main/docs/dev/kdp/README.md).
+
+        Don't open a KDP pull request before this issue has the `kdp-required` label; the KDP check fails without it.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What's missing, broken, or hard today, and who does it affect?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Proposed idea
+      description: Describe the idea in a few paragraphs. Include a short example, such as a policy snippet or CLI command, if it helps.
+    validations:
+      required: true
+  - type: checkboxes
+    id: areas
+    attributes:
+      label: Affected areas
+      description: Select every area the change touches.
+      options:
+        - label: API or CRDs
+        - label: Policy engine or CEL
+        - label: Admission, background, reports, or cleanup controllers
+        - label: CLI
+        - label: Helm chart or installation
+        - label: Project process, CI, or release
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      description: What other approaches did you consider, and why not use them?
+    validations:
+      required: false
+  - type: dropdown
+    id: author
+    attributes:
+      label: Will you write the KDP?
+      options:
+        - "Yes"
+        - "Yes, with help"
+        - "No, I'm looking for someone to write it"
+    validations:
+      required: true
+  - type: input
+    id: slack
+    attributes:
+      label: Slack discussion
+      description: A link to a related Slack thread, if any.
+    validations:
+      required: false

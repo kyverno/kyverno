@@ -51,12 +51,33 @@ func ScopeAttestors(policy policiesv1beta1.ImageValidatingPolicyLike, attestors 
 	if policy.GetKind() != policieskyvernoio.NamespacedImageValidatingPolicyKind {
 		return attestors, nil
 	}
+	return ScopeAttestorsToNamespace(policy.GetNamespace(), attestors)
+}
 
+// ScopeAttestorsToNamespace confines the secrets that attestors reference to
+// namespace, for policies other than ImageValidatingPolicy that pass attestors
+// directly to CEL verification functions. An empty namespace, used by
+// cluster-scoped policies, leaves the attestors unchanged. It never changes its input.
+func ScopeAttestorsToNamespace(namespace string, attestors []policiesv1beta1.Attestor) ([]policiesv1beta1.Attestor, field.ErrorList) {
+	if namespace == "" {
+		return attestors, nil
+	}
 	scoped := make([]policiesv1beta1.Attestor, len(attestors))
 	var errs field.ErrorList
 	for i := range attestors {
 		scoped[i] = *attestors[i].DeepCopy()
-		if scoped[i].Cosign == nil || scoped[i].Cosign.Source == nil {
+		if scoped[i].Cosign == nil {
+			continue
+		}
+		if key := scoped[i].Cosign.Key; key != nil {
+			kms, err := scopeKubernetesKeyReference(key.KMS, namespace)
+			if err != nil {
+				errs = append(errs, field.Forbidden(field.NewPath("spec", "attestors").Index(i).Child("cosign", "key", "kms"), err.Error()))
+				continue
+			}
+			key.KMS = kms
+		}
+		if scoped[i].Cosign.Source == nil {
 			continue
 		}
 		source := scoped[i].Cosign.Source
@@ -64,7 +85,7 @@ func ScopeAttestors(policy policiesv1beta1.ImageValidatingPolicyLike, attestors 
 		for j, reference := range source.SignaturePullSecrets {
 			references[j] = reference.Name
 		}
-		secrets, err := kubeutils.ScopeSecretReferences(references, policy.GetNamespace())
+		secrets, err := kubeutils.ScopeSecretReferences(references, namespace)
 		if err != nil {
 			errs = append(errs, field.Forbidden(field.NewPath("spec", "attestors").Index(i).Child("cosign", "source", "PullSecrets"), err.Error()))
 			continue
@@ -74,6 +95,24 @@ func ScopeAttestors(policy policiesv1beta1.ImageValidatingPolicyLike, attestors 
 		}
 	}
 	return scoped, errs
+}
+
+// kubernetesKeyReference is the scheme Cosign uses for a public key stored in a
+// Secret, in the form k8s://<namespace>/<secret>.
+const kubernetesKeyReference = "k8s://"
+
+// scopeKubernetesKeyReference confines a k8s:// key reference to namespace. Cosign
+// reads that Secret itself, bypassing the scoped secret lister, so a reference to
+// another namespace must be rejected here. A bare secret name resolves to namespace.
+func scopeKubernetesKeyReference(kms, namespace string) (string, error) {
+	if len(kms) < len(kubernetesKeyReference) || !strings.EqualFold(kms[:len(kubernetesKeyReference)], kubernetesKeyReference) {
+		return kms, nil
+	}
+	secrets, err := kubeutils.ScopeSecretReferences([]string{kms[len(kubernetesKeyReference):]}, namespace)
+	if err != nil {
+		return "", err
+	}
+	return kubernetesKeyReference + secrets[0], nil
 }
 
 func validatePolicyNamespace(policy policiesv1beta1.ImageValidatingPolicyLike) field.ErrorList {

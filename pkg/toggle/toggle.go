@@ -63,6 +63,11 @@ const (
 	HTTPAllowlistFlagName    = "httpAllowlist"
 	HTTPAllowlistDescription = "Comma-separated list of URL prefixes (scheme+host[+path]) permitted in CEL http.Get/Post and apiCall.service calls. When set, only matching URLs are allowed. Example: 'https://api.example.com,https://webhook.corp/v1/'."
 	httpAllowlistEnvVar      = "FLAG_HTTP_ALLOWLIST"
+	// verify the platform images of a multi-arch image index
+	EnableMultiArchImageVerificationFlagName    = "enableMultiArchImageVerification"
+	EnableMultiArchImageVerificationDescription = "Set the flag to 'true' to turn on the automatic fallback to the platform images of a multi-arch image index. When enabled, Kyverno verifies the platform images only for an attestor that fails on the index digest, and every platform image must verify. Calls with an arch argument verify the matching platform images whether or not the flag is set."
+	enableMultiArchImageVerificationEnvVar      = "FLAG_ENABLE_MULTI_ARCH_IMAGE_VERIFICATION"
+	defaultEnableMultiArchImageVerification     = false
 )
 
 var (
@@ -76,6 +81,7 @@ var (
 	AllowHTTPInNamespacedPolicies     = newToggle(defaultAllowHTTPInNamespacedPolicies, allowHTTPInNamespacedPoliciesEnvVar)
 	HTTPBlocklist                     = newStringSliceFlag(append([]string{}, defaultPolicyHTTPBlocklist...), httpBlocklistEnvVar)
 	HTTPAllowlist                     = newStringSliceFlag(nil, httpAllowlistEnvVar)
+	EnableMultiArchImageVerification  = newToggle(defaultEnableMultiArchImageVerification, enableMultiArchImageVerificationEnvVar)
 )
 
 type ToggleFlag interface {

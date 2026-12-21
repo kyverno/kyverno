@@ -22,6 +22,12 @@ type CompiledAttestor struct {
 	trustedRootProg   cel.Program
 }
 
+// UsesExpressions reports whether the attestor's key, certificates, or trusted root come from a
+// CEL expression.
+func (c *CompiledAttestor) UsesExpressions() bool {
+	return c.keyProg != nil || c.certProg != nil || c.certChainProg != nil || c.notaryCertProg != nil || c.notaryTSACertProg != nil || c.trustedRootProg != nil
+}
+
 func CompileAttestors(path *field.Path, att []v1beta1.Attestor, env *cel.Env) ([]*CompiledAttestor, field.ErrorList) {
 	var allErrs field.ErrorList
 	compiledAttestors := make([]*CompiledAttestor, 0, len(att))
