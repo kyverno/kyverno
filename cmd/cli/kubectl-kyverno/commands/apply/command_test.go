@@ -2629,7 +2629,7 @@ func Test_Apply_ImageValidatingPolicyJSONSkippedByMatchCondition(t *testing.T) {
 			rc, _, _, _, err = config.applyCommandHelper(context.TODO(), &out)
 			require.NoError(t, err)
 		})
-		assert.Equal(t, processor.ResultCounts{}, *rc, "a skipped payload is not counted (explain=%v)", explain)
+		assert.Equal(t, processor.ResultCounts{Skip: 1}, *rc, "a skipped payload is counted (explain=%v)", explain)
 		if explain {
 			assert.Contains(t, out.String(), `VERDICT    SKIP     match condition "is-production" did not pass`)
 			assert.Contains(t, out.String(), "evaluated against a JSON payload")
