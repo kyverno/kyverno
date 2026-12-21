@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -177,4 +178,55 @@ func TestNewContextProvider_PostResources_Invalid(t *testing.T) {
 			assert.Contains(t, err.Error(), "postResources[0]")
 		})
 	}
+}
+
+func TestNewContextProvider_PostResources_ExpressionErrorFallsThrough(t *testing.T) {
+	content := `apiVersion: cli.kyverno.io/v1alpha1
+kind: Context
+metadata:
+  name: fallthrough
+spec:
+  postResources:
+  # errors on a body w/o spec.user
+  - apiVersion: authorization.k8s.io/v1
+    resource: subjectaccessreviews
+    match:
+      (object.spec.user.startsWith('system:serviceaccount:')): true
+    response:
+      status:
+        allowed: true
+  - apiVersion: authorization.k8s.io/v1
+    resource: subjectaccessreviews
+    response:
+      status:
+        allowed: false
+`
+	cp, err := NewContextProvider(nil, nil, nil, writeContext(t, content), false, true, nil, nil)
+	require.NoError(t, err)
+
+	out, err := cp.PostResource("authorization.k8s.io/v1", "subjectaccessreviews", "", map[string]any{
+		"spec": map[string]any{"groups": []any{"system:authenticated"}},
+	})
+	require.NoError(t, err, "catch-all should answer when an earlier expression errors")
+	allowed, _, err := unstructured.NestedBool(out.Object, "status", "allowed")
+	require.NoError(t, err)
+	assert.False(t, allowed)
+
+	out, err = cp.PostResource("authorization.k8s.io/v1", "subjectaccessreviews", "", sar("system:serviceaccount:team-a:deployer", "x"))
+	require.NoError(t, err)
+	allowed, _, err = unstructured.NestedBool(out.Object, "status", "allowed")
+	require.NoError(t, err)
+	assert.True(t, allowed)
+}
+
+func TestNewContextProvider_PostResources_ClusterClient(t *testing.T) {
+	// clusterResources in a Test (or apply --cluster) selects the client-backed provider,
+	// which never reads the context file. postResources must not be silently ignored.
+	_, err := NewContextProvider(dclient.NewEmptyFakeClient(), nil, nil, writeContext(t, postResourceContext), false, false, nil, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "postResources only work in offline evaluation")
+
+	noMocks := "apiVersion: cli.kyverno.io/v1alpha1\nkind: Context\nmetadata:\n  name: empty\nspec: {}\n"
+	_, err = NewContextProvider(dclient.NewEmptyFakeClient(), nil, nil, writeContext(t, noMocks), false, false, nil, nil)
+	require.NoError(t, err, "a context file w/o postResources keeps today's behavior")
 }

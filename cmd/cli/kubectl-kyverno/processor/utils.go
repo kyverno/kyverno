@@ -34,6 +34,17 @@ func (e *staticEntry) Stop() {}
 
 func NewContextProvider(dclient dclient.Interface, restMapper meta.RESTMapper, f billy.Filesystem, contextPath string, registryAccess bool, isFake bool, globalContextEntries map[string]interface{}, httpMockIndex map[string]interface{}) (libs.Context, error) {
 	if dclient != nil && !isFake {
+		// The cluster-backed provider never reads the context file. postResources would be
+		// silently ignored and resource.Post would hit the client instead, so refuse.
+		if contextPath != "" {
+			ctx, err := clicontext.Load(f, contextPath)
+			if err != nil {
+				return nil, err
+			}
+			if len(ctx.ContextSpec.PostResources) > 0 {
+				return nil, fmt.Errorf("context file %s: postResources only work in offline evaluation and are ignored when the Test sets clusterResources or apply runs with --cluster; put the objects the policy needs in the context file's resources instead", contextPath)
+			}
+		}
 		kubeClient := dclient.GetKubeClient()
 		informerFactory := informers.NewSharedInformerFactory(kubeClient, 0)
 

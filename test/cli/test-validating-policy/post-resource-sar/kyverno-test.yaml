@@ -1,8 +1,8 @@
 apiVersion: cli.kyverno.io/v1alpha1
+context: context.yaml
 kind: Test
 metadata:
   name: post-resource-sar
-context: context.yaml
 policies:
 - policy.yaml
 resources:
@@ -12,9 +12,8 @@ results:
   kind: ConfigMap
   policy: require-sa-access
   resources:
-  - literal-allowed
-  - prefix-allowed
-  result: pass
+  - unmocked
+  result: error
 - isValidatingPolicy: true
   kind: ConfigMap
   policy: require-sa-access
@@ -25,5 +24,6 @@ results:
   kind: ConfigMap
   policy: require-sa-access
   resources:
-  - unmocked
-  result: error
+  - literal-allowed
+  - prefix-allowed
+  result: pass

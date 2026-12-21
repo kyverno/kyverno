@@ -24,6 +24,9 @@ type ContextSpec struct {
 	Images    []ImageData                 `json:"images,omitempty"`
 	// PostResources mocks resource.Post calls made by CEL policies.
 	// Entries are checked in order and the first match wins.
+	// They only apply to offline evaluation: a Test that sets clusterResources, or
+	// apply with --cluster, fails when postResources is set. Put the objects the policy
+	// needs in resources instead.
 	// +optional
 	PostResources []PostResource `json:"postResources,omitempty"`
 }

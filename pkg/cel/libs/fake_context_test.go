@@ -280,7 +280,50 @@ func TestFakeContextProvider_PostResource_MatcherError(t *testing.T) {
 	})
 	_, err := postAllowed(t, cp, "authorization.k8s.io/v1", "subjectaccessreviews", "", sarBody("alice"))
 	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no POST mock")
 	assert.Contains(t, err.Error(), "boom")
+}
+
+func TestFakeContextProvider_PostResource_MatcherErrorFallsThrough(t *testing.T) {
+	cp := NewFakeContextProvider()
+	cp.AddPostResourceMock(PostResourceMock{
+		APIVersion: "authorization.k8s.io/v1",
+		Resource:   "subjectaccessreviews",
+		Match: func(map[string]any) (bool, error) {
+			return false, errors.New("no such key: spec")
+		},
+		Response: sarResponse(true),
+	})
+	cp.AddPostResourceMock(PostResourceMock{
+		APIVersion: "authorization.k8s.io/v1",
+		Resource:   "subjectaccessreviews",
+		Response:   sarResponse(false),
+	})
+	allowed, err := postAllowed(t, cp, "authorization.k8s.io/v1", "subjectaccessreviews", "", map[string]any{"kind": "SubjectAccessReview"})
+	require.NoError(t, err, "a later catch-all should answer when an earlier match errors")
+	assert.False(t, allowed)
+}
+
+func TestFakeContextProvider_PostResource_InvalidArguments(t *testing.T) {
+	cp := NewFakeContextProvider()
+	cp.AddPostResourceMock(PostResourceMock{Response: sarResponse(true)})
+	tests := []struct {
+		name       string
+		apiVersion string
+		resource   string
+		namespace  string
+	}{
+		{name: "bad apiVersion", apiVersion: "a/b/c", resource: "subjectaccessreviews"},
+		{name: "bad namespace", apiVersion: "authorization.k8s.io/v1", resource: "subjectaccessreviews", namespace: "../kube-system"},
+		{name: "bad resource", apiVersion: "authorization.k8s.io/v1", resource: "../secrets"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := postAllowed(t, cp, tt.apiVersion, tt.resource, tt.namespace, sarBody("alice"))
+			require.Error(t, err)
+			assert.NotContains(t, err.Error(), "no POST mock", "invalid arguments should be rejected before mock lookup")
+		})
+	}
 }
 
 func TestFakeContextProvider_PostResource_ReturnsCopy(t *testing.T) {

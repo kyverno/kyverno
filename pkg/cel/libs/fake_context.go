@@ -1,6 +1,7 @@
 package libs
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -188,9 +189,25 @@ func (cp *FakeContextProvider) AddPostResourceMock(mock PostResourceMock) {
 }
 
 // PostResource returns a copy of the response of the first mock whose apiVersion,
-// resource and namespace equal the call's and whose Match accepts the body. It
-// returns an error when no mock matches.
+// resource and namespace equal the call's and whose Match accepts the body. A mock
+// whose Match returns an error is skipped, so a later mock (e.g. a catch-all) can
+// still answer. When no mock matches, it returns an error that includes any Match
+// errors. Arguments are validated the same way the cluster-backed provider does.
 func (cp *FakeContextProvider) PostResource(apiVersion, resource, namespace string, data map[string]any) (*unstructured.Unstructured, error) {
+	groupVersion, err := schema.ParseGroupVersion(apiVersion)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateGroupVersion(groupVersion); err != nil {
+		return nil, err
+	}
+	if err := validateNamespaceSegment(namespace); err != nil {
+		return nil, err
+	}
+	if _, _, err := splitResourcePath(resource); err != nil {
+		return nil, err
+	}
+	var matchErrs []error
 	for i, mock := range cp.postResourceMocks {
 		if mock.APIVersion != apiVersion || mock.Resource != resource || mock.Namespace != namespace {
 			continue
@@ -198,7 +215,8 @@ func (cp *FakeContextProvider) PostResource(apiVersion, resource, namespace stri
 		if mock.Match != nil {
 			matched, err := mock.Match(data)
 			if err != nil {
-				return nil, fmt.Errorf("failed to match POST mock %d for %s: %w", i, postTarget(apiVersion, resource, namespace), err)
+				matchErrs = append(matchErrs, fmt.Errorf("mock %d: %w", i, err))
+				continue
 			}
 			if !matched {
 				continue
@@ -206,7 +224,11 @@ func (cp *FakeContextProvider) PostResource(apiVersion, resource, namespace stri
 		}
 		return &unstructured.Unstructured{Object: runtime.DeepCopyJSON(mock.Response)}, nil
 	}
-	return nil, fmt.Errorf("no POST mock for %s matching the request", postTarget(apiVersion, resource, namespace))
+	err = fmt.Errorf("no POST mock for %s matching the request", postTarget(apiVersion, resource, namespace))
+	if len(matchErrs) > 0 {
+		err = fmt.Errorf("%w (match errors: %w)", err, errors.Join(matchErrs...))
+	}
+	return nil, err
 }
 
 func postTarget(apiVersion, resource, namespace string) string {
