@@ -26,3 +26,5 @@ spec:
     try:
     - assert:
         file: report-assert.yaml
+        # the reports controller updates the report in the background
+        timeout: 3m

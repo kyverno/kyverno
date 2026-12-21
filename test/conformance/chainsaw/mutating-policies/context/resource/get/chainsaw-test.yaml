@@ -2,7 +2,7 @@
 apiVersion: chainsaw.kyverno.io/v1alpha1
 kind: Test
 metadata:
-  name: fetch-pod-resource-mutating
+  name: fetch-pod-resource-mutating-get
 spec:
   concurrent: false
   steps:
@@ -19,7 +19,7 @@ spec:
       with:
         bindings:
         - name: name
-          value: add-env-label
+          value: add-env-label-get
   - name: create test namespace
     try:
     - create:
@@ -27,7 +27,7 @@ spec:
           apiVersion: v1
           kind: Namespace
           metadata:
-            name: test-context-get
+            name: test-context-get-pod
   - name: create pod with env label
     try:
     - create:
@@ -40,7 +40,7 @@ spec:
           kind: Pod
           metadata:
             name: policy-pod
-            namespace: test-context-get
+            namespace: test-context-get-pod
           status:
             phase: Running
   - name: create deployment without env label

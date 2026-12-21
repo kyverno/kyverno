@@ -38,5 +38,23 @@ spec:
 
     - name: step-05
       try:
-        - error:
-            file: pod-assert.yaml
+        # Poll for the DeletingPolicy actually removing the pod. The previous
+        # `error:` on a re-created manifest only observed an AlreadyExists
+        # response, so it could pass for the wrong reason and race the
+        # controller's schedule on a busy runner.
+        - script:
+            timeout: 3m
+            content: |
+              for i in $(seq 1 30); do
+                if out=$(kubectl get pod example -n default 2>&1); then
+                  sleep 5
+                  continue
+                fi
+                if echo "$out" | grep -q 'NotFound'; then
+                  exit 0
+                fi
+                echo "kubectl get pod example failed: $out" >&2
+                exit 1
+              done
+              echo "pod example still exists: the DeletingPolicy did not delete it" >&2
+              exit 1

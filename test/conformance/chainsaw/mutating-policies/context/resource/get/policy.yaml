@@ -1,7 +1,7 @@
 apiVersion: policies.kyverno.io/v1beta1
 kind: MutatingPolicy
 metadata:
-  name: add-env-label
+  name: add-env-label-get
 spec:
   matchConstraints:
     resourceRules:
