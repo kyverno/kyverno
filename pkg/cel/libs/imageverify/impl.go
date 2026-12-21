@@ -454,7 +454,9 @@ func (f *IvFuncs) verifySignatures(ctx context.Context, image string, attestors 
 	// Fetch image data once before the loop: the image reference and
 	// credentials are the same for every attestor.
 	if img == nil {
-		if img, err = f.pinnedImage(ctx, image); err != nil {
+		// Fetch the digest the cache key names, not the tag again, so the
+		// verdict is cached under the digest that was verified.
+		if img, err = f.pinnedImage(ctx, cacheKey); err != nil {
 			return 0, fmt.Errorf("failed to get imagedata: %v", err)
 		}
 	}
@@ -622,7 +624,9 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 		return n, nil
 	}
 	if img == nil {
-		if img, err = f.pinnedImage(ctx, image); err != nil {
+		// Fetch the digest the cache key names, not the tag again, so the
+		// verdict is cached under the digest that was verified.
+		if img, err = f.pinnedImage(ctx, cacheKey); err != nil {
 			return 0, fmt.Errorf("failed to get imagedata: %v", err)
 		}
 	}
