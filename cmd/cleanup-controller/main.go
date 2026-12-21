@@ -26,6 +26,7 @@ import (
 	genericwebhookcontroller "github.com/kyverno/kyverno/pkg/controllers/generic/webhook"
 	globalcontextcontroller "github.com/kyverno/kyverno/pkg/controllers/globalcontext"
 	legacypolicymetricscontroller "github.com/kyverno/kyverno/pkg/controllers/metrics/legacypolicy"
+	policystatuscontroller "github.com/kyverno/kyverno/pkg/controllers/policystatus"
 	ttlcontroller "github.com/kyverno/kyverno/pkg/controllers/ttl"
 	"github.com/kyverno/kyverno/pkg/deprecations"
 	"github.com/kyverno/kyverno/pkg/engine/apicall"
@@ -368,6 +369,12 @@ func main() {
 					),
 					deleting.Workers,
 				)
+				// marks namespaced deleting policies as not ready while namespaced policies are disabled, and clears the mark after
+				namespacedDisabledMarker := internal.NewController(
+					policystatuscontroller.NamespacedDisabledMarkerName,
+					policystatuscontroller.NewNamespacedDeletingDisabledMarker(setup.KyvernoClient),
+					1,
+				)
 				ttlManagerController := internal.NewController(
 					ttlcontroller.ControllerName,
 					ttlcontroller.NewManager(
@@ -393,6 +400,7 @@ func main() {
 				ttlWebhookController.Run(ctx, logger, &wg)
 				deletingController.Run(ctx, logger, &wg)
 				ttlManagerController.Run(ctx, logger, &wg)
+				namespacedDisabledMarker.Run(ctx, logger, &wg)
 				wg.Wait()
 			},
 			nil,

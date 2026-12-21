@@ -271,6 +271,14 @@ func createrLeaderControllers(
 	leaderControllers = append(leaderControllers, internal.NewController(celExceptionWebhookControllerName, celExceptionWebhookController, 1))
 	leaderControllers = append(leaderControllers, internal.NewController(gctxWebhookControllerName, gctxWebhookController, 1))
 	leaderControllers = append(leaderControllers, internal.NewController(policystatuscontroller.ControllerName, policyStatusController, policystatuscontroller.Workers))
+	if !toggle.EnableNamespacedPolicies.Enabled() {
+		// no controller loads namespaced policies now, so their last status (usually ready) would stay as it was
+		leaderControllers = append(leaderControllers, internal.NewController(
+			policystatuscontroller.NamespacedDisabledMarkerName,
+			policystatuscontroller.NewNamespacedDisabledMarker(kyvernoClient),
+			1,
+		))
+	}
 
 	vapsRegistered, _ := admissionpolicy.IsValidatingAdmissionPolicyRegistered(kubeClient)
 	mapVersion, mapVersionErr := admissionpolicy.PreferredMutatingAdmissionPolicyVersion(kubeClient)
