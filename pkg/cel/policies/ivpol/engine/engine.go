@@ -975,3 +975,4 @@ func responseRank(resp eval.ImageVerifyPolicyResponse) int {
 func shouldReplaceResponse(existing, candidate eval.ImageVerifyPolicyResponse) bool {
 	return responseRank(candidate) >= responseRank(existing)
 }
+
