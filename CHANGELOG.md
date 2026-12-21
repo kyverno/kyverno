@@ -1,6 +1,7 @@
 ## Unreleased
 
 - fix(ivpol): enforce Fulcio v2 certificate extensions (for example `sourceRepositoryURI`, `runnerEnvironment`, `buildTrigger`) declared in keyless `additionalExtensions` on both the legacy and Sigstore bundle verification paths, and reject empty values for them (#19286)
+- `image()` metadata for image indexes now exposes `platforms` (`reference`, `digest`, `mediaType`, `size`, `platform.os/architecture/variant`), read from the index without loading its entries. A multi-entry index has no top-level `config` or `manifest`; an index with one image entry may expose both these fields and `platforms`. Load each entry through its reference when its config is needed, e.g. `image.GetMetadata(image.GetMetadata(ref).platforms.filter(p, p.platform.architecture == "arm64")[0].reference).config.os`; each entry loaded is a registry round trip. For an index with more than 128 total entries or 32 platform entries, the index still loads, but `platforms` is omitted and `platformsOmitted` gives the reason. Policies requiring all platform entries must explicitly reject `has(image.platformsOmitted)`, for example with `!has(variables.image.platformsOmitted) && (has(variables.image.platforms) ? variables.image.platforms.all(p, image.GetMetadata(p.reference).config.os == "linux") : variables.image.config.os == "linux")`. A guard such as `!has(variables.image.platforms) || ...` instead passes when the list is omitted. Direct access to a missing field causes an evaluation error; the effect on admission depends on the policy's failure behavior.
 
 ### Note
 

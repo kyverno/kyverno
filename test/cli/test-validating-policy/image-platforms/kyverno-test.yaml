@@ -1,0 +1,83 @@
+apiVersion: cli.kyverno.io/v1alpha1
+context: context.yaml
+kind: Test
+metadata:
+  name: image-platforms
+policies:
+- policy.yaml
+resources:
+- resource.yaml
+results:
+- isValidatingPolicy: true
+  kind: Pod
+  policy: check-image-platforms
+  resources:
+  - multi-platform
+  - single-platform
+  result: pass
+- isValidatingPolicy: true
+  kind: Pod
+  policy: check-image-platforms
+  resources:
+  - large-index
+  result: fail
+- isValidatingPolicy: true
+  kind: Pod
+  policy: check-image-config
+  resources:
+  - multi-platform
+  # config is not populated for a multi-platform image: the expression is an evaluation error
+  result: error
+- isValidatingPolicy: true
+  kind: Pod
+  policy: check-image-config
+  resources:
+  - single-platform
+  result: pass
+- isValidatingPolicy: true
+  kind: Pod
+  policy: check-image-platforms-only
+  resources:
+  - multi-platform
+  result: pass
+- isValidatingPolicy: true
+  kind: Pod
+  policy: check-image-platforms-only
+  resources:
+  - single-platform
+  - large-index
+  # platforms is not populated for these images: the expression is an evaluation error
+  result: error
+- isValidatingPolicy: true
+  kind: Pod
+  policy: check-image-platforms-listed
+  resources:
+  - multi-platform
+  - single-platform
+  result: pass
+- isValidatingPolicy: true
+  kind: Pod
+  policy: check-image-platforms-listed
+  resources:
+  - large-index
+  result: fail
+- isValidatingPolicy: true
+  kind: Pod
+  policy: check-image-not-root
+  resources:
+  - multi-platform
+  # the arm64 entry runs as 0:0, which the first entry alone would not show
+  result: fail
+- isValidatingPolicy: true
+  kind: Pod
+  policy: check-image-not-root
+  resources:
+  - single-platform
+  result: pass
+- isValidatingPolicy: true
+  kind: Pod
+  policy: check-image-not-root
+  resources:
+  - large-index
+  # neither platforms nor config: the expression is an evaluation error
+  result: error

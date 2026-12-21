@@ -100,7 +100,7 @@ func getPolicyExceptionEnvSet() (*environment.EnvSet, error) {
 
 		// Register the resource library so PolicyException match conditions
 		// can validate expressions using resource.Get().
-		envOptions = append(envOptions, resource.Lib(nil, "", resource.Latest()))
+		envOptions = append(envOptions, resource.Lib(nil, "", resource.Latest(), false))
 
 		// BaseEnvSet, not base.Extend: registers CostLib last (see env.go).
 		policyExceptionEnvSet, errPolicyExceptionEnvSet = BaseEnvSet(environment.DefaultCompatibilityVersion(), environment.VersionedOptions{
