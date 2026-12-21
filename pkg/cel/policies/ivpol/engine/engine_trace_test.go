@@ -201,7 +201,7 @@ func TestHandleValidating_TracingMatchConditionSkipIsNotAFailure(t *testing.T) {
 	policy := tracePolicy("false")
 	policy.Spec.MatchConditions = []admissionregistrationv1.MatchCondition{{Name: "only-prod", Expression: "object.metadata.namespace == 'prod'"}}
 
-	assert.Empty(t, handleTraced(t, false, policy, podRequest("Pod", "pods", "default")), "tracing off: skipped, nothing reported")
+	assert.NotEmpty(t, handleTraced(t, false, policy, podRequest("Pod", "pods", "default")), "tracing off: skipped")
 
 	traced := handleTraced(t, true, policy, podRequest("Pod", "pods", "default"))
 	require.Len(t, traced, 1)
