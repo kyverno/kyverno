@@ -35,10 +35,13 @@ import (
 type IvFuncs struct {
 	types.Adapter
 
-	logger          logr.Logger
-	imgCtx          imagedataloader.ImageContext
-	policy          v1beta1.ImageValidatingPolicyLike
-	creds           *v1beta1.Credentials
+	logger logr.Logger
+	imgCtx imagedataloader.ImageContext
+	policy v1beta1.ImageValidatingPolicyLike
+	creds  *v1beta1.Credentials
+	// pullSecretScope names the resource's image pull secrets, which also feed
+	// keychains, for the negative cache scope.
+	pullSecretScope string
 	imgRules        []compiler.MatchImageReference
 	attestationList map[string]v1beta1.Attestation
 	cosignVerifier  cosignImageVerifier
@@ -117,6 +120,7 @@ func NewRuntimeForPolicy(ctx context.Context, f *IvFuncs, imgCtx imagedataloader
 		}
 	}
 	newFuncs.keychains = keychains
+	newFuncs.pullSecretScope = pullSecretScope(namespace, pullSecrets)
 
 	return Runtime{functions: &newFuncs}
 }
@@ -748,7 +752,7 @@ func (f *IvFuncs) cachedFailure(cacheKey, image string, attestors []v1beta1.Atte
 	if f.ivCache == nil || len(attestors) == 0 {
 		return false, 0
 	}
-	scope, ok := negativeCacheScope(f.creds, f.policy)
+	scope, ok := negativeCacheScope(f.creds, f.policy, f.pullSecretScope)
 	if !ok {
 		return false, 0
 	}
@@ -777,7 +781,7 @@ func (f *IvFuncs) cacheFailure(image string, attestors []v1beta1.Attestor, attes
 	if f.ivCache == nil || len(attestors) == 0 || hasTransientDiag(failures) {
 		return
 	}
-	scope, ok := negativeCacheScope(f.creds, f.policy)
+	scope, ok := negativeCacheScope(f.creds, f.policy, f.pullSecretScope)
 	if !ok {
 		return
 	}
