@@ -41,6 +41,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	apimachineryutilvalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	kubescheme "k8s.io/client-go/kubernetes/scheme"
 	admissionregistrationv1listers "k8s.io/client-go/listers/admissionregistration/v1"
@@ -6630,6 +6631,17 @@ func TestReconcile_OversizedCollisionAnnotationBoundedAndQuiescent(t *testing.T)
 		return total
 	}
 
+	assertHashedPolicyLabel := func(t *testing.T, val string) {
+		t.Helper()
+		const prefix = "kyv-sha256-"
+		if !strings.HasPrefix(val, prefix) || len(val) != len(prefix)+32 {
+			t.Fatalf("expected 43-char kyv-sha256-<32-hex> label digest, got %q (len=%d)", val, len(val))
+		}
+		if errs := apimachineryutilvalidation.IsValidLabelValue(val); len(errs) != 0 {
+			t.Fatalf("expected valid Kubernetes label value for %q, got: %v", val, errs)
+		}
+	}
+
 	t.Run("oversized_1500_max_length_colliding_pairs_bounded_within_256KiB_and_quiescent", func(t *testing.T) {
 		vpols, nvpols, generics := buildCollidingPairs(pairCount, "100", "200")
 		rawFull, err := json.Marshal(ambiguousPolicyIdentities(generics...))
@@ -6720,16 +6732,18 @@ func TestReconcile_OversizedCollisionAnnotationBoundedAndQuiescent(t *testing.T)
 				tailIdx := pairCount - 1
 				tailName := make63CharPolicyName(tailIdx)
 				tailClusterID := reportutils.LabelPrefixValidatingPolicy + tailName
+				tailNamespacedID := reportutils.LabelPrefixValidatingPolicy + maxNS + "/" + tailName
 				if _, recorded := parsed1[tailClusterID]; recorded {
 					t.Fatalf("expected %s to fall in the unrecorded overflow tail", tailClusterID)
 				}
-				sharedTailLabel := reportutils.LabelPrefixValidatingPolicy + tailName
-				if stored1.Labels[sharedTailLabel] != "200" {
-					t.Fatalf("expected shared tail label to hold namespaced RV 200, got %q", stored1.Labels[sharedTailLabel])
+				if _, nsRecorded := parsed1[tailNamespacedID]; !nsRecorded {
+					t.Fatalf("expected %s to sit in the recorded sorted prefix", tailNamespacedID)
 				}
+				sharedTailLabel := reportutils.LabelPrefixValidatingPolicy + tailName
+				assertHashedPolicyLabel(t, stored1.Labels[sharedTailLabel])
 
-				// Advance tail cluster policy RV from "100" to "200" so the shared label remains "200"
-				// (expectedLabels == actualLabels) and only the overflow digest changes.
+				// Advance tail cluster policy RV from "100" to "200" (matching the namespaced RV "200");
+				// both the shared label digest and the _overflow digest update.
 				updatedTailCluster := vpols[tailIdx].DeepCopy()
 				updatedTailCluster.ResourceVersion = "200"
 				if err := vpolIdx.Update(updatedTailCluster); err != nil {
@@ -6757,13 +6771,8 @@ func TestReconcile_OversizedCollisionAnnotationBoundedAndQuiescent(t *testing.T)
 					t.Fatalf("turn2 reconcile: %v", err)
 				}
 				scanned2 := scanner.snapshot()
-				if !slices.Contains(scanned2, tailClusterID) {
-					t.Fatalf("expected overflow tail policy %s to be rescanned", tailClusterID)
-				}
-				for _, id := range scanned2 {
-					if _, wasRecorded := parsed1[id]; wasRecorded {
-						t.Fatalf("recorded prefix policy %s must not be rescanned when unchanged", id)
-					}
+				if !slices.Equal(scanned2, []string{tailClusterID}) {
+					t.Fatalf("expected only the changed overflowed policy [%s] to be rescanned, got %d scans: %v", tailClusterID, len(scanned2), scanned2)
 				}
 
 				stored2, err := kyvernoClient.ReportsV1().EphemeralReports(maxNS).Get(context.Background(), cmUID, metav1.GetOptions{})
@@ -6771,6 +6780,10 @@ func TestReconcile_OversizedCollisionAnnotationBoundedAndQuiescent(t *testing.T)
 					t.Fatalf("get turn2 report: %v", err)
 				}
 				assertValidAnnotations(t, stored2.Annotations)
+				assertHashedPolicyLabel(t, stored2.Labels[sharedTailLabel])
+				if stored2.Labels[sharedTailLabel] == stored1.Labels[sharedTailLabel] {
+					t.Fatalf("expected shared tail label digest to change after cluster policy RV update, stayed %q", stored2.Labels[sharedTailLabel])
+				}
 				if len(stored2.Spec.Results) != pairCount*2 {
 					t.Fatalf("expected %d results without duplicates after overflow rescan, got %d", pairCount*2, len(stored2.Spec.Results))
 				}
@@ -6863,6 +6876,8 @@ func TestReconcile_OversizedCollisionAnnotationBoundedAndQuiescent(t *testing.T)
 				if _, recorded := parsed1[tailClusterID]; recorded {
 					t.Fatalf("expected %s to be unrecorded in overflow tail", tailClusterID)
 				}
+				sharedTailLabel := reportutils.LabelPrefixValidatingPolicy + tailName
+				assertHashedPolicyLabel(t, stored1.Labels[sharedTailLabel])
 
 				// Delete the overflowed namespaced peer (which left zero stored results) and advance the
 				// surviving cluster policy RV from "99" to "100" so the shared label stays "100".
@@ -6904,13 +6919,8 @@ func TestReconcile_OversizedCollisionAnnotationBoundedAndQuiescent(t *testing.T)
 					t.Fatalf("turn2 reconcile must not rescan unchanged VAP: %v", err)
 				}
 				scanned2 := scanner.snapshot()
-				if !slices.Contains(scanned2, tailClusterID) {
-					t.Fatalf("expected surviving overflow tail cluster policy %s to be rescanned rather than trusting shared label", tailClusterID)
-				}
-				for _, id := range scanned2 {
-					if _, wasRecorded := parsed1[id]; wasRecorded {
-						t.Fatalf("recorded prefix policy %s must not be rescanned", id)
-					}
+				if !slices.Equal(scanned2, []string{tailClusterID}) {
+					t.Fatalf("expected only surviving overflow tail cluster policy %s to be rescanned, got %d scans: %v", tailClusterID, len(scanned2), scanned2)
 				}
 
 				stored2, err := kyvernoClient.ReportsV1().EphemeralReports(maxNS).Get(context.Background(), cmUID, metav1.GetOptions{})
@@ -6918,6 +6928,9 @@ func TestReconcile_OversizedCollisionAnnotationBoundedAndQuiescent(t *testing.T)
 					t.Fatalf("get turn2 report: %v", err)
 				}
 				assertValidAnnotations(t, stored2.Annotations)
+				if stored2.Labels[sharedTailLabel] != "100" {
+					t.Fatalf("expected non-colliding survivor label to revert to plain RV 100, got %q", stored2.Labels[sharedTailLabel])
+				}
 				var tailDescs []string
 				for _, r := range stored2.Spec.Results {
 					if r.Policy == tailName {
@@ -6959,13 +6972,29 @@ func TestReconcile_OversizedCollisionAnnotationBoundedAndQuiescent(t *testing.T)
 		tenantPol := &policiesv1beta1.NamespacedValidatingPolicy{
 			ObjectMeta: metav1.ObjectMeta{Name: "shared-budget-pol", Namespace: maxNS, ResourceVersion: "20"},
 		}
+		unchangedClusterPol := &policiesv1beta1.ValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "unchanged-budget-pair", ResourceVersion: "30"},
+		}
+		unchangedTenantPol := &policiesv1beta1.NamespacedValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "unchanged-budget-pair", Namespace: maxNS, ResourceVersion: "40"},
+		}
+		soloPol := &policiesv1beta1.ValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "unchanged-budget-solo", ResourceVersion: "50"},
+		}
 		generics := []engineapi.GenericPolicy{
 			engineapi.NewValidatingPolicy(clusterPol),
+			engineapi.NewValidatingPolicy(unchangedClusterPol),
+			engineapi.NewValidatingPolicy(soloPol),
 			engineapi.NewNamespacedValidatingPolicy(tenantPol),
+			engineapi.NewNamespacedValidatingPolicy(unchangedTenantPol),
 		}
 		sharedLabel := reportutils.PolicyLabel(generics[0])
+		unchangedPairLabel := reportutils.PolicyLabel(generics[1])
+		soloLabel := reportutils.PolicyLabel(generics[2])
+		clusterID := reportutils.LabelPrefixValidatingPolicy + clusterPol.Name
+		tenantID := reportutils.LabelPrefixValidatingPolicy + maxNS + "/" + tenantPol.Name
 
-		t.Run("already_at_or_above_256KiB_without_policy_versions_stays_quiescent_and_does_not_inflate", func(t *testing.T) {
+		t.Run("already_at_or_above_256KiB_without_policy_versions_tracks_same_name_changes_via_label_digest_and_quiesces", func(t *testing.T) {
 			for _, lv := range bothListers {
 				t.Run(lv.name, func(t *testing.T) {
 					nowStr := time.Now().Format(time.RFC3339)
@@ -6980,6 +7009,8 @@ func TestReconcile_OversizedCollisionAnnotationBoundedAndQuiescent(t *testing.T)
 							Labels: map[string]string{
 								reportutils.LabelResourceHash: cmHash,
 								sharedLabel:                   "20",
+								unchangedPairLabel:            "40",
+								soloLabel:                     "50",
 							},
 							Annotations: map[string]string{
 								annotationLastScanTime: nowStr,
@@ -7000,56 +7031,197 @@ func TestReconcile_OversizedCollisionAnnotationBoundedAndQuiescent(t *testing.T)
 									Result:      openreports.StatusFail,
 									Description: "rv=20",
 								},
+								{
+									Source:      reportutils.SourceValidatingPolicy,
+									Policy:      unchangedClusterPol.Name,
+									Result:      openreports.StatusFail,
+									Description: "rv=30",
+								},
+								{
+									Source:      reportutils.SourceValidatingPolicy,
+									Policy:      maxNS + "/" + unchangedTenantPol.Name,
+									Result:      openreports.StatusFail,
+									Description: "rv=40",
+								},
+								{
+									Source:      reportutils.SourceValidatingPolicy,
+									Policy:      soloPol.Name,
+									Result:      openreports.StatusFail,
+									Description: "rv=50",
+								},
 							},
 						},
 					}
 					assertValidAnnotations(t, existingReport.Annotations)
 
-					ctrl, kyvernoClient, vpolIdx, _, scanner, _, updateCalls := newOversizedHarness(
+					ctrl, kyvernoClient, vpolIdx, nvpolIdx, scanner, _, updateCalls := newOversizedHarness(
 						t,
 						existingReport,
 						lv.useMeta,
-						[]*policiesv1beta1.ValidatingPolicy{clusterPol},
-						[]*policiesv1beta1.NamespacedValidatingPolicy{tenantPol},
+						[]*policiesv1beta1.ValidatingPolicy{clusterPol, unchangedClusterPol, soloPol},
+						[]*policiesv1beta1.NamespacedValidatingPolicy{tenantPol, unchangedTenantPol},
 					)
+					// Tenant policy produces zero new stored results on rescan so later deletion also exercises 0-result peer removal.
+					scanner.skipIdentities[tenantID] = true
 					key := maxNS + "/" + cmUID
 
+					// Turn 1: existing report carries plain RVs on shared labels without policy-versions; one partial
+					// reconcile upgrades colliding shared labels to kyv-sha256- digests without adding policy-versions.
 					_, want1, full1, err := ctrl.needsReconcile(maxNS, cmUID, cmHash, nil, nil, generics...)
 					if err != nil {
 						t.Fatalf("turn1 needsReconcile: %v", err)
 					}
-					if want1 || full1 {
-						t.Fatalf("expected quiescence (false,false) when user annotations leave 0 bytes for policy-versions, got (%v,%v)", want1, full1)
+					if !want1 || full1 {
+						t.Fatalf("expected one partial reconcile (true,false) to upgrade unhashed shared labels under exhausted budget, got (%v,%v)", want1, full1)
 					}
 					if err := ctrl.reconcile(context.Background(), logr.Discard(), key, maxNS, cmUID); err != nil {
 						t.Fatalf("turn1 reconcile: %v", err)
 					}
-					if *updateCalls != 0 || len(scanner.snapshot()) != 0 {
-						t.Fatalf("expected 0 updates and 0 scans, got update=%d scans=%v", *updateCalls, scanner.snapshot())
+					stored1, err := kyvernoClient.ReportsV1().EphemeralReports(maxNS).Get(context.Background(), cmUID, metav1.GetOptions{})
+					if err != nil {
+						t.Fatalf("get turn1 report: %v", err)
+					}
+					assertValidAnnotations(t, stored1.Annotations)
+					if _, present := stored1.Annotations[annotationPolicyVersions]; present {
+						t.Fatalf("expected %s omitted when user annotations exhaust 256 KiB", annotationPolicyVersions)
+					}
+					assertHashedPolicyLabel(t, stored1.Labels[sharedLabel])
+					assertHashedPolicyLabel(t, stored1.Labels[unchangedPairLabel])
+					if stored1.Labels[soloLabel] != "50" {
+						t.Fatalf("expected non-colliding label to keep plain RV 50, got %q", stored1.Labels[soloLabel])
 					}
 
-					// Even when a policy RV changes so reconcile runs, policy-versions stays omitted without exceeding 256 KiB.
+					// Turn 2: steady-state quiescence with 0 bytes left for policy-versions.
+					refreshOversizedLister(t, ctrl, stored1, lv.useMeta)
+					scanner.reset()
+					*updateCalls = 0
+					_, want2, full2, err := ctrl.needsReconcile(maxNS, cmUID, cmHash, nil, nil, generics...)
+					if err != nil {
+						t.Fatalf("turn2 needsReconcile: %v", err)
+					}
+					if want2 || full2 {
+						t.Fatalf("expected quiescence (false,false) once shared labels carry digests, got (%v,%v)", want2, full2)
+					}
+					if err := ctrl.reconcile(context.Background(), logr.Discard(), key, maxNS, cmUID); err != nil {
+						t.Fatalf("turn2 reconcile: %v", err)
+					}
+					if *updateCalls != 0 || len(scanner.snapshot()) != 0 {
+						t.Fatalf("expected 0 updates and 0 scans on quiescent turn2, got update=%d scans=%v", *updateCalls, scanner.snapshot())
+					}
+
+					// Turn 3: cluster policy RV advances from "10" to "20" (equal to tenantPol RV "20", where a plain
+					// last-write-wins shared label would not have changed); digest change triggers partial reconcile
+					// and rescans only shared-budget-pol while unchangedPair and solo have 0 scans.
 					nextCluster := clusterPol.DeepCopy()
-					nextCluster.ResourceVersion = "30"
+					nextCluster.ResourceVersion = "20"
 					if err := vpolIdx.Update(nextCluster); err != nil {
 						t.Fatal(err)
 					}
-					if err := ctrl.reconcile(context.Background(), logr.Discard(), key, maxNS, cmUID); err != nil {
-						t.Fatalf("reconcile after RV advance under exhausted budget: %v", err)
+					generics3 := []engineapi.GenericPolicy{
+						engineapi.NewValidatingPolicy(nextCluster),
+						engineapi.NewValidatingPolicy(unchangedClusterPol),
+						engineapi.NewValidatingPolicy(soloPol),
+						engineapi.NewNamespacedValidatingPolicy(tenantPol),
+						engineapi.NewNamespacedValidatingPolicy(unchangedTenantPol),
 					}
-					stored, err := kyvernoClient.ReportsV1().EphemeralReports(maxNS).Get(context.Background(), cmUID, metav1.GetOptions{})
+					_, want3, full3, err := ctrl.needsReconcile(maxNS, cmUID, cmHash, nil, nil, generics3...)
 					if err != nil {
-						t.Fatalf("get updated report: %v", err)
+						t.Fatalf("turn3 needsReconcile: %v", err)
 					}
-					assertValidAnnotations(t, stored.Annotations)
-					if _, present := stored.Annotations[annotationPolicyVersions]; present {
+					if !want3 || full3 {
+						t.Fatalf("expected cluster policy RV change under exhausted annotation budget to trigger partial reconcile (true,false), got (%v,%v)", want3, full3)
+					}
+					if err := ctrl.reconcile(context.Background(), logr.Discard(), key, maxNS, cmUID); err != nil {
+						t.Fatalf("turn3 reconcile: %v", err)
+					}
+					wantScanned3 := []string{tenantID, clusterID}
+					slices.Sort(wantScanned3)
+					if gotScanned3 := scanner.snapshot(); !slices.Equal(gotScanned3, wantScanned3) {
+						t.Fatalf("expected only changed colliding pair %v rescanned, got %v", wantScanned3, gotScanned3)
+					}
+					stored3, err := kyvernoClient.ReportsV1().EphemeralReports(maxNS).Get(context.Background(), cmUID, metav1.GetOptions{})
+					if err != nil {
+						t.Fatalf("get turn3 report: %v", err)
+					}
+					assertValidAnnotations(t, stored3.Annotations)
+					if _, present := stored3.Annotations[annotationPolicyVersions]; present {
 						t.Fatalf("expected %s omitted when user annotations exhaust 256 KiB", annotationPolicyVersions)
+					}
+					assertHashedPolicyLabel(t, stored3.Labels[sharedLabel])
+					if stored3.Labels[sharedLabel] == stored1.Labels[sharedLabel] {
+						t.Fatalf("expected shared label digest to change on cluster RV advance, stayed %q", stored3.Labels[sharedLabel])
+					}
+					var clusterDescs []string
+					for _, r := range stored3.Spec.Results {
+						if r.Policy == clusterPol.Name {
+							clusterDescs = append(clusterDescs, r.Description)
+						}
+					}
+					if !slices.Equal(clusterDescs, []string{"rv=20"}) {
+						t.Fatalf("expected cluster result updated to rv=20 without duplicates, got %v", clusterDescs)
+					}
+
+					// Turn 4: quiescence after cluster RV change under exhausted budget.
+					refreshOversizedLister(t, ctrl, stored3, lv.useMeta)
+					scanner.reset()
+					*updateCalls = 0
+					_, want4, full4, err := ctrl.needsReconcile(maxNS, cmUID, cmHash, nil, nil, generics3...)
+					if err != nil {
+						t.Fatalf("turn4 needsReconcile: %v", err)
+					}
+					if want4 || full4 {
+						t.Fatalf("expected turn4 quiescence (false,false), got (%v,%v)", want4, full4)
+					}
+
+					// Turn 5: delete 0-result namespaced peer under exhausted budget; shared label reverts to plain RV "20"
+					// and surviving cluster policy is rescanned once without touching unchangedPair or solo.
+					if err := nvpolIdx.Delete(tenantPol); err != nil {
+						t.Fatal(err)
+					}
+					generics5 := []engineapi.GenericPolicy{
+						engineapi.NewValidatingPolicy(nextCluster),
+						engineapi.NewValidatingPolicy(unchangedClusterPol),
+						engineapi.NewValidatingPolicy(soloPol),
+						engineapi.NewNamespacedValidatingPolicy(unchangedTenantPol),
+					}
+					_, want5, full5, err := ctrl.needsReconcile(maxNS, cmUID, cmHash, nil, nil, generics5...)
+					if err != nil {
+						t.Fatalf("turn5 needsReconcile: %v", err)
+					}
+					if !want5 || full5 {
+						t.Fatalf("expected peer deletion under exhausted budget to trigger partial reconcile (true,false), got (%v,%v)", want5, full5)
+					}
+					if err := ctrl.reconcile(context.Background(), logr.Discard(), key, maxNS, cmUID); err != nil {
+						t.Fatalf("turn5 reconcile: %v", err)
+					}
+					if gotScanned5 := scanner.snapshot(); !slices.Equal(gotScanned5, []string{clusterID}) {
+						t.Fatalf("expected only surviving cluster policy %s rescanned on peer deletion, got %v", clusterID, gotScanned5)
+					}
+					stored5, err := kyvernoClient.ReportsV1().EphemeralReports(maxNS).Get(context.Background(), cmUID, metav1.GetOptions{})
+					if err != nil {
+						t.Fatalf("get turn5 report: %v", err)
+					}
+					assertValidAnnotations(t, stored5.Annotations)
+					if stored5.Labels[sharedLabel] != "20" {
+						t.Fatalf("expected non-colliding survivor label to revert to plain RV 20, got %q", stored5.Labels[sharedLabel])
+					}
+					refreshOversizedLister(t, ctrl, stored5, lv.useMeta)
+					_, want6, full6, err := ctrl.needsReconcile(maxNS, cmUID, cmHash, nil, nil, generics5...)
+					if err != nil {
+						t.Fatalf("turn6 needsReconcile: %v", err)
+					}
+					if want6 || full6 {
+						t.Fatalf("expected turn6 quiescence (false,false), got (%v,%v)", want6, full6)
 					}
 				})
 			}
 		})
 
 		t.Run("insufficient_budget_for_overflow_digest_strips_stale_policy_versions_once_then_quiesces", func(t *testing.T) {
+			genericsPair := []engineapi.GenericPolicy{
+				engineapi.NewValidatingPolicy(clusterPol),
+				engineapi.NewNamespacedValidatingPolicy(tenantPol),
+			}
 			for _, lv := range bothListers {
 				t.Run(lv.name, func(t *testing.T) {
 					nowStr := time.Now().Format(time.RFC3339)
@@ -7091,7 +7263,7 @@ func TestReconcile_OversizedCollisionAnnotationBoundedAndQuiescent(t *testing.T)
 					)
 					key := maxNS + "/" + cmUID
 
-					_, want1, full1, err := ctrl.needsReconcile(maxNS, cmUID, cmHash, nil, nil, generics...)
+					_, want1, full1, err := ctrl.needsReconcile(maxNS, cmUID, cmHash, nil, nil, genericsPair...)
 					if err != nil {
 						t.Fatalf("turn1 needsReconcile: %v", err)
 					}
@@ -7109,11 +7281,12 @@ func TestReconcile_OversizedCollisionAnnotationBoundedAndQuiescent(t *testing.T)
 					if _, present := stored1.Annotations[annotationPolicyVersions]; present {
 						t.Fatalf("expected %s stripped when colliding state cannot fit 40B value budget", annotationPolicyVersions)
 					}
+					assertHashedPolicyLabel(t, stored1.Labels[sharedLabel])
 
 					refreshOversizedLister(t, ctrl, stored1, lv.useMeta)
 					scanner.reset()
 					*updateCalls = 0
-					_, want2, full2, err := ctrl.needsReconcile(maxNS, cmUID, cmHash, nil, nil, generics...)
+					_, want2, full2, err := ctrl.needsReconcile(maxNS, cmUID, cmHash, nil, nil, genericsPair...)
 					if err != nil {
 						t.Fatalf("turn2 needsReconcile: %v", err)
 					}
@@ -7136,14 +7309,12 @@ func TestReconcile_OversizedCollisionAnnotationBoundedAndQuiescent(t *testing.T)
 			engineapi.NewValidatingPolicy(clusterPol),
 			engineapi.NewNamespacedValidatingPolicy(tenantPol),
 		}
-		fullJSON, err := json.Marshal(ambiguousPolicyIdentities(generics...))
-		if err != nil {
-			t.Fatal(err)
-		}
+		const sentinelValueBytes = 80 // len(`{"_overflow":"<64-hex>"}`)
 		const userKey = "user.example.io/tight-budget"
-		// Leave room for policy-versions ONLY if last-scan-time were forgotten; once last-scan-time is stamped,
-		// the full map no longer fits and must fall back cleanly within 256 KiB.
-		payloadLen := apimachineryvalidation.TotalAnnotationSizeLimitB - len(userKey) - len(annotationPolicyVersions) - len(fullJSON)
+		// Leave 80 bytes for policy-versions ONLY if last-scan-time were forgotten; once last-scan-time is stamped,
+		// not even the 80-byte _overflow sentinel fits, so policy-versions must be omitted while the shared label
+		// receives a kyv-sha256- digest and the next tick stays quiescent.
+		payloadLen := apimachineryvalidation.TotalAnnotationSizeLimitB - len(userKey) - len(annotationPolicyVersions) - sentinelValueBytes
 		existingWithoutScanTime := &reportsv1.EphemeralReport{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:            cmUID,
@@ -7156,14 +7327,15 @@ func TestReconcile_OversizedCollisionAnnotationBoundedAndQuiescent(t *testing.T)
 			},
 		}
 
-		ctrl, kyvernoClient, _, _, _, _, _ := newOversizedHarness(
+		ctrl, kyvernoClient, _, _, scanner, _, updateCalls := newOversizedHarness(
 			t,
 			existingWithoutScanTime,
 			false,
 			[]*policiesv1beta1.ValidatingPolicy{clusterPol},
 			[]*policiesv1beta1.NamespacedValidatingPolicy{tenantPol},
 		)
-		if err := ctrl.reconcile(context.Background(), logr.Discard(), maxNS+"/"+cmUID, maxNS, cmUID); err != nil {
+		key := maxNS + "/" + cmUID
+		if err := ctrl.reconcile(context.Background(), logr.Discard(), key, maxNS, cmUID); err != nil {
 			t.Fatalf("full reconcile without last-scan-time: %v", err)
 		}
 		stored, err := kyvernoClient.ReportsV1().EphemeralReports(maxNS).Get(context.Background(), cmUID, metav1.GetOptions{})
@@ -7173,6 +7345,28 @@ func TestReconcile_OversizedCollisionAnnotationBoundedAndQuiescent(t *testing.T)
 		assertValidAnnotations(t, stored.Annotations)
 		if stored.Annotations[annotationLastScanTime] == "" {
 			t.Fatalf("expected %s to be stamped", annotationLastScanTime)
+		}
+		if _, present := stored.Annotations[annotationPolicyVersions]; present {
+			t.Fatalf("expected %s omitted once stamped last-scan-time consumes remaining budget", annotationPolicyVersions)
+		}
+		assertHashedPolicyLabel(t, stored.Labels[reportutils.PolicyLabel(generics[0])])
+
+		// Immediately check steady-state quiescence so there is zero oscillation at the exact 256 KiB boundary.
+		refreshOversizedLister(t, ctrl, stored, false)
+		scanner.reset()
+		*updateCalls = 0
+		_, want2, full2, err := ctrl.needsReconcile(maxNS, cmUID, cmHash, nil, nil, generics...)
+		if err != nil {
+			t.Fatalf("turn2 needsReconcile at exact 256 KiB boundary: %v", err)
+		}
+		if want2 || full2 {
+			t.Fatalf("expected immediate quiescence (false,false) at exact 256 KiB boundary, got (%v,%v)", want2, full2)
+		}
+		if err := ctrl.reconcile(context.Background(), logr.Discard(), key, maxNS, cmUID); err != nil {
+			t.Fatalf("turn2 reconcile: %v", err)
+		}
+		if *updateCalls != 0 || len(scanner.snapshot()) != 0 {
+			t.Fatalf("expected 0 writes and 0 scans on turn2, got updates=%d scans=%v", *updateCalls, scanner.snapshot())
 		}
 	})
 
@@ -7237,6 +7431,9 @@ func TestReconcile_OversizedCollisionAnnotationBoundedAndQuiescent(t *testing.T)
 			if got := storedT.Annotations[annotationPolicyVersions]; got != rawA {
 				t.Fatalf("trial %d produced different policy-versions JSON", trial)
 			}
+			if !maps.Equal(storedT.Labels, storedA.Labels) {
+				t.Fatalf("trial %d produced different policy labels across map seeds", trial)
+			}
 		}
 
 		corruptOverflow := storedA.DeepCopy()
@@ -7267,7 +7464,7 @@ func TestReconcile_OversizedCollisionAnnotationBoundedAndQuiescent(t *testing.T)
 				earlyNamespacedID := reportutils.LabelPrefixValidatingPolicy + maxNS + "/" + earlyName
 
 				nvpolsTurn1 := append(slices.Clone(nvpols), earlyNamespaced)
-				ctrl, kyvernoClient, vpolIdx, nvpolIdx, scanner, _, _ := newOversizedHarness(t, nil, lv.useMeta, vpols, nvpolsTurn1)
+				ctrl, kyvernoClient, vpolIdx, _, scanner, _, _ := newOversizedHarness(t, nil, lv.useMeta, vpols, nvpolsTurn1)
 				// Early namespaced policy emits zero stored results while writing RV "200" to the shared label.
 				scanner.skipIdentities[earlyNamespacedID] = true
 
@@ -7298,33 +7495,21 @@ func TestReconcile_OversizedCollisionAnnotationBoundedAndQuiescent(t *testing.T)
 					t.Fatalf("expected %s not to be recorded on turn1", earlyClusterID)
 				}
 
-				// Replace earlyNamespaced (0 stored results) with earlyCluster at the same RV "200" so the
-				// shared label stays "200" while earlyClusterID < maxRecorded, and advance one overflowed tail RV.
-				if err := nvpolIdx.Delete(earlyNamespaced); err != nil {
-					t.Fatal(err)
-				}
+				// Add colliding earlyCluster alongside earlyNamespaced at the same RV "200" so the shared
+				// label remains "200" while earlyClusterID < maxRecorded pushes one prefix pair into _overflow.
 				earlyCluster := &policiesv1beta1.ValidatingPolicy{
 					ObjectMeta: metav1.ObjectMeta{Name: earlyName, ResourceVersion: "200"},
 				}
 				if err := vpolIdx.Add(earlyCluster); err != nil {
 					t.Fatal(err)
 				}
-				tailIdx := pairCount - 1
-				updatedTailCluster := vpols[tailIdx].DeepCopy()
-				updatedTailCluster.ResourceVersion = "200"
-				if err := vpolIdx.Update(updatedTailCluster); err != nil {
-					t.Fatal(err)
-				}
 
-				generics2 := make([]engineapi.GenericPolicy, 0, pairCount*2+1)
+				generics2 := make([]engineapi.GenericPolicy, 0, pairCount*2+2)
 				generics2 = append(generics2, engineapi.NewValidatingPolicy(earlyCluster))
 				for i := range pairCount {
-					vp := vpols[i]
-					if i == tailIdx {
-						vp = updatedTailCluster
-					}
-					generics2 = append(generics2, engineapi.NewValidatingPolicy(vp), engineapi.NewNamespacedValidatingPolicy(nvpols[i]))
+					generics2 = append(generics2, engineapi.NewValidatingPolicy(vpols[i]), engineapi.NewNamespacedValidatingPolicy(nvpols[i]))
 				}
+				generics2 = append(generics2, engineapi.NewNamespacedValidatingPolicy(earlyNamespaced))
 
 				refreshOversizedLister(t, ctrl, stored1, lv.useMeta)
 				scanner.reset()
@@ -7340,13 +7525,10 @@ func TestReconcile_OversizedCollisionAnnotationBoundedAndQuiescent(t *testing.T)
 					t.Fatalf("turn2 reconcile: %v", err)
 				}
 				scanned2 := scanner.snapshot()
-				if !slices.Contains(scanned2, earlyClusterID) {
-					t.Fatalf("expected new unrecorded policy %s (< maxRecorded %s) to be scanned instead of trusting shared label", earlyClusterID, maxRecorded)
-				}
-				for _, id := range scanned2 {
-					if _, wasRecorded := parsed1[id]; wasRecorded {
-						t.Fatalf("recorded prefix policy %s must not be rescanned when unchanged", id)
-					}
+				wantScanned2 := []string{earlyNamespacedID, earlyClusterID}
+				slices.Sort(wantScanned2)
+				if !slices.Equal(scanned2, wantScanned2) {
+					t.Fatalf("expected only newly colliding early pair %v (< maxRecorded %s) scanned, got %d scans: %v", wantScanned2, maxRecorded, len(scanned2), scanned2)
 				}
 
 				stored2, err := kyvernoClient.ReportsV1().EphemeralReports(maxNS).Get(context.Background(), cmUID, metav1.GetOptions{})
@@ -7371,6 +7553,44 @@ func TestReconcile_OversizedCollisionAnnotationBoundedAndQuiescent(t *testing.T)
 				}
 				if want3 || full3 {
 					t.Fatalf("expected turn3 quiescence (false,false), got (%v,%v)", want3, full3)
+				}
+
+				// Delete earlyCluster so the displaced boundary pair shifts back up from _overflow into the
+				// recorded prefix with 0 rescans (its stored kyv-sha256- label digest still matches).
+				if err := vpolIdx.Delete(earlyCluster); err != nil {
+					t.Fatal(err)
+				}
+				generics4 := make([]engineapi.GenericPolicy, 0, pairCount*2+1)
+				for i := range pairCount {
+					generics4 = append(generics4, engineapi.NewValidatingPolicy(vpols[i]), engineapi.NewNamespacedValidatingPolicy(nvpols[i]))
+				}
+				generics4 = append(generics4, engineapi.NewNamespacedValidatingPolicy(earlyNamespaced))
+				scanner.reset()
+				_, want4, full4, err := ctrl.needsReconcile(maxNS, cmUID, cmHash, nil, nil, generics4...)
+				if err != nil {
+					t.Fatalf("turn4 needsReconcile: %v", err)
+				}
+				if !want4 || full4 {
+					t.Fatalf("expected earlyCluster deletion to trigger partial reconcile (true,false), got (%v,%v)", want4, full4)
+				}
+				if err := ctrl.reconcile(context.Background(), logr.Discard(), key, maxNS, cmUID); err != nil {
+					t.Fatalf("turn4 reconcile: %v", err)
+				}
+				if gotScanned4 := scanner.snapshot(); len(gotScanned4) != 0 {
+					t.Fatalf("expected 0 rescans when displaced pair shifts back from _overflow into prefix, got %v", gotScanned4)
+				}
+				stored4, err := kyvernoClient.ReportsV1().EphemeralReports(maxNS).Get(context.Background(), cmUID, metav1.GetOptions{})
+				if err != nil {
+					t.Fatalf("get turn4 report: %v", err)
+				}
+				assertValidAnnotations(t, stored4.Annotations)
+				refreshOversizedLister(t, ctrl, stored4, lv.useMeta)
+				_, want5, full5, err := ctrl.needsReconcile(maxNS, cmUID, cmHash, nil, nil, generics4...)
+				if err != nil {
+					t.Fatalf("turn5 needsReconcile: %v", err)
+				}
+				if want5 || full5 {
+					t.Fatalf("expected turn5 quiescence (false,false), got (%v,%v)", want5, full5)
 				}
 			})
 		}
@@ -7493,6 +7713,152 @@ func TestReconcile_OversizedCollisionAnnotationBoundedAndQuiescent(t *testing.T)
 				}
 				if want4 || full4 {
 					t.Fatalf("expected turn4 quiescence (false,false), got (%v,%v)", want4, full4)
+				}
+			})
+		}
+	})
+
+	t.Run("overflow_active_partial_reconcile_does_not_rescan_unchanged_non_colliding_cel_or_unchanged_overflowed_pairs", func(t *testing.T) {
+		for _, lv := range bothListers {
+			t.Run(lv.name, func(t *testing.T) {
+				vpols, nvpols, _ := buildCollidingPairs(pairCount, "100", "200")
+				stayPol := &policiesv1beta1.ValidatingPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: "zzz-unique-cel-stay", ResourceVersion: "1"},
+				}
+				bumpPol := &policiesv1beta1.ValidatingPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: "zzz-unique-cel-bump", ResourceVersion: "1"},
+				}
+				stayID := reportutils.LabelPrefixValidatingPolicy + stayPol.Name
+				bumpID := reportutils.LabelPrefixValidatingPolicy + bumpPol.Name
+
+				vpolsAll := append(slices.Clone(vpols), stayPol, bumpPol)
+				buildGenerics := func(curVPols []*policiesv1beta1.ValidatingPolicy) []engineapi.GenericPolicy {
+					out := make([]engineapi.GenericPolicy, 0, len(curVPols)+len(nvpols))
+					for _, vp := range curVPols {
+						out = append(out, engineapi.NewValidatingPolicy(vp))
+					}
+					for _, nvp := range nvpols {
+						out = append(out, engineapi.NewNamespacedValidatingPolicy(nvp))
+					}
+					return out
+				}
+				generics1 := buildGenerics(vpolsAll)
+
+				ctrl, kyvernoClient, vpolIdx, _, scanner, _, updateCalls := newOversizedHarness(t, nil, lv.useMeta, vpolsAll, nvpols)
+				key := maxNS + "/" + cmUID
+				if err := ctrl.reconcile(context.Background(), logr.Discard(), key, maxNS, cmUID); err != nil {
+					t.Fatalf("turn1 reconcile: %v", err)
+				}
+				stored1, err := kyvernoClient.ReportsV1().EphemeralReports(maxNS).Get(context.Background(), cmUID, metav1.GetOptions{})
+				if err != nil {
+					t.Fatalf("get turn1 report: %v", err)
+				}
+				assertValidAnnotations(t, stored1.Annotations)
+
+				// Turn 2: steady-state quiescence.
+				refreshOversizedLister(t, ctrl, stored1, lv.useMeta)
+				scanner.reset()
+				*updateCalls = 0
+				_, want2, full2, err := ctrl.needsReconcile(maxNS, cmUID, cmHash, nil, nil, generics1...)
+				if err != nil {
+					t.Fatalf("turn2 needsReconcile: %v", err)
+				}
+				if want2 || full2 {
+					t.Fatalf("expected turn2 quiescence (false,false), got (%v,%v)", want2, full2)
+				}
+
+				// Turn 3: advance only non-colliding bumpPol "1" -> "2" while _overflow is unchanged;
+				// unchanged non-colliding stayPol and all 1,500 colliding pairs must have 0 rescans.
+				bumpPol2 := bumpPol.DeepCopy()
+				bumpPol2.ResourceVersion = "2"
+				if err := vpolIdx.Update(bumpPol2); err != nil {
+					t.Fatal(err)
+				}
+				vpols3 := slices.Clone(vpolsAll)
+				vpols3[len(vpols3)-1] = bumpPol2
+				generics3 := buildGenerics(vpols3)
+
+				scanner.reset()
+				scanner.failIdentities[stayID] = errInjectedScan
+				_, want3, full3, err := ctrl.needsReconcile(maxNS, cmUID, cmHash, nil, nil, generics3...)
+				if err != nil {
+					t.Fatalf("turn3 needsReconcile: %v", err)
+				}
+				if !want3 || full3 {
+					t.Fatalf("expected non-colliding RV advance to trigger partial reconcile (true,false), got (%v,%v)", want3, full3)
+				}
+				if err := ctrl.reconcile(context.Background(), logr.Discard(), key, maxNS, cmUID); err != nil {
+					t.Fatalf("turn3 reconcile must not rescan unchanged non-colliding CEL policy: %v", err)
+				}
+				if gotScanned3 := scanner.snapshot(); !slices.Equal(gotScanned3, []string{bumpID}) {
+					t.Fatalf("expected exclusively [%s] scanned when overflow state is unchanged, got %d scans: %v", bumpID, len(gotScanned3), gotScanned3)
+				}
+				stored3, err := kyvernoClient.ReportsV1().EphemeralReports(maxNS).Get(context.Background(), cmUID, metav1.GetOptions{})
+				if err != nil {
+					t.Fatalf("get turn3 report: %v", err)
+				}
+				assertValidAnnotations(t, stored3.Annotations)
+
+				// Turn 4: quiescence after non-colliding update.
+				refreshOversizedLister(t, ctrl, stored3, lv.useMeta)
+				scanner.reset()
+				_, want4, full4, err := ctrl.needsReconcile(maxNS, cmUID, cmHash, nil, nil, generics3...)
+				if err != nil {
+					t.Fatalf("turn4 needsReconcile: %v", err)
+				}
+				if want4 || full4 {
+					t.Fatalf("expected turn4 quiescence (false,false), got (%v,%v)", want4, full4)
+				}
+
+				// Turn 5: simultaneously advance bumpPol "2" -> "3" AND one overflowed colliding policy pol-1499
+				// "100" -> "200" (so _overflow changes too); unchanged non-colliding stayPol and the other 1,499
+				// colliding pairs still have 0 rescans.
+				bumpPol5 := bumpPol2.DeepCopy()
+				bumpPol5.ResourceVersion = "3"
+				if err := vpolIdx.Update(bumpPol5); err != nil {
+					t.Fatal(err)
+				}
+				tailIdx := pairCount - 1
+				tailName := make63CharPolicyName(tailIdx)
+				tailCluster5 := vpols[tailIdx].DeepCopy()
+				tailCluster5.ResourceVersion = "200"
+				if err := vpolIdx.Update(tailCluster5); err != nil {
+					t.Fatal(err)
+				}
+				vpols5 := slices.Clone(vpols3)
+				vpols5[tailIdx] = tailCluster5
+				vpols5[len(vpols5)-1] = bumpPol5
+				generics5 := buildGenerics(vpols5)
+
+				scanner.reset()
+				_, want5, full5, err := ctrl.needsReconcile(maxNS, cmUID, cmHash, nil, nil, generics5...)
+				if err != nil {
+					t.Fatalf("turn5 needsReconcile: %v", err)
+				}
+				if !want5 || full5 {
+					t.Fatalf("expected combined non-colliding and overflowed update to trigger partial reconcile (true,false), got (%v,%v)", want5, full5)
+				}
+				if err := ctrl.reconcile(context.Background(), logr.Discard(), key, maxNS, cmUID); err != nil {
+					t.Fatalf("turn5 reconcile must still skip unchanged non-colliding CEL policy: %v", err)
+				}
+				tailClusterID := reportutils.LabelPrefixValidatingPolicy + tailName
+				wantScanned5 := []string{bumpID, tailClusterID}
+				slices.Sort(wantScanned5)
+				if gotScanned5 := scanner.snapshot(); !slices.Equal(gotScanned5, wantScanned5) {
+					t.Fatalf("expected only %v scanned on combined update, got %d scans: %v", wantScanned5, len(gotScanned5), gotScanned5)
+				}
+				stored5, err := kyvernoClient.ReportsV1().EphemeralReports(maxNS).Get(context.Background(), cmUID, metav1.GetOptions{})
+				if err != nil {
+					t.Fatalf("get turn5 report: %v", err)
+				}
+				assertValidAnnotations(t, stored5.Annotations)
+				refreshOversizedLister(t, ctrl, stored5, lv.useMeta)
+				_, want6, full6, err := ctrl.needsReconcile(maxNS, cmUID, cmHash, nil, nil, generics5...)
+				if err != nil {
+					t.Fatalf("turn6 needsReconcile: %v", err)
+				}
+				if want6 || full6 {
+					t.Fatalf("expected turn6 quiescence (false,false), got (%v,%v)", want6, full6)
 				}
 			})
 		}

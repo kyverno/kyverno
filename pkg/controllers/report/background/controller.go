@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -57,13 +58,15 @@ import (
 
 const (
 	// Workers is the number of workers for this controller
-	Workers                   = 2
-	ControllerName            = "background-scan-controller"
-	maxRetries                = 10
-	annotationLastScanTime    = "audit.kyverno.io/last-scan-time"
-	annotationPolicyVersions  = "audit.kyverno.io/policy-versions"
-	policyVersionsOverflowKey = "_overflow"
-	enqueueDelay              = 30 * time.Second
+	Workers                         = 2
+	ControllerName                  = "background-scan-controller"
+	maxRetries                      = 10
+	annotationLastScanTime          = "audit.kyverno.io/last-scan-time"
+	annotationPolicyVersions        = "audit.kyverno.io/policy-versions"
+	policyVersionsOverflowKey       = "_overflow"
+	sharedPolicyLabelHashPrefix     = "kyv-sha256-"
+	sharedPolicyLabelDigestHexBytes = 16
+	enqueueDelay                    = 30 * time.Second
 )
 
 type controller struct {
@@ -562,13 +565,13 @@ func (c *controller) needsReconcile(
 		}
 	}
 	// if a policy or an exception changed, we need a partial reconcile
-	expectedIdentities, expectedLabels := buildExpectedPolicyState(vapBindings, mapBindings, policies...)
 	ambiguousIdentities := ambiguousPolicyIdentities(policies...)
+	fitted := fitPolicyVersionsAnnotation(reportAnnotations, ambiguousIdentities)
+	expectedIdentities, expectedLabels, _ := buildFittedExpectedPolicyState(fitted.identities, vapBindings, mapBindings, policies...)
 	actualState := readActualPolicyState(reportMetadata)
 	if !datautils.DeepEqual(expectedLabels, actualState.labels) {
 		return reportutils.GetResourceHash(reportMetadata), true, false, nil
 	}
-	fitted := fitPolicyVersionsAnnotation(reportAnnotations, ambiguousIdentities)
 	if fitted.ok {
 		if !actualState.known || actualState.overflow != fitted.overflow || !datautils.DeepEqual(fitted.identities, actualState.identities) {
 			return reportutils.GetResourceHash(reportMetadata), true, false, nil
@@ -624,8 +627,17 @@ func (c *controller) reconcileReport(
 		observed = reportutils.NewBackgroundScanReport(namespace, name, gvk, resource.Name, uid)
 	}
 	// build desired report
-	expectedIdentities, _ := buildExpectedPolicyState(vapBindings, mapBindings, policies...)
 	ambiguousIdentities := ambiguousPolicyIdentities(policies...)
+	desiredAnnotations := maps.Clone(observed.GetAnnotations())
+	if desiredAnnotations == nil {
+		desiredAnnotations = map[string]string{}
+	}
+	stampScanTime := full || !controllerutils.HasAnnotation(observed, annotationLastScanTime) || desiredAnnotations[annotationLastScanTime] == ""
+	if stampScanTime {
+		desiredAnnotations[annotationLastScanTime] = time.Now().Format(time.RFC3339)
+	}
+	fitted := fitPolicyVersionsAnnotation(desiredAnnotations, ambiguousIdentities)
+	expectedIdentities, expectedLabels, collisionDigests := buildFittedExpectedPolicyState(fitted.identities, vapBindings, mapBindings, policies...)
 	actualState := readActualPolicyState(observed)
 	// The shared policy label may have been written last by a deleted policy, so it is not
 	// evidence for the surviving policy's version; rescan that policy and replace its result.
@@ -640,19 +652,29 @@ func (c *controller) reconcileReport(
 		}
 	}
 	rescanIdentities := make(map[string]struct{}, len(ambiguousIdentities))
-	for id := range ambiguousIdentities {
-		rescanIdentities[id] = struct{}{}
-	}
-	// When the stored annotation carried _overflow, any label-sharing policy absent from the
-	// explicit annotation map is not covered by that map and must not fall back to a shared label.
 	for _, policy := range policies {
 		id := policyIdentityKey(policy)
-		if untrustedLabels[reportutils.PolicyLabel(policy)] {
+		label := reportutils.PolicyLabel(policy)
+		if untrustedLabels[label] {
 			rescanIdentities[id] = struct{}{}
-		} else if actualState.overflow != "" && canSharePolicyLabel(policy) {
-			if _, recorded := actualState.identities[id]; !recorded {
+			continue
+		}
+		if actualState.known {
+			if _, recorded := actualState.identities[id]; recorded {
+				if _, isAmbiguous := ambiguousIdentities[id]; isAmbiguous {
+					rescanIdentities[id] = struct{}{}
+				}
+				continue
+			}
+		}
+		if isSharedPolicyLabelDigest(actualState.labels[label]) {
+			if collisionDigests[label] == "" || actualState.labels[label] != collisionDigests[label] {
 				rescanIdentities[id] = struct{}{}
 			}
+			continue
+		}
+		if _, isAmbiguous := ambiguousIdentities[id]; isAmbiguous {
+			rescanIdentities[id] = struct{}{}
 		}
 	}
 	// Consult a valid annotation entry before the rescan set or labels: policies are appended
@@ -666,6 +688,10 @@ func (c *controller) reconcileReport(
 		}
 		if _, mustRescan := rescanIdentities[identity]; mustRescan {
 			return "", false
+		}
+		if isSharedPolicyLabelDigest(actualState.labels[label]) && collisionDigests[label] != "" && actualState.labels[label] == collisionDigests[label] {
+			v, ok := expectedIdentities[identity]
+			return v, ok
 		}
 		v, ok := actualState.labels[label]
 		return v, ok
@@ -740,24 +766,18 @@ func (c *controller) reconcileReport(
 			delete(desired.GetLabels(), key)
 		}
 	}
-	for _, policy := range policies {
-		reportutils.SetPolicyLabel(desired, policy)
-	}
-	for _, binding := range vapBindings {
-		reportutils.SetValidatingAdmissionPolicyBindingLabel(desired, binding)
-	}
-	for _, binding := range mapBindings {
-		reportutils.SetMutatingAdmissionPolicyBindingLabel(desired, binding)
+	for key, value := range expectedLabels {
+		controllerutils.SetLabel(desired, key, value)
 	}
 	reportutils.SetResourceVersionLabels(desired, target)
 	reportutils.SetResults(desired, ruleResults...)
-	if full || !controllerutils.HasAnnotation(desired, annotationLastScanTime) {
-		controllerutils.SetAnnotation(desired, annotationLastScanTime, time.Now().Format(time.RFC3339))
+	if stampScanTime {
+		controllerutils.SetAnnotation(desired, annotationLastScanTime, desiredAnnotations[annotationLastScanTime])
 	}
 	// The annotation grows only with the number of same-name cluster/namespaced policy
 	// pairs in the report's namespace; it is {} in the common case and bounded to the
 	// remaining Kubernetes 256 KiB annotation budget.
-	setPolicyVersionsAnnotation(desired, ambiguousIdentities)
+	applyPolicyVersionsAnnotation(desired, fitted)
 	if c.policyReports {
 		return c.storeReport(ctx, observed, desired)
 	}
@@ -797,12 +817,55 @@ func buildExpectedPolicyState(
 	mapBindings []admissionregistrationv1beta1.MutatingAdmissionPolicyBinding,
 	policies ...engineapi.GenericPolicy,
 ) (map[string]string, map[string]string) {
-	identities := make(map[string]string, len(policies)+len(vapBindings)+len(mapBindings))
-	labels := make(map[string]string, len(policies)+len(vapBindings)+len(mapBindings))
+	identities, labels, _ := buildFittedExpectedPolicyState(ambiguousPolicyIdentities(policies...), vapBindings, mapBindings, policies...)
+	return identities, labels
+}
+
+// buildFittedExpectedPolicyState returns expected identity -> resource version, expected report label ->
+// value (resource version, or a kyv-sha256- digest when a shared label is not fully covered by
+// recordedIdentities), and shared-label -> kyv-sha256- digest for all currently colliding labels.
+func buildFittedExpectedPolicyState(
+	recordedIdentities map[string]string,
+	vapBindings []admissionregistrationv1.ValidatingAdmissionPolicyBinding,
+	mapBindings []admissionregistrationv1beta1.MutatingAdmissionPolicyBinding,
+	policies ...engineapi.GenericPolicy,
+) (map[string]string, map[string]string, map[string]string) {
+	total := len(policies) + len(vapBindings) + len(mapBindings)
+	identities := make(map[string]string, total)
+	labels := make(map[string]string, total)
+	byLabel := make(map[string]map[string]string, len(policies))
 	for _, policy := range policies {
+		id := policyIdentityKey(policy)
+		label := reportutils.PolicyLabel(policy)
 		rv := policy.GetResourceVersion()
-		identities[policyIdentityKey(policy)] = rv
-		labels[reportutils.PolicyLabel(policy)] = rv
+		identities[id] = rv
+		labels[label] = rv
+		group, ok := byLabel[label]
+		if !ok {
+			group = make(map[string]string, 2)
+			byLabel[label] = group
+		}
+		group[id] = rv
+	}
+	collisionDigests := map[string]string{}
+	for label, group := range byLabel {
+		if len(group) < 2 {
+			continue
+		}
+		digest := sharedPolicyLabelDigest(group)
+		collisionDigests[label] = digest
+		allRecorded := len(recordedIdentities) > 0
+		if allRecorded {
+			for id := range group {
+				if _, ok := recordedIdentities[id]; !ok {
+					allRecorded = false
+					break
+				}
+			}
+		}
+		if !allRecorded {
+			labels[label] = digest
+		}
 	}
 	for _, binding := range vapBindings {
 		key := reportutils.ValidatingAdmissionPolicyBindingLabel(binding)
@@ -816,7 +879,42 @@ func buildExpectedPolicyState(
 		identities[key] = rv
 		labels[key] = rv
 	}
-	return identities, labels
+	return identities, labels, collisionDigests
+}
+
+func sharedPolicyLabelDigest(identities map[string]string) string {
+	keys := slices.Sorted(maps.Keys(identities))
+	var buf []byte
+	for _, k := range keys {
+		v := identities[k]
+		buf = strconv.AppendInt(buf, int64(len(k)), 10)
+		buf = append(buf, ':')
+		buf = append(buf, k...)
+		buf = append(buf, '=')
+		buf = strconv.AppendInt(buf, int64(len(v)), 10)
+		buf = append(buf, ':')
+		buf = append(buf, v...)
+		buf = append(buf, '\n')
+	}
+	sum := sha256.Sum256(buf)
+	return sharedPolicyLabelHashPrefix + hex.EncodeToString(sum[:sharedPolicyLabelDigestHexBytes])
+}
+
+func isSharedPolicyLabelDigest(v string) bool {
+	if !strings.HasPrefix(v, sharedPolicyLabelHashPrefix) {
+		return false
+	}
+	rawHex := v[len(sharedPolicyLabelHashPrefix):]
+	if len(rawHex) != sharedPolicyLabelDigestHexBytes*2 {
+		return false
+	}
+	for i := range len(rawHex) {
+		c := rawHex[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // readActualPolicyState returns parsed policy-versions identities (excluding any _overflow digest),
@@ -874,20 +972,24 @@ func isValidOverflowDigest(s string) bool {
 	return err == nil
 }
 
-func canSharePolicyLabel(policy engineapi.GenericPolicy) bool {
-	return policy.AsValidatingAdmissionPolicy() == nil && policy.AsMutatingAdmissionPolicy() == nil
-}
-
 // fitPolicyVersionsAnnotation bounds the serialized policy-versions JSON so total report
 // annotations stay within apimachineryvalidation.TotalAnnotationSizeLimitB (256 KiB). When the
 // full map does not fit, it keeps a deterministic sorted prefix of explicit entries and hashes
 // the omitted entries into _overflow; when not even that representation fits, ok is false.
 func fitPolicyVersionsAnnotation(existingAnnotations map[string]string, identities map[string]string) fittedPolicyVersions {
 	otherBytes := 0
+	hasScanTime := false
 	for k, v := range existingAnnotations {
-		if k != annotationPolicyVersions {
-			otherBytes += len(k) + len(v)
+		if k == annotationPolicyVersions {
+			continue
 		}
+		if k == annotationLastScanTime && v != "" {
+			hasScanTime = true
+		}
+		otherBytes += len(k) + len(v)
+	}
+	if !hasScanTime {
+		otherBytes += len(annotationLastScanTime) + len(time.Now().Format(time.RFC3339))
 	}
 	maxValueBytes := apimachineryvalidation.TotalAnnotationSizeLimitB - otherBytes - len(annotationPolicyVersions)
 	if maxValueBytes < len("{}") {
@@ -956,7 +1058,10 @@ func fitPolicyVersionsAnnotation(existingAnnotations map[string]string, identiti
 }
 
 func setPolicyVersionsAnnotation(report reportsv1.ReportInterface, identities map[string]string) {
-	fitted := fitPolicyVersionsAnnotation(report.GetAnnotations(), identities)
+	applyPolicyVersionsAnnotation(report, fitPolicyVersionsAnnotation(report.GetAnnotations(), identities))
+}
+
+func applyPolicyVersionsAnnotation(report reportsv1.ReportInterface, fitted fittedPolicyVersions) {
 	if !fitted.ok {
 		if annotations := report.GetAnnotations(); annotations != nil {
 			if _, exists := annotations[annotationPolicyVersions]; exists {
