@@ -542,6 +542,38 @@ class LocalArtifacts(unittest.TestCase):
                 expected.insert(0, "dependency build ./charts/kyverno")
             self.assertEqual(commands.read_text().splitlines(), expected)
 
+    def run_flaky_helm(self, target, failures):
+        helm = self.path / "helm"
+        helm.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> helm-commands\n'
+                        f'test "$(wc -l < helm-commands)" -gt {failures}\n')
+        helm.chmod(0o755)
+        sleep = self.path / "sleep"
+        sleep.write_text("#!/bin/sh\nexit 0\n")
+        sleep.chmod(0o755)
+        commands = self.path / "helm-commands"
+        commands.unlink(missing_ok=True)
+        process = subprocess.run(
+            ["make", "-f", str(ROOT / "Makefile"), target, f"HELM={helm}", "RELEASE_MODE="],
+            env={**os.environ, "PATH": f"{self.path}{os.pathsep}{os.environ['PATH']}"},
+            capture_output=True, text=True, timeout=30,
+        )
+        return process, commands.read_text().splitlines()
+
+    def test_helm_retry_recovers_after_one_failure(self):
+        for target in ("helm-test", "helm-setup-dependency-charts"):
+            with self.subTest(target=target):
+                process, commands = self.run_flaky_helm(target, 1)
+                self.assertEqual(process.returncode, 0, process.stderr)
+                self.assertEqual(commands[0], commands[1])
+
+    def test_helm_retry_fails_after_three_attempts(self):
+        for target in ("helm-test", "helm-setup-dependency-charts"):
+            with self.subTest(target=target):
+                process, commands = self.run_flaky_helm(target, 99)
+                self.assertNotEqual(process.returncode, 0)
+                self.assertEqual(len(commands), 3)
+                self.assertEqual(len(set(commands)), 1)
+
     def test_make_image_overrides_match_the_native_aliases_retained_by_the_builder(self):
         metadata = release.plan("v1.20.2-rc.3", SHA, MAPPING)
         helm = self.path / "helm"
