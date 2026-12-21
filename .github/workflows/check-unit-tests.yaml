@@ -35,6 +35,8 @@ jobs:
         python3 -m venv "$RUNNER_TEMP/e2e-script-tests"
         "$RUNNER_TEMP/e2e-script-tests/bin/python" -m pip install --disable-pip-version-check PyYAML==6.0.3
         "$RUNNER_TEMP/e2e-script-tests/bin/python" scripts/e2e/test_report.py
+        "$RUNNER_TEMP/e2e-script-tests/bin/python" scripts/e2e/test_check_conformance_waits.py
+        "$RUNNER_TEMP/e2e-script-tests/bin/python" scripts/e2e/check_conformance_waits.py
         scripts/e2e/settings_test.sh
     - name: GitHub App token key tests
       run: .github/actions/workflow/app-token/normalize-key_test.sh

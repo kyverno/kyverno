@@ -20,6 +20,15 @@ spec:
         bindings:
         - name: name
           value: disallow-privilege-escalation
+  - name: wait for the policy to deny bad deployment
+    use:
+      template: ../../../_step-templates/wait-admission-denied.yaml
+      with:
+        bindings:
+        - name: file
+          value: bad-deployment.yaml
+        - name: message
+          value: Privilege escalation is disallowed
   - name: check autogen policy
     try:
     - assert:
