@@ -117,6 +117,30 @@ func Test_VerifyImageSignature_NegativeCache(t *testing.T) {
 		assert.Contains(t, rt2.VerificationDiagnostics(), "no matching signatures", "negative cache hit must replay diagnostics")
 	})
 
+	t.Run("doesn't share a failure across image pull secrets", func(t *testing.T) {
+		ivCache := newNegativeTestCache(t)
+		verifier := &negTestCosignVerifier{err: errors.New("no matching signatures")}
+		imgCtx := &countingImageContext{}
+		pol := newPolicy("", "")
+		verify := func(pullSecrets []string, namespace string) {
+			f := &IvFuncs{Adapter: types.DefaultTypeAdapter, logger: logr.Discard(), policy: pol, cosignVerifier: verifier, notaryVerifier: &negTestNotaryVerifier{}}
+			rt := NewRuntimeForPolicy(context.Background(), f, imgCtx, ivCache, &ImageVerificationResults{}, pullSecrets, namespace)
+			out := rt.functions.verify_image_signature_string_stringarray(types.String(digestImg), rt.functions.NativeToValue([]v1beta1.Attestor{attestor}))
+			assert.Equal(t, int64(0), out.Value())
+		}
+
+		verify([]string{"pull-a"}, "tenant-a")
+		assert.Equal(t, int32(1), verifier.calls.Load())
+		verify([]string{"pull-a"}, "tenant-a")
+		assert.Equal(t, int32(1), verifier.calls.Load(), "the same pull secrets reuse the failure")
+		verify([]string{"pull-b"}, "tenant-a")
+		assert.Equal(t, int32(2), verifier.calls.Load(), "a different pull secret verifies again")
+		verify([]string{"pull-a"}, "tenant-b")
+		assert.Equal(t, int32(3), verifier.calls.Load(), "a secret of the same name in another namespace verifies again")
+		verify(nil, "tenant-a")
+		assert.Equal(t, int32(4), verifier.calls.Load(), "no pull secrets verifies again")
+	})
+
 	t.Run("never caches transient errors", func(t *testing.T) {
 		ivCache := newNegativeTestCache(t)
 
@@ -239,4 +263,10 @@ func (v *negTestNotaryVerifier) VerifyImageSignature(context.Context, *imagedata
 
 func (v *negTestNotaryVerifier) VerifyAttestationSignature(context.Context, *imagedataloader.ImageData, string, string, string) ([]gcrv1.Descriptor, error) {
 	return nil, nil
+}
+
+func Test_pullSecretScope(t *testing.T) {
+	assert.Empty(t, pullSecretScope("ns", nil))
+	assert.Empty(t, pullSecretScope("ns", []string{""}))
+	assert.Equal(t, "ns/a,b", pullSecretScope("ns", []string{"b", "a", "b", ""}))
 }

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
@@ -21,11 +22,19 @@ type negDiag struct {
 	err      error
 }
 
-func negativeCacheScope(creds *v1beta1.Credentials, policy v1beta1.ImageValidatingPolicyLike) (string, bool) {
-	if creds == nil {
+// negativeCacheScope returns the scope a negative verdict is cached under: the
+// registry credentials that produced it. That is the policy's credentials and
+// the resource's image pull secrets with their namespace, since both feed the
+// keychains a verification uses. A verdict reached with one set of credentials
+// isn't reused with another.
+func negativeCacheScope(creds *v1beta1.Credentials, policy v1beta1.ImageValidatingPolicyLike, pullSecrets string) (string, bool) {
+	if creds == nil && pullSecrets == "" {
 		return "", true
 	}
-	encoded, err := json.Marshal(creds)
+	encoded, err := json.Marshal(struct {
+		Credentials *v1beta1.Credentials `json:"credentials,omitempty"`
+		PullSecrets string               `json:"pullSecrets,omitempty"`
+	}{creds, pullSecrets})
 	if err != nil {
 		return "", false
 	}
@@ -35,6 +44,23 @@ func negativeCacheScope(creds *v1beta1.Credentials, policy v1beta1.ImageValidati
 		ns = policy.GetNamespace()
 	}
 	return ns + ":" + hex.EncodeToString(sum[:]), true
+}
+
+// pullSecretScope names the image pull secrets of a resource for the negative
+// cache scope: the namespace and the sorted, distinct secret names, or "" when
+// there are none.
+func pullSecretScope(namespace string, pullSecrets []string) string {
+	var names []string
+	for _, s := range pullSecrets {
+		if s != "" {
+			names = append(names, s)
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	slices.Sort(names)
+	return namespace + "/" + strings.Join(slices.Compact(names), ",")
 }
 
 func hasTransientDiag(diags []negDiag) bool {
