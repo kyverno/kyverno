@@ -219,13 +219,14 @@ func (c *compiledPolicy) EvaluateWithActivation(ctx context.Context, imgCtx imag
 	}
 	if !matched {
 		if !c.trace {
-			return nil, nil
+			return &EvaluationResult{Skipped: true}, nil
 		}
 		return &EvaluationResult{Skipped: true, Trace: &trace.Decision{
 			Match:   matchTraces,
 			Verdict: trace.VerdictTrace{Status: trace.VerdictSkip, Message: skipMessage(len(matchTraces), excludedBy, erroredMatches)},
 		}}, nil
 	}
+
 	// check if the resource matches an exception
 	if len(c.exceptions) > 0 {
 		// extraction mode matches exceptions against the workload, not the synthesized Pod

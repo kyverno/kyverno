@@ -831,6 +831,7 @@ func (e *engineImpl) evaluatePolicies(
 			// only returned with tracing on: a match condition excluded the resource. It has no
 			// Result, exactly like the nil case, and is kept only for its trace.
 			attach(result.Trace)
+			response.Result = *engineapi.RuleSkip("", engineapi.ImageVerify, "skip", nil).WithSkipReason(engineapi.SkipReasonMatchConditions)
 			storeResponse(responses, key, response)
 			continue
 		}

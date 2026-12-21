@@ -907,7 +907,7 @@ func (c *ApplyCommandConfig) applyImageValidatingPolicies(
 
 		for _, r := range engineResponse.Policies {
 			c.printTrace(out, r.Trace)
-			if r.Result.Name() == "" {
+			if r.Result.Status() == "" {
 				// a traced policy that did not apply, or that a match condition skipped: it is only
 				// returned for its trace and has no result, like the untraced run, which omits it
 				continue
@@ -948,13 +948,17 @@ func (c *ApplyCommandConfig) applyImageValidatingPolicies(
 			PolicyResponse: engineapi.PolicyResponse{},
 		}
 		for p, rslt := range result {
-			if rslt == nil || rslt.Skipped {
+			if rslt == nil {
 				// a match condition excluded the payload, so there is nothing to report
 				continue
 			}
 			if rslt.Error != nil {
 				resp.PolicyResponse.Rules = []engineapi.RuleResponse{
 					*engineapi.RuleError("evaluation", engineapi.ImageVerify, "failed to evaluate policy for JSON", rslt.Error, nil),
+				}
+			} else if rslt.Skipped {
+				resp.PolicyResponse.Rules = []engineapi.RuleResponse{
+					*engineapi.RuleSkip(p, engineapi.ImageVerify, "skipped", nil).WithSkipReason(engineapi.SkipReasonMatchConditions),
 				}
 			} else if rslt.Result {
 				resp.PolicyResponse.Rules = []engineapi.RuleResponse{
