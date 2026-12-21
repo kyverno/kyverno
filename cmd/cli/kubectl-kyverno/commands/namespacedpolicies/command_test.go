@@ -3,6 +3,7 @@ package namespacedpolicies
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -10,11 +11,13 @@ import (
 	"github.com/stretchr/testify/require"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apiextensionsfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func listKinds() map[schema.GroupVersionResource]string {
@@ -185,4 +188,46 @@ func TestRun_SkipsPoliciesOwnedByOtherControllers(t *testing.T) {
 		require.Contains(t, err.Error(), "found 3 namespaced policy resource")
 		require.NotContains(t, out.String(), "tenant-a/envoy")
 	})
+}
+
+// TestRun_APIErrorsFailClosed checks that an API error while reading CRDs or listing policies fails the
+// check instead of being treated as "no namespaced policies". Only NotFound on the CRD means "none".
+func TestRun_APIErrorsFailClosed(t *testing.T) {
+	forbidden := apierrors.NewForbidden(schema.GroupResource{Resource: "test"}, "x", errors.New("denied"))
+	tests := []struct {
+		name    string
+		crdGet  error
+		list    error
+		wantErr bool
+	}{
+		{name: "forbidden CRD get", crdGet: forbidden, wantErr: true},
+		{name: "failed policy list", list: forbidden, wantErr: true},
+		{name: "CRD not found is success", crdGet: apierrors.NewNotFound(schema.GroupResource{Resource: "customresourcedefinitions"}, "x")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			api := apiextensionsfake.NewSimpleClientset(allCRDs()...)
+			if tt.crdGet != nil {
+				api.PrependReactor("get", "customresourcedefinitions", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, tt.crdGet
+				})
+			}
+			dyn := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds())
+			if tt.list != nil {
+				dyn.PrependReactor("list", "*", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, tt.list
+				})
+			}
+			var out bytes.Buffer
+			err := run(context.Background(), &out, api, dyn)
+			if tt.wantErr {
+				require.Error(t, err)
+				require.True(t, apierrors.IsForbidden(errors.Unwrap(err)), "the API error is returned: %v", err)
+				require.NotContains(t, out.String(), "no namespaced policy resources found")
+				return
+			}
+			require.NoError(t, err)
+			require.Contains(t, out.String(), "no namespaced policy resources found")
+		})
+	}
 }

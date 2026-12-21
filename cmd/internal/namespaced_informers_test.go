@@ -18,9 +18,14 @@ import (
 )
 
 func TestNewKyvernoInformerFactoryNamespacedPolicies(t *testing.T) {
+	meta := metav1.ObjectMeta{Namespace: "tenant-a"}
+	named := func(name string) metav1.ObjectMeta { m := meta; m.Name = name; return m }
 	client := fake.NewSimpleClientset(
-		&policiesv1beta1.NamespacedValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "nvpol", Namespace: "tenant-a"}},
-		&policiesv1beta1.NamespacedDeletingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "ndpol", Namespace: "tenant-a"}},
+		&policiesv1beta1.NamespacedValidatingPolicy{ObjectMeta: named("nvpol")},
+		&policiesv1beta1.NamespacedMutatingPolicy{ObjectMeta: named("nmpol")},
+		&policiesv1beta1.NamespacedGeneratingPolicy{ObjectMeta: named("ngpol")},
+		&policiesv1beta1.NamespacedImageValidatingPolicy{ObjectMeta: named("nivpol")},
+		&policiesv1beta1.NamespacedDeletingPolicy{ObjectMeta: named("ndpol")},
 		&policiesv1beta1.ValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "vpol"}},
 	)
 	for _, tc := range []struct {
@@ -38,23 +43,52 @@ func TestNewKyvernoInformerFactoryNamespacedPolicies(t *testing.T) {
 			factory := NewKyvernoInformerFactory(client, 0)
 			v1beta1 := factory.Policies().V1beta1()
 			nvpol := v1beta1.NamespacedValidatingPolicies()
+			nmpol := v1beta1.NamespacedMutatingPolicies()
+			ngpol := v1beta1.NamespacedGeneratingPolicies()
+			nivpol := v1beta1.NamespacedImageValidatingPolicies()
 			ndpol := v1beta1.NamespacedDeletingPolicies()
 			vpol := v1beta1.ValidatingPolicies()
-			nvpolInformer, ndpolInformer, vpolInformer := nvpol.Informer(), ndpol.Informer(), vpol.Informer()
+			informers := []interface{ HasSynced() bool }{
+				nvpol.Informer(), nmpol.Informer(), ngpol.Informer(), nivpol.Informer(), ndpol.Informer(), vpol.Informer(),
+			}
 
 			ctx, cancel := context.WithCancel(context.Background())
 			defer factory.Shutdown()
 			defer cancel()
 			factory.Start(ctx.Done())
 			require.True(t, WaitForCacheSync(ctx, logr.Discard(), factory))
-			require.True(t, nvpolInformer.HasSynced() && ndpolInformer.HasSynced() && vpolInformer.HasSynced())
+			for _, informer := range informers {
+				require.True(t, informer.HasSynced())
+			}
 
-			gotN, err := nvpol.Lister().List(labels.Everything())
-			require.NoError(t, err)
-			require.Len(t, gotN, tc.want)
-			gotD, err := ndpol.Lister().NamespacedDeletingPolicies("tenant-a").List(labels.Everything())
-			require.NoError(t, err)
-			require.Len(t, gotD, tc.want)
+			// each kind is checked on its own, so a kind missing from DisableNamespacedPolicyInformers fails here
+			counts := map[string]func() (int, error){
+				"NamespacedValidatingPolicy": func() (int, error) {
+					l, err := nvpol.Lister().List(labels.Everything())
+					return len(l), err
+				},
+				"NamespacedMutatingPolicy": func() (int, error) {
+					l, err := nmpol.Lister().List(labels.Everything())
+					return len(l), err
+				},
+				"NamespacedGeneratingPolicy": func() (int, error) {
+					l, err := ngpol.Lister().List(labels.Everything())
+					return len(l), err
+				},
+				"NamespacedImageValidatingPolicy": func() (int, error) {
+					l, err := nivpol.Lister().List(labels.Everything())
+					return len(l), err
+				},
+				"NamespacedDeletingPolicy": func() (int, error) {
+					l, err := ndpol.Lister().NamespacedDeletingPolicies("tenant-a").List(labels.Everything())
+					return len(l), err
+				},
+			}
+			for kind, count := range counts {
+				got, err := count()
+				require.NoError(t, err, kind)
+				require.Equal(t, tc.want, got, kind)
+			}
 			gotV, err := vpol.Lister().List(labels.Everything())
 			require.NoError(t, err)
 			require.Len(t, gotV, 1, "cluster-scoped policies are unaffected")

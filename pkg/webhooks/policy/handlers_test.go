@@ -9,6 +9,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/kyverno/kyverno/pkg/webhooks/handlers"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -123,10 +124,14 @@ func TestValidateSkipsPoliciesOwnedByOtherControllers(t *testing.T) {
 func TestValidateNamespacedDeletingPolicy(t *testing.T) {
 	tests := []struct {
 		name       string
+		schedule   string
 		conditions string
 		allowed    bool
+		// wantMessage is checked on rejection, so the validator's error reaches the response
+		wantMessage string
 	}{
-		{name: "valid policy is accepted", conditions: `[{"name": "c", "expression": "true"}]`, allowed: true},
+		{name: "valid policy is accepted", schedule: "*/5 * * * *", conditions: `[{"name": "c", "expression": "true"}]`, allowed: true},
+		{name: "invalid schedule is rejected", schedule: "not-a-cron", conditions: `[{"name": "c", "expression": "true"}]`, wantMessage: "spec.schedule"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -135,7 +140,7 @@ func TestValidateNamespacedDeletingPolicy(t *testing.T) {
 				"kind": "NamespacedDeletingPolicy",
 				"metadata": {"name": "ndpol", "namespace": "tenant-a"},
 				"spec": {
-					"schedule": "*/5 * * * *",
+					"schedule": "` + tt.schedule + `",
 					"matchConstraints": {"resourceRules": [{"apiGroups": [""], "apiVersions": ["v1"], "resources": ["pods"]}]},
 					"conditions": ` + tt.conditions + `
 				}
@@ -152,6 +157,10 @@ func TestValidateNamespacedDeletingPolicy(t *testing.T) {
 			h := NewHandlers(newFakeClient(), nil, "", "")
 			resp := h.Validate(context.Background(), logr.Discard(), request, "", time.Now())
 			assert.Equal(t, tt.allowed, resp.Allowed, "message: %v", resp.Result)
+			if !tt.allowed {
+				require.NotNil(t, resp.Result)
+				assert.Contains(t, resp.Result.Message, tt.wantMessage)
+			}
 		})
 	}
 }

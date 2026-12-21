@@ -79,13 +79,18 @@ func TestWithNamespacedPolicyDenialChain(t *testing.T) {
 		name        string
 		subResource string
 		operation   admissionv1.Operation
-		wantInner   bool
-		wantAllowed bool
+		// oldObj and newObj default to the same spec
+		oldObj, newObj string
+		wantInner      bool
+		wantAllowed    bool
 	}{
 		{name: "create denied without reaching inner", operation: admissionv1.Create, wantAllowed: false},
 		{name: "delete delegates to inner", operation: admissionv1.Delete, wantInner: true, wantAllowed: true},
 		{name: "unchanged-spec update is allowed without reaching inner", operation: admissionv1.Update, wantAllowed: true},
-		{name: "status subresource is answered by the subresource filter", subResource: "status", operation: admissionv1.Update, wantAllowed: true},
+		// different specs, so only the subresource filter running first can allow it; the base-resource
+		// request below is the denial control
+		{name: "status subresource is answered by the subresource filter", subResource: "status", operation: admissionv1.Update, oldObj: `{"spec":{"a":1}}`, newObj: `{"spec":{"a":2}}`, wantAllowed: true},
+		{name: "same spec change on the base resource is denied", operation: admissionv1.Update, oldObj: `{"spec":{"a":1}}`, newObj: `{"spec":{"a":2}}`, wantAllowed: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -95,7 +100,11 @@ func TestWithNamespacedPolicyDenialChain(t *testing.T) {
 				return AdmissionResponse{Allowed: true}
 			})
 			handler := inner.withNamespacedPolicyDenial(func() bool { return false }).WithSubResourceFilter()
-			req := nsPolicyRequest(policiesGroup, "NamespacedValidatingPolicy", tt.operation, `{"spec":{}}`, `{"spec":{}}`)
+			oldObj, newObj := tt.oldObj, tt.newObj
+			if oldObj == "" {
+				oldObj, newObj = `{"spec":{}}`, `{"spec":{}}`
+			}
+			req := nsPolicyRequest(policiesGroup, "NamespacedValidatingPolicy", tt.operation, oldObj, newObj)
 			req.SubResource = tt.subResource
 			resp := handler(context.TODO(), logr.Discard(), AdmissionRequest{AdmissionRequest: req}, time.Now())
 			assert.Equal(t, tt.wantInner, innerCalled)
