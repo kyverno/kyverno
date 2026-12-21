@@ -2864,7 +2864,9 @@ expression field. Mutually exclusive with Path.</p>
         <td>
           
 
-          
+          <p>Manifest is the manifest of a single-platform image. It is left empty for a
+multi-platform image, whose entries are listed under platforms.</p>
+
 
           
 
@@ -2892,7 +2894,360 @@ expression field. Mutually exclusive with Path.</p>
         <td>
           
 
+          <p>ConfigData is the config of a single-platform image. It is left empty for a
+multi-platform image, whose entries are listed under platforms.</p>
+
+
           
+
+          
+        </td>
+      </tr>
+    
+  
+    
+    
+      <tr>
+        <td><code>platforms</code>
+          
+          </br>
+
+          
+          
+            
+              <a href="#cli-kyverno-io-v1alpha1-ImagePlatform">
+                <span style="font-family: monospace">[]ImagePlatform</span>
+              </a>
+            
+          
+        </td>
+        <td>
+          
+
+          <p>Platforms lists the entries of the index of a multi-platform image, in index order.
+Each entry can be loaded as its own image by its reference through another images entry
+carrying that reference, its manifest and its config.</p>
+
+
+          
+
+          
+        </td>
+      </tr>
+    
+  
+    
+    
+      <tr>
+        <td><code>platformsOmitted</code>
+          
+          </br>
+
+          
+          
+            
+              <span style="font-family: monospace">string</span>
+            
+          
+        </td>
+        <td>
+          
+
+          <p>PlatformsOmitted is set instead of platforms when the index has more entries than are
+listed; it gives the reason. The index still loads, config and manifest are not populated.</p>
+
+
+          
+
+          
+        </td>
+      </tr>
+    
+  
+
+
+      </tbody>
+    </table>
+  
+
+  <H3 id="cli-kyverno-io-v1alpha1-ImagePlatform">ImagePlatform
+    </H3>
+
+  
+    <p>
+      (<em>Appears in:</em>
+        <a href="#cli-kyverno-io-v1alpha1-ImageData">ImageData</a>)
+    </p>
+  
+
+  <p><p>ImagePlatform describes one entry of the index of a multi-platform image.</p>
+</p>
+
+  
+    <table class="table table-striped">
+      <thead class="thead-dark">
+        <tr>
+          <th>Field</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+        
+        
+
+        
+        
+
+  
+  
+    
+    
+      <tr>
+        <td><code>reference</code>
+          
+          <span style="color:blue;"> *</span>
+          
+          </br>
+
+          
+          
+            
+              <span style="font-family: monospace">string</span>
+            
+          
+        </td>
+        <td>
+          
+
+          <p>Reference is the repository of the image joined with the entry digest (&quot;repo@sha256:...&quot;).</p>
+
+
+          
+
+          
+        </td>
+      </tr>
+    
+  
+    
+    
+      <tr>
+        <td><code>digest</code>
+          
+          </br>
+
+          
+          
+            
+              <span style="font-family: monospace">string</span>
+            
+          
+        </td>
+        <td>
+          
+
+          <p>Digest is the digest of the entry.</p>
+
+
+          
+
+          
+        </td>
+      </tr>
+    
+  
+    
+    
+      <tr>
+        <td><code>mediaType</code>
+          
+          </br>
+
+          
+          
+            
+              <span style="font-family: monospace">string</span>
+            
+          
+        </td>
+        <td>
+          
+
+          <p>MediaType is the media type of the entry.</p>
+
+
+          
+
+          
+        </td>
+      </tr>
+    
+  
+    
+    
+      <tr>
+        <td><code>size</code>
+          
+          </br>
+
+          
+          
+            
+              <span style="font-family: monospace">int64</span>
+            
+          
+        </td>
+        <td>
+          
+
+          <p>Size is the size of the entry manifest in bytes.</p>
+
+
+          
+
+          
+        </td>
+      </tr>
+    
+  
+    
+    
+      <tr>
+        <td><code>platform</code>
+          
+          </br>
+
+          
+          
+            
+              <a href="#cli-kyverno-io-v1alpha1-ImagePlatformInfo">
+                <span style="font-family: monospace">ImagePlatformInfo</span>
+              </a>
+            
+          
+        </td>
+        <td>
+          
+
+          <p>Platform is the platform the entry was built for.</p>
+
+
+          
+
+          
+        </td>
+      </tr>
+    
+  
+
+
+      </tbody>
+    </table>
+  
+
+  <H3 id="cli-kyverno-io-v1alpha1-ImagePlatformInfo">ImagePlatformInfo
+    </H3>
+
+  
+    <p>
+      (<em>Appears in:</em>
+        <a href="#cli-kyverno-io-v1alpha1-ImagePlatform">ImagePlatform</a>)
+    </p>
+  
+
+  <p><p>ImagePlatformInfo is the platform an index entry was built for.</p>
+</p>
+
+  
+    <table class="table table-striped">
+      <thead class="thead-dark">
+        <tr>
+          <th>Field</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+        
+        
+
+        
+        
+
+  
+  
+    
+    
+      <tr>
+        <td><code>os</code>
+          
+          </br>
+
+          
+          
+            
+              <span style="font-family: monospace">string</span>
+            
+          
+        </td>
+        <td>
+          
+
+          <p>OS is the operating system, for example linux.</p>
+
+
+          
+
+          
+        </td>
+      </tr>
+    
+  
+    
+    
+      <tr>
+        <td><code>architecture</code>
+          
+          </br>
+
+          
+          
+            
+              <span style="font-family: monospace">string</span>
+            
+          
+        </td>
+        <td>
+          
+
+          <p>Architecture is the CPU architecture, for example amd64 or arm64.</p>
+
+
+          
+
+          
+        </td>
+      </tr>
+    
+  
+    
+    
+      <tr>
+        <td><code>variant</code>
+          
+          </br>
+
+          
+          
+            
+              <span style="font-family: monospace">string</span>
+            
+          
+        </td>
+        <td>
+          
+
+          <p>Variant is the architecture variant, for example v8.</p>
+
 
           
 
