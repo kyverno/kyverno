@@ -3,7 +3,6 @@ package background
 import (
 	"context"
 	"encoding/json"
-	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -548,11 +547,10 @@ func (c *controller) needsReconcile(
 	if !datautils.DeepEqual(expectedLabels, actualLabels) {
 		return reportutils.GetResourceHash(reportMetadata), true, false, nil
 	}
-	if hasActualIdentities {
-		if !datautils.DeepEqual(ambiguousIdentities, actualIdentities) {
-			return reportutils.GetResourceHash(reportMetadata), true, false, nil
-		}
-	} else if len(ambiguousIdentities) > 0 {
+	if !hasActualIdentities {
+		return reportutils.GetResourceHash(reportMetadata), true, false, nil
+	}
+	if !datautils.DeepEqual(ambiguousIdentities, actualIdentities) {
 		return reportutils.GetResourceHash(reportMetadata), true, false, nil
 	}
 	if report, ok := reportMetadata.(reportsv1.ReportInterface); ok {
@@ -561,8 +559,6 @@ func (c *controller) needsReconcile(
 				return reportutils.GetResourceHash(reportMetadata), true, false, nil
 			}
 		}
-	} else if !hasActualIdentities {
-		return reportutils.GetResourceHash(reportMetadata), true, false, nil
 	}
 	// no need to reconcile
 	return "", false, false, nil
@@ -605,10 +601,31 @@ func (c *controller) reconcileReport(
 		observed = reportutils.NewBackgroundScanReport(namespace, name, gvk, resource.Name, uid)
 	}
 	// build desired report
-	expectedIdentities, expectedLabels := buildExpectedPolicyState(vapBindings, mapBindings, policies...)
+	expectedIdentities, _ := buildExpectedPolicyState(vapBindings, mapBindings, policies...)
 	ambiguousIdentities := ambiguousPolicyIdentities(policies...)
 	actualIdentities, actualLabels, hasActualIdentities := readActualPolicyState(observed)
-	// Consult a valid annotation entry before ambiguity or labels: policies are appended
+	// The shared policy label may have been written last by a deleted policy, so it is not
+	// evidence for the surviving policy's version; rescan that policy and replace its result.
+	untrustedLabels := map[string]bool{}
+	for _, result := range observed.GetResults() {
+		id, ok := policyIdentityFromResult(result)
+		if !ok {
+			continue
+		}
+		if _, inExpected := expectedIdentities[id.identity]; !inExpected {
+			untrustedLabels[id.label] = true
+		}
+	}
+	rescanIdentities := make(map[string]struct{}, len(ambiguousIdentities))
+	for id := range ambiguousIdentities {
+		rescanIdentities[id] = struct{}{}
+	}
+	for _, policy := range policies {
+		if untrustedLabels[reportutils.PolicyLabel(policy)] {
+			rescanIdentities[policyIdentityKey(policy)] = struct{}{}
+		}
+	}
+	// Consult a valid annotation entry before the rescan set or labels: policies are appended
 	// cluster-first and SetPolicyLabel is last-write-wins, so when a colliding namespaced
 	// policy is deleted the surviving cluster policy's label still holds the namespaced RV.
 	actualVersion := func(identity, label string) (string, bool) {
@@ -617,7 +634,7 @@ func (c *controller) reconcileReport(
 				return v, true
 			}
 		}
-		if _, isAmbiguous := ambiguousIdentities[identity]; isAmbiguous {
+		if _, mustRescan := rescanIdentities[identity]; mustRescan {
 			return "", false
 		}
 		v, ok := actualLabels[label]
@@ -626,55 +643,22 @@ func (c *controller) reconcileReport(
 	var ruleResults []openreportsv1alpha1.ReportResult
 	if !full {
 		for _, result := range observed.GetResults() {
-			// The result is kept as it is if:
-			// 1. The Kyverno policy and its matched exceptions are unchanged
-			// 2. The ValidatingAdmissionPolicy and its matched binding are unchanged
+			// Keep every non-stale result except mapped results of policies in rescanIdentities
+			// whose recorded version is missing or differs from the expected version (rescanned below).
+			// No controller writes polex.kyverno.io labels and classic Kyverno results are not regenerated
+			// by the background scan, so exception metadata does not drop a result.
 			if isStaleResult(namespace, result, expectedIdentities, actualLabels) {
 				continue
 			}
-			keepResult := true
-			exception := result.Properties["exceptions"]
-			exceptions := strings.Split(exception, ",")
-			for _, exception := range exceptions {
-				if exception == "" {
-					continue
-				}
-				exceptionLabel := reportutils.LabelPrefixPolicyException + exception
-				if _, ok := actualLabels[exceptionLabel]; ok && expectedLabels[exceptionLabel] != actualLabels[exceptionLabel] {
-					keepResult = false
-					break
-				}
-			}
-			var policyUnchanged bool
 			if id, ok := policyIdentityFromResult(result); ok {
-				expectedRV, inExpected := expectedIdentities[id.identity]
-				actualRV, inActual := actualVersion(id.identity, id.label)
-				policyUnchanged = inExpected && inActual && expectedRV == actualRV
-				if _, isAmbiguous := ambiguousIdentities[id.identity]; isAmbiguous && !policyUnchanged {
-					continue
+				if _, mustRescan := rescanIdentities[id.identity]; mustRescan {
+					actualRV, hasActualRV := actualVersion(id.identity, id.label)
+					if !hasActualRV || actualRV != expectedIdentities[id.identity] {
+						continue
+					}
 				}
 			}
-			var vapBindingUnchanged bool
-			if result.Source == reportutils.SourceValidatingAdmissionPolicy {
-				if bindingName := result.Properties["binding"]; bindingName != "" {
-					bindingKey := reportutils.LabelPrefixValidatingAdmissionPolicyBinding + bindingName
-					expectedRV, inExpected := expectedIdentities[bindingKey]
-					actualRV, inActual := actualVersion(bindingKey, bindingKey)
-					vapBindingUnchanged = inExpected && inActual && expectedRV == actualRV
-				}
-			}
-			var mapBindingUnchanged bool
-			if result.Source == reportutils.SourceMutatingAdmissionPolicy {
-				if bindingName := result.Properties["mapBinding"]; bindingName != "" {
-					bindingKey := reportutils.LabelPrefixMutatingAdmissionPolicyBinding + bindingName
-					expectedRV, inExpected := expectedIdentities[bindingKey]
-					actualRV, inActual := actualVersion(bindingKey, bindingKey)
-					mapBindingUnchanged = inExpected && inActual && expectedRV == actualRV
-				}
-			}
-			if policyUnchanged || vapBindingUnchanged || mapBindingUnchanged || keepResult {
-				ruleResults = append(ruleResults, result)
-			}
+			ruleResults = append(ruleResults, result)
 		}
 	}
 	// calculate necessary results
@@ -776,6 +760,7 @@ func ambiguousPolicyIdentities(policies ...engineapi.GenericPolicy) map[string]s
 	return ambiguous
 }
 
+// buildExpectedPolicyState returns expected identity -> resource version and expected report label -> resource version maps.
 func buildExpectedPolicyState(
 	vapBindings []admissionregistrationv1.ValidatingAdmissionPolicyBinding,
 	mapBindings []admissionregistrationv1beta1.MutatingAdmissionPolicyBinding,
@@ -803,6 +788,7 @@ func buildExpectedPolicyState(
 	return identities, labels
 }
 
+// readActualPolicyState returns parsed policy-versions identities, report policy labels, and whether the identity state is known.
 func readActualPolicyState(obj metav1.Object) (map[string]string, map[string]string, bool) {
 	labels := map[string]string{}
 	for key, value := range obj.GetLabels() {
@@ -843,6 +829,7 @@ func setPolicyVersionsAnnotation(report reportsv1.ReportInterface, identities ma
 	controllerutils.SetAnnotation(report, annotationPolicyVersions, string(encoded))
 }
 
+// isStaleResult reports whether a stored result belongs to a policy identity that no longer applies to the report.
 func isStaleResult(
 	reportNamespace string,
 	result openreportsv1alpha1.ReportResult,
@@ -859,8 +846,8 @@ func isStaleResult(
 	if _, inExpected := expectedIdentities[id.identity]; inExpected {
 		return false
 	}
-	// Background reconcile never lists GeneratingPolicy, so GeneratingPolicy results
-	// stay tracked by their report label in both annotated and unannotated reports.
+	// Reconcile never lists GeneratingPolicy, so its results are never expected; such a result is
+	// stale when its policy label is still on the report and kept otherwise.
 	if result.Source != reportutils.SourceGeneratingPolicy {
 		return true
 	}
@@ -925,11 +912,6 @@ func policyIdentityFromResult(result openreportsv1alpha1.ReportResult) (resultPo
 	default:
 		return resultPolicyIdentity{}, false
 	}
-}
-
-func policyLabelFromResult(result openreportsv1alpha1.ReportResult) (string, bool) {
-	id, ok := policyIdentityFromResult(result)
-	return id.label, ok
 }
 
 func (c *controller) storeReport(ctx context.Context, observed, desired reportsv1.ReportInterface) error {

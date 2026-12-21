@@ -178,7 +178,7 @@ func TestScanResource_RejectsNamespacedPoliciesForOtherResourceNamespaces(t *tes
 					if result.EngineResponse != nil && len(result.EngineResponse.PolicyResponse.Rules) != 0 {
 						rule := result.EngineResponse.PolicyResponse.Rules[0]
 						patchedMarker := result.EngineResponse.PatchedResource.GetLabels()["k2-leak"]
-						t.Fatalf("RED: %s from %s evaluated cluster-scoped %s/%s: status=%s message=%q patched-marker=%q", tt.name, tt.policy.GetNamespace(), resource.GetKind(), resource.GetName(), rule.Status(), rule.Message(), patchedMarker)
+						t.Fatalf("%s from %s evaluated cluster-scoped %s/%s: status=%s message=%q patched-marker=%q", tt.name, tt.policy.GetNamespace(), resource.GetKind(), resource.GetName(), rule.Status(), rule.Message(), patchedMarker)
 					}
 				}
 				t.Fatalf("cross-namespace policy produced a scan result for cluster-scoped object: %+v", results)
