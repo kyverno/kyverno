@@ -4,7 +4,6 @@ import (
 	"context"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
-	vpolautogen "github.com/kyverno/kyverno/pkg/cel/policies/vpol/autogen"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	controllerutils "github.com/kyverno/kyverno/pkg/utils/controller"
 	datautils "github.com/kyverno/kyverno/pkg/utils/data"
@@ -26,16 +25,17 @@ func (c controller) updateVpolStatus(ctx context.Context, vpol *policiesv1beta1.
 		if conditionStatus.Ready == nil || conditionStatus.IsReady() != ready {
 			conditionStatus.Ready = &ready
 		}
-		// autogen
-		rules, err := vpolautogen.Autogen(vpol)
+		// autogen: keep the previous configs when autogen fails, and still write the conditions
+		status := vpol.GetStatus()
+		rules, err := vpolAutogenFn(vpol)
 		if err != nil {
-			return err
+			logger.Error(err, "failed to auto-generate validating policy rules, keeping the previous autogen configs", "policy", vpol.GetName())
+			rules = status.Autogen.Configs
 		}
 		autogenStatus := policiesv1beta1.ValidatingPolicyAutogenStatus{
 			Configs: rules,
 		}
 		// assign
-		status := vpol.GetStatus()
 		vpol.Status = policiesv1beta1.ValidatingPolicyStatus{
 			ConditionStatus: *conditionStatus,
 			Autogen:         autogenStatus,
@@ -69,16 +69,17 @@ func (c controller) updateNVpolStatus(ctx context.Context, nvpol *policiesv1beta
 		if conditionStatus.Ready == nil || conditionStatus.IsReady() != ready {
 			conditionStatus.Ready = &ready
 		}
-		// autogen
-		rules, err := vpolautogen.Autogen(vpol)
+		// autogen: keep the previous configs when autogen fails, and still write the conditions
+		status := vpol.GetStatus()
+		rules, err := vpolAutogenFn(vpol)
 		if err != nil {
-			return err
+			logger.Error(err, "failed to auto-generate namespaced validating policy rules, keeping the previous autogen configs", "policy", vpol.GetName())
+			rules = status.Autogen.Configs
 		}
 		autogenStatus := policiesv1beta1.ValidatingPolicyAutogenStatus{
 			Configs: rules,
 		}
 		// assign
-		status := vpol.GetStatus()
 		vpol.Status = policiesv1beta1.ValidatingPolicyStatus{
 			ConditionStatus: *conditionStatus,
 			Autogen:         autogenStatus,

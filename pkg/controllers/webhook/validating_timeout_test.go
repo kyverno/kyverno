@@ -66,7 +66,7 @@ func TestBuildWebhookRulesAppliesDefaultTimeout(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			webhooks := buildWebhookRules(
+			webhooks, _ := buildWebhookRules(
 				cfg,
 				"",
 				config.ValidatingPolicyWebhookName,
@@ -100,7 +100,7 @@ func TestBuildWebhookRulesFineGrainedExactMatchPolicyTimeout(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			webhooks := buildWebhookRules(
+			webhooks, _ := buildWebhookRules(
 				cfg,
 				"",
 				config.ValidatingPolicyWebhookName,

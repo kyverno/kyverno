@@ -47,7 +47,7 @@ func TestBuildWebhookRulesFineGrainedNamespacedImagePolicyAutogen(t *testing.T) 
 	cache := NewExpressionCache()
 	cache.AddPolicyExpressions(policy.GetMatchConditions())
 
-	webhooks := buildWebhookRules(
+	webhooks, _ := buildWebhookRules(
 		config.NewDefaultConfiguration(false),
 		"",
 		config.NamespacedImageValidatingPolicyValidateWebhookName,

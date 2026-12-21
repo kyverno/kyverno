@@ -109,7 +109,7 @@ func TestWebhookScopeMinimizedWhenAutogenVAPGenerated(t *testing.T) {
 			activePols, err := ctrl.getValidatingPolicies()
 			require.NoError(t, err)
 
-			webhooks := buildWebhookRules(
+			webhooks, _ := buildWebhookRules(
 				config.NewDefaultConfiguration(false),
 				"",
 				"kyverno-resource-validating-webhook-cfg",

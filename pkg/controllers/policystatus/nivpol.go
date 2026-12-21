@@ -2,10 +2,8 @@ package policystatus
 
 import (
 	"context"
-	"fmt"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
-	ivpolautogen "github.com/kyverno/kyverno/pkg/cel/policies/ivpol/autogen"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	controllerutils "github.com/kyverno/kyverno/pkg/utils/controller"
 	datautils "github.com/kyverno/kyverno/pkg/utils/data"
@@ -27,10 +25,11 @@ func (c controller) updateNivpolStatus(ctx context.Context, nivpol *policiesv1be
 		if conditionStatus.Ready == nil || conditionStatus.IsReady() != ready {
 			conditionStatus.Ready = &ready
 		}
-		// autogen
-		rules, err := ivpolautogen.Autogen(nivpol)
+		// autogen: keep the previous configs when autogen fails, and still write the conditions
+		rules, err := ivpolAutogenFn(nivpol)
 		if err != nil {
-			return fmt.Errorf("failed to build autogen rules for nivpol %s: %v", nivpol.GetName(), err)
+			logger.Error(err, "failed to auto-generate namespaced image validating policy rules, keeping the previous autogen configs", "policy", nivpol.GetName())
+			rules = nivpol.GetStatus().Autogen.Configs
 		}
 		autogenStatus := policiesv1beta1.ImageValidatingPolicyAutogenStatus{
 			Configs: rules,

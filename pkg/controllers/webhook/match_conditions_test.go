@@ -151,7 +151,7 @@ func TestBuildWebhookRules_NamespaceObjectMatchConditionsNotOffloaded(t *testing
 			}
 			expressionCache := NewExpressionCache()
 			expressionCache.AddPolicyExpressions(vpol.GetMatchConditions())
-			webhooks := buildWebhookRules(
+			webhooks, _ := buildWebhookRules(
 				config.NewDefaultConfiguration(false),
 				"",
 				config.ValidatingPolicyWebhookName,
