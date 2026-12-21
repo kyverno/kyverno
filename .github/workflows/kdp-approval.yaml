@@ -16,9 +16,11 @@
 # - The status is written through the API by pull_request_target and scheduled
 #   runs, which use this file from the default branch. Workflows from forks get
 #   a read-only token, so they can't write it.
-# - There is no review or manual trigger: a pull_request_review run would use
-#   the pull request's own copy of this file, and workflow_dispatch can run any
-#   branch's copy. The scheduled sweep picks up new approvals instead.
+# - Reviews arrive through workflow_run: kdp-review-event.yaml runs on
+#   pull_request_review with no permissions, and its completion starts this
+#   workflow from the default branch for that commit. A pull_request_review run
+#   here would use the pull request's own copy of this file, and
+#   workflow_dispatch can run any branch's copy, so neither is a trigger.
 # - An approval counts only for the commit it was given on, and renames count
 #   for both the old and the new path.
 # - Pull requests that share a head commit share the status, so the strictest
@@ -26,7 +28,8 @@
 # - Each pull request is re-read just before its status is written, and runs
 #   are serialized, so a result from older reads never replaces a newer one.
 # - Files come from the GraphQL snapshot, or from comparing the exact base and
-#   head commits. A diff at GitHub's 3000-file limit needs an approval.
+#   head commits for up to 300 files, or from the pull request file list beyond
+#   that. A diff at GitHub's 3000-file limit needs an approval.
 #
 # The script is tested by .github/tests/kdp-approval.test.mjs, which reads the
 # first `script: |` block of this file.
@@ -42,6 +45,11 @@ on:
       - ready_for_review
       # A new base branch changes the diff.
       - edited
+  workflow_run:
+    workflows:
+      - KDP review event
+    types:
+      - completed
   schedule:
     - cron: '*/10 * * * *'
 
@@ -71,6 +79,7 @@ jobs:
       - name: Sync status
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
+          retries: 3
           script: |
             const STATUS_CONTEXT = 'KDP approval';
             const WRITE_DELAY_MS = Number(process.env.WRITE_DELAY_MS ?? 250);
@@ -157,21 +166,35 @@ jobs:
               return toPr(res.repository.pullRequest);
             }
 
-            // GitHub lists at most this many files for a diff.
+            // The compare API returns at most 300 files, all on the first page; the pull request
+            // file list returns at most 3000.
+            const COMPARE_LIMIT = 300;
             const FILE_LIMIT = 3000;
 
+            const withPrevious = files =>
+              files.flatMap(f => (f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]));
+
             /**
-             * Changed paths, with the previous path of renamed files. The REST list compares the
-             * exact base and head commits read with the pull request, so a later push can't change
-             * it. Returns 'too-many' when GitHub's file limit may have cut the list short.
+             * Changed paths, with the previous path of renamed files, or 'too-many' when GitHub's
+             * file limit may have cut the list short, or null when the head moved while reading.
              */
             async function changedFiles(pr) {
               if (!pr.needRestFiles) return pr.files;
-              const files = await github.paginate(github.rest.repos.compareCommitsWithBasehead, {
-                owner, repo, basehead: `${pr.baseSha}...${pr.sha}`, per_page: 100,
-              }, res => res.data.files || []);
+              // Comparing the exact base and head commits can't pick up a later push.
+              const { data } = await github.rest.repos.compareCommitsWithBasehead({
+                owner, repo, basehead: `${pr.baseSha}...${pr.sha}`, per_page: 1,
+              });
+              const compared = data.files || [];
+              if (compared.length < COMPARE_LIMIT) return withPrevious(compared);
+              // Larger diffs: the pull request file list follows the pull request, so check that
+              // the head didn't move while reading it.
+              const files = await github.paginate(github.rest.pulls.listFiles, {
+                owner, repo, pull_number: pr.number, per_page: 100,
+              });
               if (files.length >= FILE_LIMIT) return 'too-many';
-              return files.flatMap(f => (f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]));
+              const { data: now } = await github.rest.pulls.get({ owner, repo, pull_number: pr.number });
+              if (now.head.sha !== pr.sha) return null;
+              return withPrevious(files);
             }
 
             async function allReviews(pr) {
@@ -231,6 +254,9 @@ jobs:
             if (context.eventName === 'pull_request_target') {
               const pr = await getPr(context.payload.pull_request.number);
               prs = [pr, ...(await siblings(pr))];
+            } else if (context.eventName === 'workflow_run') {
+              // A review on some commit: re-check the open pull requests with that head.
+              prs = await siblings({ sha: context.payload.workflow_run.head_sha, number: null });
             } else {
               prs = await listOpenPrs();
             }
@@ -242,6 +268,7 @@ jobs:
 
             async function evaluate(pr) {
               const files = await changedFiles(pr);
+              if (files === null) return null;
               return want(pr, files, await allReviews(pr), approvers);
             }
 
@@ -255,9 +282,18 @@ jobs:
                 continue;
               }
               let status = null;
+              let moved = false;
               for (const pr of fresh) {
                 const s = await evaluate(pr);
+                if (s === null) {
+                  moved = true;
+                  break;
+                }
                 if (!status || RANK[s.state] > RANK[status.state]) status = s;
+              }
+              if (moved) {
+                core.info(`${sha.slice(0, 7)}: a head moved while reading files; the next run updates it`);
+                continue;
               }
               const current = fresh[0].current;
               if (current && current.state === status.state && current.description === status.description) continue;

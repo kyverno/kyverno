@@ -22,7 +22,7 @@ const pr = (number, files, { reviews = [], current = null, moreFiles = false, mo
  * @param prs        GraphQL pull request nodes
  * @param restFiles  number -> files from the REST API, for PRs with more than 100 files
  */
-async function run({ event = 'schedule', approvers = APPROVERS, prs = [], restFiles = {}, restReviews = {}, associated = [], movedHeads = {}, payload = {} }) {
+async function run({ event = 'schedule', approvers = APPROVERS, prs = [], restFiles = {}, restReviews = {}, associated = [], movedHeads = {}, payload = {}, listedFiles = {}, restHead = {} }) {
   const core = fakeCore();
   const statuses = [];
   const github = {
@@ -57,6 +57,11 @@ async function run({ event = 'schedule', approvers = APPROVERS, prs = [], restFi
       },
       pulls: {
         listReviews: async a => ({ data: restReviews[a.pull_number] || [] }),
+        listFiles: async a => {
+          const files = listedFiles[a.pull_number] || [];
+          return { data: (typeof files === 'number' ? Array.from({ length: files }, (_, i) => `g${i}`) : files).map(f => (typeof f === 'string' ? { filename: f } : f)) };
+        },
+        get: async a => ({ data: { head: { sha: restHead[a.pull_number] || prs.find(p => p.number === a.pull_number).headRefOid } } }),
         list: async a => {
           assert.equal(a.state, 'open');
           return { data: associated };
@@ -195,9 +200,31 @@ test('a pull request whose head moves before the status is written is skipped', 
   assert.deepEqual(statuses, []);
 });
 
-test('a diff at the file limit fails closed', async () => {
-  const { statuses } = await run({ prs: [pr(1, ['a.go'], { moreFiles: true })], restFiles: { 1: 3000 } });
+test('a diff at the pull request file limit fails closed', async () => {
+  const { statuses } = await run({ prs: [pr(1, ['a.go'], { moreFiles: true })], restFiles: { 1: 300 }, listedFiles: { 1: 3000 } });
   assert.equal(statuses[0].state, 'pending');
+});
+
+test('a diff beyond the compare limit is read from the pull request file list', async () => {
+  const { statuses } = await run({ prs: [pr(1, ['a.go'], { moreFiles: true })], restFiles: { 1: 300 }, listedFiles: { 1: ['a.go', KDP] } });
+  assert.equal(statuses[0].state, 'pending');
+  const clean = await run({ prs: [pr(2, ['a.go'], { moreFiles: true })], restFiles: { 2: 300 }, listedFiles: { 2: 500 } });
+  assert.equal(clean.statuses[0].state, 'success');
+});
+
+test('a head that moves while the pull request file list is read is skipped', async () => {
+  const { statuses } = await run({ prs: [pr(1, ['a.go'], { moreFiles: true })], restFiles: { 1: 300 }, listedFiles: { 1: 500 }, restHead: { 1: 'newsha' } });
+  assert.deepEqual(statuses, []);
+});
+
+test('a workflow_run from a review re-checks the open pull requests on that commit', async () => {
+  const { statuses } = await run({
+    event: 'workflow_run',
+    payload: { workflow_run: { head_sha: 'sha5' } },
+    prs: [pr(5, [KDP], { reviews: [review('alice', 'DISMISSED')], current: { state: 'SUCCESS', description: 'Approved by KDP approver @alice' } })],
+    associated: [{ number: 5, state: 'open', head: { sha: 'sha5' } }, { number: 6, state: 'open', head: { sha: 'other' } }],
+  });
+  assert.deepEqual(statuses.map(s => [s.sha, s.state]), [['sha5', 'pending']]);
 });
 
 test('files beyond the first 100 are read by comparing the base and head commits', async () => {

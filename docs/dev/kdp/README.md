@@ -123,8 +123,8 @@ maintainer adds the label after you open the pull request, re-run the check.
    **KDP approval** status stays pending until someone listed in
    [`.github/KDP_APPROVERS`](../../../.github/KDP_APPROVERS) approves the
    latest commit, and [CODEOWNERS](../../../CODEOWNERS) assigns the review.
-   The status updates within about 10 minutes of an approval, and a new push
-   needs a new approval. A rejected KDP can also
+   The status updates shortly after each review, and a new push needs a new
+   approval. A rejected KDP can also
    merge with `status: rejected`, so the reasoning stays on record.
 
 Acceptance guides implementation, but it doesn't guarantee a release or a
