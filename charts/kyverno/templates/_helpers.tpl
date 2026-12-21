@@ -15,6 +15,24 @@
 {{- end -}}
 {{- end -}}
 
+{{/*
+"true" when a deployed controller runs with namespaced policies disabled, taking its featuresOverride into account.
+The upgrade gate uses it, so an override that disables namespaced policies for one controller is gated too.
+*/}}
+{{- define "kyverno.namespacedPolicies.disabledAnywhere" -}}
+{{- $disabled := false -}}
+{{- range $controller := list "admissionController" "backgroundController" "cleanupController" "reportsController" -}}
+  {{- $values := index $.Values $controller -}}
+  {{- if ne (toString $values.enabled) "false" -}}
+    {{- $features := mergeOverwrite (deepCopy $.Values.features) (deepCopy ($values.featuresOverride | default dict)) -}}
+    {{- if not $features.namespacedPolicies.enabled -}}
+      {{- $disabled = true -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- $disabled -}}
+{{- end -}}
+
 {{- define "kyverno.features.flags" -}}
 {{- $flags := list -}}
 {{- with .admissionReports -}}

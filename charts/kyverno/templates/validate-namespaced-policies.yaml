@@ -1,4 +1,4 @@
-{{- if and (not .Values.features.namespacedPolicies.enabled) (not .Values.upgrade.acknowledgeNamespacedPoliciesNotEnforced) -}}
+{{- if and (eq (include "kyverno.namespacedPolicies.disabledAnywhere" .) "true") (not .Values.upgrade.acknowledgeNamespacedPoliciesNotEnforced) -}}
   {{- $lines := list -}}
   {{- $total := 0 -}}
   {{- $maxNames := 5 -}}
@@ -64,6 +64,7 @@
     {{- $footer := list
       "  |"
       "  | To keep enforcing namespaced policies, set: features.namespacedPolicies.enabled=true"
+      "  | (and remove any <controller>.featuresOverride.namespacedPolicies.enabled=false)"
       "  |"
       "  | To acknowledge that namespaced policies found on this cluster are not enforced and proceed"
       "  | anyway, set: upgrade.acknowledgeNamespacedPoliciesNotEnforced=true"

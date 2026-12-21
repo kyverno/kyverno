@@ -1,5 +1,5 @@
 {{- if .Values.upgrade.namespacedPolicyCheck.enabled -}}
-{{- if not .Values.features.namespacedPolicies.enabled -}}
+{{- if eq (include "kyverno.namespacedPolicies.disabledAnywhere" .) "true" -}}
 {{- if not .Values.upgrade.acknowledgeNamespacedPoliciesNotEnforced -}}
 {{- if not .Values.global.templating.enabled -}}
 {{- $automountSAToken := .Values.upgrade.legacyPolicyCheck.serviceAccount.automountServiceAccountToken }}
