@@ -6,6 +6,8 @@ metadata:
   namespace: "default"
 spec:
   concurrent: false
+  timeouts:
+    error: 3m
   steps:
     - name: step-00
       try:

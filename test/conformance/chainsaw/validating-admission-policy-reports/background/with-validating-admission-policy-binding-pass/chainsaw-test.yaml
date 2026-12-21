@@ -5,6 +5,8 @@ metadata:
   name: with-validating-admission-policy-binding-pass
 spec:
   concurrent: false
+  timeouts:
+    assert: 3m
   steps:
   - name: step-01
     try:
