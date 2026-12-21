@@ -15,7 +15,6 @@ import (
 	datautils "github.com/kyverno/kyverno/pkg/utils/data"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/wait"
 )
 
 const (
@@ -204,8 +203,10 @@ func syncNamespacedDeletingPolicies(ctx context.Context, client versioned.Interf
 }
 
 type namespacedDisabledMarker struct {
-	logger logr.Logger
-	sync   func(context.Context) error
+	logger       logr.Logger
+	sync         func(context.Context) error
+	initialDelay time.Duration
+	maxDelay     time.Duration
 }
 
 // NewNamespacedDisabledMarker returns a controller for the admission controller. While namespaced policies are
@@ -213,8 +214,10 @@ type namespacedDisabledMarker struct {
 // Once they are enabled again, the policy status controller removes the mark.
 func NewNamespacedDisabledMarker(client versioned.Interface) controllers.Controller {
 	return namespacedDisabledMarker{
-		logger: logger.WithName(NamespacedDisabledMarkerName),
-		sync:   func(ctx context.Context) error { return markNamespacedPoliciesDisabled(ctx, client) },
+		logger:       logger.WithName(NamespacedDisabledMarkerName),
+		sync:         func(ctx context.Context) error { return markNamespacedPoliciesDisabled(ctx, client) },
+		initialDelay: time.Second,
+		maxDelay:     time.Minute,
 	}
 }
 
@@ -226,18 +229,26 @@ func NewNamespacedDeletingDisabledMarker(client versioned.Interface) controllers
 		sync: func(ctx context.Context) error {
 			return syncNamespacedDeletingPolicies(ctx, client, toggle.EnableNamespacedPolicies.Enabled())
 		},
+		initialDelay: time.Second,
+		maxDelay:     time.Minute,
 	}
 }
 
-// Run syncs once, retrying with backoff until it succeeds or ctx is done. Disabling namespaced policies restarts
-// the controllers, and no namespaced policy can be created while they are disabled, so one pass is enough.
+// Run syncs once, retrying at a capped interval until it succeeds or ctx is done. Disabling namespaced policies
+// restarts the controllers, and no namespaced policy can be created while they are disabled, so one pass is enough.
 func (m namespacedDisabledMarker) Run(ctx context.Context, _ int) {
-	backoff := wait.Backoff{Duration: time.Second, Factor: 2, Jitter: 0.1, Steps: 10, Cap: time.Minute}
-	_ = wait.ExponentialBackoffWithContext(ctx, backoff, func(ctx context.Context) (bool, error) {
-		if err := m.sync(ctx); err != nil {
-			m.logger.Error(err, "failed to update the status of namespaced policies, retrying")
-			return false, nil
+	delay := m.initialDelay
+	for {
+		err := m.sync(ctx)
+		if err == nil {
+			return
 		}
-		return true, nil
-	})
+		m.logger.Error(err, "failed to update the status of namespaced policies, retrying", "after", delay)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		delay = min(delay*2, m.maxDelay)
+	}
 }

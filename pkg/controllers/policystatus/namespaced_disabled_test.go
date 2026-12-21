@@ -2,7 +2,11 @@ package policystatus
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
+
+	"github.com/go-logr/logr"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/client/clientset/versioned/fake"
@@ -144,4 +148,42 @@ func TestReconcileClearsNamespacedDisabledMark(t *testing.T) {
 	}
 	got = c.reconcileConditions(ctx, engineapi.NewNamespacedGeneratingPolicy(ngpol))
 	assert.Nil(t, meta.FindStatusCondition(got.Conditions, string(ConditionTypeNamespacedPoliciesEnabled)))
+}
+
+func TestNamespacedDisabledMarkerRetriesUntilSuccess(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	m := namespacedDisabledMarker{
+		logger: logr.Discard(),
+		sync: func(context.Context) error {
+			calls++
+			if calls < 15 {
+				return errors.New("api server unavailable")
+			}
+			return nil
+		},
+		initialDelay: time.Microsecond,
+		maxDelay:     time.Millisecond,
+	}
+	m.Run(context.Background(), 1)
+	// more attempts than the previous finite backoff allowed: retries continue past the capped interval
+	assert.Equal(t, 15, calls)
+}
+
+func TestNamespacedDisabledMarkerStopsWithContext(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	calls := 0
+	m := namespacedDisabledMarker{
+		logger: logr.Discard(),
+		sync: func(context.Context) error {
+			calls++
+			cancel()
+			return errors.New("api server unavailable")
+		},
+		initialDelay: time.Hour,
+		maxDelay:     time.Hour,
+	}
+	m.Run(ctx, 1)
+	assert.Equal(t, 1, calls)
 }
