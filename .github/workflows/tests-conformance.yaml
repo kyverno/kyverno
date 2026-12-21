@@ -750,6 +750,13 @@ jobs:
           cluster_name: kind
           config: ./scripts/config/kind/default.yaml
       - name: Download kyverno images archive
+        id: download-artifact-1
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: kyverno.tar
+      - name: Download kyverno images archive (retry)
+        if: steps.download-artifact-1.outcome == 'failure'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: kyverno.tar
@@ -797,6 +804,13 @@ jobs:
         uses: ./.github/actions/release/restore
       # install tools
       - name: Download kyverno CLI archive
+        id: download-artifact-2
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: kubectl-kyverno
+      - name: Download kyverno CLI archive (retry)
+        if: steps.download-artifact-2.outcome == 'failure'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: kubectl-kyverno
@@ -830,9 +844,19 @@ jobs:
           cd ./test/conformance/chainsaw/cli
           chainsaw test --config .chainsaw.yaml --report-format JSON --report-path "$GITHUB_WORKSPACE/release-reports" --report-name cli
       - name: Retain CLI conformance test results
+        id: upload-artifact-1
+        continue-on-error: true
         if: always() && inputs.release-candidate
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
+          name: release-conformance-cli-${{ matrix.k8s-version }}-${{ github.run_attempt }}
+          path: release-reports
+          retention-days: 90
+      - name: Retain CLI conformance test results (retry)
+        if: always() && inputs.release-candidate && steps.upload-artifact-1.outcome == 'failure'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          overwrite: true
           name: release-conformance-cli-${{ matrix.k8s-version }}-${{ github.run_attempt }}
           path: release-reports
           retention-days: 90
@@ -854,7 +878,18 @@ jobs:
             --suite cli --k8s "$K8S_VERSION" --shard 0 --outcome "$OUTCOME" --job-url "$JOB_URL")"
           echo "artifact=$name" >> "$GITHUB_OUTPUT"
       - name: Upload reports
+        id: upload-artifact-2
+        continue-on-error: true
         if: always() && steps.reports.outputs.artifact != ''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ steps.reports.outputs.artifact }}
+          path: e2e-reports
+          overwrite: true
+          retention-days: 14
+          if-no-files-found: ignore
+      - name: Upload reports (retry)
+        if: always() && steps.reports.outputs.artifact != '' && steps.upload-artifact-2.outcome == 'failure'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ steps.reports.outputs.artifact }}
@@ -888,6 +923,13 @@ jobs:
           cluster_name: kind
           config: ./scripts/config/kind/default.yaml
       - name: Download kyverno images archive
+        id: download-artifact-3
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: kyverno.tar
+      - name: Download kyverno images archive (retry)
+        if: steps.download-artifact-3.outcome == 'failure'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: kyverno.tar
@@ -968,6 +1010,13 @@ jobs:
           cluster_name: kind
           config: ./scripts/config/kind/default.yaml
       - name: Download kyverno images archive
+        id: download-artifact-4
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: kyverno.tar
+      - name: Download kyverno images archive (retry)
+        if: steps.download-artifact-4.outcome == 'failure'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: kyverno.tar
@@ -1020,6 +1069,13 @@ jobs:
           config: ./scripts/config/kind/default.yaml
       # deploy kyverno
       - name: Download kyverno images archive
+        id: download-artifact-5
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: kyverno.tar
+      - name: Download kyverno images archive (retry)
+        if: steps.download-artifact-5.outcome == 'failure'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: kyverno.tar
@@ -1078,6 +1134,13 @@ jobs:
           cluster_name: kind
           config: ./scripts/config/kind/default.yaml
       - name: Download kyverno images archive
+        id: download-artifact-6
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: kyverno.tar
+      - name: Download kyverno images archive (retry)
+        if: steps.download-artifact-6.outcome == 'failure'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: kyverno.tar
