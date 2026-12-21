@@ -946,6 +946,7 @@ test-cli-local-mpols: $(CLI_BIN) ## Run local CLI MPOL tests
 test-cli-local-ivpols: $(CLI_BIN) ## Run local CLI IVPOL tests
 	@echo Running local cli ivpol tests... >&2
 	@$(CLI_BIN) test ./test/cli/test-image-validating-policy
+	@FLAG_ENABLE_MULTI_ARCH_IMAGE_VERIFICATION=true $(CLI_BIN) test ./test/cli/test-ivpol-multi-arch-fallback
 
 .PHONY: test-cli-local-dpols
 test-cli-local-dpols: $(CLI_BIN) ## Run local CLI IVPOL tests

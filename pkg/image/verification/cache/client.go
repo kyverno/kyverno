@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -26,15 +27,21 @@ const (
 )
 
 type cache struct {
-	logger  logr.Logger
-	maxSize int64
-	ttl     time.Duration
+	logger      logr.Logger
+	maxSize     int64
+	ttl         time.Duration
+	negativeTTL time.Duration
 
 	// keyed on a combination of attestation hash, attestor hash and image digest.
 	// its goal is to save work in two cases. this exact attestor hash has verified
 	// signature of this image digest within ttl, or this exact attestor has verified
 	// this exact group of attestations on that image within ttl.
 	cache *ristretto.Cache[string, any]
+}
+
+type negativeEntry struct {
+	count int
+	diags []NegativeDiagnostic
 }
 
 type Option = func(*cache) error
@@ -93,13 +100,63 @@ func WithTTLDuration(t time.Duration) Option {
 	}
 }
 
+func WithNegativeTTLDuration(t time.Duration) Option {
+	return func(c *cache) error {
+		if t < 0 {
+			return fmt.Errorf("negative cache TTL must be non-negative, got %v", t)
+		}
+		c.negativeTTL = t
+		return nil
+	}
+}
+
+func canonicalDigestRef(imageRef string) string {
+	if d, err := name.NewDigest(imageRef); err == nil {
+		return d.Name()
+	}
+	return imageRef
+}
+
+func canonicalizeAttestor(attestor v1beta1.Attestor) v1beta1.Attestor {
+	material := *attestor.DeepCopy()
+	material.Name = ""
+	if material.Cosign != nil {
+		if material.Cosign.Key != nil {
+			material.Cosign.Key.Expression = ""
+		}
+		if material.Cosign.Certificate != nil {
+			if material.Cosign.Certificate.Certificate != nil {
+				material.Cosign.Certificate.Certificate.Expression = ""
+			}
+			if material.Cosign.Certificate.CertificateChain != nil {
+				material.Cosign.Certificate.CertificateChain.Expression = ""
+			}
+		}
+		if material.Cosign.TrustedRoot != nil {
+			material.Cosign.TrustedRoot.Expression = ""
+		}
+	}
+	if material.Notary != nil {
+		if material.Notary.Certs != nil {
+			material.Notary.Certs.Expression = ""
+		}
+		if material.Notary.TSACerts != nil {
+			material.Notary.TSACerts.Expression = ""
+		}
+	}
+	return material
+}
+
 func generateKey(imageRef string, attestors []v1beta1.Attestor, attestation *v1beta1.Attestation) (string, error) {
+	imageRef = canonicalDigestRef(imageRef)
 	digests := make([]string, 0, len(attestors))
 	for _, attestor := range attestors {
 		// The name is a policy-local label; only the resolved material decides
 		// the verdict, so policies naming the same material differently share it.
-		material := attestor
-		material.Name = ""
+		// Similarly, CEL expression fields used to resolve key or certificate
+		// material dynamically are cleared so identical resolved material produces
+		// identical cache keys across policies.
+		material := canonicalizeAttestor(attestor)
 		digest, err := hashJSON(material)
 		if err != nil {
 			return "", fmt.Errorf("failed to encode attestor %q: %w", attestor.GetKey(), err)
@@ -217,6 +274,69 @@ func (c *cache) Get(imageRef string, attestors []v1beta1.Attestor, attestation *
 	}
 	payloads, _ := val.(map[string][]byte)
 	return true, clonePayloads(payloads), nil
+}
+
+func (c *cache) negativeKey(imageRef string, attestors []v1beta1.Attestor, attestation *v1beta1.Attestation, credentialScope string) (string, error) {
+	base, err := c.key(imageRef, attestors, attestation)
+	if err != nil || base == "" {
+		return "", err
+	}
+	var b strings.Builder
+	writeKeyPart(&b, "neg")
+	writeKeyPart(&b, credentialScope)
+	for _, a := range attestors {
+		writeKeyPart(&b, a.Name)
+	}
+	b.WriteString(base)
+	return b.String(), nil
+}
+
+func (c *cache) SetNegative(imageRef string, attestors []v1beta1.Attestor, attestation *v1beta1.Attestation, credentialScope string, count int, diags []NegativeDiagnostic) (bool, error) {
+	if c.negativeTTL <= 0 {
+		return false, nil
+	}
+	key, err := c.negativeKey(imageRef, attestors, attestation, credentialScope)
+	if err != nil || key == "" {
+		return false, err
+	}
+	cost := negativeEntryCost(diags)
+
+	c.cache.Del(key)
+	c.cache.SetWithTTL(key, negativeEntry{count: count, diags: slices.Clone(diags)}, cost, c.negativeTTL)
+	c.cache.Wait()
+	_, stored := c.cache.GetTTL(key)
+	if !stored {
+		c.logger.V(3).Info("image verify negative cache did not keep the entry, the cache is full or the entry is larger than --imageVerifyCacheMaxSize",
+			"image", imageRef, "cost", cost)
+	}
+	return stored, nil
+}
+
+func (c *cache) GetNegative(imageRef string, attestors []v1beta1.Attestor, attestation *v1beta1.Attestation, credentialScope string) (bool, int, []NegativeDiagnostic, error) {
+	if c.negativeTTL <= 0 {
+		return false, 0, nil, nil
+	}
+	key, err := c.negativeKey(imageRef, attestors, attestation, credentialScope)
+	if err != nil || key == "" {
+		return false, 0, nil, err
+	}
+	val, found := c.cache.Get(key)
+	if !found {
+		return false, 0, nil, nil
+	}
+	entry, ok := val.(negativeEntry)
+	if !ok {
+		return false, 0, nil, nil
+	}
+	return true, entry.count, slices.Clone(entry.diags), nil
+}
+
+func negativeEntryCost(diags []NegativeDiagnostic) int64 {
+	cost := int64(1)
+	for _, d := range diags {
+		cost += int64(len(d.Attestor) + len(d.Err))
+	}
+	return cost
 }
 
 // payloadCost estimates the memory footprint of a cache entry so ristretto's
