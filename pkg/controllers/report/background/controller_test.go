@@ -8,6 +8,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -33,12 +34,14 @@ import (
 	admissionregistrationv1beta1 "k8s.io/api/admissionregistration/v1beta1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimachineryvalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	kubescheme "k8s.io/client-go/kubernetes/scheme"
 	admissionregistrationv1listers "k8s.io/client-go/listers/admissionregistration/v1"
 	admissionregistrationv1beta1listers "k8s.io/client-go/listers/admissionregistration/v1beta1"
@@ -4800,132 +4803,183 @@ func TestReconcile_PolicyVersionsAnnotationTracksCollidingLabels(t *testing.T) {
 	})
 
 	t.Run("bindings_and_exceptions_with_bounded_annotation", func(t *testing.T) {
-		t.Run("i_annotation_excludes_bindings_and_vap_binding_rv_change_triggers_rescan", func(t *testing.T) {
-			// Initial RV "1" for VAP, MAP, VPol, and bindings; VAP binding then advances to "2".
+		t.Run("i_annotation_excludes_bindings_and_binding_rv_change_triggers_rescan", func(t *testing.T) {
+			// Initial RV "1" for VAP, MAP, VPol, and bindings; each table case advances only one binding RV to "2".
 			const (
 				initRV        = "1"
 				nextBindingRV = "2"
 			)
-			vpol := &policiesv1beta1.ValidatingPolicy{
-				ObjectMeta: metav1.ObjectMeta{Name: "binding-test-vpol", ResourceVersion: initRV},
-				Spec: policiesv1beta1.ValidatingPolicySpec{
-					MatchConstraints: cmMatch,
-					Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "binding test vpol"}},
+			cases := []struct {
+				name        string
+				advanceMAP  bool
+				wantScanned string
+			}{
+				{
+					name:        "vap_binding_rv_change",
+					advanceMAP:  false,
+					wantScanned: reportutils.LabelPrefixValidatingAdmissionPolicy + "binding-test-vap",
 				},
-			}
-			vap := &admissionregistrationv1.ValidatingAdmissionPolicy{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:            "binding-test-vap",
-					ResourceVersion: initRV,
-					Labels:          map[string]string{kyverno.LabelEnableVAPReporting: "true"},
-				},
-				Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
-					MatchConstraints: cmMatch,
-					Validations:      []admissionregistrationv1.Validation{{Expression: "true"}},
-				},
-			}
-			vapBind := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
-				ObjectMeta: metav1.ObjectMeta{Name: "binding-test-vap-bind", ResourceVersion: initRV},
-				Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
-					PolicyName:        vap.Name,
-					ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
-				},
-			}
-			mapPol := &admissionregistrationv1beta1.MutatingAdmissionPolicy{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:            "binding-test-map",
-					ResourceVersion: initRV,
-					Labels:          map[string]string{kyverno.LabelEnableVAPReporting: "true"},
-				},
-			}
-			mapBind := &admissionregistrationv1beta1.MutatingAdmissionPolicyBinding{
-				ObjectMeta: metav1.ObjectMeta{Name: "binding-test-map-bind", ResourceVersion: initRV},
-				Spec:       admissionregistrationv1beta1.MutatingAdmissionPolicyBindingSpec{PolicyName: mapPol.Name},
-			}
-
-			existingReport := &reportsv1.EphemeralReport{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:            cmUID,
-					Namespace:       nsName,
-					ResourceVersion: "10",
-					Labels:          map[string]string{reportutils.LabelResourceHash: cmHash},
-					Annotations:     map[string]string{annotationLastScanTime: time.Now().Format(time.RFC3339)},
-				},
-				Spec: reportsv1.EphemeralReportSpec{
-					Results: []openreportsv1alpha1.ReportResult{{
-						Source:      reportutils.SourceKyverno,
-						Policy:      nsName + "/classic-keep-bind",
-						Result:      openreports.StatusPass,
-						Description: "classic result",
-					}},
+				{
+					name:        "map_binding_rv_change",
+					advanceMAP:  true,
+					wantScanned: reportutils.LabelPrefixMutatingAdmissionPolicy + "binding-test-map",
 				},
 			}
 
-			ctrl, kyvernoClient, _ := newCollisionNamespacedHarness(t, existingReport, true, []*policiesv1beta1.ValidatingPolicy{vpol}, nil)
-			vapIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
-			if err := vapIdx.Add(vap); err != nil {
-				t.Fatal(err)
-			}
-			vapBindIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
-			if err := vapBindIdx.Add(vapBind); err != nil {
-				t.Fatal(err)
-			}
-			mapIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
-			if err := mapIdx.Add(mapPol); err != nil {
-				t.Fatal(err)
-			}
-			mapBindIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
-			if err := mapBindIdx.Add(mapBind); err != nil {
-				t.Fatal(err)
-			}
-			ctrl.vapLister = admissionregistrationv1listers.NewValidatingAdmissionPolicyLister(vapIdx)
-			ctrl.vapBindingLister = admissionregistrationv1listers.NewValidatingAdmissionPolicyBindingLister(vapBindIdx)
-			ctrl.mapLister = admissionregistrationv1beta1listers.NewMutatingAdmissionPolicyLister(mapIdx)
-			ctrl.mapBindingLister = admissionregistrationv1beta1listers.NewMutatingAdmissionPolicyBindingLister(mapBindIdx)
-			rec1 := &recordingScanner{}
-			ctrl.scanner = rec1
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					vpol := &policiesv1beta1.ValidatingPolicy{
+						ObjectMeta: metav1.ObjectMeta{Name: "binding-test-vpol", ResourceVersion: initRV},
+						Spec: policiesv1beta1.ValidatingPolicySpec{
+							MatchConstraints: cmMatch,
+							Validations:      []admissionregistrationv1.Validation{{Expression: "false", Message: "binding test vpol"}},
+						},
+					}
+					vap := &admissionregistrationv1.ValidatingAdmissionPolicy{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:            "binding-test-vap",
+							ResourceVersion: initRV,
+							Labels:          map[string]string{kyverno.LabelEnableVAPReporting: "true"},
+						},
+						Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
+							MatchConstraints: cmMatch,
+							Validations:      []admissionregistrationv1.Validation{{Expression: "true"}},
+						},
+					}
+					vapBind := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+						ObjectMeta: metav1.ObjectMeta{Name: "binding-test-vap-bind", ResourceVersion: initRV},
+						Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+							PolicyName:        vap.Name,
+							ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
+						},
+					}
+					mapPol := &admissionregistrationv1beta1.MutatingAdmissionPolicy{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:            "binding-test-map",
+							ResourceVersion: initRV,
+							Labels:          map[string]string{kyverno.LabelEnableVAPReporting: "true"},
+						},
+					}
+					mapBind := &admissionregistrationv1beta1.MutatingAdmissionPolicyBinding{
+						ObjectMeta: metav1.ObjectMeta{Name: "binding-test-map-bind", ResourceVersion: initRV},
+						Spec:       admissionregistrationv1beta1.MutatingAdmissionPolicyBindingSpec{PolicyName: mapPol.Name},
+					}
 
-			if err := ctrl.reconcile(context.Background(), logr.Discard(), nsName+"/"+cmUID, nsName, cmUID); err != nil {
-				t.Fatalf("turn1 reconcile: %v", err)
-			}
-			stored1, err := kyvernoClient.ReportsV1().EphemeralReports(nsName).Get(context.Background(), cmUID, metav1.GetOptions{})
-			if err != nil {
-				t.Fatalf("get turn1 report: %v", err)
-			}
-			if rawAnn := stored1.Annotations[annotationPolicyVersions]; rawAnn != "{}" {
-				t.Fatalf("annotation must never contain binding keys or non-colliding policies, want {}, got %q", rawAnn)
-			}
+					existingReport := &reportsv1.EphemeralReport{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:            cmUID,
+							Namespace:       nsName,
+							ResourceVersion: "10",
+							Labels:          map[string]string{reportutils.LabelResourceHash: cmHash},
+							Annotations:     map[string]string{annotationLastScanTime: time.Now().Format(time.RFC3339)},
+						},
+						Spec: reportsv1.EphemeralReportSpec{
+							Results: []openreportsv1alpha1.ReportResult{{
+								Source:      reportutils.SourceKyverno,
+								Policy:      nsName + "/classic-keep-bind",
+								Result:      openreports.StatusPass,
+								Description: "classic result",
+							}},
+						},
+					}
 
-			// Refresh lister with bounded "{}" report and advance ONLY the VAP binding RV ("1" -> "2").
-			refreshNamespacedLister(t, ctrl, stored1, true)
-			vapBindNext := vapBind.DeepCopy()
-			vapBindNext.ResourceVersion = nextBindingRV
-			if err := vapBindIdx.Update(vapBindNext); err != nil {
-				t.Fatal(err)
-			}
-			rec2 := &recordingScanner{}
-			ctrl.scanner = rec2
+					ctrl, kyvernoClient, _ := newCollisionNamespacedHarness(t, existingReport, true, []*policiesv1beta1.ValidatingPolicy{vpol}, nil)
+					vapIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+					if err := vapIdx.Add(vap); err != nil {
+						t.Fatal(err)
+					}
+					vapBindIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+					if err := vapBindIdx.Add(vapBind); err != nil {
+						t.Fatal(err)
+					}
+					mapIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+					if err := mapIdx.Add(mapPol); err != nil {
+						t.Fatal(err)
+					}
+					mapBindIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+					if err := mapBindIdx.Add(mapBind); err != nil {
+						t.Fatal(err)
+					}
+					ctrl.vapLister = admissionregistrationv1listers.NewValidatingAdmissionPolicyLister(vapIdx)
+					ctrl.vapBindingLister = admissionregistrationv1listers.NewValidatingAdmissionPolicyBindingLister(vapBindIdx)
+					ctrl.mapLister = admissionregistrationv1beta1listers.NewMutatingAdmissionPolicyLister(mapIdx)
+					ctrl.mapBindingLister = admissionregistrationv1beta1listers.NewMutatingAdmissionPolicyBindingLister(mapBindIdx)
+					rec1 := &recordingScanner{}
+					ctrl.scanner = rec1
 
-			_, want2, full2, err := ctrl.needsReconcile(
-				nsName, cmUID, cmHash,
-				[]admissionregistrationv1.ValidatingAdmissionPolicyBinding{*vapBindNext},
-				[]admissionregistrationv1beta1.MutatingAdmissionPolicyBinding{*mapBind},
-				engineapi.NewValidatingPolicy(vpol),
-				engineapi.NewValidatingAdmissionPolicy(vap),
-				engineapi.NewMutatingAdmissionPolicy(mapPol),
-			)
-			if err != nil {
-				t.Fatalf("turn2 needsReconcile: %v", err)
-			}
-			if !want2 || full2 {
-				t.Fatalf("expected VAP binding RV change to trigger partial reconcile, got (%v,%v)", want2, full2)
-			}
-			if err := ctrl.reconcile(context.Background(), logr.Discard(), nsName+"/"+cmUID, nsName, cmUID); err != nil {
-				t.Fatalf("turn2 reconcile: %v", err)
-			}
-			wantScanned := []string{reportutils.LabelPrefixValidatingAdmissionPolicy + vap.Name}
-			if gotScanned := rec2.snapshot(); !slices.Equal(gotScanned, wantScanned) {
-				t.Fatalf("expected VAP rescanned via binding label key (%v), got %v", wantScanned, gotScanned)
+					if err := ctrl.reconcile(context.Background(), logr.Discard(), nsName+"/"+cmUID, nsName, cmUID); err != nil {
+						t.Fatalf("turn1 reconcile: %v", err)
+					}
+					stored1, err := kyvernoClient.ReportsV1().EphemeralReports(nsName).Get(context.Background(), cmUID, metav1.GetOptions{})
+					if err != nil {
+						t.Fatalf("get turn1 report: %v", err)
+					}
+					if rawAnn := stored1.Annotations[annotationPolicyVersions]; rawAnn != "{}" {
+						t.Fatalf("annotation must never contain binding keys or non-colliding policies, want {}, got %q", rawAnn)
+					}
+
+					refreshNamespacedLister(t, ctrl, stored1, true)
+					vapBindForTurn2 := vapBind.DeepCopy()
+					mapBindForTurn2 := mapBind.DeepCopy()
+					if tc.advanceMAP {
+						mapBindForTurn2.ResourceVersion = nextBindingRV
+						if err := mapBindIdx.Update(mapBindForTurn2); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						vapBindForTurn2.ResourceVersion = nextBindingRV
+						if err := vapBindIdx.Update(vapBindForTurn2); err != nil {
+							t.Fatal(err)
+						}
+					}
+					rec2 := &recordingScanner{}
+					ctrl.scanner = rec2
+
+					_, want2, full2, err := ctrl.needsReconcile(
+						nsName, cmUID, cmHash,
+						[]admissionregistrationv1.ValidatingAdmissionPolicyBinding{*vapBindForTurn2},
+						[]admissionregistrationv1beta1.MutatingAdmissionPolicyBinding{*mapBindForTurn2},
+						engineapi.NewValidatingPolicy(vpol),
+						engineapi.NewValidatingAdmissionPolicy(vap),
+						engineapi.NewMutatingAdmissionPolicy(mapPol),
+					)
+					if err != nil {
+						t.Fatalf("turn2 needsReconcile: %v", err)
+					}
+					if !want2 || full2 {
+						t.Fatalf("expected binding RV change to trigger partial reconcile, got (%v,%v)", want2, full2)
+					}
+					if err := ctrl.reconcile(context.Background(), logr.Discard(), nsName+"/"+cmUID, nsName, cmUID); err != nil {
+						t.Fatalf("turn2 reconcile: %v", err)
+					}
+					wantScanned := []string{tc.wantScanned}
+					if gotScanned := rec2.snapshot(); !slices.Equal(gotScanned, wantScanned) {
+						t.Fatalf("expected only %v rescanned via binding label key, got %v", wantScanned, gotScanned)
+					}
+					stored2, err := kyvernoClient.ReportsV1().EphemeralReports(nsName).Get(context.Background(), cmUID, metav1.GetOptions{})
+					if err != nil {
+						t.Fatalf("get turn2 report: %v", err)
+					}
+					if rawAnn2 := stored2.Annotations[annotationPolicyVersions]; rawAnn2 != "{}" {
+						t.Fatalf("persisted annotation after binding rescan must remain {}, got %q", rawAnn2)
+					}
+
+					refreshNamespacedLister(t, ctrl, stored2, true)
+					_, want3, full3, err := ctrl.needsReconcile(
+						nsName, cmUID, cmHash,
+						[]admissionregistrationv1.ValidatingAdmissionPolicyBinding{*vapBindForTurn2},
+						[]admissionregistrationv1beta1.MutatingAdmissionPolicyBinding{*mapBindForTurn2},
+						engineapi.NewValidatingPolicy(vpol),
+						engineapi.NewValidatingAdmissionPolicy(vap),
+						engineapi.NewMutatingAdmissionPolicy(mapPol),
+					)
+					if err != nil {
+						t.Fatalf("turn3 needsReconcile: %v", err)
+					}
+					if want3 || full3 {
+						t.Fatalf("expected quiescence after binding rescan, got (%v,%v)", want3, full3)
+					}
+				})
 			}
 		})
 
@@ -6286,4 +6340,1161 @@ func TestAmbiguousPolicyIdentities(t *testing.T) {
 			}
 		})
 	}
+}
+
+type syntheticResultScanner struct {
+	mu             sync.Mutex
+	scanned        []string
+	skipIdentities map[string]bool
+	failIdentities map[string]error
+}
+
+func (s *syntheticResultScanner) ScanResource(
+	_ context.Context,
+	target unstructured.Unstructured,
+	_ schema.GroupVersionResource,
+	_ string,
+	_ *corev1.Namespace,
+	_ []admissionregistrationv1.ValidatingAdmissionPolicyBinding,
+	_ []admissionregistrationv1beta1.MutatingAdmissionPolicyBinding,
+	_ []*policiesv1beta1.PolicyException,
+	policies ...engineapi.GenericPolicy,
+) map[*engineapi.GenericPolicy]reportcontrollerutils.ScanResult {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	results := make(map[*engineapi.GenericPolicy]reportcontrollerutils.ScanResult, len(policies))
+	for i := range policies {
+		id := policyIdentityKey(policies[i])
+		s.scanned = append(s.scanned, id)
+		if err := s.failIdentities[id]; err != nil {
+			results[&policies[i]] = reportcontrollerutils.ScanResult{Error: err}
+			continue
+		}
+		var rules []engineapi.RuleResponse
+		if !s.skipIdentities[id] {
+			ruleName := "check"
+			if policies[i].AsValidatingAdmissionPolicy() != nil || policies[i].AsMutatingAdmissionPolicy() != nil {
+				ruleName = policies[i].GetName()
+			}
+			rules = []engineapi.RuleResponse{
+				*engineapi.RuleFail(ruleName, engineapi.Validation, "rv="+policies[i].GetResourceVersion(), nil),
+			}
+		}
+		resp := engineapi.EngineResponse{
+			Resource: target,
+			PolicyResponse: engineapi.PolicyResponse{
+				Rules: rules,
+			},
+		}.WithPolicy(policies[i])
+		results[&policies[i]] = reportcontrollerutils.ScanResult{EngineResponse: &resp}
+	}
+	return results
+}
+
+func (s *syntheticResultScanner) snapshot() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := slices.Clone(s.scanned)
+	slices.Sort(cp)
+	return cp
+}
+
+func (s *syntheticResultScanner) reset() {
+	s.mu.Lock()
+	s.scanned = nil
+	s.mu.Unlock()
+}
+
+func TestReconcile_OversizedCollisionAnnotationBoundedAndQuiescent(t *testing.T) {
+	prevReportingCfg := reportutils.ReportingCfg
+	reportutils.ReportingCfg = nil
+	reportutils.NewReportingConfig([]string{"pass", "fail", "warn", "error", "skip"}, "validate")
+	t.Cleanup(func() {
+		reportutils.ReportingCfg = prevReportingCfg
+	})
+
+	// Max-length DNS-1123 namespace (63 chars) and policy names (63 chars) so 1,500 colliding
+	// cluster/namespaced pairs exceed Kubernetes's 256 KiB total annotation limit in raw JSON
+	// while their 1,500 shared policy labels remain well under any object size cap.
+	maxNS := "ns-" + strings.Repeat("a", 56) + "-end"
+	if len(maxNS) != 63 {
+		t.Fatalf("expected 63-char namespace, got %d", len(maxNS))
+	}
+	const (
+		cmName     = "oversized-collision-cm"
+		cmUID      = "oversized-collision-cm-uid"
+		pairCount  = 1500
+		forceDelay = time.Hour
+	)
+
+	cm := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata":   map[string]any{"name": cmName, "namespace": maxNS},
+	}}
+	cmHash := reportutils.CalculateResourceHash(*cm)
+	fldPath := field.NewPath("metadata", "annotations")
+
+	type listerVariant struct {
+		name    string
+		useMeta bool
+	}
+	bothListers := []listerVariant{
+		{name: "full_ReportInterface_in_lister", useMeta: false},
+		{name: "PartialObjectMetadata_in_lister", useMeta: true},
+	}
+
+	make63CharPolicyName := func(idx int) string {
+		name := fmt.Sprintf("pol-%04d-%s", idx, strings.Repeat("p", 54))
+		if len(name) != 63 {
+			t.Fatalf("expected 63-char policy name, got %d (%q)", len(name), name)
+		}
+		return name
+	}
+
+	buildCollidingPairs := func(count int, clusterRV, namespacedRV string) (
+		[]*policiesv1beta1.ValidatingPolicy,
+		[]*policiesv1beta1.NamespacedValidatingPolicy,
+		[]engineapi.GenericPolicy,
+	) {
+		vpols := make([]*policiesv1beta1.ValidatingPolicy, count)
+		nvpols := make([]*policiesv1beta1.NamespacedValidatingPolicy, count)
+		generics := make([]engineapi.GenericPolicy, 0, count*2)
+		for i := range count {
+			pName := make63CharPolicyName(i)
+			vp := &policiesv1beta1.ValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: pName, ResourceVersion: clusterRV},
+			}
+			nvp := &policiesv1beta1.NamespacedValidatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: pName, Namespace: maxNS, ResourceVersion: namespacedRV},
+			}
+			vpols[i] = vp
+			nvpols[i] = nvp
+			generics = append(generics, engineapi.NewValidatingPolicy(vp), engineapi.NewNamespacedValidatingPolicy(nvp))
+		}
+		return vpols, nvpols, generics
+	}
+
+	newOversizedHarness := func(
+		t *testing.T,
+		existingReport *reportsv1.EphemeralReport,
+		useMeta bool,
+		vpols []*policiesv1beta1.ValidatingPolicy,
+		nvpols []*policiesv1beta1.NamespacedValidatingPolicy,
+	) (
+		*controller,
+		*versionedfake.Clientset,
+		cache.Indexer,
+		cache.Indexer,
+		*syntheticResultScanner,
+		*int,
+		*int,
+	) {
+		t.Helper()
+		scheme := runtime.NewScheme()
+		if err := kubescheme.AddToScheme(scheme); err != nil {
+			t.Fatal(err)
+		}
+		fakeClient, err := dclient.NewFakeClient(scheme, map[schema.GroupVersionResource]string{}, cm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "configmaps"}}))
+
+		vpolIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+		for _, vp := range vpols {
+			if err := vpolIdx.Add(vp); err != nil {
+				t.Fatal(err)
+			}
+		}
+		nvpolIdx := newTestPolicyIndexer()
+		for _, nvp := range nvpols {
+			if err := nvpolIdx.Add(nvp); err != nil {
+				t.Fatal(err)
+			}
+		}
+		nsIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+		if err := nsIdx.Add(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: maxNS}}); err != nil {
+			t.Fatal(err)
+		}
+		celpolexIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+		reportIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+		if existingReport != nil {
+			if useMeta {
+				if err := reportIdx.Add(&metav1.PartialObjectMetadata{ObjectMeta: *existingReport.ObjectMeta.DeepCopy()}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := reportIdx.Add(existingReport.DeepCopy()); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+
+		var kyvernoClient *versionedfake.Clientset
+		if existingReport != nil {
+			kyvernoClient = versionedfake.NewSimpleClientset(existingReport.DeepCopy())
+		} else {
+			initialReport := &reportsv1.EphemeralReport{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            cmUID,
+					Namespace:       maxNS,
+					ResourceVersion: "1",
+					Annotations: map[string]string{
+						reportutils.AnnotationResourceNamespace: maxNS,
+						reportutils.AnnotationResourceName:      cmName,
+					},
+				},
+			}
+			kyvernoClient = versionedfake.NewSimpleClientset(initialReport)
+		}
+		var createCalls, updateCalls int
+		kyvernoClient.PrependReactor("create", "ephemeralreports", func(k8stesting.Action) (bool, runtime.Object, error) {
+			createCalls++
+			return false, nil, nil
+		})
+		kyvernoClient.PrependReactor("update", "ephemeralreports", func(k8stesting.Action) (bool, runtime.Object, error) {
+			updateCalls++
+			return false, nil, nil
+		})
+
+		queue := workqueue.NewTypedRateLimitingQueueWithConfig(
+			workqueue.DefaultTypedControllerRateLimiter[string](),
+			workqueue.TypedRateLimitingQueueConfig[string]{Name: "test-oversized-collisions"},
+		)
+		t.Cleanup(queue.ShutDown)
+
+		scanner := &syntheticResultScanner{
+			skipIdentities: map[string]bool{},
+			failIdentities: map[string]error{},
+		}
+		ctrl := &controller{
+			client:        fakeClient,
+			kyvernoClient: kyvernoClient,
+			vpolLister:    policiesv1beta1listers.NewValidatingPolicyLister(vpolIdx),
+			nvpolLister:   &countingNamespacedValidatingPolicyLister{indexer: nvpolIdx},
+			nsLister:      corev1listers.NewNamespaceLister(nsIdx),
+			celpolexListener: celengine.NewPolicyExceptionLister(
+				policiesv1beta1listers.NewPolicyExceptionLister(celpolexIdx), "*",
+			),
+			bgscanrLister: cache.NewGenericLister(
+				reportIdx,
+				schema.GroupVersionResource{Group: "reports.kyverno.io", Version: "v1", Resource: "ephemeralreports"}.GroupResource(),
+			),
+			metadataCache: &fakeMetadataCache{
+				resource: reportresource.Resource{Name: cmName, Namespace: maxNS, Hash: cmHash},
+				gvk:      schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"},
+				gvr:      schema.GroupVersionResource{Version: "v1", Resource: "configmaps"},
+				exists:   true,
+			},
+			queue:         queue,
+			forceDelay:    forceDelay,
+			config:        config.NewDefaultConfiguration(false),
+			eventGen:      noopEventGen{},
+			policyReports: true,
+			scanner:       scanner,
+		}
+		return ctrl, kyvernoClient, vpolIdx, nvpolIdx, scanner, &createCalls, &updateCalls
+	}
+
+	refreshOversizedLister := func(t *testing.T, ctrl *controller, stored *reportsv1.EphemeralReport, useMeta bool) {
+		t.Helper()
+		idx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+		if useMeta {
+			if err := idx.Add(&metav1.PartialObjectMetadata{ObjectMeta: *stored.ObjectMeta.DeepCopy()}); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if err := idx.Add(stored.DeepCopy()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ctrl.bgscanrLister = cache.NewGenericLister(
+			idx,
+			schema.GroupVersionResource{Group: "reports.kyverno.io", Version: "v1", Resource: "ephemeralreports"}.GroupResource(),
+		)
+	}
+
+	assertValidAnnotations := func(t *testing.T, annotations map[string]string) int {
+		t.Helper()
+		if err := apimachineryvalidation.ValidateAnnotationsSize(annotations); err != nil {
+			t.Fatalf("annotations exceeded TotalAnnotationSizeLimitB (%d): %v", apimachineryvalidation.TotalAnnotationSizeLimitB, err)
+		}
+		if errs := apimachineryvalidation.ValidateAnnotations(annotations, fldPath); len(errs) != 0 {
+			t.Fatalf("ValidateAnnotations failed: %v", errs)
+		}
+		total := 0
+		for k, v := range annotations {
+			total += len(k) + len(v)
+		}
+		return total
+	}
+
+	t.Run("oversized_1500_max_length_colliding_pairs_bounded_within_256KiB_and_quiescent", func(t *testing.T) {
+		vpols, nvpols, generics := buildCollidingPairs(pairCount, "100", "200")
+		rawFull, err := json.Marshal(ambiguousPolicyIdentities(generics...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rawFull) <= apimachineryvalidation.TotalAnnotationSizeLimitB {
+			t.Fatalf("fixture must exceed 256 KiB unbounded, got %d bytes", len(rawFull))
+		}
+
+		for _, lv := range bothListers {
+			t.Run(lv.name, func(t *testing.T) {
+				ctrl, kyvernoClient, _, _, scanner, createCalls, updateCalls := newOversizedHarness(t, nil, lv.useMeta, vpols, nvpols)
+				key := maxNS + "/" + cmUID
+				if err := ctrl.reconcile(context.Background(), logr.Discard(), key, maxNS, cmUID); err != nil {
+					t.Fatalf("turn1 reconcile: %v", err)
+				}
+				if *updateCalls != 1 {
+					t.Fatalf("expected 1 write on turn1, got create=%d update=%d", *createCalls, *updateCalls)
+				}
+				stored1, err := kyvernoClient.ReportsV1().EphemeralReports(maxNS).Get(context.Background(), cmUID, metav1.GetOptions{})
+				if err != nil {
+					t.Fatalf("get turn1 report: %v", err)
+				}
+				totalBytes := assertValidAnnotations(t, stored1.Annotations)
+				if totalBytes > apimachineryvalidation.TotalAnnotationSizeLimitB {
+					t.Fatalf("expected total annotation bytes <= %d, got %d", apimachineryvalidation.TotalAnnotationSizeLimitB, totalBytes)
+				}
+				parsed := map[string]string{}
+				if err := json.Unmarshal([]byte(stored1.Annotations[annotationPolicyVersions]), &parsed); err != nil {
+					t.Fatalf("unmarshal policy-versions: %v", err)
+				}
+				digest, hasOverflow := parsed["_overflow"]
+				if !hasOverflow || len(digest) != 64 {
+					t.Fatalf("expected 64-hex _overflow digest in truncated annotation, got %q (present=%v)", digest, hasOverflow)
+				}
+				if len(parsed) <= 1 || len(parsed) >= pairCount*2 {
+					t.Fatalf("expected non-empty truncated prefix plus _overflow, got %d entries", len(parsed))
+				}
+				if len(stored1.Spec.Results) != pairCount*2 {
+					t.Fatalf("expected %d results on turn1, got %d", pairCount*2, len(stored1.Spec.Results))
+				}
+
+				refreshOversizedLister(t, ctrl, stored1, lv.useMeta)
+				scanner.reset()
+				*createCalls = 0
+				*updateCalls = 0
+
+				_, want2, full2, err := ctrl.needsReconcile(maxNS, cmUID, cmHash, nil, nil, generics...)
+				if err != nil {
+					t.Fatalf("turn2 needsReconcile: %v", err)
+				}
+				if want2 || full2 {
+					t.Fatalf("expected steady-state quiescence (false,false) after truncation, got (%v,%v)", want2, full2)
+				}
+				if err := ctrl.reconcile(context.Background(), logr.Discard(), key, maxNS, cmUID); err != nil {
+					t.Fatalf("turn2 reconcile: %v", err)
+				}
+				if gotScanned := scanner.snapshot(); len(gotScanned) != 0 {
+					t.Fatalf("expected 0 scans on quiescent turn2, got %d", len(gotScanned))
+				}
+				if *createCalls != 0 || *updateCalls != 0 {
+					t.Fatalf("expected 0 writes on quiescent turn2, got create=%d update=%d", *createCalls, *updateCalls)
+				}
+			})
+		}
+	})
+
+	t.Run("overflowed_tail_rv_change_with_unchanged_shared_label_triggers_rescan_without_duplicates", func(t *testing.T) {
+		for _, lv := range bothListers {
+			t.Run(lv.name, func(t *testing.T) {
+				vpols, nvpols, generics1 := buildCollidingPairs(pairCount, "100", "200")
+				ctrl, kyvernoClient, vpolIdx, _, scanner, _, updateCalls := newOversizedHarness(t, nil, lv.useMeta, vpols, nvpols)
+				key := maxNS + "/" + cmUID
+				if err := ctrl.reconcile(context.Background(), logr.Discard(), key, maxNS, cmUID); err != nil {
+					t.Fatalf("turn1 reconcile: %v", err)
+				}
+				stored1, err := kyvernoClient.ReportsV1().EphemeralReports(maxNS).Get(context.Background(), cmUID, metav1.GetOptions{})
+				if err != nil {
+					t.Fatalf("get turn1 report: %v", err)
+				}
+				assertValidAnnotations(t, stored1.Annotations)
+
+				parsed1 := map[string]string{}
+				if err := json.Unmarshal([]byte(stored1.Annotations[annotationPolicyVersions]), &parsed1); err != nil {
+					t.Fatalf("unmarshal turn1 policy-versions: %v", err)
+				}
+				tailIdx := pairCount - 1
+				tailName := make63CharPolicyName(tailIdx)
+				tailClusterID := reportutils.LabelPrefixValidatingPolicy + tailName
+				if _, recorded := parsed1[tailClusterID]; recorded {
+					t.Fatalf("expected %s to fall in the unrecorded overflow tail", tailClusterID)
+				}
+				sharedTailLabel := reportutils.LabelPrefixValidatingPolicy + tailName
+				if stored1.Labels[sharedTailLabel] != "200" {
+					t.Fatalf("expected shared tail label to hold namespaced RV 200, got %q", stored1.Labels[sharedTailLabel])
+				}
+
+				// Advance tail cluster policy RV from "100" to "200" so the shared label remains "200"
+				// (expectedLabels == actualLabels) and only the overflow digest changes.
+				updatedTailCluster := vpols[tailIdx].DeepCopy()
+				updatedTailCluster.ResourceVersion = "200"
+				if err := vpolIdx.Update(updatedTailCluster); err != nil {
+					t.Fatal(err)
+				}
+				vpols2 := slices.Clone(vpols)
+				vpols2[tailIdx] = updatedTailCluster
+				generics2 := make([]engineapi.GenericPolicy, 0, pairCount*2)
+				for i := range pairCount {
+					generics2 = append(generics2, engineapi.NewValidatingPolicy(vpols2[i]), engineapi.NewNamespacedValidatingPolicy(nvpols[i]))
+				}
+
+				refreshOversizedLister(t, ctrl, stored1, lv.useMeta)
+				scanner.reset()
+				*updateCalls = 0
+
+				_, want2, full2, err := ctrl.needsReconcile(maxNS, cmUID, cmHash, nil, nil, generics2...)
+				if err != nil {
+					t.Fatalf("turn2 needsReconcile: %v", err)
+				}
+				if !want2 || full2 {
+					t.Fatalf("expected overflow tail RV change to trigger partial reconcile (true,false), got (%v,%v)", want2, full2)
+				}
+				if err := ctrl.reconcile(context.Background(), logr.Discard(), key, maxNS, cmUID); err != nil {
+					t.Fatalf("turn2 reconcile: %v", err)
+				}
+				scanned2 := scanner.snapshot()
+				if !slices.Contains(scanned2, tailClusterID) {
+					t.Fatalf("expected overflow tail policy %s to be rescanned", tailClusterID)
+				}
+				for _, id := range scanned2 {
+					if _, wasRecorded := parsed1[id]; wasRecorded {
+						t.Fatalf("recorded prefix policy %s must not be rescanned when unchanged", id)
+					}
+				}
+
+				stored2, err := kyvernoClient.ReportsV1().EphemeralReports(maxNS).Get(context.Background(), cmUID, metav1.GetOptions{})
+				if err != nil {
+					t.Fatalf("get turn2 report: %v", err)
+				}
+				assertValidAnnotations(t, stored2.Annotations)
+				if len(stored2.Spec.Results) != pairCount*2 {
+					t.Fatalf("expected %d results without duplicates after overflow rescan, got %d", pairCount*2, len(stored2.Spec.Results))
+				}
+				var tailDescs []string
+				for _, r := range stored2.Spec.Results {
+					if r.Policy == tailName {
+						tailDescs = append(tailDescs, r.Description)
+					}
+				}
+				if !slices.Equal(tailDescs, []string{"rv=200"}) {
+					t.Fatalf("expected updated single tail cluster result rv=200, got %v", tailDescs)
+				}
+				parsed2 := map[string]string{}
+				if err := json.Unmarshal([]byte(stored2.Annotations[annotationPolicyVersions]), &parsed2); err != nil {
+					t.Fatalf("unmarshal turn2 policy-versions: %v", err)
+				}
+				if parsed2["_overflow"] == "" || parsed2["_overflow"] == parsed1["_overflow"] {
+					t.Fatalf("expected _overflow digest to update after tail RV change, before=%q after=%q", parsed1["_overflow"], parsed2["_overflow"])
+				}
+				_ = generics1
+
+				refreshOversizedLister(t, ctrl, stored2, lv.useMeta)
+				scanner.reset()
+				*updateCalls = 0
+				_, want3, full3, err := ctrl.needsReconcile(maxNS, cmUID, cmHash, nil, nil, generics2...)
+				if err != nil {
+					t.Fatalf("turn3 needsReconcile: %v", err)
+				}
+				if want3 || full3 {
+					t.Fatalf("expected turn3 quiescence (false,false), got (%v,%v)", want3, full3)
+				}
+			})
+		}
+	})
+
+	t.Run("overflowed_tail_equal_rv_deletion_with_zero_stored_results_rescans_survivor_without_touching_unchanged_vap", func(t *testing.T) {
+		for _, lv := range bothListers {
+			t.Run(lv.name, func(t *testing.T) {
+				vpols, nvpols, _ := buildCollidingPairs(pairCount, "100", "100")
+				tailIdx := pairCount - 1
+				tailName := make63CharPolicyName(tailIdx)
+				vpols[tailIdx].ResourceVersion = "99"
+				tailClusterID := reportutils.LabelPrefixValidatingPolicy + tailName
+				tailNamespacedID := reportutils.LabelPrefixValidatingPolicy + maxNS + "/" + tailName
+
+				keptVAP := &admissionregistrationv1.ValidatingAdmissionPolicy{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:            "kept-unchanged-vap",
+						ResourceVersion: "1",
+						Labels:          map[string]string{kyverno.LabelEnableVAPReporting: "true"},
+					},
+				}
+				keptVAPBind := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+					ObjectMeta: metav1.ObjectMeta{Name: "kept-unchanged-vap-bind", ResourceVersion: "1"},
+					Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+						PolicyName:        keptVAP.Name,
+						ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
+					},
+				}
+				vapID := reportutils.LabelPrefixValidatingAdmissionPolicy + keptVAP.Name
+
+				ctrl, kyvernoClient, vpolIdx, nvpolIdx, scanner, _, _ := newOversizedHarness(t, nil, lv.useMeta, vpols, nvpols)
+				vapIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+				if err := vapIdx.Add(keptVAP); err != nil {
+					t.Fatal(err)
+				}
+				vapBindIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+				if err := vapBindIdx.Add(keptVAPBind); err != nil {
+					t.Fatal(err)
+				}
+				ctrl.vapLister = admissionregistrationv1listers.NewValidatingAdmissionPolicyLister(vapIdx)
+				ctrl.vapBindingLister = admissionregistrationv1listers.NewValidatingAdmissionPolicyBindingLister(vapBindIdx)
+				// Tail namespaced policy emits zero stored results (e.g. matchCondition skip) while still writing RV "100" to the shared label.
+				scanner.skipIdentities[tailNamespacedID] = true
+
+				key := maxNS + "/" + cmUID
+				if err := ctrl.reconcile(context.Background(), logr.Discard(), key, maxNS, cmUID); err != nil {
+					t.Fatalf("turn1 reconcile: %v", err)
+				}
+				stored1, err := kyvernoClient.ReportsV1().EphemeralReports(maxNS).Get(context.Background(), cmUID, metav1.GetOptions{})
+				if err != nil {
+					t.Fatalf("get turn1 report: %v", err)
+				}
+				assertValidAnnotations(t, stored1.Annotations)
+
+				parsed1 := map[string]string{}
+				if err := json.Unmarshal([]byte(stored1.Annotations[annotationPolicyVersions]), &parsed1); err != nil {
+					t.Fatalf("unmarshal turn1 policy-versions: %v", err)
+				}
+				if _, recorded := parsed1[tailClusterID]; recorded {
+					t.Fatalf("expected %s to be unrecorded in overflow tail", tailClusterID)
+				}
+
+				// Delete the overflowed namespaced peer (which left zero stored results) and advance the
+				// surviving cluster policy RV from "99" to "100" so the shared label stays "100".
+				if err := nvpolIdx.Delete(nvpols[tailIdx]); err != nil {
+					t.Fatal(err)
+				}
+				updatedTailCluster := vpols[tailIdx].DeepCopy()
+				updatedTailCluster.ResourceVersion = "100"
+				if err := vpolIdx.Update(updatedTailCluster); err != nil {
+					t.Fatal(err)
+				}
+				generics2 := make([]engineapi.GenericPolicy, 0, pairCount*2)
+				for i := range pairCount {
+					if i == tailIdx {
+						generics2 = append(generics2, engineapi.NewValidatingPolicy(updatedTailCluster))
+						continue
+					}
+					generics2 = append(generics2, engineapi.NewValidatingPolicy(vpols[i]), engineapi.NewNamespacedValidatingPolicy(nvpols[i]))
+				}
+				generics2 = append(generics2, engineapi.NewValidatingAdmissionPolicy(keptVAP))
+
+				refreshOversizedLister(t, ctrl, stored1, lv.useMeta)
+				scanner.reset()
+				scanner.failIdentities[vapID] = errInjectedScan
+
+				_, want2, full2, err := ctrl.needsReconcile(
+					maxNS, cmUID, cmHash,
+					[]admissionregistrationv1.ValidatingAdmissionPolicyBinding{*keptVAPBind},
+					nil,
+					generics2...,
+				)
+				if err != nil {
+					t.Fatalf("turn2 needsReconcile: %v", err)
+				}
+				if !want2 || full2 {
+					t.Fatalf("expected overflow tail deletion to trigger partial reconcile (true,false), got (%v,%v)", want2, full2)
+				}
+				if err := ctrl.reconcile(context.Background(), logr.Discard(), key, maxNS, cmUID); err != nil {
+					t.Fatalf("turn2 reconcile must not rescan unchanged VAP: %v", err)
+				}
+				scanned2 := scanner.snapshot()
+				if !slices.Contains(scanned2, tailClusterID) {
+					t.Fatalf("expected surviving overflow tail cluster policy %s to be rescanned rather than trusting shared label", tailClusterID)
+				}
+				for _, id := range scanned2 {
+					if _, wasRecorded := parsed1[id]; wasRecorded {
+						t.Fatalf("recorded prefix policy %s must not be rescanned", id)
+					}
+				}
+
+				stored2, err := kyvernoClient.ReportsV1().EphemeralReports(maxNS).Get(context.Background(), cmUID, metav1.GetOptions{})
+				if err != nil {
+					t.Fatalf("get turn2 report: %v", err)
+				}
+				assertValidAnnotations(t, stored2.Annotations)
+				var tailDescs []string
+				for _, r := range stored2.Spec.Results {
+					if r.Policy == tailName {
+						tailDescs = append(tailDescs, r.Description)
+					}
+				}
+				if !slices.Equal(tailDescs, []string{"rv=100"}) {
+					t.Fatalf("expected surviving tail cluster policy refreshed to rv=100 without duplicates, got %v", tailDescs)
+				}
+				parsed2 := map[string]string{}
+				if err := json.Unmarshal([]byte(stored2.Annotations[annotationPolicyVersions]), &parsed2); err != nil {
+					t.Fatalf("unmarshal turn2 policy-versions: %v", err)
+				}
+				if parsed2["_overflow"] == "" || parsed2["_overflow"] == parsed1["_overflow"] {
+					t.Fatalf("expected _overflow digest to change when overflowed policy is deleted, before=%q after=%q", parsed1["_overflow"], parsed2["_overflow"])
+				}
+
+				refreshOversizedLister(t, ctrl, stored2, lv.useMeta)
+				_, want3, full3, err := ctrl.needsReconcile(
+					maxNS, cmUID, cmHash,
+					[]admissionregistrationv1.ValidatingAdmissionPolicyBinding{*keptVAPBind},
+					nil,
+					generics2...,
+				)
+				if err != nil {
+					t.Fatalf("turn3 needsReconcile: %v", err)
+				}
+				if want3 || full3 {
+					t.Fatalf("expected turn3 quiescence (false,false), got (%v,%v)", want3, full3)
+				}
+			})
+		}
+	})
+
+	t.Run("preexisting_user_annotations_exhausting_256KiB_budget_degrade_safely_and_quiesce", func(t *testing.T) {
+		clusterPol := &policiesv1beta1.ValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "shared-budget-pol", ResourceVersion: "10"},
+		}
+		tenantPol := &policiesv1beta1.NamespacedValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "shared-budget-pol", Namespace: maxNS, ResourceVersion: "20"},
+		}
+		generics := []engineapi.GenericPolicy{
+			engineapi.NewValidatingPolicy(clusterPol),
+			engineapi.NewNamespacedValidatingPolicy(tenantPol),
+		}
+		sharedLabel := reportutils.PolicyLabel(generics[0])
+
+		t.Run("already_at_or_above_256KiB_without_policy_versions_stays_quiescent_and_does_not_inflate", func(t *testing.T) {
+			for _, lv := range bothListers {
+				t.Run(lv.name, func(t *testing.T) {
+					nowStr := time.Now().Format(time.RFC3339)
+					const userKey = "user.example.io/preexisting-payload"
+					// Consume the entire 256 KiB budget before policy-versions is considered.
+					payloadLen := apimachineryvalidation.TotalAnnotationSizeLimitB - len(annotationLastScanTime) - len(nowStr) - len(userKey)
+					existingReport := &reportsv1.EphemeralReport{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:            cmUID,
+							Namespace:       maxNS,
+							ResourceVersion: "10",
+							Labels: map[string]string{
+								reportutils.LabelResourceHash: cmHash,
+								sharedLabel:                   "20",
+							},
+							Annotations: map[string]string{
+								annotationLastScanTime: nowStr,
+								userKey:                strings.Repeat("x", payloadLen),
+							},
+						},
+						Spec: reportsv1.EphemeralReportSpec{
+							Results: []openreportsv1alpha1.ReportResult{
+								{
+									Source:      reportutils.SourceValidatingPolicy,
+									Policy:      clusterPol.Name,
+									Result:      openreports.StatusFail,
+									Description: "rv=10",
+								},
+								{
+									Source:      reportutils.SourceValidatingPolicy,
+									Policy:      maxNS + "/" + tenantPol.Name,
+									Result:      openreports.StatusFail,
+									Description: "rv=20",
+								},
+							},
+						},
+					}
+					assertValidAnnotations(t, existingReport.Annotations)
+
+					ctrl, kyvernoClient, vpolIdx, _, scanner, _, updateCalls := newOversizedHarness(
+						t,
+						existingReport,
+						lv.useMeta,
+						[]*policiesv1beta1.ValidatingPolicy{clusterPol},
+						[]*policiesv1beta1.NamespacedValidatingPolicy{tenantPol},
+					)
+					key := maxNS + "/" + cmUID
+
+					_, want1, full1, err := ctrl.needsReconcile(maxNS, cmUID, cmHash, nil, nil, generics...)
+					if err != nil {
+						t.Fatalf("turn1 needsReconcile: %v", err)
+					}
+					if want1 || full1 {
+						t.Fatalf("expected quiescence (false,false) when user annotations leave 0 bytes for policy-versions, got (%v,%v)", want1, full1)
+					}
+					if err := ctrl.reconcile(context.Background(), logr.Discard(), key, maxNS, cmUID); err != nil {
+						t.Fatalf("turn1 reconcile: %v", err)
+					}
+					if *updateCalls != 0 || len(scanner.snapshot()) != 0 {
+						t.Fatalf("expected 0 updates and 0 scans, got update=%d scans=%v", *updateCalls, scanner.snapshot())
+					}
+
+					// Even when a policy RV changes so reconcile runs, policy-versions stays omitted without exceeding 256 KiB.
+					nextCluster := clusterPol.DeepCopy()
+					nextCluster.ResourceVersion = "30"
+					if err := vpolIdx.Update(nextCluster); err != nil {
+						t.Fatal(err)
+					}
+					if err := ctrl.reconcile(context.Background(), logr.Discard(), key, maxNS, cmUID); err != nil {
+						t.Fatalf("reconcile after RV advance under exhausted budget: %v", err)
+					}
+					stored, err := kyvernoClient.ReportsV1().EphemeralReports(maxNS).Get(context.Background(), cmUID, metav1.GetOptions{})
+					if err != nil {
+						t.Fatalf("get updated report: %v", err)
+					}
+					assertValidAnnotations(t, stored.Annotations)
+					if _, present := stored.Annotations[annotationPolicyVersions]; present {
+						t.Fatalf("expected %s omitted when user annotations exhaust 256 KiB", annotationPolicyVersions)
+					}
+				})
+			}
+		})
+
+		t.Run("insufficient_budget_for_overflow_digest_strips_stale_policy_versions_once_then_quiesces", func(t *testing.T) {
+			for _, lv := range bothListers {
+				t.Run(lv.name, func(t *testing.T) {
+					nowStr := time.Now().Format(time.RFC3339)
+					const userKey = "user.example.io/near-limit-payload"
+					// Leave 40 bytes for the policy-versions value: "{}" (2 B) fits, but neither the full colliding map nor _overflow (80 B) fits.
+					payloadLen := apimachineryvalidation.TotalAnnotationSizeLimitB - len(annotationLastScanTime) - len(nowStr) - len(userKey) - len(annotationPolicyVersions) - 40
+					existingReport := &reportsv1.EphemeralReport{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:            cmUID,
+							Namespace:       maxNS,
+							ResourceVersion: "10",
+							Labels: map[string]string{
+								reportutils.LabelResourceHash: cmHash,
+								sharedLabel:                   "20",
+							},
+							Annotations: map[string]string{
+								annotationLastScanTime:   nowStr,
+								userKey:                  strings.Repeat("y", payloadLen),
+								annotationPolicyVersions: "{}",
+							},
+						},
+						Spec: reportsv1.EphemeralReportSpec{
+							Results: []openreportsv1alpha1.ReportResult{{
+								Source:      reportutils.SourceValidatingPolicy,
+								Policy:      clusterPol.Name,
+								Result:      openreports.StatusFail,
+								Description: "rv=10",
+							}},
+						},
+					}
+					assertValidAnnotations(t, existingReport.Annotations)
+
+					ctrl, kyvernoClient, _, _, scanner, _, updateCalls := newOversizedHarness(
+						t,
+						existingReport,
+						lv.useMeta,
+						[]*policiesv1beta1.ValidatingPolicy{clusterPol},
+						[]*policiesv1beta1.NamespacedValidatingPolicy{tenantPol},
+					)
+					key := maxNS + "/" + cmUID
+
+					_, want1, full1, err := ctrl.needsReconcile(maxNS, cmUID, cmHash, nil, nil, generics...)
+					if err != nil {
+						t.Fatalf("turn1 needsReconcile: %v", err)
+					}
+					if !want1 || full1 {
+						t.Fatalf("expected one partial reconcile (true,false) to strip stale policy-versions under 40B budget, got (%v,%v)", want1, full1)
+					}
+					if err := ctrl.reconcile(context.Background(), logr.Discard(), key, maxNS, cmUID); err != nil {
+						t.Fatalf("turn1 reconcile: %v", err)
+					}
+					stored1, err := kyvernoClient.ReportsV1().EphemeralReports(maxNS).Get(context.Background(), cmUID, metav1.GetOptions{})
+					if err != nil {
+						t.Fatalf("get turn1 report: %v", err)
+					}
+					assertValidAnnotations(t, stored1.Annotations)
+					if _, present := stored1.Annotations[annotationPolicyVersions]; present {
+						t.Fatalf("expected %s stripped when colliding state cannot fit 40B value budget", annotationPolicyVersions)
+					}
+
+					refreshOversizedLister(t, ctrl, stored1, lv.useMeta)
+					scanner.reset()
+					*updateCalls = 0
+					_, want2, full2, err := ctrl.needsReconcile(maxNS, cmUID, cmHash, nil, nil, generics...)
+					if err != nil {
+						t.Fatalf("turn2 needsReconcile: %v", err)
+					}
+					if want2 || full2 {
+						t.Fatalf("expected turn2 quiescence (false,false) after stripping policy-versions, got (%v,%v)", want2, full2)
+					}
+				})
+			}
+		})
+	})
+
+	t.Run("full_reconcile_stamps_last_scan_time_before_computing_remaining_annotation_budget", func(t *testing.T) {
+		clusterPol := &policiesv1beta1.ValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "stamp-order-pol", ResourceVersion: "1"},
+		}
+		tenantPol := &policiesv1beta1.NamespacedValidatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "stamp-order-pol", Namespace: maxNS, ResourceVersion: "2"},
+		}
+		generics := []engineapi.GenericPolicy{
+			engineapi.NewValidatingPolicy(clusterPol),
+			engineapi.NewNamespacedValidatingPolicy(tenantPol),
+		}
+		fullJSON, err := json.Marshal(ambiguousPolicyIdentities(generics...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		const userKey = "user.example.io/tight-budget"
+		// Leave room for policy-versions ONLY if last-scan-time were forgotten; once last-scan-time is stamped,
+		// the full map no longer fits and must fall back cleanly within 256 KiB.
+		payloadLen := apimachineryvalidation.TotalAnnotationSizeLimitB - len(userKey) - len(annotationPolicyVersions) - len(fullJSON)
+		existingWithoutScanTime := &reportsv1.EphemeralReport{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            cmUID,
+				Namespace:       maxNS,
+				ResourceVersion: "10",
+				Labels:          map[string]string{reportutils.LabelResourceHash: cmHash},
+				Annotations: map[string]string{
+					userKey: strings.Repeat("z", payloadLen),
+				},
+			},
+		}
+
+		ctrl, kyvernoClient, _, _, _, _, _ := newOversizedHarness(
+			t,
+			existingWithoutScanTime,
+			false,
+			[]*policiesv1beta1.ValidatingPolicy{clusterPol},
+			[]*policiesv1beta1.NamespacedValidatingPolicy{tenantPol},
+		)
+		if err := ctrl.reconcile(context.Background(), logr.Discard(), maxNS+"/"+cmUID, maxNS, cmUID); err != nil {
+			t.Fatalf("full reconcile without last-scan-time: %v", err)
+		}
+		stored, err := kyvernoClient.ReportsV1().EphemeralReports(maxNS).Get(context.Background(), cmUID, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get stored report: %v", err)
+		}
+		assertValidAnnotations(t, stored.Annotations)
+		if stored.Annotations[annotationLastScanTime] == "" {
+			t.Fatalf("expected %s to be stamped", annotationLastScanTime)
+		}
+	})
+
+	t.Run("oversized_json_is_byte_identical_across_repeated_reconciles_with_reordered_policies", func(t *testing.T) {
+		vpolsFwd, nvpolsFwd, _ := buildCollidingPairs(pairCount, "100", "200")
+		vpolsRev := slices.Clone(vpolsFwd)
+		slices.Reverse(vpolsRev)
+		nvpolsRev := slices.Clone(nvpolsFwd)
+		slices.Reverse(nvpolsRev)
+
+		ctrlA, clientA, _, _, _, _, _ := newOversizedHarness(t, nil, true, vpolsFwd, nvpolsFwd)
+		key := maxNS + "/" + cmUID
+		if err := ctrlA.reconcile(context.Background(), logr.Discard(), key, maxNS, cmUID); err != nil {
+			t.Fatalf("forward reconcile: %v", err)
+		}
+		storedA, err := clientA.ReportsV1().EphemeralReports(maxNS).Get(context.Background(), cmUID, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get forward report: %v", err)
+		}
+		assertValidAnnotations(t, storedA.Annotations)
+
+		ctrlB, clientB, _, _, _, _, _ := newOversizedHarness(t, nil, true, vpolsRev, nvpolsRev)
+		if err := ctrlB.reconcile(context.Background(), logr.Discard(), key, maxNS, cmUID); err != nil {
+			t.Fatalf("reverse reconcile: %v", err)
+		}
+		storedB, err := clientB.ReportsV1().EphemeralReports(maxNS).Get(context.Background(), cmUID, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get reverse report: %v", err)
+		}
+		assertValidAnnotations(t, storedB.Annotations)
+
+		rawA := storedA.Annotations[annotationPolicyVersions]
+		rawB := storedB.Annotations[annotationPolicyVersions]
+		if rawA != rawB {
+			t.Fatalf("expected byte-identical policy-versions JSON across calls with same set, lenA=%d lenB=%d", len(rawA), len(rawB))
+		}
+		parsedA := map[string]string{}
+		if err := json.Unmarshal([]byte(rawA), &parsedA); err != nil {
+			t.Fatalf("unmarshal forward policy-versions: %v", err)
+		}
+		if len(parsedA["_overflow"]) != 64 || len(parsedA) <= 1 || len(parsedA) >= pairCount*2 {
+			t.Fatalf("expected truncated prefix with 64-hex _overflow digest, got entries=%d overflow=%q", len(parsedA), parsedA["_overflow"])
+		}
+
+		// Repeat across 6 independent reconciles (each builds a fresh Go map with a new hash seed)
+		// and verify malformed _overflow triggers reconciliation rather than matching as a policy key.
+		for trial := range 6 {
+			vpolsTrial := slices.Clone(vpolsFwd)
+			nvpolsTrial := slices.Clone(nvpolsFwd)
+			if trial%2 == 1 {
+				slices.Reverse(vpolsTrial)
+				slices.Reverse(nvpolsTrial)
+			}
+			ctrlT, clientT, _, _, _, _, _ := newOversizedHarness(t, nil, true, vpolsTrial, nvpolsTrial)
+			if err := ctrlT.reconcile(context.Background(), logr.Discard(), key, maxNS, cmUID); err != nil {
+				t.Fatalf("trial %d reconcile: %v", trial, err)
+			}
+			storedT, err := clientT.ReportsV1().EphemeralReports(maxNS).Get(context.Background(), cmUID, metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("trial %d get report: %v", trial, err)
+			}
+			if got := storedT.Annotations[annotationPolicyVersions]; got != rawA {
+				t.Fatalf("trial %d produced different policy-versions JSON", trial)
+			}
+		}
+
+		corruptOverflow := storedA.DeepCopy()
+		corruptOverflow.Annotations[annotationPolicyVersions] = `{"_overflow":"not-valid-hex"}`
+		refreshOversizedLister(t, ctrlA, corruptOverflow, false)
+		_, _, genericsAll := buildCollidingPairs(pairCount, "100", "200")
+		_, wantCorrupt, fullCorrupt, err := ctrlA.needsReconcile(maxNS, cmUID, cmHash, nil, nil, genericsAll...)
+		if err != nil {
+			t.Fatalf("corrupt _overflow needsReconcile: %v", err)
+		}
+		if !wantCorrupt || fullCorrupt {
+			t.Fatalf("expected malformed _overflow to trigger partial reconcile (true,false), got (%v,%v)", wantCorrupt, fullCorrupt)
+		}
+	})
+
+	t.Run("overflow_active_new_policy_sorting_before_recorded_prefix_at_matching_shared_label_rv_rescans_without_touching_recorded_prefix", func(t *testing.T) {
+		for _, lv := range bothListers {
+			t.Run(lv.name, func(t *testing.T) {
+				vpols, nvpols, _ := buildCollidingPairs(pairCount, "100", "200")
+				earlyName := "aaa-0000-" + strings.Repeat("a", 54)
+				if len(earlyName) != 63 {
+					t.Fatalf("expected 63-char early policy name, got %d", len(earlyName))
+				}
+				earlyNamespaced := &policiesv1beta1.NamespacedValidatingPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: earlyName, Namespace: maxNS, ResourceVersion: "200"},
+				}
+				earlyClusterID := reportutils.LabelPrefixValidatingPolicy + earlyName
+				earlyNamespacedID := reportutils.LabelPrefixValidatingPolicy + maxNS + "/" + earlyName
+
+				nvpolsTurn1 := append(slices.Clone(nvpols), earlyNamespaced)
+				ctrl, kyvernoClient, vpolIdx, nvpolIdx, scanner, _, _ := newOversizedHarness(t, nil, lv.useMeta, vpols, nvpolsTurn1)
+				// Early namespaced policy emits zero stored results while writing RV "200" to the shared label.
+				scanner.skipIdentities[earlyNamespacedID] = true
+
+				key := maxNS + "/" + cmUID
+				if err := ctrl.reconcile(context.Background(), logr.Discard(), key, maxNS, cmUID); err != nil {
+					t.Fatalf("turn1 reconcile: %v", err)
+				}
+				stored1, err := kyvernoClient.ReportsV1().EphemeralReports(maxNS).Get(context.Background(), cmUID, metav1.GetOptions{})
+				if err != nil {
+					t.Fatalf("get turn1 report: %v", err)
+				}
+				assertValidAnnotations(t, stored1.Annotations)
+
+				parsed1 := map[string]string{}
+				if err := json.Unmarshal([]byte(stored1.Annotations[annotationPolicyVersions]), &parsed1); err != nil {
+					t.Fatalf("unmarshal turn1 policy-versions: %v", err)
+				}
+				var maxRecorded string
+				for id := range parsed1 {
+					if id != "_overflow" && id > maxRecorded {
+						maxRecorded = id
+					}
+				}
+				if !(earlyClusterID < maxRecorded) {
+					t.Fatalf("expected %s to sort lexicographically before maxRecorded %s", earlyClusterID, maxRecorded)
+				}
+				if _, recorded := parsed1[earlyClusterID]; recorded {
+					t.Fatalf("expected %s not to be recorded on turn1", earlyClusterID)
+				}
+
+				// Replace earlyNamespaced (0 stored results) with earlyCluster at the same RV "200" so the
+				// shared label stays "200" while earlyClusterID < maxRecorded, and advance one overflowed tail RV.
+				if err := nvpolIdx.Delete(earlyNamespaced); err != nil {
+					t.Fatal(err)
+				}
+				earlyCluster := &policiesv1beta1.ValidatingPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: earlyName, ResourceVersion: "200"},
+				}
+				if err := vpolIdx.Add(earlyCluster); err != nil {
+					t.Fatal(err)
+				}
+				tailIdx := pairCount - 1
+				updatedTailCluster := vpols[tailIdx].DeepCopy()
+				updatedTailCluster.ResourceVersion = "200"
+				if err := vpolIdx.Update(updatedTailCluster); err != nil {
+					t.Fatal(err)
+				}
+
+				generics2 := make([]engineapi.GenericPolicy, 0, pairCount*2+1)
+				generics2 = append(generics2, engineapi.NewValidatingPolicy(earlyCluster))
+				for i := range pairCount {
+					vp := vpols[i]
+					if i == tailIdx {
+						vp = updatedTailCluster
+					}
+					generics2 = append(generics2, engineapi.NewValidatingPolicy(vp), engineapi.NewNamespacedValidatingPolicy(nvpols[i]))
+				}
+
+				refreshOversizedLister(t, ctrl, stored1, lv.useMeta)
+				scanner.reset()
+
+				_, want2, full2, err := ctrl.needsReconcile(maxNS, cmUID, cmHash, nil, nil, generics2...)
+				if err != nil {
+					t.Fatalf("turn2 needsReconcile: %v", err)
+				}
+				if !want2 || full2 {
+					t.Fatalf("expected partial reconcile (true,false), got (%v,%v)", want2, full2)
+				}
+				if err := ctrl.reconcile(context.Background(), logr.Discard(), key, maxNS, cmUID); err != nil {
+					t.Fatalf("turn2 reconcile: %v", err)
+				}
+				scanned2 := scanner.snapshot()
+				if !slices.Contains(scanned2, earlyClusterID) {
+					t.Fatalf("expected new unrecorded policy %s (< maxRecorded %s) to be scanned instead of trusting shared label", earlyClusterID, maxRecorded)
+				}
+				for _, id := range scanned2 {
+					if _, wasRecorded := parsed1[id]; wasRecorded {
+						t.Fatalf("recorded prefix policy %s must not be rescanned when unchanged", id)
+					}
+				}
+
+				stored2, err := kyvernoClient.ReportsV1().EphemeralReports(maxNS).Get(context.Background(), cmUID, metav1.GetOptions{})
+				if err != nil {
+					t.Fatalf("get turn2 report: %v", err)
+				}
+				assertValidAnnotations(t, stored2.Annotations)
+				var earlyDescs []string
+				for _, r := range stored2.Spec.Results {
+					if r.Policy == earlyName {
+						earlyDescs = append(earlyDescs, r.Description)
+					}
+				}
+				if !slices.Equal(earlyDescs, []string{"rv=200"}) {
+					t.Fatalf("expected fresh result rv=200 for %s, got %v", earlyName, earlyDescs)
+				}
+
+				refreshOversizedLister(t, ctrl, stored2, lv.useMeta)
+				_, want3, full3, err := ctrl.needsReconcile(maxNS, cmUID, cmHash, nil, nil, generics2...)
+				if err != nil {
+					t.Fatalf("turn3 needsReconcile: %v", err)
+				}
+				if want3 || full3 {
+					t.Fatalf("expected turn3 quiescence (false,false), got (%v,%v)", want3, full3)
+				}
+			})
+		}
+	})
+
+	t.Run("tight_budget_fitting_only_overflow_sentinel_with_zero_explicit_keys_quiesces_and_rescans_on_change", func(t *testing.T) {
+		for _, lv := range bothListers {
+			t.Run(lv.name, func(t *testing.T) {
+				pName := make63CharPolicyName(0)
+				clusterPol := &policiesv1beta1.ValidatingPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: pName, ResourceVersion: "100"},
+				}
+				tenantPol := &policiesv1beta1.NamespacedValidatingPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: pName, Namespace: maxNS, ResourceVersion: "200"},
+				}
+				generics1 := []engineapi.GenericPolicy{
+					engineapi.NewValidatingPolicy(clusterPol),
+					engineapi.NewNamespacedValidatingPolicy(tenantPol),
+				}
+				sharedLabel := reportutils.PolicyLabel(generics1[0])
+
+				nowStr := time.Now().Format(time.RFC3339)
+				const userKey = "user.example.io/sentinel-only-budget"
+				// Leave 100 bytes for the policy-versions value: {"_overflow":"<64-hex>"} (80 B) fits,
+				// while adding even one 63-char colliding identity (>85 B extra) does not fit.
+				payloadLen := apimachineryvalidation.TotalAnnotationSizeLimitB - len(annotationLastScanTime) - len(nowStr) - len(userKey) - len(annotationPolicyVersions) - 100
+				existingReport := &reportsv1.EphemeralReport{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:            cmUID,
+						Namespace:       maxNS,
+						ResourceVersion: "10",
+						Labels: map[string]string{
+							reportutils.LabelResourceHash: cmHash,
+							sharedLabel:                   "200",
+						},
+						Annotations: map[string]string{
+							annotationLastScanTime: nowStr,
+							userKey:                strings.Repeat("s", payloadLen),
+						},
+					},
+				}
+
+				ctrl, kyvernoClient, vpolIdx, _, scanner, _, updateCalls := newOversizedHarness(
+					t,
+					existingReport,
+					lv.useMeta,
+					[]*policiesv1beta1.ValidatingPolicy{clusterPol},
+					[]*policiesv1beta1.NamespacedValidatingPolicy{tenantPol},
+				)
+				key := maxNS + "/" + cmUID
+
+				if err := ctrl.reconcile(context.Background(), logr.Discard(), key, maxNS, cmUID); err != nil {
+					t.Fatalf("turn1 reconcile: %v", err)
+				}
+				stored1, err := kyvernoClient.ReportsV1().EphemeralReports(maxNS).Get(context.Background(), cmUID, metav1.GetOptions{})
+				if err != nil {
+					t.Fatalf("get turn1 report: %v", err)
+				}
+				assertValidAnnotations(t, stored1.Annotations)
+
+				parsed1 := map[string]string{}
+				if err := json.Unmarshal([]byte(stored1.Annotations[annotationPolicyVersions]), &parsed1); err != nil {
+					t.Fatalf("unmarshal turn1 policy-versions: %v", err)
+				}
+				if len(parsed1) != 1 || len(parsed1["_overflow"]) != 64 {
+					t.Fatalf("expected sentinel-only JSON with 0 explicit keys and 64-hex _overflow, got %v", parsed1)
+				}
+
+				// Turn 2: steady-state quiescence with 0 explicit keys.
+				refreshOversizedLister(t, ctrl, stored1, lv.useMeta)
+				scanner.reset()
+				*updateCalls = 0
+				_, want2, full2, err := ctrl.needsReconcile(maxNS, cmUID, cmHash, nil, nil, generics1...)
+				if err != nil {
+					t.Fatalf("turn2 needsReconcile: %v", err)
+				}
+				if want2 || full2 {
+					t.Fatalf("expected turn2 quiescence (false,false) for sentinel-only annotation, got (%v,%v)", want2, full2)
+				}
+				if err := ctrl.reconcile(context.Background(), logr.Discard(), key, maxNS, cmUID); err != nil {
+					t.Fatalf("turn2 reconcile: %v", err)
+				}
+				if len(scanner.snapshot()) != 0 || *updateCalls != 0 {
+					t.Fatalf("expected 0 scans and 0 updates on quiescent turn2, got scans=%v updates=%d", scanner.snapshot(), *updateCalls)
+				}
+
+				// Turn 3: cluster policy advances "100" -> "200" (shared label stays "200"); digest change triggers rescan.
+				nextCluster := clusterPol.DeepCopy()
+				nextCluster.ResourceVersion = "200"
+				if err := vpolIdx.Update(nextCluster); err != nil {
+					t.Fatal(err)
+				}
+				generics3 := []engineapi.GenericPolicy{
+					engineapi.NewValidatingPolicy(nextCluster),
+					engineapi.NewNamespacedValidatingPolicy(tenantPol),
+				}
+				_, want3, full3, err := ctrl.needsReconcile(maxNS, cmUID, cmHash, nil, nil, generics3...)
+				if err != nil {
+					t.Fatalf("turn3 needsReconcile: %v", err)
+				}
+				if !want3 || full3 {
+					t.Fatalf("expected sentinel-only digest change to trigger partial reconcile (true,false), got (%v,%v)", want3, full3)
+				}
+				if err := ctrl.reconcile(context.Background(), logr.Discard(), key, maxNS, cmUID); err != nil {
+					t.Fatalf("turn3 reconcile: %v", err)
+				}
+				stored3, err := kyvernoClient.ReportsV1().EphemeralReports(maxNS).Get(context.Background(), cmUID, metav1.GetOptions{})
+				if err != nil {
+					t.Fatalf("get turn3 report: %v", err)
+				}
+				assertValidAnnotations(t, stored3.Annotations)
+				if len(stored3.Spec.Results) != 2 {
+					t.Fatalf("expected 2 results without duplicates after sentinel-only rescan, got %d", len(stored3.Spec.Results))
+				}
+
+				refreshOversizedLister(t, ctrl, stored3, lv.useMeta)
+				_, want4, full4, err := ctrl.needsReconcile(maxNS, cmUID, cmHash, nil, nil, generics3...)
+				if err != nil {
+					t.Fatalf("turn4 needsReconcile: %v", err)
+				}
+				if want4 || full4 {
+					t.Fatalf("expected turn4 quiescence (false,false), got (%v,%v)", want4, full4)
+				}
+			})
+		}
+	})
 }
