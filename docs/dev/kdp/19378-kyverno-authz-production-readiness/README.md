@@ -136,8 +136,9 @@ Kyverno Authz is production ready when all of these are true:
 - There are no open P0 findings.
 - The server doesn't evaluate requests before its policies load, and its
   readiness probe reflects that.
-- Decision logs, events, and reports never contain credentials or request
-  bodies.
+- Decision logs, events, and reports never contain credential headers, query
+  strings, or request bodies, and you can keep credentials in path segments
+  out of them too (P3).
 - Report storage has a documented upper bound that doesn't grow with replica
   count.
 - Kyverno and Kyverno Authz can run in the same cluster, and a CI job tests
@@ -183,6 +184,19 @@ failure mode applies. Requests evaluate against an immutable policy snapshot,
 and a policy that fails to compile is excluded instead of failing every
 request.
 
+Excluding a policy removes its protection. A request that only the excluded
+policy matches gets the default decision from P2, so with `allow` it's
+allowed. Kyverno Authz makes that visible and lets you choose to fail closed
+instead:
+
+- By default, the server logs the compile error and sets the
+  `authz_policy_compile_errors` metric for the excluded policy.
+- With `--strict`, any compile error is a failed load. The server doesn't
+  become ready at startup, and after startup it keeps serving the last
+  snapshot that compiled cleanly.
+- With `--default-decision=deny` (P2), requests that the excluded policy would
+  have matched are denied.
+
 **Alternative:** keep the current behavior and document it. That leaves S1
 and C4 open.
 
@@ -207,6 +221,20 @@ Decision logs, events, and reports record only an allow-list of request
 properties, such as method, host, path, and a configurable set of headers. You
 can't add credential headers to the list. Stdout decision logs are off by
 default.
+
+The redaction applies before a decision reaches any sink, so logs, Events,
+and reports get the same safe record. The path never includes the query
+string or fragment, which is where most credentials in URLs live. Some APIs
+also put credentials in path segments, such as `/reset/<token>`. For those
+routes, you choose one of these, set for each policy:
+
+- Record the path (default).
+- Record only the policy's matched route, such as `/reset/*`.
+- Omit the path.
+
+**Unresolved:** whether the default records the path or the matched route.
+Recording the path is more useful for debugging, and the matched route is
+safer.
 
 **Alternative:** a deny-list of sensitive fields. A deny-list misses fields
 that you don't know about, such as JWT claims in `metadata_context`.
@@ -399,7 +427,11 @@ requests close.
 
 This KDP mainly reduces risk:
 
-- P1 and P2 close fail-open paths (S1, C4).
+- P1 stops the server from allowing requests before its policies load, and
+  stops one bad policy from failing every request (S1, C4). An excluded policy
+  still fails open while the default decision is `allow`, unless you set
+  `--strict` or `--default-decision=deny`.
+- P2 lets you fail closed for every request that matches no policy (S1).
 - P3 keeps credentials out of logs, Events, and reports (S2).
 - P4 limits who can exempt authorization policies, and enforces expiry (S3,
   S4).
@@ -473,6 +505,8 @@ Can be resolved during implementation:
    `openreports.io` APIs? (P7)
 3. **Sidecar identity:** bind RBAC to the app's service account, or use a
    dedicated one? (P9)
+4. **Path in decision records:** record the path or only the matched route by
+   default? (P3)
 
 ## CRD changes
 
