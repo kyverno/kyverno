@@ -7,12 +7,9 @@
 # can be set: the top-level `features.policyExceptions` block, and every
 # controller whose deployment template actually wires the policyExceptions
 # flags into its featuresOverride `pick` list — admissionController,
-# backgroundController, and reportsController. cleanupController's template
-# never picks "policyExceptions" (the cleanup controller doesn't evaluate
-# PolicyExceptions), so it has no guard to verify and is deliberately not
-# checked here.
+# backgroundController, cleanupController, and reportsController.
 #
-# Why this exists: an admission/background/reports controller that starts
+# Why this exists: an admission/background/cleanup/reports controller that starts
 # with --enablePolicyException=true and no --exceptionNamespace value admits
 # PolicyException resources but then silently ignores them at evaluation
 # time (see pkg/cel/engine/exception.go, ExceptionScopeNone) — the chart
@@ -98,7 +95,7 @@ assert_render_succeeds "global features.policyExceptions, namespace set" \
 # 3. Per-controller featuresOverride, one controller at a time, no
 #    namespace: each must fail even though the global block is unset.
 # 4. Same featuresOverride path, namespace set: each must succeed.
-for controller in admissionController backgroundController reportsController; do
+for controller in admissionController backgroundController cleanupController reportsController; do
   assert_render_fails "${controller}.featuresOverride.policyExceptions, empty namespace" \
     --set "${controller}.featuresOverride.policyExceptions.enabled=true"
 
