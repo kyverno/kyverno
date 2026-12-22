@@ -1,0 +1,39 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: index-signed
+  namespace: default
+spec:
+  containers:
+    - name: app
+      image: ghcr.io/kyverno/test-images/multiarch:index-signed
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: platforms-signed
+  namespace: default
+spec:
+  containers:
+    - name: app
+      image: ghcr.io/kyverno/test-images/multiarch:platforms-signed
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: platform-missing
+  namespace: default
+spec:
+  containers:
+    - name: app
+      image: ghcr.io/kyverno/test-images/multiarch:platform-missing
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: unsigned
+  namespace: default
+spec:
+  containers:
+    - name: app
+      image: ghcr.io/kyverno/test-images/multiarch:unsigned

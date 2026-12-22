@@ -8,8 +8,10 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/api/kyverno"
 	"github.com/kyverno/kyverno/ext/wildcard"
+	celpolicies "github.com/kyverno/kyverno/pkg/cel/policies"
 	"github.com/kyverno/kyverno/pkg/client/clientset/versioned"
 	policiesv1beta1informers "github.com/kyverno/kyverno/pkg/client/informers/externalversions/policies.kyverno.io/v1beta1"
 	policiesv1beta1listers "github.com/kyverno/kyverno/pkg/client/listers/policies.kyverno.io/v1beta1"
@@ -104,6 +106,11 @@ var (
 		Resources:   []string{"deletingpolicies"},
 		APIGroups:   []string{"policies.kyverno.io"},
 		APIVersions: []string{"v1alpha1", "v1beta1", "v1"},
+	}
+	namespacedDeletingPolicyRule = admissionregistrationv1.Rule{
+		Resources:   []string{"namespaceddeletingpolicies"},
+		APIGroups:   []string{"policies.kyverno.io"},
+		APIVersions: []string{"v1beta1", "v1"},
 	}
 	// policyRule matches create and update requests for the legacy kyverno.io
 	// ClusterPolicy and Policy kinds. Keep APIVersions as "v1" and "v2beta1"
@@ -317,35 +324,57 @@ func NewController(
 	return &c
 }
 
-func (c *controller) handlePolicyCreate(obj interface{}) {
+// kyvernoMatchConditions returns the match conditions of a policy that Kyverno owns. Policies owned by
+// another controller, such as Kyverno Authz, never reach Kyverno's webhooks, so their expressions must not
+// be marked as preexisting in the expression cache.
+func kyvernoMatchConditions(obj interface{}) []admissionregistrationv1.MatchCondition {
+	switch policy := obj.(type) {
+	case *policiesv1beta1.ValidatingPolicy:
+		if !celpolicies.IsKyvernoOwned(policy.Spec) {
+			return nil
+		}
+	case *policiesv1beta1.NamespacedValidatingPolicy:
+		if !celpolicies.IsKyvernoOwned(policy.Spec) {
+			return nil
+		}
+	case *policiesv1beta1.ImageValidatingPolicy:
+		if !celpolicies.IsKyvernoOwned(policy.Spec) {
+			return nil
+		}
+	case *policiesv1beta1.NamespacedImageValidatingPolicy:
+		if !celpolicies.IsKyvernoOwned(policy.Spec) {
+			return nil
+		}
+	case *policiesv1beta1.MutatingPolicy:
+		if !celpolicies.IsKyvernoOwned(policy.Spec) {
+			return nil
+		}
+	case *policiesv1beta1.NamespacedMutatingPolicy:
+		if !celpolicies.IsKyvernoOwned(policy.Spec) {
+			return nil
+		}
+	}
 	if policy, ok := obj.(interface {
 		GetMatchConditions() []admissionregistrationv1.MatchCondition
 	}); ok {
-		c.celExpressionCache.AddPolicyExpressions(policy.GetMatchConditions())
+		return policy.GetMatchConditions()
 	}
+	return nil
+}
+
+func (c *controller) handlePolicyCreate(obj interface{}) {
+	c.celExpressionCache.AddPolicyExpressions(kyvernoMatchConditions(obj))
 	c.enqueueResourceWebhooks(0)
 }
 
 func (c *controller) handlePolicyUpdate(oldObj, newObj interface{}) {
-	if oldPolicy, ok := oldObj.(interface {
-		GetMatchConditions() []admissionregistrationv1.MatchCondition
-	}); ok {
-		c.celExpressionCache.RemovePolicyExpressions(oldPolicy.GetMatchConditions())
-	}
-	if newPolicy, ok := newObj.(interface {
-		GetMatchConditions() []admissionregistrationv1.MatchCondition
-	}); ok {
-		c.celExpressionCache.AddPolicyExpressions(newPolicy.GetMatchConditions())
-	}
+	c.celExpressionCache.RemovePolicyExpressions(kyvernoMatchConditions(oldObj))
+	c.celExpressionCache.AddPolicyExpressions(kyvernoMatchConditions(newObj))
 	c.enqueueResourceWebhooks(0)
 }
 
 func (c *controller) handlePolicyDelete(obj interface{}) {
-	if policy, ok := obj.(interface {
-		GetMatchConditions() []admissionregistrationv1.MatchCondition
-	}); ok {
-		c.celExpressionCache.RemovePolicyExpressions(policy.GetMatchConditions())
-	}
+	c.celExpressionCache.RemovePolicyExpressions(kyvernoMatchConditions(obj))
 	c.enqueueResourceWebhooks(0)
 }
 
@@ -836,12 +865,21 @@ func (c *controller) buildPolicyValidatingWebhookConfiguration(_ context.Context
 						admissionregistrationv1.Update,
 					},
 				}, {
+					Rule: namespacedDeletingPolicyRule,
+					Operations: []admissionregistrationv1.OperationType{
+						admissionregistrationv1.Create,
+						admissionregistrationv1.Update,
+					},
+				}, {
 					// Legacy ClusterPolicy/Policy status writes (Kyverno's own controllers,
 					// transitionally allowed by deprecations.AllowSubresourceForLegacyStatusWriter)
 					// must reach this same gate; policyRule above only matches the base resource.
 					Rule:       deprecations.LegacyPolicyStatusRule,
 					Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Update},
 				}},
+				// policies owned by another controller, such as Kyverno Authz, must not be
+				// validated, or blocked, by Kyverno
+				MatchConditions:         []admissionregistrationv1.MatchCondition{celpolicies.PolicyEvaluationModeMatchCondition()},
 				FailurePolicy:           &fail,
 				TimeoutSeconds:          &c.defaultTimeout,
 				SideEffects:             &none,
@@ -904,6 +942,7 @@ func (c *controller) buildForJSONPoliciesMutation(cfg config.Configuration, caBu
 		config.MutatingPolicyWebhookName,
 		"/mpol",
 		c.servicePort,
+		c.defaultTimeout,
 		caBundle,
 		mpols,
 		c.celExpressionCache)
@@ -918,11 +957,12 @@ func (c *controller) buildForJSONPoliciesMutation(cfg config.Configuration, caBu
 		config.NamespacedMutatingPolicyWebhookName,
 		"/nmpol",
 		c.servicePort,
+		c.defaultTimeout,
 		caBundle,
 		nmpols,
 		c.celExpressionCache)...)
 	// Only the (namespaced) MutatingPolicy webhooks are reinvoked; the image
-	// verification webhooks below keep the API default.
+	// verification webhooks below use the same per-policy/controller timeout.
 	mutatingPolicyWebhooks := len(validate)
 
 	ivpols, err := c.getImageValidatingPolicies()
@@ -935,6 +975,7 @@ func (c *controller) buildForJSONPoliciesMutation(cfg config.Configuration, caBu
 		config.ImageValidatingPolicyMutateWebhookName,
 		"/ivpol/mutate",
 		c.servicePort,
+		c.defaultTimeout,
 		caBundle,
 		ivpolsNeedingMutation(ivpols),
 		c.celExpressionCache)...)
@@ -949,6 +990,7 @@ func (c *controller) buildForJSONPoliciesMutation(cfg config.Configuration, caBu
 		config.NamespacedImageValidatingPolicyMutateWebhookName,
 		"/nivpol/mutate",
 		c.servicePort,
+		c.defaultTimeout,
 		caBundle,
 		ivpolsNeedingMutation(nivpols),
 		c.celExpressionCache)...)
@@ -1041,6 +1083,7 @@ func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, ca
 		config.ValidatingPolicyWebhookName,
 		"/vpol",
 		c.servicePort,
+		c.defaultTimeout,
 		caBundle,
 		pols,
 		c.celExpressionCache)
@@ -1059,6 +1102,7 @@ func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, ca
 		config.NamespacedValidatingPolicyWebhookName,
 		"/nvpol",
 		c.servicePort,
+		c.defaultTimeout,
 		caBundle,
 		nvpols,
 		c.celExpressionCache)
@@ -1077,6 +1121,7 @@ func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, ca
 		config.GeneratingPolicyWebhookName,
 		"/gpol",
 		c.servicePort,
+		c.defaultTimeout,
 		caBundle,
 		gpols,
 		c.celExpressionCache)
@@ -1095,6 +1140,7 @@ func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, ca
 		config.NamespacedGeneratingPolicyWebhookName,
 		"/ngpol",
 		c.servicePort,
+		c.defaultTimeout,
 		caBundle,
 		ngpols,
 		c.celExpressionCache)
@@ -1113,6 +1159,7 @@ func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, ca
 		config.ImageValidatingPolicyValidateWebhookName,
 		"/ivpol/validate",
 		c.servicePort,
+		c.defaultTimeout,
 		caBundle,
 		ivpols,
 		c.celExpressionCache)
@@ -1131,6 +1178,7 @@ func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, ca
 		config.NamespacedImageValidatingPolicyValidateWebhookName,
 		"/nivpol/validate",
 		c.servicePort,
+		c.defaultTimeout,
 		caBundle,
 		nivpols,
 		c.celExpressionCache)
@@ -1154,7 +1202,7 @@ func (c *controller) getValidatingPolicies() ([]engineapi.GenericPolicy, error) 
 	}
 	vpols := make([]engineapi.GenericPolicy, 0)
 	for _, vpol := range validatingpolicies {
-		if vpol.Spec.AdmissionEnabled() && !vpol.GetStatus().Generated {
+		if vpol.Spec.AdmissionEnabled() && !vpol.GetStatus().Generated && celpolicies.IsKyvernoOwned(vpol.Spec) {
 			vpols = append(vpols, engineapi.NewValidatingPolicy(vpol))
 		}
 	}
@@ -1168,7 +1216,7 @@ func (c *controller) getNamespacedValidatingPolicies() ([]engineapi.GenericPolic
 	}
 	nvpols := make([]engineapi.GenericPolicy, 0)
 	for _, nvpol := range namespacedvalidatingpolicies {
-		if nvpol.Spec.AdmissionEnabled() && !nvpol.GetStatus().Generated {
+		if nvpol.Spec.AdmissionEnabled() && !nvpol.GetStatus().Generated && celpolicies.IsKyvernoOwned(nvpol.Spec) {
 			nvpols = append(nvpols, engineapi.NewNamespacedValidatingPolicy(nvpol))
 		}
 	}
@@ -1210,7 +1258,7 @@ func (c *controller) getImageValidatingPolicies() ([]engineapi.GenericPolicy, er
 	}
 	ivpols := make([]engineapi.GenericPolicy, 0)
 	for _, ivpol := range policies {
-		if ivpol.Spec.AdmissionEnabled() {
+		if ivpol.Spec.AdmissionEnabled() && celpolicies.IsKyvernoOwned(ivpol.Spec) {
 			ivpols = append(ivpols, engineapi.NewImageValidatingPolicy(ivpol))
 		}
 	}
@@ -1224,7 +1272,7 @@ func (c *controller) getNamespacedImageValidatingPolicies() ([]engineapi.Generic
 	}
 	nivpols := make([]engineapi.GenericPolicy, 0)
 	for _, nivpol := range policies {
-		if nivpol.Spec.AdmissionEnabled() {
+		if nivpol.Spec.AdmissionEnabled() && celpolicies.IsKyvernoOwned(nivpol.Spec) {
 			nivpols = append(nivpols, engineapi.NewNamespacedImageValidatingPolicy(nivpol))
 		}
 	}
@@ -1263,7 +1311,7 @@ func (c *controller) getMutatingPolicies() ([]engineapi.GenericPolicy, error) {
 	}
 	mpols := make([]engineapi.GenericPolicy, 0)
 	for _, mpol := range policies {
-		if mpol.Spec.AdmissionEnabled() && !mpol.GetStatus().Generated {
+		if mpol.Spec.AdmissionEnabled() && !mpol.GetStatus().Generated && celpolicies.IsKyvernoOwned(mpol.Spec) {
 			mpols = append(mpols, engineapi.NewMutatingPolicy(mpol))
 		}
 	}
@@ -1277,7 +1325,7 @@ func (c *controller) getNamespacedMutatingPolicies() ([]engineapi.GenericPolicy,
 	}
 	nmpols := make([]engineapi.GenericPolicy, 0)
 	for _, nmpol := range policies {
-		if nmpol.Spec.AdmissionEnabled() && !nmpol.GetStatus().Generated {
+		if nmpol.Spec.AdmissionEnabled() && !nmpol.GetStatus().Generated && celpolicies.IsKyvernoOwned(nmpol.Spec) {
 			nmpols = append(nmpols, engineapi.NewNamespacedMutatingPolicy(nmpol))
 		}
 	}

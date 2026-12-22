@@ -147,6 +147,7 @@ spec:
               "dumpPayload"
               "globalContext"
               "logging"
+              "namespacedPolicies"
               "ttlController"
               "protectManagedResources"
             ) | nindent 12 }}

@@ -6,6 +6,7 @@ import (
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	kyvernov2 "github.com/kyverno/kyverno/api/kyverno/v2"
+	policiesv1beta1listers "github.com/kyverno/kyverno/pkg/client/listers/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -16,6 +17,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/tools/cache"
+	"k8s.io/utils/ptr"
 )
 
 func TestNewCELMutateUR(t *testing.T) {
@@ -75,6 +78,47 @@ func TestNewCELMutateURForTrigger(t *testing.T) {
 	var object map[string]interface{}
 	assert.NoError(t, json.Unmarshal(request.Object.Raw, &object))
 	assert.Equal(t, "trigger-pod", object["metadata"].(map[string]interface{})["name"])
+}
+
+func TestSyncPolicySkipsMutateExistingForOtherControllers(t *testing.T) {
+	tests := []struct {
+		mode   policiesv1beta1.EvaluationMode
+		wantUR bool
+	}{
+		{mode: "", wantUR: true},
+		{mode: "Kubernetes", wantUR: true},
+		{mode: "Envoy"},
+		{mode: "HTTP"},
+	}
+	for _, tt := range tests {
+		t.Run("mode "+string(tt.mode), func(t *testing.T) {
+			mpolIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			nmpolIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+			spec := policiesv1beta1.MutatingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.MutatingPolicyEvaluationConfiguration{
+					Mode:                        tt.mode,
+					MutateExistingConfiguration: &policiesv1beta1.MutateExistingConfiguration{Enabled: ptr.To(true)},
+				},
+			}
+			require.NoError(t, mpolIndexer.Add(&policiesv1beta1.MutatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "mutate"}, Spec: spec}))
+			require.NoError(t, nmpolIndexer.Add(&policiesv1beta1.NamespacedMutatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "mutate", Namespace: "team-a"}, Spec: spec}))
+			generator := &captureURGenerator{}
+			controller := &policyController{
+				mpolLister:  policiesv1beta1listers.NewMutatingPolicyLister(mpolIndexer),
+				nmpolLister: policiesv1beta1listers.NewNamespacedMutatingPolicyLister(nmpolIndexer),
+				urGenerator: generator,
+			}
+
+			require.NoError(t, controller.syncPolicy("mpol/mutate"))
+			require.NoError(t, controller.syncPolicy("nmpol/team-a/mutate"))
+
+			if tt.wantUR {
+				assert.Len(t, generator.captured, 2)
+			} else {
+				assert.Empty(t, generator.captured)
+			}
+		})
+	}
 }
 
 func TestCreateURForNamespacedMutatingPolicyScopesTriggers(t *testing.T) {

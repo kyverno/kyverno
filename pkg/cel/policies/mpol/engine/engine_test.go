@@ -832,6 +832,132 @@ func TestEvaluate(t *testing.T) {
 		assert.Equal(t, "true", labels["accepted"])
 		assert.NotContains(t, labels, "rejected", "rejected policy mutation should not be present")
 	})
+
+	t.Run("resolves namespaceObject from the target, not the trigger request", func(t *testing.T) {
+		mutateExisting := true
+		mpol := &policiesv1beta1.MutatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "copy-namespace-team"},
+			Spec: policiesv1beta1.MutatingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.MutatingPolicyEvaluationConfiguration{
+					MutateExistingConfiguration: &policiesv1beta1.MutateExistingConfiguration{Enabled: &mutateExisting},
+				},
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+							Rule: admissionregistrationv1.Rule{
+								APIGroups: []string{"apps"}, APIVersions: []string{"v1"}, Resources: []string{"deployments"},
+							},
+						},
+					}},
+				},
+				TargetMatchConstraints: &policiesv1beta1.TargetMatchConstraints{
+					MatchResources: admissionregistrationv1.MatchResources{
+						ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+							RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+								Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Update},
+								Rule: admissionregistrationv1.Rule{
+									APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"configmaps"},
+								},
+							},
+						}},
+					},
+				},
+				Mutations: []admissionregistrationv1alpha1.Mutation{{
+					PatchType: admissionregistrationv1alpha1.PatchTypeApplyConfiguration,
+					ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{
+						Expression: `Object{metadata: Object.metadata{labels: {"team": namespaceObject.metadata.labels["team"]}}}`,
+					},
+				}},
+			},
+		}
+		provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.MutatingPolicyLike{mpol}, nil, libs.NewFakeContextProvider(), engine.ExceptionScopeAll)
+		if !assert.NoError(t, err) {
+			return
+		}
+		var resolved []string
+		resolver := func(ns string) *corev1.Namespace {
+			resolved = append(resolved, ns)
+			return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, Labels: map[string]string{"team": ns}}}
+		}
+		// The trigger is in "platform", the target in "payments".
+		target := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "v1", "kind": "ConfigMap", "metadata": map[string]interface{}{"name": "target", "namespace": "payments"},
+		}}
+		attr := admission.NewAttributesRecord(
+			target, nil, schema.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"},
+			"payments", "target", schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"},
+			"", admission.Update, nil, false, &user.DefaultInfo{},
+		)
+		request := admissionv1.AdmissionRequest{Operation: admissionv1.Create, Name: "trigger", Namespace: "platform"}
+		eng := NewEngine(provider, resolver, matcher, &fakeTypeConverter{}, &libs.FakeContextProvider{})
+
+		response, err := eng.Evaluate(ctx, attr, request, predicate)
+
+		assert.NoError(t, err)
+		assert.Equal(t, []string{"payments"}, resolved)
+		if assert.Len(t, response.Policies, 1) && assert.Len(t, response.Policies[0].Rules, 1) {
+			rule := response.Policies[0].Rules[0]
+			assert.Equal(t, engineapi.RuleStatusPass, rule.Status(), rule.Message())
+		}
+		if assert.NotNil(t, response.PatchedResource) {
+			assert.Equal(t, "payments", response.PatchedResource.GetLabels()["team"])
+		}
+	})
+
+	t.Run("leaves namespaceObject null for cluster-scoped targets", func(t *testing.T) {
+		mutateExisting := true
+		mpol := &policiesv1beta1.MutatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "cluster-scoped-target"},
+			Spec: policiesv1beta1.MutatingPolicySpec{
+				EvaluationConfiguration: &policiesv1beta1.MutatingPolicyEvaluationConfiguration{
+					MutateExistingConfiguration: &policiesv1beta1.MutateExistingConfiguration{Enabled: &mutateExisting},
+				},
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Update},
+							Rule: admissionregistrationv1.Rule{
+								APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"},
+							},
+						},
+					}},
+				},
+				Mutations: []admissionregistrationv1alpha1.Mutation{{
+					PatchType: admissionregistrationv1alpha1.PatchTypeApplyConfiguration,
+					ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{
+						Expression: `Object{metadata: Object.metadata{labels: {"has-namespace-object": string(namespaceObject != null)}}}`,
+					},
+				}},
+			},
+		}
+		provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.MutatingPolicyLike{mpol}, nil, libs.NewFakeContextProvider(), engine.ExceptionScopeAll)
+		if !assert.NoError(t, err) {
+			return
+		}
+		var resolved []string
+		resolver := func(ns string) *corev1.Namespace {
+			resolved = append(resolved, ns)
+			return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}
+		}
+		target := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]interface{}{"name": "payments"},
+		}}
+		attr := admission.NewAttributesRecord(
+			target, nil, schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Namespace"},
+			"", "payments", schema.GroupVersionResource{Group: "", Version: "v1", Resource: "namespaces"},
+			"", admission.Update, nil, false, &user.DefaultInfo{},
+		)
+		eng := NewEngine(provider, resolver, nil, &fakeTypeConverter{}, &libs.FakeContextProvider{})
+
+		response, err := eng.Evaluate(ctx, attr, admissionv1.AdmissionRequest{Operation: admissionv1.Update}, predicate)
+
+		assert.NoError(t, err)
+		assert.Empty(t, resolved)
+		if assert.NotNil(t, response.PatchedResource) {
+			assert.Equal(t, "false", response.PatchedResource.GetLabels()["has-namespace-object"])
+		}
+	})
 }
 
 func TestHandle(t *testing.T) {

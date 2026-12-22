@@ -403,6 +403,15 @@ kind/helm-policies:
         - any-glob-to-any-file:
             - charts/kyverno-policies/**
 
+# ── Kind: KDP ───────────────────────────────────────────────────────────────
+kind/kdp:
+  color: e99695
+  description: Kyverno Design Proposal (docs/dev/kdp)
+  rules:
+    - changed-files:
+        - any-glob-to-any-file:
+            - docs/dev/kdp/**
+
 # ── Kind: Tests (magenta #D81B60) ───────────────────────────────────────────
 kind/tests:
   color: D81B60
@@ -519,6 +528,10 @@ e2e-failure:
   color: B60205
   description: Post-merge tests are failing on a branch; the E2E gate blocks PRs to it
 
+full-matrix:
+  color: D93F0B
+  description: Failed only on versions reduced runs skip, or the failed jobs are unknown; a full run clears it
+
 e2e-gate-bypass:
   color: FBCA04
   description: Lets this PR through the E2E gate, e.g. the PR that fixes the branch
@@ -580,6 +593,22 @@ stale-issue:
 possibly-resolved:
   color: 0E8A16
   description: A merged PR mentions this issue; needs confirmation that it is resolved
+
+# ── KDP process (docs/dev/kdp/README.md) ──────────────────────────────────────
+# Set by a maintainer on a KDP issue. .github/workflows/check-kdp.yaml requires it before a new KDP merges.
+kdp-required:
+  color: e99695
+  description: Maintainers accepted the idea for a KDP; see docs/dev/kdp/README.md
+
+# Managed by .github/workflows/kdp-stale.yaml; don't set by hand.
+kdp-stale:
+  color: D4C5F9
+  description: No KDP pull request for 60 days; kdp-required is removed if there's no activity
+
+# Set by a maintainer on a KDP pull request to start the seven-day final comment period.
+final-comment-period:
+  color: FBCA04
+  description: KDP is in its seven-day final comment period
 
 # ── PSA release issues (.github/workflows/psa-release-issues.yaml) ───────────
 # Set by scripts/psa-release-issues.py on the issue for a PSA release. The script uses it to find existing issues.

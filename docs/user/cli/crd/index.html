@@ -1336,6 +1336,8 @@ github.com/kyverno/kyverno/api/kyverno.Any
 </em>
 </td>
 <td>
+<p>Manifest is the manifest of a single-platform image. It is left empty for a
+multi-platform image, whose entries are listed under platforms.</p>
 </td>
 </tr>
 <tr>
@@ -1348,6 +1350,174 @@ github.com/kyverno/kyverno/api/kyverno.Any
 </em>
 </td>
 <td>
+<p>ConfigData is the config of a single-platform image. It is left empty for a
+multi-platform image, whose entries are listed under platforms.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>platforms</code><br/>
+<em>
+<a href="#cli.kyverno.io/v1alpha1.ImagePlatform">
+[]ImagePlatform
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Platforms lists the entries of the index of a multi-platform image, in index order.
+Each entry can be loaded as its own image by its reference through another images entry
+carrying that reference, its manifest and its config.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>platformsOmitted</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>PlatformsOmitted is set instead of platforms when the index has more entries than are
+listed; it gives the reason. The index still loads, config and manifest are not populated.</p>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.ImagePlatform">ImagePlatform
+</h3>
+<p>
+(<em>Appears on:</em>
+<a href="#cli.kyverno.io/v1alpha1.ImageData">ImageData</a>)
+</p>
+<p>
+<p>ImagePlatform describes one entry of the index of a multi-platform image.</p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>reference</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Reference is the repository of the image joined with the entry digest (&ldquo;repo@sha256:&hellip;&rdquo;).</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>digest</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Digest is the digest of the entry.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>mediaType</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>MediaType is the media type of the entry.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>size</code><br/>
+<em>
+int64
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Size is the size of the entry manifest in bytes.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>platform</code><br/>
+<em>
+<a href="#cli.kyverno.io/v1alpha1.ImagePlatformInfo">
+ImagePlatformInfo
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Platform is the platform the entry was built for.</p>
+</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3 id="cli.kyverno.io/v1alpha1.ImagePlatformInfo">ImagePlatformInfo
+</h3>
+<p>
+(<em>Appears on:</em>
+<a href="#cli.kyverno.io/v1alpha1.ImagePlatform">ImagePlatform</a>)
+</p>
+<p>
+<p>ImagePlatformInfo is the platform an index entry was built for.</p>
+</p>
+<table class="table table-striped">
+<thead class="thead-dark">
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>os</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>OS is the operating system, for example linux.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>architecture</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Architecture is the CPU architecture, for example amd64 or arm64.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>variant</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Variant is the architecture variant, for example v8.</p>
 </td>
 </tr>
 </tbody>

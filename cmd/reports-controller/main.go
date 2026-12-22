@@ -12,10 +12,12 @@ import (
 	"github.com/kyverno/kyverno/cmd/internal"
 	"github.com/kyverno/kyverno/pkg/admissionpolicy"
 	"github.com/kyverno/kyverno/pkg/breaker"
+	"github.com/kyverno/kyverno/pkg/cel/autogen"
 	celcompiler "github.com/kyverno/kyverno/pkg/cel/compiler"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
 	"github.com/kyverno/kyverno/pkg/client/clientset/versioned"
 	kyvernoinformer "github.com/kyverno/kyverno/pkg/client/informers/externalversions"
+	policiesv1beta1informers "github.com/kyverno/kyverno/pkg/client/informers/externalversions/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	metaclient "github.com/kyverno/kyverno/pkg/clients/metadata"
 	"github.com/kyverno/kyverno/pkg/config"
@@ -33,6 +35,7 @@ import (
 	reportutils "github.com/kyverno/kyverno/pkg/utils/report"
 	openreportsclient "github.com/openreports/reports-api/pkg/client/clientset/versioned/typed/openreports.io/v1alpha1"
 	apiserver "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apiserver/pkg/admission/plugin/policy/mutating/patch"
 	"k8s.io/client-go/discovery/cached/memory"
@@ -62,6 +65,20 @@ func sanityChecks(apiserverClient apiserver.Interface, openreportsEnabled bool) 
 
 	crdNames = append(crdNames, "clusterpolicyreports.wgpolicyk8s.io", "policyreports.wgpolicyk8s.io")
 	return kubeutils.CRDsInstalled(apiserverClient, crdNames...)
+}
+
+// installAutogenResolvers lets background scans resolve custom pod controller names
+// (spec.autogen.podControllers.controllers) the way the CEL engine providers do at admission.
+func installAutogenResolvers(mapper meta.RESTMapper) {
+	autogen.BareNameResolver = autogen.RESTMapperBareNameResolver(mapper)
+	autogen.KindResolver = autogen.RESTMapperKindResolver(mapper)
+}
+
+func backgroundExceptions(policies policiesv1beta1informers.Interface, enabled bool, namespace string) (policiesv1beta1informers.PolicyExceptionInformer, string) {
+	if !enabled || namespace == "" {
+		return nil, ""
+	}
+	return policies.PolicyExceptions(), namespace
 }
 
 func createReportControllers(
@@ -173,6 +190,7 @@ func createReportControllers(
 		if backgroundScan {
 			restMapper := restmapper.NewDeferredDiscoveryRESTMapper(memory.NewMemCacheClient(client.GetKubeClient().Discovery()))
 
+			exceptions, exceptionNamespace := backgroundExceptions(policiesV1beta1, internal.PolicyExceptionEnabled(), internal.ExceptionNamespace())
 			backgroundScanController := backgroundscancontroller.NewController(
 				client,
 				kyvernoClient,
@@ -183,7 +201,7 @@ func createReportControllers(
 				policiesV1beta1.NamespacedMutatingPolicies(),
 				policiesV1beta1.ImageValidatingPolicies(),
 				policiesV1beta1.NamespacedImageValidatingPolicies(),
-				policiesV1beta1.PolicyExceptions(),
+				exceptions,
 				vapInformer,
 				vapBindingInformer,
 				mapV1Informer,
@@ -198,7 +216,7 @@ func createReportControllers(
 				configuration,
 				eventGenerator,
 				policyReports,
-				internal.ExceptionNamespace(),
+				exceptionNamespace,
 				gcstore,
 				restMapper,
 				typeConverter,
@@ -310,6 +328,8 @@ func main() {
 	flagset.IntVar(&maxGlobalContextEntries, "maxGlobalContextEntries", 0, "Maximum number of entries in the global context store. When the limit is reached, new entries are rejected and retried. A value of 0 means unbounded.")
 	flagset.BoolVar(&reportsCRDsSanityChecks, "reportsCRDsSanityChecks", true, "Enable or disable sanity checks for policy reports and ephemeral reports CRDs.")
 	flagset.Func(toggle.AllowHTTPInNamespacedPoliciesFlagName, toggle.AllowHTTPInNamespacedPoliciesDescription, toggle.AllowHTTPInNamespacedPolicies.Parse)
+	flagset.Func(toggle.EnableMultiArchImageVerificationFlagName, toggle.EnableMultiArchImageVerificationDescription, toggle.EnableMultiArchImageVerification.Parse)
+	flagset.Func(toggle.EnableNamespacedPoliciesFlagName, toggle.EnableNamespacedPoliciesDescription, toggle.EnableNamespacedPolicies.Parse)
 	flagset.Func(toggle.HTTPBlocklistFlagName, toggle.HTTPBlocklistDescription, toggle.HTTPBlocklist.Parse)
 	flagset.Func(toggle.HTTPAllowlistFlagName, toggle.HTTPAllowlistDescription, toggle.HTTPAllowlist.Parse)
 	// config
@@ -372,6 +392,9 @@ func main() {
 		}
 		setup.Logger.V(2).Info("background scan interval", "duration", backgroundScanInterval.String())
 
+		// the dynamic client's mapper is refreshed periodically, so CRDs installed later resolve too
+		installAutogenResolvers(setup.KyvernoDynamicClient.Discovery().RESTMapper())
+
 		// call NewContextProvider to initialize the libraries context globally, needed during background scan
 		gcstore := store.New(maxGlobalContextEntries)
 		restMapper := restmapper.NewDeferredDiscoveryRESTMapper(memory.NewMemCacheClient(setup.KubeClient.Discovery()))
@@ -387,7 +410,7 @@ func main() {
 			os.Exit(1)
 		}
 		// informer factories
-		kyvernoInformer := kyvernoinformer.NewSharedInformerFactory(setup.KyvernoClient, setup.ResyncPeriod)
+		kyvernoInformer := internal.NewKyvernoInformerFactory(setup.KyvernoClient, setup.ResyncPeriod)
 		eventGenerator := event.NewEventGenerator(
 			setup.EventsClient,
 			logging.WithName("EventGenerator"),
@@ -469,7 +492,7 @@ func main() {
 				// create leader factories
 				kubeInformer := kubeinformers.NewSharedInformerFactory(setup.KubeClient, setup.ResyncPeriod)
 				kubeKyvernoInformer := kubeinformers.NewSharedInformerFactoryWithOptions(setup.KubeClient, setup.ResyncPeriod, kubeinformers.WithNamespace(config.KyvernoNamespace()))
-				kyvernoInformer := kyvernoinformer.NewSharedInformerFactory(setup.KyvernoClient, setup.ResyncPeriod)
+				kyvernoInformer := internal.NewKyvernoInformerFactory(setup.KyvernoClient, setup.ResyncPeriod)
 				metadataInformer := metadatainformers.NewSharedInformerFactory(setup.MetadataClient, setup.ResyncPeriod)
 				// create leader controllers
 				leaderControllers, warmup, err := createrLeaderControllers(

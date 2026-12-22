@@ -924,6 +924,11 @@ $(KUBECTL_EVICT):
 	@echo Install kubectl-evict... >&2
 	@GOBIN=$(TOOLS_DIR) go install github.com/ueokande/kubectl-evict@latest
 
+# The rbac suite has an aggregate-to-admin test for each namespaced policies setting; select the one matching VARIANT,
+# as the conformance workflow does with its chainsaw-tests selector. An explicit TEST takes precedence.
+E2E_RBAC_NAMESPACED  = $(if $(filter namespaced-policies-disabled,$(VARIANT)),disabled,enabled)
+E2E_DEFAULT_TEST     = $(if $(filter rbac,$(SUITE)),(aggregate-to-admin|aggregate-to-admin-policies-namespaced-$(E2E_RBAC_NAMESPACED)|aggregate-to-view)\[)
+
 .PHONY: test-e2e-local
 test-e2e-local: $(HELM) ## Create a kind cluster, deploy Kyverno, and run a conformance suite like CI (SUITE=<suite> [TEST=<regex>] [K8S=<version>] [VARIANT=<variant>])
 	@VARIANT='$(VARIANT)' ./scripts/e2e/settings.sh '$(SUITE)' '$(K8S)'
@@ -935,7 +940,7 @@ test-e2e-local: $(HELM) ## Create a kind cluster, deploy Kyverno, and run a conf
 	@$(MAKE) kind-deploy-kyverno KIND_VERSION='$(call E2E_SETTING,kind-version)' USE_CONFIG='$(call E2E_SETTING,kyverno-configs)' EXPLICIT_INSTALL_SETTINGS='$(call E2E_SETTING,explicit-install-settings)'
 	kubectl apply --server-side --force-conflicts -R -f ./config/crds
 	kubectl wait --namespace kyverno --for=condition=ready pod --selector '!job-name' --timeout=60s
-	cd ./test/conformance/chainsaw/$(SUITE) && PATH="$(TOOLS_DIR):$$PATH" chainsaw test --config .chainsaw.yaml --include-test-regex '^chainsaw$$/$(TEST)'
+	cd ./test/conformance/chainsaw/$(SUITE) && PATH="$(TOOLS_DIR):$$PATH" chainsaw test --config .chainsaw.yaml --include-test-regex '^chainsaw$$/$(or $(TEST),$(E2E_DEFAULT_TEST))'
 
 #############
 # CLI TESTS #
@@ -975,6 +980,7 @@ test-cli-local-mpols: $(CLI_BIN) ## Run local CLI MPOL tests
 test-cli-local-ivpols: $(CLI_BIN) ## Run local CLI IVPOL tests
 	@echo Running local cli ivpol tests... >&2
 	@$(CLI_BIN) test ./test/cli/test-image-validating-policy
+	@FLAG_ENABLE_MULTI_ARCH_IMAGE_VERIFICATION=true $(CLI_BIN) test ./test/cli/test-ivpol-multi-arch-fallback
 
 .PHONY: test-cli-local-dpols
 test-cli-local-dpols: $(CLI_BIN) ## Run local CLI IVPOL tests
@@ -1034,6 +1040,11 @@ verify-policies-psa-version: $(HELM) ## Verify the policies chart renders the PS
 verify-policies-sysctls: $(HELM) ## Verify the restrict-sysctls allow-list matches PSA for each Kubernetes version (no cluster needed)
 	@echo Verify restrict-sysctls allow-list... >&2
 	@HELM=$(HELM) ./scripts/verify-policies-sysctls.sh
+
+.PHONY: verify-policies-autogen
+verify-policies-autogen: $(HELM) ## Verify the autogenControllers value maps to the ValidatingPolicy autogen controllers (no cluster needed)
+	@echo Verify policies autogen controllers... >&2
+	@HELM=$(HELM) ./scripts/verify-policies-autogen.sh
 
 .PHONY: verify-legacy-policy-gate
 verify-legacy-policy-gate: helm-setup-dependency-charts ## Verify the legacy-policy Helm gate blocks and opts out correctly (needs a reachable cluster as the current kube context)
@@ -1248,7 +1259,7 @@ rollout-all: rollout-cleanup-controller rollout-reports-controller rollout-admis
 ###########
 
 .PHONY: dev-lab-ingress-ngingx
-dev-lab-ingress-ngingx: ## Deploy ingress-ngingx
+dev-lab-ingress-ngingx: ## Deploy ingress-ngingx (create the cluster with KIND_CONFIG=ingress)
 	@echo Install ingress-ngingx... >&2
 	@kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/main/deploy/static/provider/kind/deploy.yaml
 	@sleep 15

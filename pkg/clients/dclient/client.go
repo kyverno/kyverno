@@ -203,7 +203,7 @@ func (c *client) rawAbsPathForFakeClient(ctx context.Context, path string, metho
 	var group, version, resource, name, namespace string
 
 	if len(parts) >= 2 && parts[0] == "api" {
-		// Core API: /api/v1/namespaces/namespace/resource/nam
+		// Core API: /api/v1/namespaces/namespace/resource/name
 		version = parts[1]
 		if len(parts) >= 4 && parts[2] == "namespaces" {
 			namespace = parts[3]

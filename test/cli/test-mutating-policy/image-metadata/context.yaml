@@ -4,6 +4,30 @@ metadata:
   name: context
 spec:
   images:
+  # a multi-platform image exposes its index entries under platforms, and no config or manifest
   - image: nginx:1.21
+    platforms:
+    - reference: index.docker.io/library/nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      mediaType: application/vnd.oci.image.manifest.v1+json
+      size: 1024
+      platform:
+        os: linux
+        architecture: amd64
+    - reference: index.docker.io/library/nginx@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+      digest: sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+      mediaType: application/vnd.oci.image.manifest.v1+json
+      size: 1024
+      platform:
+        os: linux
+        architecture: arm64
+        variant: v8
+  # each platform entry loads as its own single-platform image through its reference
+  - image: index.docker.io/library/nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     config:
       architecture: amd64
+      os: linux
+  - image: index.docker.io/library/nginx@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    config:
+      architecture: arm64
+      os: linux

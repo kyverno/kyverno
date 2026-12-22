@@ -48,6 +48,18 @@ type KubeProvider interface {
 	WarmUp(ctx context.Context) error
 }
 
+// KubeProviderOption configures the provider returned by NewKubeProvider.
+type KubeProviderOption func(*reconciler)
+
+// WithPolicyCachedCondition makes the provider record the result of compiling each policy in the
+// policy's PolicyCached condition. Only enable it in a controller that is allowed to update the
+// policy status.
+func WithPolicyCachedCondition() KubeProviderOption {
+	return func(r *reconciler) {
+		r.recordCompileStatus = true
+	}
+}
+
 func NewKubeProvider(
 	ctx context.Context,
 	compiler compiler.Compiler,
@@ -56,6 +68,7 @@ func NewKubeProvider(
 	c openapi.Client,
 	polexLister engine.PolicyExceptionLister,
 	polexEnabled bool,
+	opts ...KubeProviderOption,
 ) (KubeProvider, patch.TypeConverterManager, error) {
 	// Lets an unrecognized bare controller name (e.g. "jobsets") resolve via
 	// live discovery instead of requiring the explicit
@@ -64,7 +77,9 @@ func NewKubeProvider(
 	// autogen.KindResolver) for irregular plurals like "jobsets" -> "JobSet".
 	celautogen.BareNameResolver = celautogen.RESTMapperBareNameResolver(mgr.GetRESTMapper())
 	celautogen.KindResolver = celautogen.RESTMapperKindResolver(mgr.GetRESTMapper())
-	if polexEnabled {
+	// the index is backed by the manager's cache, so registering it would start an informer for the
+	// namespaced kind even while namespaced policies are disabled
+	if polexEnabled && namespacedPoliciesEnabled() {
 		if err := engine.RegisterNamespacedPolicyNameIndex(ctx, mgr.GetFieldIndexer(), &policiesv1beta1.NamespacedMutatingPolicy{}); err != nil {
 			return nil, nil, err
 		}
@@ -74,6 +89,9 @@ func NewKubeProvider(
 	go typeConverter.Run(ctx)
 
 	reconciler := newReconciler(mgr.GetClient(), compiler, polexLister, polexEnabled)
+	for _, opt := range opts {
+		opt(reconciler)
+	}
 	mpolBuilder := ctrl.NewControllerManagedBy(mgr).For(&policiesv1beta1.MutatingPolicy{})
 	nmpolBuilder := ctrl.NewControllerManagedBy(mgr).For(&policiesv1beta1.NamespacedMutatingPolicy{})
 
@@ -84,8 +102,11 @@ func NewKubeProvider(
 	if err := mpolBuilder.Complete(reconciler); err != nil {
 		return nil, typeConverter, fmt.Errorf("failed to construct mutatingpolicy manager: %w", err)
 	}
-	if err := nmpolBuilder.Complete(reconciler); err != nil {
-		return nil, typeConverter, fmt.Errorf("failed to construct mutatingpolicies manager: %w", err)
+	// The reconciler also drops namespaced requests, so the disabled state holds even if one is enqueued.
+	if namespacedPoliciesEnabled() {
+		if err := nmpolBuilder.Complete(reconciler); err != nil {
+			return nil, typeConverter, fmt.Errorf("failed to construct mutatingpolicies manager: %w", err)
+		}
 	}
 
 	return reconciler, typeConverter, nil
@@ -107,6 +128,10 @@ func newPolicyExceptionHandler(c client.Client) *handler.Funcs {
 			case "MutatingPolicy":
 				q.Add(reconcile.Request{NamespacedName: client.ObjectKey{Name: ref.Name}})
 			case "NamespacedMutatingPolicy":
+				// Listing would start a cache informer for a kind that is disabled.
+				if !namespacedPoliciesEnabled() {
+					continue
+				}
 				var policies policiesv1beta1.NamespacedMutatingPolicyList
 				if err := c.List(ctx, &policies, client.MatchingFields{engine.NamespacedPolicyNameIndex: ref.Name}); err != nil {
 					logging.Error(err, "failed to list namespaced mutating policies", "policy", ref.Name)
