@@ -16,6 +16,7 @@ type Toggles interface {
 	DumpMutatePatches() bool
 	AllowHTTPInNamespacedPolicies() bool
 	EnableMultiArchImageVerification() bool
+	EnableNamespacedPolicies() bool
 }
 
 type defaultToggles struct{}
@@ -54,6 +55,10 @@ func (defaultToggles) AllowHTTPInNamespacedPolicies() bool {
 
 func (defaultToggles) EnableMultiArchImageVerification() bool {
 	return EnableMultiArchImageVerification.Enabled()
+}
+
+func (defaultToggles) EnableNamespacedPolicies() bool {
+	return EnableNamespacedPolicies.Enabled()
 }
 
 type contextKey struct{}
