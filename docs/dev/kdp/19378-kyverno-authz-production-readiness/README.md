@@ -177,7 +177,9 @@ Each proposal names who decides it. "Kyverno Authz maintainers" means the
 The server doesn't evaluate requests until every configured policy source
 completes its first load. Until then, readiness fails, the gRPC health service
 reports `NOT_SERVING`, and `Check` returns `UNAVAILABLE`, so the gateway's own
-failure mode applies. Requests evaluate against an immutable policy snapshot,
+failure mode applies. Requests fail closed only if the gateway does too, for
+example Envoy with `failure_mode_allow: false`, which is Envoy's default. The
+Kyverno Authz docs and samples configure the gateway that way. Requests evaluate against an immutable policy snapshot,
 and a policy that fails to compile is excluded instead of failing every
 request.
 
@@ -436,7 +438,8 @@ This KDP mainly reduces risk:
 - P1 stops the server from allowing requests before its policies load, and
   stops one bad policy from failing every request (S1, C4). An excluded policy
   still fails open while the default decision is `allow`. `--strict` fails
-  closed only at startup. `--default-decision=deny` applies only when no
+  closed only at startup, and only when the gateway also fails closed, for
+  example Envoy with `failure_mode_allow: false`. `--default-decision=deny` applies only when no
   remaining policy matches the request.
 - P2 lets you fail closed for every request that matches no policy (S1).
 - P3 keeps credential headers, query strings in the path and in URL-valued
