@@ -1,0 +1,6 @@
+Source commit: f2d613f62a74d1c98b5983577796e3f7aef2394c
+Conflicted paths:
+pkg/cel/libs/imageverify/impl.go
+pkg/cel/libs/imageverify/index_arch_test.go
+pkg/cel/libs/imageverify/negative_cache.go
+pkg/cel/libs/imageverify/negative_cache_test.go

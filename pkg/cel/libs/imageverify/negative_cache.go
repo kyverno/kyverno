@@ -25,7 +25,11 @@ type negDiag struct {
 
 // negativeCacheScope returns the scope a negative verdict is cached under: the
 // registry credentials that produced it. That is the policy's credentials and
+<<<<<<< HEAD
 // the resource's image pull secrets with their namespace, since both feed the
+=======
+// the resource's image pull secrets, in order, with their namespace, since both feed the
+>>>>>>> f2d613f62 (fix(ivpol): scope negative verification verdicts to image pull secrets (#19374))
 // keychains a verification uses. A verdict reached with one set of credentials
 // isn't reused with another. It also records whether the multi-arch fallback
 // was on: an index that fails without the fallback can pass with it, so a
@@ -51,6 +55,7 @@ func negativeCacheScope(creds *v1beta1.Credentials, policy v1beta1.ImageValidati
 }
 
 // pullSecretScope names the image pull secrets of a resource for the negative
+<<<<<<< HEAD
 // cache scope: the namespace and the sorted, distinct secret names, or "" when
 // there are none.
 func pullSecretScope(namespace string, pullSecrets []string) string {
@@ -59,12 +64,30 @@ func pullSecretScope(namespace string, pullSecrets []string) string {
 		if s != "" {
 			names = append(names, s)
 		}
+=======
+// cache scope: the namespace and the secret names in the order the keychains try
+// them, without empty names or repeats, or "" when there are none. Order matters:
+// the first secret that authenticates is the one used.
+func pullSecretScope(namespace string, pullSecrets []string) string {
+	var names []string
+	seen := make(map[string]struct{}, len(pullSecrets))
+	for _, s := range pullSecrets {
+		if _, dup := seen[s]; s == "" || dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		names = append(names, s)
+>>>>>>> f2d613f62 (fix(ivpol): scope negative verification verdicts to image pull secrets (#19374))
 	}
 	if len(names) == 0 {
 		return ""
 	}
+<<<<<<< HEAD
 	slices.Sort(names)
 	return namespace + "/" + strings.Join(slices.Compact(names), ",")
+=======
+	return namespace + "/" + strings.Join(names, ",")
+>>>>>>> f2d613f62 (fix(ivpol): scope negative verification verdicts to image pull secrets (#19374))
 }
 
 func hasTransientDiag(diags []negDiag) bool {
