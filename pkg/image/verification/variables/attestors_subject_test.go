@@ -175,3 +175,23 @@ func TestSubjectExpressionRejectsSubjectRegExp(t *testing.T) {
 	require.NotEmpty(t, errs)
 	assert.Contains(t, errs.ToAggregate().Error(), "mutually exclusive")
 }
+
+func TestSubjectExpressionRejectsSubject(t *testing.T) {
+	env := subjectExpressionEnv(t)
+	attestors := []policiesv1beta1.Attestor{{
+		Name: "keyless",
+		Cosign: &policiesv1beta1.Cosign{
+			Keyless: &policiesv1beta1.Keyless{
+				Identities: []policiesv1beta1.Identity{{
+					Issuer:            "https://token.actions.githubusercontent.com",
+					SubjectExpression: "data.subject",
+					Subject:           "exact@example.com",
+				}},
+			},
+		},
+	}}
+
+	_, errs := CompileAttestors(field.NewPath("spec", "attestors"), attestors, env)
+	require.NotEmpty(t, errs)
+	assert.Contains(t, errs.ToAggregate().Error(), "subjectExpression and subject are mutually exclusive")
+}

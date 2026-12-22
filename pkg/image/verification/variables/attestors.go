@@ -92,6 +92,9 @@ func CompileAttestors(path *field.Path, att []v1beta1.Attestor, env *cel.Env) ([
 					if id.SubjectExpression == "" {
 						continue
 					}
+					if id.Subject != "" {
+						return nil, append(allErrs, field.Invalid(identitiesPath.Index(j), id, "subjectExpression and subject are mutually exclusive"))
+					}
 					// SubjectExpression resolves to SubjectRegExp, so accepting
 					// both would silently drop one of them.
 					if id.SubjectRegExp != "" {

@@ -14,6 +14,7 @@ import (
 	"encoding/pem"
 	"math/big"
 	"net/url"
+	"regexp"
 	"testing"
 	"time"
 
@@ -203,6 +204,39 @@ func Test_KeylessSubjectRegExp_DecidesTheClassicPath(t *testing.T) {
 			} else {
 				require.NoError(t, err, "a certificate whose SAN matches the subject regexp must be accepted")
 			}
+		})
+	}
+}
+
+func Test_KeylessSubjectRegExp_DecidesTheV03BundlePath(t *testing.T) {
+	vs, trustedRoot := newPrivateSigstore(t)
+	repo, _ := newBundleRegistry(t)
+	subject := pushSubject(t, repo, "subject")
+	pushReferrer(t, repo, subject, signKeylessBundle(t, vs, subject.Digest.Hex), testBundleMediaType, testBundleMediaType)
+	img := fetchTestImage(t, repo.Tag("subject").String())
+
+	for _, tt := range []struct {
+		name          string
+		subjectRegExp string
+		wantErr       bool
+	}{
+		{name: "matching SAN is accepted", subjectRegExp: `^` + regexp.QuoteMeta(offlineTestSubject) + `$`},
+		{name: "non-matching SAN is rejected", subjectRegExp: `^does-not-match$`, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tufCalls := stubTufUnreachable(t)
+			attestor := offlineKeylessAttestor(&v1beta1.StringOrExpression{Value: trustedRoot})
+			identity := &attestor.Cosign.Keyless.Identities[0]
+			identity.Subject = ""
+			identity.SubjectRegExp = tt.subjectRegExp
+
+			err := NewVerifier(nil, logr.Discard()).VerifyImageSignature(context.TODO(), img, attestor)
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Zero(t, tufCalls.Load())
 		})
 	}
 }
