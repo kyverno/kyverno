@@ -209,3 +209,39 @@ func TestMatch(t *testing.T) {
 		require.False(t, result)
 	})
 }
+
+func TestEvaluate_ExceptionMatchErrorOrder(t *testing.T) {
+	ctx := context.Background()
+	obj := unstructured.Unstructured{}
+	ns := unstructured.Unstructured{}
+	ctxLib := &libs.FakeContextProvider{}
+
+	brokenEx := &policiesv1beta1.PolicyException{}
+	brokenEx.SetName("a-broken")
+	fullEx := &policiesv1beta1.PolicyException{}
+	fullEx.SetName("z-full")
+
+	t.Run("broken exception before matching exemption still exempts", func(t *testing.T) {
+		p := &Policy{
+			exceptions: []compiler.Exception{
+				{MatchConditions: []cel.Program{&evalErrorProgram{}}, Exception: brokenEx},
+				{MatchConditions: []cel.Program{&trueProgram{}}, Exception: fullEx},
+			},
+		}
+		res, err := p.Evaluate(ctx, obj, &ns, ctxLib)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		require.Equal(t, []*policiesv1beta1.PolicyException{fullEx}, res.Exceptions)
+	})
+
+	t.Run("broken exception without matching exemption returns error", func(t *testing.T) {
+		p := &Policy{
+			exceptions: []compiler.Exception{
+				{MatchConditions: []cel.Program{&evalErrorProgram{}}, Exception: brokenEx},
+				{MatchConditions: []cel.Program{&falseProgram{}}, Exception: fullEx},
+			},
+		}
+		_, err := p.Evaluate(ctx, obj, &ns, ctxLib)
+		require.Error(t, err)
+	})
+}

@@ -158,45 +158,33 @@ func (p *Policy) evaluateWithData(
 		if err != nil {
 			return nil, err
 		}
-		matchedExceptions := make([]*policiesv1beta1.PolicyException, 0)
-		fullExemptionFound := false
-		for _, polex := range p.exceptions {
-			// Compiled exceptions can expire without a policy or exception update.
-			if polex.IsExpired() {
-				continue
-			}
-			match, err := p.match(ctx, exceptionData, polex.MatchConditions, nil)
-			if err != nil {
-				if fullExemptionFound {
-					// exception already granted; a broken later exception must not negate it
-					continue
+		// controls gate the bypass, not the resource: one that fails grants nothing, another
+		// exception may still cover it, and if none does the policy runs as usual. Only the
+		// first refusal is kept, deterministic because exceptions are compiled sorted.
+		outcome, err := compiler.EvaluateExceptions(
+			p.exceptions,
+			true,
+			func(polex compiler.Exception) (bool, error) {
+				return p.match(ctx, exceptionData, polex.MatchConditions, nil)
+			},
+			func(polex compiler.Exception) bool {
+				if refusal := p.evaluateExceptionValidations(ctx, exceptionData, polex); refusal != nil {
+					if refused == nil {
+						refused = refusal
+					}
+					return false
 				}
-				return nil, err
-			}
-			if !match {
-				continue
-			}
-			// controls gate the bypass, not the resource: one that fails grants nothing, another
-			// exception may still cover it, and if none does the policy runs as usual. Only the
-			// first refusal is kept, deterministic because exceptions are compiled sorted.
-			if refusal := p.evaluateExceptionValidations(ctx, exceptionData, polex); refusal != nil {
-				if refused == nil {
-					refused = refusal
-				}
-				continue
-			}
-			matchedExceptions = append(matchedExceptions, polex.Exception)
-			if len(polex.Exception.Spec.Images) == 0 && len(polex.Exception.Spec.AllowedValues) == 0 {
-				fullExemptionFound = true
-			} else if !fullExemptionFound {
-				// partial scopes are irrelevant once a full exemption is granted
-				allowedImages = append(allowedImages, polex.Exception.Spec.Images...)
-				allowedValues = append(allowedValues, polex.Exception.Spec.AllowedValues...)
-			}
+				return true
+			},
+		)
+		if err != nil {
+			return nil, err
 		}
-		if fullExemptionFound {
-			return &EvaluationResult{Exceptions: matchedExceptions}, nil
+		if outcome.FullExemption {
+			return &EvaluationResult{Exceptions: outcome.Matched}, nil
 		}
+		allowedImages = outcome.AllowedImages
+		allowedValues = outcome.AllowedValues
 	}
 	dataNew[compiler.ExceptionsKey] = libs.Exception{
 		AllowedImages: allowedImages,

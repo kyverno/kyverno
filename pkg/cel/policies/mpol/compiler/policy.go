@@ -7,7 +7,6 @@ import (
 	cel "github.com/google/cel-go/cel"
 	"github.com/google/cel-go/common/types"
 	"github.com/google/cel-go/common/types/ref"
-	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/cel/compiler"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
 	"github.com/kyverno/kyverno/pkg/cel/trace"
@@ -267,37 +266,24 @@ func (p *Policy) evaluate(
 	allowedValues := make([]string, 0)
 	// check if the resource matches an exception
 	if len(p.exceptions) > 0 {
-		matchedExceptions := make([]*policiesv1beta1.PolicyException, 0)
-		fullExemptionFound := false
-		for _, polex := range p.exceptions {
-			// Compiled exceptions can expire without a policy or exception update.
-			if polex.IsExpired() {
-				continue
-			}
-			match, err := p.match(ctx, data, polex.MatchConditions, nil)
-			if err != nil {
-				if fullExemptionFound {
-					// exception already granted; a broken later exception must not negate it
-					continue
-				}
-				return &EvaluationResult{Error: err}
-			}
-			if match {
-				matchedExceptions = append(matchedExceptions, polex.Exception)
-				if len(polex.Exception.Spec.Images) == 0 && len(polex.Exception.Spec.AllowedValues) == 0 {
-					fullExemptionFound = true
-				} else if !fullExemptionFound {
-					// partial scopes are irrelevant once a full exemption is granted
-					allowedImages = append(allowedImages, polex.Exception.Spec.Images...)
-					allowedValues = append(allowedValues, polex.Exception.Spec.AllowedValues...)
-				}
-			}
+		outcome, err := compiler.EvaluateExceptions(
+			p.exceptions,
+			true,
+			func(polex compiler.Exception) (bool, error) {
+				return p.match(ctx, data, polex.MatchConditions, nil)
+			},
+			nil,
+		)
+		if err != nil {
+			return &EvaluationResult{Error: err}
 		}
 		// if there are matched exceptions and no allowed images, no need to evaluate the policy
 		// as the resource is excluded from policy evaluation
-		if fullExemptionFound {
-			return &EvaluationResult{Exceptions: matchedExceptions}
+		if outcome.FullExemption {
+			return &EvaluationResult{Exceptions: outcome.Matched}
 		}
+		allowedImages = outcome.AllowedImages
+		allowedValues = outcome.AllowedValues
 	}
 	data[compiler.ExceptionsKey] = libs.Exception{
 		AllowedImages: allowedImages,

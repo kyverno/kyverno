@@ -11,6 +11,8 @@ import (
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/cel/compiler"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // mockVpolProgram is a lightweight cel.Program stub for unit tests.
@@ -234,5 +236,40 @@ func TestEvaluateWithData_AuditAnnotationError(t *testing.T) {
 		result, err := p.evaluateWithData(context.Background(), evaluationData{})
 		assert.NoError(t, err)
 		assert.Equal(t, map[string]string{"team": "none"}, result.AuditAnnotations)
+	})
+}
+
+func TestEvaluateWithData_ExceptionMatchErrorOrder(t *testing.T) {
+	errMatch := fmt.Errorf("no such key: team")
+	brokenEx := &policiesv1beta1.PolicyException{ObjectMeta: metav1.ObjectMeta{Name: "a-broken", Namespace: "default"}}
+	fullEx := &policiesv1beta1.PolicyException{ObjectMeta: metav1.ObjectMeta{Name: "z-full", Namespace: "default"}}
+	partialEx := &policiesv1beta1.PolicyException{
+		ObjectMeta: metav1.ObjectMeta{Name: "b-partial", Namespace: "default"},
+		Spec:       policiesv1beta1.PolicyExceptionSpec{AllowedValues: []string{"ok"}},
+	}
+
+	t.Run("broken exception before full exemption still exempts", func(t *testing.T) {
+		p := &Policy{
+			exceptions: []compiler.Exception{
+				{MatchConditions: []cel.Program{&mockVpolProgram{err: errMatch}}, Exception: brokenEx},
+				{MatchConditions: []cel.Program{&mockVpolProgram{retVal: types.Bool(true)}}, Exception: fullEx},
+			},
+		}
+		result, err := p.evaluateWithData(context.Background(), evaluationData{})
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		assert.Equal(t, []*policiesv1beta1.PolicyException{fullEx}, result.Exceptions)
+	})
+
+	t.Run("broken exception with only partial exemption returns error", func(t *testing.T) {
+		p := &Policy{
+			exceptions: []compiler.Exception{
+				{MatchConditions: []cel.Program{&mockVpolProgram{err: errMatch}}, Exception: brokenEx},
+				{MatchConditions: []cel.Program{&mockVpolProgram{retVal: types.Bool(true)}}, Exception: partialEx},
+			},
+		}
+		result, err := p.evaluateWithData(context.Background(), evaluationData{})
+		require.ErrorIs(t, err, errMatch)
+		assert.Nil(t, result)
 	})
 }

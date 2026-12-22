@@ -281,3 +281,37 @@ func (f *fakeProgram) Eval(_ any) (ref.Val, *cel2.EvalDetails, error) {
 	return f.refVal, nil, nil
 }
 func (f *fakeProgram) ConcurrentEval(_ context.Context, _ any) <-chan cel2.EvalResult { return nil }
+
+func TestEvaluate_ExceptionMatchErrorOrder(t *testing.T) {
+	ctx := context.Background()
+	errMatch := errors.New("no such key: team")
+	brokenEx := &policiesv1beta1.PolicyException{ObjectMeta: metav1.ObjectMeta{Name: "a-broken", Namespace: "default"}}
+	fullEx := &policiesv1beta1.PolicyException{ObjectMeta: metav1.ObjectMeta{Name: "z-full", Namespace: "default"}}
+	partialEx := &policiesv1beta1.PolicyException{
+		ObjectMeta: metav1.ObjectMeta{Name: "b-partial", Namespace: "default"},
+		Spec:       policiesv1beta1.PolicyExceptionSpec{AllowedValues: []string{"ok"}},
+	}
+
+	t.Run("broken exception before full exemption still exempts", func(t *testing.T) {
+		p := &Policy{
+			exceptions: []compiler.Exception{
+				{MatchConditions: []cel2.Program{&fakeProgram{err: errMatch}}, Exception: brokenEx},
+				{MatchConditions: []cel2.Program{&fakeProgram{refVal: types.Bool(true)}}, Exception: fullEx},
+			},
+		}
+		res := p.Evaluate(ctx, &mockAttributes{}, &corev1.Namespace{}, admissionv1.AdmissionRequest{}, &fakeTCM{}, nil, &libs.FakeContextProvider{})
+		assert.NoError(t, res.Error)
+		assert.Equal(t, []*policiesv1beta1.PolicyException{fullEx}, res.Exceptions)
+	})
+
+	t.Run("broken exception with only partial exemption returns error", func(t *testing.T) {
+		p := &Policy{
+			exceptions: []compiler.Exception{
+				{MatchConditions: []cel2.Program{&fakeProgram{err: errMatch}}, Exception: brokenEx},
+				{MatchConditions: []cel2.Program{&fakeProgram{refVal: types.Bool(true)}}, Exception: partialEx},
+			},
+		}
+		res := p.Evaluate(ctx, &mockAttributes{}, &corev1.Namespace{}, admissionv1.AdmissionRequest{}, &fakeTCM{}, nil, &libs.FakeContextProvider{})
+		assert.ErrorIs(t, res.Error, errMatch)
+	})
+}

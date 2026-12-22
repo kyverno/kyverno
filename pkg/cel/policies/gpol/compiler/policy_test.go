@@ -360,3 +360,37 @@ metadata:
 		assert.Nil(t, result)
 	})
 }
+
+func TestPolicyEvaluate_ExceptionMatchErrorOrder(t *testing.T) {
+	errMatch := fmt.Errorf("no such key: team")
+	brokenEx := &v1beta1.PolicyException{}
+	brokenEx.SetName("a-broken")
+	fullEx := &v1beta1.PolicyException{}
+	fullEx.SetName("z-full")
+	partialEx := &v1beta1.PolicyException{Spec: v1beta1.PolicyExceptionSpec{AllowedValues: []string{"ok"}}}
+	partialEx.SetName("b-partial")
+
+	t.Run("broken exception before full exemption still exempts", func(t *testing.T) {
+		p := &Policy{
+			exceptions: []compiler.Exception{
+				{MatchConditions: []cel.Program{&mockProgram{err: errMatch}}, Exception: brokenEx},
+				{MatchConditions: []cel.Program{&mockProgram{retVal: types.Bool(true)}}, Exception: fullEx},
+			},
+		}
+		res, err := p.Evaluate(context.Background(), attr, &request.Request, &ns, &libs.FakeContextProvider{})
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.Equal(t, []*v1beta1.PolicyException{fullEx}, res.Exceptions)
+	})
+
+	t.Run("broken exception with only partial exemption returns error", func(t *testing.T) {
+		p := &Policy{
+			exceptions: []compiler.Exception{
+				{MatchConditions: []cel.Program{&mockProgram{err: errMatch}}, Exception: brokenEx},
+				{MatchConditions: []cel.Program{&mockProgram{retVal: types.Bool(true)}}, Exception: partialEx},
+			},
+		}
+		_, err := p.Evaluate(context.Background(), attr, &request.Request, &ns, &libs.FakeContextProvider{})
+		require.ErrorIs(t, err, errMatch)
+	})
+}
