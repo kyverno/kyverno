@@ -9,7 +9,7 @@ Rules:
      link set in the PR sidebar. GitHub's own parse (closingIssuesReferences) is the source of truth.
   2. If any linked issue in this repository carries the `triage` label or a `triage:*` label, the PR is closed.
 
-Exempt: bot authors, backports into release-* branches whose source PR is merged into the default branch, and PRs
+Exempt: maintainers and reviewers (skipped in the workflow by author association), bot authors, backports into release-* branches whose source PR is merged into the default branch, and PRs
 opened before this check first landed on the default branch (no retroactive enforcement).
 
 A backport names its source PR in one of two ways:
