@@ -4,15 +4,19 @@ issue: https://github.com/kyverno/kyverno/issues/19378
 title: Kyverno Authz production readiness
 authors:
   - "@JimBugwadia"
-status: draft
+status: proposed
 created: 2026-12-20
-updated: 2026-12-20
+updated: 2026-12-22
 supersedes: []
 superseded_by: null
 prs: []
 ---
 
 # KDP 19378: Kyverno Authz production readiness
+
+> This KDP is a point-in-time design record, current as of its `updated`
+> date. The code may have changed since; the code and its tests are the
+> source of truth. See [Maintaining a KDP](../README.md#maintaining-a-kdp).
 
 - [Overview](#overview)
 - [Definitions](#definitions)
