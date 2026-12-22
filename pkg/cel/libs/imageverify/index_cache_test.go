@@ -155,5 +155,72 @@ func Test_negative_cache_scoped_to_multi_arch_fallback(t *testing.T) {
 	}
 
 	require.Equal(t, int64(0), it.verifyAttestations(runtime(false)), "the index alone has no SBOM")
+	offScope, ok := negativeCacheScope(nil, it.base.policy, "", false)
+	require.True(t, ok)
+	found, _, _, err := cache.GetNegative(it.image, it.attestors, &it.base.policy.GetSpec().Attestations[0], offScope)
+	require.NoError(t, err)
+	require.True(t, found, "the failure with the fallback off is cached")
+	calls := it.notary.calls
+	require.Equal(t, int64(0), it.verifyAttestations(runtime(false)))
+	require.Equal(t, calls, it.notary.calls, "another request with the fallback off reuses the cached failure")
+
 	assert.Equal(t, int64(1), it.verifyAttestations(runtime(true)), "the cached failure without the fallback isn't reused")
+}
+
+// A success reached only through the platform images is cached for requests
+// with the multi-arch fallback on, and isn't reused with it off.
+func Test_positive_cache_scoped_to_multi_arch_fallback(t *testing.T) {
+	t.Parallel()
+	newRuntime := func(it *indexTest, cache imageverifycache.Client, enabled bool) *IvFuncs {
+		imgCtx, err := imagedataloader.NewImageContext(nil, nil, nil)
+		require.NoError(t, err)
+		ctx := toggle.NewContext(context.Background(), indexChildrenToggles{enabled: enabled})
+		return NewRuntimeForPolicy(ctx, it.base, imgCtx, cache, NewImageVerificationResults(), nil, "").functions
+	}
+	newCache := func() imageverifycache.Client {
+		cache, err := imageverifycache.New(imageverifycache.WithMaxSize(1000), imageverifycache.WithTTLDuration(time.Minute))
+		require.NoError(t, err)
+		return cache
+	}
+
+	t.Run("attestations", func(t *testing.T) {
+		t.Parallel()
+		it := newIndexTest(t, false)
+		it.attach(t, it.children[0], `{"signed":true}`)
+		it.attach(t, it.children[1], `{"signed":true}`)
+		it.image = it.repo.Digest(it.index.String()).String()
+		cache := newCache()
+		require.Equal(t, int64(1), it.verifyAttestations(newRuntime(it, cache, true)))
+		calls := it.notary.calls
+		require.Equal(t, int64(1), it.verifyAttestations(newRuntime(it, cache, true)))
+		require.Equal(t, calls, it.notary.calls, "a request with the fallback on reuses the cached success")
+		assert.Equal(t, int64(0), it.verifyAttestations(newRuntime(it, cache, false)), "the success needs the fallback")
+	})
+
+	t.Run("signatures", func(t *testing.T) {
+		t.Parallel()
+		it := newIndexTest(t, false)
+		it.notary.digest[it.children[0].Digest.String()] = true
+		it.notary.digest[it.children[1].Digest.String()] = true
+		it.image = it.repo.Digest(it.index.String()).String()
+		cache := newCache()
+		require.Equal(t, int64(1), it.verifySignatures(newRuntime(it, cache, true)))
+		calls := it.notary.sigCalls
+		require.Equal(t, int64(1), it.verifySignatures(newRuntime(it, cache, true)))
+		assert.Equal(t, calls, it.notary.sigCalls, "a second request with the fallback on reuses the cached success")
+		assert.Equal(t, int64(0), it.verifySignatures(newRuntime(it, cache, false)), "the success needs the fallback")
+		assert.Greater(t, it.notary.sigCalls, calls, "a request with the fallback off verifies again")
+	})
+
+	t.Run("a success on the index itself is reused with the fallback off", func(t *testing.T) {
+		t.Parallel()
+		it := newIndexTest(t, false)
+		it.attach(t, it.indexDescriptor(t), `{"signed":true}`)
+		it.image = it.repo.Digest(it.index.String()).String()
+		cache := newCache()
+		require.Equal(t, int64(1), it.verifyAttestations(newRuntime(it, cache, true)))
+		calls := it.notary.calls
+		require.Equal(t, int64(1), it.verifyAttestations(newRuntime(it, cache, false)))
+		assert.Equal(t, calls, it.notary.calls)
+	})
 }

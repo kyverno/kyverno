@@ -265,9 +265,9 @@ func (f *IvFuncs) verifySignatures(ctx context.Context, image string, attestors 
 		return 0, err
 	}
 	if f.ivCache != nil {
-		if found, _, err := f.ivCache.Get(cacheKey, attestors, nil); err != nil {
+		if found, payloads, err := f.ivCache.Get(cacheKey, attestors, nil); err != nil {
 			f.logger.Error(err, "error occurred during image verify cache get", "image", image)
-		} else if found {
+		} else if found && !f.fallbackEntryUnusable(ctx, payloads) {
 			f.logger.V(4).Info("image signature verification cache hit", "image", image, "policy", f.policy.GetName())
 			if mode.record {
 				f.record(image, cacheKey, true)
@@ -291,6 +291,9 @@ func (f *IvFuncs) verifySignatures(ctx context.Context, image string, attestors 
 
 	count := 0
 	var failures []negDiag
+	// usedFallback is set when an attestor verified only through the platform
+	// images, so the cache entry is marked as needing the fallback.
+	usedFallback := false
 	for _, attestor := range attestors {
 		if !attestor.IsCosign() && !attestor.IsNotary() {
 			continue
@@ -305,6 +308,7 @@ func (f *IvFuncs) verifySignatures(ctx context.Context, image string, attestors 
 				if childErr == nil {
 					f.logger.V(4).Info("image signature verified on every platform image of the index", "image", image, "attestor", attestor.Name)
 					err = nil
+					usedFallback = true
 				} else {
 					err = fmt.Errorf("%w; platform images: %w", err, childErr)
 				}
@@ -321,7 +325,11 @@ func (f *IvFuncs) verifySignatures(ctx context.Context, image string, attestors 
 	}
 	f.logger.V(6).Info("verifyImageSignatures returning", "image", image, "verifiedCount", count)
 	if f.ivCache != nil && len(attestors) > 0 && count == len(attestors) {
-		if _, err := f.ivCache.Set(cacheKey, attestors, nil, nil); err != nil {
+		var payloads map[string][]byte
+		if usedFallback {
+			payloads = map[string][]byte{multiArchFallbackKey: {1}}
+		}
+		if _, err := f.ivCache.Set(cacheKey, attestors, nil, payloads); err != nil {
 			f.logger.Error(err, "error occurred during image verify cache set", "image", image)
 		}
 	}
@@ -384,7 +392,8 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 	if f.ivCache != nil {
 		if found, payloads, err := f.ivCache.Get(cacheKey, attestors, &attest); err != nil {
 			f.logger.Error(err, "error occurred during image verify cache get", "image", image)
-		} else if found {
+		} else if found && !f.fallbackEntryUnusable(ctx, payloads) {
+			delete(payloads, multiArchFallbackKey)
 			if _, ok := payloads[platformImagePayloadKey]; ok {
 				f.markPlatformImagePayload(key)
 				delete(payloads, platformImagePayloadKey)
@@ -500,6 +509,9 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 		} else {
 			if f.platformImagePayload[key] {
 				payloads[platformImagePayloadKey] = []byte{1}
+			}
+			if fellBack {
+				payloads[multiArchFallbackKey] = []byte{1}
 			}
 			if _, err := f.ivCache.Set(cacheKey, attestors, &attest, payloads); err != nil {
 				f.logger.Error(err, "error occurred during image verify cache set", "image", image)

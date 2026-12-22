@@ -270,7 +270,8 @@ func (v *negTestNotaryVerifier) VerifyAttestationSignature(context.Context, *ima
 func Test_pullSecretScope(t *testing.T) {
 	assert.Empty(t, pullSecretScope("ns", nil))
 	assert.Empty(t, pullSecretScope("ns", []string{""}))
-	assert.Equal(t, "ns/a,b", pullSecretScope("ns", []string{"b", "a", "b", ""}))
+	assert.Equal(t, "ns/b,a", pullSecretScope("ns", []string{"b", "a", "b", ""}))
+	assert.NotEqual(t, pullSecretScope("ns", []string{"a", "b"}), pullSecretScope("ns", []string{"b", "a"}), "the keychains try secrets in order")
 }
 
 // movingTagImageContext resolves a tag to digest A on the first read and to
