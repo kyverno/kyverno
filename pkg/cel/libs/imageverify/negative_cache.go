@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"slices"
 	"strings"
 
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
@@ -56,10 +55,13 @@ func negativeCacheScope(creds *v1beta1.Credentials, policy v1beta1.ImageValidati
 // the first secret that authenticates is the one used.
 func pullSecretScope(namespace string, pullSecrets []string) string {
 	var names []string
+	seen := make(map[string]struct{}, len(pullSecrets))
 	for _, s := range pullSecrets {
-		if s != "" && !slices.Contains(names, s) {
-			names = append(names, s)
+		if _, dup := seen[s]; s == "" || dup {
+			continue
 		}
+		seen[s] = struct{}{}
+		names = append(names, s)
 	}
 	if len(names) == 0 {
 		return ""

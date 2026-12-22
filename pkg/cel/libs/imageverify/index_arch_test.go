@@ -427,8 +427,11 @@ func Test_positive_cache_scoped_to_multi_arch_fallback(t *testing.T) {
 		it.image = it.repo.Digest(it.index.String()).String()
 		cache := newCache()
 		require.Equal(t, int64(1), it.verifySignatures(newRuntime(it, cache, true)))
+		calls := it.notary.sigCalls
+		require.Equal(t, int64(1), it.verifySignatures(newRuntime(it, cache, true)))
+		assert.Equal(t, calls, it.notary.sigCalls, "a second request with the fallback on reuses the cached success")
 		assert.Equal(t, int64(0), it.verifySignatures(newRuntime(it, cache, false)), "the success needs the fallback")
-		assert.Equal(t, int64(1), it.verifySignatures(newRuntime(it, cache, true)))
+		assert.Greater(t, it.notary.sigCalls, calls, "a request with the fallback off verifies again")
 	})
 
 	t.Run("a success on the index itself is reused with the fallback off", func(t *testing.T) {
