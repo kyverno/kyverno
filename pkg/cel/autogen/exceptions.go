@@ -77,8 +77,9 @@ var admissionRequestFields = []string{
 // as in the rewrite of direct reads. request.object and request.oldObject get the same views, built
 // from the raw request.object and request.oldObject rather than the normalized top-level ones, so a
 // direct request.object.spec read in the same expression needs no text rewrite. A root-qualified
-// reference such as .object or .request reads the root, past the local bindings, so its leading dot is
-// dropped. The view carries over apiVersion, kind, metadata, spec and status: the top-level fields of
+// reference such as .object or .request reads the root, past the local bindings, so it is replaced by
+// a name that only podView binds: dropping the dot would let a local binding of the same name shadow it.
+// The view carries over apiVersion, kind, metadata, spec and status: the top-level fields of
 // the workload controllers that autogen covers, and the ones a direct read of the same exception keeps
 // at the controller level.
 //
@@ -104,18 +105,26 @@ func podView(expr, specPath string) string {
 	}
 	identifiers, dotted := rootIdentifiers(expr)
 	// the line break ends a trailing // comment in expr
-	out := dropRootDots(expr, dotted, bindings[0].name, bindings[1].name, bindings[2].name) + "\n"
+	out := replaceRootRefs(expr, dotted, bindings[0].name, bindings[1].name, bindings[2].name) + "\n"
 	for _, b := range slices.Backward(bindings) {
-		if identifiers.Has(b.name) {
+		switch {
+		case len(dotted[b.name]) > 0:
+			out = fmt.Sprintf("cel.bind(%[1]s, %[2]s, cel.bind(%[3]s, %[1]s, %[4]s))", rootAlias(b.name), b.value, b.name, out)
+		case identifiers.Has(b.name):
 			out = fmt.Sprintf("cel.bind(%s, %s, %s)", b.name, b.value, out)
 		}
 	}
 	return out
 }
 
+// rootAlias is the name a root-qualified reference to name is rewritten to. A user's own binding
+// of the bare name can shadow the bare name, but not this one.
+func rootAlias(name string) string { return "__kyverno_root_" + name }
+
 // rootIdentifiers returns the identifiers expr uses, so that a name inside a comment or a string
-// literal does not count, and the source offsets (in characters) of the root-qualified ones such as
-// .object, by name. A name that does not parse is reported as unused.
+// literal does not count, and the source offsets (in characters) of the names of the root-qualified
+// ones such as .object, by name. The offset is that of the name, not of the dot, which may be separated
+// from it by whitespace or a comment. A name that does not parse is reported as unused.
 func rootIdentifiers(expr string) (sets.Set[string], map[string][]int32) {
 	names := sets.New[string]()
 	dotted := map[string][]int32{}
@@ -143,26 +152,69 @@ func rootIdentifiers(expr string) (sets.Set[string], map[string][]int32) {
 	return names, dotted
 }
 
-// dropRootDots removes the leading dot of the root-qualified references to the given names, so that
-// the local bindings of podView apply to them as they do to the bare names.
-func dropRootDots(expr string, dotted map[string][]int32, names ...string) string {
-	var offsets []int32
-	for _, name := range names {
-		offsets = append(offsets, dotted[name]...)
+// replaceRootRefs replaces each root-qualified reference to one of names, dot and name together,
+// with its rootAlias. starts holds the offsets of the names, as rootIdentifiers reports them. The dot
+// is the last one outside a string or comment before its name.
+func replaceRootRefs(expr string, starts map[string][]int32, names ...string) string {
+	type ref struct {
+		start int
+		name  string
 	}
-	if len(offsets) == 0 {
+	var refs []ref
+	for _, name := range names {
+		for _, start := range starts[name] {
+			refs = append(refs, ref{int(start), name})
+		}
+	}
+	if len(refs) == 0 {
 		return expr
 	}
 	runes := []rune(expr)
-	slices.Sort(offsets)
-	for _, off := range slices.Backward(offsets) {
-		i := int(off)
-		if i >= len(runes) || runes[i] != '.' {
-			i-- // the offset may point at the name, after the dot
+	dots := codeDots(runes)
+	slices.SortFunc(refs, func(a, b ref) int { return a.start - b.start })
+	for _, r := range slices.Backward(refs) {
+		end := r.start + len([]rune(r.name))
+		idx, _ := slices.BinarySearch(dots, r.start)
+		if idx == 0 || end > len(runes) || string(runes[r.start:end]) != r.name {
+			continue
 		}
-		if i >= 0 && i < len(runes) && runes[i] == '.' {
-			runes = slices.Delete(runes, i, i+1)
-		}
+		runes = slices.Replace(runes, dots[idx-1], end, []rune(rootAlias(r.name))...)
 	}
 	return string(runes)
+}
+
+// codeDots returns the positions of the dots in runes that are not inside a string literal or a
+// // comment.
+func codeDots(runes []rune) []int {
+	var dots []int
+	for i := 0; i < len(runes); i++ {
+		switch c := runes[i]; {
+		case c == '/' && i+1 < len(runes) && runes[i+1] == '/':
+			for i < len(runes) && runes[i] != '\n' {
+				i++
+			}
+		case c == '\'' || c == '"':
+			// a raw string has an r or R prefix, possibly after b or B, and no escapes
+			raw := i > 0 && (runes[i-1] == 'r' || runes[i-1] == 'R') ||
+				i > 1 && (runes[i-1] == 'b' || runes[i-1] == 'B') && (runes[i-2] == 'r' || runes[i-2] == 'R')
+			quote, triple := string(c), i+2 < len(runes) && runes[i+1] == c && runes[i+2] == c
+			if triple {
+				quote = strings.Repeat(quote, 3)
+				i += 2
+			}
+			for i++; i < len(runes); i++ {
+				if runes[i] == '\\' && !raw {
+					i++
+					continue
+				}
+				if strings.HasPrefix(string(runes[i:min(i+len(quote), len(runes))]), quote) {
+					i += len(quote) - 1
+					break
+				}
+			}
+		case c == '.':
+			dots = append(dots, i)
+		}
+	}
+	return dots
 }

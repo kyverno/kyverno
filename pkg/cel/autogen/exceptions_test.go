@@ -131,6 +131,11 @@ func TestRewriteExceptions_AliasedObject(t *testing.T) {
 			}}}}},
 		}
 	}
+	const allTrusted = ".spec.?containers.orValue([]).all(c, c.image.startsWith('ghcr.io/trusted/'))"
+	withLabels := func(m map[string]any, labels map[string]any) map[string]any {
+		m["metadata"].(map[string]any)["labels"] = labels
+		return m
+	}
 	withStatus := func(m map[string]any) map[string]any {
 		m["status"] = map[string]any{"replicas": int64(2)}
 		return m
@@ -158,6 +163,16 @@ func TestRewriteExceptions_AliasedObject(t *testing.T) {
 		{name: "root-qualified alias after a comment with a non-ASCII character", config: AutogenDefaults, expr: "// é\ncel.bind(p, .object, " + trusted + ")", object: deployment("docker.io/evil/a:1"), want: false},
 		{name: "alias keeps the controller's status", config: AutogenDefaults, expr: "cel.bind(p, object, p.status.replicas == 2 && p.spec.containers.size() == 1)", object: withStatus(deployment("x")), want: true},
 		{name: "request alias keeps the controller's status", config: AutogenDefaults, expr: "cel.bind(r, request, r.object.status.replicas == 2)", object: withStatus(deployment("x")), want: true},
+		{name: "a local object binding does not shadow .object, changed labels", config: AutogenDefaults, expr: "cel.bind(object, oldObject, .object.metadata.labels == object.metadata.labels)", object: withLabels(deployment("x"), map[string]any{"a": "b"}), old: withLabels(deployment("x"), map[string]any{"a": "c"}), want: false},
+		{name: "a local object binding does not shadow .object, unchanged labels", config: AutogenDefaults, expr: "cel.bind(object, oldObject, .object.metadata.labels == object.metadata.labels)", object: withLabels(deployment("x"), map[string]any{"a": "b"}), old: withLabels(deployment("x"), map[string]any{"a": "b"}), want: true},
+		{name: "a local request binding does not shadow .request", config: AutogenDefaults, expr: "cel.bind(request, {'object': {}}, .request.object.spec.containers.size() == 1)", object: deployment("x"), want: true},
+		{name: "root dot, space before the name", config: AutogenDefaults, expr: "cel.bind(p, object, true) && . object" + allTrusted, object: deployment("docker.io/evil/a:1"), want: false},
+		{name: "root dot, newline before the name", config: AutogenDefaults, expr: "cel.bind(p, object, true) && .\nobject" + allTrusted, object: deployment("docker.io/evil/a:1"), want: false},
+		{name: "root dot, comment before the name", config: AutogenDefaults, expr: "cel.bind(p, object, true) && . // not .object\nobject" + allTrusted, object: deployment("docker.io/evil/a:1"), want: false},
+		{name: "root dot, oldObject spaced", config: AutogenDefaults, expr: "cel.bind(p, object, true) && . oldObject" + allTrusted, object: deployment("ghcr.io/trusted/a:1"), old: deployment("docker.io/evil/a:1"), want: false},
+		{name: "root dot, request.object spaced", config: AutogenDefaults, expr: "cel.bind(p, object, true) && . request.object" + allTrusted, object: deployment("docker.io/evil/a:1"), want: false},
+		{name: "root dot after a string with an apostrophe", config: AutogenDefaults, expr: "\"a'b\" != '' && cel.bind(p, .object, " + trusted + ")", object: deployment("docker.io/evil/a:1"), want: false},
+		{name: "root dot after a raw string", config: AutogenDefaults, expr: "r'\\' != '' && cel.bind(p, .object, " + trusted + ")", object: deployment("docker.io/evil/a:1"), want: false},
 		{name: "oldObject alias on update", config: AutogenDefaults, expr: "cel.bind(p, oldObject, p.spec.containers.size() == 1)", object: deployment("x"), old: deployment("x"), want: true},
 		{name: "oldObject is null on create", config: AutogenDefaults, expr: "cel.bind(p, oldObject, p == null || p.spec.containers.size() == 1)", object: deployment("x"), want: true},
 		{name: "object is null on delete", config: AutogenDefaults, expr: "cel.bind(p, object, p == null)", old: deployment("x"), want: true},
