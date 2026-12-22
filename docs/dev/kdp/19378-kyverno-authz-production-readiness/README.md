@@ -329,7 +329,7 @@ Requirements:
 | --- | --- | --- |
 | Per-pod report with a ring buffer (current) | Simple | Total size grows with replicas, and reports are orphaned when pods go away |
 | One summary report per policy, written by a leader | Fixed size, survives pod churn | Holds counts and a few recent denials, not a log |
-| Store reports in reports-server | Removes the etcd size limit, already an optional part of the Kyverno chart | Needs reports-server installed. Must confirm it serves `openreports.io`. |
+| Store reports in reports-server | Moves reports out of the Kubernetes API server's etcd, and is already an optional part of the Kyverno chart | Needs reports-server installed. Must confirm it serves `openreports.io`. Still needs a capacity bound, because reports-server can use an embedded etcd or PostgreSQL backend. |
 | An append-only log API in reports-server | Best fit for a log | Needs a new API in reports-server |
 
 **Suggested direction:** start with per-policy summaries, and use
