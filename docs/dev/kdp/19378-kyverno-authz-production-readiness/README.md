@@ -179,7 +179,7 @@ completes its first load. Until then, readiness fails, the gRPC health service
 reports `NOT_SERVING`, and `Check` returns `UNAVAILABLE`, so the gateway's own
 failure mode applies. Requests fail closed only if the gateway does too, for
 example Envoy with `failure_mode_allow: false`, which is Envoy's default. The
-Kyverno Authz docs and samples configure the gateway that way. Requests evaluate against an immutable policy snapshot,
+Kyverno Authz docs and samples need to configure the gateway that way. Requests evaluate against an immutable policy snapshot,
 and a policy that fails to compile is excluded instead of failing every
 request.
 
