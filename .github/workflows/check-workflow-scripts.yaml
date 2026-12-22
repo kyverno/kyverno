@@ -19,6 +19,7 @@ on:
       - .github/workflows/e2e-gate.yaml
       - .github/workflows/check-kdp.yaml
       - .github/workflows/kdp-stale.yaml
+      - .github/workflows/kdp-approval.yaml
       - .github/actions/workflow/failure-issue/**
       # Read by the tests of the Tests workflow.
       - .github/workflows/check-tests.yaml

@@ -19,6 +19,7 @@ import (
 )
 
 func TestStoredCredentialScopeViolationRemainsEnforced(t *testing.T) {
+	setNamespacedPolicies(t, true)
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
 	require.NoError(t, policiesv1beta1.AddToScheme(scheme))

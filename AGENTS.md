@@ -183,7 +183,7 @@ working in that area: [`api/`](./api/AGENTS.md), [`pkg/engine/`](./pkg/engine/AG
 [`pkg/controllers/`](./pkg/controllers/AGENTS.md), [`pkg/event/`](./pkg/event/AGENTS.md), [`pkg/config/`](./pkg/config/AGENTS.md),
 [`pkg/deprecations/`](./pkg/deprecations/AGENTS.md), [`pkg/utils/admission/`](./pkg/utils/admission/AGENTS.md),
 [`pkg/utils/kube/`](./pkg/utils/kube/AGENTS.md), [`pkg/utils/api/`](./pkg/utils/api/AGENTS.md),
-[`pkg/tls/`](./pkg/tls/AGENTS.md),
+[`pkg/tls/`](./pkg/tls/AGENTS.md), [`docs/dev/kdp/`](./docs/dev/kdp/AGENTS.md),
 [`cmd/cli/kubectl-kyverno/exception/`](./cmd/cli/kubectl-kyverno/exception/AGENTS.md),
 [`cmd/cli/kubectl-kyverno/commands/test/`](./cmd/cli/kubectl-kyverno/commands/test/AGENTS.md),
 [`cmd/cli/kubectl-kyverno/output/color/`](./cmd/cli/kubectl-kyverno/output/color/AGENTS.md). Every claim in them is grounded in code actually read in the
@@ -203,13 +203,14 @@ don't restate rules here.
 Kyverno Design Proposals (KDPs) live in `docs/dev/kdp/<issue>-<short-name>/README.md`.
 Every KDP starts as a KDP issue. Write a KDP only after maintainers add the `kdp-required` label to that issue; the
 `KDP check` workflow fails a new KDP whose issue lacks the label. Start from `docs/dev/kdp/0000-template/` and follow `docs/dev/kdp/README.md`. The `kyverno/KDP` repository is
-archived. A KDP merges after a 7-day final comment period and one approval from
-`@kyverno/kyverno-core-maintainers`; AI reviews are advisory and don't count as approvals.
+archived. A KDP merges after a 7-day final comment period and an approval from a login in `.github/KDP_APPROVERS`
+(the core maintainers); the required `KDP approval` status enforces it, and AI reviews never count as approvals.
 
-Proposals guide design review and implementation. They are historical design
-records, not canonical post-release documentation, and may not be maintained
-after implementation. Once a feature ships, rely on the implementation, API
-documentation, tests, and user documentation for current behavior.
+**KDPs are point-in-time records, not the current design.** Each one captures a proposal and its reasoning as of its
+`updated` date, and the code drifts from it. For current behavior, trust, in order: the code and its tests; the API
+types and generated CRDs; `docs/dev/` and active `docs/designs/` notes; user docs on kyverno.io; and only then KDPs,
+for the *why*. If a KDP disagrees with the code, the code is right: don't change code to match a KDP, and don't cite a
+KDP as evidence of current behavior. See [`docs/dev/kdp/AGENTS.md`](./docs/dev/kdp/AGENTS.md).
 
 ## Coding Conventions
 

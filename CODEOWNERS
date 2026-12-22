@@ -30,3 +30,6 @@
 /.coderabbit.yaml                    @kyverno/kyverno-core-maintainers
 /.github/workflows/check-kdp.yaml    @kyverno/kyverno-core-maintainers
 /.github/workflows/kdp-stale.yaml    @kyverno/kyverno-core-maintainers
+/.github/workflows/kdp-approval.yaml @kyverno/kyverno-core-maintainers
+/.github/workflows/kdp-review-event.yaml @kyverno/kyverno-core-maintainers
+/.github/KDP_APPROVERS               @kyverno/kyverno-core-maintainers
