@@ -21,6 +21,10 @@ Use Mermaid for diagrams. Mark any section that doesn't apply as "N/A".
 
 # KDP 0000: Your title
 
+> This KDP is a point-in-time design record, current as of its `updated`
+> date. The code may have changed since; the code and its tests are the
+> source of truth. See [Maintaining a KDP](../README.md#maintaining-a-kdp).
+
 - [Overview](#overview)
 - [Definitions](#definitions)
 - [Motivation](#motivation)

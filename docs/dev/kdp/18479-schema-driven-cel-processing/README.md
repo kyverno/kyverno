@@ -13,6 +13,10 @@ prs:
   - https://github.com/kyverno/kyverno/pull/17721
 ---
 
+> This KDP is a point-in-time design record, current as of its `updated`
+> date. The code may have changed since; the code and its tests are the
+> source of truth. See [Maintaining a KDP](../README.md#maintaining-a-kdp).
+
 # Meta
 [meta]: #meta
 
