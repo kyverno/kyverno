@@ -3,6 +3,7 @@ package webhooks
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -171,6 +172,9 @@ func TestNewServer(t *testing.T) {
 	srvStruct, ok := s.(*server)
 	assert.True(t, ok)
 	assert.Equal(t, "[localhost]:8080", srvStruct.server.Addr)
+	require.NotNil(t, srvStruct.server.TLSConfig)
+	assert.NotContains(t, srvStruct.server.TLSConfig.CipherSuites, tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)
+	assert.NotContains(t, srvStruct.server.TLSConfig.CipherSuites, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256)
 }
 
 // buildTestServer wires NewServer with mock handlers, mirroring TestNewServer, and returns the
