@@ -68,8 +68,9 @@ The following table lists the code behind these statements, as of the `updated` 
 | The pass event message is fixed | `pkg/event/events.go:70` |
 | A blocked request gets no event on the resource | `pkg/webhooks/utils/event.go:28` |
 | Success events need `generateSuccessEvents` | `pkg/event/controller.go:97` |
-| Only the event controller reads the configuration, and the builders do not | `pkg/event/controller.go:97`, `pkg/webhooks/utils/event.go:9` |
-| The event queue uses each `Info` value as a map key | `pkg/event/controller.go:52` |
+| The admission event builders do not read the configuration | `pkg/webhooks/utils/event.go:9` |
+| The background caller reads `generateSuccessEvents` before it builds events | `pkg/controllers/report/utils/events.go:14` |
+| The event controller reads the configuration, then builds and queues an `*eventsv1.Event` | `pkg/event/controller.go:97`, `pkg/event/controller.go:252` |
 | The ivpol engine stores `auditAnnotations` as rule properties on pass and fail | `pkg/cel/policies/ivpol/engine/engine.go:878`, `pkg/cel/policies/ivpol/engine/engine.go:888` |
 | An `auditAnnotations` error drops every annotation and fails the evaluation | `pkg/image/verification/evaluator/policy.go:678` |
 | Empty annotation values are dropped | `pkg/image/verification/evaluator/policy.go:680` |
@@ -206,13 +207,13 @@ The ivpol engine already passes `result.AuditAnnotations` into `engineapi.RulePa
 1. Add an `eventAnnotations` field to `engineapi.RuleResponse` (`pkg/engine/api/ruleresponse.go`), with a `WithEventAnnotations` setter and a getter. The field is separate from `properties`.
 2. In the ivpol engine, set the field from `result.AuditAnnotations` on the pass, fail, and `required` failure paths. No other engine sets it, so other policy types keep their events as they are.
 3. Add a helper in `pkg/event` that formats the field as `key="value"` pairs. The helper sorts keys, quotes values with Go `%q`, and joins pairs with `, `. Sorting keeps messages stable for consumers and tests.
-4. Add an `Annotations string` field to `event.Info` (`pkg/event/info.go`). The field is a string, not a map, because the event queue uses each `Info` value as a map key.
+4. Add an `Annotations string` field to `event.Info` (`pkg/event/info.go`). The field holds the pairs already formatted, so the builders sort and quote them once, and the controller only appends text.
 5. In `NewPolicyFailEvent`, `NewResourceViolationEvent`, and `NewPolicyAppliedEvent`, set `Info.Annotations` from the helper. The builders do not change `Info.Message`, and their signatures stay the same. `NewPolicyAppliedEvent` reads the field from the passed rules in `engineResponse.PolicyResponse.Rules`. An ivpol has one rule response, so the event has one set of pairs.
 6. Add the `auditAnnotationsInEvents` key to `pkg/config`, next to `generateSuccessEvents`, with a default of `false`.
 7. In `emitEvent` (`pkg/event/controller.go`), the controller already holds the configuration. If the key is `true` and `Info.Annotations` is not empty, the controller appends `; ` and the pairs to the message. If the key is `false`, the controller ignores the field, and the message is the same as today.
 8. The controller appends the pairs before the existing 1024-byte truncation. The pairs come last, so truncation removes them before it removes the verdict.
 
-This design applies the flag in one place. Admission and background callers keep calling the same builders with the same arguments, so no caller changes.
+The controller is the only place that reads the new key. Admission and background callers keep calling the same builders with the same arguments, so no caller changes.
 
 Tests:
 
