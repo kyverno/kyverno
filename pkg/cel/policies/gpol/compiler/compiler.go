@@ -248,16 +248,9 @@ func (c *compilerImpl) Compile(policy policiesv1beta1.GeneratingPolicyLike, exce
 		return nil, append(allErrs, errs...)
 	}
 	// exceptions' match conditions
-	compiledExceptions := make([]compiler.Exception, 0, len(exceptions))
-	for _, polex := range exceptions {
-		polexMatchConditions, errs := compiler.CompileMatchConditions(field.NewPath("spec").Child("matchConditions"), matchEnv, polex.Spec.MatchConditions...)
-		if errs != nil {
-			return nil, append(allErrs, errs...)
-		}
-		compiledExceptions = append(compiledExceptions, compiler.Exception{
-			Exception:       polex,
-			MatchConditions: polexMatchConditions,
-		})
+	compiledExceptions, errs := compiler.CompileExceptions(matchEnv, exceptions)
+	if errs != nil {
+		return nil, append(allErrs, errs...)
 	}
 	return &Policy{
 		namespace:        policy.GetNamespace(),

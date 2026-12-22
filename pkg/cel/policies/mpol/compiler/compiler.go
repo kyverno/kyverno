@@ -142,16 +142,9 @@ func (c *compilerImpl) compileForKubernetes(policy policiesv1beta1.MutatingPolic
 	}
 
 	// exceptions' match conditions
-	compiledExceptions := make([]compiler.Exception, 0, len(exceptions))
-	for _, polex := range exceptions {
-		polexMatchConditions, errs := compiler.CompileMatchConditions(field.NewPath("spec").Child("matchConditions"), extendedCompiler, polex.Spec.MatchConditions...)
-		if errs != nil {
-			return nil, append(allErrs, errs...)
-		}
-		compiledExceptions = append(compiledExceptions, compiler.Exception{
-			Exception:       polex,
-			MatchConditions: polexMatchConditions,
-		})
+	compiledExceptions, errs := compiler.CompileExceptions(extendedCompiler, exceptions)
+	if errs != nil {
+		return nil, append(allErrs, errs...)
 	}
 
 	auditAnnotations, errs := compiler.CompileAuditAnnotations(path.Child("auditAnnotations"), extendedCompiler, spec.AuditAnnotations...)

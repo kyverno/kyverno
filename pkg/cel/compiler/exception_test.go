@@ -5,9 +5,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/cel-go/cel"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -165,5 +167,39 @@ func TestEvaluateExceptions(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, outcome.FullExemption)
 		assert.Equal(t, []*policiesv1beta1.PolicyException{matched.Exception}, outcome.Matched)
+	})
+}
+
+func TestCompileExceptionsSorted(t *testing.T) {
+	t.Parallel()
+	env, err := cel.NewEnv()
+	require.NoError(t, err)
+
+	exZB := &policiesv1beta1.PolicyException{
+		ObjectMeta: metav1.ObjectMeta{Name: "b-name", Namespace: "z-ns"},
+		Spec: policiesv1beta1.PolicyExceptionSpec{
+			MatchConditions: []admissionregistrationv1.MatchCondition{{Name: "ok", Expression: "true"}},
+		},
+	}
+	exAB := &policiesv1beta1.PolicyException{
+		ObjectMeta: metav1.ObjectMeta{Name: "b-name", Namespace: "a-ns"},
+		Spec: policiesv1beta1.PolicyExceptionSpec{
+			MatchConditions: []admissionregistrationv1.MatchCondition{{Name: "ok", Expression: "true"}},
+		},
+	}
+	exAA := &policiesv1beta1.PolicyException{
+		ObjectMeta: metav1.ObjectMeta{Name: "a-name", Namespace: "a-ns"},
+		Spec: policiesv1beta1.PolicyExceptionSpec{
+			MatchConditions: []admissionregistrationv1.MatchCondition{{Name: "ok", Expression: "true"}},
+		},
+	}
+
+	compiled, errs := CompileExceptions(env, []*policiesv1beta1.PolicyException{exZB, exAB, exAA})
+	require.Empty(t, errs)
+	require.Len(t, compiled, 3)
+	assert.Equal(t, []*policiesv1beta1.PolicyException{exAA, exAB, exZB}, []*policiesv1beta1.PolicyException{
+		compiled[0].Exception,
+		compiled[1].Exception,
+		compiled[2].Exception,
 	})
 }

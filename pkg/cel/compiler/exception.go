@@ -33,10 +33,20 @@ func (e Exception) IsExpired() bool {
 	return expiresAt != nil && e.Now().After(expiresAt.Time)
 }
 
+// CompileExceptions compiles each exception's match conditions, sorted by namespace/name so
+// deterministic error ordering does not depend on informer cache order.
+func CompileExceptions(env *cel.Env, exceptions []*policiesv1beta1.PolicyException) ([]Exception, field.ErrorList) {
+	return compileExceptions(env, exceptions, false)
+}
+
 // CompileExceptionsWithValidations compiles each exception's match conditions and compensating
 // controls, sorted by namespace/name: informer order is not guaranteed, and the first refusal
 // supplies the reported message, so an unsorted list would vary that message between requests.
 func CompileExceptionsWithValidations(env *cel.Env, exceptions []*policiesv1beta1.PolicyException) ([]Exception, field.ErrorList) {
+	return compileExceptions(env, exceptions, true)
+}
+
+func compileExceptions(env *cel.Env, exceptions []*policiesv1beta1.PolicyException, withValidations bool) ([]Exception, field.ErrorList) {
 	var allErrs field.ErrorList
 	sorted := slices.Clone(exceptions)
 	slices.SortFunc(sorted, func(a, b *policiesv1beta1.PolicyException) int {
@@ -57,17 +67,19 @@ func CompileExceptionsWithValidations(env *cel.Env, exceptions []*policiesv1beta
 		exception := Exception{
 			Exception:       polex,
 			MatchConditions: matchConditions,
-			Validations:     make([]Validation, 0, len(polex.Spec.Validations)),
 		}
-		validationsPath := path.Child("validations")
-		for i, rule := range polex.Spec.Validations {
-			// an exception's own compensating-control validations are not traced (no Exceptions
-			// layer exists on trace.Decision yet), so trace is always false here
-			validation, errs := CompileValidation(validationsPath.Index(i), env, rule, false)
-			if errs != nil {
-				return nil, append(allErrs, errs...)
+		if withValidations {
+			exception.Validations = make([]Validation, 0, len(polex.Spec.Validations))
+			validationsPath := path.Child("validations")
+			for i, rule := range polex.Spec.Validations {
+				// an exception's own compensating-control validations are not traced (no Exceptions
+				// layer exists on trace.Decision yet), so trace is always false here
+				validation, errs := CompileValidation(validationsPath.Index(i), env, rule, false)
+				if errs != nil {
+					return nil, append(allErrs, errs...)
+				}
+				exception.Validations = append(exception.Validations, validation)
 			}
-			exception.Validations = append(exception.Validations, validation)
 		}
 		compiled = append(compiled, exception)
 	}

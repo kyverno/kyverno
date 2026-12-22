@@ -1,0 +1,17 @@
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: exceptions-match-error-after-full
+policies:
+  - policy.yaml
+exceptions:
+  - exceptions.yaml
+resources:
+  - pod.yaml
+results:
+  - isValidatingPolicy: true
+    kind: Pod
+    policy: require-owner-label
+    resources:
+      - unlabeled-pod
+    result: skip
