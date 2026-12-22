@@ -104,12 +104,16 @@ func podView(expr, specPath string) string {
 		{"object", view("object")},
 	}
 	identifiers, dotted := rootIdentifiers(expr)
+	aliases := map[string]string{}
+	for _, b := range bindings {
+		aliases[b.name] = rootAlias(b.name, expr)
+	}
 	// the line break ends a trailing // comment in expr
-	out := replaceRootRefs(expr, dotted, bindings[0].name, bindings[1].name, bindings[2].name) + "\n"
+	out := replaceRootRefs(expr, dotted, aliases) + "\n"
 	for _, b := range slices.Backward(bindings) {
 		switch {
 		case len(dotted[b.name]) > 0:
-			out = fmt.Sprintf("cel.bind(%[1]s, %[2]s, cel.bind(%[3]s, %[1]s, %[4]s))", rootAlias(b.name), b.value, b.name, out)
+			out = fmt.Sprintf("cel.bind(%[1]s, %[2]s, cel.bind(%[3]s, %[1]s, %[4]s))", aliases[b.name], b.value, b.name, out)
 		case identifiers.Has(b.name):
 			out = fmt.Sprintf("cel.bind(%s, %s, %s)", b.name, b.value, out)
 		}
@@ -118,8 +122,15 @@ func podView(expr, specPath string) string {
 }
 
 // rootAlias is the name a root-qualified reference to name is rewritten to. A user's own binding
-// of the bare name can shadow the bare name, but not this one.
-func rootAlias(name string) string { return "__kyverno_root_" + name }
+// of the bare name can shadow the bare name, but not this one: the name is extended until expr does not
+// contain it.
+func rootAlias(name, expr string) string {
+	alias := "__kyverno_root_" + name
+	for strings.Contains(expr, alias) {
+		alias += "_"
+	}
+	return alias
+}
 
 // rootIdentifiers returns the identifiers expr uses, so that a name inside a comment or a string
 // literal does not count, and the source offsets (in characters) of the names of the root-qualified
@@ -152,16 +163,16 @@ func rootIdentifiers(expr string) (sets.Set[string], map[string][]int32) {
 	return names, dotted
 }
 
-// replaceRootRefs replaces each root-qualified reference to one of names, dot and name together,
-// with its rootAlias. starts holds the offsets of the names, as rootIdentifiers reports them. The dot
+// replaceRootRefs replaces each root-qualified reference to a name in aliases, dot and name together,
+// with its alias. starts holds the offsets of the names, as rootIdentifiers reports them. The dot
 // is the last one outside a string or comment before its name.
-func replaceRootRefs(expr string, starts map[string][]int32, names ...string) string {
+func replaceRootRefs(expr string, starts map[string][]int32, aliases map[string]string) string {
 	type ref struct {
 		start int
 		name  string
 	}
 	var refs []ref
-	for _, name := range names {
+	for name := range aliases {
 		for _, start := range starts[name] {
 			refs = append(refs, ref{int(start), name})
 		}
@@ -178,13 +189,14 @@ func replaceRootRefs(expr string, starts map[string][]int32, names ...string) st
 		if idx == 0 || end > len(runes) || string(runes[r.start:end]) != r.name {
 			continue
 		}
-		runes = slices.Replace(runes, dots[idx-1], end, []rune(rootAlias(r.name))...)
+		runes = slices.Replace(runes, dots[idx-1], end, []rune(aliases[r.name])...)
 	}
 	return string(runes)
 }
 
 // codeDots returns the positions of the dots in runes that are not inside a string literal or a
-// // comment.
+// comment. CEL has only // comments, but a /* */ comment is skipped as well, as the other scanners of
+// this package do.
 func codeDots(runes []rune) []int {
 	var dots []int
 	for i := 0; i < len(runes); i++ {
@@ -193,6 +205,12 @@ func codeDots(runes []rune) []int {
 			for i < len(runes) && runes[i] != '\n' {
 				i++
 			}
+		case c == '/' && i+1 < len(runes) && runes[i+1] == '*':
+			i += 2
+			for i+1 < len(runes) && !(runes[i] == '*' && runes[i+1] == '/') {
+				i++
+			}
+			i++
 		case c == '\'' || c == '"':
 			// a raw string has an r or R prefix, possibly after b or B, and no escapes
 			raw := i > 0 && (runes[i-1] == 'r' || runes[i-1] == 'R') ||

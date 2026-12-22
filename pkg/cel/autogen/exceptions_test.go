@@ -173,6 +173,7 @@ func TestRewriteExceptions_AliasedObject(t *testing.T) {
 		{name: "root dot, request.object spaced", config: AutogenDefaults, expr: "cel.bind(p, object, true) && . request.object" + allTrusted, object: deployment("docker.io/evil/a:1"), want: false},
 		{name: "root dot after a string with an apostrophe", config: AutogenDefaults, expr: "\"a'b\" != '' && cel.bind(p, .object, " + trusted + ")", object: deployment("docker.io/evil/a:1"), want: false},
 		{name: "root dot after a raw string", config: AutogenDefaults, expr: "r'\\' != '' && cel.bind(p, .object, " + trusted + ")", object: deployment("docker.io/evil/a:1"), want: false},
+		{name: "a local binding named like the root alias does not shadow .object", config: AutogenDefaults, expr: "cel.bind(__kyverno_root_object, oldObject, .object.metadata.labels == __kyverno_root_object.metadata.labels)", object: withLabels(deployment("x"), map[string]any{"a": "b"}), old: withLabels(deployment("x"), map[string]any{"a": "c"}), want: false},
 		{name: "oldObject alias on update", config: AutogenDefaults, expr: "cel.bind(p, oldObject, p.spec.containers.size() == 1)", object: deployment("x"), old: deployment("x"), want: true},
 		{name: "oldObject is null on create", config: AutogenDefaults, expr: "cel.bind(p, oldObject, p == null || p.spec.containers.size() == 1)", object: deployment("x"), want: true},
 		{name: "object is null on delete", config: AutogenDefaults, expr: "cel.bind(p, object, p == null)", old: deployment("x"), want: true},
@@ -254,4 +255,27 @@ func TestRewriteExceptions_AliasedObject(t *testing.T) {
 			require.NoError(t, issues.Err(), name)
 		}
 	})
+}
+
+func TestCodeDots(t *testing.T) {
+	tests := []struct {
+		expr string
+		want []int
+	}{
+		{expr: ".object", want: []int{0}},
+		{expr: ". object", want: []int{0}},
+		{expr: "a.b.c", want: []int{1, 3}},
+		{expr: ". // a . comment\nobject", want: []int{0}},
+		{expr: ". /* a . comment */ object", want: []int{0}},
+		{expr: "'a.b' + \"c.d\" + .x", want: []int{16}},
+		{expr: "\"a'b\" + .x", want: []int{8}},
+		{expr: "r'\\' + .x", want: []int{7}},
+		{expr: "'''a.'b''' + .x", want: []int{13}},
+		{expr: "'\\'.' + .x", want: []int{8}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.expr, func(t *testing.T) {
+			assert.Equal(t, tt.want, codeDots([]rune(tt.expr)))
+		})
+	}
 }
