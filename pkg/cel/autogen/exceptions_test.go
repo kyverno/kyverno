@@ -279,3 +279,41 @@ func TestCodeDots(t *testing.T) {
 		})
 	}
 }
+
+func TestRootAlias(t *testing.T) {
+	tests := []struct {
+		name string
+		expr string
+		want string
+	}{
+		{name: "unused", expr: "object.spec", want: "__kyverno_root_object"},
+		{name: "used", expr: "cel.bind(__kyverno_root_object, 1, .object)", want: "__kyverno_root_object_"},
+		{name: "used with a suffix", expr: "__kyverno_root_object___ + __kyverno_root_object_", want: "__kyverno_root_object____"},
+		{name: "another root's alias", expr: "__kyverno_root_oldObject", want: "__kyverno_root_object"},
+		{name: "in a string", expr: "'__kyverno_root_object'", want: "__kyverno_root_object_"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := rootAlias("object", tt.expr)
+			assert.Equal(t, tt.want, got)
+			assert.NotContains(t, tt.expr, got)
+		})
+	}
+}
+
+func TestAliasedExceptions(t *testing.T) {
+	named := func(namespace, name string, polex *policiesv1beta1.PolicyException) *policiesv1beta1.PolicyException {
+		polex.Namespace, polex.Name = namespace, name
+		return polex
+	}
+	exceptions := []*policiesv1beta1.PolicyException{
+		named("", "direct", newTestException("object.spec.hostNetwork == false", "", "")),
+		named("ns", "bound", newTestException("cel.bind(p, object, p.spec.hostNetwork == false)", "", "")),
+		named("", "comprehension", newTestException("[object].exists(p, p.metadata.name == 'web')", "", "")),
+		named("", "message", newTestException("true", "true", "string(request.object)")),
+	}
+	assert.Equal(t, []string{"ns/bound", "comprehension", "message"}, AliasedExceptions(exceptions, AutogenDefaults))
+	assert.Equal(t, []string{"ns/bound", "comprehension", "message"}, AliasedExceptions(exceptions, AutogenCronjobs))
+	assert.Empty(t, AliasedExceptions(exceptions, "no-such-config"))
+	assert.Empty(t, AliasedExceptions(nil, AutogenDefaults))
+}

@@ -24,19 +24,11 @@ func RewriteExceptions(exceptions []*policiesv1beta1.PolicyException, config str
 	if len(exceptions) == 0 {
 		return nil, nil
 	}
-	replacements := slices.DeleteFunc(slices.Clone(ReplacementsMap[config]), func(r Replacement) bool {
-		return r.From == "metadata"
-	})
+	replacements, specPath := exceptionReplacements(config)
 	if len(replacements) == 0 {
 		return slices.Clone(exceptions), nil
 	}
 
-	var specPath string
-	for _, r := range replacements {
-		if r.From == "spec" {
-			specPath = r.To
-		}
-	}
 	rewrite := func(expr string) string {
 		if expr == "" {
 			return expr
@@ -63,6 +55,50 @@ func RewriteExceptions(exceptions []*policiesv1beta1.PolicyException, config str
 		out = append(out, polex)
 	}
 	return out, nil
+}
+
+// exceptionReplacements returns the replacements RewriteExceptions applies for config, and the path
+// that spec moves to, if it does.
+func exceptionReplacements(config string) ([]Replacement, string) {
+	replacements := slices.DeleteFunc(slices.Clone(ReplacementsMap[config]), func(r Replacement) bool {
+		return r.From == "metadata"
+	})
+	var specPath string
+	for _, r := range replacements {
+		if r.From == "spec" {
+			specPath = r.To
+		}
+	}
+	return replacements, specPath
+}
+
+// AliasedExceptions returns the names of the exceptions that RewriteExceptions runs against a
+// Pod-shaped view for config, because an expression reads object, oldObject or request through an
+// alias. That view needs cel.bind and request.object, which a native ValidatingAdmissionPolicy does not
+// have, so a caller that generates native policies from the rewritten exceptions must not do so.
+func AliasedExceptions(exceptions []*policiesv1beta1.PolicyException, config string) []string {
+	if _, specPath := exceptionReplacements(config); specPath == "" {
+		return nil
+	}
+	var names []string
+	for _, polex := range exceptions {
+		aliased := false
+		for _, mc := range polex.Spec.MatchConditions {
+			aliased = aliased || ReadsAliasedObject(mc.Expression)
+		}
+		for _, v := range polex.Spec.Validations {
+			aliased = aliased || ReadsAliasedObject(v.Expression) || ReadsAliasedObject(v.MessageExpression)
+		}
+		if !aliased {
+			continue
+		}
+		name := polex.GetName()
+		if polex.GetNamespace() != "" {
+			name = polex.GetNamespace() + "/" + name
+		}
+		names = append(names, name)
+	}
+	return names
 }
 
 // admissionRequestFields are the fields of the admission request an exception can read, other
@@ -122,14 +158,20 @@ func podView(expr, specPath string) string {
 }
 
 // rootAlias is the name a root-qualified reference to name is rewritten to. A user's own binding
-// of the bare name can shadow the bare name, but not this one: the name is extended until expr does not
-// contain it.
+// of the bare name can shadow the bare name, but not this one: the name is extended by one more
+// underscore than the longest run that follows it in expr, so that expr does not contain it.
 func rootAlias(name, expr string) string {
 	alias := "__kyverno_root_" + name
-	for strings.Contains(expr, alias) {
-		alias += "_"
+	longest := -1
+	for rest := expr; ; {
+		i := strings.Index(rest, alias)
+		if i < 0 {
+			break
+		}
+		rest = rest[i+len(alias):]
+		longest = max(longest, len(rest)-len(strings.TrimLeft(rest, "_")))
 	}
-	return alias
+	return alias + strings.Repeat("_", longest+1)
 }
 
 // rootIdentifiers returns the identifiers expr uses, so that a name inside a comment or a string
