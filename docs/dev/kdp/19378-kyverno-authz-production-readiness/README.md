@@ -183,16 +183,19 @@ request.
 
 Excluding a policy removes its protection. A request that only the excluded
 policy matches gets the default decision from P2, so with `allow` it's
-allowed. Kyverno Authz makes that visible and lets you choose to fail closed
-instead:
+allowed. Kyverno Authz makes that visible, and lets you narrow the gap:
 
 - By default, the server logs the compile error and sets the
   `authz_policy_compile_errors` metric for the excluded policy.
 - With `--strict`, any compile error is a failed load. The server doesn't
   become ready at startup, and after startup it keeps serving the last
-  snapshot that compiled cleanly.
-- With `--default-decision=deny` (P2), requests that the excluded policy would
-  have matched are denied.
+  snapshot that compiled cleanly. That fails closed only at startup. After
+  startup, a new restrictive policy that fails to compile never takes effect,
+  so requests that the previous snapshot allows stay allowed.
+- With `--default-decision=deny` (P2), a request is denied only when no
+  remaining policy matches it. If another policy, such as a fallback allow
+  policy, also matches a request that the excluded policy covered, that
+  policy's result applies.
 
 **Alternative:** keep the current behavior and document it. That leaves S1
 and C4 open.
@@ -433,7 +436,9 @@ This KDP mainly reduces risk:
   still fails open while the default decision is `allow`, unless you set
   `--strict` or `--default-decision=deny`.
 - P2 lets you fail closed for every request that matches no policy (S1).
-- P3 keeps credentials out of logs, Events, and reports (S2).
+- P3 keeps credential headers, query strings, and bodies out of logs, Events,
+  and reports (S2). Credentials in path segments stay in decision records
+  unless the policy records only the matched route or omits the path.
 - P4 limits who can exempt authorization policies, and enforces expiry (S3,
   S4).
 - P5 stops an authz outage from blocking writes of Kyverno admission policies.
