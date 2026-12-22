@@ -20,6 +20,6 @@ jobs:
     permissions:
       contents: read
       issues: write
-    uses: kyverno/assistant/.github/workflows/issue-management.yml@9e64d868f3a92aebf1409d2c5b1fb35e5fa3a53e
+    uses: kyverno/assistant/.github/workflows/issue-management.yml@2683cdbf9b3429d56ef99f0f6a8d789fd20bd04c
     with:
       dry-run: ${{ github.event_name == 'workflow_dispatch' && (inputs.dry_run && 'true' || 'false') || 'auto' }}
