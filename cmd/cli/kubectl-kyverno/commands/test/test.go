@@ -377,6 +377,13 @@ func runTest(ctx context.Context, out io.Writer, testCase test.TestCase, registr
 	if err := v1alpha1.ValidateGlobalContextEntries(testCase.Test.GlobalContextEntries); err != nil {
 		return nil, err
 	}
+	gctxWarnings := v1alpha1.GlobalContextEntryDeprecations(testCase.Test.GlobalContextEntries)
+	for _, warning := range gctxWarnings {
+		fmt.Fprintf(out, "  %s %s\n", color.BoldYellow("Warning:"), warning)
+	}
+	if failOnWarnings && len(gctxWarnings) > 0 {
+		return nil, fmt.Errorf("found %d deprecation warning(s) and --warnings-as-errors is set", len(gctxWarnings))
+	}
 	// Resolve resourceFiles → Resources so downstream only sees inline resources.
 	if len(testCase.Test.GlobalContextEntries) > 0 {
 		resolved, err := store.ResolveGCEResourceFiles(testCase.Fs, testDir, testCase.Test.GlobalContextEntries)

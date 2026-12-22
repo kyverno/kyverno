@@ -27,5 +27,8 @@ spec:
             file: no-resource.yaml
             expect:
               - check:
-                  ($error): |-
-                    GlobalContextEntry.kyverno.io "ingress-3" is invalid: [<nil>: Invalid value: "": "spec" must validate one and only one schema (oneOf). Found none valid, spec.kubernetesResource: Required value, <nil>: Invalid value: null: some validation rules were not checked because the object was invalid; correct the existing errors to complete validation]
+                  # contains, not an exact match: the apiserver appends a "some validation rules were not checked" clause only when unchecked CEL rules remain
+                  (contains($error, 'GlobalContextEntry.kyverno.io "ingress-3" is invalid')): true
+                  (contains($error, 'Found none valid')): true
+                  (contains($error, 'spec.kubernetesResource')): true
+                  (contains($error, 'Required value')): true

@@ -15,7 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-func admissionRequestWithObject(t *testing.T, obj any) handlers.AdmissionRequest {
+func admissionRequestWithObject(t *testing.T, obj any, version string) handlers.AdmissionRequest {
 	t.Helper()
 
 	raw, err := json.Marshal(obj)
@@ -25,7 +25,8 @@ func admissionRequestWithObject(t *testing.T, obj any) handlers.AdmissionRequest
 
 	return handlers.AdmissionRequest{
 		AdmissionRequest: admissionv1.AdmissionRequest{
-			UID: "test-uid",
+			UID:      "test-uid",
+			Resource: metav1.GroupVersionResource{Group: "kyverno.io", Version: version, Resource: "globalcontextentries"},
 			Object: runtime.RawExtension{
 				Raw: raw,
 			},
@@ -68,19 +69,32 @@ func TestGlobalContextValidate(t *testing.T) {
 	}
 
 	tests := []struct {
-		name      string
-		request   handlers.AdmissionRequest
-		wantAllow bool
+		name         string
+		request      handlers.AdmissionRequest
+		wantAllow    bool
+		wantWarnings bool
 	}{
 		{
 			name:      "valid global context entry is allowed",
-			request:   admissionRequestWithObject(t, validGctx),
+			request:   admissionRequestWithObject(t, validGctx, "v2alpha1"),
 			wantAllow: true,
 		},
 		{
-			name:      "invalid global context entry is rejected",
-			request:   admissionRequestWithObject(t, invalidGctx),
+			name:      "invalid global context entry is rejected on v2alpha1",
+			request:   admissionRequestWithObject(t, invalidGctx, "v2alpha1"),
 			wantAllow: false,
+		},
+		{
+			name:         "invalid global context entry is allowed with warnings on v2beta1",
+			request:      admissionRequestWithObject(t, invalidGctx, "v2beta1"),
+			wantAllow:    true,
+			wantWarnings: true,
+		},
+		{
+			name:         "invalid global context entry is allowed with warnings on v2",
+			request:      admissionRequestWithObject(t, invalidGctx, "v2"),
+			wantAllow:    true,
+			wantWarnings: true,
 		},
 		{
 			name: "unmarshal error rejects request",
@@ -100,6 +114,7 @@ func TestGlobalContextValidate(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			resp := handler.Validate(ctx, logger, tt.request, "", now)
 			assert.Equal(t, tt.wantAllow, resp.Allowed)
+			assert.Equal(t, tt.wantWarnings, len(resp.Warnings) > 0)
 		})
 	}
 }

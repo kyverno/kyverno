@@ -1158,7 +1158,8 @@ string
 </em>
 </td>
 <td>
-<p>FieldPath is an optional JMESPath applied to decoded Data (or the resources list) to produce the root before projections.</p>
+<p>FieldPath is an optional JMESPath applied to decoded Data (or the resources list) to produce the root before projections.
+Deprecated: fieldPath is deprecated since Kyverno 1.21 and is planned for removal in 1.22. Shape the root in data, or use a projection expression (CEL).</p>
 </td>
 </tr>
 <tr>
@@ -1218,6 +1219,7 @@ string
 <td>
 <em>(Optional)</em>
 <p>Path is a JMESPath expression evaluated against the root after FieldPath (if any) is applied.
+Deprecated: path is deprecated since Kyverno 1.21 and is planned for removal in 1.22. Use expression (CEL) instead.
 Mutually exclusive with Expression.</p>
 </td>
 </tr>

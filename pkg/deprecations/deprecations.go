@@ -145,16 +145,20 @@ func ProjectionLanguage(jmesPath, expression string) string {
 	return ProjectionLanguageCEL
 }
 
+// ProjectionJMESPathRemoval is the release that removes GlobalContextEntry projection jmesPath from
+// both kyverno.io/v2beta1 and kyverno.io/v2 (v2beta1 is the storage version, so they leave together).
+const ProjectionJMESPathRemoval = "1.22"
+
 // BuildProjectionWarning returns a field-level deprecation warning naming the given
 // GlobalContextEntry projection field paths (for example "spec.projections[0].jmesPath")
-// that still use jmesPath, pointing at the replacement expression (CEL) field.
+// that still use jmesPath, with the planned removal release and the replacement expression (CEL).
 func BuildProjectionWarning(paths []string) DeprecationWarning {
 	fields := strings.Join(paths, ", ")
 	return DeprecationWarning{
 		Field: fields,
 		Message: fmt.Sprintf(
-			"%s is deprecated and will be removed in 1.21; migrate to the projection's expression (CEL) field instead",
-			fields,
+			"%s is deprecated and planned for removal in %s; migrate to expression (CEL)",
+			fields, ProjectionJMESPathRemoval,
 		),
 	}
 }

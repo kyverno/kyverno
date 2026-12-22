@@ -29,7 +29,18 @@ spec:
                   (contains($error, 'projection-neither-set')): true
                   (contains($error, 'spec.projections[0]')): true
                   (contains($error, 'exactly one of jmesPath or expression must be set')): true
-    - name: step-03-expression-only-accepted
+    - name: step-03-v2alpha1-missing-expression-rejected
+      try:
+        - apply:
+            file: missing-expression.yaml
+            expect:
+              # v2alpha1 dropped jmesPath, so expression is required there
+              - check:
+                  ($error != null): true
+                  (contains($error, 'projection-missing-expression')): true
+                  (contains($error, 'spec.projections[0].expression')): true
+                  (contains($error, 'Required value')): true
+    - name: step-04-expression-only-accepted
       try:
         - apply:
             file: expression-only.yaml

@@ -82,4 +82,7 @@ it as a documented page; it's registered as an external package pointing at pkg.
 storage version, then `v2`, newer but not yet the storage version), and the `v2alpha1` copy is now the one marked
 deprecated — see
 [docs/context/shared/api-versioning.md](../docs/context/shared/api-versioning.md#a-real-worked-example-of-the-full-lifecycle-globalcontextentry).
-Check what a version actually contains before assuming its current role from the general rule alone.
+Check what a version actually contains before assuming its current role from the general rule alone. For
+example, `v2alpha1` no longer has the projection `jmesPath` field (removed in 1.21), while `v2beta1` and `v2` keep
+it as deprecated; the `GlobalContextEntry` admission webhook covers all three versions and denies only `v2alpha1`
+requests (the other two get warnings), with `failurePolicy: Ignore`.

@@ -225,3 +225,11 @@ func TestNormalizeFieldPath(t *testing.T) {
 func ptr[T any](v T) *T {
 	return &v
 }
+
+func TestBuildProjectionWarning(t *testing.T) {
+	msg := BuildProjectionWarning([]string{"spec.projections[0].jmesPath"}).Message
+	want := "spec.projections[0].jmesPath is deprecated and planned for removal in 1.22; migrate to expression (CEL)"
+	if msg != want {
+		t.Errorf("unexpected message %q, want %q", msg, want)
+	}
+}

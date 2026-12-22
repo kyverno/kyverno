@@ -15,4 +15,10 @@ const (
 	// objects from an old Kyverno install, no longer created or used by this version, are
 	// still present in the cluster.
 	OrphanedWebhookConfigPresent Reason = "OrphanedWebhookConfigPresent"
+	// DeprecatedFieldPresent is reported on every reconcile of a GlobalContextEntry that still
+	// uses a deprecated field (jmesPath).
+	DeprecatedFieldPresent Reason = "DeprecatedFieldPresent"
+	// GlobalContextEntryInvalid is reported when the controller refuses to serve a GlobalContextEntry
+	// it cannot run, once per entry generation.
+	GlobalContextEntryInvalid Reason = "GlobalContextEntryInvalid"
 )

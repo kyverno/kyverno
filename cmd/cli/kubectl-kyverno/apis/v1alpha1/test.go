@@ -118,6 +118,7 @@ type GlobalContextProjection struct {
 	Name string `json:"name"`
 
 	// Path is a JMESPath expression evaluated against the root after FieldPath (if any) is applied.
+	// Deprecated: path is deprecated since Kyverno 1.21 and is planned for removal in 1.22. Use expression (CEL) instead.
 	// Mutually exclusive with Expression.
 	// +optional
 	Path string `json:"path,omitempty"`
@@ -152,6 +153,7 @@ type GlobalContextEntryValue struct {
 	ResourceFiles []string `json:"resourceFiles,omitempty"`
 
 	// FieldPath is an optional JMESPath applied to decoded Data (or the resources list) to produce the root before projections.
+	// Deprecated: fieldPath is deprecated since Kyverno 1.21 and is planned for removal in 1.22. Shape the root in data, or use a projection expression (CEL).
 	FieldPath string `json:"fieldPath,omitempty"`
 
 	// Projections are optional named extracts, each written in either JMESPath or CEL
@@ -240,6 +242,23 @@ func (e APICallResponseEntry) ResolvedURL() string {
 		return u
 	}
 	return strings.TrimSpace(e.URLPath)
+}
+
+// GlobalContextEntryDeprecations returns one warning per mock global context entry that still sets
+// the deprecated fieldPath or a projection path.
+func GlobalContextEntryDeprecations(entries []GlobalContextEntryValue) []string {
+	var warnings []string
+	for _, e := range entries {
+		if strings.TrimSpace(e.FieldPath) != "" {
+			warnings = append(warnings, fmt.Sprintf("globalContextEntries entry %q: fieldPath is deprecated and planned for removal in 1.22; shape the root in data or use a projection expression (CEL)", e.Name))
+		}
+		for _, p := range e.Projections {
+			if strings.TrimSpace(p.Path) != "" {
+				warnings = append(warnings, fmt.Sprintf("globalContextEntries entry %q projection %q: path is deprecated and planned for removal in 1.22; use expression (CEL)", e.Name, p.Name))
+			}
+		}
+	}
+	return warnings
 }
 
 // ValidateGlobalContextEntries validates mock global context entries.

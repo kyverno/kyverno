@@ -48,7 +48,6 @@ kyverno [flags]
 * [kyverno create](kyverno_create.md)	 - Helps with the creation of various Kyverno resources.
 * [kyverno docs](kyverno_docs.md)	 - Generates reference documentation.
 * [kyverno fix](kyverno_fix.md)	 - Fix inconsistencies and deprecated usage of Kyverno resources.
-* [kyverno jp](kyverno_jp.md)	 - Provides a command-line interface to JMESPath, enhanced with Kyverno specific custom functions.
 * [kyverno migrate](kyverno_migrate.md)	 - Migrate one or more resources to the stored version.
 * [kyverno oci](kyverno_oci.md)	 - Pushes, pulls, validates, inspects, and resolves Kyverno CEL Policy Bundles in OCI registries. See "kyverno oci <subcommand> --help" for each subcommand's own flags and examples.
 * [kyverno test](kyverno_test.md)	 - Run tests from a local filesystem or a remote git repository.

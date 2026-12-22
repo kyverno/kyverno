@@ -535,6 +535,7 @@ func TestEntry_New_BadCELExpressionFails(t *testing.T) {
 	require.Error(t, err)
 	// "bad" alone is the projection name; assert the compile failure is what surfaced.
 	assert.Contains(t, err.Error(), "failed to compile CEL expression for projection \"bad\"")
+	assert.ErrorIs(t, err, store.ErrInvalidProjection)
 }
 
 func TestEntry_SetData_EmptyJSON(t *testing.T) {
