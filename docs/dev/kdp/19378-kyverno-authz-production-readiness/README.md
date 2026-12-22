@@ -224,7 +224,9 @@ default.
 
 The redaction applies before a decision reaches any sink, so logs, Events,
 and reports get the same safe record. The path never includes the query
-string or fragment, which is where most credentials in URLs live. Some APIs
+string or fragment, which is where most credentials in URLs live. Allowed
+headers that carry a URL, such as `Referer` and `Origin`, are recorded without
+their query string and fragment too. Some APIs
 also put credentials in path segments, such as `/reset/<token>`. For those
 routes, you choose one of these, set for each policy:
 
@@ -433,11 +435,14 @@ This KDP mainly reduces risk:
 
 - P1 stops the server from allowing requests before its policies load, and
   stops one bad policy from failing every request (S1, C4). An excluded policy
-  still fails open while the default decision is `allow`, unless you set
-  `--strict` or `--default-decision=deny`.
+  still fails open while the default decision is `allow`. `--strict` fails
+  closed only at startup. `--default-decision=deny` applies only when no
+  remaining policy matches the request.
 - P2 lets you fail closed for every request that matches no policy (S1).
-- P3 keeps credential headers, query strings, and bodies out of logs, Events,
-  and reports (S2). Credentials in path segments stay in decision records
+- P3 keeps credential headers, query strings in the path and in URL-valued
+  headers, and bodies out of logs, Events, and reports (S2). Other allowed
+  header values are recorded as sent, so the allow-list must not include
+  headers that carry secrets. Credentials in path segments stay in decision records
   unless the policy records only the matched route or omits the path.
 - P4 limits who can exempt authorization policies, and enforces expiry (S3,
   S4).
