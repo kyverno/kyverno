@@ -104,17 +104,14 @@ can follow GA. Paths are in `kyverno/kyverno-authz` unless noted.
 
 ### Operations findings
 
-- The gRPC server has no TLS, keepalive, or message-size settings.
-- Metric labels include the raw `path` and `host`, so the number of label
-  values has no limit.
-- There is no OpenTelemetry tracing.
-- RBAC is broader than needed: the server can patch every
-  `ValidatingWebhookConfiguration` and has full access to reports and Secrets.
-- The chart has no values for TLS or `ext_proc`, and no PodDisruptionBudget,
-  ServiceMonitor, or NetworkPolicy.
-- The `install-vpol` Makefile target, which the e2e jobs use, installs the
-  `ValidatingPolicy` CRD from the `kyverno/kyverno` `main` branch instead of a
-  released version. Several examples and docs do the same.
+| Finding | Evidence |
+| --- | --- |
+| The gRPC server has no TLS, keepalive, or message-size settings. | `grpc.NewServer()` with no options in `pkg/authz/envoy/server.go` |
+| Metric labels include the raw `path` and `host`, so the number of label values has no limit. | Label lists in `pkg/metrics/envoy.go` and `pkg/metrics/http.go` |
+| There is no OpenTelemetry tracing. | No OpenTelemetry tracer setup under `pkg/` or `cmd/` |
+| RBAC is broader than needed. The server can patch and update every `ValidatingWebhookConfiguration`, has full access to `openreports.io` reports, and can create and delete Secrets in its namespace. | No `resourceNames` in `charts/kyverno-authz-server/templates/rbac/cluster-role.yaml`; Secrets rule in `charts/kyverno-authz-server/templates/rbac/role.yaml` |
+| The chart has no values for TLS or `ext_proc`, and no PodDisruptionBudget, ServiceMonitor, or NetworkPolicy. | `charts/kyverno-authz-server/values.yaml`; only `authz-server`, `rbac`, and `validation-webhook` under `templates/` |
+| The e2e jobs install the `ValidatingPolicy` CRD from the `kyverno/kyverno` `main` branch instead of a released version. Several examples and docs do the same. | `install-vpol` target in `Makefile` |
 
 ## Goals and non-goals
 
@@ -270,8 +267,10 @@ The remaining work is in Kyverno Authz:
   `failurePolicy: Fail`, so an authz outage blocks writes of Kyverno admission
   policies. Scope it with `matchConditions` on the modes Kyverno Authz owns.
 - Validate `PolicyException` objects for the authz modes.
-- Treat an empty exception `evaluationMode` as `Kubernetes`, as Kyverno does,
-  so authz never applies an exception without a mode.
+- Ignore exceptions with an empty `evaluationMode`. Kyverno owns them: it
+  applies an exception without a mode to every Kyverno policy, so existing
+  exceptions keep working. Authz applies only exceptions whose mode it owns,
+  so an exception without a mode never exempts an authorization policy.
 - Add a CI job with both controllers installed.
 
 ### P6: Evaluation mode names
