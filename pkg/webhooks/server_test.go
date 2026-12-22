@@ -173,8 +173,12 @@ func TestNewServer(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, "[localhost]:8080", srvStruct.server.Addr)
 	require.NotNil(t, srvStruct.server.TLSConfig)
-	assert.NotContains(t, srvStruct.server.TLSConfig.CipherSuites, tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)
-	assert.NotContains(t, srvStruct.server.TLSConfig.CipherSuites, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256)
+	assert.ElementsMatch(t, []uint16{
+		tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+		tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+		tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,
+		tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
+	}, srvStruct.server.TLSConfig.CipherSuites)
 }
 
 // buildTestServer wires NewServer with mock handlers, mirroring TestNewServer, and returns the

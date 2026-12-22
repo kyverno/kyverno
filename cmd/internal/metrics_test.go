@@ -15,8 +15,12 @@ func TestPrometheusTLSConfig_ExcludesAES128CipherSuites(t *testing.T) {
 	withoutSecret := prometheusTLSConfig("", tlsProvider)
 	require.NotNil(t, withoutSecret)
 	assert.Nil(t, withoutSecret.GetCertificate)
-	assert.NotContains(t, withoutSecret.CipherSuites, tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)
-	assert.NotContains(t, withoutSecret.CipherSuites, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256)
+	assert.ElementsMatch(t, []uint16{
+		tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+		tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+		tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,
+		tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
+	}, withoutSecret.CipherSuites)
 
 	withSecret := prometheusTLSConfig("kyverno-metrics-tls", tlsProvider)
 	require.NotNil(t, withSecret)
