@@ -97,8 +97,8 @@ func loadFile(cmd *cobra.Command, file string) ([]byte, error) {
 }
 
 func readQuery(cmd *cobra.Command) (string, error) {
-	fmt.Fprintln(cmd.OutOrStdout(), "Reading from terminal input.")
-	fmt.Fprintln(cmd.OutOrStdout(), "Enter a jmespath expression and hit Ctrl+D.")
+	fmt.Fprintln(cmd.ErrOrStderr(), "Reading from terminal input.")
+	fmt.Fprintln(cmd.ErrOrStderr(), "Enter a jmespath expression and hit Ctrl+D.")
 	data, err := readFile(cmd.InOrStdin())
 	if err != nil {
 		return "", err
@@ -120,8 +120,8 @@ func loadQueries(cmd *cobra.Command, args []string, files []string) ([]string, e
 }
 
 func readInput(cmd *cobra.Command) (interface{}, error) {
-	fmt.Fprintln(cmd.OutOrStdout(), "Reading from terminal input.")
-	fmt.Fprintln(cmd.OutOrStdout(), "Enter input object and hit Ctrl+D.")
+	fmt.Fprintln(cmd.ErrOrStderr(), "Reading from terminal input.")
+	fmt.Fprintln(cmd.ErrOrStderr(), "Enter input object and hit Ctrl+D.")
 	data, err := readFile(cmd.InOrStdin())
 	if err != nil {
 		return nil, err
@@ -166,7 +166,7 @@ func evaluate(input interface{}, query string) (interface{}, error) {
 
 func printResult(cmd *cobra.Command, query string, result interface{}, unquoted bool, compact bool) error {
 	converted, isString := result.(string)
-	fmt.Fprintln(cmd.OutOrStdout(), "#", query)
+	fmt.Fprintln(cmd.ErrOrStderr(), "#", query)
 	if unquoted && isString {
 		fmt.Fprintln(cmd.OutOrStdout(), converted)
 	} else {
