@@ -71,8 +71,11 @@ to another controller (Kyverno Authz) and CEL `PolicyException` are not gated he
 handler that validates anything. The legacy `kyverno.io` `PolicyException` route
 (`/exceptionvalidate`) is still registered in `server.go` and wrapped in `WithLegacyPolicyDenial()`,
 but its webhook configuration only sends create/update requests (`LegacyExceptionRule`), and the gate
-denies those before the handler runs — except the finalizer-removal update on a terminating object,
-which the gate answers successfully on its own. The handler is an inline success-only stub in
+denies those before the handler runs — except the narrow finalizer-removal recovery update on a
+terminating object, which the gate answers successfully on its own. That carve-out requires the
+finalizer set to strictly shrink and everything else to remain byte-identical apart from
+`resourceVersion`/`managedFields` bookkeeping, so combining finalizer removal with a label,
+annotation, or spec change is denied. The handler is an inline success-only stub in
 `cmd/kyverno/main.go`, so it never validates anything.
 
 Only the CEL handler compiles `matchConditions` as CEL expressions — and it grandfathers
