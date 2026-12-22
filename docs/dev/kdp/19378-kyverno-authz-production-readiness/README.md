@@ -269,8 +269,10 @@ The remaining work is in Kyverno Authz:
 - Validate `PolicyException` objects for the authz modes.
 - Ignore exceptions with an empty `evaluationMode`. Kyverno owns them: it
   applies an exception without a mode to every Kyverno policy, so existing
-  exceptions keep working. Authz applies only exceptions whose mode it owns,
-  so an exception without a mode never exempts an authorization policy.
+  exceptions keep working. Authz already matches exceptions by exact mode in
+  `pkg/engine/sources/kube.go`, so an exception without a mode never exempts
+  an authorization policy. Keep that behavior, cover it with a test, and
+  document it.
 - Add a CI job with both controllers installed.
 
 ### P6: Evaluation mode names
