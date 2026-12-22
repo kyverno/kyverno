@@ -9,7 +9,8 @@ created: 2026-12-20
 updated: 2026-12-22
 supersedes: []
 superseded_by: null
-prs: []
+prs:
+  - https://github.com/kyverno/kyverno/pull/19423
 ---
 
 # KDP 19378: Kyverno Authz production readiness
