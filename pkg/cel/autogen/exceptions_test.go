@@ -131,6 +131,10 @@ func TestRewriteExceptions_AliasedObject(t *testing.T) {
 			}}}}},
 		}
 	}
+	withStatus := func(m map[string]any) map[string]any {
+		m["status"] = map[string]any{"replicas": int64(2)}
+		return m
+	}
 	tests := []struct {
 		name   string
 		config string
@@ -148,6 +152,12 @@ func TestRewriteExceptions_AliasedObject(t *testing.T) {
 		{name: "untrusted cronjob", config: AutogenCronjobs, expr: "cel.bind(p, object, " + trusted + ")", object: cronjob("docker.io/evil/a:1"), want: false},
 		{name: "strict container read", config: AutogenDefaults, expr: "cel.bind(p, object, p.spec.containers.all(c, c.image.startsWith('ghcr.io/trusted/')))", object: deployment("docker.io/evil/a:1"), want: false},
 		{name: "metadata stays the controller's", config: AutogenDefaults, expr: "cel.bind(p, object, p.metadata.name == 'web')", object: deployment("x"), want: true},
+		{name: "root-qualified alias, untrusted", config: AutogenDefaults, expr: "cel.bind(p, .object, " + trusted + ")", object: deployment("docker.io/evil/a:1"), want: false},
+		{name: "root-qualified alias, trusted", config: AutogenDefaults, expr: "cel.bind(p, .object, " + trusted + ")", object: deployment("ghcr.io/trusted/a:1"), want: true},
+		{name: "root-qualified request alias", config: AutogenDefaults, expr: "cel.bind(r, .request, r.object.spec.containers.all(c, c.image.startsWith('ghcr.io/trusted/')))", object: deployment("docker.io/evil/a:1"), want: false},
+		{name: "root-qualified alias after a comment with a non-ASCII character", config: AutogenDefaults, expr: "// é\ncel.bind(p, .object, " + trusted + ")", object: deployment("docker.io/evil/a:1"), want: false},
+		{name: "alias keeps the controller's status", config: AutogenDefaults, expr: "cel.bind(p, object, p.status.replicas == 2 && p.spec.containers.size() == 1)", object: withStatus(deployment("x")), want: true},
+		{name: "request alias keeps the controller's status", config: AutogenDefaults, expr: "cel.bind(r, request, r.object.status.replicas == 2)", object: withStatus(deployment("x")), want: true},
 		{name: "oldObject alias on update", config: AutogenDefaults, expr: "cel.bind(p, oldObject, p.spec.containers.size() == 1)", object: deployment("x"), old: deployment("x"), want: true},
 		{name: "oldObject is null on create", config: AutogenDefaults, expr: "cel.bind(p, oldObject, p == null || p.spec.containers.size() == 1)", object: deployment("x"), want: true},
 		{name: "object is null on delete", config: AutogenDefaults, expr: "cel.bind(p, object, p == null)", old: deployment("x"), want: true},

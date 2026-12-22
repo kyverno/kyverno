@@ -76,17 +76,20 @@ var admissionRequestFields = []string{
 // policy sees it: spec is the pod template's spec at specPath and metadata stays the controller's,
 // as in the rewrite of direct reads. request.object and request.oldObject get the same views, built
 // from the raw request.object and request.oldObject rather than the normalized top-level ones, so a
-// direct request.object.spec read in the same expression needs no text rewrite. Only apiVersion,
-// kind, metadata and spec of the controller are carried over.
+// direct request.object.spec read in the same expression needs no text rewrite. A root-qualified
+// reference such as .object or .request reads the root, past the local bindings, so its leading dot is
+// dropped. The view carries over apiVersion, kind, metadata, spec and status: the top-level fields of
+// the workload controllers that autogen covers, and the ones a direct read of the same exception keeps
+// at the controller level.
 //
 // Only the variables expr mentions are bound: an environment such as a JSON mode policy's declares
 // object but not oldObject or request, and a binding of an undeclared variable does not compile.
 func podView(expr, specPath string) string {
-	// An empty side stays as it is, null or the empty map an MutatingPolicy request holds for a missing
+	// An empty side stays as it is, null or the empty map a MutatingPolicy request holds for a missing
 	// object, and the fields are read optionally, so that a view never fails where a direct read of
 	// the same object would not.
 	view := func(source string) string {
-		return fmt.Sprintf("cel.bind(o, %[1]s, o == null ? dyn(null) : (size(o) == 0 ? dyn(o) : dyn({?'apiVersion': o.?apiVersion.optMap(v, dyn(v)), ?'kind': o.?kind.optMap(v, dyn(v)), ?'metadata': o.?metadata.optMap(v, dyn(v)), ?'spec': o.?%[2]s.optMap(v, dyn(v))})))", source, specPath)
+		return fmt.Sprintf("cel.bind(o, %[1]s, o == null ? dyn(null) : (size(o) == 0 ? dyn(o) : dyn({?'apiVersion': o.?apiVersion.optMap(v, dyn(v)), ?'kind': o.?kind.optMap(v, dyn(v)), ?'metadata': o.?metadata.optMap(v, dyn(v)), ?'status': o.?status.optMap(v, dyn(v)), ?'spec': o.?%[2]s.optMap(v, dyn(v))})))", source, specPath)
 	}
 	var fields strings.Builder
 	for _, f := range admissionRequestFields {
@@ -99,9 +102,9 @@ func podView(expr, specPath string) string {
 		{"oldObject", view("oldObject")},
 		{"object", view("object")},
 	}
-	identifiers := identifiersOf(expr)
+	identifiers, dotted := rootIdentifiers(expr)
 	// the line break ends a trailing // comment in expr
-	out := expr + "\n"
+	out := dropRootDots(expr, dotted, bindings[0].name, bindings[1].name, bindings[2].name) + "\n"
 	for _, b := range slices.Backward(bindings) {
 		if identifiers.Has(b.name) {
 			out = fmt.Sprintf("cel.bind(%s, %s, %s)", b.name, b.value, out)
@@ -110,22 +113,56 @@ func podView(expr, specPath string) string {
 	return out
 }
 
-// identifiersOf returns the identifiers expr uses, so that a name inside a comment or a string
-// literal does not count. A name that does not parse is reported as unused.
-func identifiersOf(expr string) sets.Set[string] {
+// rootIdentifiers returns the identifiers expr uses, so that a name inside a comment or a string
+// literal does not count, and the source offsets (in characters) of the root-qualified ones such as
+// .object, by name. A name that does not parse is reported as unused.
+func rootIdentifiers(expr string) (sets.Set[string], map[string][]int32) {
 	names := sets.New[string]()
+	dotted := map[string][]int32{}
 	env, err := variableParserEnv()
 	if err != nil {
-		return names
+		return names, dotted
 	}
 	parsed, issues := env.Parse(expr)
 	if issues != nil && issues.Err() != nil {
-		return names
+		return names, dotted
 	}
-	ast.PreOrderVisit(parsed.NativeRep().Expr(), ast.NewExprVisitor(func(e ast.Expr) {
-		if e.Kind() == ast.IdentKind {
-			names.Insert(strings.TrimPrefix(e.AsIdent(), "."))
+	native := parsed.NativeRep()
+	ast.PreOrderVisit(native.Expr(), ast.NewExprVisitor(func(e ast.Expr) {
+		if e.Kind() != ast.IdentKind {
+			return
+		}
+		name := e.AsIdent()
+		bare := strings.TrimPrefix(name, ".")
+		names.Insert(bare)
+		if bare != name {
+			offsets, _ := native.SourceInfo().GetOffsetRange(e.ID())
+			dotted[bare] = append(dotted[bare], offsets.Start)
 		}
 	}))
-	return names
+	return names, dotted
+}
+
+// dropRootDots removes the leading dot of the root-qualified references to the given names, so that
+// the local bindings of podView apply to them as they do to the bare names.
+func dropRootDots(expr string, dotted map[string][]int32, names ...string) string {
+	var offsets []int32
+	for _, name := range names {
+		offsets = append(offsets, dotted[name]...)
+	}
+	if len(offsets) == 0 {
+		return expr
+	}
+	runes := []rune(expr)
+	slices.Sort(offsets)
+	for _, off := range slices.Backward(offsets) {
+		i := int(off)
+		if i >= len(runes) || runes[i] != '.' {
+			i-- // the offset may point at the name, after the dot
+		}
+		if i >= 0 && i < len(runes) && runes[i] == '.' {
+			runes = slices.Delete(runes, i, i+1)
+		}
+	}
+	return string(runes)
 }
