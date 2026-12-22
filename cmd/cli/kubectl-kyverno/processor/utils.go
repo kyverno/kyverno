@@ -32,18 +32,31 @@ func (e *staticEntry) Get(projection string) (any, error) {
 
 func (e *staticEntry) Stop() {}
 
+// CheckContextForCluster fails when the context file at contextPath sets postResources.
+// Those mocks only work in offline evaluation, so a run against a cluster client (a Test
+// w/ clusterResources, or apply --cluster) would ignore them. Callers that change
+// anything before they build the provider (apply truncates its output file) run this
+// first.
+func CheckContextForCluster(f billy.Filesystem, contextPath string) error {
+	if contextPath == "" {
+		return nil
+	}
+	ctx, err := clicontext.Load(f, contextPath)
+	if err != nil {
+		return err
+	}
+	if len(ctx.ContextSpec.PostResources) > 0 {
+		return fmt.Errorf("context file %s: postResources only work in offline evaluation, so they can't be used when the Test sets clusterResources or apply runs with --cluster; drop clusterResources from the Test, or run apply w/o --cluster", contextPath)
+	}
+	return nil
+}
+
 func NewContextProvider(dclient dclient.Interface, restMapper meta.RESTMapper, f billy.Filesystem, contextPath string, registryAccess bool, isFake bool, globalContextEntries map[string]interface{}, httpMockIndex map[string]interface{}) (libs.Context, error) {
 	if dclient != nil && !isFake {
 		// The cluster-backed provider never reads the context file. postResources would be
 		// silently ignored and resource.Post would hit the client instead, so refuse.
-		if contextPath != "" {
-			ctx, err := clicontext.Load(f, contextPath)
-			if err != nil {
-				return nil, err
-			}
-			if len(ctx.ContextSpec.PostResources) > 0 {
-				return nil, fmt.Errorf("context file %s: postResources only work in offline evaluation and are ignored when the Test sets clusterResources or apply runs with --cluster; put the objects the policy needs in the context file's resources instead", contextPath)
-			}
+		if err := CheckContextForCluster(f, contextPath); err != nil {
+			return nil, err
 		}
 		kubeClient := dclient.GetKubeClient()
 		informerFactory := informers.NewSharedInformerFactory(kubeClient, 0)

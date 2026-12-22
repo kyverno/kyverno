@@ -394,8 +394,7 @@
           <p>PostResources mocks resource.Post calls made by CEL policies.
 Entries are checked in order and the first match wins.
 They only apply to offline evaluation: a Test that sets clusterResources, or
-apply with --cluster, fails when postResources is set. Put the objects the policy
-needs in resources instead.</p>
+apply with --cluster, fails when postResources is set.</p>
 
 
           
@@ -2328,8 +2327,7 @@ If empty, the entry matches any method via plain URL lookup.</p>
           <p>PostResources mocks resource.Post calls made by CEL policies.
 Entries are checked in order and the first match wins.
 They only apply to offline evaluation: a Test that sets clusterResources, or
-apply with --cluster, fails when postResources is set. Put the objects the policy
-needs in resources instead.</p>
+apply with --cluster, fails when postResources is set.</p>
 
 
           
@@ -4190,8 +4188,8 @@ or boolean; push rejects either.</p>
 
           <p>Match is an assertion tree over the posted body, using the same syntax as checks[].match
 in a Test. Omit it to match any body. Expressions are compiled when the context file
-loads. An expression that reads a key the body doesn't have skips this entry with a
-warning; any other evaluation error fails the call.</p>
+loads. A field the body doesn't have, read by a plain key or by an expression, skips
+this entry with a warning; any other evaluation error fails the call.</p>
 
 
           

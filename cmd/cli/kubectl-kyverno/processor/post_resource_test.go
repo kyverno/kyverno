@@ -170,6 +170,18 @@ func TestNewContextProvider_PostResources_Invalid(t *testing.T) {
 		spec: `
   - apiVersion: authorization.k8s.io/v1
     resource: subjectaccessreviews`,
+	}, {
+		name: "array response",
+		spec: `
+  - apiVersion: authorization.k8s.io/v1
+    resource: subjectaccessreviews
+    response: [allowed]`,
+	}, {
+		name: "scalar response",
+		spec: `
+  - apiVersion: authorization.k8s.io/v1
+    resource: subjectaccessreviews
+    response: allowed`,
 	}}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -229,6 +241,8 @@ func TestNewContextProvider_PostResources_ClusterClient(t *testing.T) {
 	_, err := NewContextProvider(dclient.NewEmptyFakeClient(), nil, nil, writeContext(t, postResourceContext), false, false, nil, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "postResources only work in offline evaluation")
+	assert.Contains(t, err.Error(), "drop clusterResources from the Test, or run apply w/o --cluster")
+	assert.NotContains(t, err.Error(), "resources instead", "context resources don't reach the cluster-backed provider either")
 
 	noMocks := "apiVersion: cli.kyverno.io/v1alpha1\nkind: Context\nmetadata:\n  name: empty\nspec: {}\n"
 	_, err = NewContextProvider(dclient.NewEmptyFakeClient(), nil, nil, writeContext(t, noMocks), false, false, nil, nil)
@@ -240,11 +254,7 @@ func captureWarnings(t *testing.T) *bytes.Buffer {
 	var buf bytes.Buffer
 	prev := postResourceWarnings
 	postResourceWarnings = &buf
-	postResourceWarned.Clear()
-	t.Cleanup(func() {
-		postResourceWarnings = prev
-		postResourceWarned.Clear()
-	})
+	t.Cleanup(func() { postResourceWarnings = prev })
 	return &buf
 }
 
@@ -315,4 +325,77 @@ func TestNewContextProvider_PostResources_OtherEvalErrorAborts(t *testing.T) {
 	require.Error(t, err, "an evaluation error other than a missing key must not fall through to the catch-all")
 	assert.Contains(t, err.Error(), "failed to match POST mock 0")
 	assert.Empty(t, warnings.String())
+}
+
+func TestNewContextProvider_PostResources_EmptyResponse(t *testing.T) {
+	content := `apiVersion: cli.kyverno.io/v1alpha1
+kind: Context
+metadata:
+  name: empty-response
+spec:
+  postResources:
+  - apiVersion: authorization.k8s.io/v1
+    resource: subjectaccessreviews
+    response: {}
+`
+	cp, err := NewContextProvider(nil, nil, nil, writeContext(t, content), false, true, nil, nil)
+	require.NoError(t, err, "an empty object is a valid response")
+	out, err := cp.PostResource("authorization.k8s.io/v1", "subjectaccessreviews", "", sar("alice", "x"))
+	require.NoError(t, err)
+	assert.Empty(t, out.Object)
+}
+
+func TestNewContextProvider_PostResources_PlainFieldTypoWarns(t *testing.T) {
+	warnings := captureWarnings(t)
+	// spec.usr is a typo for spec.user in a plain partial match, not an expression
+	content := contextWithMatch(`{spec: {usr: "system:serviceaccount:team-a:deployer"}}`)
+	cp, err := NewContextProvider(nil, nil, nil, writeContext(t, content), false, true, nil, nil)
+	require.NoError(t, err)
+
+	for range 2 {
+		out, err := cp.PostResource("authorization.k8s.io/v1", "subjectaccessreviews", "", sar("system:serviceaccount:team-a:deployer", "x"))
+		require.NoError(t, err)
+		allowed, _, err := unstructured.NestedBool(out.Object, "status", "allowed")
+		require.NoError(t, err)
+		assert.False(t, allowed, "the catch-all answers")
+	}
+
+	lines := strings.Split(strings.TrimSpace(warnings.String()), "\n")
+	require.Len(t, lines, 1, "the same skip should warn once, got: %q", warnings.String())
+	assert.Contains(t, lines[0], "postResources[0].match skipped")
+	assert.Contains(t, lines[0], "spec.usr")
+}
+
+func TestNewContextProvider_PostResources_PlainMismatchIsQuiet(t *testing.T) {
+	warnings := captureWarnings(t)
+	content := contextWithMatch(`{spec: {user: "system:serviceaccount:team-a:deployer"}}`)
+	cp, err := NewContextProvider(nil, nil, nil, writeContext(t, content), false, true, nil, nil)
+	require.NoError(t, err)
+
+	_, err = cp.PostResource("authorization.k8s.io/v1", "subjectaccessreviews", "", sar("system:serviceaccount:team-b:deployer", "x"))
+	require.NoError(t, err)
+	assert.Empty(t, warnings.String(), "a field that's there w/ a different value is a normal miss")
+}
+
+func TestNewContextProvider_PostResources_WarningsPerLoad(t *testing.T) {
+	warnings := captureWarnings(t)
+	// Two test dirs w/ the same typo at the same index: each load warns for itself.
+	content := contextWithMatch(`"(object.spec.usr.startsWith('x'))": true`)
+	for range 2 {
+		cp, err := NewContextProvider(nil, nil, nil, writeContext(t, content), false, true, nil, nil)
+		require.NoError(t, err)
+		_, err = cp.PostResource("authorization.k8s.io/v1", "subjectaccessreviews", "", sar("alice", "x"))
+		require.NoError(t, err)
+	}
+	lines := strings.Split(strings.TrimSpace(warnings.String()), "\n")
+	assert.Len(t, lines, 2, "got: %q", warnings.String())
+}
+
+func TestCheckContextForCluster(t *testing.T) {
+	require.NoError(t, CheckContextForCluster(nil, ""))
+	noMocks := "apiVersion: cli.kyverno.io/v1alpha1\nkind: Context\nmetadata:\n  name: empty\nspec: {}\n"
+	require.NoError(t, CheckContextForCluster(nil, writeContext(t, noMocks)))
+	err := CheckContextForCluster(nil, writeContext(t, postResourceContext))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "postResources only work in offline evaluation")
 }

@@ -219,8 +219,7 @@ ContextSpec
 <p>PostResources mocks resource.Post calls made by CEL policies.
 Entries are checked in order and the first match wins.
 They only apply to offline evaluation: a Test that sets clusterResources, or
-apply with &ndash;cluster, fails when postResources is set. Put the objects the policy
-needs in resources instead.</p>
+apply with &ndash;cluster, fails when postResources is set.</p>
 </td>
 </tr>
 </table>
@@ -1110,8 +1109,7 @@ github.com/kyverno/kyverno/api/kyverno.Any
 <p>PostResources mocks resource.Post calls made by CEL policies.
 Entries are checked in order and the first match wins.
 They only apply to offline evaluation: a Test that sets clusterResources, or
-apply with &ndash;cluster, fails when postResources is set. Put the objects the policy
-needs in resources instead.</p>
+apply with &ndash;cluster, fails when postResources is set.</p>
 </td>
 </tr>
 </tbody>
@@ -1947,8 +1945,8 @@ github.com/kyverno/kyverno/api/kyverno.Any
 <em>(Optional)</em>
 <p>Match is an assertion tree over the posted body, using the same syntax as checks[].match
 in a Test. Omit it to match any body. Expressions are compiled when the context file
-loads. An expression that reads a key the body doesn&rsquo;t have skips this entry with a
-warning; any other evaluation error fails the call.</p>
+loads. A field the body doesn&rsquo;t have, read by a plain key or by an expression, skips
+this entry with a warning; any other evaluation error fails the call.</p>
 </td>
 </tr>
 <tr>

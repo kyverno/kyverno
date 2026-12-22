@@ -45,6 +45,14 @@ func newPostResourceMock(i int, in v1alpha1.PostResource) (libs.PostResourceMock
 			return libs.PostResourceMock{}, errs.ToAggregate()
 		}
 		assertion := assert.Parse(context.TODO(), in.Match.Value)
+		// Each entry warns once per load, so a second context file w/ the same skip
+		// still gets its own warning.
+		var warned sync.Map
+		warn := func(reason string) {
+			if _, seen := warned.LoadOrStore(reason, struct{}{}); !seen {
+				fmt.Fprintf(postResourceWarnings, "Warning: %s.match skipped: %s (if the field is optional, guard it w/ a has() expression)\n", field, reason)
+			}
+		}
 		mock.Match = func(body map[string]any) (bool, error) {
 			errs, err := assert.Assert(context.TODO(), nil, assertion, body, nil)
 			if err != nil {
@@ -52,10 +60,15 @@ func newPostResourceMock(i int, in v1alpha1.PostResource) (libs.PostResourceMock
 				// Skip the mock so a later one can answer, but say so: the same error
 				// comes from a typo'd field name, and a silent skip would hide that.
 				if isMissingKey(err) {
-					warnPostResourceSkip(field, err)
+					warn(err.Error())
 					return false, nil
 				}
 				return false, err
+			}
+			// A plain key the body doesn't have comes back as a Required field error, not
+			// an evaluation error. It's the same typo risk, so it gets the same warning.
+			if missing := missingFields(errs); len(missing) > 0 {
+				warn(missing.ToAggregate().Error())
 			}
 			return len(errs) == 0, nil
 		}
@@ -70,18 +83,16 @@ func isMissingKey(err error) bool {
 	return strings.Contains(err.Error(), "no such key: ")
 }
 
+// missingFields returns the errors for keys in the match the body doesn't have.
+func missingFields(errs k8sfield.ErrorList) k8sfield.ErrorList {
+	return errs.Filter(func(err error) bool {
+		var fieldErr *k8sfield.Error
+		return !errors.As(err, &fieldErr) || fieldErr.Type != k8sfield.ErrorTypeRequired
+	})
+}
+
 // postResourceWarnings is where skipped match warnings go. Tests swap it out.
 var postResourceWarnings io.Writer = os.Stderr
-
-var postResourceWarned sync.Map
-
-func warnPostResourceSkip(field string, err error) {
-	msg := fmt.Sprintf("Warning: %s.match skipped: %v (guard optional fields with has() if this is expected)", field, err)
-	if _, seen := postResourceWarned.LoadOrStore(msg, struct{}{}); seen {
-		return
-	}
-	fmt.Fprintln(postResourceWarnings, msg)
-}
 
 // toJSONObject round-trips a decoded YAML value through JSON so numbers come back as
 // int64 or float64, the types unstructured objects and CEL expect.
