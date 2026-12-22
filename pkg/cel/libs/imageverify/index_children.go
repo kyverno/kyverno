@@ -41,6 +41,21 @@ var errNestedIndex = errors.New("image index nests image index")
 // unknownPlatform marks the attestation manifests BuildKit adds to an index.
 const unknownPlatform = "unknown"
 
+// multiArchFallbackKey marks a cached success that an attestor reached only
+// through the platform images of an index. Such an entry counts only while the
+// multi-arch fallback is on. The NUL byte keeps it from colliding with a
+// predicate or artifact type.
+const multiArchFallbackKey = "\x00kyverno.io/multi-arch-fallback"
+
+// fallbackEntryUnusable reports whether a cached success needs the multi-arch
+// fallback, which is off for this request.
+func (f *IvFuncs) fallbackEntryUnusable(ctx context.Context, payloads map[string][]byte) bool {
+	if _, ok := payloads[multiArchFallbackKey]; !ok {
+		return false
+	}
+	return !toggle.FromContext(ctx).EnableMultiArchImageVerification()
+}
+
 // platformImagePayloadKey marks a cached attestation entry whose payload was
 // verified on a platform image rather than on the index itself. The NUL byte
 // keeps it from colliding with a predicate or artifact type.

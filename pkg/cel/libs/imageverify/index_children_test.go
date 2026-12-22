@@ -43,13 +43,15 @@ func (t indexChildrenToggles) EnableMultiArchImageVerification() bool { return t
 // in the set, and a referrer attestation when its payload is {"signed":true}.
 type signedDigests struct {
 	fakeNotary
-	mu     sync.Mutex
-	digest map[string]bool
+	mu       sync.Mutex
+	digest   map[string]bool
+	sigCalls int
 }
 
 func (s *signedDigests) VerifyImageSignature(_ context.Context, img *imagedataloader.ImageData, _, _ string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.sigCalls++
 	if s.digest[img.Digest] {
 		return nil
 	}
