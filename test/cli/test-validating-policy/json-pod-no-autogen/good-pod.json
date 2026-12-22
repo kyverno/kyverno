@@ -1,0 +1,15 @@
+{
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {
+    "name": "good-pod"
+  },
+  "spec": {
+    "containers": [
+      {
+        "name": "app",
+        "image": "ghcr.io/app:v1"
+      }
+    ]
+  }
+}
