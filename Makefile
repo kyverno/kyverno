@@ -927,6 +927,11 @@ $(KUBECTL_EVICT):
 	@echo Install kubectl-evict... >&2
 	@GOBIN=$(TOOLS_DIR) go install github.com/ueokande/kubectl-evict@latest
 
+# The rbac suite has an aggregate-to-admin test for each namespaced policies setting; select the one matching VARIANT,
+# as the conformance workflow does with its chainsaw-tests selector. An explicit TEST takes precedence.
+E2E_RBAC_NAMESPACED  = $(if $(filter namespaced-policies-disabled,$(VARIANT)),disabled,enabled)
+E2E_DEFAULT_TEST     = $(if $(filter rbac,$(SUITE)),(aggregate-to-admin|aggregate-to-admin-policies-namespaced-$(E2E_RBAC_NAMESPACED)|aggregate-to-view)\[)
+
 .PHONY: test-e2e-local
 test-e2e-local: $(HELM) ## Create a kind cluster, deploy Kyverno, and run a conformance suite like CI (SUITE=<suite> [TEST=<regex>] [K8S=<version>] [VARIANT=<variant>])
 	@VARIANT='$(VARIANT)' ./scripts/e2e/settings.sh '$(SUITE)' '$(K8S)'
@@ -938,7 +943,7 @@ test-e2e-local: $(HELM) ## Create a kind cluster, deploy Kyverno, and run a conf
 	@$(MAKE) kind-deploy-kyverno KIND_VERSION='$(call E2E_SETTING,kind-version)' USE_CONFIG='$(call E2E_SETTING,kyverno-configs)' EXPLICIT_INSTALL_SETTINGS='$(call E2E_SETTING,explicit-install-settings)'
 	kubectl apply --server-side --force-conflicts -R -f ./config/crds
 	kubectl wait --namespace kyverno --for=condition=ready pod --selector '!job-name' --timeout=60s
-	cd ./test/conformance/chainsaw/$(SUITE) && PATH="$(TOOLS_DIR):$$PATH" chainsaw test --config .chainsaw.yaml --include-test-regex '^chainsaw$$/$(TEST)'
+	cd ./test/conformance/chainsaw/$(SUITE) && PATH="$(TOOLS_DIR):$$PATH" chainsaw test --config .chainsaw.yaml --include-test-regex '^chainsaw$$/$(or $(TEST),$(E2E_DEFAULT_TEST))'
 
 #############
 # CLI TESTS #
