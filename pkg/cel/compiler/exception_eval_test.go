@@ -100,7 +100,7 @@ func TestEvaluateExceptionsOrderIndependence(t *testing.T) {
 
 	t.Run("multiple match errors preserve first error in sorted order", func(t *testing.T) {
 		_, err := EvaluateExceptions(
-			[]Exception{makeEx("a-broken"), makeEx("b-broken"), makeEx("non-match")},
+			[]Exception{makeEx("b-broken"), makeEx("a-broken"), makeEx("non-match")},
 			true,
 			matchFn,
 			acceptFn,

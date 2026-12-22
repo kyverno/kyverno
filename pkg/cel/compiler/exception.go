@@ -100,7 +100,24 @@ func EvaluateExceptions(
 		AllowedValues: make([]string, 0),
 	}
 	var matchErr error
-	for _, polex := range exceptions {
+	ordered := exceptions
+	if len(exceptions) > 1 {
+		ordered = slices.Clone(exceptions)
+		slices.SortFunc(ordered, func(a, b Exception) int {
+			var aNS, aName, bNS, bName string
+			if a.Exception != nil {
+				aNS, aName = a.Exception.GetNamespace(), a.Exception.GetName()
+			}
+			if b.Exception != nil {
+				bNS, bName = b.Exception.GetNamespace(), b.Exception.GetName()
+			}
+			if ns := strings.Compare(aNS, bNS); ns != 0 {
+				return ns
+			}
+			return strings.Compare(aName, bName)
+		})
+	}
+	for _, polex := range ordered {
 		// Compiled exceptions can expire without a policy or exception update.
 		if polex.IsExpired() {
 			continue
