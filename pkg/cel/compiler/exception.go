@@ -73,3 +73,68 @@ func CompileExceptionsWithValidations(env *cel.Env, exceptions []*policiesv1beta
 	}
 	return compiled, allErrs
 }
+
+// ExceptionOutcome holds the aggregated result of evaluating compiled PolicyExceptions.
+type ExceptionOutcome struct {
+	Matched       []*policiesv1beta1.PolicyException
+	AllowedImages []string
+	AllowedValues []string
+	FullExemption bool
+}
+
+// EvaluateExceptions evaluates compiled PolicyExceptions in order, skipping expired
+// exceptions and continuing past matchCondition errors so a later exception in
+// sorted order can still grant a full exemption. If any exception grants a full
+// exemption, deferred matchCondition errors are discarded and FullExemption is true;
+// otherwise, the first matchCondition error (if any) is returned to preserve
+// fail-closed behavior.
+func EvaluateExceptions(
+	exceptions []Exception,
+	supportsPartial bool,
+	matchFn func(Exception) (bool, error),
+	acceptFn func(Exception) bool,
+) (ExceptionOutcome, error) {
+	outcome := ExceptionOutcome{
+		Matched:       make([]*policiesv1beta1.PolicyException, 0),
+		AllowedImages: make([]string, 0),
+		AllowedValues: make([]string, 0),
+	}
+	var matchErr error
+	for _, polex := range exceptions {
+		// Compiled exceptions can expire without a policy or exception update.
+		if polex.IsExpired() {
+			continue
+		}
+		match, err := matchFn(polex)
+		if err != nil {
+			// Preserve the first error in sorted order in case no exception grants a full exemption.
+			if matchErr == nil {
+				matchErr = err
+			}
+			continue
+		}
+		if !match {
+			continue
+		}
+		if acceptFn != nil && !acceptFn(polex) {
+			continue
+		}
+		outcome.Matched = append(outcome.Matched, polex.Exception)
+		if !supportsPartial || (len(polex.Exception.Spec.Images) == 0 && len(polex.Exception.Spec.AllowedValues) == 0) {
+			outcome.FullExemption = true
+		} else if !outcome.FullExemption {
+			// partial scopes are irrelevant once a full exemption is granted
+			outcome.AllowedImages = append(outcome.AllowedImages, polex.Exception.Spec.Images...)
+			outcome.AllowedValues = append(outcome.AllowedValues, polex.Exception.Spec.AllowedValues...)
+		}
+	}
+	if outcome.FullExemption {
+		outcome.AllowedImages = nil
+		outcome.AllowedValues = nil
+		return outcome, nil
+	}
+	if matchErr != nil {
+		return ExceptionOutcome{}, matchErr
+	}
+	return outcome, nil
+}

@@ -152,40 +152,27 @@ func (p *Policy) Evaluate(
 	}
 	// check if the resource matches an exception
 	if len(p.exceptions) > 0 {
-		matchedExceptions := make([]*policiesv1beta1.PolicyException, 0)
-		fullExemptionFound := false
-		for _, polex := range p.exceptions {
-			// Compiled exceptions can expire without a policy or exception update.
-			if polex.IsExpired() {
-				continue
-			}
-			match, err := p.match(ctx, dataNew, polex.MatchConditions, nil)
-			if err != nil {
-				if fullExemptionFound {
-					// exception already granted; a broken later exception must not negate it
-					continue
-				}
-				return failed(err)
-			}
-			if match {
-				matchedExceptions = append(matchedExceptions, polex.Exception)
-				if len(polex.Exception.Spec.Images) == 0 && len(polex.Exception.Spec.AllowedValues) == 0 {
-					fullExemptionFound = true
-				} else if !fullExemptionFound {
-					// partial scopes are irrelevant once a full exemption is granted
-					allowedImages = append(allowedImages, polex.Exception.Spec.Images...)
-					allowedValues = append(allowedValues, polex.Exception.Spec.AllowedValues...)
-				}
-			}
+		outcome, err := compiler.EvaluateExceptions(
+			p.exceptions,
+			true,
+			func(polex compiler.Exception) (bool, error) {
+				return p.match(ctx, dataNew, polex.MatchConditions, nil)
+			},
+			nil,
+		)
+		if err != nil {
+			return failed(err)
 		}
-		if fullExemptionFound {
+		if outcome.FullExemption {
 			// SKIP is the default report result for an exemption; the engine adjusts the status
 			// when the exception's reportResult says otherwise
 			return &EvaluationResult{
-				Exceptions: matchedExceptions,
-				Trace:      decision(trace.VerdictTrace{Status: trace.VerdictSkip, Message: exemptMessage(matchedExceptions)}),
+				Exceptions: outcome.Matched,
+				Trace:      decision(trace.VerdictTrace{Status: trace.VerdictSkip, Message: exemptMessage(outcome.Matched)}),
 			}, nil
 		}
+		allowedImages = outcome.AllowedImages
+		allowedValues = outcome.AllowedValues
 	}
 	dataNew[compiler.ExceptionsKey] = libs.Exception{
 		AllowedImages: allowedImages,

@@ -2,9 +2,13 @@ package compiler
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
+	"github.com/google/cel-go/cel"
+	"github.com/google/cel-go/common/types"
+	"github.com/google/cel-go/common/types/ref"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	celcompiler "github.com/kyverno/kyverno/pkg/cel/compiler"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
@@ -62,5 +66,76 @@ func TestCachedPolicyExceptionExpiryAcrossEvaluations(t *testing.T) {
 	after := policy.Evaluate(context.Background(), &mockAttributes{}, &corev1.Namespace{}, admissionv1.AdmissionRequest{}, &fakeTCM{}, nil, &libs.FakeContextProvider{})
 	if after == nil || after.Error != nil || len(after.Exceptions) != 0 || after.PatchedResource == nil {
 		t.Fatalf("expired cached exception suppressed mutation: %#v", after)
+	}
+}
+
+type testMatchProgram struct {
+	retVal ref.Val
+	err    error
+}
+
+func (m *testMatchProgram) ContextEval(_ context.Context, _ any) (ref.Val, *cel.EvalDetails, error) {
+	return m.retVal, nil, m.err
+}
+
+func (m *testMatchProgram) Eval(any) (ref.Val, *cel.EvalDetails, error) {
+	return m.retVal, nil, m.err
+}
+
+func (m *testMatchProgram) ConcurrentEval(_ context.Context, _ any) <-chan cel.EvalResult {
+	return nil
+}
+
+func TestPolicyExceptionMatchErrorOrderIndependence(t *testing.T) {
+	matchErr := errors.New("no such key: team")
+	erroredEx := func(name string) celcompiler.Exception {
+		return celcompiler.Exception{
+			Exception:       &policiesv1beta1.PolicyException{ObjectMeta: metav1.ObjectMeta{Name: name}},
+			MatchConditions: []cel.Program{&testMatchProgram{err: matchErr}},
+		}
+	}
+	fullExemptEx := celcompiler.Exception{
+		Exception:       &policiesv1beta1.PolicyException{ObjectMeta: metav1.ObjectMeta{Name: "legacy-app-exemption"}},
+		MatchConditions: []cel.Program{&testMatchProgram{retVal: types.Bool(true)}},
+	}
+
+	for _, tc := range []struct {
+		name       string
+		exceptions []celcompiler.Exception
+		wantErr    error
+	}{
+		{
+			name:       "errored exception sorts before full exemption",
+			exceptions: []celcompiler.Exception{erroredEx("a-data-team"), fullExemptEx},
+		},
+		{
+			name:       "errored exception sorts after full exemption",
+			exceptions: []celcompiler.Exception{fullExemptEx, erroredEx("z-data-team")},
+		},
+		{
+			name:       "errored exception without full exemption fails closed",
+			exceptions: []celcompiler.Exception{erroredEx("a-data-team")},
+			wantErr:    matchErr,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &Policy{
+				exceptions: tc.exceptions,
+				patchers:   []Patcher{&fakePatcher{retVal: &unstructured.Unstructured{}}},
+			}
+			result := p.Evaluate(context.Background(), &mockAttributes{}, &corev1.Namespace{}, admissionv1.AdmissionRequest{}, &fakeTCM{}, nil, &libs.FakeContextProvider{})
+			if result == nil {
+				t.Fatal("Evaluate returned nil")
+			}
+			if tc.wantErr != nil {
+				if !errors.Is(result.Error, tc.wantErr) {
+					t.Fatalf("result.Error = %v, want %v", result.Error, tc.wantErr)
+				}
+				return
+			}
+			if result.Error != nil || len(result.Exceptions) != 1 || result.Exceptions[0].Name != "legacy-app-exemption" || result.PatchedResource != nil {
+				t.Fatalf("unexpected result: %#v", result)
+			}
+		})
 	}
 }

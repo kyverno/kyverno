@@ -94,29 +94,26 @@ func (p *Policy) Evaluate(ctx context.Context, object unstructured.Unstructured,
 
 	// check if the resource matches an exception
 	if len(p.exceptions) > 0 {
-		matchedExceptions := make([]*policiesv1beta1.PolicyException, 0)
-		for _, polex := range p.exceptions {
-			// Compiled exceptions can expire without a policy or exception update.
-			if polex.IsExpired() {
-				continue
+		outcome, err := compiler.EvaluateExceptions(
+			p.exceptions,
+			false,
+			func(polex compiler.Exception) (bool, error) {
+				return p.match(ctx, dataNew, polex.MatchConditions, nil)
+			},
+			nil,
+		)
+		if err != nil {
+			if !p.trace {
+				return nil, err
 			}
-			match, err := p.match(ctx, dataNew, polex.MatchConditions, nil)
-			if err != nil {
-				if !p.trace {
-					return nil, err
-				}
-				return &EvaluationResult{Trace: decision(trace.VerdictTrace{Status: trace.VerdictError, Message: err.Error()})}, err
-			}
-			if match {
-				matchedExceptions = append(matchedExceptions, polex.Exception)
-			}
+			return &EvaluationResult{Trace: decision(trace.VerdictTrace{Status: trace.VerdictError, Message: err.Error()})}, err
 		}
-		if len(matchedExceptions) > 0 {
+		if outcome.FullExemption {
 			// FAIL rather than SKIP: an exempted resource is simply not deleted, which is reported
 			// the same way as a false condition (see the verdict below)
 			return &EvaluationResult{
-				Exceptions: matchedExceptions,
-				Trace:      decision(trace.VerdictTrace{Status: trace.VerdictFail, Message: exemptMessage(matchedExceptions)}),
+				Exceptions: outcome.Matched,
+				Trace:      decision(trace.VerdictTrace{Status: trace.VerdictFail, Message: exemptMessage(outcome.Matched)}),
 			}, nil
 		}
 	}

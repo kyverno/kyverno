@@ -2,8 +2,12 @@ package compiler
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
+
+	"github.com/google/cel-go/cel"
+	"github.com/google/cel-go/common/types"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	celcompiler "github.com/kyverno/kyverno/pkg/cel/compiler"
@@ -69,5 +73,53 @@ func TestCachedPolicyExceptionExpiryAcrossEvaluations(t *testing.T) {
 	}
 	if after.GeneratedResources[0].GetKind() != "ConfigMap" || after.GeneratedResources[0].GetName() != "expiry-regression" {
 		t.Fatalf("unexpected generated resource after exception expiry: %#v", after.GeneratedResources[0])
+	}
+}
+
+func TestPolicyExceptionMatchErrorOrderIndependence(t *testing.T) {
+	matchErr := errors.New("no such key: team")
+	erroredEx := func(name string) celcompiler.Exception {
+		return celcompiler.Exception{
+			Exception:       &policiesv1beta1.PolicyException{ObjectMeta: metav1.ObjectMeta{Name: name}},
+			MatchConditions: []cel.Program{&mockProgram{err: matchErr}},
+		}
+	}
+	fullExemptEx := celcompiler.Exception{
+		Exception:       &policiesv1beta1.PolicyException{ObjectMeta: metav1.ObjectMeta{Name: "legacy-app-exemption"}},
+		MatchConditions: []cel.Program{&mockProgram{retVal: types.Bool(true)}},
+	}
+
+	for _, tc := range []struct {
+		name       string
+		exceptions []celcompiler.Exception
+		wantErr    error
+	}{
+		{
+			name:       "errored exception sorts before full exemption",
+			exceptions: []celcompiler.Exception{erroredEx("a-data-team"), fullExemptEx},
+		},
+		{
+			name:       "errored exception sorts after full exemption",
+			exceptions: []celcompiler.Exception{fullExemptEx, erroredEx("z-data-team")},
+		},
+		{
+			name:       "errored exception without full exemption fails closed",
+			exceptions: []celcompiler.Exception{erroredEx("a-data-team")},
+			wantErr:    matchErr,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &Policy{exceptions: tc.exceptions}
+			result, err := p.Evaluate(context.Background(), attr, &request.Request, &ns, &libs.FakeContextProvider{})
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || result == nil || len(result.Exceptions) != 1 || result.Exceptions[0].Name != "legacy-app-exemption" {
+				t.Fatalf("unexpected result=%#v err=%v", result, err)
+			}
+		})
 	}
 }

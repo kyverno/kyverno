@@ -2,9 +2,11 @@ package compiler
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
+	"github.com/google/cel-go/cel"
 	"github.com/google/cel-go/common/types"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	celcompiler "github.com/kyverno/kyverno/pkg/cel/compiler"
@@ -76,5 +78,62 @@ func TestCachedPolicyExceptionExpiryAcrossEvaluations(t *testing.T) {
 	}
 	if len(after.Exceptions) != 0 || after.Result || after.Message != "deny" {
 		t.Fatalf("cached expired exception bypassed enforcement: %#v", after)
+	}
+}
+
+func TestPolicyExceptionMatchErrorOrderIndependence(t *testing.T) {
+	matchErr := errors.New("no such key: team")
+	erroredEx := func(name string) celcompiler.Exception {
+		return celcompiler.Exception{
+			Exception:       &policiesv1beta1.PolicyException{ObjectMeta: metav1.ObjectMeta{Name: name}},
+			MatchConditions: []cel.Program{&mockVpolProgram{err: matchErr}},
+		}
+	}
+	fullExemptEx := celcompiler.Exception{
+		Exception:       &policiesv1beta1.PolicyException{ObjectMeta: metav1.ObjectMeta{Name: "legacy-app-exemption"}},
+		MatchConditions: []cel.Program{&mockVpolProgram{retVal: types.Bool(true)}},
+	}
+
+	for _, tc := range []struct {
+		name       string
+		exceptions []celcompiler.Exception
+		wantExempt bool
+		wantErr    error
+	}{
+		{
+			name:       "errored exception sorts before full exemption",
+			exceptions: []celcompiler.Exception{erroredEx("a-data-team"), fullExemptEx},
+			wantExempt: true,
+		},
+		{
+			name:       "errored exception sorts after full exemption",
+			exceptions: []celcompiler.Exception{fullExemptEx, erroredEx("z-data-team")},
+			wantExempt: true,
+		},
+		{
+			name:       "errored exception with partial exemption fails closed",
+			exceptions: []celcompiler.Exception{{Exception: &policiesv1beta1.PolicyException{ObjectMeta: metav1.ObjectMeta{Name: "a-partial"}, Spec: policiesv1beta1.PolicyExceptionSpec{Images: []string{"nginx:*"}}}, MatchConditions: []cel.Program{&mockVpolProgram{retVal: types.Bool(true)}}}, erroredEx("b-data-team")},
+			wantErr:    matchErr,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &Policy{
+				exceptions:  tc.exceptions,
+				validations: []celcompiler.Validation{{Program: &mockVpolProgram{retVal: types.Bool(false)}, Message: "deny"}},
+			}
+			result, err := p.evaluateWithData(context.Background(), evaluationData{})
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || result == nil {
+				t.Fatalf("unexpected result=%#v err=%v", result, err)
+			}
+			if got := len(result.Exceptions) == 1 && result.Exceptions[0].Name == "legacy-app-exemption"; got != tc.wantExempt {
+				t.Fatalf("exempt=%v (exceptions=%#v), want %v", got, result.Exceptions, tc.wantExempt)
+			}
+		})
 	}
 }
