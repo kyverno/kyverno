@@ -10,9 +10,32 @@ resources:
 results:
 - isValidatingPolicy: true
   kind: Pod
-  policy: check-image-platforms
+  policy: check-image-config
   resources:
   - multi-platform
+  result: error
+- isValidatingPolicy: true
+  kind: Pod
+  policy: check-image-config
+  resources:
+  - single-platform
+  result: pass
+- isValidatingPolicy: true
+  kind: Pod
+  policy: check-image-not-root
+  resources:
+  - large-index
+  result: error
+- isValidatingPolicy: true
+  kind: Pod
+  policy: check-image-not-root
+  resources:
+  - multi-platform
+  result: fail
+- isValidatingPolicy: true
+  kind: Pod
+  policy: check-image-not-root
+  resources:
   - single-platform
   result: pass
 - isValidatingPolicy: true
@@ -23,34 +46,7 @@ results:
   result: fail
 - isValidatingPolicy: true
   kind: Pod
-  policy: check-image-config
-  resources:
-  - multi-platform
-  # config is not populated for a multi-platform image: the expression is an evaluation error
-  result: error
-- isValidatingPolicy: true
-  kind: Pod
-  policy: check-image-config
-  resources:
-  - single-platform
-  result: pass
-- isValidatingPolicy: true
-  kind: Pod
-  policy: check-image-platforms-only
-  resources:
-  - multi-platform
-  result: pass
-- isValidatingPolicy: true
-  kind: Pod
-  policy: check-image-platforms-only
-  resources:
-  - single-platform
-  - large-index
-  # platforms is not populated for these images: the expression is an evaluation error
-  result: error
-- isValidatingPolicy: true
-  kind: Pod
-  policy: check-image-platforms-listed
+  policy: check-image-platforms
   resources:
   - multi-platform
   - single-platform
@@ -63,21 +59,21 @@ results:
   result: fail
 - isValidatingPolicy: true
   kind: Pod
-  policy: check-image-not-root
+  policy: check-image-platforms-listed
   resources:
   - multi-platform
-  # the arm64 entry runs as 0:0, which the first entry alone would not show
-  result: fail
-- isValidatingPolicy: true
-  kind: Pod
-  policy: check-image-not-root
-  resources:
   - single-platform
   result: pass
 - isValidatingPolicy: true
   kind: Pod
-  policy: check-image-not-root
+  policy: check-image-platforms-only
   resources:
   - large-index
-  # neither platforms nor config: the expression is an evaluation error
+  - single-platform
   result: error
+- isValidatingPolicy: true
+  kind: Pod
+  policy: check-image-platforms-only
+  resources:
+  - multi-platform
+  result: pass

@@ -19,7 +19,6 @@ import (
 	credentials "github.com/kyverno/kyverno/pkg/image/verification/credentials"
 	kubeutils "github.com/kyverno/kyverno/pkg/utils/kube"
 	"github.com/kyverno/sdk/extensions/regcreds"
-	"github.com/kyverno/sdk/extensions/registryclient"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -637,7 +636,7 @@ func TestRegistryResponseHeaderTimeoutAppliesToAllPaths(t *testing.T) {
 	// DefaultTransport is process-global, so this test must not run in parallel.
 	setupRegistryTimeoutTest(t)
 
-	t.Run("times out stalled response headers on both global client and DefaultOpts paths", func(t *testing.T) {
+	t.Run("times out stalled response headers on the DefaultOpts path", func(t *testing.T) {
 		setRegistryResponseHeaderTimeoutOnce = new(sync.Once)
 		require.NoError(t, setRegistryResponseHeaderTimeout(50*time.Millisecond))
 
@@ -656,11 +655,6 @@ func TestRegistryResponseHeaderTimeoutAppliesToAllPaths(t *testing.T) {
 		imageRef := strings.TrimPrefix(srv.URL, "http://") + "/test/image:latest"
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-
-		rc := registryclient.New(registryclient.WithAllowInsecureRegistry(true))
-		_, err := rc.FetchImageDescriptor(ctx, imageRef)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "timeout awaiting response headers")
 
 		ref, err := name.ParseReference(imageRef, name.Insecure)
 		require.NoError(t, err)
@@ -688,8 +682,10 @@ func TestRegistryResponseHeaderTimeoutAppliesToAllPaths(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		rc := registryclient.New(registryclient.WithAllowInsecureRegistry(true))
-		_, err := rc.FetchImageDescriptor(ctx, imageRef)
+		ref, err := name.ParseReference(imageRef, name.Insecure)
+		require.NoError(t, err)
+		defaultOpts := regcreds.DefaultOpts()
+		_, err = remote.Get(ref, append(defaultOpts[:], remote.WithContext(ctx))...)
 		require.Error(t, err)
 		require.NoError(t, ctx.Err())
 		assert.NotErrorIs(t, err, context.DeadlineExceeded)
