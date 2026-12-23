@@ -101,8 +101,14 @@ func newAdmissionRequestPayload(
 	})
 }
 
+const (
+	redactedValue         = "**REDACTED**"
+	lastAppliedAnnotation = "kubectl.kubernetes.io/last-applied-configuration"
+)
+
 func redactPayload(payload *admissionRequestPayload) (*admissionRequestPayload, error) {
-	if strings.EqualFold(payload.Kind.Kind, "Secret") {
+	switch {
+	case strings.EqualFold(payload.Kind.Kind, "Secret"):
 		if payload.Object.Object != nil {
 			obj, err := kubeutils.RedactSecret(&payload.Object)
 			if err != nil {
@@ -117,6 +123,84 @@ func redactPayload(payload *admissionRequestPayload) (*admissionRequestPayload, 
 			}
 			payload.OldObject = oldObj
 		}
+	case strings.EqualFold(payload.Kind.Kind, "ConfigMap"):
+		redactConfigMap(&payload.Object)
+		redactConfigMap(&payload.OldObject)
+	case strings.EqualFold(payload.Kind.Kind, "Pod"):
+		redactPod(&payload.Object)
+		redactPod(&payload.OldObject)
 	}
 	return payload, nil
+}
+
+func redactLastAppliedAnnotation(resource *unstructured.Unstructured) {
+	if resource.Object == nil {
+		return
+	}
+	annotations, found, err := unstructured.NestedMap(resource.Object, "metadata", "annotations")
+	if err != nil || !found {
+		return
+	}
+	if _, found := annotations[lastAppliedAnnotation]; !found {
+		return
+	}
+	annotations[lastAppliedAnnotation] = redactedValue
+	_ = unstructured.SetNestedMap(resource.Object, annotations, "metadata", "annotations")
+}
+
+func redactConfigMap(resource *unstructured.Unstructured) {
+	if resource.Object == nil {
+		return
+	}
+	redactLastAppliedAnnotation(resource)
+	for _, field := range []string{"data", "binaryData"} {
+		values, found, err := unstructured.NestedMap(resource.Object, field)
+		if err != nil || !found {
+			continue
+		}
+		for key := range values {
+			values[key] = redactedValue
+		}
+		if err := unstructured.SetNestedMap(resource.Object, values, field); err != nil {
+			continue
+		}
+	}
+}
+
+func redactPod(resource *unstructured.Unstructured) {
+	if resource.Object == nil {
+		return
+	}
+	redactLastAppliedAnnotation(resource)
+	for _, field := range []string{"containers", "initContainers", "ephemeralContainers"} {
+		containers, found, err := unstructured.NestedSlice(resource.Object, "spec", field)
+		if err != nil || !found {
+			continue
+		}
+		for _, container := range containers {
+			object, ok := container.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			env, found, err := unstructured.NestedSlice(object, "env")
+			if err != nil || !found {
+				continue
+			}
+			for _, entry := range env {
+				variable, ok := entry.(map[string]interface{})
+				if !ok {
+					continue
+				}
+				if _, found := variable["value"]; found {
+					variable["value"] = redactedValue
+				}
+			}
+			if err := unstructured.SetNestedSlice(object, env, "env"); err != nil {
+				continue
+			}
+		}
+		if err := unstructured.SetNestedSlice(resource.Object, containers, "spec", field); err != nil {
+			continue
+		}
+	}
 }

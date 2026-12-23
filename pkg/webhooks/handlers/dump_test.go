@@ -11,6 +11,7 @@ import (
 	"gotest.tools/v3/assert"
 	admissionv1 "k8s.io/api/admission/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -179,6 +180,145 @@ func Test_RedactPayload(t *testing.T) {
 			}
 		})
 	}
+}
+
+func Test_RedactPayloadConfigMap(t *testing.T) {
+	payload := &admissionRequestPayload{Kind: metav1.GroupVersionKind{Kind: "ConfigMap"}}
+	payload.Object = unstructured.Unstructured{Object: map[string]interface{}{
+		"metadata": map[string]interface{}{
+			"annotations": map[string]interface{}{
+				"kubectl.kubernetes.io/last-applied-configuration": `{"data":{"password":"hunter2"}}`,
+				"other": "keep",
+			},
+		},
+		"data":       map[string]interface{}{"password": "hunter2"},
+		"binaryData": map[string]interface{}{"blob": "aGVsbG8="},
+	}}
+	payload.OldObject = unstructured.Unstructured{Object: map[string]interface{}{
+		"metadata": map[string]interface{}{
+			"annotations": map[string]interface{}{
+				"kubectl.kubernetes.io/last-applied-configuration": `{"data":{"token":"abc"}}`,
+			},
+		},
+		"data":       map[string]interface{}{"token": "abc"},
+		"binaryData": map[string]interface{}{"oldBlob": "b2xk"},
+	}}
+
+	redacted, err := redactPayload(payload)
+	assert.NilError(t, err)
+
+	for _, resource := range []unstructured.Unstructured{redacted.Object, redacted.OldObject} {
+		data, found, err := unstructured.NestedMap(resource.Object, "data")
+		assert.NilError(t, err)
+		assert.Assert(t, found)
+		for _, v := range data {
+			assert.Equal(t, v, redactedValue)
+		}
+
+		binaryData, found, err := unstructured.NestedMap(resource.Object, "binaryData")
+		assert.NilError(t, err)
+		assert.Assert(t, found)
+		for _, v := range binaryData {
+			assert.Equal(t, v, redactedValue)
+		}
+
+		annotations, found, err := unstructured.NestedMap(resource.Object, "metadata", "annotations")
+		assert.NilError(t, err)
+		assert.Assert(t, found)
+		assert.Equal(t, annotations[lastAppliedAnnotation], redactedValue)
+	}
+
+	annotations, _, err := unstructured.NestedMap(redacted.Object.Object, "metadata", "annotations")
+	assert.NilError(t, err)
+	assert.Equal(t, annotations["other"], "keep")
+}
+
+func podEnv(value string) []interface{} {
+	return []interface{}{
+		map[string]interface{}{"name": "TOKEN", "value": value},
+		map[string]interface{}{
+			"name": "FROM_SECRET",
+			"valueFrom": map[string]interface{}{
+				"secretKeyRef": map[string]interface{}{"name": "creds", "key": "token"},
+			},
+		},
+	}
+}
+
+func Test_RedactPayloadPod(t *testing.T) {
+	payload := &admissionRequestPayload{Kind: metav1.GroupVersionKind{Kind: "Pod"}}
+	payload.Object = unstructured.Unstructured{Object: map[string]interface{}{
+		"metadata": map[string]interface{}{
+			"annotations": map[string]interface{}{
+				lastAppliedAnnotation: `{"spec":{"containers":[{"env":[{"value":"s3cret"}]}]}}`,
+			},
+		},
+		"spec": map[string]interface{}{
+			"containers": []interface{}{
+				map[string]interface{}{"name": "app", "env": podEnv("s3cret")},
+				"not-a-container",
+				map[string]interface{}{"name": "bad-env", "env": "not-a-list"},
+			},
+			"initContainers": []interface{}{
+				map[string]interface{}{"name": "init", "env": podEnv("init-secret")},
+			},
+			"ephemeralContainers": []interface{}{
+				map[string]interface{}{"name": "debug", "env": append(podEnv("debug-secret"), "not-a-variable")},
+			},
+		},
+	}}
+	payload.OldObject = unstructured.Unstructured{Object: map[string]interface{}{
+		"metadata": map[string]interface{}{
+			"annotations": map[string]interface{}{
+				lastAppliedAnnotation: `{"spec":{"containers":[{"env":[{"value":"old-s3cret"}]}]}}`,
+			},
+		},
+		"spec": map[string]interface{}{
+			"containers":          []interface{}{map[string]interface{}{"name": "old-app", "env": podEnv("old-s3cret")}},
+			"initContainers":      []interface{}{map[string]interface{}{"name": "old-init", "env": podEnv("old-init-secret")}},
+			"ephemeralContainers": []interface{}{map[string]interface{}{"name": "old-debug", "env": podEnv("old-debug-secret")}},
+		},
+	}}
+
+	redacted, err := redactPayload(payload)
+	assert.NilError(t, err)
+
+	for _, resource := range []unstructured.Unstructured{redacted.Object, redacted.OldObject} {
+		annotations, found, err := unstructured.NestedMap(resource.Object, "metadata", "annotations")
+		assert.NilError(t, err)
+		assert.Assert(t, found)
+		assert.Equal(t, annotations[lastAppliedAnnotation], redactedValue)
+
+		for _, field := range []string{"containers", "initContainers", "ephemeralContainers"} {
+			containers, found, err := unstructured.NestedSlice(resource.Object, "spec", field)
+			assert.NilError(t, err)
+			assert.Assert(t, found)
+			env, found, err := unstructured.NestedSlice(containers[0].(map[string]interface{}), "env")
+			assert.NilError(t, err)
+			assert.Assert(t, found)
+
+			variable := env[0].(map[string]interface{})
+			assert.Equal(t, variable["value"], redactedValue)
+
+			fromSecret := env[1].(map[string]interface{})
+			_, hasValue := fromSecret["value"]
+			assert.Assert(t, !hasValue)
+		}
+	}
+}
+
+func Test_RedactPayloadLeavesOtherKinds(t *testing.T) {
+	payload := &admissionRequestPayload{Kind: metav1.GroupVersionKind{Kind: "Deployment"}}
+	payload.Object = unstructured.Unstructured{Object: map[string]interface{}{
+		"data": map[string]interface{}{"password": "hunter2"},
+	}}
+
+	redacted, err := redactPayload(payload)
+	assert.NilError(t, err)
+
+	data, _, err := unstructured.NestedMap(redacted.Object.Object, "data")
+	assert.NilError(t, err)
+	assert.Equal(t, data["password"], "hunter2")
 }
 
 type testLogEntry struct {
