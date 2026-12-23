@@ -6,11 +6,15 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
 	gcrname "github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/registry"
+	"github.com/google/go-containerregistry/pkg/v1/random"
 	gcrremote "github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	kyvernov1 "github.com/kyverno/kyverno/api/kyverno/v1"
@@ -210,6 +214,80 @@ sFoG1k2SHF5h8B4rkl46GnVHgzGPGMVBk3omHqo3KVajkSMSIw9+U6xPOA==
 			}
 			if resp.Status() != engineapi.RuleStatusError {
 				t.Errorf("expected RuleStatusError, got %s: %s", resp.Status(), resp.Message())
+			}
+		})
+	}
+}
+
+// TestVerifyAttestors_ImageNotFound pins how a subject the registry does not
+// have is classified, against a real in-process registry. The subject was never
+// checked against an attestor, so the rule is an Error. An image that exists but
+// carries no signature must still Fail: the 404 for its signature is a genuine
+// rejection.
+func TestVerifyAttestors_ImageNotFound(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(registry.New())
+	t.Cleanup(srv.Close)
+	host := strings.TrimPrefix(srv.URL, "http://")
+
+	present, err := gcrname.ParseReference(host + "/test-app:present")
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := random.Image(64, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gcrremote.Write(present, img); err != nil {
+		t.Fatal(err)
+	}
+
+	attestors := []kyvernov1.AttestorSet{
+		{
+			Entries: []kyvernov1.Attestor{
+				{
+					Keys: &kyvernov1.StaticKeyAttestor{
+						PublicKeys: `-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE8nXRh950IZbRj8Ra/N9sbqOPZrfM
+5/KAQN0/KjHcorm/J5yctVd7iEcnessRQjU917hmKO6JWVGHpDguIyakZA==
+-----END PUBLIC KEY-----`,
+						SignatureAlgorithm: "sha256",
+						Rekor:              &kyvernov1.Rekor{IgnoreTlog: true},
+						CTLog:              &kyvernov1.CTLog{IgnoreSCT: true},
+					},
+				},
+			},
+		},
+	}
+	imageVerify := kyvernov1.ImageVerification{ImageReferences: []string{"*"}}
+
+	tests := []struct {
+		name           string
+		path           string
+		tag            string
+		expectedStatus engineapi.RuleStatus
+	}{
+		{name: "missing tag returns RuleError", path: "test-app", tag: "absent", expectedStatus: engineapi.RuleStatusError},
+		{name: "missing repository returns RuleError", path: "missing-app", tag: "latest", expectedStatus: engineapi.RuleStatusError},
+		{name: "unsigned image returns RuleFail", path: "test-app", tag: "present", expectedStatus: engineapi.RuleStatusFail},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			imageInfo := apiutils.ImageInfo{
+				ImageInfo: imageutils.ImageInfo{Registry: host, Name: tt.path, Path: tt.path, Tag: tt.tag},
+				Pointer:   "/spec/containers/0/image",
+			}
+			iv := newTestImageVerifierWithClient()
+			resp, cosignResp := iv.verifyAttestors(context.Background(), attestors, imageVerify, imageInfo)
+			if cosignResp != nil {
+				t.Errorf("expected nil cosign response, got %v", cosignResp)
+			}
+			if resp.Status() != tt.expectedStatus {
+				t.Errorf("expected %s, got %s: %s", tt.expectedStatus, resp.Status(), resp.Message())
+			}
+			if strings.Contains(resp.Message(), "failed to load public key") {
+				t.Errorf("the attestor key must load, or the result says nothing about the registry: %s", resp.Message())
 			}
 		})
 	}
