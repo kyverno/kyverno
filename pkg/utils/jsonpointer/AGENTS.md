@@ -1,9 +1,11 @@
 # AGENTS.md — pkg/utils/jsonpointer
 
 `Pointer` is a parsed JSON pointer held as a `[]string` of reference tokens (`Parse`/`ParsePath`
-build one, `String` renders it back with `~0`/`~1` escaping). The helpers are pure: they never
-mutate the receiver's elements, but results are sub-slices (`p[n:]`), so they share the backing
-array with the receiver.
+build one, `String` renders it back with `~0`/`~1` escaping). `SkipN` and `SkipPast` never mutate
+the receiver's elements: their results are normally sub-slices (`p[n:]`), so they share the backing
+array with the receiver, except `SkipN` at the `n > len(p)-1` boundary, which returns a fresh empty
+slice. Other helpers such as `Append` and `AppendPath` use `append(p, ...)`, which can write into
+the receiver's spare backing-array capacity; do not assume they leave the backing array untouched.
 
 ## `SkipN` / `SkipPast` contracts
 
