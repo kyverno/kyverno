@@ -12819,6 +12819,46 @@ entries:
       artifacthub.io/prerelease: "true"
       kyverno.io/pod-security-versions: v1.25-v1.37
     apiVersion: v2
+    appVersion: v1.19.3-rc.2
+    created: "2026-12-23T06:50:21.092628411Z"
+    description: Kubernetes Pod Security Standards implemented as Kyverno policies
+    digest: d47ef8d85d0b93d37c5152915bd612463c820bef9e3a731deaae31af37ec1e1d
+    home: https://kyverno.io/policies/
+    icon: https://github.com/kyverno/kyverno/raw/main/img/logo.png
+    keywords:
+    - kubernetes
+    - policy agent
+    - validating webhook
+    - admissions controller
+    kubeVersion: '>=1.25.0-0'
+    maintainers:
+    - email: cncf-kyverno-maintainers@lists.cncf.io
+      name: kyverno-maintainers
+    name: kyverno-policies
+    sources:
+    - https://github.com/kyverno/policies
+    type: application
+    urls:
+    - https://kyverno.github.io/kyverno/kyverno-policies-3.9.3-rc.2.tgz
+    version: 3.9.3-rc.2
+  - annotations:
+      artifacthub.io/changes: |
+        - kind: changed
+          description: Default policyType is now ValidatingPolicy (policies.kyverno.io), set policyType to ClusterPolicy to keep installing the deprecated legacy policy types
+        - kind: removed
+          description: Remove spec.validationFailureAction field from policies as it is deprecated
+        - kind: added
+          description: Add spec.validate[*].failureAction field to policies
+        - kind: fixed
+          description: Fix the merging of policyExclude customizations to avoid wrong overrides
+        - kind: added
+          description: Add spec.validate[*].allowExistingViolations field to policies
+        - kind: added
+          description: Add the podSecurityVersion value to match a Kubernetes Pod Security Admission version, from v1.25 to v1.37
+      artifacthub.io/operator: "false"
+      artifacthub.io/prerelease: "true"
+      kyverno.io/pod-security-versions: v1.25-v1.37
+    apiVersion: v2
     appVersion: v1.19.3-rc.1
     created: "2026-12-18T15:18:16.008347472Z"
     description: Kubernetes Pod Security Standards implemented as Kyverno policies
@@ -19505,4 +19545,4 @@ entries:
     urls:
     - https://kyverno.github.io/kyverno/kyverno-policies-v2.1.0.tgz
     version: v2.1.0
-generated: "2026-12-23T06:48:56.995270537Z"
+generated: "2026-12-23T06:50:21.091557132Z"
