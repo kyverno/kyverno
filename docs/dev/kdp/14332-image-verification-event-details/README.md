@@ -103,7 +103,8 @@ Goals:
 
 Non-goals:
 
-- Support for the legacy `ClusterPolicy` `verifyImages` rule. Kyverno 1.20 removed it.
+- Support for the legacy `kyverno.io` policy types, including the `ClusterPolicy` `verifyImages` rule. Kyverno 1.20 removed their execution.
+- Backports to Kyverno 1.19 or earlier. The feature targets the first release after 1.20. Users of legacy `verifyImages` on 1.19 must move to `ImageValidatingPolicy` to use it.
 - Sharing of data between two policies, for example from an ivpol to a `GeneratingPolicy`.
 - A new field in the ivpol CRD for event templates. See [Alternatives](#alternatives).
 - Changes to which results produce events. The `generateSuccessEvents` and `omitEvents` configuration stays as it is.
@@ -295,7 +296,7 @@ Validation `messageExpression`. Authors can put image details in the failure mes
 
 Before acceptance:
 
-- Annotation errors: Today one failing expression drops every annotation and fails the policy. The engine can instead drop only the failing key and keep the verdict. This changes report behavior too, so it needs a maintainer decision.
+- Annotation errors: This KDP keeps the current behavior. If one expression fails, the engine drops every annotation and reports an error for the policy. The error event has no pairs. Dropping only the failing key and keeping the verdict is a separate change, because it also changes reports. A maintainer can ask to include it, or to track it in a new issue.
 - Configuration name: `auditAnnotationsInEvents` is a working name. Maintainers can prefer a per-policy switch instead of a cluster-wide key.
 - Format: `key="value"` pairs joined by `, ` is the proposed format. Maintainers can prefer another format, for example compact JSON.
 
