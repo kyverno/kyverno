@@ -29,6 +29,7 @@ import (
 	"github.com/kyverno/sdk/cel/utils"
 	"go.uber.org/multierr"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -139,30 +140,52 @@ func (p *processor) Process(ur *kyvernov2.UpdateRequest) error {
 			continue
 		}
 
-		attr := admission.NewAttributesRecord(
-			object,
-			nil,
-			object.GroupVersionKind(),
-			object.GetNamespace(),
-			object.GetName(),
-			mapping.Resource,
-			"",
-			admission.Operation(""),
-			nil,
-			false,
-			admissionpolicy.NewUser(ar.UserInfo),
-		)
+		evaluate := func(object *unstructured.Unstructured) (mpolengine.EngineResponse, error) {
+			attr := admission.NewAttributesRecord(
+				object,
+				nil,
+				object.GroupVersionKind(),
+				object.GetNamespace(),
+				object.GetName(),
+				mapping.Resource,
+				"",
+				admission.Operation(""),
+				nil,
+				false,
+				admissionpolicy.NewUser(ar.UserInfo),
+			)
+			return p.engine.Evaluate(context.TODO(), attr, *ar, mpolengine.And(mpolengine.MatchNames(ur.Spec.Policy), mpolengine.Or(mpolengine.ClusteredPolicy(), mpolengine.NamespacedPolicy(attr.GetNamespace()))))
+		}
 
-		response, err := p.engine.Evaluate(context.TODO(), attr, *ar, mpolengine.And(mpolengine.MatchNames(ur.Spec.Policy), mpolengine.Or(mpolengine.ClusteredPolicy(), mpolengine.NamespacedPolicy(attr.GetNamespace()))))
+		response, err := evaluate(object)
 		if err != nil {
 			failures = append(failures, fmt.Errorf("failed to evaluate mpol %s: %v", ur.Spec.GetPolicyKey(), err))
 			continue
 		}
 		if response.PatchedResource != nil {
+			listedResourceVersion := object.GetResourceVersion()
 			object, err = p.client.GetResource(context.TODO(), object.GetAPIVersion(), object.GetKind(), object.GetNamespace(), object.GetName())
 			if err != nil {
 				failures = append(failures, fmt.Errorf("failed to refresh target resource for mpol %s: %v", ur.Spec.GetPolicyKey(), err))
 				continue
+			}
+			// The patch above was computed from the listed copy of the target; if the target has
+			// changed since, re-apply the policy to the live object so that change is not overwritten.
+			if object.GetResourceVersion() != listedResourceVersion {
+				response, err = evaluate(object)
+				if err != nil {
+					failures = append(failures, fmt.Errorf("failed to evaluate mpol %s: %v", ur.Spec.GetPolicyKey(), err))
+					continue
+				}
+				if response.PatchedResource == nil {
+					continue
+				}
+				if apiequality.Semantic.DeepEqual(response.PatchedResource.Object, object.Object) {
+					if err := p.audit(object, &response); err != nil {
+						logger.Error(err, "failed to create reports for mpol", "mpol", ur.Spec.GetPolicyKey())
+					}
+					continue
+				}
 			}
 			new := response.PatchedResource
 			new.SetResourceVersion(object.GetResourceVersion())
