@@ -1,0 +1,13 @@
+# GitHub logins whose approval accepts a Kyverno Design Proposal (KDP).
+# Keep this list in sync with the kyverno-core-maintainers team:
+#   gh api orgs/kyverno/teams/kyverno-core-maintainers/members --jq '.[].login'
+# The KDP approval workflow (.github/workflows/kdp-approval.yaml) reads this file
+# from the default branch, one login per line. Bots are never approvers.
+aerosouund
+eddycharly
+fjogeleit
+JimBugwadia
+lucchmielowski
+MariamFahmy98
+realshuting
+vishal-chdhry

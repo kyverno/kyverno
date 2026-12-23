@@ -24,4 +24,12 @@ Shared in-process OCI 1.1 registry and ephemeral virtual Sigstore helpers for of
   verify offline with `insecureIgnoreTlog: true` and `insecureIgnoreSCT: true` without TUF egress.
 - `SignKeylessBundle` produces a Sigstore v0.3 bundle (DSSE envelope + Fulcio leaf cert + RFC 3161 timestamp)
   and `SignLegacyKeyless` attaches a legacy `.sig` tag signature.
+- `NewFulcioCA` is a Fulcio-style CA whose `IssueLeaf` emits both Fulcio issuer extensions (raw `.1.1` and DER
+  `.1.8`) plus any extra certificate extensions (for example Fulcio v2 ones built with `DERStringExtension`);
+  pair it with `SignKeylessBundleWithLeaf`, `SignLegacyKeylessWithLeaf`, `SignLegacyKeylessAttestationWithLeaf`
+  and `TrustedRootJSONFrom` to verify against a custom leaf certificate.
+- `SignLegacyKeylessAttestationWithLeaf` attaches a legacy `.att` DSSE attestation carrying a Rekor bundle signed
+  by the instance's log, because the ivpol verifier's legacy attestation path requires a verified tlog entry
+  (`insecureIgnoreTlog` does not relax it). Pass `vs.RekorLogs()` to `TrustedRootJSONFrom` for it; the wrapper
+  normalizes the upstream log ID so it survives the trusted-root JSON round trip.
 - Every helper accepting `*testing.T` must call `t.Helper()`.

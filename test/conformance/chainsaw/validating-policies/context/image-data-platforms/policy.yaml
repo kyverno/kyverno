@@ -1,0 +1,92 @@
+# a multi-platform image exposes the entries of its index under platforms, read from the
+# index itself; an entry is loaded as its own image through its reference only when asked
+# for, each load being a registry round trip
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: check-image-platforms
+spec:
+  validationActions: [Deny]
+  matchConstraints:
+    objectSelector:
+      matchLabels:
+        check: platforms
+    resourceRules:
+    - apiGroups:   [""]
+      apiVersions: [v1]
+      operations:  [CREATE, UPDATE]
+      resources:   [pods]
+  variables:
+    - name: image
+      expression: image.GetMetadata(object.spec.containers[0].image)
+    - name: arm64
+      expression: >-
+        has(variables.image.platforms)
+          ? variables.image.platforms.filter(p, p.platform.architecture == "arm64")
+          : []
+  validations:
+    - expression: >-
+        has(variables.image.platforms)
+          && !has(variables.image.config)
+          && variables.image.platforms.all(p, p.platform.os == "linux")
+          && variables.image.platforms.exists(p, p.platform.architecture == "amd64")
+      message: >-
+        image is not a multi-platform linux image with an amd64 entry
+    - expression: >-
+        size(variables.arm64) == 1
+          && image.GetMetadata(variables.arm64[0].reference).config.architecture == "arm64"
+      message: >-
+        the arm64 entry of the image does not load as an arm64 image
+---
+# a single-platform image exposes config and manifest, and no platforms
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: check-image-config
+spec:
+  validationActions: [Deny]
+  matchConstraints:
+    objectSelector:
+      matchLabels:
+        check: config
+    resourceRules:
+    - apiGroups:   [""]
+      apiVersions: [v1]
+      operations:  [CREATE, UPDATE]
+      resources:   [pods]
+  variables:
+    - name: image
+      expression: image.GetMetadata(object.spec.containers[0].image)
+  validations:
+    - expression: >-
+        !has(variables.image.platforms)
+          && has(variables.image.manifest)
+          && variables.image.config.architecture == "arm64"
+      message: >-
+        image is not a single-platform arm64 image
+---
+# config is not populated for a multi-platform image, so reading it directly is an
+# evaluation error and the request is denied
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: check-image-config-direct
+spec:
+  validationActions: [Deny]
+  matchConstraints:
+    objectSelector:
+      matchLabels:
+        check: config-direct
+    resourceRules:
+    - apiGroups:   [""]
+      apiVersions: [v1]
+      operations:  [CREATE, UPDATE]
+      resources:   [pods]
+  variables:
+    - name: image
+      expression: image.GetMetadata(object.spec.containers[0].image)
+  validations:
+    - expression: >-
+        variables.image.config.architecture != ""
+      message: >-
+        image architecture is not supported

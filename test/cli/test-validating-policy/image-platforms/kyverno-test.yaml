@@ -1,0 +1,79 @@
+apiVersion: cli.kyverno.io/v1alpha1
+context: context.yaml
+kind: Test
+metadata:
+  name: image-platforms
+policies:
+- policy.yaml
+resources:
+- resource.yaml
+results:
+- isValidatingPolicy: true
+  kind: Pod
+  policy: check-image-config
+  resources:
+  - multi-platform
+  result: error
+- isValidatingPolicy: true
+  kind: Pod
+  policy: check-image-config
+  resources:
+  - single-platform
+  result: pass
+- isValidatingPolicy: true
+  kind: Pod
+  policy: check-image-not-root
+  resources:
+  - large-index
+  result: error
+- isValidatingPolicy: true
+  kind: Pod
+  policy: check-image-not-root
+  resources:
+  - multi-platform
+  result: fail
+- isValidatingPolicy: true
+  kind: Pod
+  policy: check-image-not-root
+  resources:
+  - single-platform
+  result: pass
+- isValidatingPolicy: true
+  kind: Pod
+  policy: check-image-platforms
+  resources:
+  - large-index
+  result: fail
+- isValidatingPolicy: true
+  kind: Pod
+  policy: check-image-platforms
+  resources:
+  - multi-platform
+  - single-platform
+  result: pass
+- isValidatingPolicy: true
+  kind: Pod
+  policy: check-image-platforms-listed
+  resources:
+  - large-index
+  result: fail
+- isValidatingPolicy: true
+  kind: Pod
+  policy: check-image-platforms-listed
+  resources:
+  - multi-platform
+  - single-platform
+  result: pass
+- isValidatingPolicy: true
+  kind: Pod
+  policy: check-image-platforms-only
+  resources:
+  - large-index
+  - single-platform
+  result: error
+- isValidatingPolicy: true
+  kind: Pod
+  policy: check-image-platforms-only
+  resources:
+  - multi-platform
+  result: pass

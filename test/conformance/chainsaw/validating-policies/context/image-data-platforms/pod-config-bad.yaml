@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pod-config-bad
+  labels:
+    check: config
+spec:
+  containers:
+  - name: busybox
+    image: ghcr.io/kyverno/kyverno:v1.14.4

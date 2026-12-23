@@ -1,4 +1,18 @@
-import { Kubernetes } from 'k6/x/kubernetes';
+// Create pods through `kubectl proxy`, which handles API server authentication.
+// The k6/x/kubernetes extension is archived and no longer in the k6 extension
+// registry, so this script uses the built-in k6/http module instead.
+import http from 'k6/http';
+import { check } from 'k6';
+
+const apiServer = __ENV.K8S_API_URL || 'http://127.0.0.1:8001';
+
+// Fail the run if pod creation fails broadly, for example because of a proxy or
+// authorization error, while tolerating occasional failures under load.
+export const options = {
+    thresholds: {
+        checks: ['rate>=0.99'],
+    },
+};
 
 const podSpec = {
     apiVersion: "v1",
@@ -43,16 +57,10 @@ const podSpec = {
 }
 
 export default function () {
-    const kubernetes = new Kubernetes();
-
-    const pod = kubernetes.create(podSpec)
-
-    // const helpers = kubernetes.helpers()
-
-    // const timeout = 10
-    // if (!helpers.waitPodRunning(pod.metadata.name, timeout)) {
-    //     console.log(`"pod ${pod.metadata.name} not ready after ${timeout} seconds`)
-    // }
-
-    // kubernetes.delete("Pod", pod.metadata.name, pod.metadata.namespace)
+    const res = http.post(
+        `${apiServer}/api/v1/namespaces/${podSpec.metadata.namespace}/pods`,
+        JSON.stringify(podSpec),
+        { headers: { 'Content-Type': 'application/json' } },
+    );
+    check(res, { 'pod created': (r) => r.status === 201 });
 }

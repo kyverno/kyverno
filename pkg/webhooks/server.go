@@ -85,7 +85,7 @@ func NewServer(
 		"POST",
 		config.GenerationLabelProtectionWebhookServicePath,
 		metadataHandler.
-			WithGenerateLabelProtection(controllerUsernames...).
+			WithGenerateLabelProtection(configuration, controllerUsernames...).
 			WithMetrics(resourceLogger, metrics.WebhookValidating).
 			WithAdmission(resourceLogger.WithName("generation-labels")).
 			ToHandlerFunc("GENERATION-LABELS"),
@@ -240,6 +240,7 @@ func NewServer(
 		config.PolicyValidatingWebhookServicePath,
 		handlerFunc("VALIDATE", policyHandlers.Validation, "").
 			WithDump(debugModeOpts.DumpPayload).
+			WithNamespacedPolicyDenial(ctx).
 			WithSubResourceFilter().
 			WithLegacyPolicyDenial().
 			WithMetrics(policyLogger, metrics.WebhookValidating).
