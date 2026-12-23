@@ -3,9 +3,6 @@
 This directory is for lightweight, in-repo technical notes. The project's
 design-proposal process is documented in [docs/dev/kdp/](../dev/kdp/README.md).
 
-Exception: [JSON document mutation](json-mutation.md) is an in-repository proposal
-maintained at the maintainers' request while the KDP process is being replaced.
-
 **Substantial design proposals belong in [docs/dev/kdp/](../dev/kdp/README.md)**
 (Kyverno Design Proposals). The `kyverno/KDP` repository holds only historical
 proposals.

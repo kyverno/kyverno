@@ -321,3 +321,8 @@ test('moving an accepted KDP to implementing needs no new final comment period',
   const { core } = await run({ files: [modified(p)], contents: { [p]: readme(123, { status: 'implementing' }) }, base: { [p]: readme(123, { status: 'accepted' }) }, now: NOW });
   assert.equal(core.failure, null);
 });
+
+test('AGENTS.md directly under docs/dev/kdp is allowed', async () => {
+  const { core } = await run({ files: [added(`${ROOT}/AGENTS.md`)] });
+  assert.equal(core.failure, null);
+});

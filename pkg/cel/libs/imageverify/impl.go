@@ -46,8 +46,11 @@ type IvFuncs struct {
 	namespace string
 	// inline is set when there is no ImageValidatingPolicy: the attestation
 	// argument is the attestation type itself rather than a spec.attestations name
-	inline          bool
-	creds           *v1beta1.Credentials
+	inline bool
+	creds  *v1beta1.Credentials
+	// pullSecretScope names the resource's image pull secrets, which also feed
+	// keychains, for the negative cache scope.
+	pullSecretScope string
 	imgRules        []compiler.MatchImageReference
 	attestationList map[string]v1beta1.Attestation
 	cosignVerifier  cosignImageVerifier
@@ -151,6 +154,7 @@ func NewRuntimeForPolicy(ctx context.Context, f *IvFuncs, imgCtx imagedataloader
 		}
 	}
 	newFuncs.keychains = keychains
+	newFuncs.pullSecretScope = pullSecretScope(namespace, pullSecrets)
 
 	return Runtime{functions: &newFuncs}
 }
@@ -432,9 +436,9 @@ func (f *IvFuncs) verifySignatures(ctx context.Context, image string, attestors 
 		return 0, err
 	}
 	if f.ivCache != nil {
-		if found, _, err := f.ivCache.Get(cacheKey, attestors, nil); err != nil {
+		if found, payloads, err := f.ivCache.Get(cacheKey, attestors, nil); err != nil {
 			f.logger.Error(err, "error occurred during image verify cache get", "image", image)
-		} else if found {
+		} else if found && !f.fallbackEntryUnusable(ctx, payloads) {
 			f.logger.V(4).Info("image signature verification cache hit", "image", image, "policy", f.policyName())
 			f.traceStep(trace.VerificationStep{Path: trace.VerifyPathCache, Image: image, Result: trace.StepPass, Detail: "verified recently"})
 			if mode.record {
@@ -450,13 +454,18 @@ func (f *IvFuncs) verifySignatures(ctx context.Context, image string, attestors 
 	// Fetch image data once before the loop: the image reference and
 	// credentials are the same for every attestor.
 	if img == nil {
-		if img, err = f.pinnedImage(ctx, image); err != nil {
+		// Fetch the digest the cache key names, not the tag again, so the
+		// verdict is cached under the digest that was verified.
+		if img, err = f.pinnedImage(ctx, cacheKey); err != nil {
 			return 0, fmt.Errorf("failed to get imagedata: %v", err)
 		}
 	}
 
 	count := 0
 	var failures []negDiag
+	// usedFallback is set when an attestor verified only through the platform
+	// images, so the cache entry is marked as needing the fallback.
+	usedFallback := false
 	for _, attestor := range attestors {
 		if !attestor.IsCosign() && !attestor.IsNotary() {
 			continue
@@ -472,6 +481,7 @@ func (f *IvFuncs) verifySignatures(ctx context.Context, image string, attestors 
 				if childErr == nil {
 					f.logger.V(4).Info("image signature verified on every platform image of the index", "image", image, "attestor", attestor.Name)
 					err = nil
+					usedFallback = true
 				} else {
 					err = fmt.Errorf("%w; platform images: %w", err, childErr)
 				}
@@ -488,7 +498,11 @@ func (f *IvFuncs) verifySignatures(ctx context.Context, image string, attestors 
 	}
 	f.logger.V(6).Info("verifyImageSignatures returning", "image", image, "verifiedCount", count)
 	if f.ivCache != nil && len(attestors) > 0 && count == len(attestors) {
-		if _, err := f.ivCache.Set(cacheKey, attestors, nil, nil); err != nil {
+		var payloads map[string][]byte
+		if usedFallback {
+			payloads = map[string][]byte{multiArchFallbackKey: {1}}
+		}
+		if _, err := f.ivCache.Set(cacheKey, attestors, nil, payloads); err != nil {
 			f.logger.Error(err, "error occurred during image verify cache set", "image", image)
 		}
 	}
@@ -583,7 +597,8 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 	if f.ivCache != nil {
 		if found, payloads, err := f.ivCache.Get(cacheKey, attestors, &attest); err != nil {
 			f.logger.Error(err, "error occurred during image verify cache get", "image", image)
-		} else if found {
+		} else if found && !f.fallbackEntryUnusable(ctx, payloads) {
+			delete(payloads, multiArchFallbackKey)
 			if _, ok := payloads[platformImagePayloadKey]; ok {
 				f.markPlatformImagePayload(key)
 				delete(payloads, platformImagePayloadKey)
@@ -618,7 +633,9 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 		return n, nil
 	}
 	if img == nil {
-		if img, err = f.pinnedImage(ctx, image); err != nil {
+		// Fetch the digest the cache key names, not the tag again, so the
+		// verdict is cached under the digest that was verified.
+		if img, err = f.pinnedImage(ctx, cacheKey); err != nil {
 			return 0, fmt.Errorf("failed to get imagedata: %v", err)
 		}
 	}
@@ -700,6 +717,9 @@ func (f *IvFuncs) verifyAttestations(ctx context.Context, image, attestation str
 		} else {
 			if f.platformImagePayload[key] {
 				payloads[platformImagePayloadKey] = []byte{1}
+			}
+			if fellBack {
+				payloads[multiArchFallbackKey] = []byte{1}
 			}
 			if _, err := f.ivCache.Set(cacheKey, attestors, &attest, payloads); err != nil {
 				f.logger.Error(err, "error occurred during image verify cache set", "image", image)
@@ -1009,7 +1029,7 @@ func (f *IvFuncs) cachedFailure(cacheKey, image string, attestors []v1beta1.Atte
 	if f.ivCache == nil || len(attestors) == 0 {
 		return false, 0
 	}
-	scope, ok := negativeCacheScope(f.creds, f.policy)
+	scope, ok := f.negativeScope()
 	if !ok {
 		return false, 0
 	}
@@ -1041,7 +1061,7 @@ func (f *IvFuncs) cacheFailure(image string, attestors []v1beta1.Attestor, attes
 	if f.ivCache == nil || len(attestors) == 0 || hasTransientDiag(failures) {
 		return
 	}
-	scope, ok := negativeCacheScope(f.creds, f.policy)
+	scope, ok := f.negativeScope()
 	if !ok {
 		return
 	}

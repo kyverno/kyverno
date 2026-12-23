@@ -91944,6 +91944,7 @@ spec:
             - --loggingFormat=text
             - --v=2
             - --enableNamespacedPolicies=true
+            - --enablePolicyException=false
             - --protectManagedResources=false
             - --ttlReconciliationInterval=1m
             
