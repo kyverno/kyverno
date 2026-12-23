@@ -12,14 +12,14 @@ import { fakeCore, inlineScript, runScript } from './inline-script.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const source = inlineScript('.github/workflows/issue-triage-label.yaml');
 
-/** Extracts the embedded Python script for the `Label and comment` step of issue-queue-triage.md. */
-function extractQueueIssuePython() {
+/** Extracts an embedded python3 heredoc from a named step in issue-queue-triage.md. */
+function extractWorkflowPython(stepPattern) {
   const md = fs.readFileSync(path.join(root, '.github/workflows/issue-queue-triage.md'), 'utf8');
-  const match = md.match(/- name: Label and comment[\s\S]*?run: \|\n([\s\S]*?)\n\s+PY\n/);
-  assert.ok(match, 'could not locate Label and comment Python block in issue-queue-triage.md');
+  const match = md.match(new RegExp(`${stepPattern}[\\s\\S]*?run: \\|\\n([\\s\\S]*?)\\n\\s+PY\\n`));
+  assert.ok(match, `could not locate Python block for ${stepPattern} in issue-queue-triage.md`);
   const lines = match[1].split('\n');
   const pyStart = lines.findIndex(l => l.includes("python3 - <<'PY'"));
-  assert.ok(pyStart >= 0, 'could not locate python3 heredoc start');
+  assert.ok(pyStart >= 0, `could not locate python3 heredoc start for ${stepPattern}`);
   const bodyLines = lines.slice(pyStart + 1);
   const nonEmpty = bodyLines.filter(l => l.trim() !== '');
   const indent = Math.min(...nonEmpty.map(l => l.match(/^ */)[0].length));
@@ -58,7 +58,7 @@ async function run({ number = 101, state = 'open', labels = [], pullRequest = fa
 }
 
 /** Runs the extracted queue-issue Python script against a stubbed `gh` CLI. */
-function runQueueIssueScript({ liveIssues, selectedIds, items }) {
+function runQueueIssueScript({ liveIssues, selectedIds, items, failPatchFor = [] }) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kyverno-triage-test-'));
   try {
     const factsFile = path.join(tmp, 'facts.json');
@@ -79,18 +79,23 @@ function runQueueIssueScript({ liveIssues, selectedIds, items }) {
     fs.writeFileSync(
       fakeGh,
       `#!/usr/bin/env python3
-import json, os, sys
+import json, sys
 args = sys.argv[1:]
+stdin_data = sys.stdin.read() if "--input" in args else None
 with open(${JSON.stringify(ghLog)}, "a") as f:
-    f.write(json.dumps(args) + "\\n")
-if args[0] == "api" and args[1].startswith("repos/"):
+    f.write(json.dumps({"args": args, "stdin": stdin_data}) + "\\n")
+if args[0] == "api" and args[1].startswith("repos/") and "-X" not in args:
     n = args[1].rsplit("/", 1)[-1]
     with open(${JSON.stringify(liveFile)}) as f:
         live = json.load(f)
     if n not in live:
         sys.exit(1)
     print(json.dumps(live[n]))
-elif args[:2] == ["issue", "edit"] or args[:2] == ["issue", "comment"]:
+elif args[0] == "api" and "-X" in args and "PATCH" in args:
+    n = args[3].rsplit("/", 1)[-1]
+    if n in ${JSON.stringify(failPatchFor.map(String))}:
+        sys.exit(1)
+elif args[:2] == ["issue", "comment"]:
     pass
 else:
     sys.exit(1)
@@ -98,7 +103,7 @@ else:
       { mode: 0o755 },
     );
 
-    const pySource = extractQueueIssuePython();
+    const pySource = extractWorkflowPython('- name: Label and comment');
     const stdout = execFileSync('python3', ['-c', pySource], {
       env: {
         ...process.env,
@@ -117,9 +122,55 @@ else:
       .split('\n')
       .filter(Boolean)
       .map(line => JSON.parse(line));
-    const edits = calls.filter(c => c[0] === 'issue' && c[1] === 'edit');
-    const comments = calls.filter(c => c[0] === 'issue' && c[1] === 'comment');
-    return { stdout, edits, comments };
+    const patches = calls.filter(c => c.args[0] === 'api' && c.args.includes('PATCH'));
+    const comments = calls.filter(c => c.args[0] === 'issue' && c.args[1] === 'comment');
+    const summary = fs.readFileSync(summaryFile, 'utf8');
+    return { stdout, patches, comments, summary };
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+/** Runs the extracted facts issue-selection loop against stubbed GraphQL pages. */
+function runFactsSelection({ pages, limit = 20 }) {
+  const fullPy = extractWorkflowPython('- id: collect');
+  const marker = '\n# Commits and tags only, no file contents.';
+  const idx = fullPy.indexOf(marker);
+  assert.ok(idx > 0, 'could not locate facts selection boundary');
+  const selectionPy = fullPy.slice(0, idx).replace(/LIMIT = 20/, `LIMIT = ${limit}`)
+    + '\nprint(json.dumps(todo))\n';
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kyverno-facts-test-'));
+  try {
+    const binDir = path.join(tmp, 'bin');
+    const pagesFile = path.join(tmp, 'pages.json');
+    fs.mkdirSync(binDir);
+    fs.writeFileSync(pagesFile, JSON.stringify(pages));
+    fs.writeFileSync(
+      path.join(binDir, 'gh'),
+      `#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+after = None
+for i, a in enumerate(args):
+    if a == "-f" and i + 1 < len(args) and args[i + 1].startswith("after="):
+        after = args[i + 1].split("=", 1)[1]
+with open(${JSON.stringify(pagesFile)}) as f:
+    pages = json.load(f)
+key = after or "FIRST"
+print(json.dumps({"data": {"repository": {"issues": pages[key]}}}))
+`,
+      { mode: 0o755 },
+    );
+    const stdout = execFileSync('python3', ['-c', selectionPy], {
+      env: {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH}`,
+        GITHUB_REPOSITORY: 'kyverno/kyverno',
+      },
+      encoding: 'utf8',
+    });
+    return JSON.parse(stdout);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -171,34 +222,68 @@ test('EXEMPT labels stay aligned across config and workflows', () => {
   for (const match of mdExemptMatches) {
     assert.deepEqual(JSON.parse(match[1]), config.exempt_labels);
   }
-  assert.match(triageMd, /--search",\s*f"sort:created-desc label:triage \{skip\}"/);
-  assert.match(triageMd, /not any\(name\.startswith\("triage:"\) for name in lbls\)/);
 });
 
-test('queue-issue swaps triage for queue atomically and skips cleared or triage:* issues', () => {
+test('queue-issue swaps triage for queue atomically and skips cleared, triage:*, or failed patches', () => {
   const res = runQueueIssueScript({
-    selectedIds: [10, 11, 12, 13],
+    selectedIds: [10, 11, 12, 13, 14],
     liveIssues: {
       10: { state: 'open', labels: [{ name: 'bug' }, { name: 'triage' }] },
       11: { state: 'open', labels: [{ name: 'bug' }] },
       12: { state: 'open', labels: [{ name: 'triage' }, { name: 'triage:custom' }] },
       13: { state: 'open', labels: [{ name: 'triage' }, { name: 'hold' }] },
+      14: { state: 'open', labels: [{ name: 'triage' }] },
     },
     items: [
       { type: 'queue_issue', issue: '10', queue: 'triage:needs-repro', reason: 'Repro needed.' },
       { type: 'queue_issue', issue: '11', queue: 'triage:decision', reason: 'Cleared meanwhile.' },
       { type: 'queue_issue', issue: '12', queue: 'triage:decision', reason: 'Has custom triage:* label.' },
       { type: 'queue_issue', issue: '13', queue: 'triage:decision', reason: 'Exempt meanwhile.' },
+      { type: 'queue_issue', issue: '14', queue: 'triage:decision', reason: 'Patch fails.' },
     ],
+    failPatchFor: [14],
   });
 
-  assert.deepEqual(res.edits, [
-    ['issue', 'edit', '10', '-R', 'kyverno/kyverno', '--add-label', 'triage:needs-repro', '--remove-label', 'triage'],
-  ]);
+  assert.equal(res.patches.length, 2);
+  assert.deepEqual(res.patches[0].args, ['api', '-X', 'PATCH', 'repos/kyverno/kyverno/issues/10', '--input', '-']);
+  assert.deepEqual(JSON.parse(res.patches[0].stdin), { labels: ['bug', 'triage:needs-repro'] });
   assert.equal(res.comments.length, 1);
-  assert.equal(res.comments[0][2], '10');
+  assert.equal(res.comments[0].args[2], '10');
+  assert.match(res.summary, /^## Queued 1 of 5 issues/m);
   assert.match(res.stdout, /- labelled #10 `triage:needs-repro`/);
   assert.match(res.stdout, /- skipped: #11 already left triage/);
   assert.match(res.stdout, /- skipped: #12 was queued or exempted meanwhile/);
   assert.match(res.stdout, /- skipped: #13 was queued or exempted meanwhile/);
+  assert.match(res.stdout, /- skipped: #14 could not be labelled/);
+});
+
+test('facts paginates past triage:* and exempt issues without starving eligible issues', () => {
+  const mkNode = (number, labels) => ({
+    number,
+    title: `Issue ${number}`,
+    body: '',
+    createdAt: '2026-12-23T00:00:00Z',
+    labels: { nodes: labels.map(name => ({ name })) },
+  });
+  const todo = runFactsSelection({
+    limit: 2,
+    pages: {
+      FIRST: {
+        pageInfo: { hasNextPage: true, endCursor: 'PAGE2' },
+        nodes: [
+          mkNode(1, ['triage', 'triage:custom']),
+          mkNode(2, ['triage', 'hold']),
+          mkNode(3, ['triage', 'bug']),
+        ],
+      },
+      PAGE2: {
+        pageInfo: { hasNextPage: false, endCursor: null },
+        nodes: [
+          mkNode(4, ['triage', 'enhancement']),
+          mkNode(5, ['triage']),
+        ],
+      },
+    },
+  });
+  assert.deepEqual(todo.map(i => i.number), [3, 4]);
 });

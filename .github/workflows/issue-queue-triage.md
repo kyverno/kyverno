@@ -129,8 +129,11 @@ safe-outputs:
                             lines.append(f"- would label #{n} `{queue}`: {reason}")
                             continue
                         try:
+                            new_labels = sorted((names - {"triage"}) | {queue})
                             subprocess.run(
-                                ["gh", "issue", "edit", str(n), "-R", REPO, "--add-label", queue, "--remove-label", "triage"],
+                                ["gh", "api", "-X", "PATCH", f"repos/{REPO}/issues/{n}", "--input", "-"],
+                                input=json.dumps({"labels": new_labels}),
+                                text=True,
                                 check=True,
                                 capture_output=True,
                             )
@@ -183,20 +186,34 @@ jobs:
                   return None
               return json.loads(r.stdout) if r.stdout.strip() else []
 
-          # Chosen by the search itself, so queued issues and issues cleared out of triage cannot crowd out eligible ones.
-          skip = " ".join(f'-label:"{name}"' for name in QUEUES + EXEMPT)
-          raw_todo = gh(
-              "issue", "list", "-R", REPO, "--state", "open", "--limit", str(LIMIT),
-              "--search", f"sort:created-desc label:triage {skip}",
-              "--json", "number,title,body,createdAt,labels", required=True,
-          )
-          todo = [
-              i for i in raw_todo
-              if (lbls := {x["name"] for x in i.get("labels", [])})
-              and "triage" in lbls
-              and not any(name.startswith("triage:") for name in lbls)
-              and not (lbls & set(EXEMPT))
-          ]
+          # Paginate newest `label:triage` issues until LIMIT eligible issues are collected so filtered items cannot starve older ones.
+          ELIGIBLE_QUERY = """query($o:String!,$r:String!,$after:String){repository(owner:$o,name:$r){issues(
+            states:OPEN,labels:["triage"],orderBy:{field:CREATED_AT,direction:DESC},first:50,after:$after){
+            pageInfo{hasNextPage endCursor}
+            nodes{number title body createdAt labels(first:100){nodes{name}}}}}}"""
+
+          todo, after = [], None
+          while len(todo) < LIMIT:
+              args = ["api", "graphql", "-f", f"query={ELIGIBLE_QUERY}", "-f", f"o={OWNER}", "-f", f"r={NAME}"]
+              if after:
+                  args += ["-f", f"after={after}"]
+              g = gh(*args, required=True)
+              conn = (((g or {}).get("data") or {}).get("repository") or {}).get("issues") or {}
+              for i in conn.get("nodes") or []:
+                  lbls = {x["name"] for x in ((i.get("labels") or {}).get("nodes") or [])}
+                  if "triage" in lbls and not any(name.startswith("triage:") for name in lbls) and not (lbls & set(EXEMPT)):
+                      todo.append({
+                          "number": i["number"],
+                          "title": i["title"],
+                          "body": i.get("body") or "",
+                          "createdAt": i["createdAt"],
+                      })
+                      if len(todo) >= LIMIT:
+                          break
+              page_info = conn.get("pageInfo") or {}
+              if not page_info.get("hasNextPage"):
+                  break
+              after = page_info.get("endCursor")
 
           # Commits and tags only, no file contents.
           clone = tempfile.mkdtemp()
