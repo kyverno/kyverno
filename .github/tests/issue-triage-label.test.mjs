@@ -160,10 +160,17 @@ test('skips a closed issue or pull request', async () => {
 
 test('EXEMPT labels stay aligned across config and workflows', () => {
   const config = JSON.parse(fs.readFileSync(path.join(root, '.github/issue-management.json'), 'utf8'));
-  for (const label of config.exempt_labels) {
-    assert.ok(source.includes(`'${label}'`), `missing exempt label ${label} in issue-triage-label.yaml`);
-  }
+  const openedExemptMatches = [...source.matchAll(/EXEMPT = new Set\(\[([\s\S]*?)\]\)/g)];
+  assert.equal(openedExemptMatches.length, 1);
+  const openedExempt = [...openedExemptMatches[0][1].matchAll(/'([^']+)'/g)].map(m => m[1]);
+  assert.deepEqual(openedExempt, config.exempt_labels);
+
   const triageMd = fs.readFileSync(path.join(root, '.github/workflows/issue-queue-triage.md'), 'utf8');
+  const mdExemptMatches = [...triageMd.matchAll(/^\s*EXEMPT = (\[[^\]]+\])/gm)];
+  assert.equal(mdExemptMatches.length, 2, 'expected EXEMPT list in both queue-issue and facts jobs');
+  for (const match of mdExemptMatches) {
+    assert.deepEqual(JSON.parse(match[1]), config.exempt_labels);
+  }
   assert.match(triageMd, /--search",\s*f"sort:created-desc label:triage \{skip\}"/);
   assert.match(triageMd, /not any\(name\.startswith\("triage:"\) for name in lbls\)/);
 });
