@@ -1,10 +1,10 @@
 dependencies:
 - name: grafana
   repository: ""
-  version: 3.9.3-rc.1
+  version: 3.9.3-rc.2
 - name: crds
   repository: ""
-  version: 3.9.3-rc.1
+  version: 3.9.3-rc.2
 - name: kyverno-api
   repository: https://kyverno.github.io/api
   version: 0.0.1-alpha.4
@@ -14,5 +14,5 @@ dependencies:
 - name: reports-server
   repository: https://kyverno.github.io/reports-server/
   version: 0.1.6
-digest: sha256:8d0ffaaccef89f881710a6c1a1c1c0aa48be67e48cf6703a4b0af0359250bf32
-generated: "2026-12-18T12:03:54.658761+08:00"
+digest: sha256:52a9ecbd72bb7ec1a4aedc8104f73154cccf89ccc53e4470c60c8b9790e0983d
+generated: "2026-12-23T14:08:39.132007+08:00"
