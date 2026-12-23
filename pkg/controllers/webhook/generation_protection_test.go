@@ -278,9 +278,9 @@ func TestGenerationLabelProtectionToggle(t *testing.T) {
 		defaultTimeout:     10,
 		servicePort:        443,
 		clusterroleLister:  rbacv1listers.NewClusterRoleLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})),
-		leaseLister:        coordinationv1listers.NewLeaseLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})),
 		celExpressionCache: NewExpressionCache(),
 	}
+	withHealthyWebhooksAndNoPolicies(t, c)
 	cfg := generationProtectionConfiguration{config.NewDefaultConfiguration(false)}
 
 	defaultVWC, err := c.buildDefaultResourceValidatingWebhookConfiguration(context.Background(), cfg, []byte("ca"))
@@ -353,10 +353,10 @@ func TestGenerationLabelProtectionToggle_PrunesOnReconcile_AutoUpdate(t *testing
 		vwcClient:          client.AdmissionregistrationV1().ValidatingWebhookConfigurations(),
 		vwcLister:          admissionregistrationv1listers.NewValidatingWebhookConfigurationLister(webhooks),
 		secretLister:       corev1listers.NewSecretLister(secrets),
-		leaseLister:        coordinationv1listers.NewLeaseLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})),
 		clusterroleLister:  rbacv1listers.NewClusterRoleLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})),
 		celExpressionCache: NewExpressionCache(),
 	}
+	withHealthyWebhooksAndNoPolicies(t, c)
 	require.NoError(t, c.reconcileResourceValidatingWebhookConfiguration(ctx))
 	updated, err := client.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx, observed.Name, metav1.GetOptions{})
 	require.NoError(t, err)
@@ -412,4 +412,23 @@ func TestGenerationLabelProtectionFromContext(t *testing.T) {
 	whFail := c.buildGenerationLabelProtectionWebhook(ctxFail, []byte("ca"))
 	require.NotNil(t, whFail.FailurePolicy)
 	assert.Equal(t, admissionregistrationv1.Fail, *whFail.FailurePolicy)
+}
+
+// withHealthyWebhooksAndNoPolicies confirms webhook health and wires empty CEL policy
+// listers, so building the resource webhook configurations succeeds with no policies.
+func withHealthyWebhooksAndNoPolicies(t *testing.T, c *controller) {
+	t.Helper()
+	leases := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	require.NoError(t, leases.Add(&coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{
+		Name: "kyverno-health", Namespace: config.KyvernoNamespace(),
+		Annotations: map[string]string{AnnotationLastRequestTime: time.Now().Format(time.RFC3339)},
+	}}))
+	factory := informers.NewSharedInformerFactory(versionedfake.NewSimpleClientset(), 0)
+	c.leaseLister = coordinationv1listers.NewLeaseLister(leases)
+	c.vpolLister = factory.Policies().V1beta1().ValidatingPolicies().Lister()
+	c.nvpolLister = factory.Policies().V1beta1().NamespacedValidatingPolicies().Lister()
+	c.gpolLister = factory.Policies().V1beta1().GeneratingPolicies().Lister()
+	c.ngpolLister = factory.Policies().V1beta1().NamespacedGeneratingPolicies().Lister()
+	c.ivpolLister = factory.Policies().V1beta1().ImageValidatingPolicies().Lister()
+	c.nivpolLister = factory.Policies().V1beta1().NamespacedImageValidatingPolicies().Lister()
 }
