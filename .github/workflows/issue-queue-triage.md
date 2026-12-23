@@ -1,8 +1,8 @@
 ---
 description: |
   Sorts the newest open issues carrying the triage label that sit in no review queue into one queue each, swapping
-  triage for a queue label and adding one short comment saying why. It never closes or edits issues. A person still
-  reviews every queue.
+  triage for a queue label and adding one short comment saying why. It never closes issues or edits their text. A
+  person still reviews every queue.
 
 on:
   schedule: daily
@@ -114,7 +114,7 @@ safe-outputs:
                         skip(f"#{n} is closed")
                     elif "triage" not in names:
                         skip(f"#{n} already left triage")
-                    elif names & set(QUEUES + EXEMPT):
+                    elif any(name.startswith("triage:") for name in names) or (names & set(QUEUES + EXEMPT)):
                         skip(f"#{n} was queued or exempted meanwhile")
                     else:
                         reason = re.sub(r"\s+", " ", str(item.get("reason", ""))).strip()[:400]
@@ -185,8 +185,18 @@ jobs:
 
           # Chosen by the search itself, so queued issues and issues cleared out of triage cannot crowd out eligible ones.
           skip = " ".join(f'-label:"{name}"' for name in QUEUES + EXEMPT)
-          todo = gh("issue", "list", "-R", REPO, "--state", "open", "--limit", str(LIMIT),
-                    "--search", f"sort:created-desc label:triage {skip}", "--json", "number,title,body,createdAt", required=True)
+          raw_todo = gh(
+              "issue", "list", "-R", REPO, "--state", "open", "--limit", str(LIMIT),
+              "--search", f"sort:created-desc label:triage {skip}",
+              "--json", "number,title,body,createdAt,labels", required=True,
+          )
+          todo = [
+              i for i in raw_todo
+              if (lbls := {x["name"] for x in i.get("labels", [])})
+              and "triage" in lbls
+              and not any(name.startswith("triage:") for name in lbls)
+              and not (lbls & set(EXEMPT))
+          ]
 
           # Commits and tags only, no file contents.
           clone = tempfile.mkdtemp()
