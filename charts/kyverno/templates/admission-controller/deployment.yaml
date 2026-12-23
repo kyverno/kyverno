@@ -213,6 +213,7 @@ spec:
               "dumpPatches"
               "globalContext"
               "logging"
+              "namespacedPolicies"
               "omitEvents"
               "policyExceptions"
               "protectManagedResources"

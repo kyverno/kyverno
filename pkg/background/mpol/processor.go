@@ -28,6 +28,7 @@ import (
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	event "github.com/kyverno/kyverno/pkg/event"
 	"github.com/kyverno/kyverno/pkg/policy"
+	"github.com/kyverno/kyverno/pkg/toggle"
 	reportutils "github.com/kyverno/kyverno/pkg/utils/report"
 	utilsslices "github.com/kyverno/kyverno/pkg/utils/slices"
 	webhookutils "github.com/kyverno/kyverno/pkg/webhooks/utils"
@@ -126,6 +127,10 @@ func (p *processor) Process(ur *kyvernov2.UpdateRequest) error {
 		logger.V(2).Info("skipping update request for a mutating policy owned by another controller", "ur", ur.GetName(), "policy", ur.Spec.GetPolicyKey())
 		return updateURStatus(p.statusControl, *ur, nil, nil)
 	}
+	// Legacy bare-name keys only resolve to a namespaced policy here; retire them like namespaced keys.
+	if mpol.GetNamespace() != "" && !toggle.EnableNamespacedPolicies.Enabled() {
+		return updateURStatus(p.statusControl, *ur, nil, nil)
+	}
 	// The request for a new policy can arrive before the engine has compiled that policy; return an
 	// error so it is retried with backoff, since evaluating now would match nothing and complete it
 	// silently. The lookup also matches bare names, so check the compiled policy is this one.
@@ -136,7 +141,7 @@ func (p *processor) Process(ur *kyvernov2.UpdateRequest) error {
 
 	liveTrigger, liveAR, err := p.resolveTrigger(ctx, ur)
 	if err != nil {
-		return updateURStatus(p.statusControl, *ur, err, nil)
+		return p.failTriggerResolution(ur, err)
 	}
 
 	targetConstraints := mpol.GetMatchConstraints()
@@ -544,6 +549,65 @@ func collectGVK(client dclient.Interface, mapper meta.RESTMapper, m admissionreg
 	return result, multierr.Combine(errs...)
 }
 
+// triggerNotVerifiedRetryLimit gives slow admission chains ~39s (under
+// defaultRetryBackoff capped at 10s) for a trigger to persist before the UR is dropped.
+const triggerNotVerifiedRetryLimit = 8
+
+// triggerNotVerifiedError marks errors where the live trigger resource cannot yet be
+// confirmed as persisted (e.g., slow admission after mutating-webhook UR creation,
+// unadvanced resourceVersion on UPDATE, or unconfirmed DELETE).
+type triggerNotVerifiedError struct {
+	err error
+}
+
+func (e *triggerNotVerifiedError) Error() string {
+	return e.err.Error()
+}
+
+func (e *triggerNotVerifiedError) Unwrap() error {
+	return e.err
+}
+
+func (p *processor) failTriggerResolution(ur *kyvernov2.UpdateRequest, err error) error {
+	var notVerified *triggerNotVerifiedError
+	if errors.As(err, &notVerified) {
+		if rlsc, ok := p.statusControl.(common.RetryLimitStatusControlInterface); ok {
+			deleted, _, statusErr := rlsc.FailedWithRetryLimit(ur.GetName(), err.Error(), nil, triggerNotVerifiedRetryLimit)
+			if deleted && p.eventGen != nil {
+				p.eventGen.Add(event.NewFailedEvent(err, ur.Spec.GetPolicyKey(), "", event.MutateExistingController, triggerSpecFromUR(ur)))
+			}
+			return statusErr
+		}
+	}
+	return updateURStatus(p.statusControl, *ur, err, nil)
+}
+
+func triggerSpecFromUR(ur *kyvernov2.UpdateRequest) kyverno.ResourceSpec {
+	if spec := ur.Spec.GetResource(); spec.Kind != "" && spec.Name != "" {
+		return spec
+	}
+	if ar := ur.Spec.Context.AdmissionRequestInfo.AdmissionRequest; ar != nil && ar.Kind.Kind != "" && ar.Name != "" {
+		apiVersion := ar.Kind.Version
+		if ar.Kind.Group != "" {
+			apiVersion = ar.Kind.Group + "/" + ar.Kind.Version
+		}
+		return kyverno.ResourceSpec{
+			APIVersion: apiVersion,
+			Kind:       ar.Kind.Kind,
+			Namespace:  ar.Namespace,
+			Name:       ar.Name,
+			UID:        ar.UID,
+		}
+	}
+	return kyverno.ResourceSpec{
+		APIVersion: kyvernov2.SchemeGroupVersion.String(),
+		Kind:       "UpdateRequest",
+		Namespace:  ur.GetNamespace(),
+		Name:       ur.GetName(),
+		UID:        ur.GetUID(),
+	}
+}
+
 func updateURStatus(statusControl common.StatusControlInterface, ur kyvernov2.UpdateRequest, err error, genResources []kyverno.ResourceSpec) error {
 	if err != nil {
 		if _, err := statusControl.Failed(ur.GetName(), err.Error(), genResources); err != nil {
@@ -595,9 +659,14 @@ func (p *processor) GetPolicy(ur *kyvernov2.UpdateRequest) (v1beta1.MutatingPoli
 
 // resolveTrigger verifies that an admission-triggered UpdateRequest corresponds to a
 // persisted cluster state change (live object matching UID and advanced resourceVersion
-// for UPDATE, live existence for named CREATE, or confirmed deletion for DELETE) and
-// returns an AdmissionRequest whose Object reflects the live object rather than the
+// for UPDATE, live existence by name for named CREATE, or confirmed deletion for DELETE)
+// and returns an AdmissionRequest whose Object reflects the live object rather than the
 // potentially rejected admission payload.
+//
+// Known gap: because CELMutate UpdateRequests are created in the mutating admission phase
+// (rather than the validating phase), a named CREATE has no UID yet and is matched by
+// name only, and a generateName CREATE has neither name nor UID and still falls back to
+// the admission payload. Moving UR creation to the validating phase is tracked separately.
 func (p *processor) resolveTrigger(ctx context.Context, ur *kyvernov2.UpdateRequest) (*unstructured.Unstructured, *admissionv1.AdmissionRequest, error) {
 	baseAR := ur.Spec.Context.AdmissionRequestInfo.AdmissionRequest
 	if baseAR == nil {
@@ -632,12 +701,12 @@ func (p *processor) resolveTrigger(ctx context.Context, ur *kyvernov2.UpdateRequ
 		}
 		live, err := p.client.GetResource(ctx, urResource.GetAPIVersion(), urResource.GetKind(), namespace, urResource.GetName())
 		if err != nil && !apierrors.IsNotFound(err) {
-			return nil, nil, fmt.Errorf("failed to verify deletion of trigger resource %s/%s %s/%s with uid %s: %w",
-				urResource.GetAPIVersion(), urResource.GetKind(), urResource.GetNamespace(), urResource.GetName(), urResource.GetUID(), err)
+			return nil, nil, &triggerNotVerifiedError{err: fmt.Errorf("failed to verify deletion of trigger resource %s/%s %s/%s with uid %s: %w",
+				urResource.GetAPIVersion(), urResource.GetKind(), urResource.GetNamespace(), urResource.GetName(), urResource.GetUID(), err)}
 		}
 		if live != nil && live.GetUID() == urResource.GetUID() && live.GetDeletionTimestamp() == nil {
-			return nil, nil, fmt.Errorf("trigger resource %s/%s %s/%s with uid %s still exists in the cluster, the delete request may have been rejected by the API server",
-				urResource.GetAPIVersion(), urResource.GetKind(), urResource.GetNamespace(), urResource.GetName(), urResource.GetUID())
+			return nil, nil, &triggerNotVerifiedError{err: fmt.Errorf("trigger resource %s/%s %s/%s with uid %s still exists in the cluster, the delete request may have been rejected by the API server",
+				urResource.GetAPIVersion(), urResource.GetKind(), urResource.GetNamespace(), urResource.GetName(), urResource.GetUID())}
 		}
 		liveAR := *baseAR
 		if liveAR.Operation == "" {
@@ -682,7 +751,7 @@ func (p *processor) resolveTrigger(ctx context.Context, ur *kyvernov2.UpdateRequ
 	}
 	liveTrigger, err := common.GetResource(p.client, triggerSpec, ur.Spec, logger)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, &triggerNotVerifiedError{err: err}
 	}
 	if err := verifyUpdatePersisted(op, baseAR.OldObject.Raw, liveTrigger); err != nil {
 		return nil, nil, err
@@ -705,11 +774,11 @@ func (p *processor) getSubresourceTrigger(ctx context.Context, baseAR *admission
 	}
 	live, err := p.client.GetResource(ctx, gvk.GroupVersion().String(), gvk.Kind, baseAR.Namespace, baseAR.Name, baseAR.SubResource)
 	if err != nil {
-		return nil, err
+		return nil, &triggerNotVerifiedError{err: err}
 	}
 	if urUID := urResource.GetUID(); urUID != "" && live.GetUID() != urUID {
-		return nil, fmt.Errorf("trigger subresource %s/%s %s/%s/%s with uid %s not found in the cluster",
-			gvk.GroupVersion().String(), gvk.Kind, baseAR.Namespace, baseAR.Name, baseAR.SubResource, urUID)
+		return nil, &triggerNotVerifiedError{err: fmt.Errorf("trigger subresource %s/%s %s/%s/%s with uid %s not found in the cluster",
+			gvk.GroupVersion().String(), gvk.Kind, baseAR.Namespace, baseAR.Name, baseAR.SubResource, urUID)}
 	}
 	return live, nil
 }
@@ -726,8 +795,8 @@ func verifyUpdatePersisted(op admissionv1.Operation, oldRaw []byte, liveTrigger 
 		return err
 	}
 	if oldRV := oldResource.GetResourceVersion(); oldRV != "" && liveTrigger.GetResourceVersion() == oldRV {
-		return fmt.Errorf("live trigger resource %s/%s %s/%s still has pre-update resourceVersion %s, the update request may have been rejected or not yet persisted",
-			liveTrigger.GetAPIVersion(), liveTrigger.GetKind(), liveTrigger.GetNamespace(), liveTrigger.GetName(), oldRV)
+		return &triggerNotVerifiedError{err: fmt.Errorf("live trigger resource %s/%s %s/%s still has pre-update resourceVersion %s, the update request may have been rejected or not yet persisted",
+			liveTrigger.GetAPIVersion(), liveTrigger.GetKind(), liveTrigger.GetNamespace(), liveTrigger.GetName(), oldRV)}
 	}
 	return nil
 }

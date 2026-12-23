@@ -34,7 +34,7 @@ const issue = (n, labels = ['kdp-required'], extra = {}) => ({ number: n, state:
  * @param contents path -> README text at the head commit (missing: 404)
  * @param issues   number -> issue (missing: 404)
  */
-async function run({ files = [], contents = {}, issues = {} }) {
+async function run({ files = [], contents = {}, issues = {}, base = {}, labels = [], events = [], now = null }) {
   const core = fakeCore();
   const reads = [];
   const github = {
@@ -48,6 +48,11 @@ async function run({ files = [], contents = {}, issues = {} }) {
       },
       repos: {
         getContent: async a => {
+          if (a.ref === 'basesha') {
+            assert.equal(a.owner, 'kyverno');
+            if (!(a.path in base)) throw Object.assign(new Error('Not Found'), { status: 404 });
+            return { data: { content: Buffer.from(base[a.path]).toString('base64'), encoding: 'base64' } };
+          }
           assert.equal(a.ref, 'headsha');
           assert.equal(a.owner, 'fork');
           reads.push(a.path);
@@ -56,6 +61,10 @@ async function run({ files = [], contents = {}, issues = {} }) {
         },
       },
       issues: {
+        listEvents: async a => {
+          assert.equal(a.issue_number, 7);
+          return { data: events };
+        },
         get: async a => {
           if (!issues[a.issue_number]) throw Object.assign(new Error('Not Found'), { status: 404 });
           return { data: issues[a.issue_number] };
@@ -65,9 +74,15 @@ async function run({ files = [], contents = {}, issues = {} }) {
   };
   const context = {
     repo: { owner: 'kyverno', repo: 'kyverno' },
-    payload: { pull_request: { number: 7, head: { sha: 'headsha', repo: { name: 'kyverno', owner: { login: 'fork' } } } } },
+    payload: { pull_request: { number: 7, labels: labels.map(name => ({ name })), base: { sha: 'basesha' }, head: { sha: 'headsha', repo: { name: 'kyverno', owner: { login: 'fork' } } } } },
   };
-  await runScript(source, { github, context, core, Buffer });
+  const realNow = Date.now;
+  if (now !== null) Date.now = () => now;
+  try {
+    await runScript(source, { github, context, core, Buffer });
+  } finally {
+    Date.now = realNow;
+  }
   return { core, reads };
 }
 
@@ -156,7 +171,7 @@ test('inline author list and quoted values are accepted', async () => {
   const p = path('123-my-idea');
   const { core } = await run({
     files: [added(p)],
-    contents: { [p]: readme(123, { authors: '["@alice", "@bob"]', status: '"accepted"', superseded_by: 'null' }) },
+    contents: { [p]: readme(123, { authors: '["@alice", "@bob"]', status: '"proposed"', superseded_by: 'null' }) },
     issues: { 123: issue(123) },
   });
   assert.equal(core.failure, null);
@@ -184,6 +199,7 @@ test('changing an existing KDP does not need the label', async () => {
   const { core } = await run({
     files: [modified(p), added(path('123-my-idea', 'appendix.md'))],
     contents: { [p]: readme(123, { status: 'implemented' }) },
+    base: { [p]: readme(123, { status: 'implementing' }) },
     issues: { 123: issue(123, []) },
   });
   assert.equal(core.failure, null);
@@ -255,4 +271,58 @@ test('API errors other than not found are thrown', async () => {
     payload: { pull_request: { number: 7, head: { sha: 's', repo: { name: 'kyverno', owner: { login: 'kyverno' } } } } },
   };
   await assert.rejects(runScript(source, { github, context, core, Buffer }), /Bad Gateway/);
+});
+
+const NOW = Date.parse('2026-12-20T00:00:00Z');
+const daysAgo = d => new Date(NOW - d * 24 * 60 * 60 * 1000).toISOString();
+const fcp = d => ({ event: 'labeled', label: { name: 'final-comment-period' }, created_at: daysAgo(d) });
+
+test('accepting a KDP without the final-comment-period label fails', async () => {
+  const p = path('123-idea');
+  const { core } = await run({ files: [modified(p)], contents: { [p]: readme(123, { status: 'accepted' }) }, base: { [p]: readme(123, { status: 'proposed' }) }, now: NOW });
+  assert.match(core.failure, /doesn't have the final-comment-period label/);
+});
+
+test('accepting a KDP before the final comment period ends fails', async () => {
+  const p = path('123-idea');
+  const { core } = await run({ files: [modified(p)], contents: { [p]: readme(123, { status: 'accepted' }) }, base: { [p]: readme(123, { status: 'proposed' }) },
+    labels: ['final-comment-period'], events: [fcp(3)], now: NOW });
+  assert.match(core.failure, /final comment period ends at 2026-12-24 00:00 UTC/);
+});
+
+test('accepting a KDP after seven days of final comment period passes', async () => {
+  const p = path('123-idea');
+  const { core } = await run({ files: [modified(p)], contents: { [p]: readme(123, { status: 'accepted' }) }, base: { [p]: readme(123, { status: 'proposed' }) },
+    labels: ['final-comment-period'], events: [fcp(10), fcp(8)], now: NOW });
+  assert.equal(core.failure, null);
+});
+
+test('the latest final-comment-period label restarts the period', async () => {
+  const p = path('123-idea');
+  const { core } = await run({ files: [modified(p)], contents: { [p]: readme(123, { status: 'accepted' }) }, base: { [p]: readme(123, { status: 'proposed' }) },
+    labels: ['final-comment-period'], events: [fcp(10), fcp(1)], now: NOW });
+  assert.match(core.failure, /final comment period ends/);
+});
+
+test('a new KDP added as accepted needs the final comment period', async () => {
+  const p = path('123-idea');
+  const { core } = await run({ files: [added(p)], contents: { [p]: readme(123, { status: 'accepted' }) }, issues: { 123: issue(123) }, now: NOW });
+  assert.match(core.failure, /final-comment-period/);
+});
+
+test('skipping straight to implemented also needs the final comment period', async () => {
+  const p = path('123-idea');
+  const { core } = await run({ files: [modified(p)], contents: { [p]: readme(123, { status: 'implemented' }) }, base: { [p]: readme(123, { status: 'draft' }) }, now: NOW });
+  assert.match(core.failure, /status changes to implemented/);
+});
+
+test('moving an accepted KDP to implementing needs no new final comment period', async () => {
+  const p = path('123-idea');
+  const { core } = await run({ files: [modified(p)], contents: { [p]: readme(123, { status: 'implementing' }) }, base: { [p]: readme(123, { status: 'accepted' }) }, now: NOW });
+  assert.equal(core.failure, null);
+});
+
+test('AGENTS.md directly under docs/dev/kdp is allowed', async () => {
+  const { core } = await run({ files: [added(`${ROOT}/AGENTS.md`)] });
+  assert.equal(core.failure, null);
 });

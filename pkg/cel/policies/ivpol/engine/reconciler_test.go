@@ -285,6 +285,8 @@ func namespacedAutogennablePolicy(name, namespace string) *policiesv1beta1.Names
 // pkg/cel/engine/exception_test.go for that) — it fails if Reconcile ever stops passing
 // policy.GetNamespace() through to the exception lookup.
 func TestReconcile_NamespacedPolicyOnlyAcceptsOwnNamespaceExceptions(t *testing.T) {
+	// exercises namespaced policies, which are disabled by default
+	setNamespacedPolicies(t, true)
 	ctx := context.Background()
 	policy := namespacedAutogennablePolicy("guard", "tenant-a")
 	ownException := &policiesv1beta1.PolicyException{

@@ -18,17 +18,26 @@ background processing here; it doesn't exist by design.
 
 ## Trigger mechanism: an informer-driven controller, not something invoked directly
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:43e480d1459bdfad5bfb9868bf0c764c313ecacbc68f174028134d73df788fb0 -->
+
 `update_request_controller.go` watches `UpdateRequest`s via an informer. Before the `Status.State == Pending`
 gate, it checks `ur.Spec.GetRequestType()` for the legacy `Mutate`/`Generate` types: if found, it calls
 `dropLegacyUpdateRequest` (`legacy.go`), which deletes the UR unconditionally — regardless of its status state —
 and logs at `V(2)`, instead of processing it. This runs on every sync, not just once on upgrade, so any legacy UR
 that reappears (e.g. recreated by an operator who hasn't noticed the binary no longer has a producer for it) is
-deleted again. Only once that check falls through does the controller process `Status.State == Pending` URs,
-dispatching on `ur.Spec.GetRequestType()` into one of the two CEL sub-controllers: `gpol` (CEL GeneratingPolicy),
-`mpol` (CEL MutatingPolicy); an unrecognized type sets the UR `Failed` with a descriptive message instead of
-silently dropping it. After processing, it **re-fetches the UR live** (not from the informer cache) before
+deleted again. Once that check falls through, the controller processes `Status.State == Pending` URs.
+When `--enableNamespacedPolicies` is false, `processUR` marks CEL Generate and Mutate requests with
+`namespace/name` policy keys complete without dispatching them. Other requests dispatch by
+`ur.Spec.GetRequestType()` to `gpol` (CEL GeneratingPolicy) or `mpol` (CEL MutatingPolicy). The mutating
+processor also completes old bare-name requests without evaluating the policy if the name resolves to a
+disabled namespaced policy. An unrecognized type sets the UR `Failed` with a descriptive message.
+After processing, the controller **re-fetches the UR live** (not from the informer cache) before
 updating status — `Completed` deletes the UR, `Failed` resets it to `Pending` for retry. This live re-fetch
 specifically avoids a race where a completed UR would never get deleted.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 An empty live state is the create-without-Pending case (#18194): create and the first `Pending` status write
 are separate calls, and a failed status write used to leave the request unprocessed forever while it still

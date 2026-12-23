@@ -8,8 +8,8 @@ Every KDP starts as a GitHub issue. Maintainers decide from the issue whether
 the idea needs a KDP. You write a KDP only after the issue has the
 `kdp-required` label.
 
-The [kyverno/KDP](https://github.com/kyverno/KDP) repository holds proposals
-written before this process. Those proposals are historical
+The archived [kyverno/KDP](https://github.com/kyverno/KDP) repository holds
+proposals written before this process. Those proposals are historical
 records; don't open new proposals or revisions there.
 
 ## When to write a KDP
@@ -52,9 +52,9 @@ flowchart LR
     A[KDP issue] -->|maintainers add kdp-required| B[KDP pull request]
     A -->|closed as not planned| R[Declined]
     B --> C[Review]
-    C -->|2 approvals| D[Final comment period]
-    D -->|majority of binding votes| E[Merged: accepted]
-    D -->|new arguments| C
+    C -->|core maintainer adds label| D[7-day final comment period]
+    D -->|no open objection + 1 core maintainer approval| E[Merged: accepted]
+    D -->|objection| C
 ```
 
 ### 1. Open a KDP issue
@@ -106,15 +106,25 @@ maintainer adds the label after you open the pull request, re-run the check.
 
 ### 5. Review and accept
 
-1. Incorporate feedback and obtain approvals from at least two maintainers.
-2. A maintainer adds the `final-comment-period` label to start a seven-day
-   final comment period (FCP). Maintainers can end the FCP early only with
-   unanimous agreement.
-3. Maintainers record binding votes on the pull request. A majority of binding
-   votes in favor accepts the KDP. A missing vote from a maintainer with a
-   binding vote counts as a vote in favor. Non-binding votes are welcome. If
-   someone raises substantial new arguments, the KDP returns to review.
-4. Before merging, the author sets `status: accepted`. A rejected KDP can also
+1. Incorporate feedback from the community and from automated reviews.
+   AI reviewers, such as CodeRabbit and Copilot, comment on every KDP, but
+   their reviews are advisory and never count as an approval.
+2. When the KDP is ready, a member of
+   [`@kyverno/kyverno-core-maintainers`](https://github.com/orgs/kyverno/teams/kyverno-core-maintainers)
+   adds the `final-comment-period` label. This starts a seven-day final comment
+   period (FCP) for objections.
+3. During the FCP, any core maintainer can object by requesting changes on the
+   pull request. An objection returns the KDP to review until it's resolved.
+   Adding the label again restarts the FCP.
+4. After the FCP, the author sets `status: accepted`. The **KDP check** fails
+   a change to `accepted`, `implementing`, or `implemented` until the pull
+   request has had the `final-comment-period` label for seven days.
+5. One approval from a core maintainer merges the KDP. The required
+   **KDP approval** status stays pending until someone listed in
+   [`.github/KDP_APPROVERS`](../../../.github/KDP_APPROVERS) approves the
+   latest commit, and [CODEOWNERS](../../../CODEOWNERS) assigns the review.
+   The status updates shortly after each review, and a new push needs a new
+   approval. A rejected KDP can also
    merge with `status: rejected`, so the reasoning stays on record.
 
 Acceptance guides implementation, but it doesn't guarantee a release or a
@@ -175,8 +185,20 @@ prs: []
 
 ## Maintaining a KDP
 
-A KDP is a design record, not user documentation. After a feature ships, the
-code, API reference, tests, and user documentation define current behavior.
+A KDP is a point-in-time design record, not a description of the current
+design. It records what was proposed and why, as of its `updated` date. The
+code drifts from it over time, and that's expected.
+
+When you need current behavior, use these sources, most authoritative first:
+
+1. The code and its tests.
+2. The API types in `api/` and the generated CRDs.
+3. Developer docs in `docs/dev/` and active notes in `docs/designs/`.
+4. User docs on [kyverno.io](https://kyverno.io).
+5. KDPs, for the reasoning behind a design.
+
+If a KDP disagrees with the code, the code is right. Don't change code to
+match a KDP; fix the code only when the behavior is a bug on its own terms.
 
 - Update an accepted KDP when an architectural or API decision changes
   materially during implementation.

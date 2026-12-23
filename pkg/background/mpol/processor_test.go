@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -20,13 +21,16 @@ import (
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/kyverno/kyverno/pkg/config"
 	"github.com/kyverno/kyverno/pkg/event"
+	"github.com/kyverno/kyverno/pkg/toggle"
 	reportutils "github.com/kyverno/kyverno/pkg/utils/report"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	admissionregistrationv1alpha1 "k8s.io/api/admissionregistration/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -938,6 +942,7 @@ func backgroundScanSpec() policiesv1beta1.MutatingPolicySpec {
 }
 
 func TestProcess_PolicyNotYetCompiled_RetriesWithoutEvaluating(t *testing.T) {
+	setNamespacedPoliciesEnabled(t, true)
 	nmpol := &policiesv1beta1.NamespacedMutatingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-nmpol-background-scan", Namespace: "test-nmpol-background-scan-ns"},
 		Spec:       backgroundScanSpec(),
@@ -1075,6 +1080,7 @@ func namespacedTargetPolicy(name, namespace string, groups, resources []string) 
 //
 // Set iteration order decides which kind is visited first, so this runs several times.
 func TestProcess_ResourceRulesConfinesNamespacedPolicyToItsOwnNamespace(t *testing.T) {
+	setNamespacedPoliciesEnabled(t, true)
 	crdGV := schema.GroupVersion{Group: "foo.example.com", Version: "v1"}
 	rbacGV := schema.GroupVersion{Group: "rbac.authorization.k8s.io", Version: "v1"}
 	scheme := runtime.NewScheme()
@@ -1153,6 +1159,7 @@ func TestProcess_ResourceRulesConfinesNamespacedPolicyToItsOwnNamespace(t *testi
 // having done nothing, leaving the operator no signal. The expression arm already records a
 // failure for the same condition.
 func TestProcess_ResourceRulesRecordsFailureForDroppedClusterScopedKind(t *testing.T) {
+	setNamespacedPoliciesEnabled(t, true)
 	scheme := runtime.NewScheme()
 	scheme.AddKnownTypeWithName(schema.GroupVersionKind{Version: "v1", Kind: "Namespace"}, &unstructured.Unstructured{})
 	scheme.AddKnownTypeWithName(schema.GroupVersionKind{Version: "v1", Kind: "NamespaceList"}, &unstructured.UnstructuredList{})
@@ -1471,6 +1478,7 @@ func TestCollectGVK_RejectsClusterScopedKindForNamespacedPolicy(t *testing.T) {
 // key doesn't match its own reported metadata) that doesn't keep the two in lockstep. The guard
 // must not trust the resolved object's self-reported fields without checking them.
 func TestProcess_RejectsExpressionTargetInAnotherNamespace(t *testing.T) {
+	setNamespacedPoliciesEnabled(t, true)
 	oldLibCtx := libs.LibraryContext
 	libCtx := libs.NewFakeContextProvider()
 	libs.LibraryContext = libCtx
@@ -1563,6 +1571,7 @@ func TestProcess_RejectsExpressionTargetInAnotherNamespace(t *testing.T) {
 // resource.Get/List/Post result verbatim to compile at all, so the fetch target is registered
 // under the fake context provider and returned via resource.Get.
 func TestProcess_RejectsExpressionTargetClusterScoped(t *testing.T) {
+	setNamespacedPoliciesEnabled(t, true)
 	oldLibCtx := libs.LibraryContext
 	libCtx := libs.NewFakeContextProvider()
 	libs.LibraryContext = libCtx
@@ -1650,6 +1659,7 @@ func TestProcess_RejectsExpressionTargetClusterScoped(t *testing.T) {
 // independently confirm the mutation didn't redirect itself to a different object before calling
 // UpdateResource.
 func TestProcess_RejectsMutationThatRedirectsTargetIdentity(t *testing.T) {
+	setNamespacedPoliciesEnabled(t, true)
 	scheme := runtime.NewScheme()
 	scheme.AddKnownTypeWithName(schema.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"}, &unstructured.Unstructured{})
 	scheme.AddKnownTypeWithName(schema.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMapList"}, &unstructured.UnstructuredList{})
@@ -2898,4 +2908,279 @@ func (c *subresourceScaleClient) GetResource(_ context.Context, _, _, _, _ strin
 		c.gotSubresource = subresources[0]
 	}
 	return c.live.DeepCopy(), nil
+}
+
+// TestProcess_LegacyBareNameNamespacedPolicyRetiredWhenDisabled verifies that a legacy bare-name
+// UR that resolves to a NamespacedMutatingPolicy completes instead of staying Pending while
+// namespaced policies are disabled.
+func TestProcess_LegacyBareNameNamespacedPolicyRetiredWhenDisabled(t *testing.T) {
+	setNamespacedPoliciesEnabled(t, false)
+
+	nmpol := &policiesv1beta1.NamespacedMutatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "my-nmpol", Namespace: "my-ns"}}
+	sc := &fakeStatusControl{}
+	p := NewProcessor(
+		dclient.NewEmptyFakeClient(),
+		fake.NewSimpleClientset(nmpol),
+		&fakeEngine{},
+		meta.NewDefaultRESTMapper(nil),
+		&libs.FakeContextProvider{},
+		sc,
+		event.NewFake(),
+		nil,
+	)
+	ur := &kyvernov2.UpdateRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "ur-legacy", Namespace: "kyverno"},
+		Spec: kyvernov2.UpdateRequestSpec{
+			Policy:  "my-nmpol",
+			Context: kyvernov2.UpdateRequestSpecContext{AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{AdmissionRequest: &admissionv1.AdmissionRequest{Namespace: "my-ns"}}},
+		},
+	}
+	require.NoError(t, p.Process(ur))
+	assert.True(t, sc.successCalled)
+	assert.False(t, sc.failedCalled)
+}
+
+func setNamespacedPoliciesEnabled(t *testing.T, enabled bool) {
+	t.Helper()
+	require.NoError(t, toggle.EnableNamespacedPolicies.Parse(fmt.Sprint(enabled)))
+	t.Cleanup(func() { _ = toggle.EnableNamespacedPolicies.Parse("") })
+}
+
+type recordingEventGen struct {
+	events []event.Info
+}
+
+func (r *recordingEventGen) Add(infoList ...event.Info) {
+	r.events = append(r.events, infoList...)
+}
+
+func newTriggerRetryFixture(t *testing.T, triggerRV string) (*processor, dclient.Interface, versioned.Interface, *kyvernov2.UpdateRequest, *recordingEventGen) {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	scheme.AddKnownTypeWithName(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}, &unstructured.Unstructured{})
+	scheme.AddKnownTypeWithName(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMapList"}, &unstructured.UnstructuredList{})
+
+	trigger := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "ConfigMap",
+			"metadata": map[string]any{
+				"name":            "trigger-cm",
+				"namespace":       "default",
+				"uid":             "trigger-uid-1",
+				"resourceVersion": triggerRV,
+			},
+		},
+	}
+	target := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "ConfigMap",
+			"metadata": map[string]any{
+				"name":            "target-cm",
+				"namespace":       "default",
+				"uid":             "target-uid-1",
+				"resourceVersion": "1",
+			},
+		},
+	}
+
+	gvrToListKind := map[schema.GroupVersionResource]string{
+		{Version: "v1", Resource: "configmaps"}: "ConfigMapList",
+	}
+	fakeClient, err := dclient.NewFakeClient(scheme, gvrToListKind, trigger, target)
+	require.NoError(t, err)
+	fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "pods"}}))
+
+	mpol := &policiesv1beta1.MutatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-mpol"},
+		Spec: policiesv1beta1.MutatingPolicySpec{
+			TargetMatchConstraints: &policiesv1beta1.TargetMatchConstraints{
+				MatchResources: admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{
+						{
+							RuleWithOperations: admissionregistrationv1alpha1.RuleWithOperations{
+								Rule: admissionregistrationv1alpha1.Rule{
+									APIGroups:   []string{""},
+									APIVersions: []string{"v1"},
+									Resources:   []string{"configmaps"},
+								},
+							},
+							ResourceNames: []string{"target-cm"},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	oldRaw, err := json.Marshal(map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata": map[string]any{
+			"name":            "trigger-cm",
+			"namespace":       "default",
+			"uid":             "trigger-uid-1",
+			"resourceVersion": "1",
+		},
+	})
+	require.NoError(t, err)
+	newRaw, err := json.Marshal(map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata": map[string]any{
+			"name":            "trigger-cm",
+			"namespace":       "default",
+			"uid":             "trigger-uid-1",
+			"resourceVersion": "1",
+			"labels":          map[string]any{"updated": "true"},
+		},
+	})
+	require.NoError(t, err)
+
+	ur := &kyvernov2.UpdateRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "ur-late-trigger", Namespace: config.KyvernoNamespace()},
+		Spec: kyvernov2.UpdateRequestSpec{
+			Type:   kyvernov2.CELMutate,
+			Policy: "test-mpol",
+			Resource: kyverno.ResourceSpec{
+				APIVersion: "v1",
+				Kind:       "ConfigMap",
+				Namespace:  "default",
+				Name:       "trigger-cm",
+				UID:        "trigger-uid-1",
+			},
+			Context: kyvernov2.UpdateRequestSpecContext{
+				AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+					Operation: admissionv1.Update,
+					AdmissionRequest: &admissionv1.AdmissionRequest{
+						Operation: admissionv1.Update,
+						Kind:      metav1.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"},
+						Namespace: "default",
+						Name:      "trigger-cm",
+						UID:       "req-uid-1",
+						Object:    runtime.RawExtension{Raw: newRaw},
+						OldObject: runtime.RawExtension{Raw: oldRaw},
+					},
+				},
+			},
+		},
+		Status: kyvernov2.UpdateRequestStatus{State: kyvernov2.Pending},
+	}
+
+	kClient := fake.NewSimpleClientset(mpol, ur)
+	restMapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Version: "v1"}})
+	restMapper.Add(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}, meta.RESTScopeNamespace)
+
+	eng := &capturingRequestEngine{
+		evaluateFn: func(attr admission.Attributes, _ admissionv1.AdmissionRequest) (mpolengine.EngineResponse, error) {
+			obj := attr.GetObject().(*unstructured.Unstructured)
+			patched := obj.DeepCopy()
+			labels := patched.GetLabels()
+			if labels == nil {
+				labels = map[string]string{}
+			}
+			labels["mutated"] = "true"
+			patched.SetLabels(labels)
+			return mpolengine.EngineResponse{
+				Resource:        obj,
+				PatchedResource: patched,
+			}, nil
+		},
+	}
+
+	events := &recordingEventGen{}
+	sc := common.NewStatusControl(kClient, nil)
+	p := NewProcessor(fakeClient, kClient, eng, restMapper, &libs.FakeContextProvider{}, sc, events, config.NewDefaultConfiguration(false))
+	return p, fakeClient, kClient, ur, events
+}
+
+// TestProcess_LatePersistedTriggerSucceedsPastDefaultRetryLimit verifies that when a
+// trigger resource persists after more failures than DefaultURRetryLimit (simulating a
+// slow admission chain >4.5s), the UR is retried instead of dropped and mutates the target.
+func TestProcess_LatePersistedTriggerSucceedsPastDefaultRetryLimit(t *testing.T) {
+	p, fakeClient, kClient, ur, events := newTriggerRetryFixture(t, "1")
+	ctx := context.Background()
+
+	// Fail 5 times (exceeding DefaultURRetryLimit=3) while trigger RV is still "1".
+	for i := 0; i < 5; i++ {
+		latest, err := kClient.KyvernoV2().UpdateRequests(config.KyvernoNamespace()).Get(ctx, ur.GetName(), metav1.GetOptions{})
+		require.NoError(t, err)
+		require.NoError(t, p.Process(latest))
+	}
+
+	after5, err := kClient.KyvernoV2().UpdateRequests(config.KyvernoNamespace()).Get(ctx, ur.GetName(), metav1.GetOptions{})
+	require.NoError(t, err, "UR should not be deleted after 5 unverified-trigger retries")
+	assert.Equal(t, 5, after5.Status.RetryCount)
+	assert.Empty(t, events.events, "no drop warning event should be emitted while retrying")
+
+	// Simulate the trigger update finally persisting with an advanced resourceVersion.
+	trigger, err := fakeClient.GetResource(ctx, "v1", "ConfigMap", "default", "trigger-cm")
+	require.NoError(t, err)
+	trigger.SetResourceVersion("2")
+	_, err = fakeClient.UpdateResource(ctx, "v1", "ConfigMap", "default", trigger.Object, false)
+	require.NoError(t, err)
+
+	require.NoError(t, p.Process(after5))
+
+	completed, err := kClient.KyvernoV2().UpdateRequests(config.KyvernoNamespace()).Get(ctx, ur.GetName(), metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, kyvernov2.Completed, completed.Status.State)
+
+	target, err := fakeClient.GetResource(ctx, "v1", "ConfigMap", "default", "target-cm")
+	require.NoError(t, err)
+	assert.Equal(t, "true", target.GetLabels()["mutated"])
+}
+
+// TestProcess_UnverifiedTriggerDroppedAfterExtendedRetryLimitEmitsWarningEvent verifies
+// that once triggerNotVerifiedRetryLimit is exceeded, the UR is deleted and a warning
+// event is emitted.
+func TestProcess_UnverifiedTriggerDroppedAfterExtendedRetryLimitEmitsWarningEvent(t *testing.T) {
+	p, _, kClient, ur, events := newTriggerRetryFixture(t, "1")
+	ctx := context.Background()
+
+	// RetryCount increments from 0 to triggerNotVerifiedRetryLimit+1 without deleting.
+	for i := 0; i <= triggerNotVerifiedRetryLimit; i++ {
+		latest, err := kClient.KyvernoV2().UpdateRequests(config.KyvernoNamespace()).Get(ctx, ur.GetName(), metav1.GetOptions{})
+		require.NoError(t, err)
+		require.NoError(t, p.Process(latest))
+	}
+	assert.Empty(t, events.events)
+
+	// Next attempt sees RetryCount > triggerNotVerifiedRetryLimit, deletes the UR, and emits a warning event.
+	latest, err := kClient.KyvernoV2().UpdateRequests(config.KyvernoNamespace()).Get(ctx, ur.GetName(), metav1.GetOptions{})
+	require.NoError(t, err)
+	require.NoError(t, p.Process(latest))
+
+	_, err = kClient.KyvernoV2().UpdateRequests(config.KyvernoNamespace()).Get(ctx, ur.GetName(), metav1.GetOptions{})
+	assert.True(t, apierrors.IsNotFound(err), "UR should be deleted once extended retry limit is exceeded")
+
+	require.Len(t, events.events, 1)
+	assert.Equal(t, event.MutateExistingController, events.events[0].Source)
+	assert.Equal(t, event.PolicyError, events.events[0].Reason)
+	assert.Equal(t, event.None, events.events[0].Action)
+	assert.Equal(t, "trigger-cm", events.events[0].Regarding.Name)
+	assert.Contains(t, events.events[0].Message, "test-mpol")
+}
+
+// TestProcess_NonTriggerErrorUsesDefaultRetryLimit verifies that permanent/non-trigger
+// errors still use DefaultURRetryLimit rather than the extended trigger retry limit.
+func TestProcess_NonTriggerErrorUsesDefaultRetryLimit(t *testing.T) {
+	p, _, kClient, ur, events := newTriggerRetryFixture(t, "1")
+	ctx := context.Background()
+
+	// Clear Object.Raw so resolveTrigger returns a permanent malformed-UR error, and
+	// set RetryCount past DefaultURRetryLimit (3) but below triggerNotVerifiedRetryLimit (8).
+	latest, err := kClient.KyvernoV2().UpdateRequests(config.KyvernoNamespace()).Get(ctx, ur.GetName(), metav1.GetOptions{})
+	require.NoError(t, err)
+	latest.Status.RetryCount = common.DefaultURRetryLimit + 1
+	latest, err = kClient.KyvernoV2().UpdateRequests(config.KyvernoNamespace()).UpdateStatus(ctx, latest, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	latest.Spec.Context.AdmissionRequestInfo.AdmissionRequest.Object.Raw = nil
+	require.NoError(t, p.Process(latest))
+
+	_, err = kClient.KyvernoV2().UpdateRequests(config.KyvernoNamespace()).Get(ctx, ur.GetName(), metav1.GetOptions{})
+	assert.True(t, apierrors.IsNotFound(err), "permanent non-trigger error should still delete UR at DefaultURRetryLimit")
+	assert.Empty(t, events.events)
 }

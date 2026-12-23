@@ -91626,6 +91626,7 @@ spec:
             - --maxGlobalContextEntries=0
             - --loggingFormat=text
             - --v=2
+            - --enableNamespacedPolicies=true
             - --omitEvents=PolicyApplied,PolicySkipped
             - --enablePolicyException=false
             - --protectManagedResources=false
@@ -91806,6 +91807,7 @@ spec:
             - --maxGlobalContextEntries=0
             - --loggingFormat=text
             - --v=2
+            - --enableNamespacedPolicies=true
             - --omitEvents=PolicyApplied,PolicySkipped
             - --enablePolicyException=false
             - --allowInsecureRegistry=false
@@ -91941,6 +91943,8 @@ spec:
             - --maxGlobalContextEntries=0
             - --loggingFormat=text
             - --v=2
+            - --enableNamespacedPolicies=true
+            - --enablePolicyException=false
             - --protectManagedResources=false
             - --ttlReconciliationInterval=1m
             
@@ -92109,6 +92113,7 @@ spec:
             - --maxGlobalContextEntries=0
             - --loggingFormat=text
             - --v=2
+            - --enableNamespacedPolicies=true
             - --omitEvents=PolicyApplied,PolicySkipped
             - --enablePolicyException=false
             - --allowInsecureRegistry=false

@@ -323,6 +323,7 @@ func createBaseVpolEnv(libsctx libs.Context, namespace string, withPolicyScope b
 			resource.Context{ContextInterface: libsctx},
 			namespace,
 			resource.Latest(),
+			false,
 		),
 		image.Lib(
 			image.Latest(),
@@ -370,6 +371,7 @@ func createBaseVpolEnv(libsctx libs.Context, namespace string, withPolicyScope b
 		http.Lib(
 			http.Context{ContextInterface: libs.NewMockAwareHTTPContext(compiler.NewLazyCELHTTPContext(namespace), libsctx.GetHTTPMocks())},
 			http.Latest(),
+			false,
 		),
 	)
 
