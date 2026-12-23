@@ -1,7 +1,8 @@
 ---
 description: |
-  Sorts the newest open issues that sit in no review queue into one queue each, adding a queue label and one short
-  comment saying why. It never closes, edits or removes anything. A person still reviews every queue.
+  Sorts the newest open issues carrying the triage label that sit in no review queue into one queue each, swapping
+  triage for a queue label and adding one short comment saying why. It never closes or edits issues. A person still
+  reviews every queue.
 
 on:
   schedule: daily
@@ -34,7 +35,7 @@ safe-outputs:
     # A run whose threat check did not finish must not publish.
     continue-on-error: false
   jobs:
-    # The only way to write. It accepts an issue the facts step selected, and still open, unqueued and not exempt.
+    # The only way to write. It accepts an issue the facts step selected that is still open, in triage, unqueued and not exempt.
     queue-issue:
       description: Put one issue into its review queue and say why. Call once per issue.
       runs-on: ubuntu-latest
@@ -111,6 +112,8 @@ safe-outputs:
                         skip(f"#{n} could not be read as an issue")
                     elif live["state"] != "open":
                         skip(f"#{n} is closed")
+                    elif "triage" not in names:
+                        skip(f"#{n} already left triage")
                     elif names & set(QUEUES + EXEMPT):
                         skip(f"#{n} was queued or exempted meanwhile")
                     else:
@@ -126,8 +129,11 @@ safe-outputs:
                             lines.append(f"- would label #{n} `{queue}`: {reason}")
                             continue
                         try:
-                            subprocess.run(["gh", "issue", "edit", str(n), "-R", REPO, "--add-label", queue],
-                                           check=True, capture_output=True)
+                            subprocess.run(
+                                ["gh", "issue", "edit", str(n), "-R", REPO, "--add-label", queue, "--remove-label", "triage"],
+                                check=True,
+                                capture_output=True,
+                            )
                         except subprocess.CalledProcessError:
                             done.discard(n)
                             skip(f"#{n} could not be labelled")
@@ -177,10 +183,10 @@ jobs:
                   return None
               return json.loads(r.stdout) if r.stdout.strip() else []
 
-          # Chosen by the search itself, so queued issues cannot crowd out eligible ones.
+          # Chosen by the search itself, so queued issues and issues cleared out of triage cannot crowd out eligible ones.
           skip = " ".join(f'-label:"{name}"' for name in QUEUES + EXEMPT)
           todo = gh("issue", "list", "-R", REPO, "--state", "open", "--limit", str(LIMIT),
-                    "--search", f"sort:created-desc {skip}", "--json", "number,title,body,createdAt", required=True)
+                    "--search", f"sort:created-desc label:triage {skip}", "--json", "number,title,body,createdAt", required=True)
 
           # Commits and tags only, no file contents.
           clone = tempfile.mkdtemp()
@@ -312,8 +318,9 @@ output is the `queue_issue` calls.
 
 ## Which issues
 
-A step that ran before you chose the issues for this run: the newest open issues in none of the queues and with no
-exempt label, at most 20. Sort exactly these and no others. Do not search for more. For each it lists:
+A step that ran before you chose the issues for this run: the newest open issues carrying the `triage` label, in none
+of the queues and with no exempt label, at most 20. Sort exactly these and no others. Do not search for more. For each it
+lists:
 
 - `merged_prs_mentioning_it`: merged pull requests that mention the issue, with the first stable release that contains
   the merge (`null`: merged but in no stable release yet; `"unknown"`: the lookup failed, so say you could not tell).
