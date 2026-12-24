@@ -1073,6 +1073,128 @@ func TestApplyAdditionalExtensions(t *testing.T) {
 		err := applyAdditionalExtensions(&cosign.CheckOpts{}, map[string]string{"oidcIssuer": "x"})
 		require.ErrorContains(t, err, "identities")
 	})
+	t.Run("fulcio v2 extensions are accepted by OID and name without touching check options", func(t *testing.T) {
+		opts := &cosign.CheckOpts{}
+		err := applyAdditionalExtensions(opts, map[string]string{
+			"sourceRepositoryURI":      "https://github.com/kyverno/kyverno",
+			"1.3.6.1.4.1.57264.1.11":   "github-hosted",
+			"githubWorkflowRepository": "kyverno/kyverno",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, cosign.CheckOpts{CertGithubWorkflowRepository: "kyverno/kyverno"}, *opts)
+	})
+}
+
+func TestCanonicalExtensionOID_FulcioV2(t *testing.T) {
+	t.Parallel()
+	names := map[string]string{
+		"1.3.6.1.4.1.57264.1.9":  "buildSignerURI",
+		"1.3.6.1.4.1.57264.1.10": "buildSignerDigest",
+		"1.3.6.1.4.1.57264.1.11": "runnerEnvironment",
+		"1.3.6.1.4.1.57264.1.12": "sourceRepositoryURI",
+		"1.3.6.1.4.1.57264.1.13": "sourceRepositoryDigest",
+		"1.3.6.1.4.1.57264.1.14": "sourceRepositoryRef",
+		"1.3.6.1.4.1.57264.1.15": "sourceRepositoryIdentifier",
+		"1.3.6.1.4.1.57264.1.16": "sourceRepositoryOwnerURI",
+		"1.3.6.1.4.1.57264.1.17": "sourceRepositoryOwnerIdentifier",
+		"1.3.6.1.4.1.57264.1.18": "buildConfigURI",
+		"1.3.6.1.4.1.57264.1.19": "buildConfigDigest",
+		"1.3.6.1.4.1.57264.1.20": "buildTrigger",
+		"1.3.6.1.4.1.57264.1.21": "runInvocationURI",
+		"1.3.6.1.4.1.57264.1.22": "sourceRepositoryVisibilityAtSigning",
+	}
+	require.Len(t, fulcioV2Extensions, len(names))
+	for oid, name := range names {
+		got, ok := canonicalExtensionOID(oid)
+		assert.True(t, ok, oid)
+		assert.Equal(t, oid, got)
+		got, ok = canonicalExtensionOID(name)
+		assert.True(t, ok, name)
+		assert.Equal(t, oid, got)
+		assert.Equal(t, name, extensionName(oid))
+	}
+	for _, key := range []string{"1.3.6.1.4.1.57264.1.8", "issuer", "issuerV2"} {
+		got, ok := canonicalExtensionOID(key)
+		assert.True(t, ok, key)
+		assert.Equal(t, "1.3.6.1.4.1.57264.1.8", got)
+	}
+	for _, key := range []string{"1.3.6.1.4.1.57264.1.7", "1.3.6.1.4.1.57264.1.23", "1.3.6.1.4.1.57264.1", "SourceRepositoryURI", "bogus", ""} {
+		_, ok := canonicalExtensionOID(key)
+		assert.False(t, ok, key)
+	}
+}
+
+func TestRequiredFulcioV2Extensions(t *testing.T) {
+	t.Parallel()
+	t.Run("collects v2 extensions keyed by OID and leaves v1 to cosign", func(t *testing.T) {
+		t.Parallel()
+		required, err := requiredFulcioV2Extensions(map[string]string{
+			"sourceRepositoryURI":                 "https://github.com/kyverno/kyverno",
+			"1.3.6.1.4.1.57264.1.11":              "github-hosted",
+			"githubWorkflowRepository":            "kyverno/kyverno",
+			cosign.CertExtensionGithubWorkflowRef: "refs/heads/main",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, requiredExtensions{
+			"1.3.6.1.4.1.57264.1.12": "https://github.com/kyverno/kyverno",
+			"1.3.6.1.4.1.57264.1.11": "github-hosted",
+		}, required)
+	})
+	t.Run("nil when nothing or only v1 is requested", func(t *testing.T) {
+		t.Parallel()
+		required, err := requiredFulcioV2Extensions(nil)
+		require.NoError(t, err)
+		assert.Nil(t, required)
+		required, err = requiredFulcioV2Extensions(map[string]string{"githubWorkflowRef": "refs/heads/main"})
+		require.NoError(t, err)
+		assert.Nil(t, required)
+	})
+	t.Run("OID and name spellings collapse", func(t *testing.T) {
+		t.Parallel()
+		required, err := requiredFulcioV2Extensions(map[string]string{
+			"runnerEnvironment":      "github-hosted",
+			"1.3.6.1.4.1.57264.1.11": "github-hosted",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, requiredExtensions{"1.3.6.1.4.1.57264.1.11": "github-hosted"}, required)
+	})
+	t.Run("conflicting spellings are rejected", func(t *testing.T) {
+		t.Parallel()
+		for range 20 {
+			_, err := requiredFulcioV2Extensions(map[string]string{
+				"runnerEnvironment":      "github-hosted",
+				"1.3.6.1.4.1.57264.1.11": "self-hosted",
+			})
+			require.ErrorContains(t, err, "conflicting values for certificate extension 1.3.6.1.4.1.57264.1.11 (runnerEnvironment)")
+		}
+	})
+	t.Run("issuer spellings point at identities", func(t *testing.T) {
+		t.Parallel()
+		for _, key := range []string{"1.3.6.1.4.1.57264.1.8", "issuer", "issuerV2", "oidcIssuer", cosign.CertExtensionOIDCIssuer} {
+			_, err := requiredFulcioV2Extensions(map[string]string{key: "https://token.actions.githubusercontent.com"})
+			require.ErrorContains(t, err, "use identities issuer or issuerRegExp", key)
+			require.ErrorContains(t, err, key)
+		}
+	})
+	t.Run("unknown keys are rejected", func(t *testing.T) {
+		t.Parallel()
+		for _, key := range []string{"1.3.6.1.4.1.57264.1.7", "1.3.6.1.4.1.57264.1.23", "bogus"} {
+			_, err := requiredFulcioV2Extensions(map[string]string{key: "x"})
+			require.ErrorContains(t, err, "invalid certificate extension", key)
+			require.ErrorContains(t, err, key)
+		}
+	})
+	t.Run("empty v2 values are rejected while empty v1 values stay unconstrained", func(t *testing.T) {
+		t.Parallel()
+		for _, key := range []string{"runnerEnvironment", "1.3.6.1.4.1.57264.1.11"} {
+			_, err := requiredFulcioV2Extensions(map[string]string{key: ""})
+			require.ErrorContains(t, err, "requires a non-empty value", key)
+			require.ErrorContains(t, err, key)
+		}
+		required, err := requiredFulcioV2Extensions(map[string]string{"githubWorkflowRef": ""})
+		require.NoError(t, err)
+		assert.Nil(t, required)
+	})
 }
 
 func TestCheckOptions_KeylessAdditionalExtensions(t *testing.T) {
@@ -1088,6 +1210,28 @@ func TestCheckOptions_KeylessAdditionalExtensions(t *testing.T) {
 	opts, err := checkOptions(context.TODO(), cosignCfg, "", baseROpts, baseNOpts, nil)
 	require.NoError(t, err)
 	assert.Equal(t, "kyverno/kyverno", opts.CertGithubWorkflowRepository)
+}
+
+func TestCheckOptions_KeylessFulcioV2AdditionalExtensions(t *testing.T) {
+	stubTufWithFixture(t)
+	baseROpts, baseNOpts := baseOpts()
+	cosignCfg := &v1beta1.Cosign{
+		Keyless: &v1beta1.Keyless{
+			Identities: []v1beta1.Identity{{Issuer: testIssuer, Subject: testSubject}},
+			AdditionalExtensions: map[string]string{
+				"sourceRepositoryURI":      "https://github.com/kyverno/kyverno",
+				"githubWorkflowRepository": "kyverno/kyverno",
+			},
+		},
+		CTLog: &v1beta1.CTLog{URL: "https://rekor.sigstore.dev", InsecureIgnoreSCT: true},
+	}
+	opts, err := checkOptions(context.TODO(), cosignCfg, "", baseROpts, baseNOpts, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "kyverno/kyverno", opts.CertGithubWorkflowRepository)
+
+	cosignCfg.Keyless.AdditionalExtensions["issuerV2"] = testIssuer
+	_, err = checkOptions(context.TODO(), cosignCfg, "", baseROpts, baseNOpts, nil)
+	require.ErrorContains(t, err, "use identities issuer or issuerRegExp")
 }
 
 func TestApplyAdditionalExtensions_Aliases(t *testing.T) {
@@ -1109,6 +1253,23 @@ func TestApplyAdditionalExtensions_Aliases(t *testing.T) {
 			})
 			require.ErrorContains(t, err, "conflicting values")
 		}
+	})
+	t.Run("fulcio v2 name and OID with different values are rejected", func(t *testing.T) {
+		for range 20 {
+			err := applyAdditionalExtensions(&cosign.CheckOpts{}, map[string]string{
+				"sourceRepositoryURI":    "https://github.com/kyverno/kyverno",
+				"1.3.6.1.4.1.57264.1.12": "https://github.com/someone/else",
+			})
+			require.ErrorContains(t, err, "conflicting values")
+		}
+	})
+	t.Run("issuer v2 and OtherName SAN are rejected", func(t *testing.T) {
+		for _, key := range []string{"1.3.6.1.4.1.57264.1.8", "issuerV2", "issuer"} {
+			err := applyAdditionalExtensions(&cosign.CheckOpts{}, map[string]string{key: "x"})
+			require.ErrorContains(t, err, "use identities issuer or issuerRegExp", key)
+		}
+		err := applyAdditionalExtensions(&cosign.CheckOpts{}, map[string]string{"1.3.6.1.4.1.57264.1.7": "x"})
+		require.ErrorContains(t, err, "invalid certificate extension")
 	})
 }
 

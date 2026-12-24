@@ -1,0 +1,7 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: mutate-digest-update-existing
+  namespace: default
+  labels:
+    team: a

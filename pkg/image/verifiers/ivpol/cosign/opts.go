@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"fmt"
-	"maps"
 	"slices"
 	"time"
 
@@ -17,6 +16,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/config"
 	imagecredentials "github.com/kyverno/kyverno/pkg/image/verification/credentials"
 	"github.com/kyverno/kyverno/pkg/logging"
+	"github.com/kyverno/kyverno/pkg/registryconfig"
 	"github.com/kyverno/kyverno/pkg/sigstoretuf"
 	kubeutils "github.com/kyverno/kyverno/pkg/utils/kube"
 	"github.com/sigstore/cosign/v3/pkg/blob"
@@ -319,25 +319,13 @@ type sigstoreTrustMaterial struct {
 }
 
 // take extensions that exist in the policy's definition and use them to populate
-// attestation opts
+// attestation opts. Only the Fulcio v1 extensions have cosign check options;
+// the Fulcio v2 extensions are validated here and enforced by the verifier
+// through requiredFulcioV2Extensions.
 func applyAdditionalExtensions(opts *cosign.CheckOpts, extensions map[string]string) error {
-	// canonicalize friendly names to OIDs so that both spellings of the same
-	// extension collapse to one entry, rejecting conflicting values
-	byOID := make(map[string]string, len(extensions))
-	for _, key := range slices.Sorted(maps.Keys(extensions)) {
-		oid, ok := canonicalExtensionOID(key) // translate a friendly key to an OID
-		if !ok {
-			return fmt.Errorf("invalid certificate extension %q in additionalExtensions", key)
-		}
-		if oid == cosign.CertExtensionOIDCIssuer {
-			return fmt.Errorf("additionalExtensions key %q is not supported, use identities issuer or issuerRegExp", key)
-		}
-		value := extensions[key]
-		if prev, isDuplicated := byOID[oid]; isDuplicated && prev != value {
-			return fmt.Errorf("additionalExtensions contains conflicting values for certificate extension %s (%s): %q and %q",
-				oid, cosign.CertExtensionMap[oid], prev, value)
-		}
-		byOID[oid] = value
+	byOID, err := canonicalAdditionalExtensions(extensions)
+	if err != nil {
+		return err
 	}
 	for oid, value := range byOID {
 		switch oid {
@@ -354,22 +342,6 @@ func applyAdditionalExtensions(opts *cosign.CheckOpts, extensions map[string]str
 		}
 	}
 	return nil
-}
-
-// canonicalExtensionOID resolves an OID or its friendly name to the OID.
-func canonicalExtensionOID(key string) (string, bool) {
-	// its an oid, return that directly
-	if _, ok := cosign.CertExtensionMap[key]; ok {
-		return key, true
-	}
-	// if its a friendly name, iterate on the extensions map and check
-	// if the value is equal to the passed key, then return that map key
-	for oid, name := range cosign.CertExtensionMap {
-		if name == key {
-			return oid, true
-		}
-	}
-	return "", false
 }
 
 // initTUFAndFetch pre-reads any file-based TUF root (pure I/O), then
@@ -481,7 +453,13 @@ func sourceRemoteOpts(secretLister corev1listers.SecretLister, src *v1beta1.Sour
 		// signaturePullSecrets name needs.
 		namespace := kubeutils.CredentialNamespace(secretLister, config.KyvernoNamespace())
 		kc := imagecredentials.NewSecretsKeychain(secretLister, namespace, logging.GlobalLogger(), signaturePullSecrets...)
-		opts = append(opts, remote.WithAuthFromKeychain(kc))
+		opts = append(opts,
+			// drop the image's multi-auth transport, which would overwrite Authorization with image creds.
+			// the image registry's multi-auth transport will still exist here, but option structs work
+			// on a last caller wins basis,
+			remote.WithTransport(registryconfig.Global().Transport()),
+			remote.WithAuthFromKeychain(kc),
+		)
 	}
 	return opts, nil
 }

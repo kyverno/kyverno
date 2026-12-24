@@ -93,3 +93,43 @@ func TestScopePolicyRejectsMissingOrMalformedNamespace(t *testing.T) {
 		require.NotEmpty(t, errs)
 	}
 }
+
+func TestScopeAttestorsToNamespaceKubernetesKeyReference(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, kms, namespace, want string
+		denied                     bool
+	}{
+		{name: "same namespace", kms: "k8s://team-a/cosign", namespace: "team-a", want: "k8s://team-a/cosign"},
+		{name: "bare secret", kms: "k8s://cosign", namespace: "team-a", want: "k8s://team-a/cosign"},
+		{name: "foreign namespace", kms: "k8s://team-b/cosign", namespace: "team-a", denied: true},
+		{name: "installation namespace", kms: "k8s://kyverno/signing-key", namespace: "team-a", denied: true},
+		{name: "scheme case", kms: "K8S://kyverno/signing-key", namespace: "team-a", denied: true},
+		{name: "extra path segment", kms: "k8s://team-a/cosign/extra", namespace: "team-a", denied: true},
+		{name: "other kms", kms: "awskms:///arn:aws:kms:us-east-1:1:key/2", namespace: "team-a", want: "awskms:///arn:aws:kms:us-east-1:1:key/2"},
+		{name: "cluster scope", kms: "k8s://kyverno/signing-key", want: "k8s://kyverno/signing-key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			attestors := []policiesv1beta1.Attestor{{Name: "signer", Cosign: &policiesv1beta1.Cosign{Key: &policiesv1beta1.Key{KMS: tc.kms}}}}
+			original := attestors[0].DeepCopy()
+			scoped, errs := ScopeAttestorsToNamespace(tc.namespace, attestors)
+			assert.Equal(t, *original, attestors[0], "input attestors must remain unchanged")
+			if tc.denied {
+				require.NotEmpty(t, errs)
+				return
+			}
+			require.Empty(t, errs)
+			assert.Equal(t, tc.want, scoped[0].Cosign.Key.KMS)
+		})
+	}
+}
+
+func TestScopePolicyKubernetesKeyReference(t *testing.T) {
+	t.Parallel()
+	policy := &policiesv1beta1.NamespacedImageValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Namespace: "team-a"}}
+	policy.Spec.Attestors = []policiesv1beta1.Attestor{{Name: "signer", Cosign: &policiesv1beta1.Cosign{Key: &policiesv1beta1.Key{KMS: "k8s://kyverno/signing-key"}}}}
+	scoped, errs := ScopePolicy(policy)
+	require.NotEmpty(t, errs, "a namespaced policy must not read a key Secret in another namespace")
+	assert.Nil(t, scoped)
+}

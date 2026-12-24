@@ -22,7 +22,6 @@ import (
 	"github.com/sigstore/cosign/v3/pkg/oci"
 	ociremote "github.com/sigstore/cosign/v3/pkg/oci/remote"
 	ocistatic "github.com/sigstore/cosign/v3/pkg/oci/static"
-	"github.com/sigstore/cosign/v3/pkg/policy"
 	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
 	sgbundle "github.com/sigstore/sigstore-go/pkg/bundle"
 	"github.com/sigstore/sigstore-go/pkg/root"
@@ -127,15 +126,24 @@ func (v *Verifier) candidateStore(ctx context.Context, image *imagedataloader.Im
 
 // buildCheckOptsWithBundleDetection builds CheckOpts and loads any cosign v3 bundle
 // referrers attached to the image, so verification can reuse the same bounded read
-// instead of asking cosign to enumerate referrers again.
-func (v *Verifier) buildCheckOptsWithBundleDetection(ctx context.Context, attestor *policiesv1beta1.Cosign, image *imagedataloader.ImageData) (*cosign.CheckOpts, []*sgbundle.Bundle, *v1.Hash, error) {
+// instead of asking cosign to enumerate referrers again. It also returns the
+// Fulcio v2 extensions the attestor requires, which cosign has no option for and
+// the verifier enforces itself.
+func (v *Verifier) buildCheckOptsWithBundleDetection(ctx context.Context, attestor *policiesv1beta1.Cosign, image *imagedataloader.ImageData) (*cosign.CheckOpts, requiredExtensions, []*sgbundle.Bundle, *v1.Hash, error) {
 	imageRegistry := ""
 	if ref := image.NameRef(); ref != nil {
 		imageRegistry = ref.Context().RegistryStr()
 	}
 	cOpts, err := checkOptions(ctx, attestor, imageRegistry, image.RemoteOpts(), image.NameOpts(), v.secretLister)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
+	}
+	var required requiredExtensions
+	if attestor.Keyless != nil {
+		required, err = requiredFulcioV2Extensions(attestor.Keyless.AdditionalExtensions)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
 	}
 
 	bundles, hash := v.loadBundles(image.NameRef(), cOpts.RegistryClientOpts)
@@ -144,7 +152,7 @@ func (v *Verifier) buildCheckOptsWithBundleDetection(ctx context.Context, attest
 		cOpts.UseSignedTimestamps = true
 	}
 
-	return cOpts, bundles, hash, nil
+	return cOpts, required, bundles, hash, nil
 }
 
 // bundleLayerMediaTypePrefix identifies the layer of a cosign v3 sigstore bundle referrer.
@@ -344,7 +352,7 @@ func (v *Verifier) VerifyImageSignature(ctx context.Context, image *imagedataloa
 	logger := v.log.WithValues("image", image.Image, "digest", image.Digest, "attestor", attestor.Name)
 	logger.V(2).Info("verifying cosign image signature", "image", image.Image)
 
-	cOpts, bundles, hash, err := v.buildCheckOptsWithBundleDetection(ctx, attestor.Cosign, image)
+	cOpts, required, bundles, hash, err := v.buildCheckOptsWithBundleDetection(ctx, attestor.Cosign, image)
 	if err != nil {
 		err := errors.Wrapf(err, "failed to build cosign verification opts")
 		logger.Error(err, "image verification failed")
@@ -361,10 +369,11 @@ func (v *Verifier) VerifyImageSignature(ctx context.Context, image *imagedataloa
 	}
 
 	var sigs []oci.Signature
+	var verifiedResults []*verify.VerificationResult
 	var verified bool
 
 	if len(bundles) > 0 {
-		sigs, _, _, verified, err = verifyBundles(ctx, cOpts, bundles, hash)
+		sigs, _, verifiedResults, verified, err = verifyBundles(ctx, cOpts, bundles, hash)
 	} else {
 		sigs, verified, err = cosign.VerifyImageSignatures(ctx, image.NameRef(), cOpts)
 	}
@@ -383,6 +392,14 @@ func (v *Verifier) VerifyImageSignature(ctx context.Context, image *imagedataloa
 		err := fmt.Errorf("signatures not found")
 		logger.Error(err, "image verification failed")
 		return err
+	}
+
+	if len(required) > 0 {
+		sigs, _, _, err = filterByExtensions(sigs, nil, verifiedResults, required)
+		if err != nil {
+			logger.Error(err, "image verification failed")
+			return err
+		}
 	}
 
 	if len(attestor.Cosign.Annotations) != 0 && !cOpts.NewBundleFormat {
@@ -414,7 +431,7 @@ func (v *Verifier) VerifyAttestationSignature(ctx context.Context, image *imaged
 	logger := v.log.WithValues("image", image.Image, "digest", image.Digest, "attestation", attestation.Name, "attestor", attestor.Name)
 	logger.V(2).Info("verifying cosign attestation signature", "image", image.Image)
 
-	cOpts, bundles, hash, err := v.buildCheckOptsWithBundleDetection(ctx, attestor.Cosign, image)
+	cOpts, required, bundles, hash, err := v.buildCheckOptsWithBundleDetection(ctx, attestor.Cosign, image)
 	if err != nil {
 		err := errors.Wrapf(err, "failed to build cosign verification opts")
 		logger.Error(err, "image verification failed")
@@ -444,10 +461,20 @@ func (v *Verifier) VerifyAttestationSignature(ctx context.Context, image *imaged
 		return err
 	}
 
+	// Drop signatures whose certificate lacks a required extension before their
+	// payloads become candidates, so a non-matching attestation is never consumed.
+	if len(required) > 0 {
+		sigs, verifiedBundles, verifiedResults, err = filterByExtensions(sigs, verifiedBundles, verifiedResults, required)
+		if err != nil {
+			logger.Error(err, "image verification failed")
+			return err
+		}
+	}
+
 	checkedTypes := []string{}
 	candidatesByPredicate := make(map[string][]verifiedCandidate)
 	for i, s := range sigs {
-		payload, gotType, err := policy.AttestationToPayloadJSON(ctx, attestation.InToto.Type, s)
+		payload, gotType, err := attestationToPayloadJSON(attestation.InToto.Type, s)
 		if err != nil {
 			return fmt.Errorf("converting to consumable policy validation: %w", err)
 		}

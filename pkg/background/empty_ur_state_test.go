@@ -199,9 +199,13 @@ func TestRequeueUpdateRequest_NilQueue(t *testing.T) {
 	c.requeueUpdateRequest(newTestUpdateRequest("ur", "", kyvernov2.CELGenerate), time.Second)
 }
 
-func celControllerWithUR(t *testing.T, ur *kyvernov2.UpdateRequest) (*controller, *fake.Clientset) {
+func celControllerWithUR(t *testing.T, urs ...*kyvernov2.UpdateRequest) (*controller, *fake.Clientset) {
 	t.Helper()
-	client := fake.NewSimpleClientset(ur)
+	objs := make([]runtime.Object, 0, len(urs))
+	for _, ur := range urs {
+		objs = append(objs, ur)
+	}
+	client := fake.NewSimpleClientset(objs...)
 	factory := kyvernoinformers.NewSharedInformerFactory(client, 0)
 	urInformer := factory.Kyverno().V2().UpdateRequests()
 	c := &controller{
