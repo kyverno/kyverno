@@ -14,8 +14,12 @@ import (
 	"github.com/kyverno/kyverno/pkg/cel/libs"
 	"github.com/kyverno/kyverno/pkg/cel/libs/gzip"
 	"github.com/kyverno/kyverno/pkg/cel/libs/imagedata"
+	"github.com/kyverno/kyverno/pkg/cel/libs/imageverify"
+	imageverifycache "github.com/kyverno/kyverno/pkg/image/verification/cache"
+	"github.com/kyverno/kyverno/pkg/logging"
 	"github.com/kyverno/kyverno/pkg/registryconfig"
 	"github.com/kyverno/kyverno/pkg/toggle"
+	kubeutils "github.com/kyverno/kyverno/pkg/utils/kube"
 	"github.com/kyverno/sdk/extensions/cel/libs/globalcontext"
 	"github.com/kyverno/sdk/extensions/cel/libs/hash"
 	"github.com/kyverno/sdk/extensions/cel/libs/http"
@@ -33,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/version"
 	apiservercel "k8s.io/apiserver/pkg/cel"
 	"k8s.io/apiserver/pkg/cel/environment"
+	corev1listers "k8s.io/client-go/listers/core/v1"
 )
 
 var (
@@ -51,8 +56,29 @@ type Compiler interface {
 
 // NewCompiler builds a vpol compiler with tracing off, as admission, background and reports use
 // it. For `kyverno apply --explain`, see NewCompilerWithTrace.
-func NewCompiler() Compiler {
-	return NewCompilerWithTrace(false)
+func NewCompiler(opts ...Option) Compiler {
+	return NewCompilerWithTrace(false, opts...)
+}
+
+// Option configures a vpol compiler.
+type Option func(*compilerImpl)
+
+// WithImageVerification sets what the image verification CEL functions
+// (verifyImageSignatures, verifyAttestationSignatures, getImageData,
+// extractPayload) use at evaluation time. secrets provides pull secrets and
+// verification keys; a namespaced policy only reads secrets in its own namespace.
+// cache stores verification verdicts across requests. Both are optional: without
+// this option, registry access uses only the global registry options and every
+// evaluation verifies again.
+func WithImageVerification(secrets corev1listers.SecretLister, cache imageverifycache.Client) Option {
+	return func(c *compilerImpl) {
+		c.imageVerification = imageVerificationConfig{secrets: secrets, cache: cache}
+	}
+}
+
+type imageVerificationConfig struct {
+	secrets corev1listers.SecretLister
+	cache   imageverifycache.Client
 }
 
 // NewCompilerWithTrace is NewCompiler with decision tracing optionally turned on, for
@@ -60,11 +86,32 @@ func NewCompiler() Compiler {
 // their ASTs so each evaluation can record what every expression resolved to. It is a separate
 // constructor so that NewCompiler, which admission, background and reports use, can never turn
 // tracing on by accident.
-func NewCompilerWithTrace(trace bool) Compiler {
-	return &compilerImpl{trace: trace}
+func NewCompilerWithTrace(trace bool, opts ...Option) Compiler {
+	c := &compilerImpl{trace: trace}
+	for _, opt := range opts {
+		opt(c)
+	}
+	return c
 }
 
-type compilerImpl struct{ trace bool }
+type compilerImpl struct {
+	trace             bool
+	imageVerification imageVerificationConfig
+}
+
+// newImageVerification builds the policy's image verification functions. They are
+// bound to a request-scoped runtime on every evaluation, see Policy.bindImageVerification.
+func (c *compilerImpl) newImageVerification(policy policiesv1beta1.ValidatingPolicyLike, env *cel.Env, kubernetes bool) *imageVerification {
+	namespace := policy.GetNamespace()
+	logger := logging.WithName("vpol/imageverify").WithValues("policy", policy.GetName(), "namespace", namespace)
+	return &imageVerification{
+		funcs:   imageverify.NewStandaloneFuncs(logger, namespace, c.imageVerification.secrets, env.CELTypeAdapter()),
+		secrets: kubeutils.ScopeSecretLister(c.imageVerification.secrets, namespace),
+		cache:   c.imageVerification.cache,
+
+		kubernetes: kubernetes,
+	}
+}
 
 func (c *compilerImpl) Compile(policy policiesv1beta1.ValidatingPolicyLike, exceptions []*policiesv1beta1.PolicyException) (*Policy, field.ErrorList) {
 	switch policy.GetValidatingPolicySpec().EvaluationMode() {
@@ -143,6 +190,7 @@ func (c *compilerImpl) compileForKubernetes(policy policiesv1beta1.ValidatingPol
 		auditAnnotations:      auditAnnotations,
 		exceptions:            compiledExceptions,
 		trace:                 c.trace,
+		imageVerification:     c.newImageVerification(policy, env, true),
 		tracedMatchConditions: tracedMatchConditions,
 		tracedVariables:       tracedVariables,
 	}, nil
@@ -213,6 +261,7 @@ func (c *compilerImpl) compileForJSON(policy policiesv1beta1.ValidatingPolicyLik
 		validations:           validations,
 		exceptions:            compiledExceptions,
 		trace:                 c.trace,
+		imageVerification:     c.newImageVerification(policy, env, false),
 		tracedMatchConditions: tracedMatchConditions,
 		tracedVariables:       tracedVariables,
 	}, nil
@@ -253,12 +302,17 @@ func createBaseVpolEnv(libsctx libs.Context, namespace string, withPolicyScope b
 	// the custom types have to be registered after the decl options have been registered, because these are what allow
 	// go struct type resolution
 	libEnvOpts := []cel.EnvOption{
-		ext.NativeTypes(reflect.TypeFor[libs.Exception](), ext.ParseStructTags(true)),
+		ext.NativeTypes(reflect.TypeFor[libs.Exception](), imageverify.RuntimeType, ext.ParseStructTags(true)),
 	}
-	// must be declared here, while ext.NativeTypes' provider is the active one; appending it after
-	// the libraries below leaves the libs.Exception type unresolvable.
+	// must be declared here, while ext.NativeTypes' provider is the active one; appending them after
+	// the libraries below leaves the libs.Exception and imageverify.Runtime types unresolvable.
+	// Exception expressions can't verify images: the runtime is only bound while a policy evaluates.
 	if withPolicyScope {
-		libEnvOpts = append(libEnvOpts, cel.Variable(compiler.ExceptionsKey, types.NewObjectType("libs.Exception")))
+		libEnvOpts = append(libEnvOpts,
+			cel.Variable(compiler.ExceptionsKey, types.NewObjectType("libs.Exception")),
+			imageverify.RuntimeVariable(),
+			imageverify.Functions(),
+		)
 	}
 	libEnvOpts = append(libEnvOpts,
 		globalcontext.Lib(
@@ -269,6 +323,7 @@ func createBaseVpolEnv(libsctx libs.Context, namespace string, withPolicyScope b
 			resource.Context{ContextInterface: libsctx},
 			namespace,
 			resource.Latest(),
+			false,
 		),
 		image.Lib(
 			image.Latest(),
@@ -316,6 +371,7 @@ func createBaseVpolEnv(libsctx libs.Context, namespace string, withPolicyScope b
 		http.Lib(
 			http.Context{ContextInterface: libs.NewMockAwareHTTPContext(compiler.NewLazyCELHTTPContext(namespace), libsctx.GetHTTPMocks())},
 			http.Latest(),
+			false,
 		),
 	)
 

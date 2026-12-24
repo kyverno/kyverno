@@ -415,6 +415,8 @@ func (c controller) reconcileConditions(ctx context.Context, policy engineapi.Ge
 		}
 	}
 
+	// the policy is reconciled, so namespaced policies are enabled: drop the mark set while they were disabled
+	clearNamespacedDisabled(status)
 	c.reconcileRBACPermissionsCondition(ctx, status, matchConstraints, autogenMatchConstraints, backgroundEnabled)
 	return status
 }
@@ -582,6 +584,8 @@ func (c controller) reconcileBeta1Conditions(ctx context.Context, policy enginea
 		}
 	}
 
+	// the policy is reconciled, so namespaced policies are enabled: drop the mark set while they were disabled
+	clearNamespacedDisabled(status)
 	c.reconcileRBACPermissionsCondition(ctx, status, matchConstraints, autogenMatchConstraints, backgroundEnabled)
 
 	return status

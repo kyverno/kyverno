@@ -76,6 +76,22 @@ upgrade:
   # This disables both the render-time check and the `legacyPolicyCheck` hook Job.
   acknowledgeLegacyPoliciesNotEnforced: false
 
+  # -- Installing or upgrading is blocked when namespaced policies (`NamespacedValidatingPolicy`,
+  # `NamespacedMutatingPolicy`, `NamespacedGeneratingPolicy`, `NamespacedImageValidatingPolicy`,
+  # `NamespacedDeletingPolicy`) exist on the cluster while namespaced policies are disabled for any deployed
+  # controller (`features.namespacedPolicies.enabled` merged with that controller's `featuresOverride`).
+  # Setting this to true does not restore enforcement, it only acknowledges that those policies are not
+  # enforced. Set `features.namespacedPolicies.enabled` to true, and remove any
+  # `<controller>.featuresOverride.namespacedPolicies.enabled=false`, to keep enforcing them.
+  # This disables both the render-time check and the `namespacedPolicyCheck` hook Job.
+  acknowledgeNamespacedPoliciesNotEnforced: false
+
+  namespacedPolicyCheck:
+    # -- Enable the pre-install/pre-upgrade hook Job that checks for namespaced policies when they are
+    # disabled. It reuses the image, resources, and scheduling settings of `legacyPolicyCheck`, and is a
+    # second, server-side check for GitOps tools that do not evaluate the render-time `lookup` check.
+    enabled: true
+
   legacyPolicyCheck:
 
     # -- Enable the pre-install/pre-upgrade hook Job that checks for legacy kyverno.io policy
@@ -430,6 +446,11 @@ config:
   # Set to 0 to disable the limit (not recommended for production).
   # @default -- 2Mi
   maxContextSize: ~
+
+  # -- Exact usernames trusted to set Kyverno generation labels on CREATE (for example, downstream controllers that copy parent labels onto child resources).
+  # A listed username bypasses generation-label protection on CREATE for every resource kind, not only child resources, so it can pre-create labeled objects that Kyverno later treats as its own downstream resources (for example, on cache restore).
+  # Only list cluster-trusted controller service accounts, never tenant accounts.
+  generateLabelTrustedUsernames: []
 
   # -- Resource types to be skipped by the Kyverno policy engine.
   # Make sure to surround each entry in quotes so that it doesn't get parsed as a nested YAML list.
@@ -1012,6 +1033,15 @@ features:
       - PolicySkipped
       # - PolicyViolation
       # - PolicyError
+  namespacedPolicies:
+    # -- Enables namespaced policies (NamespacedValidatingPolicy, NamespacedMutatingPolicy,
+    # NamespacedGeneratingPolicy, NamespacedImageValidatingPolicy and NamespacedDeletingPolicy).
+    # Namespaced policies are authored by namespace tenants; disable them if your cluster doesn't use them.
+    # A future release disables them by default, so set this explicitly to keep them enabled.
+    # While disabled, existing namespaced policies are kept but not enforced, and report `ready: false`
+    # with a `NamespacedPoliciesEnabled=False` condition. A controller's
+    # `featuresOverride.namespacedPolicies.enabled` overrides this value for that controller.
+    enabled: true
   policyExceptions:
     # -- Enables the feature
     enabled: false
@@ -1038,6 +1068,8 @@ features:
     - amazon
     - azure
     - github
+    # -- Timeout for waiting for response headers from image registries. A value of 0s means no timeout.
+    responseHeaderTimeout: 0s
   ttlController:
     # -- Reconciliation interval for the label based cleanup manager
     reconciliationInterval: 1m

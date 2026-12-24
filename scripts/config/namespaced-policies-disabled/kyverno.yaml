@@ -1,0 +1,4 @@
+# Disables namespaced policies, which are enabled by default in this release.
+features:
+  namespacedPolicies:
+    enabled: false

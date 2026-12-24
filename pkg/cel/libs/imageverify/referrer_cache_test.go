@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/google/cel-go/common/types"
@@ -100,7 +101,7 @@ func newReferrerTest(t *testing.T) *referrerTest {
 	require.NoError(t, err)
 	rt.subject, rt.image = *desc, rt.repo.Digest(desc.Digest.String()).String()
 
-	rt.ivCache, err = imageverifycache.New(imageverifycache.WithMaxSize(0), imageverifycache.WithTTLDuration(0))
+	rt.ivCache, err = imageverifycache.New(imageverifycache.WithMaxSize(0), imageverifycache.WithTTLDuration(0), imageverifycache.WithNegativeTTLDuration(time.Minute))
 	require.NoError(t, err)
 	rt.attestors = []v1beta1.Attestor{{Name: "notary", Notary: &v1beta1.Notary{Certs: &v1beta1.StringOrExpression{Value: "cert"}}}}
 	pol := &v1beta1.ImageValidatingPolicy{
@@ -186,7 +187,7 @@ func Test_impl_verify_referrer_attestation_degraded_cache_entry_reverifies(t *te
 	}
 }
 
-func Test_impl_verify_referrer_attestation_failure_is_not_cached_or_exposed(t *testing.T) {
+func Test_impl_verify_referrer_attestation_failure_is_cached_briefly_and_not_exposed(t *testing.T) {
 	t.Parallel()
 	rt := newReferrerTest(t)
 	rt.push(t, `{"signed":false}`)
@@ -196,7 +197,22 @@ func Test_impl_verify_referrer_attestation_failure_is_not_cached_or_exposed(t *t
 		require.Equal(t, int64(0), count.Value())
 		assert.True(t, types.IsError(payload()), "extractPayload() must not return a referrer nobody verified")
 	}
-	assert.Equal(t, 2, rt.notary.calls, "a failed verification must not be cached")
+	assert.Equal(t, 1, rt.notary.calls, "a failed verification is remembered for the negative cache TTL")
+}
+
+func Test_impl_verify_referrer_attestation_failure_not_cached_without_negative_ttl(t *testing.T) {
+	t.Parallel()
+	rt := newReferrerTest(t)
+	var err error
+	rt.ivCache, err = imageverifycache.New(imageverifycache.WithMaxSize(0), imageverifycache.WithTTLDuration(0))
+	require.NoError(t, err)
+	rt.push(t, `{"signed":false}`)
+
+	for range 2 {
+		count, _ := rt.admit(t)
+		require.Equal(t, int64(0), count.Value())
+	}
+	assert.Equal(t, 2, rt.notary.calls, "a zero negative cache TTL disables caching of failures")
 }
 
 func Test_verifiedReferrersPayload_dedupes_and_keeps_only_restore_fields(t *testing.T) {

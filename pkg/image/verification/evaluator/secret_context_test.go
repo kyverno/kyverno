@@ -12,15 +12,65 @@ import (
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
 	"github.com/kyverno/kyverno/pkg/registryconfig"
-	kubeutils "github.com/kyverno/kyverno/pkg/utils/kube"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 	corev1listers "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 )
+
+type evaluatorDirectSecretLister struct {
+	cache  corev1listers.SecretLister
+	client corev1client.SecretsGetter
+}
+
+func (l *evaluatorDirectSecretLister) List(selector labels.Selector) ([]*corev1.Secret, error) {
+	return l.cache.List(selector)
+}
+
+func (l *evaluatorDirectSecretLister) Secrets(namespace string) corev1listers.SecretNamespaceLister {
+	return &evaluatorDirectNamespaceLister{cache: l.cache.Secrets(namespace), client: l.client, namespace: namespace}
+}
+
+type evaluatorDirectNamespaceLister struct {
+	cache     corev1listers.SecretNamespaceLister
+	client    corev1client.SecretsGetter
+	namespace string
+}
+
+func (l *evaluatorDirectNamespaceLister) List(selector labels.Selector) ([]*corev1.Secret, error) {
+	return l.cache.List(selector)
+}
+
+func (l *evaluatorDirectNamespaceLister) Get(name string) (*corev1.Secret, error) {
+	return l.GetWithContext(context.Background(), name)
+}
+
+func (l *evaluatorDirectNamespaceLister) GetWithContext(ctx context.Context, name string) (*corev1.Secret, error) {
+	if name == "" {
+		return nil, apierrors.NewNotFound(corev1.Resource("secret"), name)
+	}
+	secret, err := l.cache.Get(name)
+	if !apierrors.IsNotFound(err) {
+		return secret, err
+	}
+	if l.client == nil {
+		return nil, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return l.client.Secrets(l.namespace).Get(ctx, name, metav1.GetOptions{})
+}
 
 type requestSecretClient struct {
 	corev1client.SecretsGetter
@@ -54,7 +104,7 @@ func TestCompiledCredentialGETUsesRequestContext(t *testing.T) {
 	t.Parallel()
 	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
 	client := &requestSecretClient{started: make(chan context.Context, 1)}
-	lister := kubeutils.WithSecretClient(context.Background(), corev1listers.NewSecretLister(indexer), client)
+	lister := &evaluatorDirectSecretLister{cache: corev1listers.NewSecretLister(indexer), client: client}
 	policy := &policiesv1beta1.NamespacedImageValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant"}, Spec: policiesv1beta1.ImageValidatingPolicySpec{Credentials: &policiesv1beta1.Credentials{Secrets: []string{"registry"}}}}
 	compiled, errs := NewCompiler(lister).Compile(policy, nil)
 	require.Empty(t, errs)
@@ -74,20 +124,30 @@ func TestCompiledCredentialGETUsesRequestContext(t *testing.T) {
 			_, err = remote.Get(name.MustParseReference("192.0.2.1/image:latest"), options...)
 			finished <- err
 		}()
+		var requestCtx context.Context
 		select {
-		case requestCtx := <-client.started:
-			_, bounded := requestCtx.Deadline()
+		case requestCtx = <-client.started:
+			deadline, bounded := requestCtx.Deadline()
 			assert.True(t, bounded)
-		case <-time.After(time.Second):
+			remaining := time.Until(deadline)
+			assert.Greater(t, remaining, time.Duration(0))
+			assert.LessOrEqual(t, remaining, 5*time.Second)
+		case <-time.After(5 * time.Second):
 			cancel()
 			t.Fatal("live Secret GET did not start")
 		}
 		cancel()
 		select {
+		case <-requestCtx.Done():
+			assert.ErrorIs(t, requestCtx.Err(), context.Canceled)
+		case <-time.After(time.Second):
+			t.Fatal("live Secret GET context ignored request cancellation")
+		}
+		select {
 		case err := <-finished:
 			// the cancelled secret lookup is skipped, so the fetch goes on anonymously
 			require.ErrorContains(t, err, "unexpected registry request")
-		case <-time.After(time.Second):
+		case <-time.After(5 * time.Second):
 			t.Fatal("live Secret GET ignored registry request cancellation")
 		}
 		assert.Positive(t, transport.calls)

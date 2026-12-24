@@ -26,6 +26,15 @@ spec:
           value: check-deployment-labels
         - name: namespace
           value: test-namespace
+  - name: wait for the policy to deny the deployment
+    use:
+      template: ../../../_step-templates/wait-admission-denied.yaml
+      with:
+        bindings:
+        - name: file
+          value: deployment.yaml
+        - name: message
+          value: Deployment labels must be env=prod
   - name: create deployment
     try:
     - create:
