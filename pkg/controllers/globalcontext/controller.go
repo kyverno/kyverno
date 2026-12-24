@@ -3,6 +3,7 @@ package globalcontext
 import (
 	"context"
 	"errors"
+	"math"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -33,12 +34,16 @@ import (
 
 const (
 	// Workers is the number of workers for this controller
-	Workers               = 1
-	ControllerName        = "global-context"
-	maxRetries            = 10
+	Workers        = 1
+	ControllerName = "global-context"
+	// maxRetries is effectively unlimited: creating an entry depends on state outside
+	// its spec (CRDs, RBAC, API availability), and nothing else re-enqueues it.
+	maxRetries            = math.MaxInt
 	storeFullRequeueDelay = 1 * time.Minute
 )
 
+// maxRetryDelay caps the backoff between retries. It is a variable so that tests can shorten it.
+var maxRetryDelay = 1 * time.Minute
 type controller struct {
 	// listers
 	gceLister kyvernov2beta1listers.GlobalContextEntryLister
@@ -71,7 +76,7 @@ func NewController(
 	jp jmespath.Interface,
 ) controllers.Controller {
 	queue := workqueue.NewTypedRateLimitingQueueWithConfig(
-		workqueue.DefaultTypedControllerRateLimiter[any](),
+		workqueue.NewTypedItemExponentialFailureRateLimiter[any](5*time.Millisecond, maxRetryDelay),
 		workqueue.TypedRateLimitingQueueConfig[any]{Name: ControllerName},
 	)
 	c := &controller{
