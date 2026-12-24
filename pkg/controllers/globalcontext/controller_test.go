@@ -191,7 +191,6 @@ func TestReportProjectionMetrics_NilManager(t *testing.T) {
 	})
 }
 
-
 type recoveryClient struct {
 	dclient.Interface
 	dyn dynamic.Interface

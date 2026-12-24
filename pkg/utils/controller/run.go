@@ -14,6 +14,9 @@ import (
 	"k8s.io/client-go/util/workqueue"
 )
 
+// maxRequeuesLabel caps the num_requeues metric label to keep its cardinality bounded.
+const maxRequeuesLabel = 15
+
 type reconcileFunc func(ctx context.Context, logger logr.Logger, key string, namespace string, name string) error
 
 func Run[T comparable](ctx context.Context, logger logr.Logger, controllerName string, period time.Duration, queue workqueue.TypedRateLimitingInterface[T], n, maxRetries int, r reconcileFunc, routines ...func(context.Context, logr.Logger)) {
@@ -78,7 +81,7 @@ func handleErr[T comparable](ctx context.Context, logger logr.Logger, controller
 		logger.V(3).Info("Retrying request", "obj", obj, "error", err.Error())
 		queue.AddRateLimited(obj)
 		if metric != nil {
-			metric.RecordRequeueIncrease(ctx, controllerName, queue.NumRequeues(obj))
+			metric.RecordRequeueIncrease(ctx, controllerName, min(queue.NumRequeues(obj), maxRequeuesLabel))
 		}
 	} else {
 		logger.Error(err, "Failed to process request", "obj", obj)
