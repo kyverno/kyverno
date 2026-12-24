@@ -75,7 +75,7 @@ safe-outputs:
             FACTS_FILE: ${{ runner.temp }}/facts/facts.json
           run: |
             python3 - <<'PY'
-            import json, os, re, subprocess
+            import json, os, re, subprocess, urllib.parse
             REPO = os.environ["GITHUB_REPOSITORY"]
             QUEUES = ["triage:critical-review", "triage:needs-repro", "triage:verify-closure",
                       "triage:scope-review", "triage:decision"]
@@ -90,6 +90,23 @@ safe-outputs:
 
             def skip(why):
                 lines.append(f"- skipped: {why}")
+
+            # Targeted label calls change only the named label, so concurrent edits to other labels survive.
+            def add_label(n, name):
+                return subprocess.run(["gh", "api", "-X", "POST", f"repos/{REPO}/issues/{n}/labels",
+                                       "-f", f"labels[]={name}"], capture_output=True, text=True).returncode == 0
+
+            def remove_label(n, name):
+                """Returns "removed", "absent" (someone removed it already) or "failed", retrying once."""
+                for _ in range(2):
+                    r = subprocess.run(["gh", "api", "-X", "DELETE",
+                                        f"repos/{REPO}/issues/{n}/labels/{urllib.parse.quote(name, safe='')}"],
+                                       capture_output=True, text=True)
+                    if r.returncode == 0:
+                        return "removed"
+                    if "HTTP 404" in (r.stderr or ""):
+                        return "absent"
+                return "failed"
 
             for item in items:
                 try:
@@ -128,18 +145,18 @@ safe-outputs:
                         if staged:
                             lines.append(f"- would label #{n} `{queue}`: {reason}")
                             continue
-                        try:
-                            new_labels = sorted((names - {"triage"}) | {queue})
-                            subprocess.run(
-                                ["gh", "api", "-X", "PATCH", f"repos/{REPO}/issues/{n}", "--input", "-"],
-                                input=json.dumps({"labels": new_labels}),
-                                text=True,
-                                check=True,
-                                capture_output=True,
-                            )
-                        except subprocess.CalledProcessError:
+                        # Add the queue label first, then remove triage: a failure between the two leaves the
+                        # issue in triage, never out of it. If triage is gone or cannot be removed, undo the add.
+                        if not add_label(n, queue):
                             done.discard(n)
                             skip(f"#{n} could not be labelled")
+                            continue
+                        removed = remove_label(n, "triage")
+                        if removed != "removed":
+                            done.discard(n)
+                            undone = remove_label(n, queue) != "failed"
+                            why = "left triage meanwhile" if removed == "absent" else "could not leave triage"
+                            skip(f"#{n} {why}" + ("" if undone else f"; `{queue}` could not be removed again"))
                             continue
                         # A label without its reason is harmless and a person can fix it, so go on to the next issue.
                         c = subprocess.run(["gh", "issue", "comment", str(n), "-R", REPO, "--body", body],
