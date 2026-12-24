@@ -28,7 +28,7 @@ rules:
       - generatingpolicies
       - imagevalidatingpolicies
       - mutatingpolicies
-      {{- if .Values.features.namespacedPolicies.enabled }}
+      {{- if dig "namespacedPolicies" "enabled" true (.Values.features | default dict) }}
       - namespaceddeletingpolicies
       - namespacedgeneratingpolicies
       - namespacedimagevalidatingpolicies
