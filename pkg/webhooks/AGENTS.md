@@ -56,14 +56,21 @@ the block themselves; they only run once the gate has already let a request thro
 
 ## Namespaced policy writes are gated by the EnableNamespacedPolicies toggle
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:86648d3015d79ee3df871cd1b7dfb275256270ba1f1cd5d4141b90e54562b7a0 -->
+
 `handlers.AdmissionHandler.WithNamespacedPolicyDenial()` (`pkg/webhooks/handlers/namespaced.go`)
 denies creates, and updates that change `spec`, of the five `policies.kyverno.io` Namespaced* kinds
-when `--enableNamespacedPolicies` is false (the default). Deletes delegate to the inner handler;
+when `--enableNamespacedPolicies` is false. The flag defaults to `true` in this release; a future release
+will default it to `false`. Deletes delegate to the inner handler;
 updates that leave `spec` unchanged are allowed without delegating, so an inactive spec that fails
 validation (for example an ivpol credential-scope violation) is not revalidated and the object can
 still be relabeled or have its finalizers removed. It is wired on the `/policyvalidate` route *inside* `WithSubResourceFilter()`
 (unlike the legacy gate), so status writes are never denied. Policies whose `spec.evaluation.mode` belongs
 to another controller (Kyverno Authz) and CEL `PolicyException` are not gated here.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Two separate PolicyException admission handlers exist, on purpose
 
