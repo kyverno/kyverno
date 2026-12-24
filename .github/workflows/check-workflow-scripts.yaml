@@ -15,8 +15,11 @@ on:
       - release-*
     paths:
       - .github/tests/**
+      - .github/issue-management.json
       - .github/workflows/check-workflow-scripts.yaml
       - .github/workflows/e2e-gate.yaml
+      - .github/workflows/issue-queue-triage.md
+      - .github/workflows/issue-triage-label.yaml
       - .github/workflows/check-kdp.yaml
       - .github/workflows/kdp-stale.yaml
       - .github/workflows/kdp-approval.yaml
