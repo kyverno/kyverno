@@ -11,7 +11,11 @@ import (
 
 const crdsFolder = "crds"
 
-//go:embed crds
+// discoveryCrdsFolder holds CRDs used only for offline RESTMapper discovery, not for the policy
+// schema set returned by Crds().
+const discoveryCrdsFolder = "crds-discovery"
+
+//go:embed crds crds-discovery
 var crdsFs embed.FS
 
 //go:embed api-group-resources.json

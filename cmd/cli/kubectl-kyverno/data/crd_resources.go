@@ -43,6 +43,11 @@ var bundledCRDGroupResources = sync.OnceValues(func() ([]*restmapper.APIGroupRes
 	if err != nil {
 		return nil, err
 	}
+	discoveryPaths, err := fs.Glob(crdsFs, discoveryCrdsFolder+"/*.yaml")
+	if err != nil {
+		return nil, err
+	}
+	paths = append(paths, discoveryPaths...)
 	out := make([]*restmapper.APIGroupResources, 0, len(paths))
 	for _, p := range paths {
 		data, err := crdsFs.ReadFile(p)

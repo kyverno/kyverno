@@ -1,6 +1,7 @@
 package data
 
 import (
+	"io/fs"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -10,6 +11,22 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/restmapper"
 )
+
+// Report CRDs are embedded only for offline discovery; the policy schema set used to validate
+// policy documents must not include them.
+func TestPolicySchemaSetExcludesDiscoveryOnlyCRDs(t *testing.T) {
+	crds, err := Crds()
+	require.NoError(t, err)
+	for _, name := range []string{
+		"wgpolicyk8s.io_policyreports.yaml",
+		"wgpolicyk8s.io_clusterpolicyreports.yaml",
+		"reports.kyverno.io_ephemeralreports.yaml",
+		"reports.kyverno.io_clusterephemeralreports.yaml",
+	} {
+		_, err := fs.Stat(crds, name)
+		assert.ErrorIs(t, err, fs.ErrNotExist, "%s must not be in the policy schema set", name)
+	}
+}
 
 func TestAPIGroupResourcesIncludesBundledCRDs(t *testing.T) {
 	groups, err := APIGroupResources()

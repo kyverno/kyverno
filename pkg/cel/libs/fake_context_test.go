@@ -558,6 +558,26 @@ func TestFakeGenerateResources_NamespacedPolicyAllowsTypedNamespacedList(t *test
 	assert.Equal(t, "tenant-ns", cp.GetGeneratedResources()[0].GetNamespace())
 }
 
+// A list item that carries kind but omits apiVersion inherits the list's apiVersion.
+func TestFakeGenerateResources_ListItemInheritsAPIVersion(t *testing.T) {
+	cp := NewFakeContextProvider()
+	cp.SetRESTMapper(fakeScopeTestRESTMapper())
+	cp.SetGenerateContext("test-ngpol", "tenant-ns", "trigger", "default", "v1", "", "ConfigMap", "trigger-uid", false, false)
+
+	list := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMapList",
+		"items": []any{
+			map[string]any{"kind": "ConfigMap", "metadata": map[string]any{"name": "inherited"}},
+		},
+	}
+	require.NoError(t, cp.GenerateResources("tenant-ns", []map[string]any{list}))
+	require.Len(t, cp.GetGeneratedResources(), 1)
+	assert.Equal(t, "v1", cp.GetGeneratedResources()[0].GetAPIVersion())
+	assert.Equal(t, "ConfigMap", cp.GetGeneratedResources()[0].GetKind())
+	assert.Equal(t, "tenant-ns", cp.GetGeneratedResources()[0].GetNamespace())
+}
+
 // When the offline mapper does not know a generated kind, a namespaced policy must not be assumed
 // to generate a namespaced resource; the scope is reported as indeterminate.
 func TestFakeGenerateResources_NamespacedPolicyRejectsUnknownScope(t *testing.T) {

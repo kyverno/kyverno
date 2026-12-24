@@ -299,13 +299,10 @@ func printTestResult(
 							rows = append(rows, resourceRows...)
 						} else {
 							generatedResources := rule.GeneratedResources()
-							if len(generatedResources) == 0 || rule.Status() == engineapi.RuleStatusError {
-								// A rule error can carry resources generated before the failure; compare
-								// the rule outcome instead of those partial resources.
+							if len(generatedResources) == 0 {
 								ok, message, reason := checkRuleResultOnly(test, response, rule)
 								resourceRows := createRowsAccordingToResults(test, rc, &testCount, ruleName, ok, message, reason, resourceDisplayPath(resource))
 								rows = append(rows, resourceRows...)
-								continue
 							}
 							for _, r := range generatedResources {
 								ok, message, reason := checkResult(test, fs, resourcePath, response, rule, *r, removeColor)
