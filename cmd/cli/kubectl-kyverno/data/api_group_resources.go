@@ -5,61 +5,103 @@ import (
 	"k8s.io/client-go/restmapper"
 )
 
+type mergedGroup struct {
+	group         metav1.APIGroup
+	versionOrder  map[string]struct{}
+	resources     map[string]map[string]metav1.APIResource
+	resourceOrder map[string][]string
+}
+
 // MergeAPIGroupResources combines API group resource mappings from sources in order. Entries from
 // later sources override earlier entries with the same group, version and resource name, while
-// groups and versions are combined so multiple CRDs in one group produce one mapping. This keeps
-// caller-supplied CRDs authoritative and avoids duplicate mappings for a group/version/kind.
+// groups and versions are combined so multiple CRDs in one group produce one mapping. When a later
+// source supplies a resource in some versions, earlier mappings of that resource in other versions
+// are removed so a supplied CRD replaces the bundled definition rather than leaving stale version
+// mappings.
 func MergeAPIGroupResources(sources ...[]*restmapper.APIGroupResources) []*restmapper.APIGroupResources {
-	groups := make([]*restmapper.APIGroupResources, 0)
-	byName := map[string]*restmapper.APIGroupResources{}
-	resourceIndex := map[string]map[string]map[string]int{}
+	groups := make([]string, 0)
+	byName := map[string]*mergedGroup{}
+
+	ensureVersion := func(group *mergedGroup, version, groupVersion string) {
+		if _, ok := group.versionOrder[version]; ok {
+			return
+		}
+		if groupVersion == "" {
+			groupVersion = version
+			if group.group.Name != "" {
+				groupVersion = group.group.Name + "/" + version
+			}
+		}
+		group.versionOrder[version] = struct{}{}
+		group.resources[version] = map[string]metav1.APIResource{}
+		group.group.Versions = append(group.group.Versions, metav1.GroupVersionForDiscovery{
+			GroupVersion: groupVersion,
+			Version:      version,
+		})
+	}
 
 	add := func(entry *restmapper.APIGroupResources) {
 		if entry == nil {
 			return
 		}
 		name := entry.Group.Name
-		merged, ok := byName[name]
+		group, ok := byName[name]
 		if !ok {
-			merged = &restmapper.APIGroupResources{
-				Group:              metav1.APIGroup{Name: name},
-				VersionedResources: map[string][]metav1.APIResource{},
+			group = &mergedGroup{
+				group:         metav1.APIGroup{Name: name},
+				versionOrder:  map[string]struct{}{},
+				resources:     map[string]map[string]metav1.APIResource{},
+				resourceOrder: map[string][]string{},
 			}
-			byName[name] = merged
-			groups = append(groups, merged)
-			resourceIndex[name] = map[string]map[string]int{}
+			byName[name] = group
+			groups = append(groups, name)
 		}
 
-		seenVersions := map[string]bool{}
-		for _, version := range merged.Group.Versions {
-			seenVersions[version.Version] = true
-		}
 		for _, version := range entry.Group.Versions {
-			if !seenVersions[version.Version] {
-				merged.Group.Versions = append(merged.Group.Versions, version)
-				seenVersions[version.Version] = true
-			}
+			ensureVersion(group, version.Version, version.GroupVersion)
+		}
+		for version := range entry.VersionedResources {
+			ensureVersion(group, version, "")
 		}
 		if entry.Group.PreferredVersion.Version != "" {
-			merged.Group.PreferredVersion = entry.Group.PreferredVersion
+			group.group.PreferredVersion = entry.Group.PreferredVersion
+		}
+
+		// A later source supplying a resource replaces all earlier mappings for that resource,
+		// including earlier versions the later source does not serve.
+		suppliedVersions := map[string]map[string]struct{}{}
+		for version, resources := range entry.VersionedResources {
+			for _, resource := range resources {
+				if suppliedVersions[resource.Name] == nil {
+					suppliedVersions[resource.Name] = map[string]struct{}{}
+				}
+				suppliedVersions[resource.Name][version] = struct{}{}
+			}
+		}
+		for version, resources := range group.resources {
+			kept := make([]string, 0, len(group.resourceOrder[version]))
+			for _, resourceName := range group.resourceOrder[version] {
+				versions, replaced := suppliedVersions[resourceName]
+				if !replaced {
+					kept = append(kept, resourceName)
+					continue
+				}
+				if _, served := versions[version]; served {
+					kept = append(kept, resourceName)
+					continue
+				}
+				delete(resources, resourceName)
+			}
+			group.resourceOrder[version] = kept
 		}
 
 		for version, resources := range entry.VersionedResources {
-			index, ok := resourceIndex[name][version]
-			if !ok {
-				index = map[string]int{}
-				resourceIndex[name][version] = index
-			}
-			existing := merged.VersionedResources[version]
 			for _, resource := range resources {
-				if i, exists := index[resource.Name]; exists {
-					existing[i] = resource
-					continue
+				if _, exists := group.resources[version][resource.Name]; !exists {
+					group.resourceOrder[version] = append(group.resourceOrder[version], resource.Name)
 				}
-				index[resource.Name] = len(existing)
-				existing = append(existing, resource)
+				group.resources[version][resource.Name] = resource
 			}
-			merged.VersionedResources[version] = existing
 		}
 	}
 
@@ -68,5 +110,28 @@ func MergeAPIGroupResources(sources ...[]*restmapper.APIGroupResources) []*restm
 			add(entry)
 		}
 	}
-	return groups
+
+	out := make([]*restmapper.APIGroupResources, 0, len(groups))
+	for _, name := range groups {
+		group := byName[name]
+		out = append(out, &restmapper.APIGroupResources{
+			Group:              group.group,
+			VersionedResources: serializeVersionedResources(group),
+		})
+	}
+	return out
+}
+
+func serializeVersionedResources(group *mergedGroup) map[string][]metav1.APIResource {
+	versioned := make(map[string][]metav1.APIResource, len(group.resources))
+	for version, resources := range group.resources {
+		ordered := make([]metav1.APIResource, 0, len(resources))
+		for _, name := range group.resourceOrder[version] {
+			if resource, ok := resources[name]; ok {
+				ordered = append(ordered, resource)
+			}
+		}
+		versioned[version] = ordered
+	}
+	return versioned
 }

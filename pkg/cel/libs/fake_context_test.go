@@ -492,7 +492,7 @@ func TestFakeGenerateResources_ClusterScopedPolicyClearsNamespace(t *testing.T) 
 		"apiVersion": "v1",
 		"kind":       "NamespaceList",
 		"items": []any{
-			map[string]any{"metadata": map[string]any{"name": "ns-one"}},
+			map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "ns-one"}},
 		},
 	}
 	require.NoError(t, cp.GenerateResources("tenant-ns", []map[string]any{list}))
@@ -502,8 +502,26 @@ func TestFakeGenerateResources_ClusterScopedPolicyClearsNamespace(t *testing.T) 
 	assert.Equal(t, "v1", cp.GetGeneratedResources()[0].GetAPIVersion())
 }
 
-// Items of a typed list may omit apiVersion and kind. They inherit them from the list so the scope
-// check sees the item's actual type.
+// List items that omit kind cannot be typed safely from the list kind alone.
+func TestFakeGenerateResources_RejectsListItemWithoutKind(t *testing.T) {
+	cp := NewFakeContextProvider()
+	cp.SetRESTMapper(fakeScopeTestRESTMapper())
+	cp.SetGenerateContext("test-gpol", "", "trigger", "tenant-ns", "v1", "", "ConfigMap", "trigger-uid", false, false)
+
+	list := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "NamespaceList",
+		"items": []any{
+			map[string]any{"metadata": map[string]any{"name": "ns-one"}},
+		},
+	}
+	err := cp.GenerateResources("tenant-ns", []map[string]any{list})
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "unable to determine item kind")
+	assert.Empty(t, cp.GetGeneratedResources())
+}
+
+// List items keep their own type metadata, so scope checks see the item's actual type.
 func TestFakeGenerateResources_NamespacedPolicyRejectsTypedClusterScopedList(t *testing.T) {
 	cp := NewFakeContextProvider()
 	cp.SetRESTMapper(fakeScopeTestRESTMapper())
@@ -511,9 +529,9 @@ func TestFakeGenerateResources_NamespacedPolicyRejectsTypedClusterScopedList(t *
 
 	list := map[string]any{
 		"apiVersion": "v1",
-		"kind":       "NamespaceList",
+		"kind":       "List",
 		"items": []any{
-			map[string]any{"metadata": map[string]any{"name": "should-not-exist"}},
+			map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "should-not-exist"}},
 		},
 	}
 	err := cp.GenerateResources("tenant-ns", []map[string]any{list})
@@ -531,7 +549,7 @@ func TestFakeGenerateResources_NamespacedPolicyAllowsTypedNamespacedList(t *test
 		"apiVersion": "v1",
 		"kind":       "ConfigMapList",
 		"items": []any{
-			map[string]any{"metadata": map[string]any{"name": "allowed"}},
+			map[string]any{"apiVersion": "v1", "kind": "ConfigMap", "metadata": map[string]any{"name": "allowed"}},
 		},
 	}
 	require.NoError(t, cp.GenerateResources("tenant-ns", []map[string]any{list}))
@@ -558,8 +576,23 @@ func TestFakeGenerateResources_NamespacedPolicyRejectsUnknownScope(t *testing.T)
 	assert.Empty(t, cp.GetGeneratedResources())
 }
 
-// A CRD may define a listKind that is not <kind>List; the item kind cannot be inferred from the
-// list kind safely, so untyped items are rejected instead of being assigned a guessed kind.
+func TestFakeGenerateResources_ClusterScopedPolicyRejectsUnknownScope(t *testing.T) {
+	cp := NewFakeContextProvider()
+	cp.SetRESTMapper(fakeScopeTestRESTMapper())
+	cp.SetGenerateContext("test-gpol", "", "trigger", "tenant-ns", "v1", "", "ConfigMap", "trigger-uid", false, false)
+
+	err := cp.GenerateResources("tenant-ns", []map[string]any{{
+		"apiVersion": "example.com/v1",
+		"kind":       "Widget",
+		"metadata":   map[string]any{"name": "widget"},
+	}})
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "unable to determine scope")
+	assert.Empty(t, cp.GetGeneratedResources())
+}
+
+// A CRD may define a listKind that is not <kind>List; untyped list items are rejected instead of
+// being assigned a guessed kind.
 func TestFakeGenerateResources_RejectsCustomListKindWithUntypedItems(t *testing.T) {
 	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Group: "example.com", Version: "v1"}})
 	mapper.Add(schema.GroupVersionKind{Group: "example.com", Version: "v1", Kind: "Cat"}, meta.RESTScopeNamespace)

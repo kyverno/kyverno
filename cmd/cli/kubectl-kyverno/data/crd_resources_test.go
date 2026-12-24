@@ -104,6 +104,41 @@ func TestMergeAPIGroupResources(t *testing.T) {
 	assert.Equal(t, meta.RESTScopeNameNamespace, mapping.Scope.Name())
 }
 
+func TestMergeAPIGroupResourcesReplacesOmittedVersions(t *testing.T) {
+	base := []*restmapper.APIGroupResources{{
+		Group: metav1.APIGroup{
+			Name:             "wgpolicyk8s.io",
+			Versions:         []metav1.GroupVersionForDiscovery{{GroupVersion: "wgpolicyk8s.io/v1alpha2", Version: "v1alpha2"}},
+			PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "wgpolicyk8s.io/v1alpha2", Version: "v1alpha2"},
+		},
+		VersionedResources: map[string][]metav1.APIResource{
+			"v1alpha2": {
+				{Name: "policyreports", Kind: "PolicyReport", Namespaced: true},
+				{Name: "clusterpolicyreports", Kind: "ClusterPolicyReport", Namespaced: false},
+			},
+		},
+	}}
+	overrides := []*restmapper.APIGroupResources{{
+		Group: metav1.APIGroup{
+			Name:             "wgpolicyk8s.io",
+			Versions:         []metav1.GroupVersionForDiscovery{{GroupVersion: "wgpolicyk8s.io/v1", Version: "v1"}},
+			PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "wgpolicyk8s.io/v1", Version: "v1"},
+		},
+		VersionedResources: map[string][]metav1.APIResource{
+			"v1": {{Name: "policyreports", Kind: "PolicyReport", Namespaced: false}},
+		},
+	}}
+
+	merged := MergeAPIGroupResources(base, overrides)
+	require.Len(t, merged, 1)
+	// The supplied CRD serves only v1; the bundled v1alpha2 mapping for the same resource must
+	// not remain available, while unrelated resources in the group are preserved.
+	require.Len(t, merged[0].VersionedResources["v1alpha2"], 1)
+	assert.Equal(t, "clusterpolicyreports", merged[0].VersionedResources["v1alpha2"][0].Name)
+	require.Len(t, merged[0].VersionedResources["v1"], 1)
+	assert.False(t, merged[0].VersionedResources["v1"][0].Namespaced)
+}
+
 func TestMergeAPIGroupResourcesCombinesSameGroup(t *testing.T) {
 	entry := func(kind, plural string) *restmapper.APIGroupResources {
 		return &restmapper.APIGroupResources{

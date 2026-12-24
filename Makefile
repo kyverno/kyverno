@@ -649,6 +649,8 @@ codegen-cli-api-group-resources: $(KIND)
 codegen-cli-crds: ## Copy generated CRDs to embed in the CLI
 codegen-cli-crds: codegen-crds-kyverno
 codegen-cli-crds: codegen-crds-policies
+codegen-cli-crds: codegen-crds-policyreport
+codegen-cli-crds: codegen-crds-reports
 codegen-cli-crds: codegen-crds-cli
 	@echo Copy generated CRDs to embed in the CLI... >&2
 	@rm -rf cmd/cli/kubectl-kyverno/data/crds && mkdir -p cmd/cli/kubectl-kyverno/data/crds

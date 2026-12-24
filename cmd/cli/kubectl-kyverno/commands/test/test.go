@@ -189,6 +189,34 @@ func runTest(ctx context.Context, out io.Writer, testCase test.TestCase, registr
 		genericPolicies = append(genericPolicies, engineapi.NewMutatingAdmissionPolicy(&pol))
 	}
 
+	// Load CRD scopes before parsing resources so custom cluster-scoped resources do not get a
+	// default namespace while they are being prepared for matching.
+	if len(testCase.Test.ClusterResources) > 0 {
+		allCRDs := []*apiextensionsv1.CustomResourceDefinition{}
+		for _, p := range path.GetFullPaths(testCase.Test.ClusterResources, testDir, isGit) {
+			src, err := common.LoadYAML(testCase.Fs, p, func() *v1alpha1.ClusterResource {
+				return &v1alpha1.ClusterResource{}
+			})
+			if err != nil {
+				return nil, fmt.Errorf("error: failed to load Kubernetes resources: %s", err)
+			}
+			for _, crdFullPath := range path.GetFullPaths(src.Spec.CRDs, testDir, isGit) {
+				crd, err := common.LoadYAML(testCase.Fs, crdFullPath, func() *apiextensionsv1.CustomResourceDefinition {
+					return &apiextensionsv1.CustomResourceDefinition{}
+				})
+				if err != nil {
+					return nil, fmt.Errorf("error: failed to load CRDs from path %s: %s", crdFullPath, err)
+				}
+				allCRDs = append(allCRDs, crd)
+			}
+		}
+		if len(allCRDs) > 0 {
+			if err := common.AddCRDResourceGroups(allCRDs...); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	fmt.Fprintln(out, "  Loading resources", "...")
 	resourceFullPath := path.GetFullPaths(testCase.Test.Resources, testDir, isGit)
 	resources, err := common.GetResourceAccordingToResourcePath(out, testCase.Fs, resourceFullPath, false, genericPolicies, dClient, "", false, false, testDir, loader.ResourceOptions{}, false)

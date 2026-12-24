@@ -186,24 +186,15 @@ func (cp *FakeContextProvider) isNamespacedResource(apiVersion, kind string) (bo
 		return true, nil
 	}
 	if apiVersion == "" || kind == "" {
-		if cp.policyNamespace != "" {
-			return false, indeterminateScopeError(apiVersion, kind, nil)
-		}
-		return true, nil
+		return false, indeterminateScopeError(apiVersion, kind, nil)
 	}
 	groupVersion, err := schema.ParseGroupVersion(apiVersion)
 	if err != nil {
-		if cp.policyNamespace != "" {
-			return false, indeterminateScopeError(apiVersion, kind, err)
-		}
-		return true, nil
+		return false, indeterminateScopeError(apiVersion, kind, err)
 	}
 	r, err := cp.restMapper.RESTMapping(schema.GroupKind{Group: groupVersion.Group, Kind: kind}, groupVersion.Version)
 	if err != nil || r.Scope == nil {
-		if cp.policyNamespace != "" {
-			return false, indeterminateScopeError(apiVersion, kind, err)
-		}
-		return true, nil
+		return false, indeterminateScopeError(apiVersion, kind, err)
 	}
 	return r.Scope.Name() == meta.RESTScopeNameNamespace, nil
 }
@@ -227,7 +218,7 @@ func (cp *FakeContextProvider) GenerateResources(namespace string, dataList []ma
 	for _, data := range dataList {
 		resource := &unstructured.Unstructured{Object: data}
 
-		items, err := generatedItems(resource, cp.restMapper)
+		items, err := generatedItems(resource)
 		if err != nil {
 			return err
 		}

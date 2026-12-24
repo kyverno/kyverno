@@ -591,13 +591,17 @@ func TestGenerateResources_NamespacedPolicyRejectsTypedClusterScopedList(t *test
 
 	list := map[string]any{
 		"apiVersion": "rbac.authorization.k8s.io/v1",
-		"kind":       "ClusterRoleBindingList",
+		"kind":       "List",
 		"items": []any{
-			map[string]any{"metadata": map[string]any{"name": "escalate"}},
+			map[string]any{
+				"apiVersion": "rbac.authorization.k8s.io/v1",
+				"kind":       "ClusterRoleBinding",
+				"metadata":   map[string]any{"name": "escalate"},
+			},
 		},
 	}
 	err := cp.GenerateResources("tenant-ns", []map[string]any{list})
-	assert.Error(t, err, "namespaced policy must not generate a cluster-scoped typed list")
+	assert.Error(t, err, "namespaced policy must not generate a cluster-scoped list item")
 	assert.Contains(t, err.Error(), "cross-scope generation denied")
 	assert.Empty(t, cp.GetGeneratedResources())
 }
@@ -613,11 +617,35 @@ func TestGenerateResources_NamespacedPolicyAllowsTypedNamespacedList(t *testing.
 		"apiVersion": "v1",
 		"kind":       "ConfigMapList",
 		"items": []any{
-			map[string]any{"metadata": map[string]any{"name": "data"}},
+			map[string]any{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"metadata":   map[string]any{"name": "data"},
+			},
 		},
 	}
 	require.NoError(t, cp.GenerateResources("tenant-ns", []map[string]any{list}))
 	require.Len(t, cp.GetGeneratedResources(), 1)
 	assert.Equal(t, "ConfigMap", cp.GetGeneratedResources()[0].GetKind())
 	assert.Equal(t, "tenant-ns", cp.GetGeneratedResources()[0].GetNamespace())
+}
+
+func TestGenerateResources_RejectsListItemWithoutKind(t *testing.T) {
+	cp := &contextProvider{
+		cliEvaluation: true,
+		restMapper:    generateTestRESTMapper(),
+	}
+	cp.SetGenerateContext("test-gpol", "", "trigger", "tenant-ns", "v1", "", "ConfigMap", "trigger-uid", false, false)
+
+	list := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMapList",
+		"items": []any{
+			map[string]any{"metadata": map[string]any{"name": "data"}},
+		},
+	}
+	err := cp.GenerateResources("tenant-ns", []map[string]any{list})
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "unable to determine item kind")
+	assert.Empty(t, cp.GetGeneratedResources())
 }
