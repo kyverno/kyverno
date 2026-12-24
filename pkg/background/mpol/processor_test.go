@@ -3184,3 +3184,220 @@ func TestProcess_NonTriggerErrorUsesDefaultRetryLimit(t *testing.T) {
 	assert.True(t, apierrors.IsNotFound(err), "permanent non-trigger error should still delete UR at DefaultURRetryLimit")
 	assert.Empty(t, events.events)
 }
+
+type forbiddenGetClient struct {
+	dclient.Interface
+	forbiddenKind string
+	getCalls      int
+}
+
+func (c *forbiddenGetClient) GetResource(ctx context.Context, apiVersion, kind, namespace, name string, subresources ...string) (*unstructured.Unstructured, error) {
+	if c.forbiddenKind == "" || kind == c.forbiddenKind {
+		c.getCalls++
+		return nil, apierrors.NewForbidden(
+			schema.GroupResource{Resource: strings.ToLower(kind) + "s"},
+			name,
+			errors.New("background controller cannot get resource"),
+		)
+	}
+	return c.Interface.GetResource(ctx, apiVersion, kind, namespace, name, subresources...)
+}
+
+// TestProcess_ForbiddenTriggerReadUsesDefaultRetryLimitAndDoesNotMutate verifies that
+// a Forbidden error while reading a static-target trigger (e.g., named CREATE on a
+// Secret) is preserved through common.GetResource, is NOT classified as
+// triggerNotVerifiedError, drops at DefaultURRetryLimit instead of receiving the
+// extended retry budget, and does not evaluate or mutate the target.
+func TestProcess_ForbiddenTriggerReadUsesDefaultRetryLimitAndDoesNotMutate(t *testing.T) {
+	p, baseClient, kClient, ur, events := newTriggerRetryFixture(t, "1")
+	ctx := context.Background()
+
+	// Use a named CREATE on a Secret (no UID), hitting common.GetResource's name-only branch.
+	secretRaw, err := json.Marshal(map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Secret",
+		"metadata": map[string]any{
+			"name":      "trigger-secret",
+			"namespace": "default",
+		},
+	})
+	require.NoError(t, err)
+
+	ur.Spec.Resource = kyverno.ResourceSpec{
+		APIVersion: "v1",
+		Kind:       "Secret",
+		Namespace:  "default",
+		Name:       "trigger-secret",
+	}
+	ur.Spec.Context.AdmissionRequestInfo.Operation = admissionv1.Create
+	ur.Spec.Context.AdmissionRequestInfo.AdmissionRequest = &admissionv1.AdmissionRequest{
+		Operation: admissionv1.Create,
+		Kind:      metav1.GroupVersionKind{Group: "", Version: "v1", Kind: "Secret"},
+		Namespace: "default",
+		Name:      "trigger-secret",
+		UID:       "req-uid-secret",
+		Object:    runtime.RawExtension{Raw: secretRaw},
+	}
+	ur.Status.RetryCount = common.DefaultURRetryLimit + 1
+	_, err = kClient.KyvernoV2().UpdateRequests(config.KyvernoNamespace()).Update(ctx, ur, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	_, err = kClient.KyvernoV2().UpdateRequests(config.KyvernoNamespace()).UpdateStatus(ctx, ur, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	fc := &forbiddenGetClient{Interface: baseClient, forbiddenKind: "Secret"}
+	p.client = fc
+	eng := p.engine.(*capturingRequestEngine)
+
+	// Confirm resolveTriggerForTargets preserves apierrors.IsForbidden and does NOT wrap in triggerNotVerifiedError.
+	_, _, resolveErr := p.resolveTriggerForTargets(ctx, ur, true)
+	require.Error(t, resolveErr)
+	assert.True(t, apierrors.IsForbidden(resolveErr), "expected apierrors.IsForbidden to be preserved, got: %v", resolveErr)
+	var notVerified *triggerNotVerifiedError
+	assert.False(t, errors.As(resolveErr, &notVerified), "Forbidden error must not be classified as triggerNotVerifiedError")
+
+	// Process must drop the UR at DefaultURRetryLimit (not extended retry) without mutating target-cm.
+	require.NoError(t, p.Process(ur))
+	_, err = kClient.KyvernoV2().UpdateRequests(config.KyvernoNamespace()).Get(ctx, ur.GetName(), metav1.GetOptions{})
+	assert.True(t, apierrors.IsNotFound(err), "Forbidden trigger error should delete UR at DefaultURRetryLimit")
+	assert.Empty(t, eng.capturedRequests, "policy engine must not be evaluated when trigger read is forbidden")
+	assert.Empty(t, events.events, "Forbidden error must follow normal error path, not extended-retry drop event")
+
+	target, err := baseClient.GetResource(ctx, "v1", "ConfigMap", "default", "target-cm")
+	require.NoError(t, err)
+	assert.Empty(t, target.GetLabels()["mutated"], "target must not be mutated when trigger read is forbidden")
+	assert.GreaterOrEqual(t, fc.getCalls, 1)
+}
+
+// TestProcess_ForbiddenTriggerBypassesExtendedRetry_AllPaths checks that Forbidden
+// errors on UPDATE, DELETE, and subresource trigger reads are never wrapped as
+// triggerNotVerifiedError.
+func TestProcess_ForbiddenTriggerBypassesExtendedRetry_AllPaths(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name        string
+		op          admissionv1.Operation
+		subresource string
+		uid         string
+	}{
+		{name: "update", op: admissionv1.Update, uid: "trigger-uid-1"},
+		{name: "delete", op: admissionv1.Delete, uid: "trigger-uid-1"},
+		{name: "subresource", op: admissionv1.Update, subresource: "status", uid: "trigger-uid-1"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, baseClient, _, ur, _ := newTriggerRetryFixture(t, "1")
+			p.client = &forbiddenGetClient{Interface: baseClient, forbiddenKind: "ConfigMap"}
+			restMapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Version: "v1"}})
+			restMapper.Add(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}, meta.RESTScopeNamespace)
+			p.mapper = restMapper
+
+			raw, err := json.Marshal(map[string]any{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"metadata": map[string]any{
+					"name":            "trigger-cm",
+					"namespace":       "default",
+					"uid":             tc.uid,
+					"resourceVersion": "1",
+				},
+			})
+			require.NoError(t, err)
+
+			ur.Spec.Context.AdmissionRequestInfo.Operation = tc.op
+			ar := &admissionv1.AdmissionRequest{
+				Operation:   tc.op,
+				Kind:        metav1.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"},
+				Resource:    metav1.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"},
+				SubResource: tc.subresource,
+				Namespace:   "default",
+				Name:        "trigger-cm",
+				UID:         "req-uid-1",
+				Object:      runtime.RawExtension{Raw: raw},
+				OldObject:   runtime.RawExtension{Raw: raw},
+			}
+			ur.Spec.Context.AdmissionRequestInfo.AdmissionRequest = ar
+
+			_, _, resolveErr := p.resolveTriggerForTargets(ctx, ur, true)
+			require.Error(t, resolveErr)
+			assert.True(t, apierrors.IsForbidden(resolveErr), "expected Forbidden error, got: %v", resolveErr)
+			var notVerified *triggerNotVerifiedError
+			assert.False(t, errors.As(resolveErr, &notVerified), "Forbidden error must not be wrapped as triggerNotVerifiedError")
+		})
+	}
+}
+
+// TestProcess_ExpressionTarget_GenerateNameCreateFailsWithoutEvaluating verifies that
+// expression-target policies reject generateName CREATE triggers lacking name and UID
+// before evaluating target expressions or mutations, and do not enter the extended
+// triggerNotVerifiedError retry budget.
+func TestProcess_ExpressionTarget_GenerateNameCreateFailsWithoutEvaluating(t *testing.T) {
+	p, baseClient, _, _, events := newTriggerRetryFixture(t, "1")
+	ctx := context.Background()
+
+	mpol := &policiesv1beta1.MutatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "expr-mpol"},
+		Spec: policiesv1beta1.MutatingPolicySpec{
+			TargetMatchConstraints: &policiesv1beta1.TargetMatchConstraints{
+				Expression: "object",
+			},
+		},
+	}
+
+	raw, err := json.Marshal(map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata": map[string]any{
+			"generateName": "app-",
+			"namespace":    "default",
+		},
+	})
+	require.NoError(t, err)
+
+	ur := &kyvernov2.UpdateRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "ur-expr-genname", Namespace: config.KyvernoNamespace()},
+		Spec: kyvernov2.UpdateRequestSpec{
+			Type:   kyvernov2.CELMutate,
+			Policy: "expr-mpol",
+			Context: kyvernov2.UpdateRequestSpecContext{
+				AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+					Operation: admissionv1.Create,
+					AdmissionRequest: &admissionv1.AdmissionRequest{
+						Operation: admissionv1.Create,
+						Kind:      metav1.GroupVersionKind{Group: "", Version: "v1", Kind: "Pod"},
+						Namespace: "default",
+						UID:       "req-uid-genname",
+						Object:    runtime.RawExtension{Raw: raw},
+					},
+				},
+			},
+		},
+		Status: kyvernov2.UpdateRequestStatus{
+			State:      kyvernov2.Pending,
+			RetryCount: common.DefaultURRetryLimit + 1,
+		},
+	}
+
+	kClient := fake.NewSimpleClientset(mpol, ur)
+	p.kyvernoClient = kClient
+	p.statusControl = common.NewStatusControl(kClient, nil)
+	eng := p.engine.(*capturingRequestEngine)
+
+	// Confirm resolveTriggerForTargets fails closed for expression targets (not triggerNotVerifiedError).
+	_, _, resolveErr := p.resolveTriggerForTargets(ctx, ur, false)
+	require.Error(t, resolveErr)
+	var notVerified *triggerNotVerifiedError
+	assert.False(t, errors.As(resolveErr, &notVerified), "generateName on expression target must not use extended retry")
+	assert.Contains(t, resolveErr.Error(), "generateName")
+
+	// Process must delete the UR at DefaultURRetryLimit without evaluating or mutating.
+	require.NoError(t, p.Process(ur))
+	_, err = kClient.KyvernoV2().UpdateRequests(config.KyvernoNamespace()).Get(ctx, ur.GetName(), metav1.GetOptions{})
+	assert.True(t, apierrors.IsNotFound(err), "expression-target generateName CREATE should drop at DefaultURRetryLimit")
+	assert.Empty(t, eng.capturedRequests, "engine must not be evaluated for unverified generateName CREATE on expression target")
+	assert.Empty(t, events.events)
+
+	target, err := baseClient.GetResource(ctx, "v1", "ConfigMap", "default", "target-cm")
+	require.NoError(t, err)
+	assert.Empty(t, target.GetLabels()["mutated"], "target must not be mutated for unverified generateName CREATE on expression target")
+}

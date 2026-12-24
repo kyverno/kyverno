@@ -139,7 +139,8 @@ func (p *processor) Process(ur *kyvernov2.UpdateRequest) error {
 		return fmt.Errorf("mutating policy %s is not compiled yet", key)
 	}
 
-	liveTrigger, liveAR, err := p.resolveTrigger(ctx, ur)
+	isExpressionTarget := mpol.GetTargetMatchConstraints().Expression != ""
+	liveTrigger, liveAR, err := p.resolveTriggerForTargets(ctx, ur, !isExpressionTarget)
 	if err != nil {
 		return p.failTriggerResolution(ur, err)
 	}
@@ -570,7 +571,7 @@ func (e *triggerNotVerifiedError) Unwrap() error {
 
 func (p *processor) failTriggerResolution(ur *kyvernov2.UpdateRequest, err error) error {
 	var notVerified *triggerNotVerifiedError
-	if errors.As(err, &notVerified) {
+	if !apierrors.IsForbidden(err) && errors.As(err, &notVerified) {
 		if rlsc, ok := p.statusControl.(common.RetryLimitStatusControlInterface); ok {
 			deleted, _, statusErr := rlsc.FailedWithRetryLimit(ur.GetName(), err.Error(), nil, triggerNotVerifiedRetryLimit)
 			if deleted && p.eventGen != nil {
@@ -663,11 +664,20 @@ func (p *processor) GetPolicy(ur *kyvernov2.UpdateRequest) (v1beta1.MutatingPoli
 // and returns an AdmissionRequest whose Object reflects the live object rather than the
 // potentially rejected admission payload.
 //
+// Expression targets fail closed for generateName CREATE requests that lack both name
+// and UID (matching pre-PR behavior). Static targets may call resolveTriggerForTargets
+// with allowUnverifiedGenerateName=true to preserve compatibility until UR creation moves
+// to the validating phase (https://github.com/kyverno/kyverno/issues/19445).
+//
 // Known gap: because CELMutate UpdateRequests are created in the mutating admission phase
 // (rather than the validating phase), a named CREATE has no UID yet and is matched by
-// name only, and a generateName CREATE has neither name nor UID and still falls back to
-// the admission payload. Moving UR creation to the validating phase is tracked separately.
+// name only, and a static-target generateName CREATE still falls back to the admission
+// payload. Moving UR creation to the validating phase is tracked in #19445.
 func (p *processor) resolveTrigger(ctx context.Context, ur *kyvernov2.UpdateRequest) (*unstructured.Unstructured, *admissionv1.AdmissionRequest, error) {
+	return p.resolveTriggerForTargets(ctx, ur, false)
+}
+
+func (p *processor) resolveTriggerForTargets(ctx context.Context, ur *kyvernov2.UpdateRequest, allowUnverifiedGenerateName bool) (*unstructured.Unstructured, *admissionv1.AdmissionRequest, error) {
 	baseAR := ur.Spec.Context.AdmissionRequestInfo.AdmissionRequest
 	if baseAR == nil {
 		return nil, nil, nil
@@ -701,8 +711,12 @@ func (p *processor) resolveTrigger(ctx context.Context, ur *kyvernov2.UpdateRequ
 		}
 		live, err := p.client.GetResource(ctx, urResource.GetAPIVersion(), urResource.GetKind(), namespace, urResource.GetName())
 		if err != nil && !apierrors.IsNotFound(err) {
-			return nil, nil, &triggerNotVerifiedError{err: fmt.Errorf("failed to verify deletion of trigger resource %s/%s %s/%s with uid %s: %w",
-				urResource.GetAPIVersion(), urResource.GetKind(), urResource.GetNamespace(), urResource.GetName(), urResource.GetUID(), err)}
+			wrapped := fmt.Errorf("failed to verify deletion of trigger resource %s/%s %s/%s with uid %s: %w",
+				urResource.GetAPIVersion(), urResource.GetKind(), urResource.GetNamespace(), urResource.GetName(), urResource.GetUID(), err)
+			if apierrors.IsForbidden(err) {
+				return nil, nil, wrapped
+			}
+			return nil, nil, &triggerNotVerifiedError{err: wrapped}
 		}
 		if live != nil && live.GetUID() == urResource.GetUID() && live.GetDeletionTimestamp() == nil {
 			return nil, nil, &triggerNotVerifiedError{err: fmt.Errorf("trigger resource %s/%s %s/%s with uid %s still exists in the cluster, the delete request may have been rejected by the API server",
@@ -730,13 +744,17 @@ func (p *processor) resolveTrigger(ctx context.Context, ur *kyvernov2.UpdateRequ
 
 	if urResource.GetUID() == "" && urResource.GetName() == "" {
 		if op == admissionv1.Create && urResource.GetGenerateName() != "" {
-			// A generateName CREATE in a mutating webhook has neither name nor UID;
-			// preserve pre-existing evaluation behavior for controller-managed Pods.
-			liveAR := *baseAR
-			if liveAR.Operation == "" {
-				liveAR.Operation = op
+			if allowUnverifiedGenerateName {
+				// A generateName CREATE in a mutating webhook has neither name nor UID;
+				// preserve pre-existing evaluation behavior for static targets until #19445.
+				liveAR := *baseAR
+				if liveAR.Operation == "" {
+					liveAR.Operation = op
+				}
+				return &urResource, &liveAR, nil
 			}
-			return &urResource, &liveAR, nil
+			return nil, nil, fmt.Errorf("trigger resource %s/%s uses generateName without name or uid; cannot verify live state for target expression",
+				urResource.GetAPIVersion(), urResource.GetKind())
 		}
 		return nil, nil, fmt.Errorf("trigger resource %s/%s has neither name nor uid; cannot verify live state",
 			urResource.GetAPIVersion(), urResource.GetKind())
@@ -751,6 +769,9 @@ func (p *processor) resolveTrigger(ctx context.Context, ur *kyvernov2.UpdateRequ
 	}
 	liveTrigger, err := common.GetResource(p.client, triggerSpec, ur.Spec, logger)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			return nil, nil, err
+		}
 		return nil, nil, &triggerNotVerifiedError{err: err}
 	}
 	if err := verifyUpdatePersisted(op, baseAR.OldObject.Raw, liveTrigger); err != nil {
@@ -774,6 +795,9 @@ func (p *processor) getSubresourceTrigger(ctx context.Context, baseAR *admission
 	}
 	live, err := p.client.GetResource(ctx, gvk.GroupVersion().String(), gvk.Kind, baseAR.Namespace, baseAR.Name, baseAR.SubResource)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			return nil, err
+		}
 		return nil, &triggerNotVerifiedError{err: err}
 	}
 	if urUID := urResource.GetUID(); urUID != "" && live.GetUID() != urUID {
