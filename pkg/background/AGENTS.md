@@ -69,18 +69,25 @@ logged, never reflected in UR status.
 
 ## Trigger resolution prefers live state, but the admission payload isn't fully off-limits
 
-This applies to CEL `gpol`, which calls `common.GetTrigger`/`common.GetResource`
-(`pkg/background/common/resource.go`). `mpol` doesn't use this machinery at all (its processor never imports
-these functions) and isn't covered by anything below.
+This applies to CEL `gpol` and `mpol`. `gpol` calls `common.GetResource` and `common.GetTrigger`
+(`pkg/background/common/resource.go`). `mpol`'s `resolveTrigger` / `resolveTriggerForTargets` (`pkg/background/mpol/processor.go`)
+calls `common.GetResource` to look up named/UID-bearing `CREATE`/`UPDATE` triggers (and checks
+`live.ResourceVersion != oldObject.ResourceVersion` when `OldObject` is present so rejected `UPDATE`s
+retry without mutating), calls `p.client.GetResource` to verify `DELETE` triggers, handles subresource
+triggers via `p.mapper.KindFor` + `GetResource(..., subresource)`, fails closed on `generateName`
+`CREATE`s for expression targets, and falls back to the payload for static-target `generateName`
+`CREATE`s that have neither name nor UID (until #19445 moves UR creation to the validating phase).
+`Forbidden` trigger-read errors bypass the extended `triggerNotVerifiedRetryLimit` and fall back to
+the normal `DefaultURRetryLimit` path.
 
 `common.GetResource` looks up the trigger resource **live, by UID** — if the UID isn't found among live resources,
 it refuses to fall back to the UR's recorded admission-request payload and errors instead
 (see https://github.com/kyverno/kyverno/issues/16566): a rejected or superseded admission request must not drive
-policy evaluation. Delete-operation triggers are verified similarly — the controller re-queries the live cluster to
-confirm the deletion actually persisted (and wasn't itself rejected by another webhook) before treating the
-resource as gone.
+policy evaluation. Delete-operation triggers are verified similarly in both `gpol` (`common.GetTrigger`) and
+`mpol` (`resolveTrigger`) — the controller re-queries the live cluster to confirm the deletion actually persisted
+(and wasn't itself rejected by another webhook) before treating the resource as gone.
 
-That said, two real fallbacks to the admission payload exist, and neither is a bug:
+That said, two real fallbacks to the admission payload exist in `gpol` (`common.GetResource`/`getTriggerForCreateOperation`), and neither is a bug:
 - `GetResource`'s final branch (after the UID and name lookups both fall through) decodes
   `AdmissionRequest.Object.Raw`/`OldObject.Raw` directly when the resource spec has **neither** a UID **nor** a
   name — this is reachable from `getTriggerForUpdateOperation`, so "update triggers never use the payload" isn't
