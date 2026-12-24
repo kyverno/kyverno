@@ -97,15 +97,19 @@ safe-outputs:
                                        "-f", f"labels[]={name}"], capture_output=True, text=True).returncode == 0
 
             def remove_label(n, name):
-                """Returns "removed", "absent" (someone removed it already) or "failed", retrying once."""
-                for _ in range(2):
+                """Returns "removed", "absent" (someone removed it already) or "failed", retrying once.
+
+                A 404 on the retry means the first attempt took effect but its response was lost, so it counts
+                as removed, not absent.
+                """
+                for attempt in range(2):
                     r = subprocess.run(["gh", "api", "-X", "DELETE",
                                         f"repos/{REPO}/issues/{n}/labels/{urllib.parse.quote(name, safe='')}"],
                                        capture_output=True, text=True)
                     if r.returncode == 0:
                         return "removed"
                     if "HTTP 404" in (r.stderr or ""):
-                        return "absent"
+                        return "absent" if attempt == 0 else "removed"
                 return "failed"
 
             for item in items:

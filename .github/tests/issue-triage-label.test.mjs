@@ -58,7 +58,7 @@ async function run({ number = 101, state = 'open', labels = [], pullRequest = fa
 }
 
 /** Runs the extracted queue-issue Python script against a stubbed `gh` CLI. */
-// deleteBehavior maps an issue number to { label: '404' | 'fail' } for DELETE label calls.
+// deleteBehavior maps an issue number to { label: '404' | 'fail' | 'lost' } for DELETE label calls.
 function runQueueIssueScript({ liveIssues, selectedIds, items, failAddFor = [], deleteBehavior = {} }) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kyverno-triage-test-'));
   try {
@@ -100,6 +100,14 @@ elif args[:3] == ["api", "-X", "DELETE"]:
     parts = args[3].split("/")
     n, label = parts[-3], urllib.parse.unquote(parts[-1])
     behavior = ${JSON.stringify(deleteBehavior)}.get(n, {}).get(label)
+    if behavior == "lost":
+        # The first DELETE commits but its response is lost; the retry then sees the label already gone.
+        marker = ${JSON.stringify(ghLog)} + f".lost-{n}-{label}"
+        import os
+        if not os.path.exists(marker):
+            open(marker, "w").close()
+            sys.exit(1)
+        behavior = "404"
     if behavior == "404":
         sys.stderr.write("gh: Label does not exist (HTTP 404)\\n")
         sys.exit(1)
@@ -238,7 +246,7 @@ test('EXEMPT labels stay aligned across config and workflows', () => {
 
 test('queue-issue adds the queue label, then removes triage, and rolls back on failure', () => {
   const res = runQueueIssueScript({
-    selectedIds: [10, 11, 12, 13, 14, 15, 16],
+    selectedIds: [10, 11, 12, 13, 14, 15, 16, 17],
     liveIssues: {
       10: { state: 'open', labels: [{ name: 'bug' }, { name: 'triage' }] },
       11: { state: 'open', labels: [{ name: 'bug' }] },
@@ -247,6 +255,7 @@ test('queue-issue adds the queue label, then removes triage, and rolls back on f
       14: { state: 'open', labels: [{ name: 'triage' }] },
       15: { state: 'open', labels: [{ name: 'triage' }] },
       16: { state: 'open', labels: [{ name: 'triage' }] },
+      17: { state: 'open', labels: [{ name: 'triage' }] },
     },
     items: [
       { type: 'queue_issue', issue: '10', queue: 'triage:needs-repro', reason: 'Repro needed.' },
@@ -256,9 +265,14 @@ test('queue-issue adds the queue label, then removes triage, and rolls back on f
       { type: 'queue_issue', issue: '14', queue: 'triage:decision', reason: 'Add fails.' },
       { type: 'queue_issue', issue: '15', queue: 'triage:decision', reason: 'Triage removed after the read.' },
       { type: 'queue_issue', issue: '16', queue: 'triage:scope-review', reason: 'Remove fails.' },
+      { type: 'queue_issue', issue: '17', queue: 'triage:decision', reason: 'Remove response lost.' },
     ],
     failAddFor: [14],
-    deleteBehavior: { 15: { triage: '404' }, 16: { triage: 'fail', 'triage:scope-review': 'fail' } },
+    deleteBehavior: {
+      15: { triage: '404' },
+      16: { triage: 'fail', 'triage:scope-review': 'fail' },
+      17: { triage: 'lost' },
+    },
   });
 
   assert.deepEqual(res.writes, [
@@ -273,10 +287,12 @@ test('queue-issue adds the queue label, then removes triage, and rolls back on f
     'DELETE repos/kyverno/kyverno/issues/16/labels/triage',
     'DELETE repos/kyverno/kyverno/issues/16/labels/triage:scope-review',
     'DELETE repos/kyverno/kyverno/issues/16/labels/triage:scope-review',
+    'POST repos/kyverno/kyverno/issues/17/labels labels[]=triage:decision',
+    'DELETE repos/kyverno/kyverno/issues/17/labels/triage',
+    'DELETE repos/kyverno/kyverno/issues/17/labels/triage',
   ]);
-  assert.equal(res.comments.length, 1);
-  assert.equal(res.comments[0].args[2], '10');
-  assert.match(res.summary, /^## Queued 1 of 7 issues/m);
+  assert.deepEqual(res.comments.map(c => c.args[2]), ['10', '17']);
+  assert.match(res.summary, /^## Queued 2 of 8 issues/m);
   assert.match(res.stdout, /- labelled #10 `triage:needs-repro`/);
   assert.match(res.stdout, /- skipped: #11 already left triage/);
   assert.match(res.stdout, /- skipped: #12 was queued or exempted meanwhile/);
@@ -284,6 +300,7 @@ test('queue-issue adds the queue label, then removes triage, and rolls back on f
   assert.match(res.stdout, /- skipped: #14 could not be labelled/);
   assert.match(res.stdout, /- skipped: #15 left triage meanwhile$/m);
   assert.match(res.stdout, /- skipped: #16 could not leave triage; `triage:scope-review` could not be removed again/);
+  assert.match(res.stdout, /- labelled #17 `triage:decision`/);
 });
 test('facts paginates past triage:* and exempt issues without starving eligible issues', () => {
   const mkNode = (number, labels) => ({
