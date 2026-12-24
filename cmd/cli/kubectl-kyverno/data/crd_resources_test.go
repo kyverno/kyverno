@@ -156,6 +156,48 @@ func TestMergeAPIGroupResourcesReplacesOmittedVersions(t *testing.T) {
 	assert.False(t, merged[0].VersionedResources["v1"][0].Namespaced)
 }
 
+func TestMergeAPIGroupResourcesRemovesOmittedSubresources(t *testing.T) {
+	base := []*restmapper.APIGroupResources{{
+		Group: metav1.APIGroup{
+			Name: "example.com",
+			Versions: []metav1.GroupVersionForDiscovery{
+				{GroupVersion: "example.com/v1", Version: "v1"},
+				{GroupVersion: "example.com/v2", Version: "v2"},
+			},
+			PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "example.com/v2", Version: "v2"},
+		},
+		VersionedResources: map[string][]metav1.APIResource{
+			"v1": {
+				{Name: "widgets", Kind: "Widget", Namespaced: false},
+				{Name: "widgets/status", Kind: "Widget", Namespaced: false},
+			},
+			"v2": {
+				{Name: "widgets", Kind: "Widget", Namespaced: false},
+				{Name: "widgets/status", Kind: "Widget", Namespaced: false},
+			},
+		},
+	}}
+	overrides := []*restmapper.APIGroupResources{{
+		Group: metav1.APIGroup{
+			Name: "example.com",
+			Versions: []metav1.GroupVersionForDiscovery{
+				{GroupVersion: "example.com/v2", Version: "v2"},
+			},
+			PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "example.com/v2", Version: "v2"},
+		},
+		VersionedResources: map[string][]metav1.APIResource{
+			"v2": {{Name: "widgets", Kind: "Widget", Namespaced: true}},
+		},
+	}}
+
+	merged := MergeAPIGroupResources(base, overrides)
+	require.Len(t, merged, 1)
+	assert.Empty(t, merged[0].VersionedResources["v1"])
+	require.Len(t, merged[0].VersionedResources["v2"], 1)
+	assert.Equal(t, "widgets", merged[0].VersionedResources["v2"][0].Name)
+	assert.True(t, merged[0].VersionedResources["v2"][0].Namespaced)
+}
+
 func TestMergeAPIGroupResourcesCombinesSameGroup(t *testing.T) {
 	entry := func(kind, plural string) *restmapper.APIGroupResources {
 		return &restmapper.APIGroupResources{

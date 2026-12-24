@@ -1,6 +1,8 @@
 package data
 
 import (
+	"strings"
+
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/restmapper"
 )
@@ -67,30 +69,35 @@ func MergeAPIGroupResources(sources ...[]*restmapper.APIGroupResources) []*restm
 			group.group.PreferredVersion = entry.Group.PreferredVersion
 		}
 
-		// A later source supplying a resource replaces all earlier mappings for that resource,
-		// including earlier versions the later source does not serve.
+		// A later source supplying a resource replaces all earlier mappings for that resource and
+		// its subresources, including earlier versions the later source does not serve and
+		// subresources the replacement no longer defines.
 		suppliedVersions := map[string]map[string]struct{}{}
+		suppliedParents := map[string]struct{}{}
 		for version, resources := range entry.VersionedResources {
 			for _, resource := range resources {
 				if suppliedVersions[resource.Name] == nil {
 					suppliedVersions[resource.Name] = map[string]struct{}{}
 				}
 				suppliedVersions[resource.Name][version] = struct{}{}
+				suppliedParents[parentResourceName(resource.Name)] = struct{}{}
 			}
 		}
 		for version, resources := range group.resources {
 			kept := make([]string, 0, len(group.resourceOrder[version]))
 			for _, resourceName := range group.resourceOrder[version] {
-				versions, replaced := suppliedVersions[resourceName]
-				if !replaced {
-					kept = append(kept, resourceName)
+				if _, overridden := suppliedParents[parentResourceName(resourceName)]; overridden {
+					versions, exact := suppliedVersions[resourceName]
+					if exact {
+						if _, served := versions[version]; served {
+							kept = append(kept, resourceName)
+							continue
+						}
+					}
+					delete(resources, resourceName)
 					continue
 				}
-				if _, served := versions[version]; served {
-					kept = append(kept, resourceName)
-					continue
-				}
-				delete(resources, resourceName)
+				kept = append(kept, resourceName)
 			}
 			group.resourceOrder[version] = kept
 		}
@@ -120,6 +127,13 @@ func MergeAPIGroupResources(sources ...[]*restmapper.APIGroupResources) []*restm
 		})
 	}
 	return out
+}
+
+func parentResourceName(name string) string {
+	if i := strings.IndexByte(name, '/'); i >= 0 {
+		return name[:i]
+	}
+	return name
 }
 
 func serializeVersionedResources(group *mergedGroup) map[string][]metav1.APIResource {

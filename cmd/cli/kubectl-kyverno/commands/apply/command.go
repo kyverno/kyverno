@@ -299,6 +299,7 @@ func (c *ApplyCommandConfig) applyCommandHelper(ctx context.Context, out io.Writ
 	}
 	crdProcessor := data.NewCRDProcessor(nil)
 	data.InjectProcessor(crdProcessor)
+	c.preloadCRDs()
 
 	var userInfo *kyvernov2.RequestInfo
 	if c.UserInfoPath != "" {
@@ -1423,6 +1424,21 @@ func (c *ApplyCommandConfig) checkExplainCompatible() error {
 		}
 	}
 	return nil
+}
+
+// preloadCRDs makes supplied CRD scopes available while resources are parsed. applyPolicies loads
+// the same CRDs again with its ContinueOnFail error handling, so failures keep their existing
+// behavior; preloading stops at the first error to load the same set of CRDs.
+func (c *ApplyCommandConfig) preloadCRDs() {
+	for _, crdPath := range c.CrdPaths {
+		if strings.TrimSpace(crdPath) == "" {
+			continue
+		}
+		if err := common.LoadCrdsFromPath(crdPath); err != nil {
+			log.Log.V(2).Info(fmt.Sprintf("failed to load CRDs from %s: %v", crdPath, err))
+			return
+		}
+	}
 }
 
 func (c *ApplyCommandConfig) checkArguments() error {

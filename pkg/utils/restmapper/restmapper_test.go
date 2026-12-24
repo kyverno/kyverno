@@ -52,6 +52,46 @@ func TestGetRESTMapper_FallbackForFakeClient(t *testing.T) {
 	assert.NotNil(t, mapper)
 }
 
+// A CRD list alias must not overwrite an explicit kind mapping in the same group version,
+// regardless of the order the resources are discovered in.
+func TestNewDiscoveryRESTMapperPreservesExplicitKindOverListAlias(t *testing.T) {
+	for _, resources := range [][]metav1.APIResource{
+		{
+			{Name: "cats", Kind: "Cat", Namespaced: true},
+			{Name: "catlists", Kind: "CatList", Namespaced: false},
+			{Name: "dogs", Kind: "Dog", Namespaced: true},
+		},
+		{
+			{Name: "catlists", Kind: "CatList", Namespaced: false},
+			{Name: "dogs", Kind: "Dog", Namespaced: true},
+			{Name: "cats", Kind: "Cat", Namespaced: true},
+		},
+	} {
+		mapper := NewDiscoveryRESTMapper([]*restmapper.APIGroupResources{{
+			Group: metav1.APIGroup{
+				Name:             "example.com",
+				Versions:         []metav1.GroupVersionForDiscovery{{GroupVersion: "example.com/v1", Version: "v1"}},
+				PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "example.com/v1", Version: "v1"},
+			},
+			VersionedResources: map[string][]metav1.APIResource{"v1": resources},
+		}})
+
+		catList, err := mapper.RESTMapping(schema.GroupKind{Group: "example.com", Kind: "CatList"}, "v1")
+		require.NoError(t, err)
+		assert.Equal(t, meta.RESTScopeNameRoot, catList.Scope.Name())
+		assert.Equal(t, "catlists", catList.Resource.Resource)
+
+		cat, err := mapper.RESTMapping(schema.GroupKind{Group: "example.com", Kind: "Cat"}, "v1")
+		require.NoError(t, err)
+		assert.Equal(t, meta.RESTScopeNameNamespace, cat.Scope.Name())
+		assert.Equal(t, "cats", cat.Resource.Resource)
+
+		dogList, err := mapper.RESTMapping(schema.GroupKind{Group: "example.com", Kind: "DogList"}, "v1")
+		require.NoError(t, err)
+		assert.Equal(t, meta.RESTScopeNameNamespace, dogList.Scope.Name())
+	}
+}
+
 // A CRD supplied through --crd-paths can describe a kind that is also bundled with the CLI. The
 // supplied definition must override the bundled one without creating an ambiguous mapping.
 func TestGetRESTMapper_SuppliedCRDOverridesBundledWithoutAmbiguity(t *testing.T) {

@@ -13,6 +13,7 @@
       "Edit(/config/install-latest-testing.yaml)",
       "Edit(/cmd/cli/kubectl-kyverno/config/crds/**)",
       "Edit(/cmd/cli/kubectl-kyverno/data/crds/**)",
+      "Edit(/cmd/cli/kubectl-kyverno/data/crds-discovery/**)",
       "Edit(/pkg/clients/**/*.generated.go)",
       "Edit(/pkg/clients/**/interface.generated.go)"
     ]

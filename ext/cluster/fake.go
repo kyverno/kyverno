@@ -6,6 +6,7 @@ import (
 
 	kdata "github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/data"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
+	restmapperutils "github.com/kyverno/kyverno/pkg/utils/restmapper"
 	"github.com/kyverno/playground/backend/data"
 	"github.com/kyverno/playground/backend/pkg/resource"
 	"github.com/kyverno/playground/backend/pkg/utils"
@@ -178,7 +179,7 @@ func (c fakeCluster) RESTMapper(crds []*apiextensionsv1.CustomResourceDefinition
 	for _, crd := range crds {
 		overrides = append(overrides, convertCRDToAPIGroupResources(crd))
 	}
-	return restmapper.NewDiscoveryRESTMapper(kdata.MergeAPIGroupResources(base, overrides))
+	return restmapperutils.NewDiscoveryRESTMapper(kdata.MergeAPIGroupResources(base, overrides))
 }
 
 func (c fakeCluster) IsFake() bool {

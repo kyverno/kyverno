@@ -578,6 +578,23 @@ func TestFakeGenerateResources_ListItemInheritsAPIVersion(t *testing.T) {
 	assert.Equal(t, "tenant-ns", cp.GetGeneratedResources()[0].GetNamespace())
 }
 
+func TestFakeGenerateResources_RejectsListWithMissingAPIVersion(t *testing.T) {
+	cp := NewFakeContextProvider()
+	cp.SetRESTMapper(fakeScopeTestRESTMapper())
+	cp.SetGenerateContext("test-ngpol", "tenant-ns", "trigger", "default", "v1", "", "ConfigMap", "trigger-uid", false, false)
+
+	list := map[string]any{
+		"kind": "ConfigMapList",
+		"items": []any{
+			map[string]any{"kind": "ConfigMap", "metadata": map[string]any{"name": "no-version"}},
+		},
+	}
+	err := cp.GenerateResources("tenant-ns", []map[string]any{list})
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "unable to determine scope")
+	assert.Empty(t, cp.GetGeneratedResources())
+}
+
 // When the offline mapper does not know a generated kind, a namespaced policy must not be assumed
 // to generate a namespaced resource; the scope is reported as indeterminate.
 func TestFakeGenerateResources_NamespacedPolicyRejectsUnknownScope(t *testing.T) {

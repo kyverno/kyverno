@@ -1,13 +1,124 @@
 package restmapper
 
 import (
+	"strings"
+
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/data"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/discovery/cached/memory"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/restmapper"
 )
+
+// NewDiscoveryRESTMapper builds a mapper like client-go's discovery REST mapper, but does not let
+// an inferred <Kind>List alias for one resource overwrite an explicit kind mapping in the same
+// group version. Without this guard, defining both a namespaced Cat (whose alias is CatList) and
+// an explicit cluster-scoped CatList makes the alias's namespaced scope win depending on order.
+func NewDiscoveryRESTMapper(groupResources []*restmapper.APIGroupResources) meta.RESTMapper {
+	var unionMapper []*meta.DefaultRESTMapper
+	groupPriority := make([]string, 0, len(groupResources))
+	resourcePriority := []schema.GroupVersionResource{{Group: "", Version: "v1", Resource: meta.AnyResource}}
+	kindPriority := []schema.GroupVersionKind{{Group: "", Version: "v1", Kind: meta.AnyKind}}
+
+	for _, group := range groupResources {
+		groupPriority = append(groupPriority, group.Group.Name)
+
+		if len(group.Group.PreferredVersion.Version) != 0 {
+			preferred := group.Group.PreferredVersion.Version
+			if _, ok := group.VersionedResources[preferred]; ok {
+				resourcePriority = append(resourcePriority, schema.GroupVersionResource{
+					Group:    group.Group.Name,
+					Version:  group.Group.PreferredVersion.Version,
+					Resource: meta.AnyResource,
+				})
+				kindPriority = append(kindPriority, schema.GroupVersionKind{
+					Group:   group.Group.Name,
+					Version: group.Group.PreferredVersion.Version,
+					Kind:    meta.AnyKind,
+				})
+			}
+		}
+
+		for _, discoveryVersion := range group.Group.Versions {
+			resources, ok := group.VersionedResources[discoveryVersion.Version]
+			if !ok {
+				continue
+			}
+
+			if discoveryVersion.Version != group.Group.PreferredVersion.Version {
+				resourcePriority = append(resourcePriority, schema.GroupVersionResource{
+					Group:    group.Group.Name,
+					Version:  discoveryVersion.Version,
+					Resource: meta.AnyResource,
+				})
+				kindPriority = append(kindPriority, schema.GroupVersionKind{
+					Group:   group.Group.Name,
+					Version: discoveryVersion.Version,
+					Kind:    meta.AnyKind,
+				})
+			}
+
+			gv := schema.GroupVersion{Group: group.Group.Name, Version: discoveryVersion.Version}
+			versionMapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{gv})
+			explicitKinds := make(map[string]struct{})
+			for _, resource := range resources {
+				if strings.Contains(resource.Name, "/") {
+					continue
+				}
+				explicitKinds[resource.Kind] = struct{}{}
+			}
+
+			for _, resource := range resources {
+				scope := meta.RESTScopeNamespace
+				if !resource.Namespaced {
+					scope = meta.RESTScopeRoot
+				}
+				if strings.Contains(resource.Name, "/") {
+					continue
+				}
+
+				plural := gv.WithResource(resource.Name)
+				singular := gv.WithResource(resource.SingularName)
+				if len(resource.SingularName) == 0 {
+					_, singular = meta.UnsafeGuessKindToResource(gv.WithKind(resource.Kind))
+				}
+
+				versionMapper.AddSpecific(gv.WithKind(strings.ToLower(resource.Kind)), plural, singular, scope)
+				versionMapper.AddSpecific(gv.WithKind(resource.Kind), plural, singular, scope)
+				if _, explicit := explicitKinds[resource.Kind+"List"]; !explicit {
+					versionMapper.Add(gv.WithKind(resource.Kind+"List"), scope)
+				}
+			}
+			versionMapper.Add(gv.WithKind("List"), meta.RESTScopeRoot)
+			unionMapper = append(unionMapper, versionMapper)
+		}
+	}
+
+	for _, group := range groupPriority {
+		resourcePriority = append(resourcePriority, schema.GroupVersionResource{
+			Group:    group,
+			Version:  meta.AnyVersion,
+			Resource: meta.AnyResource,
+		})
+		kindPriority = append(kindPriority, schema.GroupVersionKind{
+			Group:   group,
+			Version: meta.AnyVersion,
+			Kind:    meta.AnyKind,
+		})
+	}
+
+	multiMapper := make(meta.MultiRESTMapper, len(unionMapper))
+	for i, mapper := range unionMapper {
+		multiMapper[i] = mapper
+	}
+	return &meta.PriorityRESTMapper{
+		Delegate:         multiMapper,
+		ResourcePriority: resourcePriority,
+		KindPriority:     kindPriority,
+	}
+}
 
 func GetRESTMapper(client dclient.Interface) (meta.RESTMapper, error) {
 	if client != nil && client.Discovery() != nil && client.Discovery().RESTMapper() != nil {
@@ -39,7 +150,7 @@ func GetRESTMapper(client dclient.Interface) (meta.RESTMapper, error) {
 		if processor := data.GetProcessor(); processor != nil {
 			suppliedResources = processor.GetResourceGroups()
 		}
-		restMapper = restmapper.NewDiscoveryRESTMapper(data.MergeAPIGroupResources(baseResources, suppliedResources))
+		restMapper = NewDiscoveryRESTMapper(data.MergeAPIGroupResources(baseResources, suppliedResources))
 	}
 	return restMapper, nil
 }
