@@ -220,6 +220,9 @@ func convertCRDToAPIGroupResources(crd *apiextensionsv1.CustomResourceDefinition
 	}
 
 	for _, v := range crd.Spec.Versions {
+		if !v.Served {
+			continue
+		}
 		groupResources.Group.Versions = append(groupResources.Group.Versions, metav1.GroupVersionForDiscovery{
 			GroupVersion: crd.Spec.Group + "/" + v.Name,
 			Version:      v.Name,
