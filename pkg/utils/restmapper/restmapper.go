@@ -17,6 +17,24 @@ import (
 // group version. Without this guard, defining both a namespaced Cat (whose alias is CatList) and
 // an explicit cluster-scoped CatList makes the alias's namespaced scope win depending on order.
 func NewDiscoveryRESTMapper(groupResources []*restmapper.APIGroupResources) meta.RESTMapper {
+	return &discoveryRESTMapper{
+		RESTMapper: newDiscoveryRESTMapper(groupResources, false),
+		explicit:   newDiscoveryRESTMapper(groupResources, true),
+	}
+}
+
+type discoveryRESTMapper struct {
+	meta.RESTMapper
+	explicit meta.RESTMapper
+}
+
+// ExplicitRESTMapping resolves only kinds that were explicitly discovered, ignoring inferred
+// <Kind>List aliases. Scope checks use this so an undiscovered FooList cannot inherit Foo's scope.
+func (m *discoveryRESTMapper) ExplicitRESTMapping(gk schema.GroupKind, versions ...string) (*meta.RESTMapping, error) {
+	return m.explicit.RESTMapping(gk, versions...)
+}
+
+func newDiscoveryRESTMapper(groupResources []*restmapper.APIGroupResources, explicitOnly bool) meta.RESTMapper {
 	var unionMapper []*meta.DefaultRESTMapper
 	groupPriority := make([]string, 0, len(groupResources))
 	resourcePriority := []schema.GroupVersionResource{{Group: "", Version: "v1", Resource: meta.AnyResource}}
@@ -87,11 +105,17 @@ func NewDiscoveryRESTMapper(groupResources []*restmapper.APIGroupResources) meta
 
 				versionMapper.AddSpecific(gv.WithKind(strings.ToLower(resource.Kind)), plural, singular, scope)
 				versionMapper.AddSpecific(gv.WithKind(resource.Kind), plural, singular, scope)
-				if _, explicit := explicitKinds[resource.Kind+"List"]; !explicit {
-					versionMapper.Add(gv.WithKind(resource.Kind+"List"), scope)
+				if !explicitOnly {
+					if _, explicit := explicitKinds[resource.Kind+"List"]; !explicit {
+						versionMapper.Add(gv.WithKind(resource.Kind+"List"), scope)
+					}
 				}
 			}
-			versionMapper.Add(gv.WithKind("List"), meta.RESTScopeRoot)
+			if !explicitOnly {
+				if _, explicit := explicitKinds["List"]; !explicit {
+					versionMapper.Add(gv.WithKind("List"), meta.RESTScopeRoot)
+				}
+			}
 			unionMapper = append(unionMapper, versionMapper)
 		}
 	}

@@ -12,6 +12,9 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	clientrestmapper "k8s.io/client-go/restmapper"
+
+	restmapperutils "github.com/kyverno/kyverno/pkg/utils/restmapper"
 )
 
 func TestNewFakeContextProvider(t *testing.T) {
@@ -576,6 +579,32 @@ func TestFakeGenerateResources_ListItemInheritsAPIVersion(t *testing.T) {
 	assert.Equal(t, "v1", cp.GetGeneratedResources()[0].GetAPIVersion())
 	assert.Equal(t, "ConfigMap", cp.GetGeneratedResources()[0].GetKind())
 	assert.Equal(t, "tenant-ns", cp.GetGeneratedResources()[0].GetNamespace())
+}
+
+func TestFakeGenerateResources_RejectsUndiscoveredListKindAlias(t *testing.T) {
+	mapper := restmapperutils.NewDiscoveryRESTMapper([]*clientrestmapper.APIGroupResources{{
+		Group: metav1.APIGroup{
+			Name:             "example.com",
+			Versions:         []metav1.GroupVersionForDiscovery{{GroupVersion: "example.com/v1", Version: "v1"}},
+			PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "example.com/v1", Version: "v1"},
+		},
+		VersionedResources: map[string][]metav1.APIResource{
+			"v1": {{Name: "dogs", SingularName: "dog", Kind: "Dog", Namespaced: true}},
+		},
+	}})
+
+	cp := NewFakeContextProvider()
+	cp.SetRESTMapper(mapper)
+	cp.SetGenerateContext("test-ngpol", "tenant-ns", "trigger", "default", "example.com/v1", "", "Dog", "trigger-uid", false, false)
+
+	err := cp.GenerateResources("tenant-ns", []map[string]any{{
+		"apiVersion": "example.com/v1",
+		"kind":       "DogList",
+		"metadata":   map[string]any{"name": "dogs"},
+	}})
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "unable to determine scope")
+	assert.Empty(t, cp.GetGeneratedResources())
 }
 
 func TestFakeGenerateResources_RejectsListWithMissingAPIVersion(t *testing.T) {

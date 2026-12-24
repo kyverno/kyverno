@@ -592,7 +592,7 @@ func (cp *contextProvider) isNamespacedResource(apiVersion, kind string) bool {
 	if err != nil {
 		return true
 	}
-	r, err := cp.restMapper.RESTMapping(schema.GroupKind{Group: groupVersion.Group, Kind: kind}, groupVersion.Version)
+	r, err := restMappingForScope(cp.restMapper, schema.GroupKind{Group: groupVersion.Group, Kind: kind}, groupVersion.Version)
 	if err != nil || r.Scope == nil {
 		return true
 	}

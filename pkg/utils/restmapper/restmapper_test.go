@@ -92,6 +92,51 @@ func TestNewDiscoveryRESTMapperPreservesExplicitKindOverListAlias(t *testing.T) 
 	}
 }
 
+func TestNewDiscoveryRESTMapperPreservesExplicitListKind(t *testing.T) {
+	mapper := NewDiscoveryRESTMapper([]*restmapper.APIGroupResources{{
+		Group: metav1.APIGroup{
+			Name:             "example.com",
+			Versions:         []metav1.GroupVersionForDiscovery{{GroupVersion: "example.com/v1", Version: "v1"}},
+			PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "example.com/v1", Version: "v1"},
+		},
+		VersionedResources: map[string][]metav1.APIResource{
+			"v1": {{Name: "mylists", SingularName: "mylist", Kind: "List", Namespaced: true}},
+		},
+	}})
+
+	mapping, err := mapper.RESTMapping(schema.GroupKind{Group: "example.com", Kind: "List"}, "v1")
+	require.NoError(t, err)
+	assert.Equal(t, meta.RESTScopeNameNamespace, mapping.Scope.Name())
+	assert.Equal(t, "mylists", mapping.Resource.Resource)
+}
+
+func TestNewDiscoveryRESTMapperExplicitMappingIgnoresListAliases(t *testing.T) {
+	mapper := NewDiscoveryRESTMapper([]*restmapper.APIGroupResources{{
+		Group: metav1.APIGroup{
+			Name:             "example.com",
+			Versions:         []metav1.GroupVersionForDiscovery{{GroupVersion: "example.com/v1", Version: "v1"}},
+			PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "example.com/v1", Version: "v1"},
+		},
+		VersionedResources: map[string][]metav1.APIResource{
+			"v1": {{Name: "dogs", SingularName: "dog", Kind: "Dog", Namespaced: true}},
+		},
+	}})
+
+	_, err := mapper.RESTMapping(schema.GroupKind{Group: "example.com", Kind: "DogList"}, "v1")
+	require.NoError(t, err)
+
+	explicitMapper, ok := mapper.(interface {
+		ExplicitRESTMapping(schema.GroupKind, ...string) (*meta.RESTMapping, error)
+	})
+	require.True(t, ok)
+	_, err = explicitMapper.ExplicitRESTMapping(schema.GroupKind{Group: "example.com", Kind: "DogList"}, "v1")
+	assert.Error(t, err)
+
+	dog, err := explicitMapper.ExplicitRESTMapping(schema.GroupKind{Group: "example.com", Kind: "Dog"}, "v1")
+	require.NoError(t, err)
+	assert.Equal(t, meta.RESTScopeNameNamespace, dog.Scope.Name())
+}
+
 // A CRD supplied through --crd-paths can describe a kind that is also bundled with the CLI. The
 // supplied definition must override the bundled one without creating an ambiguous mapping.
 func TestGetRESTMapper_SuppliedCRDOverridesBundledWithoutAmbiguity(t *testing.T) {

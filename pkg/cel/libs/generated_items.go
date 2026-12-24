@@ -21,10 +21,13 @@ func generatedItems(resource *unstructured.Unstructured) ([]*unstructured.Unstru
 	}
 	apiVersion := resource.GetAPIVersion()
 	listKind := resource.GetKind()
+	// A generic List can contain items from other API groups, so only typed lists (whose items
+	// share the list's group/version) can pass their apiVersion down.
+	inheritAPIVersion := listKind != "List"
 	items := make([]*unstructured.Unstructured, 0, len(resourceList.Items))
 	for i := range resourceList.Items {
 		item := &resourceList.Items[i]
-		if item.GetAPIVersion() == "" && apiVersion != "" {
+		if inheritAPIVersion && item.GetAPIVersion() == "" && apiVersion != "" {
 			item.SetAPIVersion(apiVersion)
 		}
 		if item.GetKind() == "" {

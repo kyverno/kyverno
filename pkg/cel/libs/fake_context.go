@@ -177,10 +177,23 @@ func (cp *FakeContextProvider) SetRESTMapper(restMapper meta.RESTMapper) {
 	cp.restMapper = restMapper
 }
 
+type explicitKindRESTMapper interface {
+	ExplicitRESTMapping(gk schema.GroupKind, versions ...string) (*meta.RESTMapping, error)
+}
+
+// restMappingForScope resolves a kind's scope using explicit discovery kinds when the mapper
+// supports it, so an inferred <Kind>List alias cannot stand in for an undiscovered kind.
+func restMappingForScope(mapper meta.RESTMapper, gk schema.GroupKind, versions ...string) (*meta.RESTMapping, error) {
+	if explicit, ok := mapper.(explicitKindRESTMapper); ok {
+		return explicit.ExplicitRESTMapping(gk, versions...)
+	}
+	return mapper.RESTMapping(gk, versions...)
+}
+
 // isNamespacedResource reports whether the generated resource is namespaced. When the offline
-// RESTMapper cannot resolve its scope and the policy is namespaced, it returns an error instead of
-// assuming namespaced: assuming namespaced would let a namespaced policy generate a cluster-scoped
-// resource that live discovery would reject.
+// RESTMapper cannot resolve its scope, it returns an error instead of assuming namespaced:
+// assuming namespaced would let a namespaced policy generate a cluster-scoped resource that live
+// discovery would reject.
 func (cp *FakeContextProvider) isNamespacedResource(apiVersion, kind string) (bool, error) {
 	if cp.restMapper == nil {
 		return true, nil
@@ -192,7 +205,7 @@ func (cp *FakeContextProvider) isNamespacedResource(apiVersion, kind string) (bo
 	if err != nil {
 		return false, indeterminateScopeError(apiVersion, kind, err)
 	}
-	r, err := cp.restMapper.RESTMapping(schema.GroupKind{Group: groupVersion.Group, Kind: kind}, groupVersion.Version)
+	r, err := restMappingForScope(cp.restMapper, schema.GroupKind{Group: groupVersion.Group, Kind: kind}, groupVersion.Version)
 	if err != nil || r.Scope == nil {
 		return false, indeterminateScopeError(apiVersion, kind, err)
 	}
