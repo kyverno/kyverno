@@ -418,7 +418,7 @@ func (c *certRenewer) decodeTLSSecret(ctx context.Context) (*corev1.Secret, cryp
 	} else if len(certs) == 1 {
 		return secret, key, certs[0], nil
 	} else {
-		return nil, nil, nil, err
+		return secret, nil, nil, fmt.Errorf("expected 1 certificate in TLS secret, found %d", len(certs))
 	}
 }
 

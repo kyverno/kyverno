@@ -574,3 +574,32 @@ func TestCertRenewerKeyAlgorithmChangeUnmanagedSecrets(t *testing.T) {
 		})
 	}
 }
+
+func TestRenewTLSDoesNotOverwriteChainedSecret(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	clientset, renewer := existingInstall(t, RSA, 365*day, 365*day)
+	secrets := clientset.CoreV1().Secrets("kyverno")
+
+	_, _, caCerts, err := renewer(RSA, 15*day, CertRenewalInterval).decodeCASecret(ctx)
+	require.NoError(t, err)
+	secret, err := secrets.Get(ctx, "tls", metav1.GetOptions{})
+	require.NoError(t, err)
+	secret.Labels = nil
+	chainPEM := append(append([]byte{}, secret.Data[corev1.TLSCertKey]...), certificateToPem(caCerts[0])...)
+	secret.Data[corev1.TLSCertKey] = chainPEM
+	_, err = secrets.Update(ctx, secret, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	r := renewer(RSA, 15*day, CertRenewalInterval)
+	gotSecret, _, gotCert, err := r.decodeTLSSecret(ctx)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "found 2")
+	assert.NotNil(t, gotSecret)
+	assert.Nil(t, gotCert)
+
+	require.Error(t, r.RenewTLS(ctx))
+	after, err := secrets.Get(ctx, "tls", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, chainPEM, after.Data[corev1.TLSCertKey])
+}
