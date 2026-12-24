@@ -180,15 +180,19 @@ func TestAttemptCheckEndpoints_GetPath(t *testing.T) {
 }
 
 func TestCheckEndpointsStopsAtDeadline(t *testing.T) {
+	clientset := fake.NewClientset()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	err := checkEndpoints(ctx, fake.NewClientset(), "missing", "default", 5*time.Second)
+	err := checkEndpoints(ctx, clientset, "missing", "default", 5*time.Second)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected deadline exceeded, got %v", err)
 	}
 	if elapsed := time.Since(start); elapsed >= time.Second {
 		t.Fatalf("checker exceeded the deadline while waiting to retry: %s", elapsed)
+	}
+	if attempts := len(clientset.Actions()); attempts > 3 {
+		t.Fatalf("expected bounded retries before the deadline, got %d", attempts)
 	}
 }
 
