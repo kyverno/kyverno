@@ -203,26 +203,40 @@ func runCheckEndpoints() {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	var existingEndpointSliceNames []string
+	if err := checkEndpoints(ctx, clientset, serviceName, namespace, 5*time.Second); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			fmt.Printf("Timeout reached after %s. service %s is not ready.\n", timeout, serviceName)
+			os.Exit(1)
+		}
+		panic(err)
+	}
+	fmt.Println("endpoint is ready!")
+}
 
+func checkEndpoints(ctx context.Context, clientset kubernetes.Interface, serviceName, namespace string, retryInterval time.Duration) error {
+	var existingEndpointSliceNames []string
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := attemptCheckEndpoints(ctx, clientset, serviceName, namespace, existingEndpointSliceNames)
+		if err == nil {
+			return nil
+		}
+		if err != errNoReadyEndpoints {
+			return err
+		}
+		wait := retryInterval
+		if deadline, ok := ctx.Deadline(); ok {
+			if remaining := time.Until(deadline); remaining < 2*wait {
+				wait = remaining / 2
+			}
+		}
+		fmt.Printf("failed to find a ready endpoint, retrying in %s\n", wait)
 		select {
 		case <-ctx.Done():
-			fmt.Printf("Timeout reached after %s. service %s is not ready.\n", serviceName, timeout)
-			os.Exit(1)
-		default:
-			err := attemptCheckEndpoints(ctx, clientset, serviceName, namespace, existingEndpointSliceNames)
-			if err != nil {
-				if err == errNoReadyEndpoints {
-					fmt.Println("failed to find a ready endpoint, sleeping for 5 seconds")
-					time.Sleep(5 * time.Second)
-					continue
-				}
-				panic(err)
-			}
-
-			fmt.Println("endpoint is ready!")
-			return
+			return ctx.Err()
+		case <-time.After(wait):
 		}
 	}
 }

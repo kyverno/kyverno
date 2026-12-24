@@ -179,6 +179,38 @@ func TestAttemptCheckEndpoints_GetPath(t *testing.T) {
 	}
 }
 
+func TestCheckEndpointsStopsAtDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := checkEndpoints(ctx, fake.NewClientset(), "missing", "default", 5*time.Second)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected deadline exceeded, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("checker exceeded the deadline while waiting to retry: %s", elapsed)
+	}
+}
+
+func TestCheckEndpointsObservesReadySliceOnRetry(t *testing.T) {
+	clientset := fake.NewClientset()
+	checks := 0
+	clientset.PrependReactor("list", "endpointslices", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		checks++
+		return true, &discoveryv1.EndpointSliceList{Items: []discoveryv1.EndpointSlice{
+			*newEndpointSlice("svc-1", "default", "svc", boolPtr(checks > 1)),
+		}}, nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := checkEndpoints(ctx, clientset, "svc", "default", 5*time.Second); err != nil {
+		t.Fatalf("expected ready endpoint on retry, got %v", err)
+	}
+	if checks != 2 {
+		t.Fatalf("expected two readiness checks, got %d", checks)
+	}
+}
+
 func TestDeleteWebhooks(t *testing.T) {
 	const labelSelector = "webhook.kyverno.io/managed-by=kyverno"
 
