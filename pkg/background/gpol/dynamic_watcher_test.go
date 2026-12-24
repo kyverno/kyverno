@@ -1555,6 +1555,22 @@ func TestHandleUpdate(t *testing.T) {
 		wm.handleUpdate(obj, gvr)
 	})
 
+	t.Run("list downstream error does not panic", func(t *testing.T) {
+		mockClient := &MockClient{err: errors.New("list failed")}
+		wm := &WatchManager{
+			log:    logging.WithName("test"),
+			client: mockClient,
+			dynamicWatchers: map[schema.GroupVersionResource]*watcher{
+				gvr: {metadataCache: map[types.UID]Resource{}},
+			},
+		}
+
+		src := makeObj("src-uid", "src-pod", "default", nil)
+		assert.NotPanics(t, func() {
+			wm.handleUpdate(src, gvr)
+		})
+	})
+
 	t.Run("invalidated downstream does not revert", func(t *testing.T) {
 		policyName := "test-policy"
 		labels := map[string]string{
