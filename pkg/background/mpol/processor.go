@@ -571,14 +571,21 @@ func (e *triggerNotVerifiedError) Unwrap() error {
 
 func (p *processor) failTriggerResolution(ur *kyvernov2.UpdateRequest, err error) error {
 	var notVerified *triggerNotVerifiedError
-	if !apierrors.IsForbidden(err) && errors.As(err, &notVerified) {
-		if rlsc, ok := p.statusControl.(common.RetryLimitStatusControlInterface); ok {
-			deleted, _, statusErr := rlsc.FailedWithRetryLimit(ur.GetName(), err.Error(), nil, triggerNotVerifiedRetryLimit)
-			if deleted && p.eventGen != nil {
-				p.eventGen.Add(event.NewFailedEvent(err, ur.Spec.GetPolicyKey(), "", event.MutateExistingController, triggerSpecFromUR(ur)))
-			}
-			return statusErr
+	var retryLimit int
+	switch {
+	case apierrors.IsForbidden(err):
+		retryLimit = common.DefaultURRetryLimit
+	case errors.As(err, &notVerified):
+		retryLimit = triggerNotVerifiedRetryLimit
+	default:
+		return updateURStatus(p.statusControl, *ur, err, nil)
+	}
+	if rlsc, ok := p.statusControl.(common.RetryLimitStatusControlInterface); ok {
+		deleted, _, statusErr := rlsc.FailedWithRetryLimit(ur.GetName(), err.Error(), nil, retryLimit)
+		if deleted && p.eventGen != nil {
+			p.eventGen.Add(event.NewFailedEvent(err, ur.Spec.GetPolicyKey(), "", event.MutateExistingController, triggerSpecFromUR(ur)))
 		}
+		return statusErr
 	}
 	return updateURStatus(p.statusControl, *ur, err, nil)
 }
@@ -592,13 +599,28 @@ func triggerSpecFromUR(ur *kyvernov2.UpdateRequest) kyverno.ResourceSpec {
 		if ar.Kind.Group != "" {
 			apiVersion = ar.Kind.Group + "/" + ar.Kind.Version
 		}
-		return kyverno.ResourceSpec{
+		spec := kyverno.ResourceSpec{
 			APIVersion: apiVersion,
 			Kind:       ar.Kind.Kind,
 			Namespace:  ar.Namespace,
 			Name:       ar.Name,
-			UID:        ar.UID,
 		}
+		// Never use ar.UID here: it identifies the admission request, not the object.
+		raw := ar.Object.Raw
+		op := ar.Operation
+		if op == "" {
+			op = ur.Spec.Context.AdmissionRequestInfo.Operation
+		}
+		if op == admissionv1.Delete {
+			raw = ar.OldObject.Raw
+		}
+		if len(raw) > 0 {
+			var obj unstructured.Unstructured
+			if err := json.Unmarshal(raw, &obj); err == nil {
+				spec.UID = obj.GetUID()
+			}
+		}
+		return spec
 	}
 	return kyverno.ResourceSpec{
 		APIVersion: kyvernov2.SchemeGroupVersion.String(),

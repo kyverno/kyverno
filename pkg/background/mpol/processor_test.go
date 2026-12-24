@@ -3238,7 +3238,8 @@ func TestProcess_ForbiddenTriggerReadUsesDefaultRetryLimitAndDoesNotMutate(t *te
 		UID:       "req-uid-secret",
 		Object:    runtime.RawExtension{Raw: secretRaw},
 	}
-	ur.Status.RetryCount = common.DefaultURRetryLimit + 1
+	// Process during an intermediate retry (RetryCount == DefaultURRetryLimit) must keep the UR and emit no warning event.
+	ur.Status.RetryCount = common.DefaultURRetryLimit
 	_, err = kClient.KyvernoV2().UpdateRequests(config.KyvernoNamespace()).Update(ctx, ur, metav1.UpdateOptions{})
 	require.NoError(t, err)
 	_, err = kClient.KyvernoV2().UpdateRequests(config.KyvernoNamespace()).UpdateStatus(ctx, ur, metav1.UpdateOptions{})
@@ -3255,12 +3256,30 @@ func TestProcess_ForbiddenTriggerReadUsesDefaultRetryLimitAndDoesNotMutate(t *te
 	var notVerified *triggerNotVerifiedError
 	assert.False(t, errors.As(resolveErr, &notVerified), "Forbidden error must not be classified as triggerNotVerifiedError")
 
-	// Process must drop the UR at DefaultURRetryLimit (not extended retry) without mutating target-cm.
+	// Intermediate retry keeps the UR and emits no warning event.
 	require.NoError(t, p.Process(ur))
+	afterRetry, err := kClient.KyvernoV2().UpdateRequests(config.KyvernoNamespace()).Get(ctx, ur.GetName(), metav1.GetOptions{})
+	require.NoError(t, err, "UR should still exist before exceeding DefaultURRetryLimit")
+	assert.Equal(t, common.DefaultURRetryLimit+1, afterRetry.Status.RetryCount)
+	assert.Empty(t, events.events, "warning event must not be emitted on intermediate retries")
+
+	// Terminal failure (RetryCount > DefaultURRetryLimit) deletes the UR and emits a single warning event without mutating target-cm.
+	require.NoError(t, p.Process(afterRetry))
 	_, err = kClient.KyvernoV2().UpdateRequests(config.KyvernoNamespace()).Get(ctx, ur.GetName(), metav1.GetOptions{})
 	assert.True(t, apierrors.IsNotFound(err), "Forbidden trigger error should delete UR at DefaultURRetryLimit")
 	assert.Empty(t, eng.capturedRequests, "policy engine must not be evaluated when trigger read is forbidden")
-	assert.Empty(t, events.events, "Forbidden error must follow normal error path, not extended-retry drop event")
+
+	require.Len(t, events.events, 1, "expected a warning event when Forbidden error drops the UR")
+	assert.Equal(t, event.MutateExistingController, events.events[0].Source)
+	assert.Equal(t, event.PolicyError, events.events[0].Reason)
+	assert.Equal(t, event.None, events.events[0].Action)
+	assert.Equal(t, "v1", events.events[0].Regarding.APIVersion)
+	assert.Equal(t, "Secret", events.events[0].Regarding.Kind)
+	assert.Equal(t, "default", events.events[0].Regarding.Namespace)
+	assert.Equal(t, "trigger-secret", events.events[0].Regarding.Name)
+	assert.Empty(t, events.events[0].Regarding.UID, "must not substitute AdmissionRequest UID when object UID is absent")
+	assert.Contains(t, events.events[0].Message, "test-mpol")
+	assert.Contains(t, strings.ToLower(events.events[0].Message), "forbidden")
 
 	target, err := baseClient.GetResource(ctx, "v1", "ConfigMap", "default", "target-cm")
 	require.NoError(t, err)
@@ -3400,4 +3419,153 @@ func TestProcess_ExpressionTarget_GenerateNameCreateFailsWithoutEvaluating(t *te
 	target, err := baseClient.GetResource(ctx, "v1", "ConfigMap", "default", "target-cm")
 	require.NoError(t, err)
 	assert.Empty(t, target.GetLabels()["mutated"], "target must not be mutated for unverified generateName CREATE on expression target")
+}
+
+// TestTriggerSpecFromUR_UsesObjectUIDNotAdmissionRequestUID verifies that
+// triggerSpecFromUR uses the trigger object's metadata.uid (never ar.UID) for
+// UPDATE, DELETE, and CREATE, and leaves UID empty when unavailable.
+func TestTriggerSpecFromUR_UsesObjectUIDNotAdmissionRequestUID(t *testing.T) {
+	const (
+		reqUID = "admission-request-uid-do-not-use"
+		objUID = "trigger-object-uid-expected"
+	)
+
+	makeRaw := func(uid string) []byte {
+		metaMap := map[string]any{"name": "trigger-cm", "namespace": "default"}
+		if uid != "" {
+			metaMap["uid"] = uid
+		}
+		raw, err := json.Marshal(map[string]any{
+			"apiVersion": "v1",
+			"kind":       "ConfigMap",
+			"metadata":   metaMap,
+		})
+		require.NoError(t, err)
+		return raw
+	}
+
+	cases := []struct {
+		name      string
+		urSpec    kyvernov2.UpdateRequestSpec
+		expectUID string
+	}{
+		{
+			name: "update uses object metadata.uid",
+			urSpec: kyvernov2.UpdateRequestSpec{
+				Context: kyvernov2.UpdateRequestSpecContext{
+					AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+						Operation: admissionv1.Update,
+						AdmissionRequest: &admissionv1.AdmissionRequest{
+							Operation: admissionv1.Update,
+							Kind:      metav1.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"},
+							Namespace: "default",
+							Name:      "trigger-cm",
+							UID:       reqUID,
+							Object:    runtime.RawExtension{Raw: makeRaw(objUID)},
+						},
+					},
+				},
+			},
+			expectUID: objUID,
+		},
+		{
+			name: "delete uses oldObject metadata.uid",
+			urSpec: kyvernov2.UpdateRequestSpec{
+				Context: kyvernov2.UpdateRequestSpecContext{
+					AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+						Operation: admissionv1.Delete,
+						AdmissionRequest: &admissionv1.AdmissionRequest{
+							Operation: admissionv1.Delete,
+							Kind:      metav1.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"},
+							Namespace: "default",
+							Name:      "trigger-cm",
+							UID:       reqUID,
+							OldObject: runtime.RawExtension{Raw: makeRaw(objUID)},
+						},
+					},
+				},
+			},
+			expectUID: objUID,
+		},
+		{
+			name: "named create without object uid leaves uid empty",
+			urSpec: kyvernov2.UpdateRequestSpec{
+				Context: kyvernov2.UpdateRequestSpecContext{
+					AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+						Operation: admissionv1.Create,
+						AdmissionRequest: &admissionv1.AdmissionRequest{
+							Operation: admissionv1.Create,
+							Kind:      metav1.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"},
+							Namespace: "default",
+							Name:      "trigger-cm",
+							UID:       reqUID,
+							Object:    runtime.RawExtension{Raw: makeRaw("")},
+						},
+					},
+				},
+			},
+			expectUID: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ur := &kyvernov2.UpdateRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "ur-uid-test", Namespace: config.KyvernoNamespace()},
+				Spec:       tc.urSpec,
+			}
+			spec := triggerSpecFromUR(ur)
+			assert.Equal(t, tc.expectUID, string(spec.UID))
+			assert.NotEqual(t, reqUID, string(spec.UID))
+			assert.Equal(t, "v1", spec.APIVersion)
+			assert.Equal(t, "ConfigMap", spec.Kind)
+			assert.Equal(t, "default", spec.Namespace)
+			assert.Equal(t, "trigger-cm", spec.Name)
+		})
+	}
+}
+
+// TestProcess_WarningEventUsesObjectUIDNotAdmissionRequestUID verifies that both
+// Forbidden and unverified-trigger drop warning events use the trigger object's
+// metadata.uid rather than AdmissionRequest.UID when falling back to AdmissionRequest.
+func TestProcess_WarningEventUsesObjectUIDNotAdmissionRequestUID(t *testing.T) {
+	const (
+		reqUID = "admission-req-uid-wrong"
+		objUID = "trigger-uid-1"
+	)
+
+	cases := []struct {
+		name       string
+		forbidden  bool
+		retryCount int
+	}{
+		{name: "forbidden drop", forbidden: true, retryCount: common.DefaultURRetryLimit + 1},
+		{name: "unverified trigger drop", forbidden: false, retryCount: triggerNotVerifiedRetryLimit + 1},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, baseClient, kClient, ur, events := newTriggerRetryFixture(t, "1")
+			ctx := context.Background()
+
+			// Clear ur.Spec.Resource so triggerSpecFromUR reads from AdmissionRequest.
+			ur.Spec.Resource = kyverno.ResourceSpec{}
+			ur.Spec.Context.AdmissionRequestInfo.AdmissionRequest.UID = reqUID
+			ur.Status.RetryCount = tc.retryCount
+			_, err := kClient.KyvernoV2().UpdateRequests(config.KyvernoNamespace()).Update(ctx, ur, metav1.UpdateOptions{})
+			require.NoError(t, err)
+			_, err = kClient.KyvernoV2().UpdateRequests(config.KyvernoNamespace()).UpdateStatus(ctx, ur, metav1.UpdateOptions{})
+			require.NoError(t, err)
+
+			if tc.forbidden {
+				p.client = &forbiddenGetClient{Interface: baseClient, forbiddenKind: "ConfigMap"}
+			}
+
+			require.NoError(t, p.Process(ur))
+			require.Len(t, events.events, 1)
+			assert.Equal(t, objUID, string(events.events[0].Regarding.UID))
+			assert.NotEqual(t, reqUID, string(events.events[0].Regarding.UID))
+			assert.Equal(t, "trigger-cm", events.events[0].Regarding.Name)
+		})
+	}
 }
