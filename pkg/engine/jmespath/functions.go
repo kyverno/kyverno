@@ -619,7 +619,7 @@ func GetFunctions(configuration config.Configuration) []FunctionEntry {
 			Handler: jpSha1,
 		},
 		ReturnType: []jpType{jpString},
-		Note:       "generate a SHA-1 hash",
+		Note:       "deprecated, generate a SHA-1 hash, use sha256() instead",
 	}, {
 		FunctionEntry: gojmespath.FunctionEntry{
 			Name: MD5,
@@ -629,7 +629,7 @@ func GetFunctions(configuration config.Configuration) []FunctionEntry {
 			Handler: jpMd5,
 		},
 		ReturnType: []jpType{jpString},
-		Note:       "generates an MD5 hash",
+		Note:       "deprecated, generates an MD5 hash, use sha256() instead",
 	}}
 }
 
@@ -1311,6 +1311,7 @@ func jpSha256(arguments []any) (any, error) {
 	return hex.EncodeToString(hashedBytes), nil
 }
 
+// Deprecated: use sha256() instead.
 func jpSha1(arguments []any) (any, error) {
 	var err error
 	str, err := validateArg(SHA1, arguments, 0, reflect.String)
@@ -1326,6 +1327,7 @@ func jpSha1(arguments []any) (any, error) {
 	return hex.EncodeToString(hashedBytes), nil
 }
 
+// Deprecated: use sha256() instead.
 func jpMd5(arguments []any) (any, error) {
 	var err error
 	str, err := validateArg(MD5, arguments, 0, reflect.String)

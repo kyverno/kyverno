@@ -50,6 +50,18 @@ func UsedFunctionNames(expr string) []string {
 	return out
 }
 
+var deprecatedFunctions = map[string]string{
+	SHA1: SHA256,
+	MD5:  SHA256,
+}
+
+// DeprecatedFunctionReplacement reports whether fn is a deprecated custom JMESPath
+// function and returns its recommended replacement function name.
+func DeprecatedFunctionReplacement(fn string) (string, bool) {
+	replacement, ok := deprecatedFunctions[fn]
+	return replacement, ok
+}
+
 // stripQuotedLiterals blanks out every single-quoted (raw string), double-quoted (quoted
 // identifier), and backtick-quoted (JSON literal) span in expr, replacing each byte of the
 // span - including the delimiters and any escaped character inside it - with a space. The
