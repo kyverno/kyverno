@@ -63,6 +63,31 @@ version: test`
 	assert.Equal(t, strings.TrimSpace(expected), strings.TrimSpace(string(out)))
 }
 
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) {
+	return 0, io.ErrClosedPipe
+}
+
+func TestCommandOutputError(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		args []string
+	}{
+		{name: "text", args: []string{}},
+		{name: "json", args: []string{"-o", "json"}},
+		{name: "yaml", args: []string{"-o", "yaml"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := Command()
+			cmd.SetArgs(tt.args)
+			cmd.SetOut(failingWriter{})
+			cmd.SetErr(io.Discard)
+			assert.ErrorIs(t, cmd.Execute(), io.ErrClosedPipe)
+		})
+	}
+}
+
 func TestCommandInvalidOutput(t *testing.T) {
 	cmd := Command()
 	assert.NotNil(t, cmd)
