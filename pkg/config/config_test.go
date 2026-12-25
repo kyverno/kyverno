@@ -291,3 +291,24 @@ func TestConfiguration_IsGenerateLabelTrustedUsername(t *testing.T) {
 	cfg.Load(nil)
 	assert.False(t, cfg.IsGenerateLabelTrustedUsername("system:serviceaccount:custom-ns:controller-a"))
 }
+
+func TestConfiguration_DefaultRegistryWithPort(t *testing.T) {
+	for _, registry := range []string{
+		"registry.example.com",
+		"registry.example.com:5000",
+		"registry.example.com:5000/myorg",
+		"localhost:5000",
+	} {
+		t.Run(registry, func(t *testing.T) {
+			cfg := NewDefaultConfiguration(false)
+			cfg.Load(&corev1.ConfigMap{Data: map[string]string{"defaultRegistry": registry}})
+			assert.Equal(t, registry, cfg.GetDefaultRegistry())
+		})
+	}
+}
+
+func TestConfiguration_DefaultRegistryInvalidFallsBack(t *testing.T) {
+	cfg := NewDefaultConfiguration(false)
+	cfg.Load(&corev1.ConfigMap{Data: map[string]string{"defaultRegistry": "not a valid host:abc"}})
+	assert.Equal(t, "docker.io", cfg.GetDefaultRegistry())
+}

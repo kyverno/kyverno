@@ -476,11 +476,11 @@ func (cd *configuration) load(cm *corev1.ConfigMap) {
 	} else {
 		logger := logger.WithValues("defaultRegistry", defaultRegistry)
 		defaultRegistryHost := strings.Split(defaultRegistry, "/")[0]
-		if valid.IsDNSName(defaultRegistryHost) {
+		if valid.IsDNSName(defaultRegistryHost) || valid.IsDialString(defaultRegistryHost) {
 			cd.defaultRegistry = defaultRegistry
 			logger.V(2).Info("defaultRegistry configured")
 		} else {
-			logger.Error(errors.New("defaultRegistry is not a valid DNS hostname"), "failed to configure defaultRegistry")
+			logger.Error(errors.New("defaultRegistry is not a valid DNS hostname or host:port"), "failed to configure defaultRegistry")
 		}
 	}
 	// load enableDefaultRegistryMutation
