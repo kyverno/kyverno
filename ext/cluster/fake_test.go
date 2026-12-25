@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -31,6 +32,36 @@ func TestDClient_ConstructionDoesNotPanicWithWildcardMutateExisting(t *testing.T
 	}, "DClient() must not panic when registering Namespace objects")
 
 	assert.NotNil(t, client)
+}
+
+// TestDClient_DuplicateObjects verifies that loading the same object twice, which the
+// `kyverno test` command does when one object is listed as both a resource and a target
+// resource, builds the client instead of panicking.
+func TestDClient_DuplicateObjects(t *testing.T) {
+	cm := func(marker string) runtime.Object {
+		u := &unstructured.Unstructured{}
+		u.SetAPIVersion("v1")
+		u.SetKind("ConfigMap")
+		u.SetNamespace("default")
+		u.SetName("cm1")
+		u.Object["data"] = map[string]interface{}{"marker": marker}
+		return u
+	}
+
+	var err error
+	var client dclient.Interface
+	require.NotPanics(t, func() {
+		client, err = fakeCluster{}.DClient([]runtime.Object{cm("first"), cm("second")})
+		require.NoError(t, err)
+	}, "DClient() must not panic when the same object is loaded twice")
+
+	obj, err := client.GetResource(context.Background(), "v1", "ConfigMap", "default", "cm1")
+	require.NoError(t, err)
+	assert.Equal(t, "cm1", obj.GetName())
+	marker, found, err := unstructured.NestedString(obj.Object, "data", "marker")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, "first", marker, "the first loaded object should win")
 }
 
 // TestDClient_ListNamespacesSucceeds verifies that after DClient() is built
@@ -226,6 +257,130 @@ func TestDClient_CustomResourceNonStandardPluralGetSucceeds(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "my-team-dev-role", got.GetName(),
 		"resource.Get should find the instance under the CRD-declared plural, not the heuristic guess")
+}
+
+// TestDClient_UnstructuredCRDDuplicateRetainsCRDRegistration verifies that when a CRD
+// is loaded once as an unstructured object (for example from resources) and again as a
+// typed object (from cluster resources), the duplicate does not hide the CRD's declared
+// GVR from registration.
+func TestDClient_UnstructuredCRDDuplicateRetainsCRDRegistration(t *testing.T) {
+	crd := &apiextensionsv1.CustomResourceDefinition{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: "apiextensions.k8s.io/v1",
+			Kind:       "CustomResourceDefinition",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "teleportrolesv8.resources.teleport.dev",
+			Annotations: map[string]string{"source": "typed"},
+		},
+		Spec: apiextensionsv1.CustomResourceDefinitionSpec{
+			Group: "resources.teleport.dev",
+			Scope: apiextensionsv1.NamespaceScoped,
+			Names: apiextensionsv1.CustomResourceDefinitionNames{
+				Plural:   "teleportrolesv8",
+				Singular: "teleportrolev8",
+				Kind:     "TeleportRoleV8",
+			},
+			Versions: []apiextensionsv1.CustomResourceDefinitionVersion{
+				{Name: "v1", Served: true, Storage: true},
+			},
+		},
+	}
+	unstructuredCRD, err := runtime.DefaultUnstructuredConverter.ToUnstructured(crd)
+	require.NoError(t, err)
+	unstructuredCopy := &unstructured.Unstructured{Object: unstructuredCRD}
+	unstructuredCopy.SetAnnotations(map[string]string{"source": "unstructured"})
+
+	role := &unstructured.Unstructured{}
+	role.SetAPIVersion("resources.teleport.dev/v1")
+	role.SetKind("TeleportRoleV8")
+	role.SetName("my-team-dev-role")
+	role.SetNamespace("teleport")
+
+	cluster := fakeCluster{}
+	client, err := cluster.DClient([]runtime.Object{
+		unstructuredCopy,
+		crd,
+		role,
+	})
+	require.NoError(t, err)
+
+	list, err := client.GetDynamicInterface().
+		Resource(schema.GroupVersionResource{
+			Group:    "resources.teleport.dev",
+			Version:  "v1",
+			Resource: "teleportrolesv8",
+		}).
+		Namespace("teleport").
+		List(context.Background(), metav1.ListOptions{})
+
+	require.NoError(t, err)
+	assert.Len(t, list.Items, 1,
+		"the typed CRD's declared plural should still be registered when an unstructured duplicate is loaded first")
+}
+
+// TestNormalizeCRDsKeepsFirstCopyAsTypedCRD verifies that normalization
+// converts the unstructured copy and that deduplication after it keeps the
+// first copy (its annotations) as a typed CustomResourceDefinition.
+func TestNormalizeCRDsKeepsFirstCopyAsTypedCRD(t *testing.T) {
+	crd := &apiextensionsv1.CustomResourceDefinition{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: "apiextensions.k8s.io/v1",
+			Kind:       "CustomResourceDefinition",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "teleportrolesv8.resources.teleport.dev",
+			Annotations: map[string]string{"source": "typed"},
+		},
+		Spec: apiextensionsv1.CustomResourceDefinitionSpec{
+			Group: "resources.teleport.dev",
+			Scope: apiextensionsv1.NamespaceScoped,
+			Names: apiextensionsv1.CustomResourceDefinitionNames{
+				Plural:   "teleportrolesv8",
+				Singular: "teleportrolev8",
+				Kind:     "TeleportRoleV8",
+			},
+			Versions: []apiextensionsv1.CustomResourceDefinitionVersion{
+				{Name: "v1", Served: true, Storage: true},
+			},
+		},
+	}
+	unstructuredCRD, err := runtime.DefaultUnstructuredConverter.ToUnstructured(crd)
+	require.NoError(t, err)
+	unstructuredCopy := &unstructured.Unstructured{Object: unstructuredCRD}
+	unstructuredCopy.SetAnnotations(map[string]string{"source": "unstructured"})
+
+	normalized := normalizeCRDs([]runtime.Object{unstructuredCopy, crd})
+	require.Len(t, normalized, 2)
+
+	first, ok := normalized[0].(*apiextensionsv1.CustomResourceDefinition)
+	require.True(t, ok, "the unstructured CRD should be normalized to its typed form")
+	assert.Equal(t, "unstructured", first.GetAnnotations()["source"],
+		"normalization should preserve the first copy's annotations")
+
+	deduped := dclient.RemoveDuplicateObjects(normalized)
+	require.Len(t, deduped, 1)
+	kept, ok := deduped[0].(*apiextensionsv1.CustomResourceDefinition)
+	require.True(t, ok, "deduplication should keep the typed CRD")
+	assert.Equal(t, "unstructured", kept.GetAnnotations()["source"],
+		"deduplication should keep the first loaded copy")
+}
+
+// TestNormalizeCRDsKeepsOriginalWhenConversionFails verifies that a CRD-shaped
+// unstructured object that cannot be converted is returned unchanged rather
+// than dropped.
+func TestNormalizeCRDsKeepsOriginalWhenConversionFails(t *testing.T) {
+	bad := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "apiextensions.k8s.io/v1",
+		"kind":       "CustomResourceDefinition",
+		"metadata":   map[string]interface{}{"name": "bad.example.com"},
+		"spec":       "not-an-object",
+	}}
+
+	normalized := normalizeCRDs([]runtime.Object{bad})
+	require.Len(t, normalized, 1)
+	assert.Same(t, bad, normalized[0],
+		"an object that cannot be converted should be kept as it was")
 }
 
 // TestDClient_CRDListDoesNotPanic verifies the list behavior works for custom resources.
