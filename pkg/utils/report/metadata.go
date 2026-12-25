@@ -1,7 +1,7 @@
 package report
 
 import (
-	"crypto/md5"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"strings"
@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 const (
@@ -169,8 +170,10 @@ func CalculateResourceHash(resource unstructured.Unstructured) string {
 	if err != nil {
 		return ""
 	}
-	hash := md5.Sum(data)
-	return hex.EncodeToString(hash[:])
+	hash := sha256.Sum256(data)
+	// the hash is stored in a label, and label values are limited to 63 characters
+	// (a SHA-256 hex digest has 64), so keep the leading 63 hex characters
+	return hex.EncodeToString(hash[:])[:validation.LabelValueMaxLength]
 }
 
 func SetResourceVersionLabels(report reportsv1.ReportInterface, resource *unstructured.Unstructured) {
