@@ -1,0 +1,13 @@
+apiVersion: policies.kyverno.io/v1beta1
+kind: NamespacedValidatingPolicy
+metadata:
+  name: same-name-vpol
+  namespace: tenant-a
+status:
+  conditionStatus:
+    conditions:
+    - message: Policy is ready for reporting.
+      reason: Succeeded
+      status: "True"
+      type: RBACPermissionsGranted
+    ready: true
