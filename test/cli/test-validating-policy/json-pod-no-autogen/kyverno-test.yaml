@@ -1,0 +1,20 @@
+apiVersion: cli.kyverno.io/v1alpha1
+jsonPayloads:
+- good-pod.json
+- bad-pod.json
+kind: Test
+metadata:
+  name: json-pod-no-autogen
+policies:
+- policy.yaml
+results:
+- kind: ""
+  policy: allowed-registry
+  resources:
+  - bad-pod.json
+  result: fail
+- kind: ""
+  policy: allowed-registry
+  resources:
+  - good-pod.json
+  result: pass
