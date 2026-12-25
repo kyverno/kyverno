@@ -23,6 +23,7 @@ type ClusterLoader struct {
 	logger          *logrus.Logger
 	mutex           sync.RWMutex
 	closed          bool
+	loaded          bool
 }
 
 func LoadResourcesConcurrent(policies []engineapi.GenericPolicy, dClient dclient.Interface, resourceOptions ResourceOptions, showPerformance bool) ([]*unstructured.Unstructured, error) {
@@ -48,7 +49,9 @@ func NewClusterLoader(client dclient.Interface, resourceOptions ResourceOptions)
 	if client == nil {
 		return nil, fmt.Errorf("dynamic client cannot be nil")
 	}
-	resourceOptions.Timeout = 5 * time.Minute
+	if resourceOptions.Timeout <= 0 {
+		resourceOptions.Timeout = 5 * time.Minute
+	}
 	cl := &ClusterLoader{
 		client:          client,
 		resourceOptions: resourceOptions,
@@ -67,12 +70,17 @@ func NewClusterLoader(client dclient.Interface, resourceOptions ResourceOptions)
 func (cl *ClusterLoader) LoadResources(ctx context.Context) (*ResourceResult, error) {
 	startTime := time.Now()
 
-	cl.mutex.RLock()
+	cl.mutex.Lock()
 	if cl.closed {
-		cl.mutex.RUnlock()
+		cl.mutex.Unlock()
 		return nil, fmt.Errorf("loader is closed")
 	}
-	cl.mutex.RUnlock()
+	if cl.loaded {
+		cl.mutex.Unlock()
+		return nil, fmt.Errorf("loader has already been used")
+	}
+	cl.loaded = true
+	cl.mutex.Unlock()
 
 	if err := cl.validateOptions(cl.resourceOptions); err != nil {
 		return nil, fmt.Errorf("invalid options: %w", err)
@@ -164,24 +172,67 @@ func (cl *ClusterLoader) executeTasks(ctx context.Context, tasks []LoadTask) ([]
 		return nil, nil
 	}
 
-	for _, task := range tasks {
-		cl.workerPool.SubmitTask(ctx, task)
-	}
+	submitCtx, cancelSubmit := context.WithCancel(ctx)
+	var submitWg sync.WaitGroup
+	defer submitWg.Wait()
+	defer cancelSubmit()
+
+	submitWg.Add(1)
+	go func() {
+		defer submitWg.Done()
+		for _, task := range tasks {
+			if submitCtx.Err() != nil {
+				return
+			}
+			cl.workerPool.SubmitTask(submitCtx, task)
+		}
+	}()
 
 	var results []LoadTaskResult
 	expectedResults := len(tasks)
 
+	timeout := cl.resourceOptions.Timeout
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	cancelOutstanding := func() {
+		cancelSubmit()
+		submitWg.Wait()
+		if cl.workerPool != nil {
+			cl.workerPool.Close(nil)
+		}
+	}
+
+CollectResults:
 	for i := 0; i < expectedResults; i++ {
 		select {
 		case <-ctx.Done():
+			cancelOutstanding()
 			return nil, ctx.Err()
-		case result := <-cl.workerPool.GetResults():
+		case result, ok := <-cl.workerPool.GetResults():
+			if !ok {
+				if !cl.resourceOptions.ContinueOnError {
+					return nil, fmt.Errorf("worker pool closed while waiting for task results")
+				}
+				break CollectResults
+			}
 			results = append(results, result)
-		case <-time.After(cl.resourceOptions.Timeout):
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(timeout)
+		case <-timer.C:
+			cancelOutstanding()
 			if !cl.resourceOptions.ContinueOnError {
 				return nil, fmt.Errorf("timeout waiting for task results")
 			}
-			break
+			break CollectResults
 		}
 	}
 
