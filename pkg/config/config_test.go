@@ -298,6 +298,7 @@ func TestConfiguration_DefaultRegistryWithPort(t *testing.T) {
 		"registry.example.com:5000",
 		"registry.example.com:5000/myorg",
 		"localhost:5000",
+		"[::1]:5000",
 	} {
 		t.Run(registry, func(t *testing.T) {
 			cfg := NewDefaultConfiguration(false)
@@ -308,7 +309,12 @@ func TestConfiguration_DefaultRegistryWithPort(t *testing.T) {
 }
 
 func TestConfiguration_DefaultRegistryInvalidFallsBack(t *testing.T) {
-	for _, registry := range []string{"not a valid host:abc", "registry.example.com:+5000"} {
+	for _, registry := range []string{
+		"not a valid host:abc",
+		"registry.example.com:+5000",
+		"[registry.example.com]:5000",
+		"[127.0.0.1]:5000",
+	} {
 		t.Run(registry, func(t *testing.T) {
 			cfg := NewDefaultConfiguration(false)
 			cfg.Load(&corev1.ConfigMap{Data: map[string]string{"defaultRegistry": registry}})

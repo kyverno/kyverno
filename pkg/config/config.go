@@ -448,11 +448,12 @@ func isValidDefaultRegistryHost(host string) bool {
 	if valid.IsDNSName(host) {
 		return true
 	}
-	if !valid.IsDialString(host) {
+
+	hostName, port, err := net.SplitHostPort(host)
+	if err != nil {
 		return false
 	}
-	_, port, err := net.SplitHostPort(host)
-	if err != nil {
+	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
 		return false
 	}
 	for _, r := range port {
@@ -460,7 +461,12 @@ func isValidDefaultRegistryHost(host string) bool {
 			return false
 		}
 	}
-	return true
+
+	if strings.HasPrefix(host, "[") {
+		return strings.Contains(hostName, ":") && net.ParseIP(hostName) != nil
+	}
+
+	return valid.IsDNSName(hostName) || (net.ParseIP(hostName) != nil && !strings.Contains(hostName, ":"))
 }
 
 func (cd *configuration) load(cm *corev1.ConfigMap) {
