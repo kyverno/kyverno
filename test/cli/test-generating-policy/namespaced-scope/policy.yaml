@@ -1,0 +1,25 @@
+apiVersion: policies.kyverno.io/v1beta1
+kind: NamespacedGeneratingPolicy
+metadata:
+  name: gen-cm
+  namespace: team-a
+spec:
+  matchConstraints:
+    resourceRules:
+    - apiGroups:   [""]
+      apiVersions: ["v1"]
+      operations:  ["CREATE"]
+      resources:   ["configmaps"]
+  variables:
+    - name: cm
+      expression: >-
+        [
+          {
+            "kind": dyn("ConfigMap"),
+            "apiVersion": dyn("v1"),
+            "metadata": dyn({"name": "generated"}),
+            "data": dyn({"from": "gen-cm"})
+          }
+        ]
+  generate:
+    - expression: generator.apply(variables.cm)
