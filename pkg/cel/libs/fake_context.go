@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	k8slabels "k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -18,6 +19,7 @@ type FakeContextProvider struct {
 	images             map[string]map[string]any
 	globalReferences   map[string]any
 	httpMocks          map[string]interface{}
+	restMapper         meta.RESTMapper
 	generatedResources []*unstructured.Unstructured
 	policyName         string
 	policyNamespace    string
@@ -168,22 +170,91 @@ func (cp *FakeContextProvider) PostResource(string, string, string, map[string]a
 	panic("not implemented")
 }
 
+// SetRESTMapper supplies the mapper used to tell namespaced resources from cluster-scoped ones,
+// mirroring the check the real contextProvider enforces. Offline callers (the CLI) build one from
+// the bundled API resources.
+func (cp *FakeContextProvider) SetRESTMapper(restMapper meta.RESTMapper) {
+	cp.restMapper = restMapper
+}
+
+type explicitKindRESTMapper interface {
+	ExplicitRESTMapping(gk schema.GroupKind, versions ...string) (*meta.RESTMapping, error)
+}
+
+// restMappingForScope resolves a kind's scope using explicit discovery kinds when the mapper
+// supports it, so an inferred <Kind>List alias cannot stand in for an undiscovered kind.
+func restMappingForScope(mapper meta.RESTMapper, gk schema.GroupKind, versions ...string) (*meta.RESTMapping, error) {
+	if explicit, ok := mapper.(explicitKindRESTMapper); ok {
+		return explicit.ExplicitRESTMapping(gk, versions...)
+	}
+	return mapper.RESTMapping(gk, versions...)
+}
+
+// isNamespacedResource reports whether the generated resource is namespaced. When the offline
+// RESTMapper cannot resolve its scope, it returns an error instead of assuming namespaced:
+// assuming namespaced would let a namespaced policy generate a cluster-scoped resource that live
+// discovery would reject.
+func (cp *FakeContextProvider) isNamespacedResource(apiVersion, kind string) (bool, error) {
+	if cp.restMapper == nil {
+		return true, nil
+	}
+	if apiVersion == "" || kind == "" {
+		return false, indeterminateScopeError(apiVersion, kind, nil)
+	}
+	groupVersion, err := schema.ParseGroupVersion(apiVersion)
+	if err != nil {
+		return false, indeterminateScopeError(apiVersion, kind, err)
+	}
+	r, err := restMappingForScope(cp.restMapper, schema.GroupKind{Group: groupVersion.Group, Kind: kind}, groupVersion.Version)
+	if err != nil || r.Scope == nil {
+		return false, indeterminateScopeError(apiVersion, kind, err)
+	}
+	return r.Scope.Name() == meta.RESTScopeNameNamespace, nil
+}
+
+func indeterminateScopeError(apiVersion, kind string, cause error) error {
+	resource := kind
+	if apiVersion != "" {
+		if resource != "" {
+			resource = apiVersion + "/" + resource
+		} else {
+			resource = apiVersion
+		}
+	}
+	if cause != nil {
+		return fmt.Errorf("unable to determine scope of generated resource %s: %w; provide its CRD with --crd-paths (apply) or clusterResources (test)", resource, cause)
+	}
+	return fmt.Errorf("unable to determine scope of generated resource %s: no REST mapping in offline discovery; provide its CRD with --crd-paths (apply) or clusterResources (test)", resource)
+}
+
 func (cp *FakeContextProvider) GenerateResources(namespace string, dataList []map[string]any) error {
 	for _, data := range dataList {
 		resource := &unstructured.Unstructured{Object: data}
-		resource.SetNamespace(namespace)
-		if resource.IsList() {
-			resourceList, err := resource.ToList()
+
+		items, err := generatedItems(resource)
+		if err != nil {
+			return err
+		}
+
+		for _, item := range items {
+			namespaced, err := cp.isNamespacedResource(item.GetAPIVersion(), item.GetKind())
 			if err != nil {
 				return err
 			}
-			for i := range resourceList.Items {
-				item := &resourceList.Items[i]
-				item.SetNamespace(namespace)
-				cp.generatedResources = append(cp.generatedResources, item)
+			targetNamespace := namespace
+			if !namespaced {
+				// A non-empty namespace means the call is scoped to a single namespace, which
+				// for a namespaced policy is its own namespace (enforced in the generator lib).
+				// Cluster-scoped resources have no namespace, so generating one would escape
+				// that scope. Reject it the same way the real contextProvider does instead of
+				// letting an offline test pass for a generation the cluster would deny.
+				if namespace != "" && cp.policyNamespace != "" {
+					return fmt.Errorf("cross-scope generation denied: a policy scoped to namespace %q cannot generate cluster-scoped resource %s/%s", namespace, item.GetAPIVersion(), item.GetKind())
+				}
+				targetNamespace = ""
 			}
-		} else {
-			cp.generatedResources = append(cp.generatedResources, resource)
+			item.SetNamespace(targetNamespace)
+			cp.generatedResources = append(cp.generatedResources, item)
 		}
 	}
 	return nil

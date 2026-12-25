@@ -281,15 +281,11 @@ func getAPIGroupResources() []*restmapper.APIGroupResources {
 		return nil
 	}
 
-	// Clone to avoid mutating the cached slice returned by data.APIGroupResources().
-	apiGroupResources = append(apiGroupResources[:0:0], apiGroupResources...)
-
+	var supplied []*restmapper.APIGroupResources
 	if processor := data.GetProcessor(); processor != nil {
-		if extra := processor.GetResourceGroups(); len(extra) > 0 {
-			apiGroupResources = append(apiGroupResources, extra...)
-		}
+		supplied = processor.GetResourceGroups()
 	}
-	return apiGroupResources
+	return data.MergeAPIGroupResources(apiGroupResources, supplied)
 }
 
 func isClusterScopedKind(apiVersion, kind string) bool {

@@ -352,6 +352,16 @@ func addResourceGroups(resources []*restmapper.APIGroupResources) error {
 	if processor == nil {
 		panic("adding resource groups to a nil crd processor. exiting")
 	}
-	processor.UpdateResourceGroups(resources)
+	processor.UpdateResourceGroups(data.MergeAPIGroupResources(processor.GetResourceGroups(), resources))
 	return nil
+}
+
+// AddCRDResourceGroups adds discovery mappings for the given CRDs to the process-wide processor,
+// merging with any groups already loaded.
+func AddCRDResourceGroups(crds ...*apiv1.CustomResourceDefinition) error {
+	apiGroupResources := make([]*restmapper.APIGroupResources, 0, len(crds))
+	for _, crd := range crds {
+		apiGroupResources = append(apiGroupResources, apiGroupResourcesFromCRD(crd))
+	}
+	return addResourceGroups(apiGroupResources)
 }

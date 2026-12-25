@@ -58,6 +58,7 @@ reviews:
     - "!config/crds/**/*.yaml"
     - "!cmd/cli/kubectl-kyverno/config/crds/**"
     - "!cmd/cli/kubectl-kyverno/data/crds/**"
+    - "!cmd/cli/kubectl-kyverno/data/crds-discovery/**"
     - "!charts/kyverno/charts/crds/templates/**"
     - "!config/install-latest-testing.yaml"
     - "!docs/user/crd/**"

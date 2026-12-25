@@ -11,7 +11,11 @@ import (
 
 const crdsFolder = "crds"
 
-//go:embed crds
+// discoveryCrdsFolder holds CRDs used only for offline RESTMapper discovery, not for the policy
+// schema set returned by Crds().
+const discoveryCrdsFolder = "crds-discovery"
+
+//go:embed crds crds-discovery
 var crdsFs embed.FS
 
 //go:embed api-group-resources.json
@@ -19,9 +23,15 @@ var apiGroupResources []byte
 
 // APIGroupResource for --crd flag
 var _apiGroupResources = sync.OnceValues(func() ([]*restmapper.APIGroupResources, error) {
-	var out []*restmapper.APIGroupResources
-	err := json.Unmarshal(apiGroupResources, &out)
-	return out, err
+	var decoded []*restmapper.APIGroupResources
+	if err := json.Unmarshal(apiGroupResources, &decoded); err != nil {
+		return nil, err
+	}
+	bundled, err := bundledCRDGroupResources()
+	if err != nil {
+		return nil, err
+	}
+	return MergeAPIGroupResources(decoded, bundled), nil
 })
 
 func Crds() (fs.FS, error) {

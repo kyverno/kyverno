@@ -1,0 +1,15 @@
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: xscope
+policies:
+- policy.yaml
+resources:
+- resources.yaml
+results:
+- isGeneratingPolicy: true
+  kind: ConfigMap
+  policy: tenant-ns/ns-generate-cluster
+  resources:
+  - trigger-cm
+  result: error

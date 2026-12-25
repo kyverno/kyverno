@@ -6,6 +6,7 @@ import (
 
 	kdata "github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/data"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
+	restmapperutils "github.com/kyverno/kyverno/pkg/utils/restmapper"
 	"github.com/kyverno/playground/backend/data"
 	"github.com/kyverno/playground/backend/pkg/resource"
 	"github.com/kyverno/playground/backend/pkg/utils"
@@ -173,12 +174,12 @@ func (c fakeCluster) DClient(objects []runtime.Object) (dclient.Interface, error
 }
 
 func (c fakeCluster) RESTMapper(crds []*apiextensionsv1.CustomResourceDefinition) meta.RESTMapper {
-	apiGroupResources, _ := kdata.APIGroupResources()
+	base, _ := kdata.APIGroupResources()
+	overrides := make([]*restmapper.APIGroupResources, 0, len(crds))
 	for _, crd := range crds {
-		apiGroupResources = append(apiGroupResources, convertCRDToAPIGroupResources(crd))
+		overrides = append(overrides, convertCRDToAPIGroupResources(crd))
 	}
-
-	return restmapper.NewDiscoveryRESTMapper(apiGroupResources)
+	return restmapperutils.NewDiscoveryRESTMapper(kdata.MergeAPIGroupResources(base, overrides))
 }
 
 func (c fakeCluster) IsFake() bool {
@@ -219,6 +220,9 @@ func convertCRDToAPIGroupResources(crd *apiextensionsv1.CustomResourceDefinition
 	}
 
 	for _, v := range crd.Spec.Versions {
+		if !v.Served {
+			continue
+		}
 		groupResources.Group.Versions = append(groupResources.Group.Versions, metav1.GroupVersionForDiscovery{
 			GroupVersion: crd.Spec.Group + "/" + v.Name,
 			Version:      v.Name,
