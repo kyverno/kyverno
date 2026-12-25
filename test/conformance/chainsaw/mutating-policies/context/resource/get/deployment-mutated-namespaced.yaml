@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: test-deployment
-  namespace: test-context-get
+  namespace: test-context-get-pod
   labels:
     app: nginx
     env: prod
