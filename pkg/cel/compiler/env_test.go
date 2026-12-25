@@ -61,6 +61,36 @@ func TestDynamicResourceEnvOptionsWithCompat_OrValueOnConcrete(t *testing.T) {
 	assert.Equal(t, 2, int(list.Size().(types.Int)))
 }
 
+func TestDynamicResourceEnvOptions_TwoVarComprehensions(t *testing.T) {
+	expr := `object.metadata.labels.exists(k, v, k == "env" && v == "dev")`
+	tests := []struct {
+		name string
+		opts []cel.EnvOption
+	}{
+		{name: "default", opts: DefaultEnvOptions()},
+		{name: "dynamic resource", opts: DynamicResourceEnvOptions()},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env, err := cel.NewEnv(append(tt.opts, cel.Variable("object", cel.DynType))...)
+			require.NoError(t, err)
+			ast, issues := env.Compile(expr)
+			require.NoError(t, issues.Err())
+			program, err := env.Program(ast)
+			require.NoError(t, err)
+			out, _, err := program.Eval(map[string]any{
+				"object": map[string]any{
+					"metadata": map[string]any{
+						"labels": map[string]any{"env": "dev"},
+					},
+				},
+			})
+			require.NoError(t, err)
+			assert.Equal(t, types.True, out)
+		})
+	}
+}
+
 func TestEnvOptionsForVersion(t *testing.T) {
 	legacyOpts := VersionedEnvOptions{
 		IntroducedVersion: version.MajorMinor(1, 0),
