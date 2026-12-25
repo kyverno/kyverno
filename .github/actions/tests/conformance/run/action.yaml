@@ -25,6 +25,9 @@ inputs:
   chainsaw-tests:
     description: Test regex
     default: ''
+  chainsaw-exclude-tests:
+    description: Test regex to exclude
+    default: ''
   variant:
     description: >-
       The values of the matrix dimensions, other than the Kubernetes version
@@ -170,10 +173,15 @@ runs:
         set -e
         mkdir -p "$GITHUB_WORKSPACE/conformance-results"
         cd ./test/conformance/chainsaw/${{ inputs.tests-path }}
+        exclude_args=()
+        if [ -n "${{ inputs.chainsaw-exclude-tests }}" ]; then
+          exclude_args+=(--exclude-test-regex "^chainsaw$/${{ inputs.chainsaw-exclude-tests }}")
+        fi
         chainsaw test \
           --report-format JSON --report-path "$GITHUB_WORKSPACE/conformance-results" --report-name results \
           --config .chainsaw.yaml \
           --include-test-regex '^chainsaw$/${{ inputs.chainsaw-tests }}' \
+          "${exclude_args[@]}" \
           --shard-index ${{ inputs.shard-index }} \
           --shard-count ${{ inputs.shard-count }}
     - name: Retain per-test release results

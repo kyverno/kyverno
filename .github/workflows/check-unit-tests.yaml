@@ -48,6 +48,12 @@ jobs:
       with:
         gobuild-cache-prefix: gobuild-unit-tests
         gobuild-cache-include-run-id: 'true'
+    - name: Install Helm
+      # The kyverno-policies chart render tests (charts/kyverno-policies)
+      # run `helm template` and skip when helm is absent. Install it here,
+      # the same way the chart-testing job does, so they run in PR CI
+      # instead of silently skipping (see #18509).
+      uses: ./.github/actions/tools/helm
     - name: Unit test
       run: make test-unit
     - name: Record final disk headroom
