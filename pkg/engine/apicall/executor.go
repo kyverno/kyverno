@@ -177,6 +177,10 @@ func (a *executor) addHTTPHeaders(req *http.Request, headers []kyverno.HTTPHeade
 	return nil
 }
 
+func serviceTLSConfig(rootCAs *x509.CertPool) *tls.Config {
+	return &tls.Config{RootCAs: rootCAs, MinVersion: tls.VersionTLS13}
+}
+
 func (a *executor) buildHTTPClient(policy *egressPolicy, base http.RoundTripper, service *kyverno.ServiceCall) (*http.Client, error) {
 	timeout := a.config.GetTimeout()
 	if service == nil || service.CABundle == "" {
@@ -187,7 +191,7 @@ func (a *executor) buildHTTPClient(policy *egressPolicy, base http.RoundTripper,
 		return nil, fmt.Errorf("failed to parse PEM CA bundle for APICall %s", a.name)
 	}
 	transport := newServiceTransport(policy)
-	transport.TLSClientConfig = &tls.Config{RootCAs: caCertPool, MinVersion: tls.VersionTLS12}
+	transport.TLSClientConfig = serviceTLSConfig(caCertPool)
 	return &http.Client{
 		Transport:     tracing.Transport(transport, otelhttp.WithFilter(tracing.RequestFilterIsInSpan)),
 		Timeout:       timeout,
