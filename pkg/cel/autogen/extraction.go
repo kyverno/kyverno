@@ -117,8 +117,8 @@ func ResolveConfig(name string) *Config {
 // workload. ValidatingPolicy and ImageValidatingPolicy do support extraction
 // targets and keep using ResolveConfig unchanged. MutatingPolicy autogen can
 // still place a built-in target on the extraction path when a mutation cannot
-// be rewritten for the pod template yet (JSONPatch for explicit forms, or an
-// ApplyConfiguration shape it does not parse), so that the workload is skipped
+// be rewritten for the pod template yet (an ApplyConfiguration shape it does
+// not parse), so that the workload is skipped
 // rather than mutated at the wrong path - see pkg/cel/policies/mpol/autogen.
 func ResolveMutatingConfig(name string) *Config {
 	config := ResolveConfig(name)
