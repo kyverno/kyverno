@@ -290,8 +290,12 @@ func (cp *contextProvider) GenerateResourcesContext(ctx context.Context, namespa
 		}
 
 		for _, item := range items {
+			namespaced, err := cp.isNamespacedResource(item.GetAPIVersion(), item.GetKind())
+			if err != nil {
+				return err
+			}
 			targetNamespace := namespace
-			if !cp.isNamespacedResource(item.GetAPIVersion(), item.GetKind()) {
+			if !namespaced {
 				// A non-empty namespace means the call is scoped to a single
 				// namespace, which for a namespaced policy is its own namespace
 				// (enforced in the generator lib). Cluster-scoped resources have
@@ -584,19 +588,31 @@ func (cp *contextProvider) ToGVR(apiVersion, kind string) (*schema.GroupVersionR
 	return &r.Resource, nil
 }
 
-func (cp *contextProvider) isNamespacedResource(apiVersion, kind string) bool {
-	if cp.restMapper == nil || apiVersion == "" || kind == "" {
-		return true
+func (cp *contextProvider) isNamespacedResource(apiVersion, kind string) (bool, error) {
+	if cp.restMapper == nil {
+		return true, nil
+	}
+	if apiVersion == "" || kind == "" {
+		if cp.cliEvaluation {
+			return false, indeterminateScopeError(apiVersion, kind, nil)
+		}
+		return true, nil
 	}
 	groupVersion, err := schema.ParseGroupVersion(apiVersion)
 	if err != nil {
-		return true
+		if cp.cliEvaluation {
+			return false, indeterminateScopeError(apiVersion, kind, err)
+		}
+		return true, nil
 	}
 	r, err := restMappingForScope(cp.restMapper, schema.GroupKind{Group: groupVersion.Group, Kind: kind}, groupVersion.Version)
 	if err != nil || r.Scope == nil {
-		return true
+		if cp.cliEvaluation {
+			return false, indeterminateScopeError(apiVersion, kind, err)
+		}
+		return true, nil
 	}
-	return r.Scope.Name() == meta.RESTScopeNameNamespace
+	return r.Scope.Name() == meta.RESTScopeNameNamespace, nil
 }
 
 func (cp *contextProvider) ClearGeneratedResources() {

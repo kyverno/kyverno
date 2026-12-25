@@ -630,6 +630,23 @@ func TestGenerateResources_NamespacedPolicyAllowsTypedNamespacedList(t *testing.
 	assert.Equal(t, "tenant-ns", cp.GetGeneratedResources()[0].GetNamespace())
 }
 
+func TestGenerateResources_NamespacedPolicyRejectsUndiscoveredListKind(t *testing.T) {
+	cp := &contextProvider{
+		cliEvaluation: true,
+		restMapper:    generateTestRESTMapper(),
+	}
+	cp.SetGenerateContext("test-ngpol", "tenant-ns", "trigger", "tenant-ns", "v1", "", "Namespace", "trigger-uid", false, false)
+
+	err := cp.GenerateResources("tenant-ns", []map[string]any{{
+		"apiVersion": "v1",
+		"kind":       "NamespaceList",
+		"metadata":   map[string]any{"name": "ns-list"},
+	}})
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "unable to determine scope")
+	assert.Empty(t, cp.GetGeneratedResources())
+}
+
 func TestGenerateResources_RejectsListItemWithoutKind(t *testing.T) {
 	cp := &contextProvider{
 		cliEvaluation: true,
