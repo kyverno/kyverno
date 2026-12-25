@@ -57,9 +57,21 @@ type WatchManager struct {
 	// pendingGenerates tracks, per policy/trigger, generate writes that are being
 	// applied but are not yet reflected in the metadata cache. See BeginGenerate.
 	pendingGenerates map[string]*pendingGenerate
+	// triggerLocks serializes background generation and downstream cleanup per
+	// policy/trigger pair across concurrent UpdateRequest workers.
+	triggerLocks map[string]*triggerLock
+	// onTriggerLockContended is an optional test hook invoked in LockTrigger
+	// when TryLock fails on a contended per-trigger mutex, right before blocking
+	// on Lock.
+	onTriggerLockContended func(key string)
 
 	log  logr.Logger
 	lock sync.Mutex
+}
+
+type triggerLock struct {
+	mu   sync.Mutex
+	refs int
 }
 
 type watcher struct {
@@ -81,7 +93,63 @@ func NewWatchManager(log logr.Logger, client dclient.Interface) *WatchManager {
 		policyRefs:           map[string][]schema.GroupVersionResource{},
 		refCount:             map[schema.GroupVersionResource]int{},
 		pendingGenerates:     map[string]*pendingGenerate{},
+		triggerLocks:         map[string]*triggerLock{},
 		unmappedAcknowledged: map[string]map[types.UID]Resource{},
+	}
+}
+
+func triggerLockKey(policyKey string, trigger kyverno.ResourceSpec) string {
+	group := trigger.APIVersion
+	if gv, err := schema.ParseGroupVersion(trigger.APIVersion); err == nil {
+		group = gv.Group
+	}
+	id := trigger.Name
+	if id == "" {
+		id = string(trigger.UID)
+	}
+	return policyKey + "\x00" + group + "\x00" + trigger.Kind + "\x00" + trigger.Namespace + "\x00" + id
+}
+
+// LockTrigger serializes background generation and downstream cleanup for one
+// policy/trigger pair across concurrent UpdateRequest workers, preventing an
+// older worker snapshot from overwriting a newer downstream write or watcher
+// cache entry. Reference counting removes idle entries once the last waiter
+// finishes.
+func (wm *WatchManager) LockTrigger(policyKey string, trigger kyverno.ResourceSpec) func() {
+	if wm == nil {
+		return func() {}
+	}
+	key := triggerLockKey(policyKey, trigger)
+	wm.lock.Lock()
+	if wm.triggerLocks == nil {
+		wm.triggerLocks = map[string]*triggerLock{}
+	}
+	tl := wm.triggerLocks[key]
+	if tl == nil {
+		tl = &triggerLock{}
+		wm.triggerLocks[key] = tl
+	}
+	tl.refs++
+	onContended := wm.onTriggerLockContended
+	wm.lock.Unlock()
+
+	if !tl.mu.TryLock() {
+		if onContended != nil {
+			onContended(key)
+		}
+		tl.mu.Lock()
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			tl.mu.Unlock()
+			wm.lock.Lock()
+			tl.refs--
+			if tl.refs == 0 && wm.triggerLocks[key] == tl {
+				delete(wm.triggerLocks, key)
+			}
+			wm.lock.Unlock()
+		})
 	}
 }
 

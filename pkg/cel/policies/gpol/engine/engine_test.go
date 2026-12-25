@@ -17,6 +17,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
@@ -62,11 +63,15 @@ var (
 
 type recordingContext struct {
 	libs.Context
+	setCalled        bool
+	triggerName      string
 	triggerUID       string
 	triggerNamespace string
 }
 
 func (r *recordingContext) SetGenerateContext(polName, policyNamespace, triggerName, triggerNamespace, triggerAPIVersion, triggerGroup, triggerKind, triggerUID string, restoreCache, useServerSideApply bool) {
+	r.setCalled = true
+	r.triggerName = triggerName
 	r.triggerUID = triggerUID
 	r.triggerNamespace = triggerNamespace
 	r.Context.SetGenerateContext(polName, policyNamespace, triggerName, triggerNamespace, triggerAPIVersion, triggerGroup, triggerKind, triggerUID, restoreCache, useServerSideApply)
@@ -75,6 +80,8 @@ func (r *recordingContext) SetGenerateContext(polName, policyNamespace, triggerN
 func (r *recordingContext) Clone() libs.Context {
 	return &recordingContext{
 		Context:          r.Context.Clone(),
+		setCalled:        r.setCalled,
+		triggerName:      r.triggerName,
 		triggerUID:       r.triggerUID,
 		triggerNamespace: r.triggerNamespace,
 	}
@@ -572,5 +579,122 @@ func TestHandle(t *testing.T) {
 			assert.Len(t, resp.Policies, 1)
 			assert.Nil(t, resp.Policies[0].Result)
 		})
+	})
+
+	t.Run("should fallback to trigger object name when request name is empty", func(t *testing.T) {
+		gpol := &v1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "generate-fallback-trigger-name",
+			},
+			Spec: v1beta1.GeneratingPolicySpec{
+				MatchConstraints: &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{
+						{
+							RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+								Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Delete},
+								Rule: admissionregistrationv1.Rule{
+									APIGroups:   []string{""},
+									APIVersions: []string{"v1"},
+									Resources:   []string{"secrets"},
+								},
+							},
+						},
+					},
+				},
+				Generation: []v1beta1.Generation{
+					{
+						Expression: `generator.Apply("default", [{"apiVersion": dyn("v1"), "kind": dyn("Secret"), "metadata": {"name": dyn("output")}}])`,
+					},
+				},
+			},
+		}
+
+		comp := compiler.NewCompiler()
+		compiledGpol, errs := comp.Compile(gpol, nil)
+		assert.Empty(t, errs)
+		pol := Policy{Policy: gpol, CompiledPolicy: compiledGpol}
+
+		makeSecret := func(name, generateName, uid string) *unstructured.Unstructured {
+			meta := map[string]interface{}{
+				"namespace": "default",
+				"uid":       uid,
+			}
+			if name != "" {
+				meta["name"] = name
+			}
+			if generateName != "" {
+				meta["generateName"] = generateName
+			}
+			return &unstructured.Unstructured{
+				Object: map[string]interface{}{
+					"apiVersion": "v1",
+					"kind":       "Secret",
+					"metadata":   meta,
+				},
+			}
+		}
+
+		tests := []struct {
+			name            string
+			operation       admissionv1.Operation
+			requestName     string
+			object          runtime.Object
+			oldObject       runtime.Object
+			wantTriggerName string
+		}{
+			{
+				name:            "CREATE with empty request.Name uses object.metadata.name",
+				operation:       admissionv1.Create,
+				requestName:     "",
+				object:          makeSecret("source-abcde", "source-", "secret-uid-1"),
+				wantTriggerName: "source-abcde",
+			},
+			{
+				name:            "DELETE with empty request.Name uses oldObject.metadata.name",
+				operation:       admissionv1.Delete,
+				requestName:     "",
+				oldObject:       makeSecret("source-deleted", "", "secret-uid-2"),
+				wantTriggerName: "source-deleted",
+			},
+			{
+				name:            "explicit request.Name takes precedence over object.metadata.name",
+				operation:       admissionv1.Create,
+				requestName:     "explicit-req-name",
+				object:          makeSecret("different-object-name", "", "secret-uid-3"),
+				wantTriggerName: "explicit-req-name",
+			},
+			{
+				name:            "missing request.Name and object.metadata.name leaves triggerName empty",
+				operation:       admissionv1.Create,
+				requestName:     "",
+				object:          makeSecret("", "source-", "secret-uid-4"),
+				wantTriggerName: "",
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				recCtx := &recordingContext{Context: libs.NewFakeContextProvider()}
+				testReq := engine.Request(
+					recCtx,
+					schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Secret"},
+					schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"},
+					"",
+					tc.requestName,
+					"default",
+					tc.operation,
+					v1.UserInfo{},
+					tc.object,
+					tc.oldObject,
+					false,
+					nil,
+				)
+				resp, err := eng.Handle(context.TODO(), testReq, pol, false)
+				assert.NoError(t, err)
+				assert.NotNil(t, resp)
+				assert.True(t, recCtx.setCalled, "SetGenerateContext must be invoked during evaluation")
+				assert.Equal(t, tc.wantTriggerName, recCtx.triggerName)
+			})
+		}
 	})
 }
