@@ -1,0 +1,97 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: autogen-condition-overflow
+spec:
+  concurrent: false
+  steps:
+  - name: create policy
+    use:
+      template: ../../../_step-templates/create-policy.yaml
+      with:
+        bindings:
+        - name: file
+          value: policy.yaml
+  # The controller marks the policy ready before the webhook configuration is
+  # written, so the assert retries. It reads the target webhook only: folding
+  # may rename or merge conditions, so no folded name, count or order is assumed.
+  - name: assert target webhook within the match condition limit
+    try:
+    - assert:
+        timeout: 2m
+        resource:
+          apiVersion: admissionregistration.k8s.io/v1
+          kind: ValidatingWebhookConfiguration
+          metadata:
+            name: kyverno-resource-validating-webhook-cfg
+          (webhooks[?name == 'vpol.validate.kyverno.svc-fail-finegrained-webhook-autogen-condition-overflow' && clientConfig.service.path == '/vpol/webhook-autogen-condition-overflow' && failurePolicy == 'Fail'] | length(@)): 1
+          (length(webhooks[?name == 'vpol.validate.kyverno.svc-fail-finegrained-webhook-autogen-condition-overflow'].matchConditions[]) <= `64`): true
+          (webhooks[?name == 'vpol.validate.kyverno.svc-fail-finegrained-webhook-autogen-condition-overflow'].matchConditions[].expression | [?contains(@, 'overflow-22')] | length(@) >= `3`): true
+          (contains(webhooks[?name == 'vpol.validate.kyverno.svc-fail-finegrained-webhook-autogen-condition-overflow'].rules[].resources[], 'pods')): true
+          (contains(webhooks[?name == 'vpol.validate.kyverno.svc-fail-finegrained-webhook-autogen-condition-overflow'].rules[].resources[], 'deployments')): true
+          (contains(webhooks[?name == 'vpol.validate.kyverno.svc-fail-finegrained-webhook-autogen-condition-overflow'].rules[].resources[], 'cronjobs')): true
+  - name: deny pod matching all conditions
+    try:
+    - create:
+        resource:
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: overflow-deny-pod
+            labels: {app: overflow, overflow-01: "true", overflow-02: "true", overflow-03: "true", overflow-04: "true", overflow-05: "true",
+                     overflow-06: "true", overflow-07: "true", overflow-08: "true", overflow-09: "true", overflow-10: "true", overflow-11: "true",
+                     overflow-12: "true", overflow-13: "true", overflow-14: "true", overflow-15: "true", overflow-16: "true", overflow-17: "true",
+                     overflow-18: "true", overflow-19: "true", overflow-20: "true", overflow-21: "true", overflow-22: "true"}
+          spec:
+            restartPolicy: Never
+            containers:
+            - {name: pause, image: public.ecr.aws/docker/library/busybox:1.36}
+        expect:
+        - check:
+            ($error != null): true
+            (contains($error, 'all 22 overflow conditions matched')): true
+            (contains($error, 'vpol.validate.kyverno.svc-fail-finegrained-webhook-autogen-condition-overflow')): true
+  - name: deny deployment matching all conditions
+    try:
+    - create:
+        resource:
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata: {name: overflow-deny}
+          spec:
+            replicas: 0
+            selector: {matchLabels: {app: overflow}}
+            template:
+              metadata:
+                labels: {app: overflow, overflow-01: "true", overflow-02: "true", overflow-03: "true", overflow-04: "true", overflow-05: "true",
+                         overflow-06: "true", overflow-07: "true", overflow-08: "true", overflow-09: "true", overflow-10: "true", overflow-11: "true",
+                         overflow-12: "true", overflow-13: "true", overflow-14: "true", overflow-15: "true", overflow-16: "true", overflow-17: "true",
+                         overflow-18: "true", overflow-19: "true", overflow-20: "true", overflow-21: "true", overflow-22: "true"}
+              spec:
+                containers:
+                - {name: pause, image: public.ecr.aws/docker/library/busybox:1.36}
+        expect:
+        - check:
+            ($error != null): true
+            (contains($error, 'all 22 overflow conditions matched')): true
+            (contains($error, 'vpol.validate.kyverno.svc-fail-finegrained-webhook-autogen-condition-overflow')): true
+  - name: allow deployment missing the last condition
+    try:
+    - create:
+        resource:
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata: {name: overflow-allow}
+          spec:
+            replicas: 0
+            selector: {matchLabels: {app: overflow}}
+            template:
+              metadata:
+                labels: {app: overflow, overflow-01: "true", overflow-02: "true", overflow-03: "true", overflow-04: "true", overflow-05: "true",
+                         overflow-06: "true", overflow-07: "true", overflow-08: "true", overflow-09: "true", overflow-10: "true", overflow-11: "true",
+                         overflow-12: "true", overflow-13: "true", overflow-14: "true", overflow-15: "true", overflow-16: "true", overflow-17: "true",
+                         overflow-18: "true", overflow-19: "true", overflow-20: "true", overflow-21: "true"}
+              spec:
+                containers:
+                - {name: pause, image: public.ecr.aws/docker/library/busybox:1.36}
