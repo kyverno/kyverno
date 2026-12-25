@@ -799,3 +799,27 @@ func Test_GetNamespaceResolver(t *testing.T) {
 		assert.Equal(t, len(kclientMemo.Actions()), actionsBefore+1)
 	})
 }
+
+func TestApplyPoliciesReturnsNativeParameterError(t *testing.T) {
+	client, err := dclient.NewFakeClient(runtime.NewScheme(), nil)
+	assert.NilError(t, err)
+	resource := unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]interface{}{"name": "team"},
+	}}
+	vap := admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "check-namespace"},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
+			ParamKind: &admissionregistrationv1.ParamKind{APIVersion: "invalid//version", Kind: "ConfigMap"},
+			MatchConstraints: &admissionregistrationv1.MatchResources{ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+				RuleWithOperations: admissionregistrationv1.RuleWithOperations{Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create}, Rule: admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}}},
+			}}},
+			Validations: []admissionregistrationv1.Validation{{Expression: "true"}},
+		},
+	}
+	binding := admissionregistrationv1.ValidatingAdmissionPolicyBinding{Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+		PolicyName: vap.Name, ParamRef: &admissionregistrationv1.ParamRef{Name: "params"},
+	}}
+	p := PolicyProcessor{Resource: resource, Cluster: true, Client: client, ValidatingAdmissionPolicies: []admissionregistrationv1.ValidatingAdmissionPolicy{vap}, ValidatingAdmissionPolicyBindings: []admissionregistrationv1.ValidatingAdmissionPolicyBinding{binding}, Rc: &ResultCounts{}}
+	_, err = p.ApplyPoliciesOnResource()
+	assert.ErrorContains(t, err, "can't parse the parameter resource group version")
+}

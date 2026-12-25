@@ -2,6 +2,7 @@ package loader
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -78,11 +79,24 @@ func (cl *ClusterLoader) LoadResources(ctx context.Context) (*ResourceResult, er
 		return nil, fmt.Errorf("invalid options: %w", err)
 	}
 
-	tasks := cl.createLoadingTasks()
+	tasks, err := cl.createLoadingTasks()
+	if err != nil {
+		return nil, err
+	}
 
 	results, err := cl.executeTasks(ctx, tasks)
 	if err != nil {
 		return nil, fmt.Errorf("task execution failed: %w", err)
+	}
+
+	for _, result := range results {
+		if result.Error == nil {
+			continue
+		}
+		if errors.Is(result.Error, context.Canceled) || errors.Is(result.Error, context.DeadlineExceeded) || !cl.resourceOptions.ContinueOnError {
+			return nil, fmt.Errorf("loading %s: %w", result.TaskID, result.Error)
+		}
+		cl.logger.WithError(result.Error).WithField("task", result.TaskID).Warn("cluster scan is incomplete")
 	}
 
 	finalResult := cl.aggregateResults(results, startTime, cl.resourceOptions.Concurrency)
@@ -114,18 +128,18 @@ func (cl *ClusterLoader) validateOptions(options ResourceOptions) error {
 	return nil
 }
 
-func (cl *ClusterLoader) createLoadingTasks() []LoadTask {
+func (cl *ClusterLoader) createLoadingTasks() ([]LoadTask, error) {
 	var tasks []LoadTask
 	taskID := 0
 	gvks := cl.resourceOptions.ResourceTypes
 	restMapper, err := utils.GetRESTMapper(cl.client)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("create REST mapper: %w", err)
 	}
 	for _, gvk := range gvks {
 		mapping, err := restMapper.RESTMapping(gvk.GroupKind(), gvk.Version)
 		if err != nil {
-			return nil
+			return nil, fmt.Errorf("map %s: %w", gvk, err)
 		}
 		gvr := mapping.Resource
 		client := cl.client.GetDynamicInterface().Resource(gvr)
@@ -136,7 +150,7 @@ func (cl *ClusterLoader) createLoadingTasks() []LoadTask {
 
 		if cl.resourceOptions.Namespace != "" {
 			tasks = append(tasks, LoadTask{
-				ID:          fmt.Sprintf("task-%d", taskID),
+				ID:          fmt.Sprintf("%s (task-%d)", gvk, taskID),
 				GVK:         gvk,
 				GVR:         gvr,
 				Namespace:   cl.resourceOptions.Namespace,
@@ -145,7 +159,7 @@ func (cl *ClusterLoader) createLoadingTasks() []LoadTask {
 			})
 		} else {
 			tasks = append(tasks, LoadTask{
-				ID:          fmt.Sprintf("task-%d", taskID),
+				ID:          fmt.Sprintf("%s (task-%d)", gvk, taskID),
 				GVK:         gvk,
 				GVR:         gvr,
 				Namespace:   "",
@@ -156,7 +170,7 @@ func (cl *ClusterLoader) createLoadingTasks() []LoadTask {
 		taskID++
 	}
 
-	return tasks
+	return tasks, nil
 }
 
 func (cl *ClusterLoader) executeTasks(ctx context.Context, tasks []LoadTask) ([]LoadTaskResult, error) {
@@ -164,24 +178,49 @@ func (cl *ClusterLoader) executeTasks(ctx context.Context, tasks []LoadTask) ([]
 		return nil, nil
 	}
 
-	for _, task := range tasks {
-		cl.workerPool.SubmitTask(ctx, task)
-	}
+	submitCtx, cancelSubmit := context.WithCancel(ctx)
+	var submitWG sync.WaitGroup
+	submitWG.Add(1)
+	go func() {
+		defer submitWG.Done()
+		for _, task := range tasks {
+			if submitCtx.Err() != nil {
+				return
+			}
+			cl.workerPool.SubmitTask(submitCtx, task)
+		}
+	}()
+	defer func() {
+		cancelSubmit()
+		submitWG.Wait()
+	}()
 
-	var results []LoadTaskResult
+	results := make([]LoadTaskResult, 0, len(tasks))
 	expectedResults := len(tasks)
+	timer := time.NewTimer(cl.resourceOptions.Timeout)
+	defer timer.Stop()
 
 	for i := 0; i < expectedResults; i++ {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case result := <-cl.workerPool.GetResults():
-			results = append(results, result)
-		case <-time.After(cl.resourceOptions.Timeout):
-			if !cl.resourceOptions.ContinueOnError {
-				return nil, fmt.Errorf("timeout waiting for task results")
+		case result, ok := <-cl.workerPool.GetResults():
+			if !ok {
+				if len(results) < expectedResults {
+					return nil, fmt.Errorf("worker pool closed before all tasks completed: received %d of %d", len(results), expectedResults)
+				}
+				return results, nil
 			}
-			break
+			results = append(results, result)
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(cl.resourceOptions.Timeout)
+		case <-timer.C:
+			return nil, fmt.Errorf("timeout waiting for task results: received %d of %d: %w", len(results), expectedResults, context.DeadlineExceeded)
 		}
 	}
 

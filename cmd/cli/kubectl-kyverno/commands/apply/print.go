@@ -1,6 +1,8 @@
 package apply
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -20,6 +22,7 @@ import (
 	"github.com/pkg/errors"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/yaml"
 )
 
@@ -78,13 +81,11 @@ func printReports(out io.Writer, engineResponses []engineapi.EngineResponse, aud
 }
 
 func printExceptions(out io.Writer, engineResponses []engineapi.EngineResponse, auditWarn bool, outputFormat string, ttl time.Duration) {
-	clustered, _ := report.ComputePolicyReports(auditWarn, engineResponses...)
-	for _, report := range clustered {
-		for _, result := range report.Results {
-			if result.Result == "fail" {
-				if err := printException(out, result, ttl, outputFormat); err != nil {
-					log.Error(err)
-				}
+	results := report.ComputePolicyReportResultsForExceptions(auditWarn, engineResponses...)
+	for _, item := range results {
+		if item.Result.Result == "fail" {
+			if err := printExceptionWithEndpoint(out, item.Result, item.RequestEndpoint, ttl, outputFormat); err != nil {
+				log.Error(err)
 			}
 		}
 	}
@@ -121,11 +122,35 @@ func celStringLiteral(s string) string {
 // for a trailing "*", start with the prefix of) one of names, and object.metadata.namespace must equal
 // namespace when set.
 func buildExceptionMatchExpression(kinds, names []string, namespace string) string {
+	return buildExceptionMatchExpressionWithEndpoint(kinds, names, namespace, engineapi.RequestEndpoint{})
+}
+
+// buildExceptionMatchExpressionWithEndpoint builds a CEL matchCondition expression for the given
+// kind/name/namespace filter and, when endpoint.Resource.Resource is set, narrows the match to
+// that parent API group/version/resource and subresource (or absence of a subresource).
+func buildExceptionMatchExpressionWithEndpoint(kinds, names []string, namespace string, endpoint engineapi.RequestEndpoint) string {
 	kindLiterals := make([]string, len(kinds))
 	for i, k := range kinds {
 		kindLiterals[i] = celStringLiteral(k)
 	}
 	parts := []string{fmt.Sprintf("object.kind in [%s]", strings.Join(kindLiterals, ", "))}
+
+	if endpoint.Resource.Resource != "" {
+		if endpoint.Resource.Group == "" {
+			parts = append(parts, `(!has(request.resource.group) || request.resource.group == "")`)
+		} else {
+			parts = append(parts, fmt.Sprintf("request.resource.group == %s", celStringLiteral(endpoint.Resource.Group)))
+		}
+		if endpoint.Resource.Version != "" {
+			parts = append(parts, fmt.Sprintf("request.resource.version == %s", celStringLiteral(endpoint.Resource.Version)))
+		}
+		parts = append(parts, fmt.Sprintf("request.resource.resource == %s", celStringLiteral(endpoint.Resource.Resource)))
+		if endpoint.Subresource != "" {
+			parts = append(parts, fmt.Sprintf("has(request.subResource) && request.subResource == %s", celStringLiteral(endpoint.Subresource)))
+		} else {
+			parts = append(parts, `(!has(request.subResource) || request.subResource == "")`)
+		}
+	}
 
 	nameConds := make([]string, 0, len(names))
 	for _, n := range names {
@@ -144,7 +169,73 @@ func buildExceptionMatchExpression(kinds, names []string, namespace string) stri
 	return strings.Join(parts, " && ")
 }
 
+func sanitizeDNSNameSegment(s string) string {
+	var b strings.Builder
+	lastHyphen := false
+	for _, r := range strings.ToLower(s) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+			lastHyphen = false
+		case !lastHyphen && b.Len() > 0:
+			b.WriteByte('-')
+			lastHyphen = true
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+// exceptionName builds a deterministic PolicyException metadata.name. When endpoint identifies
+// a Kubernetes resource, it appends a DNS-safe, length-bounded endpoint segment and short SHA-256
+// digest over the unsanitized identifiers and endpoint tuple (policy, rule, namespace,
+// resourceName, group, version, resource, subresource) so sanitization, truncation, cross-group,
+// and subresource differences survive normalization.
+func exceptionName(policy, rule, namespace, resourceName string, endpoint engineapi.RequestEndpoint) string {
+	base := strings.Join([]string{policy, rule, namespace, resourceName}, "-")
+	if endpoint.Resource.Resource == "" {
+		return base
+	}
+
+	sum := sha256.Sum256([]byte(strings.Join([]string{
+		policy,
+		rule,
+		namespace,
+		resourceName,
+		endpoint.Resource.Group,
+		endpoint.Resource.Version,
+		endpoint.Resource.Resource,
+		endpoint.Subresource,
+	}, "\x00")))
+	digest := hex.EncodeToString(sum[:16])
+
+	prefixParts := make([]string, 0, 5)
+	for _, raw := range []string{
+		base,
+		endpoint.Resource.Group,
+		endpoint.Resource.Version,
+		endpoint.Resource.Resource,
+		endpoint.Subresource,
+	} {
+		if seg := sanitizeDNSNameSegment(raw); seg != "" {
+			prefixParts = append(prefixParts, seg)
+		}
+	}
+	prefix := strings.Join(prefixParts, "-")
+	maxPrefixLen := validation.DNS1123SubdomainMaxLength - len(digest) - 1
+	if len(prefix) > maxPrefixLen {
+		prefix = strings.TrimRight(prefix[:maxPrefixLen], "-")
+	}
+	if prefix == "" {
+		return digest
+	}
+	return prefix + "-" + digest
+}
+
 func printException(out io.Writer, result openreportsv1alpha1.ReportResult, ttl time.Duration, outputFormat string) error {
+	return printExceptionWithEndpoint(out, result, engineapi.RequestEndpoint{}, ttl, outputFormat)
+}
+
+func printExceptionWithEndpoint(out io.Writer, result openreportsv1alpha1.ReportResult, endpoint engineapi.RequestEndpoint, ttl time.Duration, outputFormat string) error {
 	kind := policyKindForSource(result.Source)
 	if kind == "" {
 		// Native Kubernetes ValidatingAdmissionPolicy/MutatingAdmissionPolicy results aren't
@@ -152,10 +243,9 @@ func printException(out io.Writer, result openreportsv1alpha1.ReportResult, ttl 
 		return nil
 	}
 	for _, r := range result.Subjects {
-		name := strings.Join([]string{result.Policy, result.Rule, r.Namespace, r.Name}, "-")
-
 		kinds := []string{r.Kind}
 		names := []string{r.Name}
+		matchEndpoint := endpoint
 		if strings.HasPrefix(result.Rule, "autogen-") {
 			if r.Kind == "CronJob" {
 				kinds = append(kinds, "Job", "Pod")
@@ -163,7 +253,10 @@ func printException(out io.Writer, result openreportsv1alpha1.ReportResult, ttl 
 				kinds = append(kinds, "Pod")
 			}
 			names = append(names, r.Name+"-*")
+			matchEndpoint = engineapi.RequestEndpoint{}
 		}
+
+		name := exceptionName(result.Policy, result.Rule, r.Namespace, r.Name, matchEndpoint)
 
 		exception := policiesv1beta1.PolicyException{
 			TypeMeta: metav1.TypeMeta{
@@ -183,7 +276,7 @@ func printException(out io.Writer, result openreportsv1alpha1.ReportResult, ttl 
 				MatchConditions: []admissionregistrationv1.MatchCondition{
 					{
 						Name:       "match-resource",
-						Expression: buildExceptionMatchExpression(kinds, names, r.Namespace),
+						Expression: buildExceptionMatchExpressionWithEndpoint(kinds, names, r.Namespace, matchEndpoint),
 					},
 				},
 			},

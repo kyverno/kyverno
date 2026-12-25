@@ -34,24 +34,38 @@ import (
 func Mutate(
 	data *engineapi.MutatingAdmissionPolicyData,
 	resource unstructured.Unstructured,
-	gvk schema.GroupVersionKind,
+	oldResource *unstructured.Unstructured,
 	gvr schema.GroupVersionResource,
 	namespaceSelectorMap map[string]map[string]string,
 	client dclient.Interface,
 	userInfo *authenticationv1.UserInfo,
 	isFake bool,
 	backgroundScan bool,
+	subresource string,
+	operation admission.Operation,
 ) (engineapi.EngineResponse, error) {
+	src := &resource
+	if operation == admission.Delete && oldResource != nil {
+		src = oldResource
+	}
 	var (
-		resPath       = fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName())
+		resPath       = fmt.Sprintf("%s/%s/%s", src.GetNamespace(), src.GetKind(), src.GetName())
 		policy        = data.GetDefinition()
 		bindings      = data.GetBindings()
 		namespace     *corev1.Namespace
-		namespaceName = resource.GetNamespace()
+		namespaceName = src.GetNamespace()
 	)
 
+	gvk := src.GroupVersionKind()
 	if gvk.Kind == "Namespace" && gvk.Version == "v1" && gvk.Group == "" {
 		namespaceName = ""
+		namespace = &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        src.GetName(),
+				Labels:      src.GetLabels(),
+				Annotations: src.GetAnnotations(),
+			},
+		}
 	}
 
 	if namespaceName != "" {
@@ -62,18 +76,17 @@ func Mutate(
 			},
 		}
 	}
-	user := ResolveUser(userInfo)
-	a := admission.NewAttributesRecord(resource.DeepCopyObject(), nil, gvk, resource.GetNamespace(), resource.GetName(), gvr, "", admission.Create, nil, false, user)
+	a := newAdmissionAttributes(resource, oldResource, gvr, subresource, operation, userInfo)
 
 	if len(bindings) == 0 {
-		return processMAPNoBindings(policy, resource, namespace, gvr, a, resPath, backgroundScan)
+		return processMAPNoBindings(policy, *src, namespace, gvr, a, resPath, backgroundScan)
 	}
 
 	if client != nil && !isFake {
-		return processMAPWithClient(policy, bindings, resource, namespaceName, namespace, client, gvr, a, resPath, backgroundScan)
+		return processMAPWithClient(policy, bindings, *src, namespaceName, namespace, client, gvr, a, resPath, backgroundScan)
 	}
 
-	return processMAPWithoutClient(policy, bindings, resource, namespace, data.GetParams(), gvr, a, resPath, backgroundScan)
+	return processMAPWithoutClient(policy, bindings, *src, namespace, data.GetParams(), gvr, a, resPath, backgroundScan)
 }
 
 func processMAPNoBindings(policy *admissionregistrationv1beta1.MutatingAdmissionPolicy, resource unstructured.Unstructured, namespace *corev1.Namespace, gvr schema.GroupVersionResource, a admission.Attributes, resPath string, backgroundScan bool) (engineapi.EngineResponse, error) {
@@ -315,7 +328,10 @@ func mutateResource(
 	} else {
 		failPolicy = admissionregistrationv1.FailurePolicyType(*policy.Spec.FailurePolicy)
 	}
-	versionedAttributes, _ := admission.NewVersionedAttributes(a, a.GetKind(), nil)
+	versionedAttributes, err := admission.NewVersionedAttributes(a, a.GetKind(), nil)
+	if err != nil {
+		return engineResponse, err
+	}
 	o := admission.NewObjectInterfacesFromScheme(runtime.NewScheme())
 
 	// compile match conditions and check if the incoming resource matches them

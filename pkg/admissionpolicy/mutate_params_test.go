@@ -4,10 +4,13 @@ import (
 	"encoding/json"
 	"testing"
 
+	"k8s.io/apiserver/pkg/admission"
+
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	kubeutils "github.com/kyverno/kyverno/pkg/utils/kube"
 	"gotest.tools/v3/assert"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	admissionregistrationv1beta1 "k8s.io/api/admissionregistration/v1beta1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -102,7 +105,6 @@ func Test_Mutate_ClusterScopedResourceWithParamRef(t *testing.T) {
 			}
 			resource, err := kubeutils.BytesToUnstructured(rawResource)
 			assert.NilError(t, err)
-			gvk := resource.GroupVersionKind()
 			gvr := schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}
 
 			// param ConfigMap seeded into the fake dynamic client
@@ -128,7 +130,7 @@ func Test_Mutate_ClusterScopedResourceWithParamRef(t *testing.T) {
 			client := dclient.NewFakeClientWithDisco(dyn, kube, namespacedDisco{dclient.NewFakeDiscoveryClient(nil)})
 
 			data := engineapi.NewMutatingAdmissionPolicyData(&policy, binding)
-			er, err := Mutate(data, *resource, gvk, gvr, nil, client, nil, false, true)
+			er, err := Mutate(data, *resource, nil, gvr, nil, client, nil, false, true, "", admission.Create)
 
 			if tc.wantErr != "" {
 				assert.ErrorContains(t, err, tc.wantErr)
@@ -136,6 +138,38 @@ func Test_Mutate_ClusterScopedResourceWithParamRef(t *testing.T) {
 			}
 			assert.NilError(t, err)
 			assert.Equal(t, er.PatchedResource.GetLabels()["bug3"], tc.wantLabel)
+		})
+	}
+}
+
+func TestValidateNamespaceParameterScope(t *testing.T) {
+	for _, tc := range []struct{ name, paramNamespace, wantErr string }{
+		{name: "implicit namespace rejected", wantErr: "cluster-scoped"},
+		{name: "explicit namespace accepted", paramNamespace: "default"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := &admissionregistrationv1.ValidatingAdmissionPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "validate-namespace"},
+				Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
+					ParamKind:        &admissionregistrationv1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"},
+					MatchConstraints: &admissionregistrationv1.MatchResources{ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{RuleWithOperations: admissionregistrationv1.RuleWithOperations{Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create}, Rule: admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"namespaces"}}}}}},
+					Validations:      []admissionregistrationv1.Validation{{Expression: "params.data.key == 'value'"}},
+				},
+			}
+			action := admissionregistrationv1.DenyAction
+			binding := admissionregistrationv1.ValidatingAdmissionPolicyBinding{ObjectMeta: metav1.ObjectMeta{Name: "binding"}, Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{PolicyName: policy.Name, ParamRef: &admissionregistrationv1.ParamRef{Name: "params", Namespace: tc.paramNamespace, ParameterNotFoundAction: &action}}}
+			cm := &unstructured.Unstructured{Object: map[string]interface{}{"apiVersion": "v1", "kind": "ConfigMap", "metadata": map[string]interface{}{"name": "params", "namespace": "default"}, "data": map[string]interface{}{"key": "value"}}}
+			dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{{Version: "v1", Resource: "configmaps"}: "ConfigMapList"}, cm)
+			kube := kubefake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}})
+			client := dclient.NewFakeClientWithDisco(dyn, kube, namespacedDisco{dclient.NewFakeDiscoveryClient(nil)})
+			resource := unstructured.Unstructured{Object: map[string]interface{}{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]interface{}{"name": "team"}}}
+			data := engineapi.NewValidatingAdmissionPolicyData(policy, binding)
+			_, err := Validate(data, resource, nil, schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}, nil, client, nil, false, "", admission.Create)
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr)
+			} else {
+				assert.NilError(t, err)
+			}
 		})
 	}
 }

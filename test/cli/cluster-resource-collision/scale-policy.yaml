@@ -1,0 +1,19 @@
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: check-scale-request
+spec:
+  validationActions: [Deny]
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [alpha.example.com]
+      apiVersions: [v1]
+      operations: [CREATE, UPDATE]
+      resources: [widgets/scale]
+  validations:
+  - expression: >-
+      request.resource.group == 'alpha.example.com' &&
+      request.resource.version == 'v1' && request.resource.resource == 'widgets' &&
+      request.subResource == 'scale' && request.kind.group == 'autoscaling' &&
+      request.kind.version == 'v1' && request.kind.kind == 'Scale'
+    message: scale admission request must preserve its endpoint identity

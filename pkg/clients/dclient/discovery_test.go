@@ -4,9 +4,12 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	fakediscovery "k8s.io/client-go/discovery/fake"
+	clienttesting "k8s.io/client-go/testing"
 )
 
 var (
@@ -223,4 +226,24 @@ func TestServerResources_RESTMapper(t *testing.T) {
 
 	fakeDisco := &fakeDiscoveryClient{}
 	assert.Nil(t, fakeDisco.RESTMapper())
+}
+
+// TestFindResourcesUsesParentGroupVersion ties each discovered child to its served endpoint.
+func TestFindResourcesUsesParentGroupVersion(t *testing.T) {
+	alpha := schema.GroupVersion{Group: "alpha.example.com", Version: "v1"}
+	beta := schema.GroupVersion{Group: "beta.example.com", Version: "v1"}
+	api := func(gv schema.GroupVersion, kind string) *metav1.APIResourceList {
+		return &metav1.APIResourceList{GroupVersion: gv.String(), APIResources: []metav1.APIResource{
+			{Name: "widgets", Kind: "Widget"},
+			{Name: "widgets/status", Kind: kind},
+		}}
+	}
+	c := NewServerResourcesDiscovery(&fakediscovery.FakeDiscovery{Fake: &clienttesting.Fake{
+		Resources: []*metav1.APIResourceList{api(alpha, "AlphaStatus"), api(beta, "BetaStatus")},
+	}})
+	got, err := c.FindResources("*", "v1", "Widget", "status")
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	assert.Equal(t, "AlphaStatus", got[TopLevelApiDescription{GroupVersion: alpha, Kind: "Widget", Resource: "widgets", SubResource: "status"}].Kind)
+	assert.Equal(t, "BetaStatus", got[TopLevelApiDescription{GroupVersion: beta, Kind: "Widget", Resource: "widgets", SubResource: "status"}].Kind)
 }
