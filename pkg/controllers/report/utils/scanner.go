@@ -128,6 +128,10 @@ func (s *scanner) ScanResource(
 	// controller's (pkg/cel/requestbudget's own comment on backgroundBudget) -- one shared
 	// CEL cost budget for every policy this resource is scanned against below.
 	ctx, _ = requestbudget.EnsureBackground(ctx)
+
+	// Resolve a default user identity for CEL-native background policy scans.
+	backgroundUserInfo := admissionpolicy.ResolveUserInfo(nil)
+
 	logger := s.logger.WithValues("kind", resource.GetKind(), "namespace", resource.GetNamespace(), "name", resource.GetName())
 	results := map[*engineapi.GenericPolicy]ScanResult{}
 
@@ -138,6 +142,7 @@ func (s *scanner) ScanResource(
 	}
 
 	var vpols, mpols, ivpols, vaps, maps []engineapi.GenericPolicy
+
 	// split policies per nature
 	for _, policy := range policies {
 		if pol := policy.AsValidatingPolicyLike(); pol != nil {
@@ -175,7 +180,7 @@ func (s *scanner) ScanResource(
 				resource.GetName(),
 				resource.GetNamespace(),
 				admissionv1.Create,
-				authenticationv1.UserInfo{},
+				backgroundUserInfo,
 				&resource,
 				nil,
 				false,
@@ -222,7 +227,7 @@ func (s *scanner) ScanResource(
 				resource.GetName(),
 				resource.GetNamespace(),
 				admissionv1.Create,
-				authenticationv1.UserInfo{},
+				backgroundUserInfo,
 				&resource,
 				nil,
 				false,
@@ -268,6 +273,7 @@ func (s *scanner) ScanResource(
 				nil,
 				s.config,
 			), metrics.BackgroundScan)
+
 			request := celengine.Request(
 				libs.GetLibsCtx(),
 				resource.GroupVersionKind(),
@@ -276,7 +282,7 @@ func (s *scanner) ScanResource(
 				resource.GetName(),
 				resource.GetNamespace(),
 				admissionv1.Create,
-				authenticationv1.UserInfo{},
+				backgroundUserInfo,
 				&resource,
 				nil,
 				false,
@@ -319,6 +325,7 @@ func (s *scanner) ScanResource(
 			results[&maps[i]] = ScanResult{&res, err}
 		}
 	}
+
 	return results
 }
 

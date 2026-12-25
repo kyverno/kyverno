@@ -44,12 +44,10 @@ func NewUser(userInfo authenticationv1.UserInfo) UserInfo {
 // allowlist or deny real service accounts or groups such as system:masters.
 const backgroundUsername = "system:kyverno:background-scan"
 
-// ResolveUser returns a UserInfo for CEL evaluation. It preserves every provided field and fills the
-// sentinel identity into username, uid and groups only when they are empty, so those keys are present
-// during background scans while any supplied value is kept. Extra is left as-is: it is keyed by
-// arbitrary strings, so a sentinel entry could not satisfy request.userInfo.extra["<key>"] accesses
-// and would defeat has() guards that policies use to make such accesses safe.
-func ResolveUser(userInfo *authenticationv1.UserInfo) UserInfo {
+// ResolveUserInfo returns a UserInfo for CEL evaluation. It preserves every
+// provided field and fills the sentinel identity into username, uid and groups
+// only when they are empty. Extra is left unchanged.
+func ResolveUserInfo(userInfo *authenticationv1.UserInfo) authenticationv1.UserInfo {
 	u := authenticationv1.UserInfo{}
 	if userInfo != nil {
 		u = *userInfo
@@ -63,5 +61,10 @@ func ResolveUser(userInfo *authenticationv1.UserInfo) UserInfo {
 	if len(u.Groups) == 0 {
 		u.Groups = []string{backgroundUsername}
 	}
-	return NewUser(u)
+	return u
+}
+
+// ResolveUser returns a UserInfo wrapper implementing the user.Info interface.
+func ResolveUser(userInfo *authenticationv1.UserInfo) UserInfo {
+	return NewUser(ResolveUserInfo(userInfo))
 }
