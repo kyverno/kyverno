@@ -29,6 +29,11 @@ type stopFunc = context.CancelFunc
 const (
 	Workers        = 3
 	ControllerName = "ttl-controller-manager"
+
+	// defaultCacheSyncTimeout bounds the initial sync of a resource informer. Informers are
+	// started one at a time while holding the manager lock, so a resource that can never be
+	// listed must not keep the remaining resources from being started.
+	defaultCacheSyncTimeout = 30 * time.Second
 )
 
 type manager struct {
@@ -41,6 +46,7 @@ type manager struct {
 	lock            sync.Mutex
 	infoMetric      metrics.TTLInfoMetrics
 	resyncPeriod    time.Duration
+	syncTimeout     time.Duration
 }
 
 func NewManager(
@@ -61,6 +67,7 @@ func NewManager(
 		interval:        timeInterval,
 		infoMetric:      metrics.GetTTLInfoMetrics(),
 		resyncPeriod:    resyncPeriod,
+		syncTimeout:     defaultCacheSyncTimeout,
 	}
 	if mgr.infoMetric != nil {
 		if _, err := mgr.infoMetric.RegisterCallback(mgr.report); err != nil {
@@ -141,10 +148,9 @@ func (m *manager) preflightCheck(ctx context.Context, gvr schema.GroupVersionRes
 		if apierrors.IsForbidden(err) {
 			return fmt.Errorf("preflight authorization check failed: %w", err)
 		}
-		// For NotFound errors, we can still proceed as the resource type might exist but have no items
-		if !apierrors.IsNotFound(err) {
-			return fmt.Errorf("preflight check failed: %w", err)
-		}
+		// A NotFound error means the resource is no longer served, e.g. its CRD was deleted after
+		// discovery ran. A served resource without items returns an empty list instead.
+		return fmt.Errorf("preflight check failed: %w", err)
 	}
 	return nil
 }
@@ -184,9 +190,17 @@ func (m *manager) start(ctx context.Context, gvr schema.GroupVersionResource, wo
 		// Wait for the group to terminate
 		informerWaitGroup.Wait()
 	}
-	if !cache.WaitForCacheSync(ctx.Done(), informer.Informer().HasSynced) {
+	syncCtx, syncCancel := context.WithTimeout(ctx, m.syncTimeout)
+	defer syncCancel()
+	if !cache.WaitForCacheSync(syncCtx.Done(), informer.Informer().HasSynced) {
 		stopInformer()
-		return fmt.Errorf("failed to wait for cache sync: %s", gvr.Resource)
+		if ctx.Err() != nil {
+			return fmt.Errorf("failed to wait for cache sync: %s", gvr.Resource)
+		}
+		// The resource can disappear after the preflight check. It isn't tracked, so the next
+		// reconciliation retries it if it is still served.
+		logger.Error(syncCtx.Err(), "cache sync timed out, skipping resource", "timeout", m.syncTimeout)
+		return nil
 	}
 	controller, err := newController(m.metadataClient.Resource(gvr), informer, logger, gvr)
 	if err != nil {
