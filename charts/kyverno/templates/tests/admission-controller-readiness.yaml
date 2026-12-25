@@ -34,6 +34,11 @@ spec:
         - --port={{ .Values.admissionController.service.port }}
         - --path=health/readiness
         - --https
+        - --ca-dir=/etc/kyverno/ca
+      volumeMounts:
+        - name: kyverno-ca
+          mountPath: /etc/kyverno/ca
+          readOnly: true
   {{- with .Values.test.nodeSelector | default .Values.global.nodeSelector }}
   nodeSelector:
     {{- tpl (toYaml .) $ | nindent 4 }}
@@ -42,8 +47,19 @@ spec:
   tolerations:
     {{- tpl (toYaml .) $ | nindent 4 }}
   {{- end }}
-  {{- if not .Values.test.automountServiceAccountToken }}
   volumes:
+    # only the CA certificate (the secret also holds the CA private key).
+    # optional: a secret holds the CA under tls.crt or rootCA.crt, not both
+    - name: kyverno-ca
+      secret:
+        secretName: {{ template "kyverno.admission-controller.serviceName" . }}.{{ template "kyverno.namespace" . }}.svc.kyverno-tls-ca
+        optional: true
+        items:
+          - key: tls.crt
+            path: tls.crt
+          - key: rootCA.crt
+            path: rootCA.crt
+  {{- if not .Values.test.automountServiceAccountToken }}
     - name: serviceaccount-token
       projected:
         defaultMode: 0444
