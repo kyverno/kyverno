@@ -137,6 +137,25 @@ func (rc *requestContext) Clone() Context {
 	return WithRequestContext(rc.ctx, rc.Context.Clone())
 }
 
+func (rc *requestContext) EnableSourceTracking() {
+	if st, ok := rc.Context.(SourceTracker); ok {
+		st.EnableSourceTracking()
+	}
+}
+
+func (rc *requestContext) GetWatchedSources() []WatchedSource {
+	if st, ok := rc.Context.(SourceTracker); ok {
+		return st.GetWatchedSources()
+	}
+	return nil
+}
+
+func (rc *requestContext) ClearWatchedSources() {
+	if st, ok := rc.Context.(SourceTracker); ok {
+		st.ClearWatchedSources()
+	}
+}
+
 // BindRequestContext binds a request scoped view of c (see WithRequestContext) to the "image"
 // and "resource" variables of an evaluation activation, so the imagedata and resource
 // libraries use ctx and share one image metadata memo for this evaluation. It is a no-op when c is nil.

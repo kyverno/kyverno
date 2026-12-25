@@ -69,10 +69,14 @@ func (e *engineImpl) Handle(ctx context.Context, request engine.EngineRequest, p
 	if ns == "" && response.Trigger != nil {
 		ns = response.Trigger.GetNamespace()
 	}
+	var attrOldObj runtime.Object
+	if oldObject.Object != nil {
+		attrOldObj = &oldObject
+	}
 	// create admission attributes
 	attr := admission.NewAttributesRecord(
 		&object,
-		&oldObject,
+		attrOldObj,
 		schema.GroupVersionKind(request.Request.Kind),
 		ns,
 		request.Request.Name,
