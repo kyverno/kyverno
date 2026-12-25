@@ -16,7 +16,10 @@ func (c controller) updateIvpolStatus(ctx context.Context, ivpol *policiesv1beta
 	updateFunc := func(ivpol *policiesv1beta1.ImageValidatingPolicy) error {
 		p := engineapi.NewImageValidatingPolicy(ivpol)
 		// conditions
-		conditionStatus := c.reconcileBeta1Conditions(ctx, p)
+		conditionStatus, err := c.reconcileBeta1Conditions(ctx, p)
+		if err != nil {
+			return err
+		}
 		ready := true
 		for _, condition := range conditionStatus.Conditions {
 			if condition.Status != metav1.ConditionTrue {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -37,7 +38,9 @@ func BuildValidatingAdmissionPolicy(
 	var failurePolicy *admissionregistrationv1.FailurePolicyType
 
 	if vpol := policy.AsValidatingPolicy(); vpol != nil {
-		matchResources = *vpol.Spec.MatchConstraints
+		if vpol.Spec.MatchConstraints != nil {
+			matchResources = *vpol.Spec.MatchConstraints.DeepCopy()
+		}
 		matchConditions = slices.Clone(vpol.Spec.MatchConditions)
 		validations = slices.Clone(vpol.Spec.Validations)
 		auditAnnotations = slices.Clone(vpol.Spec.AuditAnnotations)
@@ -114,7 +117,20 @@ func BuildValidatingAdmissionPolicy(
 	if _, ok := policyLabels[kyverno.LabelExcludeReporting]; ok {
 		vap.Labels[kyverno.LabelExcludeReporting] = "true"
 	}
+	setPolicyGenerationAnnotation(vap, policy.GetGeneration())
 	return nil
+}
+
+func setPolicyGenerationAnnotation(obj metav1.Object, generation int64) {
+	if generation <= 0 {
+		return
+	}
+	annotations := obj.GetAnnotations()
+	if annotations == nil {
+		annotations = make(map[string]string, 1)
+	}
+	annotations[AnnotationPolicyGeneration] = strconv.FormatInt(generation, 10)
+	obj.SetAnnotations(annotations)
 }
 
 func replaceExpressions(expr string, replacements map[string]string) string {
@@ -135,7 +151,7 @@ func BuildValidatingAdmissionPolicyBinding(
 
 	if vpol := policy.AsValidatingPolicy(); vpol != nil {
 		validationActions = vpol.Spec.ValidationActions()
-		policyName = "vpol-" + vpol.GetName()
+		policyName = GeneratedValidatingAdmissionPolicyName(vpol.GetName())
 	}
 
 	// set owner reference
@@ -155,6 +171,7 @@ func BuildValidatingAdmissionPolicyBinding(
 	}
 	// set labels
 	controllerutils.SetManagedByKyvernoLabel(vapbinding)
+	setPolicyGenerationAnnotation(vapbinding, policy.GetGeneration())
 	return nil
 }
 
