@@ -2,6 +2,7 @@ package variables
 
 import (
 	"fmt"
+	"maps"
 
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/apis/v1alpha1"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/store"
@@ -76,20 +77,46 @@ func (v Variables) GlobalOperation() string {
 	if v.values == nil {
 		return ""
 	}
-	if op, ok := v.values.GlobalValues["request.operation"]; ok {
-		if s, ok := op.(string); ok {
-			return s
+	op, _ := extractOperation(v.values.GlobalValues)
+	return op
+}
+
+// extractOperation extracts `request.operation` from a values map,
+// checking the nested `request.operation` path before the flat key.
+func extractOperation(values map[string]interface{}) (string, bool) {
+	if reqMap, ok := values["request"].(map[string]interface{}); ok {
+		if op, ok := reqMap["operation"].(string); ok {
+			return op, true
 		}
 	}
-	return ""
+	if op, ok := values["request.operation"].(string); ok {
+		return op, true
+	}
+	return "", false
+}
+
+// applyOperationOverride updates the effective `request.operation` in dst,
+// keeping nested and flat representations consistent without mutating caller maps.
+func applyOperationOverride(dst map[string]interface{}, op string) {
+	if reqMap, ok := dst["request"].(map[string]interface{}); ok {
+		cloned := maps.Clone(reqMap)
+		cloned["operation"] = op
+		dst["request"] = cloned
+		delete(dst, "request.operation")
+		return
+	}
+	dst["request.operation"] = op
 }
 
 func (v Variables) ComputeVariables(s *store.Store, policy, resource, kind string, kindMap sets.Set[string], variables ...string) (map[string]interface{}, error) {
 	resourceValues := map[string]interface{}{}
 	// first apply global values
 	if v.values != nil {
-		for k, v := range v.values.GlobalValues {
-			resourceValues[k] = v
+		for k, val := range v.values.GlobalValues {
+			resourceValues[k] = val
+		}
+		if op, ok := extractOperation(v.values.GlobalValues); ok {
+			applyOperationOverride(resourceValues, op)
 		}
 	}
 	// apply resource values
@@ -102,20 +129,38 @@ func (v Variables) ComputeVariables(s *store.Store, policy, resource, kind strin
 				if r.Name != resource {
 					continue
 				}
-				for k, v := range r.Values {
-					resourceValues[k] = v
+				for k, val := range r.Values {
+					if k == "request" {
+						if newReq, ok := val.(map[string]interface{}); ok {
+							if existingReq, ok := resourceValues["request"].(map[string]interface{}); ok {
+								merged := maps.Clone(existingReq)
+								maps.Copy(merged, newReq)
+								resourceValues["request"] = merged
+								continue
+							}
+						}
+					}
+					resourceValues[k] = val
+				}
+				if op, ok := extractOperation(r.Values); ok {
+					applyOperationOverride(resourceValues, op)
 				}
 			}
 		}
 	}
 	// apply variable
-	for k, v := range v.variables {
-		resourceValues[k] = v
+	for k, val := range v.variables {
+		resourceValues[k] = val
 	}
-	// make sure `request.operation` is set
-	if _, ok := resourceValues["request.operation"]; !ok {
-		resourceValues["request.operation"] = "CREATE"
+	if op, ok := v.variables["request.operation"]; ok {
+		applyOperationOverride(resourceValues, op)
 	}
+	// make sure `request.operation` is set and normalized
+	op, ok := extractOperation(resourceValues)
+	if !ok {
+		op = "CREATE"
+	}
+	applyOperationOverride(resourceValues, op)
 	// skipping the variable check for non matching kind
 	// TODO remove dependency to store
 	if kindMap.Has(kind) && len(variables) > 0 && len(resourceValues) == 0 && s.HasPolicies() {

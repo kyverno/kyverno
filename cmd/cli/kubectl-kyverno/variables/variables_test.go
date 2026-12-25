@@ -256,6 +256,297 @@ func TestVariables_ComputeVariables(t *testing.T) {
 			},
 			wantErr: false,
 		},
+		{
+			name: "resource value overrides nested globalValues operation",
+			fields: fields{
+				&v1alpha1.ValuesSpec{
+					GlobalValues: map[string]interface{}{
+						"request": map[string]interface{}{
+							"operation": "UPDATE",
+						},
+					},
+					Policies: []v1alpha1.Policy{{
+						Name: "test-policy",
+						Resources: []v1alpha1.Resource{{
+							Name: "test-pod",
+							Values: map[string]interface{}{
+								"request.operation": "DELETE",
+							},
+						}},
+					}},
+				},
+				nil,
+			},
+			args: args{
+				"test-policy",
+				"test-pod",
+				"Pod",
+				nil,
+				nil,
+			},
+			want: map[string]interface{}{
+				"request": map[string]interface{}{
+					"operation": "DELETE",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "set variable overrides nested globalValues operation",
+			fields: fields{
+				&v1alpha1.ValuesSpec{
+					GlobalValues: map[string]interface{}{
+						"request": map[string]interface{}{
+							"operation": "UPDATE",
+						},
+					},
+				},
+				map[string]string{
+					"request.operation": "DELETE",
+				},
+			},
+			args: args{
+				"test-policy",
+				"test-pod",
+				"Pod",
+				nil,
+				nil,
+			},
+			want: map[string]interface{}{
+				"request": map[string]interface{}{
+					"operation": "DELETE",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "nested resource value overrides flat globalValues operation",
+			fields: fields{
+				&v1alpha1.ValuesSpec{
+					GlobalValues: map[string]interface{}{
+						"request.operation": "UPDATE",
+					},
+					Policies: []v1alpha1.Policy{{
+						Name: "test-policy",
+						Resources: []v1alpha1.Resource{{
+							Name: "test-pod",
+							Values: map[string]interface{}{
+								"request": map[string]interface{}{
+									"operation": "DELETE",
+								},
+							},
+						}},
+					}},
+				},
+				nil,
+			},
+			args: args{
+				"test-policy",
+				"test-pod",
+				"Pod",
+				nil,
+				nil,
+			},
+			want: map[string]interface{}{
+				"request": map[string]interface{}{
+					"operation": "DELETE",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "conflicting flat and nested keys in resource values resolve deterministically",
+			fields: fields{
+				&v1alpha1.ValuesSpec{
+					Policies: []v1alpha1.Policy{{
+						Name: "test-policy",
+						Resources: []v1alpha1.Resource{{
+							Name: "test-pod",
+							Values: map[string]interface{}{
+								"request": map[string]interface{}{
+									"operation": "DELETE",
+								},
+								"request.operation": "UPDATE",
+							},
+						}},
+					}},
+				},
+				nil,
+			},
+			args: args{
+				"test-policy",
+				"test-pod",
+				"Pod",
+				nil,
+				nil,
+			},
+			want: map[string]interface{}{
+				"request": map[string]interface{}{
+					"operation": "DELETE",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "unrelated dotted keys remain flat",
+			fields: fields{
+				&v1alpha1.ValuesSpec{
+					GlobalValues: map[string]interface{}{
+						"a.b": "global-val",
+						"request": map[string]interface{}{
+							"operation": "UPDATE",
+						},
+					},
+					Policies: []v1alpha1.Policy{{
+						Name: "test-policy",
+						Resources: []v1alpha1.Resource{{
+							Name: "test-pod",
+							Values: map[string]interface{}{
+								"c.d":               "resource-val",
+								"request.operation": "DELETE",
+							},
+						}},
+					}},
+				},
+				nil,
+			},
+			args: args{
+				"test-policy",
+				"test-pod",
+				"Pod",
+				nil,
+				nil,
+			},
+			want: map[string]interface{}{
+				"a.b": "global-val",
+				"c.d": "resource-val",
+				"request": map[string]interface{}{
+					"operation": "DELETE",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "nested nil operation falls back to CREATE without duplicate flat key",
+			fields: fields{
+				&v1alpha1.ValuesSpec{
+					GlobalValues: map[string]interface{}{
+						"request": map[string]interface{}{
+							"operation": nil,
+							"namespace": "default",
+						},
+					},
+				},
+				nil,
+			},
+			args: args{
+				"test-policy",
+				"test-pod",
+				"Pod",
+				nil,
+				nil,
+			},
+			want: map[string]interface{}{
+				"request": map[string]interface{}{
+					"operation": "CREATE",
+					"namespace": "default",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "nested non-string operation falls back to CREATE without duplicate flat key",
+			fields: fields{
+				&v1alpha1.ValuesSpec{
+					GlobalValues: map[string]interface{}{
+						"request": map[string]interface{}{
+							"operation": 123,
+						},
+					},
+				},
+				nil,
+			},
+			args: args{
+				"test-policy",
+				"test-pod",
+				"Pod",
+				nil,
+				nil,
+			},
+			want: map[string]interface{}{
+				"request": map[string]interface{}{
+					"operation": "CREATE",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "nested nil operation falls back to flat operation",
+			fields: fields{
+				&v1alpha1.ValuesSpec{
+					GlobalValues: map[string]interface{}{
+						"request": map[string]interface{}{
+							"operation": nil,
+						},
+						"request.operation": "UPDATE",
+					},
+				},
+				nil,
+			},
+			args: args{
+				"test-policy",
+				"test-pod",
+				"Pod",
+				nil,
+				nil,
+			},
+			want: map[string]interface{}{
+				"request": map[string]interface{}{
+					"operation": "UPDATE",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "flat globalValues operation normalized into nested resource request map",
+			fields: fields{
+				&v1alpha1.ValuesSpec{
+					GlobalValues: map[string]interface{}{
+						"request.operation": "UPDATE",
+					},
+					Policies: []v1alpha1.Policy{{
+						Name: "test-policy",
+						Resources: []v1alpha1.Resource{{
+							Name: "test-pod",
+							Values: map[string]interface{}{
+								"request": map[string]interface{}{
+									"userInfo": map[string]interface{}{
+										"username": "alice",
+									},
+								},
+							},
+						}},
+					}},
+				},
+				nil,
+			},
+			args: args{
+				"test-policy",
+				"test-pod",
+				"Pod",
+				nil,
+				nil,
+			},
+			want: map[string]interface{}{
+				"request": map[string]interface{}{
+					"operation": "UPDATE",
+					"userInfo": map[string]interface{}{
+						"username": "alice",
+					},
+				},
+			},
+			wantErr: false,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -271,6 +562,85 @@ func TestVariables_ComputeVariables(t *testing.T) {
 			}
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("Variables.ComputeVariables() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestVariables_GlobalOperation(t *testing.T) {
+	tests := []struct {
+		name   string
+		values *v1alpha1.ValuesSpec
+		want   string
+	}{
+		{
+			name:   "nil values",
+			values: nil,
+			want:   "",
+		},
+		{
+			name: "nested request operation",
+			values: &v1alpha1.ValuesSpec{
+				GlobalValues: map[string]interface{}{
+					"request": map[string]interface{}{
+						"operation": "UPDATE",
+					},
+				},
+			},
+			want: "UPDATE",
+		},
+		{
+			name: "flat request.operation fallback",
+			values: &v1alpha1.ValuesSpec{
+				GlobalValues: map[string]interface{}{
+					"request.operation": "DELETE",
+				},
+			},
+			want: "DELETE",
+		},
+		{
+			name: "nested takes precedence over flat",
+			values: &v1alpha1.ValuesSpec{
+				GlobalValues: map[string]interface{}{
+					"request": map[string]interface{}{
+						"operation": "UPDATE",
+					},
+					"request.operation": "DELETE",
+				},
+			},
+			want: "UPDATE",
+		},
+		{
+			name: "nested nil falls back to flat",
+			values: &v1alpha1.ValuesSpec{
+				GlobalValues: map[string]interface{}{
+					"request": map[string]interface{}{
+						"operation": nil,
+					},
+					"request.operation": "DELETE",
+				},
+			},
+			want: "DELETE",
+		},
+		{
+			name: "nested non-string returns empty string when flat unset",
+			values: &v1alpha1.ValuesSpec{
+				GlobalValues: map[string]interface{}{
+					"request": map[string]interface{}{
+						"operation": 123,
+					},
+				},
+			},
+			want: "",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v := Variables{
+				values: tt.values,
+			}
+			if got := v.GlobalOperation(); got != tt.want {
+				t.Errorf("Variables.GlobalOperation() = %q, want %q", got, tt.want)
 			}
 		})
 	}
