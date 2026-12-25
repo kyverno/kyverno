@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -56,6 +57,13 @@ func buildTestServer(t *testing.T, probes Probes) *httprouter.Router {
 	)
 	srv, ok := s.(*server)
 	require.True(t, ok, "NewServer must return a *server")
+	require.NotNil(t, srv.server.TLSConfig)
+	assert.ElementsMatch(t, []uint16{
+		tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+		tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+		tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,
+		tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
+	}, srv.server.TLSConfig.CipherSuites)
 	router, ok := srv.server.Handler.(*httprouter.Router)
 	require.True(t, ok, "server handler must be an httprouter.Router")
 	return router
