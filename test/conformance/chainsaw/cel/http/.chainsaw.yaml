@@ -11,6 +11,8 @@ spec:
   namespace:
     fastDelete: true
   timeouts:
+    cleanup: 2m
+    delete: 1m
     apply: 60s
     assert: 120s
     exec: 3m
