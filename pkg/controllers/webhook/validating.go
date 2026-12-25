@@ -23,6 +23,7 @@ import (
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 )
 
@@ -30,7 +31,7 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 	var fineGrained, basic []engineapi.GenericPolicy
 	for _, policy := range policies {
 		p := extractGenericPolicy(policy)
-		if validConditions(expressionCache, p.GetMatchConditions()) != nil {
+		if webhookPolicyConditions(policy, expressionCache, p.GetMatchConditions()) != nil {
 			fineGrained = append(fineGrained, policy)
 		} else if p.GetMatchConstraints().MatchPolicy != nil && *p.GetMatchConstraints().MatchPolicy == admissionregistrationv1.Exact {
 			fineGrained = append(fineGrained, policy)
@@ -58,12 +59,13 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 				AdmissionReviewVersions: []string{"v1"},
 			}
 			usedConditionNames := sets.New[string]()
-			matchConditions := webhookMatchConditions(validConditions(expressionCache, p.GetMatchConditions()))
-			if spec := generatingPolicySpec(policy); spec != nil && spec.SynchronizationEnabled() {
-				// For synchronize-enabled generating policies, match conditions must only
-				// filter CREATE requests at the API server. UPDATE and DELETE requests
-				// must always reach Kyverno so that a trigger that stops matching the
-				// policy can have its downstream resources cleaned up.
+			matchConditions := webhookMatchConditions(webhookPolicyConditions(policy, expressionCache, p.GetMatchConditions()))
+			if generatingMatchConditionsFilterCreateOnly(policy) {
+				// Match conditions must only filter CREATE when the webhook can
+				// also receive UPDATE or DELETE. Kubernetes sets object to null
+				// on DELETE, so an object condition would error before Kyverno
+				// runs. Synchronize also needs those requests so a trigger that
+				// stops matching can have its downstream resources cleaned up.
 				matchConditions = restrictMatchConditionsToCreate(matchConditions)
 			}
 			if ok := autogen.CanAutoGen(ptr.To(p.GetMatchConstraints())); ok {
@@ -89,16 +91,8 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 			}
 
 			if policy.AsGeneratingPolicy() != nil || policy.AsNamespacedGeneratingPolicy() != nil {
-				// all four operations including CONNECT are needed for generate.
 				for _, match := range p.GetMatchConstraints().ResourceRules {
-					rule := match.RuleWithOperations
-					rule.Operations = []admissionregistrationv1.OperationType{
-						admissionregistrationv1.Create,
-						admissionregistrationv1.Update,
-						admissionregistrationv1.Delete,
-						admissionregistrationv1.Connect,
-					}
-					webhook.Rules = append(webhook.Rules, rule)
+					webhook.Rules = append(webhook.Rules, generatingWebhookRule(policy, match))
 				}
 			} else {
 				for _, match := range p.GetMatchConstraints().ResourceRules {
@@ -296,16 +290,8 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 				}
 			}
 			if policy.AsGeneratingPolicy() != nil || policy.AsNamespacedGeneratingPolicy() != nil {
-				// all four operations including CONNECT are needed for generate.
 				for _, match := range p.GetMatchConstraints().ResourceRules {
-					rule := match.RuleWithOperations
-					rule.Operations = []admissionregistrationv1.OperationType{
-						admissionregistrationv1.Create,
-						admissionregistrationv1.Update,
-						admissionregistrationv1.Delete,
-						admissionregistrationv1.Connect,
-					}
-					webhookRules = append(webhookRules, rule)
+					webhookRules = append(webhookRules, generatingWebhookRule(policy, match))
 				}
 			} else {
 				for _, match := range p.GetMatchConstraints().ResourceRules {
@@ -456,6 +442,18 @@ func mergeLabelSelectors(a, b *metav1.LabelSelector) *metav1.LabelSelector {
 }
 
 func validConditions(celExpressionCache *expressionCache, conditions []admissionregistrationv1.MatchCondition) []admissionregistrationv1.MatchCondition {
+	return compilableConditions(celExpressionCache, conditions, false)
+}
+
+// webhookPolicyConditions keeps a compilable subset only for generating
+// policies. One Kyverno-only function used to drop the rest, so a generating
+// policy whose other conditions were ordinary object checks was registered
+// with no match conditions at all. Other kinds stay all-or-nothing.
+func webhookPolicyConditions(policy engineapi.GenericPolicy, celExpressionCache *expressionCache, conditions []admissionregistrationv1.MatchCondition) []admissionregistrationv1.MatchCondition {
+	return compilableConditions(celExpressionCache, conditions, generatingPolicySpec(policy) != nil)
+}
+
+func compilableConditions(celExpressionCache *expressionCache, conditions []admissionregistrationv1.MatchCondition, keepPartial bool) []admissionregistrationv1.MatchCondition {
 	if celExpressionCache == nil {
 		return nil
 	}
@@ -463,10 +461,68 @@ func validConditions(celExpressionCache *expressionCache, conditions []admission
 	if err != nil {
 		logger.V(6).Info("skip building the webhook with Kubernetes unknown match conditions", "error", err.ToAggregate().Error())
 	}
+	if keepPartial && !webhookSafeMatchConditions(valid) {
+		// Expression failures are safe to drop. A retained list the API server
+		// would reject, such as more than 64 conditions or duplicate names,
+		// must not be registered.
+		return nil
+	}
 	if len(valid) == len(conditions) {
 		return conditions
 	}
+	if keepPartial {
+		return valid
+	}
 	return nil
+}
+
+func webhookSafeMatchConditions(conditions []admissionregistrationv1.MatchCondition) bool {
+	if len(conditions) > 64 {
+		return false
+	}
+	names := sets.New[string]()
+	for _, condition := range conditions {
+		if len(validation.IsQualifiedName(condition.Name)) > 0 || names.Has(condition.Name) {
+			return false
+		}
+		names.Insert(condition.Name)
+	}
+	return true
+}
+
+// generatingWebhookRule keeps the operations the policy lists. CONNECT is
+// registered only when a rule lists it. Synchronize also needs UPDATE and
+// DELETE so a source change or deletion still reaches the handler.
+func generatingWebhookRule(policy engineapi.GenericPolicy, match admissionregistrationv1.NamedRuleWithOperations) admissionregistrationv1.RuleWithOperations {
+	rule := match.RuleWithOperations
+	sync := false
+	if spec := generatingPolicySpec(policy); spec != nil {
+		sync = spec.SynchronizationEnabled()
+	}
+	rule.Operations = generatingWebhookOperations(rule.Operations, sync)
+	return rule
+}
+
+func generatingWebhookOperations(ops []admissionregistrationv1.OperationType, sync bool) []admissionregistrationv1.OperationType {
+	if slices.Contains(ops, admissionregistrationv1.OperationAll) {
+		return []admissionregistrationv1.OperationType{admissionregistrationv1.OperationAll}
+	}
+	out := append([]admissionregistrationv1.OperationType{}, ops...)
+	if sync {
+		out = appendWebhookOperation(out, admissionregistrationv1.Update)
+		out = appendWebhookOperation(out, admissionregistrationv1.Delete)
+	}
+	if len(out) == 0 {
+		return []admissionregistrationv1.OperationType{admissionregistrationv1.Create}
+	}
+	return out
+}
+
+func appendWebhookOperation(ops []admissionregistrationv1.OperationType, op admissionregistrationv1.OperationType) []admissionregistrationv1.OperationType {
+	if slices.Contains(ops, op) {
+		return ops
+	}
+	return append(ops, op)
 }
 
 // generatingPolicySpec returns the spec if the policy is a GeneratingPolicy or a
@@ -481,12 +537,31 @@ func generatingPolicySpec(policy engineapi.GenericPolicy) *policiesv1beta1.Gener
 	return nil
 }
 
+// generatingMatchConditionsFilterCreateOnly reports whether generating-policy
+// match conditions must be limited to CREATE. Synchronize registers UPDATE and
+// DELETE, and a listed DELETE or wildcard also delivers those operations.
+func generatingMatchConditionsFilterCreateOnly(policy engineapi.GenericPolicy) bool {
+	spec := generatingPolicySpec(policy)
+	if spec == nil {
+		return false
+	}
+	if spec.SynchronizationEnabled() {
+		return true
+	}
+	for _, rule := range extractGenericPolicy(policy).GetMatchConstraints().ResourceRules {
+		ops := generatingWebhookOperations(rule.Operations, false)
+		if slices.Contains(ops, admissionregistrationv1.Delete) || slices.Contains(ops, admissionregistrationv1.OperationAll) {
+			return true
+		}
+	}
+	return false
+}
+
 // restrictMatchConditionsToCreate rewrites match conditions so that they only
 // filter CREATE admission requests, letting all other operations through to
-// Kyverno. This is required for synchronize-enabled generating policies: a
-// trigger UPDATE that no longer satisfies the match conditions (or a DELETE of
-// such a trigger) must still be observed so the previously generated downstream
-// resources can be deleted.
+// Kyverno. This is required when a generating webhook can receive UPDATE or
+// DELETE: a trigger UPDATE that no longer satisfies the match conditions, or a
+// DELETE whose object is null, must still reach Kyverno.
 func restrictMatchConditionsToCreate(conditions []admissionregistrationv1.MatchCondition) []admissionregistrationv1.MatchCondition {
 	if len(conditions) == 0 {
 		return conditions
