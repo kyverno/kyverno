@@ -308,7 +308,11 @@ func TestConfiguration_DefaultRegistryWithPort(t *testing.T) {
 }
 
 func TestConfiguration_DefaultRegistryInvalidFallsBack(t *testing.T) {
-	cfg := NewDefaultConfiguration(false)
-	cfg.Load(&corev1.ConfigMap{Data: map[string]string{"defaultRegistry": "not a valid host:abc"}})
-	assert.Equal(t, "docker.io", cfg.GetDefaultRegistry())
+	for _, registry := range []string{"not a valid host:abc", "registry.example.com:+5000"} {
+		t.Run(registry, func(t *testing.T) {
+			cfg := NewDefaultConfiguration(false)
+			cfg.Load(&corev1.ConfigMap{Data: map[string]string{"defaultRegistry": registry}})
+			assert.Equal(t, "docker.io", cfg.GetDefaultRegistry())
+		})
+	}
 }

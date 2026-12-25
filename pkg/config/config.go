@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -443,6 +444,25 @@ func (cd *configuration) Load(cm *corev1.ConfigMap) {
 	}
 }
 
+func isValidDefaultRegistryHost(host string) bool {
+	if valid.IsDNSName(host) {
+		return true
+	}
+	if !valid.IsDialString(host) {
+		return false
+	}
+	_, port, err := net.SplitHostPort(host)
+	if err != nil {
+		return false
+	}
+	for _, r := range port {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func (cd *configuration) load(cm *corev1.ConfigMap) {
 	logger := logger.WithValues("name", cm.Name, "namespace", cm.Namespace)
 	cd.mux.Lock()
@@ -476,7 +496,7 @@ func (cd *configuration) load(cm *corev1.ConfigMap) {
 	} else {
 		logger := logger.WithValues("defaultRegistry", defaultRegistry)
 		defaultRegistryHost := strings.Split(defaultRegistry, "/")[0]
-		if valid.IsDNSName(defaultRegistryHost) || valid.IsDialString(defaultRegistryHost) {
+		if isValidDefaultRegistryHost(defaultRegistryHost) {
 			cd.defaultRegistry = defaultRegistry
 			logger.V(2).Info("defaultRegistry configured")
 		} else {
