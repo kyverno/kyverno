@@ -115,6 +115,7 @@ func TestWebhookScopeMinimizedWhenAutogenVAPGenerated(t *testing.T) {
 				"kyverno-resource-validating-webhook-cfg",
 				"/validate",
 				443,
+				DefaultWebhookTimeout,
 				[]byte("ca"),
 				activePols,
 				NewExpressionCache(),

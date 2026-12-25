@@ -1,3 +1,22 @@
+---
+kdp: 18479
+issue: https://github.com/kyverno/kyverno/issues/18479
+title: Schema-driven CEL processing
+authors:
+  - "@JimBugwadia"
+status: proposed
+created: 2026-09-20
+updated: 2026-09-22
+supersedes: []
+superseded_by: null
+prs:
+  - https://github.com/kyverno/kyverno/pull/17721
+---
+
+> This KDP is a point-in-time design record, current as of its `updated`
+> date. The code may have changed since; the code and its tests are the
+> source of truth. See [Maintaining a KDP](../README.md#maintaining-a-kdp).
+
 # Meta
 [meta]: #meta
 

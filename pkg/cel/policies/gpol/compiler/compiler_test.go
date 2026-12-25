@@ -6,7 +6,53 @@ import (
 	v1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/stretchr/testify/assert"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+func TestCompileGeneratorInMatchConditions(t *testing.T) {
+	const (
+		match        = `object.metadata.namespace == "tenant"`
+		apply        = `generator.Apply([])`
+		clusterApply = `generator.Apply("tenant", [])`
+	)
+	for _, tc := range []struct {
+		name, condition, exception string
+		cluster, reject            bool
+	}{
+		{"ordinary conditions and generation", match, match, false, false},
+		{"namespaced policy condition", apply, match, false, true},
+		{"namespaced exception condition", match, apply, false, true},
+		{"cluster ordinary conditions and generation", match, match, true, false},
+		{"cluster policy condition", clusterApply, match, true, true},
+		{"cluster exception condition", match, clusterApply, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := v1beta1.GeneratingPolicySpec{
+				MatchConditions: []admissionregistrationv1.MatchCondition{{Name: "policy", Expression: tc.condition}},
+				Generation:      []v1beta1.Generation{{Expression: apply}},
+			}
+			var policy v1beta1.GeneratingPolicyLike = &v1beta1.NamespacedGeneratingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "tenant"}, Spec: spec,
+			}
+			if tc.cluster {
+				spec.Generation[0].Expression = clusterApply
+				policy = &v1beta1.GeneratingPolicy{Spec: spec}
+			}
+			exception := &v1beta1.PolicyException{Spec: v1beta1.PolicyExceptionSpec{
+				MatchConditions: []admissionregistrationv1.MatchCondition{{Name: "exception", Expression: tc.exception}},
+			}}
+			result, errs := NewCompiler().Compile(policy, []*v1beta1.PolicyException{exception})
+			if tc.reject {
+				assert.Nil(t, result)
+				assert.ErrorContains(t, errs.ToAggregate(), "spec.matchConditions")
+				assert.ErrorContains(t, errs.ToAggregate(), "undeclared reference to 'generator'")
+			} else {
+				assert.NoError(t, errs.ToAggregate())
+				assert.NotNil(t, result)
+			}
+		})
+	}
+}
 
 func TestCompile(t *testing.T) {
 	t.Run("should_compile_successfully_when_valid_match_condition_provided", func(t *testing.T) {

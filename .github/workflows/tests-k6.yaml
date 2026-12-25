@@ -84,9 +84,20 @@ jobs:
       - name: Expose prometheus
         shell: bash
         run: kubectl port-forward -n monitoring svc/kube-prometheus-stack-prometheus 9090:9090 &
+      - name: Expose Kubernetes API
+        shell: bash
+        run: |
+          kubectl proxy --port 8001 &
+          # Wait for the proxy to accept connections before running the test.
+          for _ in $(seq 1 30); do
+            curl -sf http://127.0.0.1:8001/version > /dev/null && exit 0
+            sleep 1
+          done
+          exit 1
       - name: Run test
         shell: bash
         run: |
+          K8S_API_URL=http://127.0.0.1:8001 \
           K6_WEB_DASHBOARD_PERIOD=5s \
           K6_WEB_DASHBOARD_EXPORT=k6.html \
           K6_PROMETHEUS_RW_TREND_STATS="avg,min,med,max,p(90),p(95),p(99)" \

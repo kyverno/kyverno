@@ -14,6 +14,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	imageverifycache "github.com/kyverno/kyverno/pkg/image/verification/cache"
+	"github.com/kyverno/kyverno/pkg/toggle"
 )
 
 type negDiag struct {
@@ -21,11 +22,22 @@ type negDiag struct {
 	err      error
 }
 
-func negativeCacheScope(creds *v1beta1.Credentials, policy v1beta1.ImageValidatingPolicyLike) (string, bool) {
-	if creds == nil {
+// negativeCacheScope returns the scope a negative verdict is cached under: the
+// registry credentials that produced it. That is the policy's credentials and
+// the resource's image pull secrets, in order, with their namespace, since both feed the
+// keychains a verification uses. A verdict reached with one set of credentials
+// isn't reused with another. It also records whether the multi-arch fallback
+// was on: an index that fails without the fallback can pass with it, so a
+// verdict reached with it off isn't reused with it on.
+func negativeCacheScope(creds *v1beta1.Credentials, policy v1beta1.ImageValidatingPolicyLike, pullSecrets string, multiArchFallback bool) (string, bool) {
+	if creds == nil && pullSecrets == "" && !multiArchFallback {
 		return "", true
 	}
-	encoded, err := json.Marshal(creds)
+	encoded, err := json.Marshal(struct {
+		Credentials       *v1beta1.Credentials `json:"credentials,omitempty"`
+		PullSecrets       string               `json:"pullSecrets,omitempty"`
+		MultiArchFallback bool                 `json:"multiArchFallback,omitempty"`
+	}{creds, pullSecrets, multiArchFallback})
 	if err != nil {
 		return "", false
 	}
@@ -35,6 +47,26 @@ func negativeCacheScope(creds *v1beta1.Credentials, policy v1beta1.ImageValidati
 		ns = policy.GetNamespace()
 	}
 	return ns + ":" + hex.EncodeToString(sum[:]), true
+}
+
+// pullSecretScope names the image pull secrets of a resource for the negative
+// cache scope: the namespace and the secret names in the order the keychains try
+// them, without empty names or repeats, or "" when there are none. Order matters:
+// the first secret that authenticates is the one used.
+func pullSecretScope(namespace string, pullSecrets []string) string {
+	var names []string
+	seen := make(map[string]struct{}, len(pullSecrets))
+	for _, s := range pullSecrets {
+		if _, dup := seen[s]; s == "" || dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		names = append(names, s)
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	return namespace + "/" + strings.Join(names, ",")
 }
 
 func hasTransientDiag(diags []negDiag) bool {
@@ -120,4 +152,10 @@ func isTransientVerifyError(err error) bool {
 		}
 	}
 	return false
+}
+
+// negativeScope returns the negative cache scope for this request.
+func (f *IvFuncs) negativeScope() (string, bool) {
+	fallback := toggle.FromContext(f.requestContext()).EnableMultiArchImageVerification()
+	return negativeCacheScope(f.creds, f.policy, f.pullSecretScope, fallback)
 }

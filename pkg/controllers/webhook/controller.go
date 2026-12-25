@@ -107,6 +107,11 @@ var (
 		APIGroups:   []string{"policies.kyverno.io"},
 		APIVersions: []string{"v1alpha1", "v1beta1", "v1"},
 	}
+	namespacedDeletingPolicyRule = admissionregistrationv1.Rule{
+		Resources:   []string{"namespaceddeletingpolicies"},
+		APIGroups:   []string{"policies.kyverno.io"},
+		APIVersions: []string{"v1beta1", "v1"},
+	}
 	// policyRule matches create and update requests for the legacy kyverno.io
 	// ClusterPolicy and Policy kinds. Keep APIVersions as "v1" and "v2beta1"
 	// unchanged in 1.20 so admission coverage of legacy writes is not altered;
@@ -860,6 +865,12 @@ func (c *controller) buildPolicyValidatingWebhookConfiguration(_ context.Context
 						admissionregistrationv1.Update,
 					},
 				}, {
+					Rule: namespacedDeletingPolicyRule,
+					Operations: []admissionregistrationv1.OperationType{
+						admissionregistrationv1.Create,
+						admissionregistrationv1.Update,
+					},
+				}, {
 					// Legacy ClusterPolicy/Policy status writes (Kyverno's own controllers,
 					// transitionally allowed by deprecations.AllowSubresourceForLegacyStatusWriter)
 					// must reach this same gate; policyRule above only matches the base resource.
@@ -931,6 +942,7 @@ func (c *controller) buildForJSONPoliciesMutation(cfg config.Configuration, caBu
 		config.MutatingPolicyWebhookName,
 		"/mpol",
 		c.servicePort,
+		c.defaultTimeout,
 		caBundle,
 		mpols,
 		c.celExpressionCache)
@@ -945,11 +957,12 @@ func (c *controller) buildForJSONPoliciesMutation(cfg config.Configuration, caBu
 		config.NamespacedMutatingPolicyWebhookName,
 		"/nmpol",
 		c.servicePort,
+		c.defaultTimeout,
 		caBundle,
 		nmpols,
 		c.celExpressionCache)...)
 	// Only the (namespaced) MutatingPolicy webhooks are reinvoked; the image
-	// verification webhooks below keep the API default.
+	// verification webhooks below use the same per-policy/controller timeout.
 	mutatingPolicyWebhooks := len(validate)
 
 	ivpols, err := c.getImageValidatingPolicies()
@@ -962,6 +975,7 @@ func (c *controller) buildForJSONPoliciesMutation(cfg config.Configuration, caBu
 		config.ImageValidatingPolicyMutateWebhookName,
 		"/ivpol/mutate",
 		c.servicePort,
+		c.defaultTimeout,
 		caBundle,
 		ivpolsNeedingMutation(ivpols),
 		c.celExpressionCache)...)
@@ -976,6 +990,7 @@ func (c *controller) buildForJSONPoliciesMutation(cfg config.Configuration, caBu
 		config.NamespacedImageValidatingPolicyMutateWebhookName,
 		"/nivpol/mutate",
 		c.servicePort,
+		c.defaultTimeout,
 		caBundle,
 		ivpolsNeedingMutation(nivpols),
 		c.celExpressionCache)...)
@@ -1068,6 +1083,7 @@ func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, ca
 		config.ValidatingPolicyWebhookName,
 		"/vpol",
 		c.servicePort,
+		c.defaultTimeout,
 		caBundle,
 		pols,
 		c.celExpressionCache)
@@ -1086,6 +1102,7 @@ func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, ca
 		config.NamespacedValidatingPolicyWebhookName,
 		"/nvpol",
 		c.servicePort,
+		c.defaultTimeout,
 		caBundle,
 		nvpols,
 		c.celExpressionCache)
@@ -1104,6 +1121,7 @@ func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, ca
 		config.GeneratingPolicyWebhookName,
 		"/gpol",
 		c.servicePort,
+		c.defaultTimeout,
 		caBundle,
 		gpols,
 		c.celExpressionCache)
@@ -1122,6 +1140,7 @@ func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, ca
 		config.NamespacedGeneratingPolicyWebhookName,
 		"/ngpol",
 		c.servicePort,
+		c.defaultTimeout,
 		caBundle,
 		ngpols,
 		c.celExpressionCache)
@@ -1140,6 +1159,7 @@ func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, ca
 		config.ImageValidatingPolicyValidateWebhookName,
 		"/ivpol/validate",
 		c.servicePort,
+		c.defaultTimeout,
 		caBundle,
 		ivpols,
 		c.celExpressionCache)
@@ -1158,6 +1178,7 @@ func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, ca
 		config.NamespacedImageValidatingPolicyValidateWebhookName,
 		"/nivpol/validate",
 		c.servicePort,
+		c.defaultTimeout,
 		caBundle,
 		nivpols,
 		c.celExpressionCache)

@@ -17,9 +17,11 @@ spec:
       expression: variables.imageRef
     - name: image
       expression: image.GetMetadata(variables.imageKey)
-       
   validations:
+    # a multi-platform image exposes its entries under platforms, a single-platform image exposes config
     - expression: >-
-         variables.image.config.architecture == "amd64"  
+        has(variables.image.platforms)
+          ? variables.image.platforms.exists(p, p.platform.architecture == "amd64")
+          : variables.image.config.architecture == "amd64"
       message: >-
         image architecture is not supported

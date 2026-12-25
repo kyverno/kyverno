@@ -2,7 +2,7 @@
 
 name: PR linked issue
 
-# Requires every PR to close an issue and closes PRs whose linked issue is still in triage.
+# Requires every PR from a non-maintainer to close an issue and closes PRs whose linked issue is still in triage.
 # pull_request_target is needed to comment on and close fork PRs. The job checks out only the trusted default
 # branch and reads PR metadata through the API; it never checks out or runs PR code.
 on:
@@ -18,6 +18,9 @@ concurrency:
 jobs:
   check:
     name: Linked issue
+    # Skip PRs from maintainers and reviewers (org members, owners, and repo collaborators).
+    if: >-
+      !contains(fromJson('["MEMBER", "OWNER", "COLLABORATOR"]'), github.event.pull_request.author_association)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -35,4 +38,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: python3 -B hack/pr-issue-check/check.py --repo "$REPOSITORY" --pr "$PR_NUMBER"
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: >-
+          python3 -B hack/pr-issue-check/check.py --repo "$REPOSITORY" --pr "$PR_NUMBER"
+          --default-branch "$DEFAULT_BRANCH"

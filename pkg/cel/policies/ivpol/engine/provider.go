@@ -101,7 +101,9 @@ func NewKubeProvider(
 	// autogen.KindResolver) for irregular plurals like "jobsets" -> "JobSet".
 	autogen.BareNameResolver = autogen.RESTMapperBareNameResolver(mgr.GetRESTMapper())
 	autogen.KindResolver = autogen.RESTMapperKindResolver(mgr.GetRESTMapper())
-	if polexEnabled {
+	// the index is backed by the manager's cache, so registering it would start an informer for the
+	// namespaced kind even while namespaced policies are disabled
+	if polexEnabled && namespacedPoliciesEnabled() {
 		if err := engine.RegisterNamespacedPolicyNameIndex(context.Background(), mgr.GetFieldIndexer(), &policiesv1beta1.NamespacedImageValidatingPolicy{}); err != nil {
 			return nil, err
 		}
@@ -122,8 +124,11 @@ func NewKubeProvider(
 	if err := ivpolBuilder.Complete(reconciler); err != nil {
 		return nil, fmt.Errorf("failed to construct imagevalidatingpolicy manager: %w", err)
 	}
-	if err := nivpolBuilder.Complete(reconciler); err != nil {
-		return nil, fmt.Errorf("failed to construct namespacedimagevalidatingpolicy manager: %w", err)
+	// The reconciler also drops namespaced requests, so the disabled state holds even if one is enqueued.
+	if namespacedPoliciesEnabled() {
+		if err := nivpolBuilder.Complete(reconciler); err != nil {
+			return nil, fmt.Errorf("failed to construct namespacedimagevalidatingpolicy manager: %w", err)
+		}
 	}
 	return reconciler, nil
 }
@@ -144,6 +149,10 @@ func newPolicyExceptionHandler(c client.Client) *handler.Funcs {
 			case policieskyvernoio.ImageValidatingPolicyKind:
 				q.Add(reconcile.Request{NamespacedName: client.ObjectKey{Name: ref.Name}})
 			case policieskyvernoio.NamespacedImageValidatingPolicyKind:
+				// Listing would start a cache informer for a kind that is disabled.
+				if !namespacedPoliciesEnabled() {
+					continue
+				}
 				var policies policiesv1beta1.NamespacedImageValidatingPolicyList
 				if err := c.List(ctx, &policies, client.MatchingFields{engine.NamespacedPolicyNameIndex: ref.Name}); err != nil {
 					logging.Error(err, "failed to list namespaced image validating policies", "policy", ref.Name)
