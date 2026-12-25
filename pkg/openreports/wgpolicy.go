@@ -92,6 +92,9 @@ func (a *WgpolicyReportAdapter) SetSummary(s openreportsv1alpha1.ReportSummary) 
 }
 
 func NewWGPolAdapter(polr *policyreportv1alpha2.PolicyReport) *WgpolicyReportAdapter {
+	if polr == nil {
+		return nil
+	}
 	return &WgpolicyReportAdapter{
 		PolicyReport: polr,
 		or:           &ReportAdapter{Report: polr.ToOpenReports()},
@@ -99,6 +102,9 @@ func NewWGPolAdapter(polr *policyreportv1alpha2.PolicyReport) *WgpolicyReportAda
 }
 
 func NewWGCpolAdapter(polr *policyreportv1alpha2.ClusterPolicyReport) *WgpolicyClusterReportAdapter {
+	if polr == nil {
+		return nil
+	}
 	return &WgpolicyClusterReportAdapter{
 		ClusterPolicyReport: polr,
 		or:                  &ClusterReportAdapter{ClusterReport: polr.ToOpenReports()},

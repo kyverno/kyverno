@@ -191,3 +191,15 @@ func TestWgpolicyClusterReportAdapter_SetSummary(t *testing.T) {
 		t.Errorf("SetSummary did not set expected ClusterPolicyReportSummary.\nExpected: %+v\nGot: %+v", expectedSummary, adapter.ClusterPolicyReport.Summary)
 	}
 }
+
+func TestNewWGPolAdapter_Nil(t *testing.T) {
+	if adapter := NewWGPolAdapter(nil); adapter != nil {
+		t.Errorf("Expected nil adapter for nil PolicyReport, got %+v", adapter)
+	}
+}
+
+func TestNewWGCpolAdapter_Nil(t *testing.T) {
+	if adapter := NewWGCpolAdapter(nil); adapter != nil {
+		t.Errorf("Expected nil adapter for nil ClusterPolicyReport, got %+v", adapter)
+	}
+}
