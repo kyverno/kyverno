@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -97,6 +98,69 @@ func TestFakeContextProvider_AddImageData(t *testing.T) {
 	got, err = cp.GetImageData("missing:latest", nil)
 	assert.Error(t, err)
 	assert.Nil(t, got)
+}
+
+func TestFakeContextProvider_ToGVR(t *testing.T) {
+	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Version: "v1"}, {Group: "apps", Version: "v1"}})
+	mapper.Add(schema.GroupVersionKind{Version: "v1", Kind: "Pod"}, meta.RESTScopeNamespace)
+	mapper.Add(schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "Deployment"}, meta.RESTScopeNamespace)
+
+	cp := NewFakeContextProvider()
+	cp.SetRESTMapper(mapper)
+
+	tests := []struct {
+		name       string
+		apiVersion string
+		kind       string
+		want       schema.GroupVersionResource
+		wantErr    bool
+	}{
+		{
+			name:       "core resource",
+			apiVersion: "v1",
+			kind:       "Pod",
+			want:       schema.GroupVersionResource{Version: "v1", Resource: "pods"},
+		},
+		{
+			name:       "grouped resource",
+			apiVersion: "apps/v1",
+			kind:       "Deployment",
+			want:       schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"},
+		},
+		{
+			name:       "unknown kind",
+			apiVersion: "v1",
+			kind:       "Unknown",
+			wantErr:    true,
+		},
+		{
+			name:       "malformed apiVersion",
+			apiVersion: "not/a/version",
+			kind:       "Pod",
+			wantErr:    true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gvr, err := cp.ToGVR(tt.apiVersion, tt.kind)
+			if tt.wantErr {
+				assert.Error(t, err)
+				assert.Nil(t, gvr)
+				return
+			}
+			assert.NoError(t, err)
+			require.NotNil(t, gvr)
+			assert.Equal(t, tt.want, *gvr)
+		})
+	}
+}
+
+func TestFakeContextProvider_ToGVR_NoRESTMapper(t *testing.T) {
+	cp := NewFakeContextProvider()
+	gvr, err := cp.ToGVR("v1", "Pod")
+	assert.Error(t, err)
+	assert.Nil(t, gvr)
+	assert.Contains(t, err.Error(), "resource.ToGVR")
 }
 
 func TestFakeContextProvider_PostResource(t *testing.T) {
