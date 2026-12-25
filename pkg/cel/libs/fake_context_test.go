@@ -1,6 +1,7 @@
 package libs
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -99,9 +100,264 @@ func TestFakeContextProvider_AddImageData(t *testing.T) {
 	assert.Nil(t, got)
 }
 
-func TestFakeContextProvider_PostResource(t *testing.T) {
+func sarBody(user string) map[string]any {
+	return map[string]any{
+		"apiVersion": "authorization.k8s.io/v1",
+		"kind":       "SubjectAccessReview",
+		"spec": map[string]any{
+			"user": user,
+			"resourceAttributes": map[string]any{
+				"verb":     "get",
+				"resource": "configmaps",
+			},
+		},
+	}
+}
+
+func sarResponse(allowed bool) map[string]any {
+	return map[string]any{
+		"apiVersion": "authorization.k8s.io/v1",
+		"kind":       "SubjectAccessReview",
+		"status":     map[string]any{"allowed": allowed},
+	}
+}
+
+// matchUser is a stand-in for the CLI's assertion-tree matcher.
+func matchUser(user string) PostResourceMatcher {
+	return func(body map[string]any) (bool, error) {
+		got, _, err := unstructured.NestedString(body, "spec", "user")
+		return got == user, err
+	}
+}
+
+func postAllowed(t *testing.T, cp *FakeContextProvider, apiVersion, resource, namespace string, body map[string]any) (bool, error) {
+	t.Helper()
+	var (
+		out *unstructured.Unstructured
+		err error
+	)
+	require.NotPanics(t, func() { out, err = cp.PostResource(apiVersion, resource, namespace, body) })
+	if err != nil {
+		return false, err
+	}
+	require.NotNil(t, out)
+	allowed, found, nerr := unstructured.NestedBool(out.Object, "status", "allowed")
+	require.NoError(t, nerr)
+	require.True(t, found, "response has no status.allowed")
+	return allowed, nil
+}
+
+func TestFakeContextProvider_PostResource_NoMocks(t *testing.T) {
+	cp := NewFakeContextProvider()
+	_, err := postAllowed(t, cp, "authorization.k8s.io/v1", "subjectaccessreviews", "", sarBody("alice"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "authorization.k8s.io/v1")
+	assert.Contains(t, err.Error(), "subjectaccessreviews")
+}
+
+func TestFakeContextProvider_PostResource_ZeroValueProvider(t *testing.T) {
 	cp := &FakeContextProvider{}
-	assert.Panics(t, func() { cp.PostResource("v1", "configmaps", "default", nil) })
+	_, err := postAllowed(t, cp, "v1", "configmaps", "default", nil)
+	require.Error(t, err)
+}
+
+func TestFakeContextProvider_PostResource_MatchesOnBody(t *testing.T) {
+	cp := NewFakeContextProvider()
+	cp.AddPostResourceMock(PostResourceMock{
+		APIVersion: "authorization.k8s.io/v1",
+		Resource:   "subjectaccessreviews",
+		Match:      matchUser("system:serviceaccount:team-a:deployer"),
+		Response:   sarResponse(false),
+	})
+	cp.AddPostResourceMock(PostResourceMock{
+		APIVersion: "authorization.k8s.io/v1",
+		Resource:   "subjectaccessreviews",
+		Match:      matchUser("system:serviceaccount:team-a-:deployer"),
+		Response:   sarResponse(true),
+	})
+
+	literal, err := postAllowed(t, cp, "authorization.k8s.io/v1", "subjectaccessreviews", "", sarBody("system:serviceaccount:team-a:deployer"))
+	require.NoError(t, err)
+	assert.False(t, literal)
+
+	prefix, err := postAllowed(t, cp, "authorization.k8s.io/v1", "subjectaccessreviews", "", sarBody("system:serviceaccount:team-a-:deployer"))
+	require.NoError(t, err)
+	assert.True(t, prefix)
+
+	_, err = postAllowed(t, cp, "authorization.k8s.io/v1", "subjectaccessreviews", "", sarBody("bob"))
+	require.Error(t, err, "a body no mock matches must return an error")
+}
+
+func TestFakeContextProvider_PostResource_FirstMatchWins(t *testing.T) {
+	cp := NewFakeContextProvider()
+	cp.AddPostResourceMock(PostResourceMock{
+		APIVersion: "authorization.k8s.io/v1",
+		Resource:   "subjectaccessreviews",
+		Match:      matchUser("alice"),
+		Response:   sarResponse(true),
+	})
+	// catch-all after the specific mock
+	cp.AddPostResourceMock(PostResourceMock{
+		APIVersion: "authorization.k8s.io/v1",
+		Resource:   "subjectaccessreviews",
+		Response:   sarResponse(false),
+	})
+
+	alice, err := postAllowed(t, cp, "authorization.k8s.io/v1", "subjectaccessreviews", "", sarBody("alice"))
+	require.NoError(t, err)
+	assert.True(t, alice)
+
+	bob, err := postAllowed(t, cp, "authorization.k8s.io/v1", "subjectaccessreviews", "", sarBody("bob"))
+	require.NoError(t, err)
+	assert.False(t, bob, "catch-all should answer bodies the specific mock does not match")
+}
+
+func TestFakeContextProvider_PostResource_CatchAllFirstShadowsLater(t *testing.T) {
+	cp := NewFakeContextProvider()
+	cp.AddPostResourceMock(PostResourceMock{
+		APIVersion: "authorization.k8s.io/v1",
+		Resource:   "subjectaccessreviews",
+		Response:   sarResponse(false),
+	})
+	cp.AddPostResourceMock(PostResourceMock{
+		APIVersion: "authorization.k8s.io/v1",
+		Resource:   "subjectaccessreviews",
+		Match:      matchUser("alice"),
+		Response:   sarResponse(true),
+	})
+
+	alice, err := postAllowed(t, cp, "authorization.k8s.io/v1", "subjectaccessreviews", "", sarBody("alice"))
+	require.NoError(t, err)
+	assert.False(t, alice)
+}
+
+func TestFakeContextProvider_PostResource_MatchesTarget(t *testing.T) {
+	newCP := func() *FakeContextProvider {
+		cp := NewFakeContextProvider()
+		cp.AddPostResourceMock(PostResourceMock{
+			APIVersion: "authorization.k8s.io/v1",
+			Resource:   "localsubjectaccessreviews",
+			Namespace:  "team-a",
+			Response:   sarResponse(true),
+		})
+		return cp
+	}
+	tests := []struct {
+		name       string
+		apiVersion string
+		resource   string
+		namespace  string
+		wantErr    bool
+	}{
+		{name: "exact", apiVersion: "authorization.k8s.io/v1", resource: "localsubjectaccessreviews", namespace: "team-a"},
+		{name: "other namespace", apiVersion: "authorization.k8s.io/v1", resource: "localsubjectaccessreviews", namespace: "team-b", wantErr: true},
+		{name: "no namespace", apiVersion: "authorization.k8s.io/v1", resource: "localsubjectaccessreviews", namespace: "", wantErr: true},
+		{name: "other resource", apiVersion: "authorization.k8s.io/v1", resource: "subjectaccessreviews", namespace: "team-a", wantErr: true},
+		{name: "other version", apiVersion: "authorization.k8s.io/v1beta1", resource: "localsubjectaccessreviews", namespace: "team-a", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			allowed, err := postAllowed(t, newCP(), tt.apiVersion, tt.resource, tt.namespace, sarBody("alice"))
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.True(t, allowed)
+		})
+	}
+}
+
+func TestFakeContextProvider_PostResource_MatcherError(t *testing.T) {
+	cp := NewFakeContextProvider()
+	cp.AddPostResourceMock(PostResourceMock{
+		APIVersion: "authorization.k8s.io/v1",
+		Resource:   "subjectaccessreviews",
+		Match: func(map[string]any) (bool, error) {
+			return false, errors.New("boom")
+		},
+		Response: sarResponse(true),
+	})
+	_, err := postAllowed(t, cp, "authorization.k8s.io/v1", "subjectaccessreviews", "", sarBody("alice"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "boom")
+}
+
+func TestFakeContextProvider_PostResource_MatcherErrorAborts(t *testing.T) {
+	cp := NewFakeContextProvider()
+	cp.AddPostResourceMock(PostResourceMock{
+		APIVersion: "authorization.k8s.io/v1",
+		Resource:   "subjectaccessreviews",
+		Match: func(map[string]any) (bool, error) {
+			return false, errors.New("no such key: spec")
+		},
+		Response: sarResponse(true),
+	})
+	cp.AddPostResourceMock(PostResourceMock{
+		APIVersion: "authorization.k8s.io/v1",
+		Resource:   "subjectaccessreviews",
+		Response:   sarResponse(false),
+	})
+	_, err := postAllowed(t, cp, "authorization.k8s.io/v1", "subjectaccessreviews", "", map[string]any{"kind": "SubjectAccessReview"})
+	require.Error(t, err, "a match error must not fall through to a later catch-all")
+	assert.Contains(t, err.Error(), "failed to match POST mock 0")
+	assert.Contains(t, err.Error(), "no such key: spec")
+}
+
+func TestFakeContextProvider_PostResource_InvalidArguments(t *testing.T) {
+	cp := NewFakeContextProvider()
+	cp.AddPostResourceMock(PostResourceMock{Response: sarResponse(true)})
+	tests := []struct {
+		name       string
+		apiVersion string
+		resource   string
+		namespace  string
+	}{
+		{name: "bad apiVersion", apiVersion: "a/b/c", resource: "subjectaccessreviews"},
+		{name: "bad namespace", apiVersion: "authorization.k8s.io/v1", resource: "subjectaccessreviews", namespace: "../kube-system"},
+		{name: "bad resource", apiVersion: "authorization.k8s.io/v1", resource: "../secrets"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := postAllowed(t, cp, tt.apiVersion, tt.resource, tt.namespace, sarBody("alice"))
+			require.Error(t, err)
+			assert.NotContains(t, err.Error(), "no POST mock", "invalid arguments should be rejected before mock lookup")
+		})
+	}
+}
+
+func TestFakeContextProvider_PostResource_ReturnsCopy(t *testing.T) {
+	cp := NewFakeContextProvider()
+	cp.AddPostResourceMock(PostResourceMock{
+		APIVersion: "authorization.k8s.io/v1",
+		Resource:   "subjectaccessreviews",
+		Response:   sarResponse(true),
+	})
+	var out *unstructured.Unstructured
+	var err error
+	require.NotPanics(t, func() {
+		out, err = cp.PostResource("authorization.k8s.io/v1", "subjectaccessreviews", "", sarBody("alice"))
+	})
+	require.NoError(t, err)
+	require.NoError(t, unstructured.SetNestedField(out.Object, false, "status", "allowed"))
+
+	allowed, err := postAllowed(t, cp, "authorization.k8s.io/v1", "subjectaccessreviews", "", sarBody("alice"))
+	require.NoError(t, err)
+	assert.True(t, allowed, "mutating a returned object must not change the mock")
+}
+
+func TestFakeContextProvider_PostResource_CloneKeepsMocks(t *testing.T) {
+	cp := NewFakeContextProvider()
+	cp.AddPostResourceMock(PostResourceMock{
+		APIVersion: "authorization.k8s.io/v1",
+		Resource:   "subjectaccessreviews",
+		Response:   sarResponse(true),
+	})
+	clone, ok := cp.Clone().(*FakeContextProvider)
+	require.True(t, ok)
+	allowed, err := postAllowed(t, clone, "authorization.k8s.io/v1", "subjectaccessreviews", "", sarBody("alice"))
+	require.NoError(t, err)
+	assert.True(t, allowed)
 }
 
 func TestFakeContextProvider_AddResource(t *testing.T) {

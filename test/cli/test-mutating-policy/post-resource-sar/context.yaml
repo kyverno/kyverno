@@ -1,0 +1,46 @@
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Context
+metadata:
+  name: sar-mocks
+spec:
+  postResources:
+  - apiVersion: authorization.k8s.io/v1
+    resource: subjectaccessreviews
+    match:
+      spec:
+        user: system:serviceaccount:team-a:deployer
+    response:
+      apiVersion: authorization.k8s.io/v1
+      kind: SubjectAccessReview
+      status:
+        allowed: true
+  - apiVersion: authorization.k8s.io/v1
+    resource: subjectaccessreviews
+    match:
+      spec:
+        user: system:serviceaccount:team-b:deployer
+    response:
+      apiVersion: authorization.k8s.io/v1
+      kind: SubjectAccessReview
+      status:
+        allowed: false
+  - apiVersion: authorization.k8s.io/v1
+    resource: subjectaccessreviews
+    match:
+      spec:
+        user: system:serviceaccount:team-:deployer
+    response:
+      apiVersion: authorization.k8s.io/v1
+      kind: SubjectAccessReview
+      status:
+        allowed: true
+  # expression key, same syntax as checks[].match
+  - apiVersion: authorization.k8s.io/v1
+    resource: subjectaccessreviews
+    match:
+      (object.spec.user.startsWith('system:serviceaccount:team-c:') || object.spec.user.startsWith('system:serviceaccount:other-:')): true
+    response:
+      apiVersion: authorization.k8s.io/v1
+      kind: SubjectAccessReview
+      status:
+        allowed: false

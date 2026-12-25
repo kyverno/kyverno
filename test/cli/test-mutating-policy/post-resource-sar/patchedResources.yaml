@@ -1,0 +1,32 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: literal-allowed
+  namespace: team-a
+  labels:
+    example.com/sa-allowed: "true"
+  annotations:
+    example.com/service-account: deployer
+    example.com/namespace-prefix: team-
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prefix-allowed
+  namespace: team-b
+  labels:
+    example.com/sa-allowed: "true"
+  annotations:
+    example.com/service-account: deployer
+    example.com/namespace-prefix: team-
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: both-denied
+  namespace: team-c
+  labels:
+    example.com/sa-allowed: "false"
+  annotations:
+    example.com/service-account: deployer
+    example.com/namespace-prefix: other-

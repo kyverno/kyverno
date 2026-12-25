@@ -297,6 +297,13 @@ func (c *ApplyCommandConfig) applyCommandHelper(ctx context.Context, out io.Writ
 	if err != nil {
 		return nil, nil, skippedInvalidPolicies, nil, err
 	}
+	// The context provider refuses postResources w/ --cluster, but it's built after the
+	// output file is truncated. Check up front so a bad context file leaves it alone.
+	if c.Cluster {
+		if err := processor.CheckContextForCluster(nil, c.ContextPath); err != nil {
+			return nil, nil, skippedInvalidPolicies, nil, err
+		}
+	}
 	crdProcessor := data.NewCRDProcessor(nil)
 	data.InjectProcessor(crdProcessor)
 

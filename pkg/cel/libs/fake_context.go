@@ -18,6 +18,7 @@ type FakeContextProvider struct {
 	images             map[string]map[string]any
 	globalReferences   map[string]any
 	httpMocks          map[string]interface{}
+	postResourceMocks  []PostResourceMock
 	generatedResources []*unstructured.Unstructured
 	policyName         string
 	policyNamespace    string
@@ -164,8 +165,71 @@ func (cp *FakeContextProvider) GetResource(apiVersion, resource, namespace, name
 	return resourced, nil
 }
 
-func (cp *FakeContextProvider) PostResource(string, string, string, map[string]any) (*unstructured.Unstructured, error) {
-	panic("not implemented")
+// PostResourceMatcher reports whether a request body posted through resource.Post
+// matches a PostResourceMock.
+type PostResourceMatcher func(body map[string]any) (bool, error)
+
+// PostResourceMock is a canned response for resource.Post in offline evaluation.
+type PostResourceMock struct {
+	APIVersion string
+	Resource   string
+	Namespace  string
+	// Match selects the request bodies this mock answers. Nil matches any body.
+	// Returning an error aborts the lookup; return false to let later mocks answer.
+	Match PostResourceMatcher
+	// Response is the object returned to the policy. It must hold JSON values only
+	// (string, int64, float64, bool, nil, map[string]any, []any).
+	Response map[string]any
+}
+
+// AddPostResourceMock registers a mock for resource.Post. Mocks are checked in the
+// order they were added and the first match wins.
+func (cp *FakeContextProvider) AddPostResourceMock(mock PostResourceMock) {
+	cp.postResourceMocks = append(cp.postResourceMocks, mock)
+}
+
+// PostResource returns a copy of the response of the first mock whose apiVersion,
+// resource and namespace equal the call's and whose Match accepts the body. It returns
+// an error when no mock matches, or when a Match returns an error: a Match that wants
+// a body it can't evaluate to fall through to later mocks should return false
+// instead. Arguments are validated the same way the cluster-backed provider does.
+func (cp *FakeContextProvider) PostResource(apiVersion, resource, namespace string, data map[string]any) (*unstructured.Unstructured, error) {
+	groupVersion, err := schema.ParseGroupVersion(apiVersion)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateGroupVersion(groupVersion); err != nil {
+		return nil, err
+	}
+	if err := validateNamespaceSegment(namespace); err != nil {
+		return nil, err
+	}
+	if _, _, err := splitResourcePath(resource); err != nil {
+		return nil, err
+	}
+	for i, mock := range cp.postResourceMocks {
+		if mock.APIVersion != apiVersion || mock.Resource != resource || mock.Namespace != namespace {
+			continue
+		}
+		if mock.Match != nil {
+			matched, err := mock.Match(data)
+			if err != nil {
+				return nil, fmt.Errorf("failed to match POST mock %d for %s: %w", i, postTarget(apiVersion, resource, namespace), err)
+			}
+			if !matched {
+				continue
+			}
+		}
+		return &unstructured.Unstructured{Object: runtime.DeepCopyJSON(mock.Response)}, nil
+	}
+	return nil, fmt.Errorf("no POST mock for %s matching the request", postTarget(apiVersion, resource, namespace))
+}
+
+func postTarget(apiVersion, resource, namespace string) string {
+	if namespace == "" {
+		return apiVersion + " " + resource
+	}
+	return apiVersion + " " + resource + " in namespace " + namespace
 }
 
 func (cp *FakeContextProvider) GenerateResources(namespace string, dataList []map[string]any) error {
