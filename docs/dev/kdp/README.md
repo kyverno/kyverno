@@ -211,4 +211,5 @@ match a KDP; fix the code only when the behavior is a bug on its own terms.
 
 | KDP | Title | Status |
 | --- | --- | --- |
+| [14332](14332-image-verification-event-details/README.md) | Image verification details in Kubernetes events | Draft |
 | [18479](18479-schema-driven-cel-processing/README.md) | Schema-driven CEL processing | Proposed |
