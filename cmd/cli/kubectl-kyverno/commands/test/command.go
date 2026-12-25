@@ -159,15 +159,7 @@ func testCommandExecute(
 			}
 
 			// filter results
-			var filteredResults []v1alpha1.TestResult
-			for _, res := range test.Test.Results {
-				if filter.Apply(res) {
-					if len(resourceFilters) > 0 {
-						res.Resources = resourceFilters
-					}
-					filteredResults = append(filteredResults, res)
-				}
-			}
+			filteredResults := filterTestResults(test.Test.Results, filter, resourceFilters)
 			if len(filteredResults) == 0 {
 				continue
 			}
@@ -178,7 +170,7 @@ func testCommandExecute(
 			}
 			fmt.Fprintln(out, "  Checking results ...")
 			var resultsTable table.Table
-			if err := printTestResult(filteredResults, responses, rc, &resultsTable, test.Fs, resourcePath, removeColor); err != nil {
+			if err := printTestResult(filteredResults, responses, rc, &resultsTable, test.Fs, resourcePath, removeColor, resourceFilters...); err != nil {
 				return fmt.Errorf("failed to print test result (%w)", err)
 			}
 			if err := printCheckResult(test.Test.Checks, *responses, rc, &resultsTable); err != nil {
@@ -356,6 +348,36 @@ func lookupRuleResponses(test v1alpha1.TestResult, responses ...engineapi.RuleRe
 		matches = append(matches, response)
 	}
 	return matches
+}
+
+func filterTestResults(results []v1alpha1.TestResult, f filter.Filter, resourceFilters []string) []v1alpha1.TestResult {
+	var filteredResults []v1alpha1.TestResult
+	for _, res := range results {
+		if !f.Apply(res) {
+			continue
+		}
+		if len(resourceFilters) > 0 && (len(res.Resources) > 0 || len(res.ResourceSpecs) > 0) {
+			var narrowedResources []string
+			for _, r := range res.Resources {
+				if filter.MatchesAny(resourceFilters, r) {
+					narrowedResources = append(narrowedResources, r)
+				}
+			}
+			var narrowedSpecs []v1alpha1.TestResourceSpec
+			for _, spec := range res.ResourceSpecs {
+				if filter.MatchesAnySpec(resourceFilters, spec) {
+					narrowedSpecs = append(narrowedSpecs, spec)
+				}
+			}
+			if len(narrowedResources) == 0 && len(narrowedSpecs) == 0 {
+				continue
+			}
+			res.Resources = narrowedResources
+			res.ResourceSpecs = narrowedSpecs
+		}
+		filteredResults = append(filteredResults, res)
+	}
+	return filteredResults
 }
 
 func StripANSI(text string) string {

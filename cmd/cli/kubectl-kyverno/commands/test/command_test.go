@@ -2466,3 +2466,381 @@ func TestRunTest_WarningColor(t *testing.T) {
 	assert.Contains(t, outNoColor, "warning: found duplicated resource")
 	assert.False(t, ansiRegex.MatchString(outNoColor), "expected warning to not contain ANSI codes when color disabled")
 }
+
+func TestTestCommand_WildcardResourceSelector(t *testing.T) {
+	origNoColor := fatihcolor.NoColor
+	t.Cleanup(func() {
+		fatihcolor.NoColor = origNoColor
+		color.Init(origNoColor)
+	})
+
+	tmpDir := t.TempDir()
+
+	policyYAML := `apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: require-catalog-team
+spec:
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["configmaps"]
+  validations:
+  - expression: "object.metadata.labels.team == 'catalog'"
+    message: "Set the team label to catalog."
+`
+	resourcesYAML := `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: demo-blue
+  namespace: default
+  labels:
+    team: catalog
+data:
+  color: blue
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: demo-green
+  namespace: default
+  labels:
+    team: catalog
+data:
+  color: green
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: draft-gray
+  namespace: default
+  labels:
+    team: draft
+data:
+  color: gray
+`
+	testYAML := `apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: catalog-team
+policies:
+- policy.yaml
+resources:
+- maps.yaml
+results:
+- isValidatingPolicy: true
+  policy: require-catalog-team
+  kind: ConfigMap
+  resources:
+  - demo-blue
+  - demo-green
+  result: pass
+- isValidatingPolicy: true
+  policy: require-catalog-team
+  kind: ConfigMap
+  resources:
+  - draft-gray
+  result: fail
+`
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "policy.yaml"), []byte(policyYAML), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "maps.yaml"), []byte(resourcesYAML), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "kyverno-test.yaml"), []byte(testYAML), 0o600))
+
+	for _, selector := range []string{"resource=demo-*", "resource=*,resource=demo-*"} {
+		t.Run(selector, func(t *testing.T) {
+			cmd := Command()
+			outBuf := bytes.NewBufferString("")
+			cmd.SetOut(outBuf)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs([]string{tmpDir, "--remove-color", "--test-case-selector", selector})
+
+			err := cmd.Execute()
+			require.NoError(t, err, "output:\n%s", outBuf.String())
+			out := outBuf.String()
+			assert.Contains(t, out, "demo-blue")
+			assert.Contains(t, out, "demo-green")
+			assert.NotContains(t, out, "draft-gray")
+			assert.Contains(t, out, "2 tests passed and 0 tests failed")
+		})
+	}
+
+	t.Run("narrow mixed resources in a single TestResult", func(t *testing.T) {
+		mixedDir := t.TempDir()
+		mixedTestYAML := `apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: catalog-team-mixed
+policies:
+- policy.yaml
+resources:
+- maps.yaml
+results:
+- isValidatingPolicy: true
+  policy: require-catalog-team
+  kind: ConfigMap
+  resources:
+  - demo-blue
+  - draft-gray
+  result: pass
+`
+		require.NoError(t, os.WriteFile(filepath.Join(mixedDir, "policy.yaml"), []byte(policyYAML), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(mixedDir, "maps.yaml"), []byte(resourcesYAML), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(mixedDir, "kyverno-test.yaml"), []byte(mixedTestYAML), 0o600))
+
+		cmd := Command()
+		outBuf := bytes.NewBufferString("")
+		cmd.SetOut(outBuf)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{mixedDir, "--remove-color", "--test-case-selector", "resource=demo-*"})
+
+		err := cmd.Execute()
+		require.NoError(t, err, "output:\n%s", outBuf.String())
+		out := outBuf.String()
+		assert.Contains(t, out, "demo-blue")
+		assert.NotContains(t, out, "draft-gray")
+		assert.Contains(t, out, "1 tests passed and 0 tests failed")
+	})
+
+	t.Run("resourceSpecs-only and mixed resources+resourceSpecs without duplicates", func(t *testing.T) {
+		specDir := t.TempDir()
+		specTestYAML := `apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: catalog-team-specs
+policies:
+- policy.yaml
+resources:
+- maps.yaml
+results:
+- isValidatingPolicy: true
+  policy: require-catalog-team
+  kind: ConfigMap
+  resources:
+  - demo-blue
+  resourceSpecs:
+  - version: v1
+    kind: ConfigMap
+    namespace: default
+    name: demo-blue
+  - version: v1
+    kind: ConfigMap
+    namespace: default
+    name: demo-green
+  result: pass
+- isValidatingPolicy: true
+  policy: require-catalog-team
+  kind: ConfigMap
+  resourceSpecs:
+  - version: v1
+    kind: ConfigMap
+    namespace: default
+    name: draft-gray
+  result: fail
+`
+		require.NoError(t, os.WriteFile(filepath.Join(specDir, "policy.yaml"), []byte(policyYAML), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(specDir, "maps.yaml"), []byte(resourcesYAML), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(specDir, "kyverno-test.yaml"), []byte(specTestYAML), 0o600))
+
+		cmd := Command()
+		outBuf := bytes.NewBufferString("")
+		cmd.SetOut(outBuf)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{specDir, "--remove-color", "--test-case-selector", "resource=demo-*"})
+
+		err := cmd.Execute()
+		require.NoError(t, err, "output:\n%s", outBuf.String())
+		out := outBuf.String()
+		assert.Contains(t, out, "demo-blue")
+		assert.Contains(t, out, "demo-green")
+		assert.NotContains(t, out, "draft-gray")
+		assert.Contains(t, out, "2 tests passed and 0 tests failed")
+	})
+
+	t.Run("unscoped TestResult respects resource selector", func(t *testing.T) {
+		unscopedDir := t.TempDir()
+		unscopedTestYAML := `apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: catalog-team-unscoped
+policies:
+- policy.yaml
+resources:
+- maps.yaml
+results:
+- isValidatingPolicy: true
+  policy: require-catalog-team
+  kind: ConfigMap
+  result: pass
+`
+		require.NoError(t, os.WriteFile(filepath.Join(unscopedDir, "policy.yaml"), []byte(policyYAML), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(unscopedDir, "maps.yaml"), []byte(resourcesYAML), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(unscopedDir, "kyverno-test.yaml"), []byte(unscopedTestYAML), 0o600))
+
+		cmd := Command()
+		outBuf := bytes.NewBufferString("")
+		cmd.SetOut(outBuf)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{unscopedDir, "--remove-color", "--test-case-selector", "resource=demo-*"})
+
+		err := cmd.Execute()
+		require.NoError(t, err, "output:\n%s", outBuf.String())
+		out := outBuf.String()
+		assert.Contains(t, out, "demo-blue")
+		assert.Contains(t, out, "demo-green")
+		assert.NotContains(t, out, "draft-gray")
+		assert.Contains(t, out, "2 tests passed and 0 tests failed")
+	})
+
+	t.Run("multi-resource selector preserves entries matching any resource pattern", func(t *testing.T) {
+		multiDir := t.TempDir()
+		multiResourcesYAML := `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: demo-blue
+  namespace: default
+  labels:
+    team: catalog
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: draft-gray
+  namespace: default
+  labels:
+    team: catalog
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: other-red
+  namespace: default
+  labels:
+    team: catalog
+`
+		multiTestYAML := `apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: catalog-team-multi
+policies:
+- policy.yaml
+resources:
+- maps.yaml
+results:
+- isValidatingPolicy: true
+  policy: require-catalog-team
+  kind: ConfigMap
+  resources:
+  - demo-blue
+  - draft-gray
+  - other-red
+  result: pass
+`
+		require.NoError(t, os.WriteFile(filepath.Join(multiDir, "policy.yaml"), []byte(policyYAML), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(multiDir, "maps.yaml"), []byte(multiResourcesYAML), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(multiDir, "kyverno-test.yaml"), []byte(multiTestYAML), 0o600))
+
+		cmd := Command()
+		outBuf := bytes.NewBufferString("")
+		cmd.SetOut(outBuf)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{multiDir, "--remove-color", "--test-case-selector", "resource=demo-*,resource=draft-*"})
+
+		err := cmd.Execute()
+		require.NoError(t, err, "output:\n%s", outBuf.String())
+		out := outBuf.String()
+		assert.Contains(t, out, "demo-blue")
+		assert.Contains(t, out, "draft-gray")
+		assert.NotContains(t, out, "other-red")
+		assert.Contains(t, out, "2 tests passed and 0 tests failed")
+
+		unscopedMultiTestYAML := `apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: catalog-team-unscoped-multi
+policies:
+- policy.yaml
+resources:
+- maps.yaml
+results:
+- isValidatingPolicy: true
+  policy: require-catalog-team
+  kind: ConfigMap
+  result: pass
+`
+		require.NoError(t, os.WriteFile(filepath.Join(multiDir, "kyverno-test.yaml"), []byte(unscopedMultiTestYAML), 0o600))
+
+		cmdUnscoped := Command()
+		outUnscopedBuf := bytes.NewBufferString("")
+		cmdUnscoped.SetOut(outUnscopedBuf)
+		cmdUnscoped.SetErr(io.Discard)
+		cmdUnscoped.SetArgs([]string{multiDir, "--remove-color", "--test-case-selector", "resource=demo-*,resource=draft-*"})
+
+		err = cmdUnscoped.Execute()
+		require.NoError(t, err, "output:\n%s", outUnscopedBuf.String())
+		outUnscoped := outUnscopedBuf.String()
+		assert.Contains(t, outUnscoped, "demo-blue")
+		assert.Contains(t, outUnscoped, "draft-gray")
+		assert.NotContains(t, outUnscoped, "other-red")
+		assert.Contains(t, outUnscoped, "2 tests passed and 0 tests failed")
+	})
+
+	t.Run("selected failing resource propagates test failure", func(t *testing.T) {
+		failDir := t.TempDir()
+		failResourcesYAML := `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: demo-blue
+  namespace: default
+  labels:
+    team: draft
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: draft-gray
+  namespace: default
+  labels:
+    team: draft
+`
+		failTestYAML := `apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: catalog-team-fail
+policies:
+- policy.yaml
+resources:
+- maps.yaml
+results:
+- isValidatingPolicy: true
+  policy: require-catalog-team
+  kind: ConfigMap
+  resources:
+  - demo-blue
+  result: pass
+- isValidatingPolicy: true
+  policy: require-catalog-team
+  kind: ConfigMap
+  resources:
+  - draft-gray
+  result: fail
+`
+		require.NoError(t, os.WriteFile(filepath.Join(failDir, "policy.yaml"), []byte(policyYAML), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(failDir, "maps.yaml"), []byte(failResourcesYAML), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(failDir, "kyverno-test.yaml"), []byte(failTestYAML), 0o600))
+
+		cmd := Command()
+		outBuf := bytes.NewBufferString("")
+		cmd.SetOut(outBuf)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{failDir, "--remove-color", "--test-case-selector", "resource=demo-*"})
+
+		err := cmd.Execute()
+		require.Error(t, err)
+		out := outBuf.String()
+		assert.Contains(t, out, "demo-blue")
+		assert.NotContains(t, out, "draft-gray")
+		assert.Contains(t, out, "0 tests passed and 1 tests failed")
+	})
+}
