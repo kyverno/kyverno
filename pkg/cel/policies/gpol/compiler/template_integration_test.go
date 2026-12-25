@@ -90,6 +90,19 @@ data:
 		assert.Nil(t, compiled)
 		assert.Contains(t, errs.ToAggregate().Error(), "placeholders are not supported in mapping keys")
 	})
+	t.Run("rejects duplicate mapping keys in interpolated template", func(t *testing.T) {
+		pol := newPolicy(v1beta1.Generation{
+			Template: &v1beta1.GenerationTemplate{
+				Interpolate: v1beta1.InterpolationModeCEL,
+				Value:       "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: first\n  name: (( variables.nsName ))\n",
+			},
+		})
+		compiled, errs := NewCompiler().Compile(pol, nil)
+		require.Nil(t, compiled)
+		require.NotEmpty(t, errs)
+		assert.Contains(t, errs.ToAggregate().Error(), "spec.generate[0].template.value")
+		assert.Contains(t, errs.ToAggregate().Error(), `mapping key "name" already defined`)
+	})
 }
 
 func TestEvaluateTemplateGeneration(t *testing.T) {

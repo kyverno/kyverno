@@ -337,6 +337,54 @@ metadata:
 	}
 }
 
+func TestDuplicateMappingKeys(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+	}{
+		{name: "root", value: "kind: ConfigMap\nkind: (( 'Secret' ))\n"},
+		{name: "nested", value: "metadata:\n  name: first\n  name: (( 'second' ))\n"},
+		{name: "placeholder before duplicate", value: "metadata:\n  name: (( 'first' ))\n  name: second\n"},
+		{name: "placeholder in sibling", value: "metadata:\n  name: first\n  name: second\n  namespace: (( 'default' ))\n"},
+		{name: "quoted duplicate", value: "metadata:\n  name: first\n  'name': (( 'second' ))\n"},
+		{name: "duplicate in sequence", value: "items:\n  - name: first\n    name: (( 'second' ))\n"},
+		{name: "duplicate in later document", value: "kind: ConfigMap\n---\nmetadata:\n  name: first\n  name: (( 'second' ))\n"},
+		{name: "duplicate in alias", value: "metadata: &meta\n  name: first\n  name: (( 'second' ))\ncopy: *meta\n"},
+		{name: "static duplicate under interpolated root", value: "metadata:\n  name: first\n  name: second\ndata:\n  value: (( 'hello' ))\n"},
+		{name: "escaped placeholder", value: "metadata:\n  name: first\n  name: second\n  annotation: \\(( literal ))\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, errs := compileTemplate(t, tt.value, policiesv1beta1.InterpolationModeCEL)
+			require.NotEmpty(t, errs)
+			assert.Contains(t, errs.ToAggregate().Error(), "already defined")
+		})
+	}
+}
+
+func TestDuplicateKeysWithoutInterpolation(t *testing.T) {
+	_, errs := compileTemplate(t, "metadata:\n  name: first\n  name: second\n", policiesv1beta1.InterpolationModeNone)
+	require.NotEmpty(t, errs)
+	assert.Contains(t, errs.ToAggregate().Error(), "already defined")
+}
+
+func TestDuplicateKeyErrorIncludesBothLines(t *testing.T) {
+	_, errs := compileTemplate(t, "metadata:\n  name: first\n  name: (( 'second' ))\n", policiesv1beta1.InterpolationModeCEL)
+	require.NotEmpty(t, errs)
+	assert.Contains(t, errs.ToAggregate().Error(), `line 3: mapping key "name" already defined at line 2`)
+}
+
+func TestRepeatedKeysInSeparateMappings(t *testing.T) {
+	tpl, errs := compileTemplate(t, "first:\n  name: (( 'one' ))\nsecond:\n  name: (( 'two' ))\n---\nfirst:\n  name: (( 'three' ))\n", policiesv1beta1.InterpolationModeCEL)
+	require.Empty(t, errs)
+	resources, err := tpl.Render(context.Background(), map[string]any{})
+	require.NoError(t, err)
+	require.Len(t, resources, 2)
+	assert.Equal(t, "one", resources[0]["first"].(map[string]any)["name"])
+	assert.Equal(t, "two", resources[0]["second"].(map[string]any)["name"])
+	assert.Equal(t, "three", resources[1]["first"].(map[string]any)["name"])
+}
+
 func TestRenderIsolation(t *testing.T) {
 	// rendered resources must not share state across renders
 	tpl, errs := compileTemplate(t, `
