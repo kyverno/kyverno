@@ -18,7 +18,7 @@ const wfRun = (run_number, conclusion, extra = {}) =>
 async function run({
   conclusion, labels = 'e2e-failure', note = '', commits = '', latestRunOnly = 'false',
   runPages = [[]], runPagesLater = null, runsError = false, runNumber = 10,
-  open = [], hiddenFromLabelList = false,
+  open = [], hiddenFromLabelList = false, jobLog = null,
 }) {
   const calls = { create: [], update: [], addLabels: [], comment: [], lists: [], runPages: [] };
   const core = fakeCore();
@@ -26,7 +26,10 @@ async function run({
     paginate: async (fn, args) => (await fn(args)).data,
     rest: {
       actions: {
-        listJobsForWorkflowRun: async () => ({ data: [] }),
+        listJobsForWorkflowRun: async () => ({
+          data: jobLog === null ? [] : [{ id: 1, name: 'job', html_url: 'u', status: 'completed', conclusion: 'failure' }],
+        }),
+        downloadJobLogsForWorkflowRun: async () => ({ data: jobLog }),
         listWorkflowRuns: async a => {
           assert.equal(a.workflow_id, 'check-tests.yaml');
           calls.runPages.push(a.page);
@@ -239,4 +242,33 @@ test('the note sits between the summary table and the commits and job results', 
 test('without a note the body ends with the table, the footer and the marker', async () => {
   const r = await run({ conclusion: 'failure', labels: '', note: '' });
   assert.match(r.calls.create[0].body, /\| \*\*Conclusion\*\* \| `failure` \|\n---\n\*This issue is maintained/);
+});
+
+const logOf = (...lines) => lines.map(l => `2026-12-21T08:00:00.0000000Z ${l}`).join('\n');
+const DIAGNOSTICS = [
+  '##[group]Run ./.github/actions/kyverno/logs',
+  '##[endgroup]',
+  'error: namespaces "kyverno" not found',
+  '##[error]Process completed with exit code 1.',
+];
+const excerptOf = async (...lines) => {
+  const r = await run({ conclusion: 'failure', jobLog: logOf(...lines) });
+  return r.calls.create[0].body.split('```text\n')[1].split('\n```')[0];
+};
+
+test('the excerpt is the failure before the diagnostics step, not an error from that step', async () => {
+  const excerpt = await excerptOf('##[endgroup]', '##[error]Artifact download failed', ...DIAGNOSTICS);
+  assert.equal(excerpt, '##[error]Artifact download failed');
+});
+
+test('the excerpt skips an earlier error that a retry recovered from', async () => {
+  const excerpt = await excerptOf(
+    '##[error]install failed', '##[group]Run retry', '##[endgroup]',
+    'test failed', '##[error]Process completed with exit code 2.', ...DIAGNOSTICS);
+  assert.equal(excerpt, 'test failed\n##[error]Process completed with exit code 2.');
+});
+
+test('with no error before the diagnostics step, the excerpt ends at the last error', async () => {
+  const excerpt = await excerptOf(...DIAGNOSTICS);
+  assert.equal(excerpt, 'error: namespaces "kyverno" not found\n##[error]Process completed with exit code 1.');
 });

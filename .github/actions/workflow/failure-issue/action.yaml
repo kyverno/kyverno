@@ -141,16 +141,23 @@ runs:
            * marker is present. Per-line timestamps and ANSI escapes are
            * stripped.
            *
+           * The kyverno/logs diagnostics step runs after a failure, and its
+           * own commands fail when Kyverno was never installed. So the search
+           * ends where that step starts, unless no marker comes before it.
+           *
            * @param {string} rawLog
            */
           function extractFailingExcerpt(rawLog) {
             const lines = String(rawLog).split('\n').map(l => l
               .replace(/^\S+T\S+Z /, '')
               .replace(/\x1b\[[0-9;]*[A-Za-z]/g, ''));
-            let end = lines.length;
-            for (let i = lines.length - 1; i >= 0; i--) {
-              if (lines[i].includes('##[error]')) { end = i + 1; break; }
-            }
+            const diagnostics = lines.findIndex(l =>
+              l.startsWith('##[group]Run ./.github/actions/kyverno/logs'));
+            const lastError = before => lines.slice(0, before)
+              .findLastIndex(l => l.includes('##[error]'));
+            let marker = diagnostics < 0 ? -1 : lastError(diagnostics);
+            if (marker < 0) { marker = lastError(lines.length); }
+            const end = marker < 0 ? lines.length : marker + 1;
             // The runner wraps scaffolding — setup info and the echoed step
             // script — in ##[group] blocks, so the step's real output starts
             // after the last ##[endgroup] preceding the error marker.
