@@ -1,5 +1,7 @@
-# test name
-name: {{ .Name }}
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: {{ printf "%q" .Name }}
 
 # list of policy files
 policies:
@@ -19,10 +21,19 @@ variables: {{ .Values }}
 # list of expected results
 results:
 {{- range .Results }}
-  - policy: {{ .Policy }}
-    rule: {{ .Rule }}
-    resource: {{ .Resource }}
-    namespace: {{ .Namespace }}
+  - policy: {{ printf "%q" .Policy }}
+{{- if .Rule }}
+    rule: {{ printf "%q" .Rule }}
+{{- end }}
+    resources:
+{{- if .Namespace }}
+      - {{ printf "%s/%s" .Namespace .Resource | printf "%q" }}
+{{- else }}
+      - {{ printf "%q" .Resource }}
+{{- end }}
     kind: {{ .Kind }}
+{{- if .PatchedResource }}
+    patchedResources: {{ printf "%q" .PatchedResource }}
+{{- end }}
     result: {{ .Result }}
 {{- end }}
