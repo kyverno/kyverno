@@ -72,7 +72,9 @@ func printReports(out io.Writer, engineResponses []engineapi.EngineResponse, aud
 	}
 
 	for _, r := range namespaced {
-		fmt.Fprintln(out, "---")
+		if outputFormat != "json" {
+			fmt.Fprintln(out, "---")
+		}
 		printReport(r)
 	}
 }
