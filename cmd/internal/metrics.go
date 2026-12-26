@@ -39,6 +39,16 @@ func skipHTTPSMetricsServer(disableMetricsExport bool, metricsTLSSecretName stri
 	return disableMetricsExport && metricsTLSSecretName != ""
 }
 
+// shouldSetupMetricsTLS reports whether the metrics TLS secret informers,
+// certificate renewer and secret wait must run. When metrics export is
+// disabled the HTTPS listener is skipped, so running that setup would only
+// risk a startup failure (informer sync, key algorithm validation, or the
+// secret wait) for a server that never starts. InitMetrics returns before
+// using the informers when export is disabled, so nil informers are safe.
+func shouldSetupMetricsTLS(disableMetricsExport bool, metricsTLSSecretName string) bool {
+	return metricsTLSSecretName != "" && !skipHTTPSMetricsServer(disableMetricsExport, metricsTLSSecretName)
+}
+
 // serveMetricsServer runs the Prometheus metrics listener on addr. It skips
 // the HTTPS listener when metrics export is disabled and a TLS secret is
 // configured, serves HTTPS when a TLS secret is configured, and serves plain
@@ -88,7 +98,10 @@ func SetupMetrics(ctx context.Context, logger logr.Logger, metricsConfiguration 
 		ok                       bool
 	)
 
-	if metricsTLSSecretName != "" {
+	if skipHTTPSMetricsServer(disableMetricsExport, metricsTLSSecretName) {
+		logger.Info("Metrics export is disabled, skipping metrics TLS secret setup")
+	}
+	if shouldSetupMetricsTLS(disableMetricsExport, metricsTLSSecretName) {
 		logger.Info("Metrics TLS secret name is provided, metrics server will use TLS")
 		metricsTLSSecretInformer = informers.NewSecretInformer(kubeClient, config.KyvernoNamespace(), metricsTLSSecretName, resyncPeriod)
 		metricsCASecretInformer = informers.NewSecretInformer(kubeClient, config.KyvernoNamespace(), metricsCASecretName, resyncPeriod)

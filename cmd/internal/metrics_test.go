@@ -48,6 +48,44 @@ func TestSkipHTTPSMetricsServer(t *testing.T) {
 	}
 }
 
+func TestShouldSetupMetricsTLS(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name                 string
+		disableMetricsExport bool
+		metricsTLSSecretName string
+		want                 bool
+	}{{
+		name:                 "disabled with TLS secret skips TLS setup",
+		disableMetricsExport: true,
+		metricsTLSSecretName: "kyverno-metrics-tls",
+		want:                 false,
+	}, {
+		name:                 "disabled without TLS secret has no TLS setup",
+		disableMetricsExport: true,
+		metricsTLSSecretName: "",
+		want:                 false,
+	}, {
+		name:                 "enabled with TLS secret runs TLS setup",
+		disableMetricsExport: false,
+		metricsTLSSecretName: "kyverno-metrics-tls",
+		want:                 true,
+	}, {
+		name:                 "enabled without TLS secret has no TLS setup",
+		disableMetricsExport: false,
+		metricsTLSSecretName: "",
+		want:                 false,
+	}}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			if got := shouldSetupMetricsTLS(test.disableMetricsExport, test.metricsTLSSecretName); got != test.want {
+				t.Fatalf("shouldSetupMetricsTLS(%v, %q) = %v, want %v", test.disableMetricsExport, test.metricsTLSSecretName, got, test.want)
+			}
+		})
+	}
+}
+
 // TestServeMetricsServerSkipsHTTPSWhenDisabled confirms the production
 // serving path returns without listening when metrics export is disabled and
 // a TLS secret is configured: the address is already bound, so any attempt
