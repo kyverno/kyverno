@@ -39,18 +39,25 @@ func New(
 	}
 }
 
+func policyNamesFromContext(ctx context.Context) []string {
+	params := httprouter.ParamsFromContext(ctx)
+	if params == nil {
+		return nil
+	}
+	raw := strings.Trim(params.ByName("policies"), "/")
+	if raw == "" {
+		return nil
+	}
+	return strings.Split(raw, "/")
+}
+
 func (h *handler) Generate(ctx context.Context, logger logr.Logger, request handlers.AdmissionRequest, _ string, _ time.Time) handlers.AdmissionResponse {
 	// Skip background generation for dry-run requests to honor the SideEffects: NoneOnDryRun contract.
 	if admissionutils.IsDryRun(request.AdmissionRequest) {
 		return admissionutils.Response(request.UID, nil)
 	}
 
-	var policies []string
-	if params := httprouter.ParamsFromContext(ctx); params != nil {
-		if params := strings.Split(strings.TrimLeft(params.ByName("policies"), "/"), "/"); len(params) != 0 {
-			policies = params
-		}
-	}
+	policies := policyNamesFromContext(ctx)
 
 	go func(policies []string, request handlers.AdmissionRequest, logger logr.Logger) {
 		admissionRequest := request.AdmissionRequest
@@ -153,12 +160,7 @@ func (h *handler) GenerateNamespaced(ctx context.Context, logger logr.Logger, re
 	if admissionutils.IsDryRun(request.AdmissionRequest) {
 		return admissionutils.Response(request.UID, nil)
 	}
-	var policies []string
-	if params := httprouter.ParamsFromContext(ctx); params != nil {
-		if params := strings.Split(strings.TrimLeft(params.ByName("policies"), "/"), "/"); len(params) != 0 {
-			policies = params
-		}
-	}
+	policies := policyNamesFromContext(ctx)
 
 	go func(policies []string, request handlers.AdmissionRequest, logger logr.Logger, namespace string) {
 		admissionRequest := request.AdmissionRequest
