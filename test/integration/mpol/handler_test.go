@@ -509,11 +509,12 @@ func TestMutate_BackgroundControllerSkipsMutation(t *testing.T) {
 	})
 }
 
-// Test 2: Dry-run requests should evaluate mutations but never create UpdateRequests,
-// honoring the SideEffects: NoneOnDryRun webhook contract.
+// Test 2: Dry-run requests should never create UpdateRequests in validating admission,
+// honoring the SideEffects: NoneOnDryRun webhook contract, and mutating admission should
+// no longer create mutate-existing UpdateRequests at all.
 func TestMutate_DryRunSkipsUpdateRequestCreation(t *testing.T) {
 	// Mutate-existing policy: has TargetMatchConstraints and MutateExisting enabled.
-	// The handler fires URs for these policies unless it's a dry-run.
+	// The validating handler fires URs for these policies unless it's a dry-run.
 	policy := &policiesv1beta1.MutatingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "mutate-existing-on-pod"},
 		Spec: policiesv1beta1.MutatingPolicySpec{
@@ -547,10 +548,10 @@ func TestMutate_DryRunSkipsUpdateRequestCreation(t *testing.T) {
 		"spec": {"containers": [{"name": "app", "image": "nginx"}]}
 	}`)
 
-	// Non-dry-run should create a UR (proves the setup works)
+	// Non-dry-run in validating admission should create a UR (proves the setup works)
 	t.Run("non-dry-run creates UR", func(t *testing.T) {
 		ctx := framework.ContextWithPolicies(context.Background(), "mutate-existing-on-pod")
-		resp := h.MutateClustered(ctx, logr.Discard(), framework.PodAdmissionRequest("dryrun-pod", "default", podJSON), "", time.Now())
+		resp := h.ValidateClustered(ctx, logr.Discard(), framework.PodAdmissionRequest("dryrun-pod", "default", podJSON), "", time.Now())
 
 		assert.True(t, resp.Allowed)
 		// Wait for the async goroutine that fires URs
@@ -563,14 +564,28 @@ func TestMutate_DryRunSkipsUpdateRequestCreation(t *testing.T) {
 	urGen2 := &framework.MockURGenerator{}
 	h2 := mpol.New(testEnv.ContextProvider, engine, nil, reportutils.ReportingCfg, urGen2, "", eventGen)
 
-	// Dry-run should NOT create URs
+	// Dry-run in validating admission should NOT create URs
 	t.Run("dry-run skips UR creation", func(t *testing.T) {
 		ctx := framework.ContextWithPolicies(context.Background(), "mutate-existing-on-pod")
-		resp := h2.MutateClustered(ctx, logr.Discard(), framework.PodAdmissionRequestDryRun("dryrun-pod", "default", podJSON), "", time.Now())
+		resp := h2.ValidateClustered(ctx, logr.Discard(), framework.PodAdmissionRequestDryRun("dryrun-pod", "default", podJSON), "", time.Now())
 
 		assert.True(t, resp.Allowed)
 		time.Sleep(300 * time.Millisecond)
 		assert.Empty(t, urGen2.GetSpecs(), "dry-run should not create update requests")
+	})
+
+	// Reset UR generator for the mutating-phase regression test
+	urGen3 := &framework.MockURGenerator{}
+	h3 := mpol.New(testEnv.ContextProvider, engine, nil, reportutils.ReportingCfg, urGen3, "", eventGen)
+
+	// Mutating admission should no longer create mutate-existing URs even for non-dry-run requests
+	t.Run("mutating phase skips UR creation", func(t *testing.T) {
+		ctx := framework.ContextWithPolicies(context.Background(), "mutate-existing-on-pod")
+		resp := h3.MutateClustered(ctx, logr.Discard(), framework.PodAdmissionRequest("dryrun-pod", "default", podJSON), "", time.Now())
+
+		assert.True(t, resp.Allowed)
+		time.Sleep(300 * time.Millisecond)
+		assert.Empty(t, urGen3.GetSpecs(), "mutating admission should not create mutate-existing update requests")
 	})
 }
 
