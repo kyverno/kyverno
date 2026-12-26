@@ -72,6 +72,10 @@ const (
 	MutatingPolicyWebhookName = "mpol.validate.kyverno.svc"
 	// NamespacedMutatingPolicyWebhookName defines default webhook name for namespacedmutatingpolicies
 	NamespacedMutatingPolicyWebhookName = "nmpol.validate.kyverno.svc"
+	// MutatingPolicyValidateWebhookName defines default validating webhook name for mutate-existing mutatingpolicies
+	MutatingPolicyValidateWebhookName = "mpol.mutate-existing.validate.kyverno.svc"
+	// NamespacedMutatingPolicyValidateWebhookName defines default validating webhook name for mutate-existing namespacedmutatingpolicies
+	NamespacedMutatingPolicyValidateWebhookName = "nmpol.mutate-existing.validate.kyverno.svc"
 	// ImageValidatingPolicyWebhookName defines default validating webhook name for imagevalidatingpolicies
 	ImageValidatingPolicyValidateWebhookName = "ivpol.validate.kyverno.svc"
 	// ImageValidatingPolicyWebhookName defines default mutating webhook name for imagevalidatingpolicies

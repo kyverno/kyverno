@@ -18,6 +18,7 @@ import (
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	"github.com/kyverno/kyverno/pkg/engine/mutate/patch"
 	"github.com/kyverno/kyverno/pkg/event"
+	policyutils "github.com/kyverno/kyverno/pkg/policy"
 	"github.com/kyverno/kyverno/pkg/toggle"
 	admissionutils "github.com/kyverno/kyverno/pkg/utils/admission"
 	jsonutils "github.com/kyverno/kyverno/pkg/utils/json"
@@ -28,6 +29,7 @@ import (
 	admissionv1 "k8s.io/api/admission/v1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/sets"
 )
 
 type handler struct {
@@ -96,47 +98,108 @@ func (h *handler) mutate(ctx context.Context, logger logr.Logger, admissionReque
 		}
 	}()
 
-	// Skip mutate-existing UpdateRequest creation for dry-run requests
-	// to honor the SideEffects: NoneOnDryRun contract.
-	if !admissionutils.IsDryRun(admissionRequest.AdmissionRequest) {
-		go func() {
-			ctx := context.WithoutCancel(ctx)
-			// MatchedMutateExistingPolicies only returns admission-enabled policies:
-			// admission-disabled policies opt out of the admission plane entirely and
-			// are driven by policy events and the periodic background scan instead.
-			mpols := h.engine.MatchedMutateExistingPolicies(ctx, request)
-			if isBackgroundRequest {
-				mpols = h.filterBackgroundPolicies(logger, mpols)
-			}
-			for _, p := range mpols {
-				logger.V(4).Info("creating a UR for mpol", "name", p)
-				if err := h.urGenerator.Apply(ctx, kyvernov2.UpdateRequestSpec{
-					Type:   kyvernov2.CELMutate,
-					Policy: p,
-					Context: kyvernov2.UpdateRequestSpecContext{
-						UserRequestInfo: kyvernov2.RequestInfo{
-							Roles:             admissionRequest.Roles,
-							ClusterRoles:      admissionRequest.ClusterRoles,
-							AdmissionUserInfo: *admissionRequest.UserInfo.DeepCopy(),
-						},
-						AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
-							AdmissionRequest: &admissionRequest.AdmissionRequest,
-							Operation:        admissionRequest.Operation,
-						},
-					},
-				}); err != nil {
-					logger.Error(err, "failed to create update request for mutate existing policy", "policy", p)
-				}
-			}
-		}()
-	}
-
 	resp, err := h.admissionResponse(request, response)
 	if err != nil {
 		logger.Error(err, "mutation failures")
 		return admissionutils.Response(admissionRequest.UID, err)
 	}
 	return resp
+}
+
+// ValidateClustered queues CELMutate UpdateRequests for cluster-scoped
+// MutatingPolicy mutateExisting rules during the validating admission phase.
+func (h *handler) ValidateClustered(ctx context.Context, logger logr.Logger, admissionRequest handlers.AdmissionRequest, _ string, _ time.Time) handlers.AdmissionResponse {
+	policies := policyNamesFromContext(ctx)
+	return h.validate(ctx, logger, admissionRequest, policies, "")
+}
+
+// ValidateNamespaced queues CELMutate UpdateRequests for namespaced
+// MutatingPolicy mutateExisting rules during the validating admission phase.
+func (h *handler) ValidateNamespaced(ctx context.Context, logger logr.Logger, admissionRequest handlers.AdmissionRequest, _ string, _ time.Time) handlers.AdmissionResponse {
+	if admissionRequest.Namespace == "" {
+		return admissionutils.ResponseSuccess(admissionRequest.UID)
+	}
+	policies := policyNamesFromContext(ctx)
+	return h.validate(ctx, logger, admissionRequest, policies, admissionRequest.Namespace)
+}
+
+func (h *handler) validate(ctx context.Context, logger logr.Logger, admissionRequest handlers.AdmissionRequest, policies []string, namespace string) handlers.AdmissionResponse {
+	// Skip mutate-existing UpdateRequest creation for dry-run requests
+	// to honor the SideEffects: NoneOnDryRun contract.
+	if admissionutils.IsDryRun(admissionRequest.AdmissionRequest) {
+		return admissionutils.ResponseSuccess(admissionRequest.UID)
+	}
+	if len(policies) == 0 {
+		return admissionutils.ResponseSuccess(admissionRequest.UID)
+	}
+
+	isBackgroundRequest := h.backgroundServiceAccountName != "" && h.backgroundServiceAccountName == admissionRequest.UserInfo.Username
+	request := celengine.RequestFromAdmission(h.context, admissionRequest.AdmissionRequest)
+	routePolicies := sets.New(policies...)
+
+	go func(ctx context.Context, admissionRequest handlers.AdmissionRequest, request celengine.EngineRequest) {
+		// MatchedMutateExistingPolicies only returns admission-enabled policies:
+		// admission-disabled policies opt out of the admission plane entirely and
+		// are driven by policy events and the periodic background scan instead.
+		mpols := h.engine.MatchedMutateExistingPolicies(ctx, request)
+		mpols = filterMatchedPoliciesByRouteAndScope(mpols, routePolicies, namespace)
+		if isBackgroundRequest {
+			mpols = h.filterBackgroundPolicies(logger, mpols)
+		}
+		for _, p := range mpols {
+			logger.V(4).Info("creating a UR for mpol", "name", p)
+			if err := h.urGenerator.Apply(ctx, kyvernov2.UpdateRequestSpec{
+				Type:   kyvernov2.CELMutate,
+				Policy: p,
+				Context: kyvernov2.UpdateRequestSpecContext{
+					UserRequestInfo: kyvernov2.RequestInfo{
+						Roles:             admissionRequest.Roles,
+						ClusterRoles:      admissionRequest.ClusterRoles,
+						AdmissionUserInfo: *admissionRequest.UserInfo.DeepCopy(),
+					},
+					AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+						AdmissionRequest: &admissionRequest.AdmissionRequest,
+						Operation:        admissionRequest.Operation,
+					},
+				},
+			}); err != nil {
+				logger.Error(err, "failed to create update request for mutate existing policy", "policy", p)
+			}
+		}
+	}(context.WithoutCancel(ctx), admissionRequest, request)
+
+	return admissionutils.ResponseSuccess(admissionRequest.UID)
+}
+
+// filterMatchedPoliciesByRouteAndScope filters policy keys returned by
+// MatchedMutateExistingPolicies (bare name for cluster-scoped MutatingPolicy,
+// namespace/name for NamespacedMutatingPolicy) against the bare policy names
+// in the webhook route and the expected scope.
+func filterMatchedPoliciesByRouteAndScope(matched []string, routePolicies sets.Set[string], namespace string) []string {
+	if len(matched) == 0 || routePolicies.Len() == 0 {
+		return nil
+	}
+	filtered := make([]string, 0, len(matched))
+	for _, key := range matched {
+		if key == "" {
+			continue
+		}
+		name, ns := policyutils.ParsePolicyKey(key)
+		if name == "" || !routePolicies.Has(name) {
+			continue
+		}
+		if namespace == "" {
+			if ns != "" {
+				continue
+			}
+		} else {
+			if ns != namespace {
+				continue
+			}
+		}
+		filtered = append(filtered, key)
+	}
+	return filtered
 }
 
 // logDecisionTraces writes the decision trace of every policy that has one to the log. A policy

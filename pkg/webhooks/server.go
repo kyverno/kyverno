@@ -116,6 +116,32 @@ func NewServer(
 			WithAdmission(mpolLogger.WithName("mutate")).
 			ToHandlerFunc("NMPOL"),
 	)
+	mux.HandlerFunc(
+		"POST",
+		"/mpol-existing/*policies",
+		handlerFunc("VALIDATE", resourceHandlers.MutatingPoliciesValidation, "").
+			WithFilter(configuration).
+			WithProtection(toggle.FromContext(ctx).ProtectManagedResources()).
+			WithDump(debugModeOpts.DumpPayload).
+			WithRoles(rbLister, crbLister).
+			WithMetrics(resourceLogger, metrics.WebhookValidating).
+			WithTopLevelGVK(discovery).
+			WithAdmission(mpolLogger.WithName("validate-existing")).
+			ToHandlerFunc("MPOL-EXISTING"),
+	)
+	mux.HandlerFunc(
+		"POST",
+		"/nmpol-existing/*policies",
+		handlerFunc("VALIDATE", resourceHandlers.NamespacedMutatingPoliciesValidation, "").
+			WithFilter(configuration).
+			WithProtection(toggle.FromContext(ctx).ProtectManagedResources()).
+			WithDump(debugModeOpts.DumpPayload).
+			WithRoles(rbLister, crbLister).
+			WithMetrics(resourceLogger, metrics.WebhookValidating).
+			WithTopLevelGVK(discovery).
+			WithAdmission(mpolLogger.WithName("validate-existing")).
+			ToHandlerFunc("NMPOL-EXISTING"),
+	)
 	// new vpol and ivpol handlers
 	mux.HandlerFunc(
 		"POST",
