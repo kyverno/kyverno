@@ -28,6 +28,15 @@ func MetricsExportDisabled() bool {
 	return disableMetricsExport
 }
 
+// skipHTTPSMetricsServer reports whether the HTTPS metrics listener must not
+// be started. With metrics export disabled, InitMetrics returns a nil TLS
+// provider, so the shared TLS config has no certificate to serve and
+// ListenAndServeTLS would fail at startup and exit the process. The plain
+// HTTP listener (no TLS secret configured) is unaffected and still starts.
+func skipHTTPSMetricsServer(disableMetricsExport bool, metricsTLSSecretName string) bool {
+	return disableMetricsExport && metricsTLSSecretName != ""
+}
+
 func SetupMetrics(ctx context.Context, logger logr.Logger, metricsConfiguration config.MetricsConfiguration, kubeClient kubernetes.Interface) (metrics.MetricsConfigManager, context.CancelFunc) {
 	logger = logger.WithName("metrics")
 	logger.V(2).Info("setup metrics...", "otel", otel, "port", metricsPort, "collector", otelCollector, "creds", transportCreds, "tlsSecretName", metricsTLSSecretName, "exemplarFilter", exemplarFilter)
@@ -125,6 +134,10 @@ func SetupMetrics(ctx context.Context, logger logr.Logger, metricsConfiguration 
 			tlsConfig = kyvernotls.NewServerConfig(kyvernotls.CertificateProvider(tlsProvider))
 		}
 		go func() {
+			if skipHTTPSMetricsServer(disableMetricsExport, metricsTLSSecretName) {
+				logger.Info("Metrics export is disabled, skipping the HTTPS metrics server")
+				return
+			}
 			server := &http.Server{
 				Addr:              metricsAddr,
 				TLSConfig:         tlsConfig,
