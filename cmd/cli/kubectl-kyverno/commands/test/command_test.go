@@ -3122,4 +3122,78 @@ results:
 		assert.NotContains(t, out, "draft-gray")
 		assert.Contains(t, out, "0 tests passed and 1 tests failed")
 	})
+
+	t.Run("declared resource not found fails instead of silently succeeding", func(t *testing.T) {
+		missingDir := t.TempDir()
+		missingTestYAML := `apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: catalog-team-missing
+policies:
+- policy.yaml
+resources:
+- maps.yaml
+results:
+- isValidatingPolicy: true
+  policy: require-catalog-team
+  kind: ConfigMap
+  resources:
+  - demo-bleu
+  result: pass
+`
+		require.NoError(t, os.WriteFile(filepath.Join(missingDir, "policy.yaml"), []byte(policyYAML), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(missingDir, "maps.yaml"), []byte(resourcesYAML), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(missingDir, "kyverno-test.yaml"), []byte(missingTestYAML), 0o600))
+
+		cmd := Command()
+		outBuf := bytes.NewBufferString("")
+		cmd.SetOut(outBuf)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{missingDir, "--remove-color"})
+
+		err := cmd.Execute()
+		require.Error(t, err)
+		out := outBuf.String()
+		assert.Contains(t, out, "demo-bleu")
+		assert.Contains(t, out, "Not found")
+		assert.Contains(t, out, "0 tests passed and 1 tests failed")
+	})
+
+	t.Run("wildcard selector includes missing declared resource in failure count", func(t *testing.T) {
+		partialDir := t.TempDir()
+		partialTestYAML := `apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: catalog-team-partial-missing
+policies:
+- policy.yaml
+resources:
+- maps.yaml
+results:
+- isValidatingPolicy: true
+  policy: require-catalog-team
+  kind: ConfigMap
+  resources:
+  - demo-blue
+  - demo-bleu
+  result: pass
+`
+		require.NoError(t, os.WriteFile(filepath.Join(partialDir, "policy.yaml"), []byte(policyYAML), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(partialDir, "maps.yaml"), []byte(resourcesYAML), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(partialDir, "kyverno-test.yaml"), []byte(partialTestYAML), 0o600))
+
+		cmd := Command()
+		outBuf := bytes.NewBufferString("")
+		cmd.SetOut(outBuf)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{partialDir, "--remove-color", "--test-case-selector", "resource=demo-*"})
+
+		err := cmd.Execute()
+		require.Error(t, err)
+		out := outBuf.String()
+		assert.Contains(t, out, "demo-blue")
+		assert.Contains(t, out, "demo-bleu")
+		assert.Contains(t, out, "Not found")
+		assert.Contains(t, out, "1 tests passed and 1 tests failed")
+	})
 }

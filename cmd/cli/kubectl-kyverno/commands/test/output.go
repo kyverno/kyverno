@@ -170,6 +170,26 @@ func printCheckResult(
 	return nil
 }
 
+// hasUniqueMissingResource reports whether a legacy selector identifies exactly
+// one explicitly selected missing resource. A bare name has no namespace scope.
+func hasUniqueMissingResource(selector string, missingKeys map[string]struct{}) bool {
+	matched := false
+	for key := range missingKeys {
+		parts := strings.SplitN(key, ",", 4)
+		if len(parts) != 4 || parts[0] == "" || parts[1] == "" {
+			continue
+		}
+		if selector != parts[3] && selector != parts[2]+"/"+parts[3] {
+			continue
+		}
+		if matched {
+			return false
+		}
+		matched = true
+	}
+	return matched
+}
+
 // a test that contains a policy that may contain several rules
 func printTestResult(
 	tests []v1alpha1.TestResult,
@@ -191,6 +211,8 @@ func printTestResult(
 		}
 		var resources []string
 		seen := make(map[string]struct{})
+		missingLegacy := make(map[string]struct{})
+		missingKeys := make(map[string]struct{})
 		appendResource := func(key string) {
 			if _, ok := seen[key]; ok {
 				return
@@ -201,10 +223,12 @@ func printTestResult(
 		// The test specifies certain resources to check, results will be checked for those resources only
 		if len(test.Resources) > 0 || len(test.ResourceSpecs) > 0 {
 			for _, r := range test.Resources {
+				matched := false
 				for _, m := range []map[string][]engineapi.EngineResponse{responses.Target, trigger} {
 					for resourceGVKAndName := range m {
 						if r == resourceGVKAndName {
 							appendResource(resourceGVKAndName)
+							matched = true
 							continue
 						}
 						nameParts := strings.SplitN(resourceGVKAndName, ",", 4)
@@ -212,39 +236,63 @@ func printTestResult(
 						if len(nsAndName) == 1 {
 							if r == nameParts[len(nameParts)-1] {
 								appendResource(resourceGVKAndName)
+								matched = true
 							}
 						}
 						if len(nsAndName) == 2 && len(nameParts) >= 2 {
 							if nsAndName[0] == nameParts[len(nameParts)-2] && nsAndName[1] == nameParts[len(nameParts)-1] {
 								appendResource(resourceGVKAndName)
+								matched = true
 							}
 						}
 					}
 				}
+				if !matched {
+					// Preserve unmatched declared resources so they reach the Not found failure row
+					// instead of silently passing with 0 rows.
+					if len(strings.SplitN(r, ",", 4)) == 4 {
+						missingKeys[r] = struct{}{}
+					} else {
+						missingLegacy[r] = struct{}{}
+					}
+					appendResource(r)
+				}
 			}
 			for _, resourceSpec := range test.ResourceSpecs {
+				apiVersion := resourceSpec.Version
+				if resourceSpec.Group != "" {
+					apiVersion = resourceSpec.Group + "/" + resourceSpec.Version
+				}
+				matched := false
 				for _, m := range []map[string][]engineapi.EngineResponse{responses.Target, trigger} {
 					for resourceGVKAndName := range m {
 						nameParts := strings.SplitN(resourceGVKAndName, ",", 4)
 						if len(nameParts) < 4 {
 							continue
 						}
-						if resourceSpec.Group == "" {
-							if resourceSpec.Version != nameParts[0] {
-								continue
-							}
-						} else {
-							if resourceSpec.Group+"/"+resourceSpec.Version != nameParts[0] {
-								continue
-							}
+						if apiVersion != nameParts[0] {
+							continue
+						}
+						if resourceSpec.Kind != "" && resourceSpec.Kind != nameParts[1] {
+							continue
 						}
 						if resourceSpec.Namespace != nameParts[2] {
 							continue
 						}
 						if resourceSpec.Name == nameParts[3] {
 							appendResource(resourceGVKAndName)
+							matched = true
 						}
 					}
+				}
+				if !matched {
+					kind := resourceSpec.Kind
+					if kind == "" {
+						kind = test.Kind
+					}
+					key := strings.Join([]string{apiVersion, kind, resourceSpec.Namespace, resourceSpec.Name}, ",")
+					missingKeys[key] = struct{}{}
+					appendResource(key)
 				}
 			}
 		} else {
@@ -262,6 +310,9 @@ func printTestResult(
 		}
 
 		for _, resource := range resources {
+			if _, missing := missingLegacy[resource]; missing && hasUniqueMissingResource(resource, missingKeys) {
+				continue
+			}
 			var rows []table.Row
 			var resourceSkipped bool
 			if _, ok := trigger[resource]; ok {
