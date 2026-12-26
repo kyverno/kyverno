@@ -139,8 +139,7 @@ func (p *processor) Process(ur *kyvernov2.UpdateRequest) error {
 		return fmt.Errorf("mutating policy %s is not compiled yet", key)
 	}
 
-	isExpressionTarget := mpol.GetTargetMatchConstraints().Expression != ""
-	liveTrigger, liveAR, err := p.resolveTriggerForTargets(ctx, ur, !isExpressionTarget)
+	liveTrigger, liveAR, err := p.resolveTrigger(ctx, ur)
 	if err != nil {
 		return p.failTriggerResolution(ur, err)
 	}
@@ -682,24 +681,13 @@ func (p *processor) GetPolicy(ur *kyvernov2.UpdateRequest) (v1beta1.MutatingPoli
 
 // resolveTrigger verifies that an admission-triggered UpdateRequest corresponds to a
 // persisted cluster state change (live object matching UID and advanced resourceVersion
-// for UPDATE, live existence by name for named CREATE, or confirmed deletion for DELETE)
+// for UPDATE, live existence by UID/name for CREATE, or confirmed deletion for DELETE)
 // and returns an AdmissionRequest whose Object reflects the live object rather than the
 // potentially rejected admission payload.
 //
-// Expression targets fail closed for generateName CREATE requests that lack both name
-// and UID (matching pre-PR behavior). Static targets may call resolveTriggerForTargets
-// with allowUnverifiedGenerateName=true to preserve compatibility until UR creation moves
-// to the validating phase (https://github.com/kyverno/kyverno/issues/19445).
-//
-// Known gap: because CELMutate UpdateRequests are created in the mutating admission phase
-// (rather than the validating phase), a named CREATE has no UID yet and is matched by
-// name only, and a static-target generateName CREATE still falls back to the admission
-// payload. Moving UR creation to the validating phase is tracked in #19445.
+// Both static and expression targets fail closed for generateName CREATE requests that
+// lack both name and UID (such as legacy URs created before validating-phase UR creation).
 func (p *processor) resolveTrigger(ctx context.Context, ur *kyvernov2.UpdateRequest) (*unstructured.Unstructured, *admissionv1.AdmissionRequest, error) {
-	return p.resolveTriggerForTargets(ctx, ur, false)
-}
-
-func (p *processor) resolveTriggerForTargets(ctx context.Context, ur *kyvernov2.UpdateRequest, allowUnverifiedGenerateName bool) (*unstructured.Unstructured, *admissionv1.AdmissionRequest, error) {
 	baseAR := ur.Spec.Context.AdmissionRequestInfo.AdmissionRequest
 	if baseAR == nil {
 		return nil, nil, nil
@@ -766,16 +754,7 @@ func (p *processor) resolveTriggerForTargets(ctx context.Context, ur *kyvernov2.
 
 	if urResource.GetUID() == "" && urResource.GetName() == "" {
 		if op == admissionv1.Create && urResource.GetGenerateName() != "" {
-			if allowUnverifiedGenerateName {
-				// A generateName CREATE in a mutating webhook has neither name nor UID;
-				// preserve pre-existing evaluation behavior for static targets until #19445.
-				liveAR := *baseAR
-				if liveAR.Operation == "" {
-					liveAR.Operation = op
-				}
-				return &urResource, &liveAR, nil
-			}
-			return nil, nil, fmt.Errorf("trigger resource %s/%s uses generateName without name or uid; cannot verify live state for target expression",
+			return nil, nil, fmt.Errorf("trigger resource %s/%s uses generateName without name or uid; cannot verify live state",
 				urResource.GetAPIVersion(), urResource.GetKind())
 		}
 		return nil, nil, fmt.Errorf("trigger resource %s/%s has neither name nor uid; cannot verify live state",

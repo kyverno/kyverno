@@ -150,6 +150,7 @@ func TestNewServer(t *testing.T) {
 	pHandlers := PolicyHandlers{Mutation: dummyHandler, Validation: dummyHandler}
 	rHandlers := ResourceHandlers{
 		MutatingPolicies: dummyHandler, NamespacedMutatingPolicies: dummyHandler,
+		MutatingPoliciesValidation: dummyHandler, NamespacedMutatingPoliciesValidation: dummyHandler,
 		ValidatingPolicies: dummyHandler, NamespacedValidatingPolicies: dummyHandler,
 		GeneratingPolicies: dummyHandler, NamespacedGeneratingPolicies: dummyHandler,
 		ImageVerificationPolicies: dummyHandler, ImageVerificationPoliciesMutation: dummyHandler,
@@ -196,6 +197,7 @@ func buildTestServerWithContext(t *testing.T, ctx context.Context, backgroundSer
 	pHandlers := PolicyHandlers{Mutation: dummyHandler, Validation: dummyHandler}
 	rHandlers := ResourceHandlers{
 		MutatingPolicies: dummyHandler, NamespacedMutatingPolicies: dummyHandler,
+		MutatingPoliciesValidation: dummyHandler, NamespacedMutatingPoliciesValidation: dummyHandler,
 		ValidatingPolicies: dummyHandler, NamespacedValidatingPolicies: dummyHandler,
 		GeneratingPolicies: dummyHandler, NamespacedGeneratingPolicies: dummyHandler,
 		ImageVerificationPolicies: dummyHandler, ImageVerificationPoliciesMutation: dummyHandler,
@@ -588,4 +590,33 @@ func TestServerLegacyCompatRoutes(t *testing.T) {
 	response := httptest.NewRecorder()
 	router.ServeHTTP(response, httpRequest)
 	assert.Equal(t, http.StatusNotFound, response.Code)
+}
+
+func TestNewServer_MutateExistingRoutesDoNotConflict(t *testing.T) {
+	t.Parallel()
+	router := buildTestServer(t, "")
+
+	for _, path := range []string{
+		"/mpol/pol-a",
+		"/nmpol/pol-a",
+		"/mpol-existing/pol-a",
+		"/nmpol-existing/pol-a",
+	} {
+		t.Run(path, func(t *testing.T) {
+			t.Parallel()
+			request := &admissionv1.AdmissionRequest{
+				UID:       "mpol-route-test",
+				Operation: admissionv1.Create,
+				Kind:      metav1.GroupVersionKind{Group: "", Version: "v1", Kind: "Pod"},
+				Object:    runtime.RawExtension{Raw: []byte(`{"metadata":{"name":"pod","namespace":"default"}}`)},
+			}
+			body, err := json.Marshal(admissionv1.AdmissionReview{TypeMeta: metav1.TypeMeta{APIVersion: "admission.k8s.io/v1", Kind: "AdmissionReview"}, Request: request})
+			require.NoError(t, err)
+			httpRequest := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+			httpRequest.Header.Set("Content-Type", "application/json")
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, httpRequest)
+			require.Equalf(t, http.StatusOK, response.Code, "POST %s must be routed without conflict", path)
+		})
+	}
 }

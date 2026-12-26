@@ -1150,6 +1150,54 @@ func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, ca
 	}
 	result.Webhooks = append(result.Webhooks, ngpolWebhooks...)
 
+	mpolExisting, err := c.getMutateExistingPolicies()
+	if err != nil {
+		return nil, err
+	}
+	nmpolExisting, err := c.getNamespacedMutateExistingPolicies()
+	if err != nil {
+		return nil, err
+	}
+	if len(mpolExisting) > 0 || len(nmpolExisting) > 0 {
+		// Gate registration of /mpol-existing and /nmpol-existing until all admission
+		// controller replicas are updated and available. During a rolling upgrade with
+		// maxUnavailable > 0, Deployment.Status.Replicas can equal Spec.Replicas while
+		// old pods (without these routes) are still serving the Service and would return
+		// HTTP 404, rejecting failurePolicy: Fail requests.
+		if !c.isRolloutComplete() {
+			logger.V(2).Info("deferring mutate-existing validating webhook registration until admission controller rollout completes")
+			c.enqueueResourceWebhooks(1 * time.Second)
+		} else {
+			mpolWebhooks := buildWebhookRules(cfg,
+				c.server,
+				config.MutatingPolicyValidateWebhookName,
+				"/mpol-existing",
+				c.servicePort,
+				c.defaultTimeout,
+				caBundle,
+				mpolExisting,
+				c.celExpressionCache)
+			for i := range mpolWebhooks {
+				mpolWebhooks[i].Rules = sortedRules(deDuplicatedRules(mpolWebhooks[i].Rules))
+			}
+			result.Webhooks = append(result.Webhooks, mpolWebhooks...)
+
+			nmpolWebhooks := buildWebhookRules(cfg,
+				c.server,
+				config.NamespacedMutatingPolicyValidateWebhookName,
+				"/nmpol-existing",
+				c.servicePort,
+				c.defaultTimeout,
+				caBundle,
+				nmpolExisting,
+				c.celExpressionCache)
+			for i := range nmpolWebhooks {
+				nmpolWebhooks[i].Rules = sortedRules(deDuplicatedRules(nmpolWebhooks[i].Rules))
+			}
+			result.Webhooks = append(result.Webhooks, nmpolWebhooks...)
+		}
+	}
+
 	ivpols, err := c.getImageValidatingPolicies()
 	if err != nil {
 		return nil, err
@@ -1330,6 +1378,62 @@ func (c *controller) getNamespacedMutatingPolicies() ([]engineapi.GenericPolicy,
 		}
 	}
 	return nmpols, nil
+}
+
+func (c *controller) getMutateExistingPolicies() ([]engineapi.GenericPolicy, error) {
+	if c.mpolLister == nil {
+		return nil, nil
+	}
+	policies, err := c.mpolLister.List(labels.Everything())
+	if err != nil {
+		return nil, err
+	}
+	mpols := make([]engineapi.GenericPolicy, 0)
+	for _, mpol := range policies {
+		if mpol.Spec.AdmissionEnabled() && mpol.Spec.MutateExistingEnabled() && !mpol.GetStatus().Generated && celpolicies.IsKyvernoOwned(mpol.Spec) {
+			mpols = append(mpols, engineapi.NewMutatingPolicy(mpol))
+		}
+	}
+	return mpols, nil
+}
+
+func (c *controller) getNamespacedMutateExistingPolicies() ([]engineapi.GenericPolicy, error) {
+	if c.nmpolLister == nil {
+		return nil, nil
+	}
+	policies, err := c.nmpolLister.List(labels.Everything())
+	if err != nil {
+		return nil, err
+	}
+	nmpols := make([]engineapi.GenericPolicy, 0)
+	for _, nmpol := range policies {
+		if nmpol.Spec.AdmissionEnabled() && nmpol.Spec.MutateExistingEnabled() && !nmpol.GetStatus().Generated && celpolicies.IsKyvernoOwned(nmpol.Spec) {
+			nmpols = append(nmpols, engineapi.NewNamespacedMutatingPolicy(nmpol))
+		}
+	}
+	return nmpols, nil
+}
+
+func (c *controller) isRolloutComplete() bool {
+	if c.runtime != nil && c.runtime.IsDebug() {
+		return true
+	}
+	if c.deploymentLister == nil {
+		return false
+	}
+	deployment, err := c.deploymentLister.Deployments(config.KyvernoNamespace()).Get(config.KyvernoDeploymentName())
+	if err != nil {
+		logger.Error(err, "failed to get admission controller deployment for rollout check")
+		return false
+	}
+	var desired int32 = 1
+	if deployment.Spec.Replicas != nil {
+		desired = *deployment.Spec.Replicas
+	}
+	return deployment.Status.ObservedGeneration >= deployment.Generation &&
+		deployment.Status.Replicas == desired &&
+		deployment.Status.UpdatedReplicas == desired &&
+		deployment.Status.AvailableReplicas == desired
 }
 
 func (c *controller) getLease() (*coordinationv1.Lease, error) {
