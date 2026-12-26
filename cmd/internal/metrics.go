@@ -2,8 +2,10 @@ package internal
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -35,6 +37,43 @@ func MetricsExportDisabled() bool {
 // HTTP listener (no TLS secret configured) is unaffected and still starts.
 func skipHTTPSMetricsServer(disableMetricsExport bool, metricsTLSSecretName string) bool {
 	return disableMetricsExport && metricsTLSSecretName != ""
+}
+
+// serveMetricsServer runs the Prometheus metrics listener on addr. It skips
+// the HTTPS listener when metrics export is disabled and a TLS secret is
+// configured, serves HTTPS when a TLS secret is configured, and serves plain
+// HTTP otherwise. Errors are returned to the caller.
+func serveMetricsServer(logger logr.Logger, addr string, tlsConfig *tls.Config, handler http.Handler, disableMetricsExport bool, metricsTLSSecretName string) error {
+	if skipHTTPSMetricsServer(disableMetricsExport, metricsTLSSecretName) {
+		logger.Info("Metrics export is disabled, skipping the HTTPS metrics server")
+		return nil
+	}
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	return serveMetricsListener(logger, listener, tlsConfig, handler, metricsTLSSecretName)
+}
+
+// serveMetricsListener serves handler on listener, using TLS when a metrics
+// TLS secret is configured and plain HTTP otherwise.
+func serveMetricsListener(logger logr.Logger, listener net.Listener, tlsConfig *tls.Config, handler http.Handler, metricsTLSSecretName string) error {
+	server := &http.Server{
+		Addr:              listener.Addr().String(),
+		TLSConfig:         tlsConfig,
+		Handler:           handler,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       5 * time.Minute,
+		ErrorLog:          logging.StdLogger(logging.WithName("prometheus-server"), ""),
+	}
+	if metricsTLSSecretName != "" {
+		logger.Info("Starting HTTPS metrics server", "address", listener.Addr().String())
+		return server.ServeTLS(listener, "", "")
+	}
+	logger.Info("Starting HTTP metrics server", "address", listener.Addr().String())
+	return server.Serve(listener)
 }
 
 func SetupMetrics(ctx context.Context, logger logr.Logger, metricsConfiguration config.MetricsConfiguration, kubeClient kubernetes.Interface) (metrics.MetricsConfigManager, context.CancelFunc) {
@@ -134,28 +173,10 @@ func SetupMetrics(ctx context.Context, logger logr.Logger, metricsConfiguration 
 			tlsConfig = kyvernotls.NewServerConfig(kyvernotls.CertificateProvider(tlsProvider))
 		}
 		go func() {
-			if skipHTTPSMetricsServer(disableMetricsExport, metricsTLSSecretName) {
-				logger.Info("Metrics export is disabled, skipping the HTTPS metrics server")
-				return
-			}
-			server := &http.Server{
-				Addr:              metricsAddr,
-				TLSConfig:         tlsConfig,
-				Handler:           metricsServerMux,
-				ReadTimeout:       30 * time.Second,
-				WriteTimeout:      30 * time.Second,
-				ReadHeaderTimeout: 30 * time.Second,
-				IdleTimeout:       5 * time.Minute,
-				ErrorLog:          logging.StdLogger(logging.WithName("prometheus-server"), ""),
-			}
-			if metricsTLSSecretName != "" {
-				logger.Info("Starting HTTPS metrics server", "address", metricsAddr)
-				if err := server.ListenAndServeTLS("", ""); err != nil {
+			if err := serveMetricsServer(logger, metricsAddr, tlsConfig, metricsServerMux, disableMetricsExport, metricsTLSSecretName); err != nil {
+				if metricsTLSSecretName != "" {
 					checkError(logger, err, "failed to enable TLS encrypted metrics server", "address", metricsAddr)
-				}
-			} else {
-				logger.Info("Starting HTTP metrics server", "address", metricsAddr)
-				if err := server.ListenAndServe(); err != nil {
+				} else {
 					checkError(logger, err, "failed to enable metrics server", "address", metricsAddr)
 				}
 			}
