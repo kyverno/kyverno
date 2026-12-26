@@ -3,16 +3,30 @@ package globalcontext
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	kyvernov2beta1 "github.com/kyverno/kyverno/api/kyverno/v2beta1"
+	"github.com/kyverno/kyverno/pkg/client/clientset/versioned/fake"
+	kyvernoinformers "github.com/kyverno/kyverno/pkg/client/informers/externalversions"
 	kyvernov2beta1listers "github.com/kyverno/kyverno/pkg/client/listers/kyverno/v2beta1"
+	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	kconfig "github.com/kyverno/kyverno/pkg/config"
+	"github.com/kyverno/kyverno/pkg/event"
+	"github.com/kyverno/kyverno/pkg/globalcontext/store"
 	"github.com/kyverno/kyverno/pkg/metrics"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/metric"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 // observedCall captures one ObserveProjectionLanguage/ObserveJMESPathFunctionUsage invocation.
@@ -175,4 +189,60 @@ func TestReportProjectionMetrics_NilManager(t *testing.T) {
 		err := c.reportProjectionMetrics(context.Background(), nil)
 		assert.NoError(t, err)
 	})
+}
+
+type recoveryClient struct {
+	dclient.Interface
+	dyn dynamic.Interface
+}
+
+func (c recoveryClient) GetDynamicInterface() dynamic.Interface { return c.dyn }
+
+type discardEvents struct{}
+
+func (discardEvents) Add(...event.Info) {}
+
+func TestEntryRecoversAfterManyFailures(t *testing.T) {
+	previous := maxRetryDelay
+	maxRetryDelay = 100 * time.Millisecond
+	t.Cleanup(func() { maxRetryDelay = previous })
+
+	gvr := schema.GroupVersionResource{Group: "example.io", Version: "v1", Resource: "widgets"}
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{gvr: "WidgetList"})
+	var available atomic.Bool
+	var lists atomic.Int32
+	dyn.PrependReactor("list", "widgets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		lists.Add(1)
+		if !available.Load() {
+			return true, nil, apierrors.NewNotFound(gvr.GroupResource(), "")
+		}
+		return false, nil, nil
+	})
+	client := fake.NewSimpleClientset(&kyvernov2beta1.GlobalContextEntry{
+		ObjectMeta: metav1.ObjectMeta{Name: "widgets"},
+		Spec: kyvernov2beta1.GlobalContextEntrySpec{
+			KubernetesResource: &kyvernov2beta1.KubernetesResource{Group: gvr.Group, Version: gvr.Version, Resource: gvr.Resource},
+		},
+	})
+	factory := kyvernoinformers.NewSharedInformerFactory(client, 0)
+	entries := store.New(0)
+	ctrl := NewController(factory.Kyverno().V2beta1().GlobalContextEntries(), nil, recoveryClient{dyn: dyn}, client, entries, discardEvents{}, 0, time.Second, false, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		cancel()
+		<-done
+		entries.Delete("widgets")
+	})
+	factory.Start(ctx.Done())
+	factory.WaitForCacheSync(ctx.Done())
+	go func() { defer close(done); ctrl.Run(ctx, Workers) }()
+
+	// well past the 10 retries after which the key used to be dropped
+	require.Eventually(t, func() bool { return lists.Load() > 20 }, 30*time.Second, 50*time.Millisecond)
+	available.Store(true)
+	assert.Eventually(t, func() bool {
+		_, ok := entries.Get("widgets")
+		return ok
+	}, 30*time.Second, 50*time.Millisecond)
 }
