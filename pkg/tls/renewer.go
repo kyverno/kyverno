@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -33,6 +34,8 @@ const (
 	// previousCAKey holds, in the CA secret, the key a migration replaced
 	previousCAKey = "previousCA.key"
 )
+
+var errCertChain = errors.New("expected 1 certificate in TLS secret")
 
 type CertValidator interface {
 	// ValidateCert checks the certificates validity
@@ -209,7 +212,7 @@ func (c *certRenewer) migrateCAKey(ctx context.Context, secret *corev1.Secret, k
 		return nil
 	}
 	tlsSecret, _, cert, err := c.decodeTLSSecret(ctx)
-	if err != nil && !apierrors.IsNotFound(err) {
+	if err != nil && !apierrors.IsNotFound(err) && !errors.Is(err, errCertChain) {
 		return fmt.Errorf("failed to read TLS (%w)", err)
 	}
 	// a serving certificate we can't re-sign would be stranded under the old CA key
@@ -252,7 +255,9 @@ func (c *certRenewer) RenewTLS(ctx context.Context) error {
 	}
 	secret, _, cert, err := c.decodeTLSSecret(ctx)
 	if err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("failed to read TLS (%w)", err)
+		if !errors.Is(err, errCertChain) || !isSecretManagedByKyverno(secret) {
+			return fmt.Errorf("failed to read TLS (%w)", err)
+		}
 	}
 	now := time.Now()
 	// set while a key migration keeps the previous key around
@@ -365,8 +370,11 @@ func (c *certRenewer) ValidateCert(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	_, _, cert, err := c.decodeTLSSecret(ctx)
+	secret, _, cert, err := c.decodeTLSSecret(ctx)
 	if err != nil {
+		if errors.Is(err, errCertChain) && isSecretManagedByKyverno(secret) {
+			return false, nil
+		}
 		return false, err
 	}
 	return validateCert(time.Now(), cert, caCerts...), nil
@@ -418,7 +426,7 @@ func (c *certRenewer) decodeTLSSecret(ctx context.Context) (*corev1.Secret, cryp
 	} else if len(certs) == 1 {
 		return secret, key, certs[0], nil
 	} else {
-		return secret, nil, nil, fmt.Errorf("expected 1 certificate in TLS secret, found %d", len(certs))
+		return secret, nil, nil, fmt.Errorf("%w, found %d", errCertChain, len(certs))
 	}
 }
 

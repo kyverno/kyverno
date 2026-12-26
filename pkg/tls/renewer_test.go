@@ -593,13 +593,105 @@ func TestRenewTLSDoesNotOverwriteChainedSecret(t *testing.T) {
 
 	r := renewer(RSA, 15*day, CertRenewalInterval)
 	gotSecret, _, gotCert, err := r.decodeTLSSecret(ctx)
-	require.Error(t, err)
+	require.ErrorIs(t, err, errCertChain)
 	assert.Contains(t, err.Error(), "found 2")
 	assert.NotNil(t, gotSecret)
 	assert.Nil(t, gotCert)
 
-	require.Error(t, r.RenewTLS(ctx))
+	valid, err := r.ValidateCert(ctx)
+	assert.False(t, valid)
+	require.ErrorIs(t, err, errCertChain)
+
+	require.ErrorIs(t, r.RenewTLS(ctx), errCertChain)
 	after, err := secrets.Get(ctx, "tls", metav1.GetOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, chainPEM, after.Data[corev1.TLSCertKey])
+}
+
+func makeChainedTLSSecret(t *testing.T, clientset *fake.Clientset, r *certRenewer, managed bool) []byte {
+	t.Helper()
+	ctx := context.Background()
+	secrets := clientset.CoreV1().Secrets("kyverno")
+	_, _, caCerts, err := r.decodeCASecret(ctx)
+	require.NoError(t, err)
+	secret, err := secrets.Get(ctx, "tls", metav1.GetOptions{})
+	require.NoError(t, err)
+	if !managed {
+		secret.Labels = nil
+	}
+	chainPEM := append(append([]byte{}, secret.Data[corev1.TLSCertKey]...), certificateToPem(caCerts[0])...)
+	secret.Data[corev1.TLSCertKey] = chainPEM
+	_, err = secrets.Update(ctx, secret, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	return chainPEM
+}
+
+func TestManagedChainedTLSSecret(t *testing.T) {
+	t.Parallel()
+
+	t.Run("RenewTLS regenerates managed chained secret", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		clientset, renewer := existingInstall(t, RSA, 365*day, 365*day)
+		r := renewer(RSA, 15*day, CertRenewalInterval)
+		makeChainedTLSSecret(t, clientset, r, true)
+
+		valid, err := r.ValidateCert(ctx)
+		require.NoError(t, err)
+		assert.False(t, valid)
+
+		require.NoError(t, r.RenewTLS(ctx))
+		state := readState(t, r)
+		require.NotNil(t, state.leaf)
+		assert.True(t, validateCert(time.Now(), state.leaf, state.bundle...))
+	})
+
+	t.Run("RenewCA rotates CA and regenerates managed chained secret", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		clientset, renewer := existingInstall(t, RSA, 20*time.Hour, 365*day)
+		r := renewer(RSA, 15*day, CertRenewalInterval)
+		makeChainedTLSSecret(t, clientset, r, true)
+
+		require.NoError(t, r.RenewCA(ctx))
+		state := readState(t, r)
+		require.NotNil(t, state.leaf)
+		assert.True(t, validateCert(time.Now(), state.leaf, state.bundle...))
+	})
+
+	t.Run("migrateCAKey skips when managed TLS secret contains a chain", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		clientset, renewer := existingInstall(t, RSA, 365*day, 365*day)
+		changed := renewer(ECDSA, 15*day, CertRenewalInterval)
+		chainPEM := makeChainedTLSSecret(t, clientset, changed, true)
+
+		require.NoError(t, changed.RenewCA(ctx))
+		_, caKey, caCerts, err := changed.decodeCASecret(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, RSA, getKeyAlgorithm(caKey))
+		assert.Len(t, caCerts, 1)
+
+		after, err := clientset.CoreV1().Secrets("kyverno").Get(ctx, "tls", metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, chainPEM, after.Data[corev1.TLSCertKey])
+	})
+
+	t.Run("migrateCAKey skips when unmanaged TLS secret contains a chain", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		clientset, renewer := existingInstall(t, RSA, 365*day, 365*day)
+		changed := renewer(ECDSA, 15*day, CertRenewalInterval)
+		chainPEM := makeChainedTLSSecret(t, clientset, changed, false)
+
+		require.NoError(t, changed.RenewCA(ctx))
+		_, caKey, caCerts, err := changed.decodeCASecret(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, RSA, getKeyAlgorithm(caKey))
+		assert.Len(t, caCerts, 1)
+
+		after, err := clientset.CoreV1().Secrets("kyverno").Get(ctx, "tls", metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, chainPEM, after.Data[corev1.TLSCertKey])
+	})
 }
