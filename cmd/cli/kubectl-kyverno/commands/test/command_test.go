@@ -3196,4 +3196,80 @@ results:
 		assert.Contains(t, out, "Not found")
 		assert.Contains(t, out, "1 tests passed and 1 tests failed")
 	})
+
+	t.Run("namespace-qualified resource matches basename selector", func(t *testing.T) {
+		nsDir := t.TempDir()
+		nsTestYAML := `apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: catalog-team-ns
+policies:
+- policy.yaml
+resources:
+- maps.yaml
+results:
+- isValidatingPolicy: true
+  policy: require-catalog-team
+  kind: ConfigMap
+  resources:
+  - default/demo-blue
+  - default/draft-gray
+  result: pass
+`
+		require.NoError(t, os.WriteFile(filepath.Join(nsDir, "policy.yaml"), []byte(policyYAML), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(nsDir, "maps.yaml"), []byte(resourcesYAML), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(nsDir, "kyverno-test.yaml"), []byte(nsTestYAML), 0o600))
+
+		cmd := Command()
+		outBuf := bytes.NewBufferString("")
+		cmd.SetOut(outBuf)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{nsDir, "--remove-color", "--test-case-selector", "resource=demo-*"})
+
+		err := cmd.Execute()
+		require.NoError(t, err, "output:\n%s", outBuf.String())
+		out := outBuf.String()
+		assert.Contains(t, out, "demo-blue")
+		assert.NotContains(t, out, "draft-gray")
+		assert.Contains(t, out, "1 tests passed and 0 tests failed")
+	})
+
+	t.Run("missing legacy resource and different-kind missing resourceSpec both fail", func(t *testing.T) {
+		mixedMissingDir := t.TempDir()
+		mixedMissingTestYAML := `apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: catalog-team-mixed-missing
+policies:
+- policy.yaml
+resources:
+- maps.yaml
+results:
+- isValidatingPolicy: true
+  policy: require-catalog-team
+  kind: ConfigMap
+  resources:
+  - foo
+  resourceSpecs:
+  - version: v1
+    kind: Secret
+    namespace: default
+    name: foo
+  result: pass
+`
+		require.NoError(t, os.WriteFile(filepath.Join(mixedMissingDir, "policy.yaml"), []byte(policyYAML), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(mixedMissingDir, "maps.yaml"), []byte(resourcesYAML), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(mixedMissingDir, "kyverno-test.yaml"), []byte(mixedMissingTestYAML), 0o600))
+
+		cmd := Command()
+		outBuf := bytes.NewBufferString("")
+		cmd.SetOut(outBuf)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{mixedMissingDir, "--remove-color"})
+
+		err := cmd.Execute()
+		require.Error(t, err)
+		out := outBuf.String()
+		assert.Contains(t, out, "0 tests passed and 2 tests failed")
+	})
 }

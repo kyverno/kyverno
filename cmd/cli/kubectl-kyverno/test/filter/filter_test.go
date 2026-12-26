@@ -214,6 +214,20 @@ func Test_resource_Apply(t *testing.T) {
 			},
 		},
 		want: false,
+	}, {
+		name:  "namespace-qualified legacy resource matches basename pattern",
+		value: "demo-*",
+		result: v1alpha1.TestResult{
+			TestResultData: v1alpha1.TestResultData{Resources: []string{"default/demo-blue"}},
+		},
+		want: true,
+	}, {
+		name:  "namespace-qualified legacy resource respects namespace pattern",
+		value: "other/demo-*",
+		result: v1alpha1.TestResult{
+			TestResultData: v1alpha1.TestResultData{Resources: []string{"default/demo-blue"}},
+		},
+		want: false,
 	}}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

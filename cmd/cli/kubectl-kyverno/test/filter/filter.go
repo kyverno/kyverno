@@ -49,7 +49,7 @@ func (f resource) Apply(result v1alpha1.TestResult) bool {
 		return true
 	}
 	for _, res := range result.Resources {
-		if wildcard.Match(f.value, res) {
+		if MatchesResourceName(f.value, res) {
 			return true
 		}
 	}
@@ -57,6 +57,19 @@ func (f resource) Apply(result v1alpha1.TestResult) bool {
 		if MatchesResourceSpec(f.value, spec) {
 			return true
 		}
+	}
+	return false
+}
+
+// MatchesResourceName reports whether pattern matches a legacy resource entry,
+// matching either the full entry (e.g. "default/demo-blue") or, when pattern
+// has no namespace prefix, the resource basename.
+func MatchesResourceName(pattern, res string) bool {
+	if wildcard.Match(pattern, res) {
+		return true
+	}
+	if _, name, ok := strings.Cut(res, "/"); ok && !strings.Contains(pattern, "/") {
+		return wildcard.Match(pattern, name)
 	}
 	return false
 }
@@ -76,7 +89,7 @@ func MatchesResourceSpec(pattern string, spec v1alpha1.TestResourceSpec) bool {
 // MatchesAny reports whether value matches any wildcard pattern in patterns.
 func MatchesAny(patterns []string, value string) bool {
 	for _, p := range patterns {
-		if wildcard.Match(p, value) {
+		if MatchesResourceName(p, value) {
 			return true
 		}
 	}

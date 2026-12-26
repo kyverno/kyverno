@@ -170,13 +170,19 @@ func printCheckResult(
 	return nil
 }
 
-// hasUniqueMissingResource reports whether a legacy selector identifies exactly
-// one explicitly selected missing resource. A bare name has no namespace scope.
-func hasUniqueMissingResource(selector string, missingKeys map[string]struct{}) bool {
+// hasUniqueMissingResource reports whether a legacy selector is proven to
+// identify the same missing resource as an entry in missingKeys.
+func hasUniqueMissingResource(selector, testKind string, missingKeys map[string]struct{}) bool {
+	if testKind == "" {
+		return false
+	}
 	matched := false
 	for key := range missingKeys {
 		parts := strings.SplitN(key, ",", 4)
 		if len(parts) != 4 || parts[0] == "" || parts[1] == "" {
+			continue
+		}
+		if parts[1] != testKind {
 			continue
 		}
 		if selector != parts[3] && selector != parts[2]+"/"+parts[3] {
@@ -310,7 +316,7 @@ func printTestResult(
 		}
 
 		for _, resource := range resources {
-			if _, missing := missingLegacy[resource]; missing && hasUniqueMissingResource(resource, missingKeys) {
+			if _, missing := missingLegacy[resource]; missing && hasUniqueMissingResource(resource, test.Kind, missingKeys) {
 				continue
 			}
 			var rows []table.Row
