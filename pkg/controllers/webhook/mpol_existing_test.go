@@ -13,6 +13,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	admissionregistrationv1listers "k8s.io/client-go/listers/admissionregistration/v1"
 	appsv1listers "k8s.io/client-go/listers/apps/v1"
 	coordinationv1listers "k8s.io/client-go/listers/coordination/v1"
 	"k8s.io/client-go/tools/cache"
@@ -197,5 +198,46 @@ func TestBuildForJSONPoliciesValidation_MutateExistingRolloutGate(t *testing.T) 
 		require.NotNil(t, vwc.Webhooks[1].ClientConfig.Service)
 		require.NotNil(t, vwc.Webhooks[1].ClientConfig.Service.Path)
 		assert.Equal(t, "/nmpol-existing/eligible-nmpol", *vwc.Webhooks[1].ClientConfig.Service.Path)
+	})
+
+	t.Run("preserves already-registered mutate-existing webhooks during temporary availability drop", func(t *testing.T) {
+		deploy := testDeployment(2, 2, 3, 3, 3, 2)
+		c, q := newMutateExistingTestController(
+			t,
+			deploy,
+			[]*policiesv1beta1.MutatingPolicy{eligibleMPOL},
+			[]*policiesv1beta1.NamespacedMutatingPolicy{eligibleNMPOL},
+		)
+		existingVWC := &admissionregistrationv1.ValidatingWebhookConfiguration{
+			ObjectMeta: metav1.ObjectMeta{Name: config.ValidatingWebhookConfigurationName},
+			Webhooks: []admissionregistrationv1.ValidatingWebhook{
+				{
+					Name: config.MutatingPolicyValidateWebhookName + "-fail",
+					ClientConfig: admissionregistrationv1.WebhookClientConfig{
+						Service: &admissionregistrationv1.ServiceReference{Path: ptr.To("/mpol-existing/eligible-mpol")},
+					},
+				},
+				{
+					Name: config.NamespacedMutatingPolicyValidateWebhookName + "-fail",
+					ClientConfig: admissionregistrationv1.WebhookClientConfig{
+						Service: &admissionregistrationv1.ServiceReference{Path: ptr.To("/nmpol-existing/eligible-nmpol")},
+					},
+				},
+				{
+					Name: config.ValidatingPolicyWebhookName + "-fail",
+				},
+			},
+		}
+		vwcIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+		require.NoError(t, vwcIndexer.Add(existingVWC))
+		c.vwcLister = admissionregistrationv1listers.NewValidatingWebhookConfigurationLister(vwcIndexer)
+
+		vwc := &admissionregistrationv1.ValidatingWebhookConfiguration{}
+		_, err := c.buildForJSONPoliciesValidation(config.NewDefaultConfiguration(false), nil, vwc)
+		require.NoError(t, err)
+		require.Len(t, vwc.Webhooks, 2, "must preserve already-registered mutate-existing webhooks during temporary availability drop")
+		assert.Equal(t, config.MutatingPolicyValidateWebhookName+"-fail", vwc.Webhooks[0].Name)
+		assert.Equal(t, config.NamespacedMutatingPolicyValidateWebhookName+"-fail", vwc.Webhooks[1].Name)
+		assert.NotEmpty(t, q.added, "must still requeue until full availability returns")
 	})
 }

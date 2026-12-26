@@ -1159,13 +1159,18 @@ func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, ca
 		return nil, err
 	}
 	if len(mpolExisting) > 0 || len(nmpolExisting) > 0 {
-		// Gate registration of /mpol-existing and /nmpol-existing until all admission
+		// Gate initial registration of /mpol-existing and /nmpol-existing until all admission
 		// controller replicas are updated and available. During a rolling upgrade with
 		// maxUnavailable > 0, Deployment.Status.Replicas can equal Spec.Replicas while
 		// old pods (without these routes) are still serving the Service and would return
 		// HTTP 404, rejecting failurePolicy: Fail requests.
+		//
+		// If the webhooks are already registered, preserve them while convergence is
+		// incomplete so a temporary replica availability drop never disables working
+		// mutate-existing webhooks cluster-wide.
 		if !c.isRolloutComplete() {
-			logger.V(2).Info("deferring mutate-existing validating webhook registration until admission controller rollout completes")
+			logger.V(2).Info("deferring mutate-existing validating webhook updates until admission controller rollout completes")
+			result.Webhooks = append(result.Webhooks, c.preservedMutateExistingWebhooks(len(mpolExisting) > 0, len(nmpolExisting) > 0)...)
 			c.enqueueResourceWebhooks(1 * time.Second)
 		} else {
 			mpolWebhooks := buildWebhookRules(cfg,
@@ -1412,6 +1417,25 @@ func (c *controller) getNamespacedMutateExistingPolicies() ([]engineapi.GenericP
 		}
 	}
 	return nmpols, nil
+}
+
+func (c *controller) preservedMutateExistingWebhooks(preserveClustered, preserveNamespaced bool) []admissionregistrationv1.ValidatingWebhook {
+	if c.vwcLister == nil {
+		return nil
+	}
+	existing, err := c.vwcLister.Get(config.ValidatingWebhookConfigurationName)
+	if err != nil || existing == nil {
+		return nil
+	}
+	var preserved []admissionregistrationv1.ValidatingWebhook
+	for _, w := range existing.Webhooks {
+		if preserveClustered && strings.HasPrefix(w.Name, config.MutatingPolicyValidateWebhookName) {
+			preserved = append(preserved, *w.DeepCopy())
+		} else if preserveNamespaced && strings.HasPrefix(w.Name, config.NamespacedMutatingPolicyValidateWebhookName) {
+			preserved = append(preserved, *w.DeepCopy())
+		}
+	}
+	return preserved
 }
 
 func (c *controller) isRolloutComplete() bool {

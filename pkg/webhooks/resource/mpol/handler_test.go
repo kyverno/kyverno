@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/julienschmidt/httprouter"
 	policieskyvernoio "github.com/kyverno/api/api/policies.kyverno.io"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	kyvernov2 "github.com/kyverno/kyverno/api/kyverno/v2"
@@ -405,6 +406,70 @@ func TestValidate_RouteAndScopeFiltering(t *testing.T) {
 		require.NotNil(t, ar)
 		assert.Equal(t, "pod-abcde", ar.Name)
 		assert.Contains(t, string(ar.Object.Raw), "pod-uid-1")
+	})
+
+	t.Run("ValidateNamespaced routes and guards", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			requestNS   string
+			routeParam  string
+			wantAllowed bool
+			wantPolicy  []string
+		}{
+			{
+				name:        "matching namespace selects namespaced policy key",
+				requestNS:   "ns-a",
+				routeParam:  "/shared",
+				wantAllowed: true,
+				wantPolicy:  []string{"ns-a/shared"},
+			},
+			{
+				name:        "different namespace with identical policy name selects its own key",
+				requestNS:   "ns-b",
+				routeParam:  "/shared",
+				wantAllowed: true,
+				wantPolicy:  []string{"ns-b/shared"},
+			},
+			{
+				name:        "empty request namespace skips UR creation",
+				requestNS:   "",
+				routeParam:  "/shared",
+				wantAllowed: true,
+				wantPolicy:  nil,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				urMock := &mockURGenerator{}
+				engineMock := &mockEngine{
+					matchedPolicies: []string{"shared", "ns-a/shared", "ns-b/shared", "ns-a/other"},
+				}
+				h := New(nil, engineMock, nil, &mockReportsConfig{}, urMock, "", nil)
+				ctx := context.WithValue(context.Background(), httprouter.ParamsKey, httprouter.Params{
+					{Key: "policies", Value: tc.routeParam},
+				})
+				request := handlers.AdmissionRequest{
+					AdmissionRequest: admissionv1.AdmissionRequest{
+						UID:       types.UID("req-ns-1"),
+						Operation: admissionv1.Create,
+						Namespace: tc.requestNS,
+						Name:      "pod-abcde",
+						Resource:  metav1.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"},
+						Kind:      metav1.GroupVersionKind{Group: "", Version: "v1", Kind: "Pod"},
+						Object:    runtime.RawExtension{Raw: []byte(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod-abcde","generateName":"pod-","uid":"pod-uid-1","namespace":"` + tc.requestNS + `"}}`)},
+					},
+				}
+				resp := h.ValidateNamespaced(ctx, logr.Discard(), request, "", time.Now())
+				assert.Equal(t, tc.wantAllowed, resp.Allowed)
+				if len(tc.wantPolicy) == 0 {
+					time.Sleep(100 * time.Millisecond)
+					assert.Equal(t, int32(0), urMock.called.Load(), "empty namespace must not create UpdateRequests")
+					return
+				}
+				require.Eventually(t, func() bool { return urMock.called.Load() == int32(len(tc.wantPolicy)) }, time.Second, 10*time.Millisecond)
+				assert.Equal(t, tc.wantPolicy, urMock.appliedPolicies())
+			})
+		}
 	})
 }
 
