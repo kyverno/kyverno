@@ -126,3 +126,14 @@ func TestAdmissionResponse_OnlyEnforcedErrorsInMessage(t *testing.T) {
 	assert.Contains(t, resp.Result.Message, "Policy enforced error")
 	assert.NotContains(t, resp.Result.Message, "Policy ignored error")
 }
+
+func TestAdmissionResponse_WarnOnFailedValidation(t *testing.T) {
+	t.Parallel()
+	warn := []admissionregistrationv1.ValidationAction{admissionregistrationv1.Warn}
+	failed := *engineapi.RuleFail("validation", engineapi.Validation, "team label is required", nil)
+	response := celengine.EngineResponse{Policies: []celengine.ValidatingPolicyResponse{testPolicy("p", nil, warn, failed)}}
+	request := celengine.EngineRequest{Request: admissionv1.AdmissionRequest{UID: "test-uid"}}
+	resp := (&handler{}).admissionResponse(context.Background(), request, response)
+	assert.True(t, resp.Allowed)
+	assert.Equal(t, []string{"Policy p failed: team label is required"}, resp.Warnings)
+}
