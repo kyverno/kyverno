@@ -1063,7 +1063,11 @@ func applyImageValidatingPolicies(
 			PolicyResponse: engineapi.PolicyResponse{},
 		}
 		for p, rslt := range result {
-			if rslt.Error != nil {
+			if rslt == nil || rslt.Skipped {
+				resp.PolicyResponse.Rules = []engineapi.RuleResponse{
+					*engineapi.RuleSkip(p, engineapi.ImageVerify, "skip", nil).WithSkipReason(engineapi.SkipReasonMatchConditions),
+				}
+			} else if rslt.Error != nil {
 				resp.PolicyResponse.Rules = []engineapi.RuleResponse{
 					*engineapi.RuleError("evaluation", engineapi.ImageVerify, "failed to evaluate policy for JSON", rslt.Error, nil),
 				}

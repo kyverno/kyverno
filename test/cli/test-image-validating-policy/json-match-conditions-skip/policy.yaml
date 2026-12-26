@@ -1,0 +1,25 @@
+apiVersion: policies.kyverno.io/v1beta1
+kind: ImageValidatingPolicy
+metadata:
+  name: ivpol-json-matchcond
+spec:
+  evaluation:
+    mode: JSON
+  matchConditions:
+    - name: only-prod
+      expression: "object.env == 'prod'"
+  matchImageReferences:
+    - glob: "ghcr.io/*"
+  validationConfigurations:
+    verifyDigest: false
+    required: false
+  attestors:
+    - name: unused
+      cosign:
+        key:
+          data: unused
+  images:
+    - name: containers
+      expression: "[object.image]"
+  validations:
+    - expression: "images.containers.size() >= 0"
