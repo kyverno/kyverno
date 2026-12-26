@@ -12,3 +12,5 @@ spec:
     fastDelete: true
   timeouts:
     apply: 10s
+    cleanup: 2m
+    delete: 1m
