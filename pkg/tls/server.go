@@ -12,9 +12,12 @@ type CertificateProvider func() ([]byte, []byte, error)
 //
 // TLS 1.3 is required. TLS 1.2 only offers classical key exchange, so
 // recorded traffic could be decrypted later by a quantum computer. With
-// TLS 1.3, Go negotiates the hybrid X25519MLKEM768 key exchange by default.
-// CurvePreferences is deliberately not pinned to X25519MLKEM768, as that
-// would also reject TLS 1.3 clients that do not offer ML-KEM.
+// TLS 1.3, Go prefers the hybrid X25519MLKEM768 key exchange when the peer
+// supports it, but a client that only offers X25519 can still negotiate
+// classical X25519, so the TLS 1.3 minimum is not by itself a guarantee of
+// post-quantum key exchange. CurvePreferences is deliberately not pinned to
+// X25519MLKEM768, as that would also reject TLS 1.3 clients that do not
+// offer ML-KEM.
 //
 // A nil provider returns a config without a certificate, for callers that
 // only serve plain HTTP unless a TLS secret is configured.
