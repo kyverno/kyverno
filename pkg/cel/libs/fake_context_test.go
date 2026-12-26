@@ -14,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	clientrestmapper "k8s.io/client-go/restmapper"
 
+	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/data"
 	restmapperutils "github.com/kyverno/kyverno/pkg/utils/restmapper"
 )
 
@@ -579,6 +580,25 @@ func TestFakeGenerateResources_ListItemInheritsAPIVersion(t *testing.T) {
 	assert.Equal(t, "v1", cp.GetGeneratedResources()[0].GetAPIVersion())
 	assert.Equal(t, "ConfigMap", cp.GetGeneratedResources()[0].GetKind())
 	assert.Equal(t, "tenant-ns", cp.GetGeneratedResources()[0].GetNamespace())
+}
+
+func TestFakeGenerateResources_AllowsFeatureGatedBuiltin(t *testing.T) {
+	groups, err := data.APIGroupResources()
+	require.NoError(t, err)
+
+	cp := NewFakeContextProvider()
+	cp.SetRESTMapper(restmapperutils.NewDiscoveryRESTMapper(groups))
+	cp.SetGenerateContext("test-gpol", "", "trigger", "default", "v1", "", "ConfigMap", "trigger-uid", false, false)
+
+	err = cp.GenerateResources("", []map[string]any{{
+		"apiVersion": "admissionregistration.k8s.io/v1alpha1",
+		"kind":       "MutatingAdmissionPolicy",
+		"metadata":   map[string]any{"name": "generated-map"},
+	}})
+	require.NoError(t, err)
+	require.Len(t, cp.GetGeneratedResources(), 1)
+	assert.Equal(t, "MutatingAdmissionPolicy", cp.GetGeneratedResources()[0].GetKind())
+	assert.Empty(t, cp.GetGeneratedResources()[0].GetNamespace())
 }
 
 func TestFakeGenerateResources_RejectsUndiscoveredListKindAlias(t *testing.T) {

@@ -31,7 +31,7 @@ var _apiGroupResources = sync.OnceValues(func() ([]*restmapper.APIGroupResources
 	if err != nil {
 		return nil, err
 	}
-	return MergeAPIGroupResources(decoded, bundled), nil
+	return MergeAPIGroupResources(decoded, bundled, featureGatedBuiltinAPIGroupResources), nil
 })
 
 func Crds() (fs.FS, error) {

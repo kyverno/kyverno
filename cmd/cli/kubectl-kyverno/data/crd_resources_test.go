@@ -55,6 +55,27 @@ func TestAPIGroupResourcesIncludesBundledCRDs(t *testing.T) {
 	}
 }
 
+func TestAPIGroupResourcesIncludesFeatureGatedBuiltins(t *testing.T) {
+	groups, err := APIGroupResources()
+	require.NoError(t, err)
+	mapper := restmapper.NewDiscoveryRESTMapper(groups)
+
+	for _, version := range []string{"v1", "v1alpha1", "v1beta1"} {
+		for _, tt := range []struct {
+			kind     string
+			resource string
+		}{
+			{kind: "MutatingAdmissionPolicy", resource: "mutatingadmissionpolicies"},
+			{kind: "MutatingAdmissionPolicyBinding", resource: "mutatingadmissionpolicybindings"},
+		} {
+			mapping, err := mapper.RESTMapping(schema.GroupKind{Group: "admissionregistration.k8s.io", Kind: tt.kind}, version)
+			require.NoError(t, err, "%s/%s", version, tt.kind)
+			assert.Equal(t, meta.RESTScopeNameRoot, mapping.Scope.Name())
+			assert.Equal(t, tt.resource, mapping.Resource.Resource)
+		}
+	}
+}
+
 func TestAPIGroupResourcesFromBundledCRD_ServedAndPreferredVersions(t *testing.T) {
 	crd := &bundledCRDDiscovery{Spec: bundledCRDSpec{
 		Group: "example.com",
