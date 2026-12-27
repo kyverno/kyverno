@@ -756,7 +756,7 @@ func matchesResourceKeyFilters(resourceFilters []string, resourceGVKAndName stri
 	if len(nameParts) >= 2 {
 		ns = nameParts[len(nameParts)-2]
 	}
-	return filter.MatchesAny(resourceFilters, resourceGVKAndName) ||
-		filter.MatchesAny(resourceFilters, name) ||
-		(ns != "" && filter.MatchesAny(resourceFilters, ns+"/"+name))
+	return filter.MatchesAnyWildcard(resourceFilters, resourceGVKAndName) ||
+		filter.MatchesAnyWildcard(resourceFilters, name) ||
+		(ns != "" && filter.MatchesAnyWildcard(resourceFilters, ns+"/"+name))
 }

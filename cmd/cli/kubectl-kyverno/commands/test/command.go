@@ -186,7 +186,7 @@ func testCommandExecute(
 
 			// filter results
 			filteredResults := filterTestResults(test.Test.Results, filter, resourceFilters)
-			if len(filteredResults) == 0 {
+			if len(filteredResults) == 0 && len(test.Test.Checks) == 0 {
 				continue
 			}
 			resourcePath := filepath.Dir(test.Path)
@@ -196,8 +196,10 @@ func testCommandExecute(
 			}
 			fmt.Fprintln(out, "  Checking results ...")
 			var resultsTable table.Table
-			if err := printTestResult(filteredResults, responses, rc, &resultsTable, test.Fs, resourcePath, removeColor, resourceFilters...); err != nil {
-				return fmt.Errorf("failed to print test result (%w)", err)
+			if len(filteredResults) > 0 {
+				if err := printTestResult(filteredResults, responses, rc, &resultsTable, test.Fs, resourcePath, removeColor, resourceFilters...); err != nil {
+					return fmt.Errorf("failed to print test result (%w)", err)
+				}
 			}
 			if err := printCheckResult(test.Test.Checks, *responses, rc, &resultsTable); err != nil {
 				return fmt.Errorf("failed to print test result (%w)", err)

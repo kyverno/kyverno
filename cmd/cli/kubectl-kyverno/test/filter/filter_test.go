@@ -287,6 +287,29 @@ func Test_composite_Apply(t *testing.T) {
 			TestResultData: v1alpha1.TestResultData{Resources: append([]string{}, "not-resource")},
 		},
 		want: false,
+	}, {
+		name:    "repeated resource filters use OR semantics",
+		filters: []Filter{policy{"test"}, resource{"demo-*"}, resource{"draft-*"}},
+		result: v1alpha1.TestResult{
+			TestResultBase: v1alpha1.TestResultBase{Policy: "test"},
+			TestResultData: v1alpha1.TestResultData{Resources: []string{"draft-gray"}},
+		},
+		want: true,
+	}, {
+		name:    "repeated resource filters reject non-matching resource",
+		filters: []Filter{policy{"test"}, resource{"demo-*"}, resource{"draft-*"}},
+		result: v1alpha1.TestResult{
+			TestResultBase: v1alpha1.TestResultBase{Policy: "test"},
+			TestResultData: v1alpha1.TestResultData{Resources: []string{"other-red"}},
+		},
+		want: false,
+	}, {
+		name:    "wildcard plus specific resource filter enforces specific filter",
+		filters: []Filter{resource{"*"}, resource{"demo-*"}},
+		result: v1alpha1.TestResult{
+			TestResultData: v1alpha1.TestResultData{Resources: []string{"other-red"}},
+		},
+		want: false,
 	},
 	}
 	for _, tt := range tests {
@@ -424,5 +447,11 @@ func TestMatchesAnyAndMatchesAnySpec(t *testing.T) {
 	}
 	if MatchesAnySpec(patterns, v1alpha1.TestResourceSpec{Name: "other-red", Namespace: "default"}) {
 		t.Error("expected MatchesAnySpec not to match other-red")
+	}
+	if MatchesAnyWildcard([]string{"v1*"}, "apps/v1,Deployment,default,demo-blue") {
+		t.Error("expected MatchesAnyWildcard not to match grouped API version via stripped basename")
+	}
+	if !MatchesAnyWildcard([]string{"apps/v1,*"}, "apps/v1,Deployment,default,demo-blue") {
+		t.Error("expected MatchesAnyWildcard to match full serialized key pattern")
 	}
 }

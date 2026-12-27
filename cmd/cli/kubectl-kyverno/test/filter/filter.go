@@ -96,6 +96,17 @@ func MatchesAny(patterns []string, value string) bool {
 	return false
 }
 
+// MatchesAnyWildcard reports whether value matches any wildcard pattern in
+// patterns directly, without namespace/basename splitting.
+func MatchesAnyWildcard(patterns []string, value string) bool {
+	for _, p := range patterns {
+		if wildcard.Match(p, value) {
+			return true
+		}
+	}
+	return false
+}
+
 // MatchesAnySpec reports whether spec matches any wildcard pattern in patterns.
 func MatchesAnySpec(patterns []string, spec v1alpha1.TestResourceSpec) bool {
 	for _, p := range patterns {
@@ -111,12 +122,33 @@ type composite struct {
 }
 
 func (f composite) Apply(result v1alpha1.TestResult) bool {
-	for _, f := range f.filters {
-		if !f.Apply(result) {
+	var allResourceFilters []Filter
+	var specificResourceFilters []Filter
+	for _, sub := range f.filters {
+		if rf, ok := sub.(resource); ok {
+			allResourceFilters = append(allResourceFilters, rf)
+			if rf.value != "*" {
+				specificResourceFilters = append(specificResourceFilters, rf)
+			}
+			continue
+		}
+		if !sub.Apply(result) {
 			return false
 		}
 	}
-	return true
+	resourceFilters := specificResourceFilters
+	if len(resourceFilters) == 0 {
+		resourceFilters = allResourceFilters
+	}
+	if len(resourceFilters) == 0 {
+		return true
+	}
+	for _, rf := range resourceFilters {
+		if rf.Apply(result) {
+			return true
+		}
+	}
+	return false
 }
 
 func ParseFilter(in string) (Filter, []error) {
