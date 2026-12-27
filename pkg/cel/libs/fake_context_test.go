@@ -642,6 +642,48 @@ func TestFakeGenerateResources_PreservesExplicitKindWithItemsField(t *testing.T)
 	assert.Len(t, items, 1)
 }
 
+func TestFakeGenerateResources_RejectsUndiscoveredKindWithItemsField(t *testing.T) {
+	cp := NewFakeContextProvider()
+	cp.SetRESTMapper(fakeScopeTestRESTMapper())
+	cp.SetGenerateContext("test-ngpol", "tenant-ns", "trigger", "default", "v1", "", "ConfigMap", "trigger-uid", false, false)
+
+	err := cp.GenerateResources("tenant-ns", []map[string]any{{
+		"apiVersion": "example.com/v1",
+		"kind":       "Widget",
+		"metadata":   map[string]any{"name": "widget"},
+		"items":      []any{},
+	}})
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "unable to determine scope")
+	assert.Empty(t, cp.GetGeneratedResources())
+}
+
+func TestFakeGenerateResources_PreservesExplicitListKindWithItemsField(t *testing.T) {
+	mapper := restmapperutils.NewDiscoveryRESTMapper([]*clientrestmapper.APIGroupResources{{
+		Group: metav1.APIGroup{
+			Name:             "example.com",
+			Versions:         []metav1.GroupVersionForDiscovery{{GroupVersion: "example.com/v1", Version: "v1"}},
+			PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "example.com/v1", Version: "v1"},
+		},
+		VersionedResources: map[string][]metav1.APIResource{
+			"v1": {{Name: "widgetlists", SingularName: "widgetlist", Kind: "WidgetList", Namespaced: true}},
+		},
+	}})
+
+	cp := NewFakeContextProvider()
+	cp.SetRESTMapper(mapper)
+	cp.SetGenerateContext("test-ngpol", "tenant-ns", "trigger", "default", "v1", "", "ConfigMap", "trigger-uid", false, false)
+
+	require.NoError(t, cp.GenerateResources("tenant-ns", []map[string]any{{
+		"apiVersion": "example.com/v1",
+		"kind":       "WidgetList",
+		"metadata":   map[string]any{"name": "widgets"},
+		"items":      []any{},
+	}}))
+	require.Len(t, cp.GetGeneratedResources(), 1)
+	assert.Equal(t, "WidgetList", cp.GetGeneratedResources()[0].GetKind())
+}
+
 func TestFakeGenerateResources_RejectsUndiscoveredListKindAlias(t *testing.T) {
 	mapper := restmapperutils.NewDiscoveryRESTMapper([]*clientrestmapper.APIGroupResources{{
 		Group: metav1.APIGroup{
@@ -718,9 +760,9 @@ func TestFakeGenerateResources_ClusterScopedPolicyRejectsUnknownScope(t *testing
 	assert.Empty(t, cp.GetGeneratedResources())
 }
 
-// A CRD may define a listKind that is not <kind>List; untyped list items are rejected instead of
+// A confirmed typed list may not contain items without a kind; they are rejected instead of
 // being assigned a guessed kind.
-func TestFakeGenerateResources_RejectsCustomListKindWithUntypedItems(t *testing.T) {
+func TestFakeGenerateResources_RejectsListWithUntypedItems(t *testing.T) {
 	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Group: "example.com", Version: "v1"}})
 	mapper.Add(schema.GroupVersionKind{Group: "example.com", Version: "v1", Kind: "Cat"}, meta.RESTScopeNamespace)
 
@@ -730,7 +772,7 @@ func TestFakeGenerateResources_RejectsCustomListKindWithUntypedItems(t *testing.
 
 	list := map[string]any{
 		"apiVersion": "example.com/v1",
-		"kind":       "FelineList",
+		"kind":       "CatList",
 		"items": []any{
 			map[string]any{"metadata": map[string]any{"name": "felix"}},
 		},
@@ -740,7 +782,7 @@ func TestFakeGenerateResources_RejectsCustomListKindWithUntypedItems(t *testing.
 	assert.Contains(t, err.Error(), "unable to determine item kind")
 	assert.Empty(t, cp.GetGeneratedResources())
 
-	// Items that carry their own type still work with a custom listKind.
+	// Items that carry their own type still work in a typed list.
 	list["items"] = []any{
 		map[string]any{
 			"apiVersion": "example.com/v1",

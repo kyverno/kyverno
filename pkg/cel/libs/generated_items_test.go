@@ -16,7 +16,10 @@ func TestGeneratedItemsAPIVersionInheritance(t *testing.T) {
 			map[string]any{"kind": "ConfigMap", "metadata": map[string]any{"name": "typed"}},
 		},
 	}}
-	items, err := generatedItems(typed, nil)
+	explicit := func(apiVersion, kind string) bool {
+		return apiVersion == "v1" && kind == "ConfigMap"
+	}
+	items, err := generatedItems(typed, explicit)
 	require.NoError(t, err)
 	require.Len(t, items, 1)
 	assert.Equal(t, "v1", items[0].GetAPIVersion())
@@ -34,4 +37,33 @@ func TestGeneratedItemsAPIVersionInheritance(t *testing.T) {
 	require.Len(t, items, 1)
 	assert.Empty(t, items[0].GetAPIVersion())
 	assert.Equal(t, "NetworkPolicy", items[0].GetKind())
+}
+
+func TestGeneratedItemsExpandsOnlyConfirmedListWrappers(t *testing.T) {
+	withItems := func(kind string) *unstructured.Unstructured {
+		return &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "example.com/v1",
+			"kind":       kind,
+			"metadata":   map[string]any{"name": "obj"},
+			"items":      []any{},
+		}}
+	}
+
+	items, err := generatedItems(withItems("Widget"), nil)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	assert.Equal(t, "Widget", items[0].GetKind())
+
+	items, err = generatedItems(withItems("WidgetList"), func(apiVersion, kind string) bool {
+		return apiVersion == "example.com/v1" && kind == "WidgetList"
+	})
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	assert.Equal(t, "WidgetList", items[0].GetKind())
+
+	items, err = generatedItems(withItems("WidgetList"), func(apiVersion, kind string) bool {
+		return apiVersion == "example.com/v1" && kind == "Widget"
+	})
+	require.NoError(t, err)
+	assert.Empty(t, items)
 }

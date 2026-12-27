@@ -11,9 +11,14 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/discovery/cached/memory"
+	clientgodiscoveryfake "k8s.io/client-go/discovery/fake"
+	clientrestmapper "k8s.io/client-go/restmapper"
+	clienttesting "k8s.io/client-go/testing"
 )
 
 func generateTestRESTMapper() meta.RESTMapper {
@@ -646,6 +651,61 @@ func TestGenerateResources_ExplicitKindWithItemsFieldIsPreserved(t *testing.T) {
 	require.NoError(t, cp.GenerateResources("tenant-ns", []map[string]any{cm}))
 	require.Len(t, cp.GetGeneratedResources(), 1)
 	assert.Equal(t, "ConfigMap", cp.GetGeneratedResources()[0].GetKind())
+}
+
+func TestGenerateResources_RejectsUndiscoveredKindWithItemsField(t *testing.T) {
+	cp := &contextProvider{
+		cliEvaluation: true,
+		restMapper:    generateTestRESTMapper(),
+	}
+	cp.SetGenerateContext("test-ngpol", "tenant-ns", "trigger", "tenant-ns", "v1", "", "Namespace", "trigger-uid", false, false)
+
+	err := cp.GenerateResources("tenant-ns", []map[string]any{{
+		"apiVersion": "example.com/v1",
+		"kind":       "Widget",
+		"metadata":   map[string]any{"name": "widget"},
+		"items":      []any{},
+	}})
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "unable to determine scope")
+	assert.Empty(t, cp.GetGeneratedResources())
+}
+
+func TestGenerateResources_DeferredMapperExplicitListKindWithItemsField(t *testing.T) {
+	discoveryClient := &clientgodiscoveryfake.FakeDiscovery{
+		Fake: &clienttesting.Fake{
+			Resources: []*metav1.APIResourceList{{
+				GroupVersion: "example.com/v1",
+				APIResources: []metav1.APIResource{
+					{Name: "widgets", SingularName: "widget", Kind: "Widget", Namespaced: true},
+					{Name: "widgetlists", SingularName: "widgetlist", Kind: "WidgetList", Namespaced: true},
+				},
+			}},
+		},
+	}
+	mapper := clientrestmapper.NewDeferredDiscoveryRESTMapper(memory.NewMemCacheClient(discoveryClient))
+
+	fakeClient, err := dclient.NewFakeClient(runtime.NewScheme(), nil)
+	require.NoError(t, err)
+	fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{
+		Group: "example.com", Version: "v1", Resource: "widgetlists",
+	}}))
+
+	cp := &contextProvider{
+		client:        fakeClient,
+		cliEvaluation: true,
+		restMapper:    mapper,
+	}
+	cp.SetGenerateContext("test-ngpol", "tenant-ns", "trigger", "tenant-ns", "v1", "", "Namespace", "trigger-uid", false, false)
+
+	require.NoError(t, cp.GenerateResources("tenant-ns", []map[string]any{{
+		"apiVersion": "example.com/v1",
+		"kind":       "WidgetList",
+		"metadata":   map[string]any{"name": "widgets"},
+		"items":      []any{},
+	}}))
+	require.Len(t, cp.GetGeneratedResources(), 1)
+	assert.Equal(t, "WidgetList", cp.GetGeneratedResources()[0].GetKind())
 }
 
 func TestGenerateResources_NamespacedPolicyRejectsUndiscoveredListKind(t *testing.T) {

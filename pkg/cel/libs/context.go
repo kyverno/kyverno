@@ -284,7 +284,7 @@ func (cp *contextProvider) GenerateResourcesContext(ctx context.Context, namespa
 	for _, data := range dataList {
 		resource := &unstructured.Unstructured{Object: data}
 
-		items, err := generatedItems(resource, cp.restMapper)
+		items, err := generatedItems(resource, cp.isExplicitKind)
 		if err != nil {
 			return err
 		}
@@ -586,6 +586,21 @@ func (cp *contextProvider) ToGVR(apiVersion, kind string) (*schema.GroupVersionR
 	}
 
 	return &r.Resource, nil
+}
+
+func (cp *contextProvider) isExplicitKind(apiVersion, kind string) bool {
+	if isExplicitDiscoveredKind(cp.restMapper, apiVersion, kind) {
+		return true
+	}
+	if cp.client == nil || cp.client.Discovery() == nil || apiVersion == "" || kind == "" {
+		return false
+	}
+	groupVersion, err := schema.ParseGroupVersion(apiVersion)
+	if err != nil {
+		return false
+	}
+	resources, err := cp.client.Discovery().FindResources(groupVersion.Group, groupVersion.Version, kind, "")
+	return err == nil && len(resources) > 0
 }
 
 func (cp *contextProvider) isNamespacedResource(apiVersion, kind string) (bool, error) {

@@ -9,16 +9,18 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
-// generatedItems returns the resources a generate expression produced: the items of a List, or
-// the resource itself. Explicitly discovered kinds are preserved even if they contain a top-level
-// items array; unstructured.IsList treats any object with an items array as a list, which would
-// drop an explicitly discovered CRD with an empty items field or split its items. Items of a List
-// that omit apiVersion inherit it from typed lists. The item kind is not inferred from the list
-// kind: a CRD can declare a custom listKind unrelated to its kind (and another kind's default
-// list kind can collide with it), so guessing from the list kind can check or create the wrong
-// resource. Items must carry their kind.
-func generatedItems(resource *unstructured.Unstructured, mapper meta.RESTMapper) ([]*unstructured.Unstructured, error) {
-	if !resource.IsList() || isExplicitDiscoveredKind(mapper, resource.GetAPIVersion(), resource.GetKind()) {
+// generatedItems returns the resources a generate expression produced: the items of a confirmed
+// List wrapper, or the resource itself. unstructured.IsList treats any object with a top-level
+// items array as a list, so a resource is expanded only when it is an explicitly discovered list
+// wrapper (generic List or <Kind>List for an explicitly discovered Kind). Explicitly discovered
+// kinds, including *List kinds, and undiscovered objects are preserved as single resources so
+// ordinary fields are not dropped and the scope check still runs. Items of a typed List that omit
+// apiVersion inherit it from the list; generic-list items keep their own metadata. The item kind
+// is not inferred from the list kind: a CRD can declare a custom listKind unrelated to its kind
+// (and another kind's default list kind can collide with it), so guessing from the list kind can
+// check or create the wrong resource. Items must carry their kind.
+func generatedItems(resource *unstructured.Unstructured, isExplicitKind func(apiVersion, kind string) bool) ([]*unstructured.Unstructured, error) {
+	if !isListWrapper(resource, isExplicitKind) {
 		return []*unstructured.Unstructured{resource}, nil
 	}
 	resourceList, err := resource.ToList()
@@ -42,6 +44,31 @@ func generatedItems(resource *unstructured.Unstructured, mapper meta.RESTMapper)
 		items = append(items, item)
 	}
 	return items, nil
+}
+
+func isListWrapper(resource *unstructured.Unstructured, isExplicitKind func(apiVersion, kind string) bool) bool {
+	if !resource.IsList() {
+		return false
+	}
+	apiVersion := resource.GetAPIVersion()
+	kind := resource.GetKind()
+	if isExplicitKind != nil && isExplicitKind(apiVersion, kind) {
+		return false
+	}
+	if kind == "List" {
+		return true
+	}
+	if !strings.HasSuffix(kind, "List") {
+		return false
+	}
+	baseKind := strings.TrimSuffix(kind, "List")
+	return baseKind != "" && isExplicitKind != nil && isExplicitKind(apiVersion, baseKind)
+}
+
+func explicitKindChecker(mapper meta.RESTMapper) func(apiVersion, kind string) bool {
+	return func(apiVersion, kind string) bool {
+		return isExplicitDiscoveredKind(mapper, apiVersion, kind)
+	}
 }
 
 func isExplicitDiscoveredKind(mapper meta.RESTMapper, apiVersion, kind string) bool {
