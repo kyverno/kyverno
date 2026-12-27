@@ -630,6 +630,24 @@ func TestGenerateResources_NamespacedPolicyAllowsTypedNamespacedList(t *testing.
 	assert.Equal(t, "tenant-ns", cp.GetGeneratedResources()[0].GetNamespace())
 }
 
+func TestGenerateResources_ExplicitKindWithItemsFieldIsPreserved(t *testing.T) {
+	cp := &contextProvider{
+		cliEvaluation: true,
+		restMapper:    generateTestRESTMapper(),
+	}
+	cp.SetGenerateContext("test-ngpol", "tenant-ns", "trigger", "tenant-ns", "v1", "", "Namespace", "trigger-uid", false, false)
+
+	cm := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata":   map[string]any{"name": "with-items"},
+		"items":      []any{},
+	}
+	require.NoError(t, cp.GenerateResources("tenant-ns", []map[string]any{cm}))
+	require.Len(t, cp.GetGeneratedResources(), 1)
+	assert.Equal(t, "ConfigMap", cp.GetGeneratedResources()[0].GetKind())
+}
+
 func TestGenerateResources_NamespacedPolicyRejectsUndiscoveredListKind(t *testing.T) {
 	cp := &contextProvider{
 		cliEvaluation: true,

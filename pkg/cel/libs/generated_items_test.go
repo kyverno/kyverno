@@ -16,7 +16,7 @@ func TestGeneratedItemsAPIVersionInheritance(t *testing.T) {
 			map[string]any{"kind": "ConfigMap", "metadata": map[string]any{"name": "typed"}},
 		},
 	}}
-	items, err := generatedItems(typed)
+	items, err := generatedItems(typed, nil)
 	require.NoError(t, err)
 	require.Len(t, items, 1)
 	assert.Equal(t, "v1", items[0].GetAPIVersion())
@@ -29,7 +29,7 @@ func TestGeneratedItemsAPIVersionInheritance(t *testing.T) {
 			map[string]any{"kind": "NetworkPolicy", "metadata": map[string]any{"name": "unqualified"}},
 		},
 	}}
-	items, err = generatedItems(generic)
+	items, err = generatedItems(generic, nil)
 	require.NoError(t, err)
 	require.Len(t, items, 1)
 	assert.Empty(t, items[0].GetAPIVersion())

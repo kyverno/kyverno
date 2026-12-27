@@ -601,6 +601,47 @@ func TestFakeGenerateResources_AllowsFeatureGatedBuiltin(t *testing.T) {
 	assert.Empty(t, cp.GetGeneratedResources()[0].GetNamespace())
 }
 
+func TestFakeGenerateResources_PreservesExplicitKindWithItemsField(t *testing.T) {
+	mapper := restmapperutils.NewDiscoveryRESTMapper([]*clientrestmapper.APIGroupResources{{
+		Group: metav1.APIGroup{
+			Name:             "example.com",
+			Versions:         []metav1.GroupVersionForDiscovery{{GroupVersion: "example.com/v1", Version: "v1"}},
+			PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "example.com/v1", Version: "v1"},
+		},
+		VersionedResources: map[string][]metav1.APIResource{
+			"v1": {{Name: "widgets", SingularName: "widget", Kind: "Widget", Namespaced: false}},
+		},
+	}})
+
+	cp := NewFakeContextProvider()
+	cp.SetRESTMapper(mapper)
+	cp.SetGenerateContext("test-ngpol", "tenant-ns", "trigger", "default", "v1", "", "ConfigMap", "trigger-uid", false, false)
+
+	err := cp.GenerateResources("tenant-ns", []map[string]any{{
+		"apiVersion": "example.com/v1",
+		"kind":       "Widget",
+		"metadata":   map[string]any{"name": "widget"},
+		"items":      []any{},
+	}})
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "cross-scope generation denied")
+	assert.Empty(t, cp.GetGeneratedResources())
+
+	cp.SetGenerateContext("test-gpol", "", "trigger", "default", "v1", "", "ConfigMap", "trigger-uid", false, false)
+	require.NoError(t, cp.GenerateResources("", []map[string]any{{
+		"apiVersion": "example.com/v1",
+		"kind":       "Widget",
+		"metadata":   map[string]any{"name": "widget"},
+		"items":      []any{map[string]any{"name": "ordinary-field"}},
+	}}))
+	require.Len(t, cp.GetGeneratedResources(), 1)
+	assert.Equal(t, "Widget", cp.GetGeneratedResources()[0].GetKind())
+	items, found, err := unstructured.NestedSlice(cp.GetGeneratedResources()[0].Object, "items")
+	require.NoError(t, err)
+	assert.True(t, found)
+	assert.Len(t, items, 1)
+}
+
 func TestFakeGenerateResources_RejectsUndiscoveredListKindAlias(t *testing.T) {
 	mapper := restmapperutils.NewDiscoveryRESTMapper([]*clientrestmapper.APIGroupResources{{
 		Group: metav1.APIGroup{
