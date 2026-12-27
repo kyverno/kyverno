@@ -716,10 +716,18 @@ endef
 helm-setup-dependency-charts: $(HELM) ## Add dependency helm repos and build dependencies
 ifneq ($(RELEASE_MODE),true)
 	@echo Setting up helm dependencies... >&2
-	@$(HELM) repo add openreports https://openreports.github.io/reports-api
-	@$(HELM) repo add reports-server https://kyverno.github.io/reports-server
-	@$(HELM) repo add kyverno-api https://kyverno.github.io/api
-	@$(HELM) dependency update ./charts/kyverno
+	@for attempt in 1 2 3; do \
+		$(HELM) repo add openreports https://openreports.github.io/reports-api && \
+		$(HELM) repo add reports-server https://kyverno.github.io/reports-server && \
+		$(HELM) repo add kyverno-api https://kyverno.github.io/api && \
+		$(HELM) dependency update ./charts/kyverno && break; \
+		if [ $$attempt -eq 3 ]; then \
+			echo "Helm dependency setup failed after 3 attempts" >&2; \
+			exit 1; \
+		fi; \
+		echo "Helm dependency setup failed (attempt $$attempt/3), retrying in $$((attempt*5))s..." >&2; \
+		sleep $$((attempt*5)); \
+	done
 else
 	@test -f .release/plan.json || (echo "Missing retained release workspace" >&2; exit 1)
 endif
