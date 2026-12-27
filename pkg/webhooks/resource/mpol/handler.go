@@ -3,11 +3,9 @@ package mpol
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
-	"github.com/julienschmidt/httprouter"
 	kyvernov2 "github.com/kyverno/kyverno/api/kyverno/v2"
 	"github.com/kyverno/kyverno/pkg/breaker"
 	celengine "github.com/kyverno/kyverno/pkg/cel/engine"
@@ -61,7 +59,7 @@ func New(
 }
 
 func (h *handler) MutateClustered(ctx context.Context, logger logr.Logger, admissionRequest handlers.AdmissionRequest, _ string, _ time.Time) handlers.AdmissionResponse {
-	policies := policyNamesFromContext(ctx)
+	policies := webhookutils.PolicyNamesFromContext(ctx)
 	return h.mutate(ctx, logger, admissionRequest, policies, mpolengine.And(mpolengine.MatchNames(policies...), mpolengine.ClusteredPolicy(), mpolengine.NoTargetMatchConstraintPolicy()))
 }
 
@@ -69,7 +67,7 @@ func (h *handler) MutateNamespaced(ctx context.Context, logger logr.Logger, admi
 	if admissionRequest.Namespace == "" {
 		return admissionutils.ResponseSuccess(admissionRequest.UID)
 	}
-	policies := policyNamesFromContext(ctx)
+	policies := webhookutils.PolicyNamesFromContext(ctx)
 	return h.mutate(ctx, logger, admissionRequest, policies, mpolengine.And(mpolengine.MatchNames(policies...), mpolengine.NamespacedPolicy(admissionRequest.Namespace), mpolengine.NoTargetMatchConstraintPolicy()))
 }
 
@@ -266,16 +264,4 @@ func (h *handler) admissionResponse(request celengine.EngineRequest, response mp
 	}
 
 	return admissionutils.MutationResponse(request.Request.UID, nil, warnings...), nil
-}
-
-func policyNamesFromContext(ctx context.Context) []string {
-	params := httprouter.ParamsFromContext(ctx)
-	if params == nil {
-		return nil
-	}
-	raw := strings.Trim(params.ByName("policies"), "/")
-	if raw == "" {
-		return nil
-	}
-	return strings.Split(raw, "/")
 }

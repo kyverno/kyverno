@@ -2,11 +2,9 @@ package gpol
 
 import (
 	"context"
-	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
-	"github.com/julienschmidt/httprouter"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/api/kyverno"
 	kyvernov2 "github.com/kyverno/kyverno/api/kyverno/v2"
@@ -14,6 +12,7 @@ import (
 	admissionutils "github.com/kyverno/kyverno/pkg/utils/admission"
 	"github.com/kyverno/kyverno/pkg/webhooks/handlers"
 	"github.com/kyverno/kyverno/pkg/webhooks/updaterequest"
+	webhookutils "github.com/kyverno/kyverno/pkg/webhooks/utils"
 	admissionv1 "k8s.io/api/admission/v1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 )
@@ -45,12 +44,7 @@ func (h *handler) Generate(ctx context.Context, logger logr.Logger, request hand
 		return admissionutils.Response(request.UID, nil)
 	}
 
-	var policies []string
-	if params := httprouter.ParamsFromContext(ctx); params != nil {
-		if params := strings.Split(strings.TrimLeft(params.ByName("policies"), "/"), "/"); len(params) != 0 {
-			policies = params
-		}
-	}
+	policies := webhookutils.PolicyNamesFromContext(ctx)
 
 	go func(policies []string, request handlers.AdmissionRequest, logger logr.Logger) {
 		admissionRequest := request.AdmissionRequest
@@ -153,12 +147,7 @@ func (h *handler) GenerateNamespaced(ctx context.Context, logger logr.Logger, re
 	if admissionutils.IsDryRun(request.AdmissionRequest) {
 		return admissionutils.Response(request.UID, nil)
 	}
-	var policies []string
-	if params := httprouter.ParamsFromContext(ctx); params != nil {
-		if params := strings.Split(strings.TrimLeft(params.ByName("policies"), "/"), "/"); len(params) != 0 {
-			policies = params
-		}
-	}
+	policies := webhookutils.PolicyNamesFromContext(ctx)
 
 	go func(policies []string, request handlers.AdmissionRequest, logger logr.Logger, namespace string) {
 		admissionRequest := request.AdmissionRequest

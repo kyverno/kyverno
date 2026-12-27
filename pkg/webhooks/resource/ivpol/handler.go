@@ -4,11 +4,9 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
-	"github.com/julienschmidt/httprouter"
 	"github.com/kyverno/kyverno/pkg/breaker"
 	celengine "github.com/kyverno/kyverno/pkg/cel/engine"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
@@ -54,19 +52,9 @@ func New(
 	}
 }
 
-// policyNames returns the policy names carried in the webhook URL path.
-func policyNames(ctx context.Context) []string {
-	if params := httprouter.ParamsFromContext(ctx); params != nil {
-		if params := strings.Split(strings.TrimLeft(params.ByName("policies"), "/"), "/"); len(params) != 0 {
-			return params
-		}
-	}
-	return nil
-}
-
 // MutateClustered serves the /ivpol/mutate route, so it only evaluates cluster scoped policies.
 func (h *handler) MutateClustered(ctx context.Context, logger logr.Logger, admissionRequest handlers.AdmissionRequest, _ string, _ time.Time) handlers.AdmissionResponse {
-	predicate := ivpolengine.And(ivpolengine.MatchNames(policyNames(ctx)...), ivpolengine.ClusteredPolicy())
+	predicate := ivpolengine.And(ivpolengine.MatchNames(webhookutils.PolicyNamesFromContext(ctx)...), ivpolengine.ClusteredPolicy())
 	return h.mutate(ctx, admissionRequest, predicate)
 }
 
@@ -78,7 +66,7 @@ func (h *handler) MutateNamespaced(ctx context.Context, logger logr.Logger, admi
 	if admissionRequest.Namespace == "" {
 		return admissionutils.ResponseSuccess(admissionRequest.UID)
 	}
-	predicate := ivpolengine.And(ivpolengine.MatchNames(policyNames(ctx)...), ivpolengine.NamespacedPolicy(admissionRequest.Namespace))
+	predicate := ivpolengine.And(ivpolengine.MatchNames(webhookutils.PolicyNamesFromContext(ctx)...), ivpolengine.NamespacedPolicy(admissionRequest.Namespace))
 	return h.mutate(ctx, admissionRequest, predicate)
 }
 
@@ -96,7 +84,7 @@ func (h *handler) mutate(ctx context.Context, admissionRequest handlers.Admissio
 
 // ValidateClustered serves the /ivpol/validate route, so it only evaluates cluster scoped policies.
 func (h *handler) ValidateClustered(ctx context.Context, logger logr.Logger, admissionRequest handlers.AdmissionRequest, _ string, _ time.Time) handlers.AdmissionResponse {
-	predicate := ivpolengine.And(ivpolengine.MatchNames(policyNames(ctx)...), ivpolengine.ClusteredPolicy())
+	predicate := ivpolengine.And(ivpolengine.MatchNames(webhookutils.PolicyNamesFromContext(ctx)...), ivpolengine.ClusteredPolicy())
 	return h.validate(ctx, logger, admissionRequest, predicate)
 }
 
@@ -106,7 +94,7 @@ func (h *handler) ValidateNamespaced(ctx context.Context, logger logr.Logger, ad
 	if admissionRequest.Namespace == "" {
 		return admissionutils.ResponseSuccess(admissionRequest.UID)
 	}
-	predicate := ivpolengine.And(ivpolengine.MatchNames(policyNames(ctx)...), ivpolengine.NamespacedPolicy(admissionRequest.Namespace))
+	predicate := ivpolengine.And(ivpolengine.MatchNames(webhookutils.PolicyNamesFromContext(ctx)...), ivpolengine.NamespacedPolicy(admissionRequest.Namespace))
 	return h.validate(ctx, logger, admissionRequest, predicate)
 }
 

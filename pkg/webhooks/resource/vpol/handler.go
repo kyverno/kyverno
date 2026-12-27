@@ -3,11 +3,9 @@ package vpol
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
-	"github.com/julienschmidt/httprouter"
 	"github.com/kyverno/kyverno/pkg/breaker"
 	celengine "github.com/kyverno/kyverno/pkg/cel/engine"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
@@ -52,12 +50,7 @@ func New(
 }
 
 func (h *handler) ValidateClustered(ctx context.Context, logger logr.Logger, admissionRequest handlers.AdmissionRequest, _ string, _ time.Time) handlers.AdmissionResponse {
-	var policies []string
-	if params := httprouter.ParamsFromContext(ctx); params != nil {
-		if params := strings.Split(strings.TrimLeft(params.ByName("policies"), "/"), "/"); len(params) != 0 {
-			policies = params
-		}
-	}
+	policies := webhookutils.PolicyNamesFromContext(ctx)
 	predicate := vpolengine.And(vpolengine.MatchNames(policies...), vpolengine.ClusteredPolicy())
 	return h.validate(ctx, logger, admissionRequest, predicate)
 }
@@ -66,12 +59,7 @@ func (h *handler) ValidateNamespaced(ctx context.Context, logger logr.Logger, ad
 	if admissionRequest.Namespace == "" {
 		return admissionutils.ResponseSuccess(admissionRequest.UID)
 	}
-	var policies []string
-	if params := httprouter.ParamsFromContext(ctx); params != nil {
-		if params := strings.Split(strings.TrimLeft(params.ByName("policies"), "/"), "/"); len(params) != 0 {
-			policies = params
-		}
-	}
+	policies := webhookutils.PolicyNamesFromContext(ctx)
 	predicate := vpolengine.And(vpolengine.MatchNames(policies...), vpolengine.NamespacedPolicy(admissionRequest.Namespace))
 	return h.validate(ctx, logger, admissionRequest, predicate)
 }
