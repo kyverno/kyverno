@@ -961,7 +961,7 @@ test-cli-local-ruleless: $(CLI_BIN) ## Run local CLI ruleless policy tests
 test-cli-local-vpols: $(CLI_BIN) ## Run local CLI VPOL tests
 	@echo Running local cli vpol tests... >&2
 	@$(CLI_BIN) test ./test/cli/test-validating-policy
-	@out=$$($(CLI_BIN) test ./test/cli/test-validating-policy/test-case-selector-wildcard --test-case-selector 'resource=demo-*'); echo "$$out"; echo "$$out" | grep -q "2 tests passed and 0 tests failed"
+	@out=$$($(CLI_BIN) test ./test/cli/test-validating-policy/test-case-selector-wildcard --test-case-selector 'resource=demo-*'); status=$$?; printf '%s\n' "$$out"; [ $$status -eq 0 ] && printf '%s\n' "$$out" | grep -q "2 tests passed and 0 tests failed"
 
 .PHONY: test-cli-local-gpols
 test-cli-local-gpols: $(CLI_BIN) ## Run local CLI GPOL tests

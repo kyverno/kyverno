@@ -8,15 +8,15 @@ resources:
 - resources.yaml
 results:
 - isValidatingPolicy: true
-  policy: require-catalog-team
   kind: ConfigMap
+  policy: require-catalog-team
+  resources:
+  - draft-gray
+  result: fail
+- isValidatingPolicy: true
+  kind: ConfigMap
+  policy: require-catalog-team
   resources:
   - demo-blue
   - demo-green
   result: pass
-- isValidatingPolicy: true
-  policy: require-catalog-team
-  kind: ConfigMap
-  resources:
-  - draft-gray
-  result: fail
