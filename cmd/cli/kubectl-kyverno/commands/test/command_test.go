@@ -3401,6 +3401,27 @@ checks:
 		assert.Contains(t, out, "0 tests passed and 1 tests failed")
 	})
 
+	t.Run("persisted test/cli wildcard selector fixture passes", func(t *testing.T) {
+		cmd := Command()
+		outBuf := bytes.NewBufferString("")
+		cmd.SetOut(outBuf)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{
+			"../../../../../test/cli/test-validating-policy/test-case-selector-wildcard",
+			"--remove-color",
+			"--test-case-selector",
+			"resource=demo-*",
+		})
+
+		err := cmd.Execute()
+		require.NoError(t, err, "output:\n%s", outBuf.String())
+		out := outBuf.String()
+		assert.Contains(t, out, "demo-blue")
+		assert.Contains(t, out, "demo-green")
+		assert.NotContains(t, out, "draft-gray")
+		assert.Contains(t, out, "2 tests passed and 0 tests failed")
+	})
+
 	t.Run("missing resource deduplication across same-kind, mixed-kind, and distinct namespaces", func(t *testing.T) {
 		tests := []struct {
 			name        string

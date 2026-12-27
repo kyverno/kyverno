@@ -1,0 +1,22 @@
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: catalog-team
+policies:
+- policy.yaml
+resources:
+- resources.yaml
+results:
+- isValidatingPolicy: true
+  policy: require-catalog-team
+  kind: ConfigMap
+  resources:
+  - demo-blue
+  - demo-green
+  result: pass
+- isValidatingPolicy: true
+  policy: require-catalog-team
+  kind: ConfigMap
+  resources:
+  - draft-gray
+  result: fail

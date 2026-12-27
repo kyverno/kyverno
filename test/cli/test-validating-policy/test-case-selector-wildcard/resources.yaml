@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: demo-blue
+  namespace: default
+  labels:
+    team: catalog
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: demo-green
+  namespace: default
+  labels:
+    team: catalog
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: draft-gray
+  namespace: default
+  labels:
+    team: draft
