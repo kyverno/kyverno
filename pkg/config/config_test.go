@@ -291,3 +291,28 @@ func TestConfiguration_IsGenerateLabelTrustedUsername(t *testing.T) {
 	cfg.Load(nil)
 	assert.False(t, cfg.IsGenerateLabelTrustedUsername("system:serviceaccount:custom-ns:controller-a"))
 }
+
+func TestConfiguration_GetDefaultRegistry(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+		want  string
+	}{
+		{name: "hostname only", value: "registry.example.com", want: "registry.example.com"},
+		{name: "hostname with port", value: "registry.example.com:5000", want: "registry.example.com:5000"},
+		{name: "localhost with port", value: "localhost:5000", want: "localhost:5000"},
+		{name: "hostname with port and path", value: "registry.example.com:5000/myorg", want: "registry.example.com:5000/myorg"},
+		{name: "invalid empty port", value: "registry.example.com:", want: "docker.io"},
+		{name: "invalid non-numeric port", value: "registry.example.com:abc", want: "docker.io"},
+		{name: "invalid out-of-range port", value: "registry.example.com:70000", want: "docker.io"},
+		{name: "invalid hostname with port", value: "not a host:5000", want: "docker.io"},
+		{name: "empty value", value: "", want: "docker.io"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := NewDefaultConfiguration(false)
+			cfg.Load(&corev1.ConfigMap{Data: map[string]string{"defaultRegistry": tc.value}})
+			assert.Equal(t, tc.want, cfg.GetDefaultRegistry())
+		})
+	}
+}

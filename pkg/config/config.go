@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -476,7 +477,7 @@ func (cd *configuration) load(cm *corev1.ConfigMap) {
 	} else {
 		logger := logger.WithValues("defaultRegistry", defaultRegistry)
 		defaultRegistryHost := strings.Split(defaultRegistry, "/")[0]
-		if valid.IsDNSName(defaultRegistryHost) {
+		if isValidRegistryHost(defaultRegistryHost) {
 			cd.defaultRegistry = defaultRegistry
 			logger.V(2).Info("defaultRegistry configured")
 		} else {
@@ -726,4 +727,15 @@ func (cd *configuration) notify() {
 	for _, callback := range cd.callbacks {
 		callback()
 	}
+}
+
+func isValidRegistryHost(host string) bool {
+	if h, port, err := net.SplitHostPort(host); err == nil {
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 {
+			return false
+		}
+		return valid.IsDNSName(h)
+	}
+	return valid.IsDNSName(host)
 }
