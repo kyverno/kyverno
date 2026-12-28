@@ -4,7 +4,11 @@ metadata:
   name: test-pod
   namespace: default
   labels:
+    # the first index entry of mirror.gcr.io/library/nginx:1.21
     architecture: amd64
+    # all index entries joined, which includes the arm64 one
+    (starts_with(architectures, 'amd64_')): true
+    (contains(architectures, 'arm64')): true
 spec:
   containers:
     - name: nginx

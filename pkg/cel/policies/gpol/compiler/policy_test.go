@@ -41,6 +41,25 @@ var (
 	attr    = admission.NewAttributesRecord(&obj, &oldObj, gvk, "", "", gvk.GroupVersion().WithResource("res"), "", admission.Connect, &res, false, &user.DefaultInfo{})
 )
 
+func TestPolicyEvaluateRejectsUnboundGenerator(t *testing.T) {
+	// Compile with the generation environment to exercise the runtime guard
+	// independently of the compiler's rejection of generator in predicates.
+	global := &cloneSourceContext{Context: libs.NewFakeContextProvider()}
+	env, _, err := (&compilerImpl{}).createBaseGpolEnv(global, "tenant")
+	require.NoError(t, err)
+	ast, issues := env.Compile(`generator.Apply([{"apiVersion": dyn("v1"), "kind": dyn("ConfigMap"), "metadata": dyn({"name": "example"})}])`)
+	require.NoError(t, issues.Err())
+	program, err := env.Program(ast)
+	require.NoError(t, err)
+
+	bound := &cloneSourceContext{Context: libs.NewFakeContextProvider()}
+	policy := &Policy{matchConditions: []cel.Program{program}}
+	_, err = policy.Evaluate(t.Context(), attr, &request.Request, &ns, bound)
+	require.ErrorContains(t, err, "generator is not bound to an evaluation")
+	require.Empty(t, global.writes)
+	require.Empty(t, bound.writes)
+}
+
 func TestPolicyEvaluate(t *testing.T) {
 	t.Run("returns empty result when generations and conditions are valid", func(t *testing.T) {
 		policy := &Policy{

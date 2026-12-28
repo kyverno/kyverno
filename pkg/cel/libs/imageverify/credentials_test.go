@@ -16,6 +16,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/config"
+	"github.com/kyverno/kyverno/pkg/registryconfig"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -53,9 +54,12 @@ func TestFactoryCredentialsObserveSecretRotation(t *testing.T) {
 	ref, err := name.ParseReference(host+"/image:tag", ivFuncs.nameOpts...)
 	require.NoError(t, err)
 	check := func() error {
-		opts := append([]remote.Option{}, ivFuncs.authOpts...)
+		opts, _, err := registryconfig.RemoteOptions(context.Background(), ref.String(), ivFuncs.nameOpts, ivFuncs.transport, ivFuncs.keychains...)
+		if err != nil {
+			return err
+		}
 		opts = append(opts, remote.WithContext(context.Background()))
-		_, err := remote.Head(ref, opts...)
+		_, err = remote.Head(ref, opts...)
 		return err
 	}
 	require.NoError(t, check())

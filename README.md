@@ -70,7 +70,7 @@ Several capabilities that are out of scope for the core engine are addressed by 
 
 Kyverno installation and reference documentation is available at [kyverno.io](https://kyverno.io).
 
-- 👉 **[Quick Start](https://kyverno.io/docs/introduction/#quick-start)**
+- 👉 **[Quick Start](https://kyverno.io/docs/introduction/quick-start/)**
 - 👉 **[Installation Guide](https://kyverno.io/docs/installation/)**
 - 👉 **[Policy Library](https://kyverno.io/policies/)**
 

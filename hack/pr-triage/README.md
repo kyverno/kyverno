@@ -5,7 +5,7 @@ from `main` to `release-1.19`. Preparing or previewing a migration never writes
 to GitHub. Publishing is a separate, explicitly approved operation, not part of
 the October 20 dry run.
 
-Requirements: Python 3.9+, Git, authenticated `gh`, and `jq` for `apply-labels.sh`.
+Requirements: Python 3.13+, Git, authenticated `gh`, and `jq` for `apply-labels.sh`.
 Run from a Kyverno clone. Keep artifacts outside the checkout. Do not run
 validation commands from an untrusted PR with a write-capable token in its
 environment.

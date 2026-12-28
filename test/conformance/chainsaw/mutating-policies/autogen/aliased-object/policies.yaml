@@ -1,0 +1,101 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: autogen-aliased
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: autogen-aliased-audit
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: autogen-direct
+---
+# reads object through a variable: autogen cannot rewrite it, so workloads are skipped
+apiVersion: policies.kyverno.io/v1beta1
+kind: MutatingPolicy
+metadata:
+  name: label-containers-aliased
+spec:
+  failurePolicy: Fail
+  autogen:
+    podControllers:
+      controllers:
+      - deployments
+      - cronjobs
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE"]
+      resources: ["pods"]
+  matchConditions:
+  - name: namespace
+    expression: object.metadata.namespace == 'autogen-aliased'
+  variables:
+  - name: pod
+    expression: object
+  mutations:
+  - patchType: ApplyConfiguration
+    applyConfiguration:
+      expression: >
+        Object{metadata: Object.metadata{labels: {"containers": string(variables.pod.spec.containers.size())}}}
+---
+# reads object directly in the mutation but through cel.bind in an audit annotation
+apiVersion: policies.kyverno.io/v1beta1
+kind: MutatingPolicy
+metadata:
+  name: label-containers-aliased-audit
+spec:
+  failurePolicy: Fail
+  autogen:
+    podControllers:
+      controllers:
+      - deployments
+      - cronjobs
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE"]
+      resources: ["pods"]
+  matchConditions:
+  - name: namespace
+    expression: object.metadata.namespace == 'autogen-aliased-audit'
+  auditAnnotations:
+  - key: containers
+    valueExpression: cel.bind(p, object, string(p.spec.containers.size()))
+  mutations:
+  - patchType: ApplyConfiguration
+    applyConfiguration:
+      expression: >
+        Object{metadata: Object.metadata{labels: {"containers": string(object.spec.containers.size())}}}
+---
+# control: a direct read is rewritten to the pod template
+apiVersion: policies.kyverno.io/v1beta1
+kind: MutatingPolicy
+metadata:
+  name: label-containers-direct
+spec:
+  failurePolicy: Fail
+  autogen:
+    podControllers:
+      controllers:
+      - deployments
+      - cronjobs
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE"]
+      resources: ["pods"]
+  matchConditions:
+  - name: namespace
+    expression: object.metadata.namespace == 'autogen-direct'
+  mutations:
+  - patchType: ApplyConfiguration
+    applyConfiguration:
+      expression: >
+        Object{metadata: Object.metadata{labels: {"containers": string(object.spec.containers.size())}}}

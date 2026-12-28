@@ -24,6 +24,21 @@ type (
 	EnqueueFuncT[T any] func(T) error
 )
 
+// AddResyncHandler calls onResync when the informer redelivers an unchanged object on its periodic
+// resync, which UpdateFunc ignores. Use it for state derived from API discovery, as that can change
+// while the object does not.
+func AddResyncHandler(informer cache.SharedInformer, onResync func(metav1.Object)) error {
+	_, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		UpdateFunc: func(old, obj interface{}) {
+			oldMeta, objMeta := old.(metav1.Object), obj.(metav1.Object)
+			if oldMeta.GetResourceVersion() == objMeta.GetResourceVersion() {
+				onResync(objMeta)
+			}
+		},
+	})
+	return err
+}
+
 func AddEventHandlers(informer cache.SharedInformer, a addFunc, u updateFunc, d deleteFunc) (cache.ResourceEventHandlerRegistration, error) {
 	var onDelete deleteFunc
 	if d != nil {

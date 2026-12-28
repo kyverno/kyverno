@@ -114,19 +114,49 @@ class Versions(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Missing rendered"):
             release.verify_images("kind: ConfigMap", metadata)
 
-    def test_preserved_chart_registry_mirrors_use_the_exact_application_tag(self):
+    def test_default_chart_registry_uses_the_exact_application_tag(self):
         metadata = release.plan("v1.20.2-rc3", SHA, MAPPING)
         metadata["chart_images"] = release.chart_image_references(
             release.read(ROOT / "charts/kyverno/values.yaml"), metadata
         )
-        self.assertEqual(metadata["chart_images"]["backgroundController.image"],
-                         "reg.kyverno.io/kyverno/background-controller:v1.20.2-rc3")
+        self.assertEqual(set(metadata["chart_images"]), set(release.IMAGE_VALUES))
+        for keys, name in release.IMAGE_VALUES.items():
+            with self.subTest(image=keys):
+                self.assertEqual(metadata["chart_images"][keys],
+                                 f"ghcr.io/kyverno/{name}:v1.20.2-rc3")
         rendered = yaml.safe_dump({"containers": [
             {"image": reference} for reference in metadata["chart_images"].values()
         ]})
         self.assertEqual(release.verify_images(rendered, metadata), set(release.IMAGES))
         with self.assertRaisesRegex(ValueError, "Stale image"):
             release.verify_images(rendered.replace("v1.20.2-rc3", "latest"), metadata)
+
+    def test_chart_registry_mirrors_use_the_exact_application_tag(self):
+        def override(values, key):
+            values = yaml.safe_load(yaml.safe_dump(values))
+            if key == "global":
+                values.setdefault("global", {}).setdefault("image", {})["registry"] = "mirror.example"
+            else:
+                target = values
+                for part in key.split("."):
+                    target = target[part]
+                target["registry"] = "mirror.example"
+            return values
+
+        values = release.read(ROOT / "charts/kyverno/values.yaml")
+        for key in ("global", "backgroundController.image"):
+            with self.subTest(override=key):
+                metadata = release.plan("v1.20.2-rc3", SHA, MAPPING)
+                metadata["chart_images"] = release.chart_image_references(override(values, key), metadata)
+                mirror = metadata["chart_images"]["backgroundController.image"]
+                self.assertEqual(mirror, "mirror.example/kyverno/background-controller:v1.20.2-rc3")
+                self.assertNotEqual(mirror, metadata["images"]["background-controller"])
+                rendered = yaml.safe_dump({"containers": [
+                    {"image": reference} for reference in metadata["chart_images"].values()
+                ]})
+                self.assertEqual(release.verify_images(rendered, metadata), set(release.IMAGES))
+                with self.assertRaisesRegex(ValueError, "Stale image"):
+                    release.verify_images(rendered.replace(mirror, mirror.rsplit(":", 1)[0] + ":latest"), metadata)
 
     def test_every_repeated_image_is_verified_without_rejecting_dependency_images(self):
         metadata = release.plan("v1.20.2-rc3", SHA, MAPPING)
@@ -997,27 +1027,46 @@ class RetryAndGates(unittest.TestCase):
                 retained.main()
             mock.assert_not_called()
 
+    def retained_responses(self, event, artifacts):
+        responses = [json.dumps([{"artifacts": artifacts}])]
+        if event == "workflow_dispatch":
+            # Dispatch checks for existing tags and previous runs before inspecting retries.
+            responses.extend([json.dumps([]), json.dumps([{"workflow_runs": []}])])
+        return responses
+
+    def retained_env(self, event, attempt):
+        return patch.dict(os.environ, {
+            "GITHUB_REPOSITORY": "kyverno/kyverno",
+            "GITHUB_RUN_ID": "1",
+            "GITHUB_EVENT_NAME": event,
+            "GITHUB_RUN_ATTEMPT": attempt,
+            "RELEASE_TAG": "v1.20.2",
+            "RELEASE_SHA": SHA,
+        }, clear=True)
+
     def test_orphaned_derived_artifacts_never_mix_with_a_rebuilt_candidate(self):
         for name in retained.NAMES[1:]:
-            pages = [{"artifacts": [{"name": name, "expired": False}]}]
-            with self.subTest(name=name), patch.object(retained, "output", return_value=json.dumps(pages)), \
-                    patch.dict(os.environ, {"GITHUB_REPOSITORY": "kyverno/kyverno", "GITHUB_RUN_ID": "1"}), \
-                    patch.object(retained.subprocess, "run") as rebuild:
-                with self.assertRaisesRegex(ValueError, "without their sealed candidate"):
-                    retained.main()
-                rebuild.assert_not_called()
+            for event in ("push", "workflow_dispatch"):
+                responses = self.retained_responses(event, [{"name": name, "expired": False}])
+                with self.subTest(name=name, event=event), self.retained_env(event, "1"), \
+                        patch.object(retained, "output", side_effect=responses), \
+                        patch.object(retained.subprocess, "run") as rebuild:
+                    with self.assertRaisesRegex(ValueError, "without their sealed candidate"):
+                        retained.main()
+                    rebuild.assert_not_called()
 
     def test_missing_candidate_after_successful_retention_never_rebuilds(self):
         history = [{"jobs": [{"steps": [{
             "name": "Retain immutable release candidate", "conclusion": "success",
         }]}]}]
-        with patch.object(retained, "output", side_effect=[json.dumps([{"artifacts": []}]), json.dumps(history)]), \
-                patch.dict(os.environ, {"GITHUB_REPOSITORY": "kyverno/kyverno",
-                                        "GITHUB_RUN_ID": "1", "GITHUB_RUN_ATTEMPT": "2"}), \
-                patch.object(retained.subprocess, "run") as rebuild:
-            with self.assertRaisesRegex(ValueError, "candidate disappeared"):
-                retained.main()
-            rebuild.assert_not_called()
+        for event in ("push", "workflow_dispatch"):
+            responses = self.retained_responses(event, []) + [json.dumps(history)]
+            with self.subTest(event=event), self.retained_env(event, "2"), \
+                    patch.object(retained, "output", side_effect=responses), \
+                    patch.object(retained.subprocess, "run") as rebuild:
+                with self.assertRaisesRegex(ValueError, "candidate disappeared"):
+                    retained.main()
+                rebuild.assert_not_called()
 
     def test_new_dispatch_for_prior_tag_and_sha_never_rebuilds(self):
         prior_run = {

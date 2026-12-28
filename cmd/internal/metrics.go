@@ -66,7 +66,7 @@ func SetupMetrics(ctx context.Context, logger logr.Logger, metricsConfiguration 
 			metricsCASecretName,
 			metricsTLSSecretName,
 			keyAlgorithm,
-		)
+		).WithoutKeyMigration() // every replica runs this renewer
 		certController := NewController(
 			certmanager.ControllerName,
 			certmanager.NewController(

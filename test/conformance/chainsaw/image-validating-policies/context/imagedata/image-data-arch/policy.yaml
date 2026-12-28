@@ -17,10 +17,16 @@ spec:
       expression: variables.imageRef
     - name: image
       expression: image.GetMetadata(variables.imageKey)
+    # a multi-platform image exposes its entries under platforms, a single-platform image exposes config
+    - name: architectures
+      expression: >-
+        has(variables.image.platforms)
+          ? variables.image.platforms.map(p, p.platform.architecture)
+          : [variables.image.config.architecture]
   validations:
     - expression: >-
-         variables.image.config.architecture == "amd64"  
-      messageExpression: "'image architecture is not supported: ' + string(variables.image.config.architecture)"
+        "amd64" in variables.architectures
+      messageExpression: "'image architecture is not supported: ' + variables.architectures.join(',')"
   matchImageReferences:
     - glob: ghcr.io/*
   attestors:

@@ -252,3 +252,42 @@ func TestConfiguration_Unload_ResetsUpdateRequestThresholdAndMatchConditions(t *
 	assert.Equal(t, int64(UpdateRequestThreshold), cfg.GetUpdateRequestThreshold())
 	assert.Nil(t, cfg.GetMatchConditions())
 }
+
+func TestConfiguration_IsGenerateLabelTrustedUsername(t *testing.T) {
+	cfg := NewDefaultConfiguration(false)
+	assert.False(t, cfg.IsGenerateLabelTrustedUsername(""))
+	assert.False(t, cfg.IsGenerateLabelTrustedUsername("system:serviceaccount:custom-ns:controller-a"))
+
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "kyverno", Namespace: "kyverno"},
+		Data: map[string]string{
+			"generateLabelTrustedUsernames": " system:serviceaccount:custom-ns:controller-a , , system:serviceaccount:ops:controller-b , system:serviceaccount:custom-ns:controller-a ",
+		},
+	}
+	cfg.Load(cm)
+	assert.True(t, cfg.IsGenerateLabelTrustedUsername("system:serviceaccount:custom-ns:controller-a"))
+	assert.True(t, cfg.IsGenerateLabelTrustedUsername("system:serviceaccount:ops:controller-b"))
+	assert.False(t, cfg.IsGenerateLabelTrustedUsername("system:serviceaccount:attacker:spoof"))
+	assert.False(t, cfg.IsGenerateLabelTrustedUsername(""))
+
+	// Reloading with nil Data resets to empty
+	cfg.Load(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "kyverno", Namespace: "kyverno"},
+		Data:       nil,
+	})
+	assert.False(t, cfg.IsGenerateLabelTrustedUsername("system:serviceaccount:custom-ns:controller-a"))
+
+	// Reloading without the key resets to empty
+	cfg.Load(cm)
+	cfg.Load(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "kyverno", Namespace: "kyverno"},
+		Data:       map[string]string{},
+	})
+	assert.False(t, cfg.IsGenerateLabelTrustedUsername("system:serviceaccount:custom-ns:controller-a"))
+
+	// Reload and then unload via Load(nil) resets to empty
+	cfg.Load(cm)
+	assert.True(t, cfg.IsGenerateLabelTrustedUsername("system:serviceaccount:custom-ns:controller-a"))
+	cfg.Load(nil)
+	assert.False(t, cfg.IsGenerateLabelTrustedUsername("system:serviceaccount:custom-ns:controller-a"))
+}

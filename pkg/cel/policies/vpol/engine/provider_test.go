@@ -7,6 +7,7 @@ import (
 
 	policieskyvernoio "github.com/kyverno/api/api/policies.kyverno.io"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	celengine "github.com/kyverno/kyverno/pkg/cel/engine"
 	"github.com/kyverno/kyverno/pkg/cel/policies/vpol/compiler"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -16,18 +17,21 @@ import (
 	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 func TestPolicyExceptionHandler_RequeuesNamespacedPoliciesWithNamespace(t *testing.T) {
+	setNamespacedPolicies(t, true)
 	scheme := runtime.NewScheme()
 	require.NoError(t, policiesv1beta1.AddToScheme(scheme))
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
 		&policiesv1beta1.NamespacedValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "require-team", Namespace: "team-a"}},
 		&policiesv1beta1.NamespacedValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "require-team", Namespace: "team-b"}},
 		&policiesv1beta1.NamespacedValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "team-a"}},
-	).Build()
+	).WithIndex(&policiesv1beta1.NamespacedValidatingPolicy{}, celengine.NamespacedPolicyNameIndex, celengine.IndexPolicyName).Build()
 	polex := &policiesv1beta1.PolicyException{
 		ObjectMeta: metav1.ObjectMeta{Name: "exempt", Namespace: "team-a"},
 		Spec: policiesv1beta1.PolicyExceptionSpec{
@@ -56,6 +60,7 @@ func TestPolicyExceptionHandler_RequeuesNamespacedPoliciesWithNamespace(t *testi
 }
 
 func TestPolicyExceptionHandler_RequeuesOldAndNewRefs(t *testing.T) {
+	setNamespacedPolicies(t, true)
 	scheme := runtime.NewScheme()
 	require.NoError(t, policiesv1beta1.AddToScheme(scheme))
 	c := fake.NewClientBuilder().WithScheme(scheme).Build()
@@ -154,7 +159,7 @@ func TestNewProvider_AutogenExceptionRewrite(t *testing.T) {
 		},
 	}
 
-	provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, []*policiesv1beta1.PolicyException{exception})
+	provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, []*policiesv1beta1.PolicyException{exception}, celengine.ExceptionScopeAll)
 	require.NoError(t, err)
 
 	policies, err := provider(context.Background())
@@ -231,6 +236,238 @@ func TestNewProvider_AutogenExceptionRewrite(t *testing.T) {
 			} else {
 				assert.Empty(t, result.Exceptions, "the unprivileged daemonset should not be excepted")
 			}
+		})
+	}
+}
+
+// TestNewProvider_NamespacedPolicyOnlyAcceptsOwnNamespaceExceptions pins the namespace argument
+// NewProvider passes to scope.Select: under scope "*" a namespaced policy must only accept
+// exceptions filed in its own namespace, never a foreign one. It fails if NewProvider ever stops
+// passing policy.GetNamespace() through to the exception match.
+func TestNewProvider_NamespacedPolicyOnlyAcceptsOwnNamespaceExceptions(t *testing.T) {
+	policy := &policiesv1beta1.NamespacedValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "guard", Namespace: "tenant-a"},
+		Spec: policiesv1beta1.ValidatingPolicySpec{
+			EvaluationConfiguration: &policiesv1beta1.EvaluationConfiguration{
+				Mode: policieskyvernoio.EvaluationModeJSON,
+			},
+			Validations: []admissionregistrationv1.Validation{
+				{Expression: "object.name == 'forbidden'", Message: "denied"},
+			},
+		},
+	}
+	ownException := &policiesv1beta1.PolicyException{
+		ObjectMeta: metav1.ObjectMeta{Name: "own", Namespace: "tenant-a"},
+		Spec: policiesv1beta1.PolicyExceptionSpec{
+			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "guard", Kind: "NamespacedValidatingPolicy"}},
+			Namespaces: []string{"tenant-a"},
+		},
+	}
+	foreignException := &policiesv1beta1.PolicyException{
+		ObjectMeta: metav1.ObjectMeta{Name: "foreign", Namespace: "tenant-b"},
+		Spec: policiesv1beta1.PolicyExceptionSpec{
+			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "guard", Kind: "NamespacedValidatingPolicy"}},
+			Namespaces: []string{"tenant-a"},
+		},
+	}
+
+	provider, err := NewProvider(
+		compiler.NewCompiler(),
+		[]policiesv1beta1.ValidatingPolicyLike{policy},
+		[]*policiesv1beta1.PolicyException{ownException, foreignException},
+		celengine.ExceptionScopeAll,
+	)
+	require.NoError(t, err)
+
+	policies, err := provider(context.Background())
+	require.NoError(t, err)
+	require.Len(t, policies, 1)
+
+	result, err := policies[0].CompiledPolicy.Evaluate(context.Background(), map[string]any{"name": "forbidden"}, nil, nil, nil, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, result.Exceptions, 1, "tenant-a's policy must only see its own namespace's exception")
+	assert.Equal(t, "tenant-a", result.Exceptions[0].GetNamespace())
+	assert.Equal(t, "own", result.Exceptions[0].GetName())
+}
+
+// TestNewProvider_ScopeGatesExceptionSelection pins the scope argument NewProvider passes to
+// scope.Select: it must not be ignored or hardcoded to ExceptionScopeAll. ExceptionScopeNone must
+// select nothing, and a concrete scope must select only the exception filed in that (central)
+// namespace, even though the policy's own namespace would otherwise qualify.
+func TestNewProvider_ScopeGatesExceptionSelection(t *testing.T) {
+	policy := &policiesv1beta1.NamespacedValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "guard", Namespace: "tenant-a"},
+		Spec: policiesv1beta1.ValidatingPolicySpec{
+			EvaluationConfiguration: &policiesv1beta1.EvaluationConfiguration{
+				Mode: policieskyvernoio.EvaluationModeJSON,
+			},
+			Validations: []admissionregistrationv1.Validation{
+				{Expression: "object.name == 'forbidden'", Message: "denied"},
+			},
+		},
+	}
+	ownException := &policiesv1beta1.PolicyException{
+		ObjectMeta: metav1.ObjectMeta{Name: "own", Namespace: "tenant-a"},
+		Spec: policiesv1beta1.PolicyExceptionSpec{
+			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "guard", Kind: "NamespacedValidatingPolicy"}},
+			Namespaces: []string{"tenant-a"},
+		},
+	}
+	centralException := &policiesv1beta1.PolicyException{
+		ObjectMeta: metav1.ObjectMeta{Name: "central", Namespace: "central-ns"},
+		Spec: policiesv1beta1.PolicyExceptionSpec{
+			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "guard", Kind: "NamespacedValidatingPolicy"}},
+			Namespaces: []string{"tenant-a"},
+		},
+	}
+
+	tests := []struct {
+		name          string
+		scope         celengine.ExceptionScope
+		expectedNames []string
+	}{
+		{name: "scope none selects nothing", scope: celengine.ExceptionScopeNone},
+		{name: "concrete scope selects only the central namespace's exception", scope: celengine.ExceptionScope("central-ns"), expectedNames: []string{"central"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			provider, err := NewProvider(
+				compiler.NewCompiler(),
+				[]policiesv1beta1.ValidatingPolicyLike{policy},
+				[]*policiesv1beta1.PolicyException{ownException, centralException},
+				tt.scope,
+			)
+			require.NoError(t, err)
+
+			policies, err := provider(context.Background())
+			require.NoError(t, err)
+			require.Len(t, policies, 1)
+
+			result, err := policies[0].CompiledPolicy.Evaluate(context.Background(), map[string]any{"name": "forbidden"}, nil, nil, nil, nil, nil)
+			require.NoError(t, err)
+
+			if len(tt.expectedNames) == 0 {
+				assert.Empty(t, result.Exceptions)
+				return
+			}
+			require.Len(t, result.Exceptions, len(tt.expectedNames))
+			for i, name := range tt.expectedNames {
+				assert.Equal(t, name, result.Exceptions[i].GetName())
+			}
+		})
+	}
+}
+
+func TestPolicyExceptionHandler_NamespacedRefsSkippedWhenDisabled(t *testing.T) {
+	setNamespacedPolicies(t, false)
+	scheme := runtime.NewScheme()
+	require.NoError(t, policiesv1beta1.AddToScheme(scheme))
+	lists := 0
+	c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			lists++
+			return cl.List(ctx, list, opts...)
+		},
+	}).Build()
+	polex := &policiesv1beta1.PolicyException{
+		ObjectMeta: metav1.ObjectMeta{Name: "exempt", Namespace: "team-a"},
+		Spec: policiesv1beta1.PolicyExceptionSpec{
+			PolicyRefs: []policiesv1beta1.PolicyRef{{Name: "require-team", Kind: policieskyvernoio.NamespacedValidatingPolicyKind}},
+		},
+	}
+	q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+	defer q.ShutDown()
+
+	newPolicyExceptionHandler(c).Create(context.Background(), event.TypedCreateEvent[client.Object]{Object: polex}, q)
+
+	assert.Zero(t, lists)
+	assert.Zero(t, q.Len())
+}
+
+func drainExceptionQueue(q workqueue.TypedRateLimitingInterface[reconcile.Request]) []reconcile.Request {
+	var out []reconcile.Request
+	for q.Len() > 0 {
+		req, _ := q.Get()
+		out = append(out, req)
+		q.Done(req)
+	}
+	return out
+}
+
+// TestPolicyExceptionHandler_DisabledMixedRefs checks that, while namespaced policies are disabled, a namespaced
+// ref is skipped without ending the loop: cluster-scoped refs before and after it are still requeued, and the
+// namespaced kind is never listed.
+func TestPolicyExceptionHandler_DisabledMixedRefs(t *testing.T) {
+	setNamespacedPolicies(t, false)
+	type queue = workqueue.TypedRateLimitingInterface[reconcile.Request]
+	ref := func(kind, name string) policiesv1beta1.PolicyRef {
+		return policiesv1beta1.PolicyRef{Kind: kind, Name: name}
+	}
+	polex := func(refs ...policiesv1beta1.PolicyRef) *policiesv1beta1.PolicyException {
+		return &policiesv1beta1.PolicyException{
+			ObjectMeta: metav1.ObjectMeta{Name: "exempt", Namespace: "team-a"},
+			Spec:       policiesv1beta1.PolicyExceptionSpec{PolicyRefs: refs},
+		}
+	}
+	cluster := func(names ...string) []reconcile.Request {
+		out := make([]reconcile.Request, 0, len(names))
+		for _, name := range names {
+			out = append(out, reconcile.Request{NamespacedName: client.ObjectKey{Name: name}})
+		}
+		return out
+	}
+	ctx := context.Background()
+	tests := []struct {
+		name string
+		fire func(h *handler.Funcs, q queue)
+		want []reconcile.Request
+	}{{
+		name: "create, namespaced ref first",
+		fire: func(h *handler.Funcs, q queue) {
+			h.Create(ctx, event.TypedCreateEvent[client.Object]{Object: polex(ref("NamespacedValidatingPolicy", "ns"), ref("ValidatingPolicy", "after"))}, q)
+		},
+		want: cluster("after"),
+	}, {
+		name: "create, namespaced ref between cluster refs",
+		fire: func(h *handler.Funcs, q queue) {
+			h.Create(ctx, event.TypedCreateEvent[client.Object]{Object: polex(ref("ValidatingPolicy", "before"), ref("NamespacedValidatingPolicy", "ns"), ref("ValidatingPolicy", "after"))}, q)
+		},
+		want: cluster("before", "after"),
+	}, {
+		name: "update requeues a cluster ref removed from the new object",
+		fire: func(h *handler.Funcs, q queue) {
+			h.Update(ctx, event.TypedUpdateEvent[client.Object]{
+				ObjectOld: polex(ref("NamespacedValidatingPolicy", "ns"), ref("ValidatingPolicy", "removed")),
+				ObjectNew: polex(ref("NamespacedValidatingPolicy", "ns"), ref("ValidatingPolicy", "kept")),
+			}, q)
+		},
+		want: cluster("kept", "removed"),
+	}, {
+		name: "delete, namespaced ref first",
+		fire: func(h *handler.Funcs, q queue) {
+			h.Delete(ctx, event.TypedDeleteEvent[client.Object]{Object: polex(ref("NamespacedValidatingPolicy", "ns"), ref("ValidatingPolicy", "after"))}, q)
+		},
+		want: cluster("after"),
+	}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			require.NoError(t, policiesv1beta1.AddToScheme(scheme))
+			lists := 0
+			c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+				List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					lists++
+					return cl.List(ctx, list, opts...)
+				},
+			}).Build()
+			q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+			defer q.ShutDown()
+
+			tt.fire(newPolicyExceptionHandler(c), q)
+
+			assert.Zero(t, lists, "the disabled namespaced kind must not be listed")
+			assert.ElementsMatch(t, tt.want, drainExceptionQueue(q))
 		})
 	}
 }

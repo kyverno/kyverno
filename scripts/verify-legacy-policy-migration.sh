@@ -758,8 +758,20 @@ legacy_webhook_rules_from_json() {
       # Whole webhook entry, not a hand-picked field list, so a future
       # Kubernetes field is caught automatically (.rules/.name excluded:
       # covered by the record below). caBundle is regenerated per install.
+      # The policy validation webhook gained a match condition that sends a
+      # policies.kyverno.io policy to Kyverno only when Kyverno owns its
+      # spec.evaluation.mode. Legacy kinds have no spec.evaluation, so a
+      # condition that starts with these disjuncts always admits them and
+      # cannot narrow legacy coverage. Any other match condition still diffs.
+      def legacyNeutralCondition:
+        .name == "kyverno-evaluation-mode"
+        and (.expression | startswith("!has(object.spec) || !has(object.spec.evaluation) || "));
       def normWebhook(wh):
-        (wh | del(.rules) | del(.name)) as $w
+        (wh | del(.rules) | del(.name)) as $w0
+        | ($w0 | if has("matchConditions") then
+              .matchConditions |= map(select(legacyNeutralCondition | not))
+              | if .matchConditions == [] then del(.matchConditions) else . end
+            else . end) as $w
         | ($w | if has("clientConfig") then .clientConfig |= del(.caBundle) else . end) as $w2
         | $w2
         | .namespaceSelector = normSelector($w2.namespaceSelector)

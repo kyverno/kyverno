@@ -83,6 +83,62 @@ func TestValidate_NamespaceSelector_EnforcesOnlyInProductionNamespaces(t *testin
 	assert.True(t, resp.Allowed, "the policy must not apply in a development namespace")
 }
 
+func TestValidate_NamespaceSelectorTracksNamespaceLabelChanges(t *testing.T) {
+	// Namespace labels commonly control which workloads a policy protects. A namespace changing
+	// from development to production must start enforcing the policy without restarting Kyverno.
+	ns := "payments-rollout-" + rand.String(5)
+	framework.CreateNamespaceWithLabels(t, testEnv.KubeClient, ns, map[string]string{"environment": "development"})
+
+	match := framework.PodMatchRules()
+	match.NamespaceSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"environment": "production"}}
+	policy := &policiesv1beta1.ValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "require-team-after-production-rollout"},
+		Spec: policiesv1beta1.ValidatingPolicySpec{
+			MatchConstraints: match,
+			Validations: []admissionregistrationv1.Validation{{
+				Expression: "has(object.metadata.labels) && 'team' in object.metadata.labels",
+				Message:    "production pods must have a team label",
+			}},
+			ValidationAction: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
+		},
+	}
+	createPolicyWithCleanup(t, policy)
+	framework.WaitForVpols(t, provider, policy.Name)
+
+	h := vpol.New(engine, testEnv.ContextProvider, nil, false, &framework.MockEventGen{})
+	ctx := context.Background()
+	admit := func() bool {
+		return h.ValidateClustered(ctx, logr.Discard(),
+			framework.PodAdmissionRequest("api", ns, podJSON("api", ns, nil, false)), "", time.Now()).Allowed
+	}
+	require.True(t, admit(), "the policy must not apply while the namespace is in development")
+
+	setEnvironment := func(value string) {
+		namespace, err := testEnv.KubeClient.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+		require.NoError(t, err)
+		namespace.Labels["environment"] = value
+		_, err = testEnv.KubeClient.CoreV1().Namespaces().Update(ctx, namespace, metav1.UpdateOptions{})
+		require.NoError(t, err)
+	}
+
+	setEnvironment("production")
+	var denialMessage string
+	require.Eventually(t, func() bool {
+		resp := h.ValidateClustered(ctx, logr.Discard(),
+			framework.PodAdmissionRequest("api", ns, podJSON("api", ns, nil, false)), "", time.Now())
+		if resp.Allowed || resp.Result == nil {
+			return false
+		}
+		denialMessage = resp.Result.Message
+		return true
+	}, 5*time.Second, 100*time.Millisecond, "production label changes must activate the policy")
+	assert.Contains(t, denialMessage, "production pods must have a team label")
+
+	setEnvironment("development")
+	require.Eventually(t, admit, 5*time.Second, 100*time.Millisecond,
+		"removing the production label must stop policy enforcement")
+}
+
 func TestValidate_NamespaceObject_PodMustCarryItsNamespaceCostCenter(t *testing.T) {
 	// Chargeback: every pod must carry the cost-center label of the namespace it runs in. The
 	// policy reads the namespace label through namespaceObject.
