@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/kyverno/kyverno/api/kyverno"
@@ -588,18 +589,75 @@ func (cp *contextProvider) ToGVR(apiVersion, kind string) (*schema.GroupVersionR
 	return &r.Resource, nil
 }
 
-func (cp *contextProvider) isExplicitKind(apiVersion, kind string) bool {
-	if isExplicitDiscoveredKind(cp.restMapper, apiVersion, kind) {
-		return true
+func discoveryForClient(client dclient.Interface) (disco dclient.IDiscovery) {
+	if client == nil {
+		return nil
 	}
-	if cp.client == nil || cp.client.Discovery() == nil || apiVersion == "" || kind == "" {
+	defer func() {
+		if recover() != nil {
+			disco = nil
+		}
+	}()
+	return client.Discovery()
+}
+
+func (cp *contextProvider) cachedDiscoveryAPIResources(apiVersion string) ([]metav1.APIResource, bool) {
+	disco := discoveryForClient(cp.client)
+	if disco == nil || apiVersion == "" {
+		return nil, false
+	}
+	cached := disco.CachedDiscoveryInterface()
+	if cached == nil {
+		return nil, false
+	}
+	list, err := cached.ServerResourcesForGroupVersion(apiVersion)
+	if err != nil || list == nil {
+		return nil, false
+	}
+	return list.APIResources, true
+}
+
+func (cp *contextProvider) discoveredAPIResource(apiVersion, kind string) (metav1.APIResource, bool) {
+	resources, ok := cp.cachedDiscoveryAPIResources(apiVersion)
+	if !ok {
+		return metav1.APIResource{}, false
+	}
+	for _, resource := range resources {
+		if !strings.Contains(resource.Name, "/") && resource.Kind == kind {
+			return resource, true
+		}
+	}
+	return metav1.APIResource{}, false
+}
+
+func (cp *contextProvider) isExplicitKind(apiVersion, kind string) bool {
+	if apiVersion == "" || kind == "" {
 		return false
 	}
 	groupVersion, err := schema.ParseGroupVersion(apiVersion)
 	if err != nil {
 		return false
 	}
-	resources, err := cp.client.Discovery().FindResources(groupVersion.Group, groupVersion.Version, kind, "")
+	if explicit, ok := cp.restMapper.(explicitKindRESTMapper); ok {
+		_, err := explicit.ExplicitRESTMapping(schema.GroupKind{Group: groupVersion.Group, Kind: kind}, groupVersion.Version)
+		return err == nil
+	}
+	if resources, ok := cp.cachedDiscoveryAPIResources(apiVersion); ok {
+		for _, resource := range resources {
+			if !strings.Contains(resource.Name, "/") && resource.Kind == kind {
+				return true
+			}
+		}
+		return false
+	}
+	if isExplicitDiscoveredKind(cp.restMapper, apiVersion, kind) {
+		return true
+	}
+	disco := discoveryForClient(cp.client)
+	if disco == nil {
+		return false
+	}
+	resources, err := disco.FindResources(groupVersion.Group, groupVersion.Version, kind, "")
 	return err == nil && len(resources) > 0
 }
 
@@ -619,6 +677,13 @@ func (cp *contextProvider) isNamespacedResource(apiVersion, kind string) (bool, 
 			return false, indeterminateScopeError(apiVersion, kind, err)
 		}
 		return true, nil
+	}
+	// Exact discovery metadata has no list-alias collisions; prefer it when the mapper cannot
+	// distinguish explicit kinds from inferred aliases (for example a deferred discovery mapper).
+	if _, explicitMapper := cp.restMapper.(explicitKindRESTMapper); !explicitMapper {
+		if resource, found := cp.discoveredAPIResource(apiVersion, kind); found {
+			return resource.Namespaced, nil
+		}
 	}
 	r, err := restMappingForScope(cp.restMapper, schema.GroupKind{Group: groupVersion.Group, Kind: kind}, groupVersion.Version)
 	if err != nil || r.Scope == nil {

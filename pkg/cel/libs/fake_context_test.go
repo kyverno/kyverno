@@ -684,6 +684,28 @@ func TestFakeGenerateResources_PreservesExplicitListKindWithItemsField(t *testin
 	assert.Equal(t, "WidgetList", cp.GetGeneratedResources()[0].GetKind())
 }
 
+func TestFakeListResourcesIncludesListMetadataAndGenerates(t *testing.T) {
+	cp := NewFakeContextProvider()
+	configMap := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata":   map[string]any{"name": "source", "namespace": "default"},
+	}}
+	require.NoError(t, cp.AddResource(schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}, configMap))
+
+	list, err := cp.ListResources("v1", "configmaps", "default", nil)
+	require.NoError(t, err)
+	assert.Equal(t, "v1", list.GetAPIVersion())
+	assert.Equal(t, "List", list.GetKind())
+
+	cp.SetRESTMapper(fakeScopeTestRESTMapper())
+	cp.SetGenerateContext("test-gpol", "", "trigger", "default", "v1", "", "ConfigMap", "trigger-uid", false, false)
+	require.NoError(t, cp.GenerateResources("test-ns", []map[string]any{list.UnstructuredContent()}))
+	require.Len(t, cp.GetGeneratedResources(), 1)
+	assert.Equal(t, "ConfigMap", cp.GetGeneratedResources()[0].GetKind())
+	assert.Equal(t, "test-ns", cp.GetGeneratedResources()[0].GetNamespace())
+}
+
 func TestFakeGenerateResources_RejectsUndiscoveredListKindAlias(t *testing.T) {
 	mapper := restmapperutils.NewDiscoveryRESTMapper([]*clientrestmapper.APIGroupResources{{
 		Group: metav1.APIGroup{

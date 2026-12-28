@@ -15,11 +15,31 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/discovery/cached/memory"
 	clientgodiscoveryfake "k8s.io/client-go/discovery/fake"
 	clientrestmapper "k8s.io/client-go/restmapper"
 	clienttesting "k8s.io/client-go/testing"
+
+	restmapperutils "github.com/kyverno/kyverno/pkg/utils/restmapper"
 )
+
+type cachedScopeDiscovery struct {
+	dclient.IDiscovery
+	cached    discovery.CachedDiscoveryInterface
+	findCalls *int
+}
+
+func (c cachedScopeDiscovery) CachedDiscoveryInterface() discovery.CachedDiscoveryInterface {
+	return c.cached
+}
+
+func (c cachedScopeDiscovery) FindResources(group, version, kind, subresource string) (map[dclient.TopLevelApiDescription]metav1.APIResource, error) {
+	if c.findCalls != nil {
+		*c.findCalls = *c.findCalls + 1
+	}
+	return nil, fmt.Errorf("unexpected FindResources call for %s/%s/%s", group, version, kind)
+}
 
 func generateTestRESTMapper() meta.RESTMapper {
 	gvs := []schema.GroupVersion{
@@ -669,6 +689,140 @@ func TestGenerateResources_RejectsUndiscoveredKindWithItemsField(t *testing.T) {
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "unable to determine scope")
 	assert.Empty(t, cp.GetGeneratedResources())
+}
+
+func TestGenerateResources_DeferredMapperPreservesExactListScope(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		resources []metav1.APIResource
+	}{
+		{
+			name: "widget before widgetlist",
+			resources: []metav1.APIResource{
+				{Name: "widgets", SingularName: "widget", Kind: "Widget", Namespaced: true},
+				{Name: "widgetlists", SingularName: "widgetlist", Kind: "WidgetList", Namespaced: false},
+			},
+		},
+		{
+			name: "widgetlist before widget",
+			resources: []metav1.APIResource{
+				{Name: "widgetlists", SingularName: "widgetlist", Kind: "WidgetList", Namespaced: false},
+				{Name: "widgets", SingularName: "widget", Kind: "Widget", Namespaced: true},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			discoveryClient := &clientgodiscoveryfake.FakeDiscovery{
+				Fake: &clienttesting.Fake{Resources: []*metav1.APIResourceList{{
+					GroupVersion: "example.com/v1",
+					APIResources: tc.resources,
+				}}},
+			}
+			cached := memory.NewMemCacheClient(discoveryClient)
+			mapper := clientrestmapper.NewDeferredDiscoveryRESTMapper(cached)
+			fakeClient, err := dclient.NewFakeClient(runtime.NewScheme(), nil)
+			require.NoError(t, err)
+			fakeClient.SetDiscovery(cachedScopeDiscovery{
+				IDiscovery: dclient.NewFakeDiscoveryClient(nil),
+				cached:     cached,
+			})
+
+			cp := &contextProvider{
+				client:        fakeClient,
+				cliEvaluation: true,
+				restMapper:    mapper,
+			}
+			cp.SetGenerateContext("test-ngpol", "tenant-ns", "trigger", "tenant-ns", "v1", "", "Namespace", "trigger-uid", false, false)
+
+			err = cp.GenerateResources("tenant-ns", []map[string]any{{
+				"apiVersion": "example.com/v1",
+				"kind":       "WidgetList",
+				"metadata":   map[string]any{"name": "widgets"},
+				"items":      []any{},
+			}})
+			assert.Error(t, err)
+			assert.Contains(t, err.Error(), "cross-scope generation denied")
+			assert.Empty(t, cp.GetGeneratedResources())
+		})
+	}
+}
+
+func TestGenerateResources_DeferredMapperWrapperDoesNotRefreshDiscovery(t *testing.T) {
+	discoveryClient := &clientgodiscoveryfake.FakeDiscovery{
+		Fake: &clienttesting.Fake{Resources: []*metav1.APIResourceList{{
+			GroupVersion: "v1",
+			APIResources: []metav1.APIResource{
+				{Name: "secrets", SingularName: "secret", Kind: "Secret", Namespaced: true},
+			},
+		}}},
+	}
+	cached := memory.NewMemCacheClient(discoveryClient)
+	mapper := clientrestmapper.NewDeferredDiscoveryRESTMapper(cached)
+	findCalls := 0
+	fakeClient, err := dclient.NewFakeClient(runtime.NewScheme(), nil)
+	require.NoError(t, err)
+	fakeClient.SetDiscovery(cachedScopeDiscovery{
+		IDiscovery: dclient.NewFakeDiscoveryClient(nil),
+		cached:     cached,
+		findCalls:  &findCalls,
+	})
+
+	cp := &contextProvider{
+		client:        fakeClient,
+		cliEvaluation: true,
+		restMapper:    mapper,
+	}
+	cp.SetGenerateContext("test-gpol", "", "trigger", "tenant-ns", "v1", "", "ConfigMap", "trigger-uid", false, false)
+
+	require.NoError(t, cp.GenerateResources("test-ns", []map[string]any{{
+		"apiVersion": "v1",
+		"kind":       "SecretList",
+		"metadata":   map[string]any{"name": "secrets"},
+		"items": []any{
+			map[string]any{"apiVersion": "v1", "kind": "Secret", "metadata": map[string]any{"name": "s1"}},
+		},
+	}}))
+	require.Len(t, cp.GetGeneratedResources(), 1)
+	assert.Equal(t, "s1", cp.GetGeneratedResources()[0].GetName())
+	assert.Equal(t, "test-ns", cp.GetGeneratedResources()[0].GetNamespace())
+	assert.Zero(t, findCalls, "wrapper-kind checks must not call FindResources/refetchOnMiss")
+}
+
+func TestGenerateResources_ExplicitMapperNegativeIsAuthoritative(t *testing.T) {
+	mapper := restmapperutils.NewDiscoveryRESTMapper([]*clientrestmapper.APIGroupResources{{
+		Group: metav1.APIGroup{
+			Name:             "example.com",
+			Versions:         []metav1.GroupVersionForDiscovery{{GroupVersion: "example.com/v1", Version: "v1"}},
+			PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "example.com/v1", Version: "v1"},
+		},
+		VersionedResources: map[string][]metav1.APIResource{
+			"v1": {{Name: "cats", SingularName: "cat", Kind: "Cat", Namespaced: true}},
+		},
+	}})
+	fakeClient, err := dclient.NewFakeClient(runtime.NewScheme(), nil)
+	require.NoError(t, err)
+	fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{
+		Group: "other.example.com", Version: "v1", Resource: "catlists",
+	}}))
+
+	cp := &contextProvider{
+		client:        fakeClient,
+		cliEvaluation: true,
+		restMapper:    mapper,
+	}
+	cp.SetGenerateContext("test-gpol", "", "trigger", "tenant-ns", "v1", "", "ConfigMap", "trigger-uid", false, false)
+
+	require.NoError(t, cp.GenerateResources("test-ns", []map[string]any{{
+		"apiVersion": "example.com/v1",
+		"kind":       "CatList",
+		"metadata":   map[string]any{"name": "cats"},
+		"items": []any{
+			map[string]any{"apiVersion": "example.com/v1", "kind": "Cat", "metadata": map[string]any{"name": "felix"}},
+		},
+	}}))
+	require.Len(t, cp.GetGeneratedResources(), 1)
+	assert.Equal(t, "Cat", cp.GetGeneratedResources()[0].GetKind())
+	assert.Equal(t, "test-ns", cp.GetGeneratedResources()[0].GetNamespace())
 }
 
 func TestGenerateResources_DeferredMapperExplicitListKindWithItemsField(t *testing.T) {

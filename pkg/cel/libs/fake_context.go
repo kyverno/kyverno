@@ -125,7 +125,10 @@ func (cp *FakeContextProvider) ListResources(apiVersion, resource, namespace str
 		return nil, kerrors.NewBadRequest(fmt.Sprintf("%s resource not found", gvr.GroupResource()))
 	}
 	selector := k8slabels.SelectorFromSet(labels)
-	var out unstructured.UnstructuredList
+	out := unstructured.UnstructuredList{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "List",
+	}}
 	appendBucket := func(bucket map[string]*unstructured.Unstructured) {
 		// Sort keys so offline CEL indexing (e.g. items[0]) is deterministic.
 		for _, name := range slices.Sorted(maps.Keys(bucket)) {
