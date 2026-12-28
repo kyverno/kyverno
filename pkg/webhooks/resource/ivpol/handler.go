@@ -56,12 +56,15 @@ func New(
 
 // policyNames returns the policy names carried in the webhook URL path.
 func policyNames(ctx context.Context) []string {
-	if params := httprouter.ParamsFromContext(ctx); params != nil {
-		if params := strings.Split(strings.TrimLeft(params.ByName("policies"), "/"), "/"); len(params) != 0 {
-			return params
-		}
+	params := httprouter.ParamsFromContext(ctx)
+	if params == nil {
+		return nil
 	}
-	return nil
+	raw := strings.Trim(params.ByName("policies"), "/")
+	if raw == "" {
+		return nil
+	}
+	return strings.Split(raw, "/")
 }
 
 // MutateClustered serves the /ivpol/mutate route, so it only evaluates cluster scoped policies.
