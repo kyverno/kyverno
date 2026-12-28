@@ -330,7 +330,7 @@ func configMapClient(listErr func() error) *mockDClient {
 // clientset that holds pol's status.
 func reconcileController(t *testing.T, pol *policiesv1beta1.DeletingPolicy, client dclient.Interface, queue workqueue.TypedRateLimitingInterface[any]) (*controller, *versionedfake.Clientset) {
 	t.Helper()
-	provFunc, err := dpolengine.NewProvider(enginecompiler.NewCompiler(), []policiesv1beta1.DeletingPolicyLike{pol}, nil)
+	provFunc, err := dpolengine.NewProvider(enginecompiler.NewCompiler(), []policiesv1beta1.DeletingPolicyLike{pol}, nil, celengine.ExceptionScopeAll)
 	if err != nil {
 		t.Fatalf("provider init failed: %v", err)
 	}
