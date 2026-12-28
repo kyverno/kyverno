@@ -469,6 +469,15 @@ func (c *ApplyCommandConfig) applyCommandHelper(ctx context.Context, out io.Writ
 		httpRequests = append(httpRequests, request)
 	}
 
+	// Only these policy types read the context file. With --continue-on-fail a bad context
+	// file is counted as an error when the provider is built, and the run carries on.
+	usesContext := len(vps)+len(gps)+len(mps)+len(ivps)+len(dps) > 0
+	if !c.Cluster && !c.ContinueOnFail && usesContext {
+		if err := processor.CheckContextOffline(nil, c.ContextPath); err != nil {
+			return nil, nil, skippedInvalidPolicies, nil, err
+		}
+	}
+
 	// Create output files only after loading inputs to avoid truncating existing files on load errors.
 	mutateLogPathIsDir, err := c.getMutateLogPathIsDir()
 	if err != nil {

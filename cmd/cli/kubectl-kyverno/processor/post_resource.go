@@ -17,6 +17,19 @@ import (
 	k8sfield "k8s.io/apimachinery/pkg/util/validation/field"
 )
 
+// newPostResourceMocks converts the context file's postResources, in order.
+func newPostResourceMocks(in []v1alpha1.PostResource) ([]libs.PostResourceMock, error) {
+	mocks := make([]libs.PostResourceMock, 0, len(in))
+	for i, postResource := range in {
+		mock, err := newPostResourceMock(i, postResource)
+		if err != nil {
+			return nil, err
+		}
+		mocks = append(mocks, mock)
+	}
+	return mocks, nil
+}
+
 // newPostResourceMock converts a context file postResources entry into a mock for the
 // fake context provider. Match uses the same assertion trees as checks[].match.
 func newPostResourceMock(i int, in v1alpha1.PostResource) (libs.PostResourceMock, error) {

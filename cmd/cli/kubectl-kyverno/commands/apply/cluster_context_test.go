@@ -51,3 +51,54 @@ func TestApply_ClusterRejectsPostResourcesBeforeTruncatingOutput(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, previous, string(got), "the output file must be left alone")
 }
+
+// Same for an offline run whose postResources don't load.
+func TestApply_InvalidPostResourcesLeavesOutputAlone(t *testing.T) {
+	const (
+		previous   = "output from the last run\n"
+		badContext = `apiVersion: cli.kyverno.io/v1alpha1
+kind: Context
+metadata:
+  name: bad-match
+spec:
+  postResources:
+  - apiVersion: authorization.k8s.io/v1
+    resource: subjectaccessreviews
+    match:
+      "(object.spec.user.startsWith('system:)": true
+    response:
+      status:
+        allowed: true
+`
+	)
+	dir := t.TempDir()
+	output := filepath.Join(dir, "out.yaml")
+	require.NoError(t, os.WriteFile(output, []byte(previous), 0o600))
+	contextPath := filepath.Join(dir, "context.yaml")
+	require.NoError(t, os.WriteFile(contextPath, []byte(badContext), 0o600))
+
+	fixtures := "../../../../../test/cli/test-validating-policy/post-resource-sar"
+	newConfig := func() *ApplyCommandConfig {
+		return &ApplyCommandConfig{
+			PolicyPaths:   []string{filepath.Join(fixtures, "policy.yaml")},
+			ResourcePaths: []string{filepath.Join(fixtures, "resources.yaml")},
+			ContextPath:   contextPath,
+			OutputFile:    output,
+		}
+	}
+
+	_, _, _, _, err := newConfig().applyCommandHelper(context.Background(), io.Discard)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "postResources[0].match")
+	got, err := os.ReadFile(output)
+	require.NoError(t, err)
+	assert.Equal(t, previous, string(got), "the output file must be left alone")
+
+	// --continue-on-fail still counts a bad context file as an error and carries on
+	config := newConfig()
+	config.ContinueOnFail = true
+	rc, _, _, _, err := config.applyCommandHelper(context.Background(), io.Discard)
+	require.NoError(t, err)
+	require.NotNil(t, rc)
+	assert.Positive(t, rc.Error)
+}

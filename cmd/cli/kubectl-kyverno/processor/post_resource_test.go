@@ -74,6 +74,16 @@ func sar(user, name string) map[string]any {
 	}
 }
 
+// responseAllowed returns status.allowed and fails the test when the response doesn't have it.
+func responseAllowed(t *testing.T, out *unstructured.Unstructured) bool {
+	t.Helper()
+	require.NotNil(t, out)
+	allowed, found, err := unstructured.NestedBool(out.Object, "status", "allowed")
+	require.NoError(t, err)
+	require.True(t, found, "response has no status.allowed")
+	return allowed
+}
+
 func TestNewContextProvider_PostResources(t *testing.T) {
 	cp, err := NewContextProvider(nil, nil, nil, writeContext(t, postResourceContext), false, true, nil, nil)
 	require.NoError(t, err, "context file with postResources should load")
@@ -86,14 +96,6 @@ func TestNewContextProvider_PostResources(t *testing.T) {
 		)
 		require.NotPanics(t, func() { out, err = cp.PostResource(apiVersion, resource, namespace, body) })
 		return out, err
-	}
-	allowed := func(out *unstructured.Unstructured) bool {
-		t.Helper()
-		require.NotNil(t, out)
-		v, found, err := unstructured.NestedBool(out.Object, "status", "allowed")
-		require.NoError(t, err)
-		require.True(t, found)
-		return v
 	}
 
 	tests := []struct {
@@ -146,7 +148,7 @@ func TestNewContextProvider_PostResources(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			assert.Equal(t, tt.wantAllowed, allowed(out))
+			assert.Equal(t, tt.wantAllowed, responseAllowed(t, out))
 		})
 	}
 }
@@ -223,16 +225,12 @@ spec:
 		"spec": map[string]any{"groups": []any{"system:authenticated"}},
 	})
 	require.NoError(t, err, "catch-all should answer when an earlier expression errors")
-	allowed, _, err := unstructured.NestedBool(out.Object, "status", "allowed")
-	require.NoError(t, err)
-	assert.False(t, allowed)
+	assert.False(t, responseAllowed(t, out))
 	assert.Contains(t, warnings.String(), "postResources[0].match skipped", "a skipped match is never silent")
 
 	out, err = cp.PostResource("authorization.k8s.io/v1", "subjectaccessreviews", "", sar("system:serviceaccount:team-a:deployer", "x"))
 	require.NoError(t, err)
-	allowed, _, err = unstructured.NestedBool(out.Object, "status", "allowed")
-	require.NoError(t, err)
-	assert.True(t, allowed)
+	assert.True(t, responseAllowed(t, out))
 }
 
 func TestNewContextProvider_PostResources_ClusterClient(t *testing.T) {
@@ -301,9 +299,7 @@ func TestNewContextProvider_PostResources_TypoWarns(t *testing.T) {
 	for range 2 {
 		out, err := cp.PostResource("authorization.k8s.io/v1", "subjectaccessreviews", "", sar("system:serviceaccount:team-a:deployer", "x"))
 		require.NoError(t, err)
-		allowed, _, err := unstructured.NestedBool(out.Object, "status", "allowed")
-		require.NoError(t, err)
-		assert.False(t, allowed, "the catch-all answers")
+		assert.False(t, responseAllowed(t, out), "the catch-all answers")
 	}
 
 	lines := strings.Split(strings.TrimSpace(warnings.String()), "\n")
@@ -355,9 +351,7 @@ func TestNewContextProvider_PostResources_PlainFieldTypoWarns(t *testing.T) {
 	for range 2 {
 		out, err := cp.PostResource("authorization.k8s.io/v1", "subjectaccessreviews", "", sar("system:serviceaccount:team-a:deployer", "x"))
 		require.NoError(t, err)
-		allowed, _, err := unstructured.NestedBool(out.Object, "status", "allowed")
-		require.NoError(t, err)
-		assert.False(t, allowed, "the catch-all answers")
+		assert.False(t, responseAllowed(t, out), "the catch-all answers")
 	}
 
 	lines := strings.Split(strings.TrimSpace(warnings.String()), "\n")
@@ -372,8 +366,9 @@ func TestNewContextProvider_PostResources_PlainMismatchIsQuiet(t *testing.T) {
 	cp, err := NewContextProvider(nil, nil, nil, writeContext(t, content), false, true, nil, nil)
 	require.NoError(t, err)
 
-	_, err = cp.PostResource("authorization.k8s.io/v1", "subjectaccessreviews", "", sar("system:serviceaccount:team-b:deployer", "x"))
+	out, err := cp.PostResource("authorization.k8s.io/v1", "subjectaccessreviews", "", sar("system:serviceaccount:team-b:deployer", "x"))
 	require.NoError(t, err)
+	assert.False(t, responseAllowed(t, out), "the catch-all answers")
 	assert.Empty(t, warnings.String(), "a field that's there w/ a different value is a normal miss")
 }
 

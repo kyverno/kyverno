@@ -51,6 +51,21 @@ func CheckContextForCluster(f billy.Filesystem, contextPath string) error {
 	return nil
 }
 
+// CheckContextOffline fails when the context file at contextPath doesn't load or has an
+// invalid postResources entry. NewContextProvider reports the same errors; this is for
+// callers that have to know before they change anything.
+func CheckContextOffline(f billy.Filesystem, contextPath string) error {
+	if contextPath == "" {
+		return nil
+	}
+	ctx, err := clicontext.Load(f, contextPath)
+	if err != nil {
+		return err
+	}
+	_, err = newPostResourceMocks(ctx.ContextSpec.PostResources)
+	return err
+}
+
 func NewContextProvider(dclient dclient.Interface, restMapper meta.RESTMapper, f billy.Filesystem, contextPath string, registryAccess bool, isFake bool, globalContextEntries map[string]interface{}, httpMockIndex map[string]interface{}) (libs.Context, error) {
 	if dclient != nil && !isFake {
 		// The cluster-backed provider never reads the context file. postResources would be
@@ -109,11 +124,11 @@ func NewContextProvider(dclient dclient.Interface, restMapper meta.RESTMapper, f
 			}
 			fakeContextProvider.AddImageData(imgData.Image, asMap)
 		}
-		for i, postResource := range ctx.ContextSpec.PostResources {
-			mock, err := newPostResourceMock(i, postResource)
-			if err != nil {
-				return nil, err
-			}
+		mocks, err := newPostResourceMocks(ctx.ContextSpec.PostResources)
+		if err != nil {
+			return nil, err
+		}
+		for _, mock := range mocks {
 			fakeContextProvider.AddPostResourceMock(mock)
 		}
 	}
