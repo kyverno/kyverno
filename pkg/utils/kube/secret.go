@@ -49,8 +49,14 @@ func ScopeSecretReferences(secretRefs []string, namespace string) ([]string, err
 	return scoped, nil
 }
 
-// RedactSecret masks keys of data and metadata.annotation fields of Secrets.
+// RedactSecret masks keys of data, stringData, and metadata.annotations fields of Secrets.
 func RedactSecret(resource *unstructured.Unstructured) (unstructured.Unstructured, error) {
+	if resource == nil {
+		return unstructured.Unstructured{}, nil
+	}
+	if resource.Object == nil {
+		return *resource, nil
+	}
 	var secret *corev1.Secret
 	data, err := json.Marshal(resource.Object)
 	if err != nil {
@@ -59,6 +65,9 @@ func RedactSecret(resource *unstructured.Unstructured) (unstructured.Unstructure
 	err = json.Unmarshal(data, &secret)
 	if err != nil {
 		return *resource, fmt.Errorf("unable to convert object to secret: %w", err)
+	}
+	if secret == nil {
+		return *resource, nil
 	}
 	stringSecret := struct {
 		Data map[string]string `json:"string_data"`
@@ -71,23 +80,39 @@ func RedactSecret(resource *unstructured.Unstructured) (unstructured.Unstructure
 		secret.Data[key] = []byte("**REDACTED**")
 		stringSecret.Data[key] = string(secret.Data[key])
 	}
+	for key := range secret.StringData {
+		secret.StringData[key] = "**REDACTED**"
+	}
 	for key := range secret.Annotations {
 		secret.Annotations[key] = "**REDACTED**"
 	}
 	updateSecret := map[string]interface{}{}
 	raw, err := json.Marshal(stringSecret)
 	if err != nil {
-		return *resource, nil
+		return *resource, fmt.Errorf("unable to marshal redacted secret: %w", err)
 	}
 	err = json.Unmarshal(raw, &updateSecret)
 	if err != nil {
 		return *resource, fmt.Errorf("unable to convert object from secret: %w", err)
 	}
 	if secret.Data != nil {
-		v := updateSecret["string_data"].(map[string]interface{})
+		v, ok := updateSecret["string_data"].(map[string]interface{})
+		if !ok {
+			v = make(map[string]interface{})
+		}
 		err = unstructured.SetNestedMap(resource.Object, v, "data")
 		if err != nil {
 			return *resource, fmt.Errorf("failed to set secret.data: %w", err)
+		}
+	}
+	if secret.StringData != nil {
+		redactedStringData := make(map[string]interface{}, len(secret.StringData))
+		for key, val := range secret.StringData {
+			redactedStringData[key] = val
+		}
+		err = unstructured.SetNestedMap(resource.Object, redactedStringData, "stringData")
+		if err != nil {
+			return *resource, fmt.Errorf("failed to set secret.stringData: %w", err)
 		}
 	}
 	if secret.Annotations != nil {
@@ -95,8 +120,11 @@ func RedactSecret(resource *unstructured.Unstructured) (unstructured.Unstructure
 		if err != nil {
 			return *resource, fmt.Errorf("unable to convert metadata to map: %w", err)
 		}
-		updatedMeta := updateSecret["metadata"].(map[string]interface{})
-		err = unstructured.SetNestedMap(metadata, updatedMeta["annotations"].(map[string]interface{}), "annotations")
+		redactedAnnotations := make(map[string]interface{}, len(secret.Annotations))
+		for key, val := range secret.Annotations {
+			redactedAnnotations[key] = val
+		}
+		err = unstructured.SetNestedMap(metadata, redactedAnnotations, "annotations")
 		if err != nil {
 			return *resource, fmt.Errorf("failed to set secret.annotations: %w", err)
 		}

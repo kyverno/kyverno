@@ -190,6 +190,78 @@ func TestRedactSecret_DockerConfigSecret(t *testing.T) {
 	assert.Equal(t, "**REDACTED**", data[".dockerconfigjson"])
 }
 
+func TestRedactSecret_WithStringData(t *testing.T) {
+	resource := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "Secret",
+			"metadata": map[string]interface{}{
+				"name":      "plaintext-secret",
+				"namespace": "default",
+			},
+			"stringData": map[string]interface{}{
+				"password": "super-secret-plaintext-password",
+				"apiKey":   "sk-live-1234567890",
+			},
+		},
+	}
+
+	result, err := RedactSecret(resource)
+	require.NoError(t, err)
+
+	stringData, found, err := unstructured.NestedMap(result.Object, "stringData")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, "**REDACTED**", stringData["password"])
+	assert.Equal(t, "**REDACTED**", stringData["apiKey"])
+}
+
+func TestRedactSecret_EdgeCasesDoNotPanic(t *testing.T) {
+	t.Run("empty_annotations_map", func(t *testing.T) {
+		resource := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "v1",
+				"kind":       "Secret",
+				"metadata": map[string]interface{}{
+					"name":        "empty-annotations-secret",
+					"namespace":   "default",
+					"annotations": map[string]interface{}{},
+				},
+				"data": map[string]interface{}{
+					"token": "dG9rZW4=",
+				},
+			},
+		}
+		var result unstructured.Unstructured
+		var err error
+		require.NotPanics(t, func() {
+			result, err = RedactSecret(resource)
+		})
+		require.NoError(t, err)
+		data, found, err := unstructured.NestedMap(result.Object, "data")
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.Equal(t, "**REDACTED**", data["token"])
+	})
+
+	t.Run("nil_resource_object", func(t *testing.T) {
+		resource := &unstructured.Unstructured{Object: nil}
+		var err error
+		require.NotPanics(t, func() {
+			_, err = RedactSecret(resource)
+		})
+		require.NoError(t, err)
+	})
+
+	t.Run("nil_resource", func(t *testing.T) {
+		var err error
+		require.NotPanics(t, func() {
+			_, err = RedactSecret(nil)
+		})
+		require.NoError(t, err)
+	})
+}
+
 func TestScopeSecretReferences(t *testing.T) {
 	t.Parallel()
 
