@@ -58,6 +58,10 @@ func NewProvider(
 			Policy:         policy,
 			CompiledPolicy: compiled,
 		})
+		// a JSON payload is evaluated without match constraints, so generated rules would run against it too
+		if spec.EvaluationMode() == policieskyvernoio.EvaluationModeJSON {
+			continue
+		}
 		generated, err := autogen.Autogen(policy)
 		if err != nil {
 			return nil, err
