@@ -14,7 +14,11 @@ import (
 	gitutils "github.com/kyverno/kyverno/pkg/utils/git"
 )
 
-func loadTests(paths []string, fileName string, gitBranch string) (test.TestCases, error) {
+func loadTests(paths []string, fileName string, gitBranch string, includeFile test.FileFilter) (test.TestCases, error) {
+	if includeFile != nil {
+		// Shard validation guarantees a single local directory.
+		return test.LoadTestsWithFilter(paths[0], fileName, includeFile)
+	}
 	var tests []test.TestCase
 	for _, path := range paths {
 		t, err := loadTest(path, fileName, gitBranch)
