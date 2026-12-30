@@ -638,58 +638,58 @@ func makeVersionedMAPObjects(
 	switch version {
 	case admissionpolicy.MutatingAdmissionPolicyVersionV1:
 		return &admissionregistrationv1.MutatingAdmissionPolicy{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:            mapName,
-					UID:             mapUID,
-					ResourceVersion: "1",
-					OwnerReferences: mapOwners,
-					Annotations:     map[string]string{"foreign": "keep"},
-				},
-			}, &admissionregistrationv1.MutatingAdmissionPolicyBinding{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:            bindingName,
-					UID:             bindingUID,
-					ResourceVersion: "1",
-					OwnerReferences: bindingOwners,
-					Annotations:     map[string]string{"foreign": "keep"},
-				},
-			}
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            mapName,
+				UID:             mapUID,
+				ResourceVersion: "1",
+				OwnerReferences: mapOwners,
+				Annotations:     map[string]string{"foreign": "keep"},
+			},
+		}, &admissionregistrationv1.MutatingAdmissionPolicyBinding{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            bindingName,
+				UID:             bindingUID,
+				ResourceVersion: "1",
+				OwnerReferences: bindingOwners,
+				Annotations:     map[string]string{"foreign": "keep"},
+			},
+		}
 	case admissionpolicy.MutatingAdmissionPolicyVersionV1beta1:
 		return &admissionregistrationv1beta1.MutatingAdmissionPolicy{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:            mapName,
-					UID:             mapUID,
-					ResourceVersion: "1",
-					OwnerReferences: mapOwners,
-					Annotations:     map[string]string{"foreign": "keep"},
-				},
-			}, &admissionregistrationv1beta1.MutatingAdmissionPolicyBinding{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:            bindingName,
-					UID:             bindingUID,
-					ResourceVersion: "1",
-					OwnerReferences: bindingOwners,
-					Annotations:     map[string]string{"foreign": "keep"},
-				},
-			}
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            mapName,
+				UID:             mapUID,
+				ResourceVersion: "1",
+				OwnerReferences: mapOwners,
+				Annotations:     map[string]string{"foreign": "keep"},
+			},
+		}, &admissionregistrationv1beta1.MutatingAdmissionPolicyBinding{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            bindingName,
+				UID:             bindingUID,
+				ResourceVersion: "1",
+				OwnerReferences: bindingOwners,
+				Annotations:     map[string]string{"foreign": "keep"},
+			},
+		}
 	default:
 		return &admissionregistrationv1alpha1.MutatingAdmissionPolicy{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:            mapName,
-					UID:             mapUID,
-					ResourceVersion: "1",
-					OwnerReferences: mapOwners,
-					Annotations:     map[string]string{"foreign": "keep"},
-				},
-			}, &admissionregistrationv1alpha1.MutatingAdmissionPolicyBinding{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:            bindingName,
-					UID:             bindingUID,
-					ResourceVersion: "1",
-					OwnerReferences: bindingOwners,
-					Annotations:     map[string]string{"foreign": "keep"},
-				},
-			}
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            mapName,
+				UID:             mapUID,
+				ResourceVersion: "1",
+				OwnerReferences: mapOwners,
+				Annotations:     map[string]string{"foreign": "keep"},
+			},
+		}, &admissionregistrationv1alpha1.MutatingAdmissionPolicyBinding{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            bindingName,
+				UID:             bindingUID,
+				ResourceVersion: "1",
+				OwnerReferences: bindingOwners,
+				Annotations:     map[string]string{"foreign": "keep"},
+			},
+		}
 	}
 }
 
