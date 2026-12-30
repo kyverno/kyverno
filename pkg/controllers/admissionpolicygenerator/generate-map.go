@@ -378,10 +378,10 @@ func reconcileMAPVersion[P mapObject[P], B mapObject[B]](
 		}
 		var errs []error
 		if observedMAPErr == nil {
-			errs = append(errs, deleteIfGenerated(ctx, mapName, mpol.GetUID(), policyClient.listerGet, policyClient.delete))
+			errs = append(errs, deleteLiveIfOwned(ctx, mapName, mpol.GetUID(), policyClient))
 		}
 		if observedBindingErr == nil {
-			errs = append(errs, deleteIfGenerated(ctx, mapBindingName, mpol.GetUID(), bindingClient.listerGet, bindingClient.delete))
+			errs = append(errs, deleteLiveIfOwned(ctx, mapBindingName, mpol.GetUID(), bindingClient))
 		}
 		return errors.Join(errs...)
 	}
