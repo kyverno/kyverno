@@ -13,11 +13,16 @@ import (
 	"k8s.io/apimachinery/pkg/util/yaml"
 )
 
+// FileFilter decides whether to load a matching local test file.
+type FileFilter func(path string) (bool, error)
+
 func LoadTests(dirPath string, fileName string) (TestCases, error) {
-	return loadLocalTest(filepath.Clean(dirPath), fileName)
+	return LoadTestsWithFilter(dirPath, fileName, nil)
 }
 
-func loadLocalTest(path string, fileName string) (TestCases, error) {
+// LoadTestsWithFilter selects files before opening them. A nil filter includes all files.
+func LoadTestsWithFilter(dirPath string, fileName string, includeFile FileFilter) (TestCases, error) {
+	path := filepath.Clean(dirPath)
 	var tests []TestCase
 	files, err := os.ReadDir(path)
 	if err != nil {
@@ -25,13 +30,23 @@ func loadLocalTest(path string, fileName string) (TestCases, error) {
 	}
 	for _, file := range files {
 		if file.IsDir() {
-			ps, err := loadLocalTest(filepath.Join(path, file.Name()), fileName)
+			ps, err := LoadTestsWithFilter(filepath.Join(path, file.Name()), fileName, includeFile)
 			if err != nil {
 				return nil, err
 			}
 			tests = append(tests, ps...)
 		} else if file.Name() == fileName {
-			tests = append(tests, LoadTest(nil, filepath.Join(path, fileName))...)
+			filePath := filepath.Join(path, fileName)
+			if includeFile != nil {
+				include, err := includeFile(filePath)
+				if err != nil {
+					return nil, err
+				}
+				if !include {
+					continue
+				}
+			}
+			tests = append(tests, LoadTest(nil, filePath)...)
 		}
 	}
 	return tests, nil

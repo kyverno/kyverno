@@ -20,6 +20,7 @@ import (
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/output/table"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/report"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/source"
+	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/test"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/test/filter"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	openreportsv1alpha1 "github.com/openreports/reports-api/apis/openreports.io/v1alpha1"
@@ -33,6 +34,7 @@ var ansiRegex = regexp.MustCompile("[\u001B\u009B][[\\]()#;?]*(?:(?:[a-zA-Z0-9]*
 func Command() *cobra.Command {
 	var testCase, outputFormat string
 	var fileName, gitBranch string
+	var shardIndex, shardCount int
 	var registryAccess, failOnly, removeColor, detailedResults, requireTests, warningsAsErrors bool
 	cmd := &cobra.Command{
 		Use:          "test [local folder or git repository]...",
@@ -42,14 +44,24 @@ func Command() *cobra.Command {
 		Args:         cobra.MinimumNArgs(1),
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, dirPath []string) (err error) {
+			var includeFile test.FileFilter
+			if cmd.Flags().Changed("shard-index") {
+				if err := validateShard(dirPath, shardIndex, shardCount); err != nil {
+					return err
+				}
+				includeFile = shardFilter(dirPath[0], shardIndex, shardCount)
+			}
 			if len(outputFormat) > 0 {
 				removeColor = true
 			}
 			color.Init(removeColor)
-			return testCommandExecute(cmd.Context(), cmd.OutOrStdout(), dirPath, fileName, gitBranch, testCase, outputFormat, registryAccess, failOnly, detailedResults, requireTests, removeColor, warningsAsErrors)
+			return testCommandExecute(cmd.Context(), cmd.OutOrStdout(), dirPath, fileName, gitBranch, includeFile, testCase, outputFormat, registryAccess, failOnly, detailedResults, requireTests, removeColor, warningsAsErrors)
 		},
 	}
 	cmd.Flags().StringVarP(&fileName, "file-name", "f", "kyverno-test.yaml", "Test filename")
+	cmd.Flags().IntVar(&shardIndex, "shard-index", 0, "One-based index of the shard to run (requires --shard-count)")
+	cmd.Flags().IntVar(&shardCount, "shard-count", 0, "Number of shards for a single local test directory (requires --shard-index)")
+	cmd.MarkFlagsRequiredTogether("shard-index", "shard-count")
 	cmd.Flags().StringVarP(&gitBranch, "git-branch", "b", "", "Test github repository branch")
 	cmd.Flags().StringVarP(&testCase, "test-case-selector", "t", "policy=*,rule=*,resource=*", "Filter test cases to run")
 	cmd.Flags().StringVarP(&outputFormat, "output-format", "o", "", fmt.Sprintf("Specifies the output format (%s)", strings.Join(outputFormats.Names(""), ", ")))
@@ -67,6 +79,19 @@ func Command() *cobra.Command {
 	return cmd
 }
 
+func validateShard(paths []string, index, count int) error {
+	if count < 1 {
+		return fmt.Errorf("--shard-count must be at least 1, got %d", count)
+	}
+	if index < 1 || index > count {
+		return fmt.Errorf("--shard-index must be between 1 and --shard-count (%d), got %d", count, index)
+	}
+	if len(paths) != 1 || source.IsGit(paths[0]) || source.IsOCI(paths[0]) {
+		return errors.New("sharding requires a single local test directory")
+	}
+	return nil
+}
+
 type resultCounts struct {
 	Skip int
 	Pass int
@@ -79,6 +104,7 @@ func testCommandExecute(
 	dirPath []string,
 	fileName string,
 	gitBranch string,
+	includeFile test.FileFilter,
 	testCase string,
 	outputFormat string,
 	registryAccess bool,
@@ -124,7 +150,7 @@ func testCommandExecute(
 		}
 	}
 	// load tests
-	tests, err := loadTests(dirPath, fileName, gitBranch)
+	tests, err := loadTests(dirPath, fileName, gitBranch, includeFile)
 	if err != nil {
 		fmt.Fprintln(out)
 		fmt.Fprintln(out, color.BoldRed("Error loading tests:"), err)

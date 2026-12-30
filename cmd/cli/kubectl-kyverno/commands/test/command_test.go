@@ -30,6 +30,90 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
+func TestCommandShardValidation(t *testing.T) {
+	for _, tc := range []struct {
+		args string
+		want string
+	}{
+		{". --shard-index 1", "shard-count"},
+		{". --shard-count 2", "shard-index"},
+		{". --shard-index 0 --shard-count 2", "--shard-index must be"},
+		{". --shard-index -1 --shard-count 2", "--shard-index must be"},
+		{". --shard-index 3 --shard-count 2", "--shard-index must be"},
+		{". --shard-index 1 --shard-count 0", "--shard-count must be"},
+		{". --shard-index 1 --shard-count -1", "--shard-count must be"},
+		{". --shard-index x --shard-count 2", "invalid argument"},
+		{"a b --shard-index 1 --shard-count 2", "single local test directory"},
+		{"https://example.org/org/repo --shard-index 1 --shard-count 2", "single local test directory"},
+		{"oci://example.org/tests --shard-index 1 --shard-count 2", "single local test directory"},
+	} {
+		t.Run(tc.args, func(t *testing.T) {
+			cmd := Command()
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs(strings.Fields(tc.args))
+			require.ErrorContains(t, cmd.Execute(), tc.want)
+		})
+	}
+}
+
+func TestCommandShardDiscovery(t *testing.T) {
+	original := fatihcolor.NoColor
+	t.Cleanup(func() {
+		fatihcolor.NoColor = original
+		color.Init(original)
+	})
+	root := t.TempDir()
+	fixture := filepath.Join("..", "..", "..", "..", "..", "test", "cli", "test-validating-policy", "check-deployment-labels")
+	// b belongs to shard 1 and a belongs to shard 2.
+	require.NoError(t, os.CopyFS(filepath.Join(root, "b"), os.DirFS(fixture)))
+	run := func(args ...string) (string, error) {
+		var out bytes.Buffer
+		cmd := Command()
+		cmd.SetOut(&out)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs(append([]string{root, "--remove-color"}, args...))
+		err := cmd.Execute()
+		return out.String(), err
+	}
+
+	baseline, err := run()
+	require.NoError(t, err)
+	require.Contains(t, baseline, "2 tests passed")
+	out, err := run("--shard-index=1", "--shard-count=1")
+	require.NoError(t, err)
+	require.Equal(t, baseline, out)
+
+	out, err = run("--shard-index=2", "--shard-count=2")
+	require.NoError(t, err)
+	require.Contains(t, out, "No test yamls available")
+	_, err = run("--shard-index=2", "--shard-count=2", "--require-tests")
+	require.ErrorContains(t, err, "no tests found")
+
+	other := filepath.Join(root, "a")
+	require.NoError(t, os.CopyFS(other, os.DirFS(fixture)))
+	manifest := filepath.Join(other, "kyverno-test.yaml")
+	data, err := os.ReadFile(manifest)
+	require.NoError(t, err)
+	wrong := bytes.Replace(data, []byte("result: fail"), []byte("result: pass"), 1)
+	require.NoError(t, os.WriteFile(manifest, wrong, 0o600))
+	out, err = run("--shard-index=2", "--shard-count=2")
+	require.ErrorContains(t, err, "1 tests failed")
+	require.Contains(t, out, "bad-deployment")
+	out, err = run("--shard-index=1", "--shard-count=2")
+	require.NoError(t, err)
+	require.Equal(t, baseline, out)
+
+	require.NoError(t, os.WriteFile(manifest, []byte("invalid: ["), 0o600))
+	out, err = run("--shard-index=1", "--shard-count=2", "--test-case-selector=resource=good-deployment", "-o", "json")
+	require.NoError(t, err)
+	require.Contains(t, out, `"RESOURCE":`)
+	require.Contains(t, out, "good-deployment")
+	require.NotContains(t, out, "bad-deployment")
+	out, err = run("--shard-index=2", "--shard-count=2")
+	require.ErrorContains(t, err, "errors after loading tests")
+	require.Contains(t, out, manifest)
+}
+
 func TestCommandWithInvalidArg(t *testing.T) {
 	cmd := Command()
 	assert.NotNil(t, cmd)
