@@ -255,8 +255,9 @@ func (c *controller) reconcile(ctx context.Context, logger logr.Logger, key, nam
 		if !generateMutatingAdmissionPolicy {
 			if !mpol.Spec.GenerateMutatingAdmissionPolicyEnabled() {
 				// a policy that changed owners and back can still be marked as generated after its
-				// MutatingAdmissionPolicy was deleted, so clear the flag or the webhook skips the policy
-				if !mpol.Status.Generated {
+				// MutatingAdmissionPolicy was deleted, so clear the flag or the webhook skips the policy;
+				// also continue cleanup if owned generated resources still exist after a partial delete failure.
+				if !mpol.Status.Generated && !c.hasOwnedGeneratedMAP(mpol) {
 					return nil
 				}
 			} else {

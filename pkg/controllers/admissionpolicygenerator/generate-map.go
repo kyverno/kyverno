@@ -58,6 +58,32 @@ func (c *controller) preferredMAPVersion() (admissionpolicy.MutatingAdmissionPol
 	return "", false
 }
 
+func (c *controller) hasOwnedGeneratedMAP(mpol *policiesv1beta1.MutatingPolicy) bool {
+	version, ok := c.preferredMAPVersion()
+	if !ok {
+		return false
+	}
+	mapName := "mpol-" + mpol.GetName()
+	bindingName := constructBindingName(mapName)
+	check := func(name string, get func(string) (metav1.Object, error)) bool {
+		obj, err := get(name)
+		return err == nil && isOwnedBy(obj, mpol.GetUID())
+	}
+	switch version {
+	case admissionpolicy.MutatingAdmissionPolicyVersionV1:
+		return check(mapName, func(n string) (metav1.Object, error) { return c.getMutatingAdmissionPolicyV1(n) }) ||
+			check(bindingName, func(n string) (metav1.Object, error) { return c.getMutatingAdmissionPolicyBindingV1(n) })
+	case admissionpolicy.MutatingAdmissionPolicyVersionV1beta1:
+		return check(mapName, func(n string) (metav1.Object, error) { return c.getMutatingAdmissionPolicyBeta(n) }) ||
+			check(bindingName, func(n string) (metav1.Object, error) { return c.getMutatingAdmissionPolicyBindingBeta(n) })
+	case admissionpolicy.MutatingAdmissionPolicyVersionV1alpha1:
+		return check(mapName, func(n string) (metav1.Object, error) { return c.getMutatingAdmissionPolicy(n) }) ||
+			check(bindingName, func(n string) (metav1.Object, error) { return c.getMutatingAdmissionPolicyBinding(n) })
+	default:
+		return false
+	}
+}
+
 func (c *controller) handleMAPGeneration(ctx context.Context, mpol *policiesv1beta1.MutatingPolicy) error {
 	version, ok := c.preferredMAPVersion()
 	if !ok {

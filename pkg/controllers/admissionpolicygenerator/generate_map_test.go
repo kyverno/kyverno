@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/admissionpolicy"
 	versionedfake "github.com/kyverno/kyverno/pkg/client/clientset/versioned/fake"
@@ -1101,5 +1102,63 @@ func TestHandleMAPGeneration_OwnershipFailureAndRecoveryPaths(t *testing.T) {
 		gotMPol, err := kyvernoClient.PoliciesV1beta1().MutatingPolicies().Get(ctx, polName, metav1.GetOptions{})
 		require.NoError(t, err)
 		assert.True(t, gotMPol.Status.Generated)
+	})
+
+	t.Run("reconcile retries cleanup when delete fails after status.generated becomes false", func(t *testing.T) {
+		ctx := context.Background()
+		mpol := &policiesv1beta1.MutatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: polName, UID: uidNew},
+			Spec: policiesv1beta1.MutatingPolicySpec{
+				MatchConstraints: podsMatchConstraints(),
+			},
+			Status: policiesv1beta1.MutatingPolicyStatus{Generated: true},
+		}
+		ownedMAP := &admissionregistrationv1.MutatingAdmissionPolicy{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            mapName,
+				UID:             "owned-map-uid",
+				ResourceVersion: "1",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "MutatingPolicy", Name: polName, UID: uidNew}},
+			},
+		}
+		ownedBinding := &admissionregistrationv1.MutatingAdmissionPolicyBinding{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            bindingName,
+				UID:             bindUID,
+				ResourceVersion: "1",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "MutatingPolicy", Name: polName, UID: uidNew}},
+			},
+		}
+		kubeClient := kubefake.NewSimpleClientset(ownedMAP, ownedBinding)
+		c, kyvernoClient := newMAPControllerForVersion(t, admissionpolicy.MutatingAdmissionPolicyVersionV1, mpol, kubeClient, ownedMAP, ownedBinding)
+		mpolIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+		require.NoError(t, mpolIndexer.Add(mpol.DeepCopy()))
+		c.mpolLister = policiesv1beta1listers.NewMutatingPolicyLister(mpolIndexer)
+
+		var failBindDelete atomic.Bool
+		failBindDelete.Store(true)
+		kubeClient.PrependReactor("delete", "mutatingadmissionpolicybindings", func(action clienttesting.Action) (bool, runtime.Object, error) {
+			if failBindDelete.Swap(false) {
+				return true, nil, errors.New("transient binding delete error")
+			}
+			return false, nil, nil
+		})
+
+		// First reconcile clears status.generated=false, deletes MAP, and fails on binding delete.
+		err := c.reconcile(ctx, logr.Discard(), "MutatingPolicy/"+polName, "", polName)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "transient binding delete error")
+
+		updated, statusErr := kyvernoClient.PoliciesV1beta1().MutatingPolicies().Get(ctx, polName, metav1.GetOptions{})
+		require.NoError(t, statusErr)
+		assert.False(t, updated.Status.Generated)
+
+		// Update the cached policy to reflect status.generated=false on retry.
+		require.NoError(t, mpolIndexer.Update(updated.DeepCopy()))
+
+		// Retry reconcile must still finish deleting the stranded binding even though status.generated is false.
+		require.NoError(t, c.reconcile(ctx, logr.Discard(), "MutatingPolicy/"+polName, "", polName))
+		_, bindErr := kubeClient.AdmissionregistrationV1().MutatingAdmissionPolicyBindings().Get(ctx, bindingName, metav1.GetOptions{})
+		assert.True(t, apierrors.IsNotFound(bindErr))
 	})
 }
