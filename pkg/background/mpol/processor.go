@@ -19,6 +19,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/breaker"
 	"github.com/kyverno/kyverno/pkg/cel/compiler"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
+	"github.com/kyverno/kyverno/pkg/cel/matching"
 	celpolicies "github.com/kyverno/kyverno/pkg/cel/policies"
 	mpolengine "github.com/kyverno/kyverno/pkg/cel/policies/mpol/engine"
 	"github.com/kyverno/kyverno/pkg/cel/requestbudget"
@@ -257,10 +258,28 @@ func (p *processor) Process(ur *kyvernov2.UpdateRequest) error {
 	if ns := mpol.GetNamespace(); ns != "" {
 		scopePredicate = mpolengine.NamespacedPolicy(ns)
 	}
+	// Exclusions come from whichever constraints describe the targets. Without a
+	// separate target definition, that includes matchConstraints.
+	tc := mpol.GetTargetMatchConstraints()
+	excludes := tc.ExcludeResourceRules
+	if len(tc.ResourceRules) == 0 && tc.Expression == "" {
+		excludes = slices.Concat(mpol.GetMatchConstraints().ExcludeResourceRules, excludes)
+	}
 	for _, target := range targets {
 		object := &target.object
 		if p.configuration != nil && p.configuration.ToFilter(object.GroupVersionKind(), target.subresource, object.GetNamespace(), object.GetName()) {
 			logger.V(4).Info("target resource is filtered out by resource filters", "kind", object.GetKind(), "namespace", object.GetNamespace(), "name", object.GetName(), "mpol", ur.Spec.GetPolicyKey())
+			continue
+		}
+		// mutate-existing always writes with UPDATE, so exclusions are matched as one
+		attr := admission.NewAttributesRecord(object, nil, object.GroupVersionKind(), object.GetNamespace(), object.GetName(),
+			target.parentResource, target.subresource, admission.Update, nil, false, nil)
+		excluded, err := matching.IsExcluded(excludes, attr)
+		if err != nil {
+			failures = append(failures, fmt.Errorf("failed to check exclusions for mpol %s: %v", ur.Spec.GetPolicyKey(), err))
+			continue
+		}
+		if excluded {
 			continue
 		}
 		evaluate := func(object *unstructured.Unstructured) (mpolengine.EngineResponse, error) {
