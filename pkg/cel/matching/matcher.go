@@ -76,6 +76,11 @@ func (m *matcher) Match(criteria matching.MatchCriteria, attr admission.Attribut
 	return true, nil
 }
 
+// IsExcluded reports whether attr matches any of the given exclude rules.
+func IsExcluded(rules []admissionregistrationv1.NamedRuleWithOperations, attr admission.Attributes) (bool, error) {
+	return matchesResourceRules(rules, attr, false)
+}
+
 func matchesResourceRules(namedRules []admissionregistrationv1.NamedRuleWithOperations, attr admission.Attributes, allowGeneratedName bool) (bool, error) {
 	for _, namedRule := range namedRules {
 		rule := namedRule.RuleWithOperations
