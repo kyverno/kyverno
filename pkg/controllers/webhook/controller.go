@@ -1159,47 +1159,58 @@ func (c *controller) buildForJSONPoliciesValidation(cfg config.Configuration, ca
 		return nil, err
 	}
 	if len(mpolExisting) > 0 || len(nmpolExisting) > 0 {
-		// Gate initial registration of /mpol-existing and /nmpol-existing until all admission
-		// controller replicas are updated and available. During a rolling upgrade with
-		// maxUnavailable > 0, Deployment.Status.Replicas can equal Spec.Replicas while
-		// old pods (without these routes) are still serving the Service and would return
-		// HTTP 404, rejecting failurePolicy: Fail requests.
+		// Gate initial registration of /mpol-existing and /nmpol-existing on old
+		// ReplicaSet pods being gone so old pods without these routes cannot return
+		// HTTP 404 to failurePolicy: Fail requests during a rolling upgrade (including
+		// maxUnavailable > 0, where Status.Replicas can equal Spec.Replicas while old
+		// pods still serve).
 		//
-		// If the webhooks are already registered, preserve them while convergence is
-		// incomplete so a temporary replica availability drop never disables working
-		// mutate-existing webhooks cluster-wide.
-		if !c.isRolloutComplete() {
-			logger.V(2).Info("deferring mutate-existing validating webhook updates until admission controller rollout completes")
-			result.Webhooks = append(result.Webhooks, c.preservedMutateExistingWebhooks(len(mpolExisting) > 0, len(nmpolExisting) > 0)...)
-			c.enqueueResourceWebhooks(1 * time.Second)
-		} else {
-			mpolWebhooks := buildWebhookRules(cfg,
-				c.server,
-				config.MutatingPolicyValidateWebhookName,
-				"/mpol-existing",
-				c.servicePort,
-				c.defaultTimeout,
-				caBundle,
-				mpolExisting,
-				c.celExpressionCache)
-			for i := range mpolWebhooks {
-				mpolWebhooks[i].Rules = sortedRules(deDuplicatedRules(mpolWebhooks[i].Rules))
-			}
-			result.Webhooks = append(result.Webhooks, mpolWebhooks...)
+		// Once a scope's webhooks are already registered, rebuild them normally even if
+		// a replica is unavailable or a rollout is in progress so policy additions,
+		// deletions, and CA bundle rotations are never frozen.
+		hasOldPods := c.hasOldPodsServing()
+		mpolRegistered, nmpolRegistered := c.registeredMutateExistingScopes()
 
-			nmpolWebhooks := buildWebhookRules(cfg,
-				c.server,
-				config.NamespacedMutatingPolicyValidateWebhookName,
-				"/nmpol-existing",
-				c.servicePort,
-				c.defaultTimeout,
-				caBundle,
-				nmpolExisting,
-				c.celExpressionCache)
-			for i := range nmpolWebhooks {
-				nmpolWebhooks[i].Rules = sortedRules(deDuplicatedRules(nmpolWebhooks[i].Rules))
+		if len(mpolExisting) > 0 {
+			if !mpolRegistered && hasOldPods {
+				logger.V(2).Info("deferring /mpol-existing validating webhook registration while old admission controller pods are still serving")
+				c.enqueueResourceWebhooks(1 * time.Second)
+			} else {
+				mpolWebhooks := buildWebhookRules(cfg,
+					c.server,
+					config.MutatingPolicyValidateWebhookName,
+					"/mpol-existing",
+					c.servicePort,
+					c.defaultTimeout,
+					caBundle,
+					mpolExisting,
+					c.celExpressionCache)
+				for i := range mpolWebhooks {
+					mpolWebhooks[i].Rules = sortedRules(deDuplicatedRules(mpolWebhooks[i].Rules))
+				}
+				result.Webhooks = append(result.Webhooks, mpolWebhooks...)
 			}
-			result.Webhooks = append(result.Webhooks, nmpolWebhooks...)
+		}
+
+		if len(nmpolExisting) > 0 {
+			if !nmpolRegistered && hasOldPods {
+				logger.V(2).Info("deferring /nmpol-existing validating webhook registration while old admission controller pods are still serving")
+				c.enqueueResourceWebhooks(1 * time.Second)
+			} else {
+				nmpolWebhooks := buildWebhookRules(cfg,
+					c.server,
+					config.NamespacedMutatingPolicyValidateWebhookName,
+					"/nmpol-existing",
+					c.servicePort,
+					c.defaultTimeout,
+					caBundle,
+					nmpolExisting,
+					c.celExpressionCache)
+				for i := range nmpolWebhooks {
+					nmpolWebhooks[i].Rules = sortedRules(deDuplicatedRules(nmpolWebhooks[i].Rules))
+				}
+				result.Webhooks = append(result.Webhooks, nmpolWebhooks...)
+			}
 		}
 	}
 
@@ -1419,45 +1430,45 @@ func (c *controller) getNamespacedMutateExistingPolicies() ([]engineapi.GenericP
 	return nmpols, nil
 }
 
-func (c *controller) preservedMutateExistingWebhooks(preserveClustered, preserveNamespaced bool) []admissionregistrationv1.ValidatingWebhook {
+func (c *controller) registeredMutateExistingScopes() (clustered, namespaced bool) {
 	if c.vwcLister == nil {
-		return nil
+		return false, false
 	}
 	existing, err := c.vwcLister.Get(config.ValidatingWebhookConfigurationName)
 	if err != nil || existing == nil {
-		return nil
+		return false, false
 	}
-	var preserved []admissionregistrationv1.ValidatingWebhook
 	for _, w := range existing.Webhooks {
-		if preserveClustered && strings.HasPrefix(w.Name, config.MutatingPolicyValidateWebhookName) {
-			preserved = append(preserved, *w.DeepCopy())
-		} else if preserveNamespaced && strings.HasPrefix(w.Name, config.NamespacedMutatingPolicyValidateWebhookName) {
-			preserved = append(preserved, *w.DeepCopy())
+		if strings.HasPrefix(w.Name, config.MutatingPolicyValidateWebhookName) {
+			clustered = true
+		} else if strings.HasPrefix(w.Name, config.NamespacedMutatingPolicyValidateWebhookName) {
+			namespaced = true
+		}
+		if clustered && namespaced {
+			return true, true
 		}
 	}
-	return preserved
+	return clustered, namespaced
 }
 
-func (c *controller) isRolloutComplete() bool {
+// hasOldPodsServing reports whether non-terminated pods from an older ReplicaSet
+// may still be serving the admission controller Service. It intentionally ignores
+// AvailableReplicas so a stuck new replica does not block initial registration once
+// all old pods are gone.
+func (c *controller) hasOldPodsServing() bool {
 	if c.runtime != nil && c.runtime.IsDebug() {
-		return true
+		return false
 	}
 	if c.deploymentLister == nil {
-		return false
+		return true
 	}
 	deployment, err := c.deploymentLister.Deployments(config.KyvernoNamespace()).Get(config.KyvernoDeploymentName())
 	if err != nil {
 		logger.Error(err, "failed to get admission controller deployment for rollout check")
-		return false
+		return true
 	}
-	var desired int32 = 1
-	if deployment.Spec.Replicas != nil {
-		desired = *deployment.Spec.Replicas
-	}
-	return deployment.Status.ObservedGeneration >= deployment.Generation &&
-		deployment.Status.Replicas == desired &&
-		deployment.Status.UpdatedReplicas == desired &&
-		deployment.Status.AvailableReplicas == desired
+	return deployment.Status.ObservedGeneration < deployment.Generation ||
+		deployment.Status.Replicas > deployment.Status.UpdatedReplicas
 }
 
 func (c *controller) getLease() (*coordinationv1.Lease, error) {

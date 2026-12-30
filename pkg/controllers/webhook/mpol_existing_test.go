@@ -200,12 +200,33 @@ func TestBuildForJSONPoliciesValidation_MutateExistingRolloutGate(t *testing.T) 
 		assert.Equal(t, "/nmpol-existing/eligible-nmpol", *vwc.Webhooks[1].ClientConfig.Service.Path)
 	})
 
-	t.Run("preserves already-registered mutate-existing webhooks during temporary availability drop", func(t *testing.T) {
+	t.Run("registers initially when old pods are gone even if one new replica is unavailable", func(t *testing.T) {
 		deploy := testDeployment(2, 2, 3, 3, 3, 2)
 		c, q := newMutateExistingTestController(
 			t,
 			deploy,
 			[]*policiesv1beta1.MutatingPolicy{eligibleMPOL},
+			[]*policiesv1beta1.NamespacedMutatingPolicy{eligibleNMPOL},
+		)
+		vwc := &admissionregistrationv1.ValidatingWebhookConfiguration{}
+		_, err := c.buildForJSONPoliciesValidation(config.NewDefaultConfiguration(false), nil, vwc)
+		require.NoError(t, err)
+		require.Len(t, vwc.Webhooks, 2, "must register once all old pods are gone even if one new replica is unhealthy")
+		assert.Equal(t, config.MutatingPolicyValidateWebhookName+"-fail", vwc.Webhooks[0].Name)
+		assert.Equal(t, config.NamespacedMutatingPolicyValidateWebhookName+"-fail", vwc.Webhooks[1].Name)
+		assert.Empty(t, q.added)
+	})
+
+	t.Run("rebuilds already-registered webhooks normally while a replica is down", func(t *testing.T) {
+		deploy := testDeployment(2, 2, 3, 3, 1, 2)
+		addedMPOL := eligibleMPOL.DeepCopy()
+		addedMPOL.Name = "added-mpol"
+		newCA := []byte("rotated-ca-bundle")
+
+		c, _ := newMutateExistingTestController(
+			t,
+			deploy,
+			[]*policiesv1beta1.MutatingPolicy{addedMPOL},
 			[]*policiesv1beta1.NamespacedMutatingPolicy{eligibleNMPOL},
 		)
 		existingVWC := &admissionregistrationv1.ValidatingWebhookConfiguration{
@@ -214,13 +235,15 @@ func TestBuildForJSONPoliciesValidation_MutateExistingRolloutGate(t *testing.T) 
 				{
 					Name: config.MutatingPolicyValidateWebhookName + "-fail",
 					ClientConfig: admissionregistrationv1.WebhookClientConfig{
-						Service: &admissionregistrationv1.ServiceReference{Path: ptr.To("/mpol-existing/eligible-mpol")},
+						CABundle: []byte("stale-ca-bundle"),
+						Service:  &admissionregistrationv1.ServiceReference{Path: ptr.To("/mpol-existing/deleted-mpol")},
 					},
 				},
 				{
 					Name: config.NamespacedMutatingPolicyValidateWebhookName + "-fail",
 					ClientConfig: admissionregistrationv1.WebhookClientConfig{
-						Service: &admissionregistrationv1.ServiceReference{Path: ptr.To("/nmpol-existing/eligible-nmpol")},
+						CABundle: []byte("stale-ca-bundle"),
+						Service:  &admissionregistrationv1.ServiceReference{Path: ptr.To("/nmpol-existing/eligible-nmpol")},
 					},
 				},
 				{
@@ -233,11 +256,17 @@ func TestBuildForJSONPoliciesValidation_MutateExistingRolloutGate(t *testing.T) 
 		c.vwcLister = admissionregistrationv1listers.NewValidatingWebhookConfigurationLister(vwcIndexer)
 
 		vwc := &admissionregistrationv1.ValidatingWebhookConfiguration{}
-		_, err := c.buildForJSONPoliciesValidation(config.NewDefaultConfiguration(false), nil, vwc)
+		_, err := c.buildForJSONPoliciesValidation(config.NewDefaultConfiguration(false), newCA, vwc)
 		require.NoError(t, err)
-		require.Len(t, vwc.Webhooks, 2, "must preserve already-registered mutate-existing webhooks during temporary availability drop")
+		require.Len(t, vwc.Webhooks, 2, "must rebuild already-registered mutate-existing webhooks normally")
+
 		assert.Equal(t, config.MutatingPolicyValidateWebhookName+"-fail", vwc.Webhooks[0].Name)
+		require.NotNil(t, vwc.Webhooks[0].ClientConfig.Service)
+		require.NotNil(t, vwc.Webhooks[0].ClientConfig.Service.Path)
+		assert.Equal(t, "/mpol-existing/added-mpol", *vwc.Webhooks[0].ClientConfig.Service.Path, "new policy must be added and deleted policy removed")
+		assert.Equal(t, newCA, vwc.Webhooks[0].ClientConfig.CABundle, "CA bundle must be refreshed")
+
 		assert.Equal(t, config.NamespacedMutatingPolicyValidateWebhookName+"-fail", vwc.Webhooks[1].Name)
-		assert.NotEmpty(t, q.added, "must still requeue until full availability returns")
+		assert.Equal(t, newCA, vwc.Webhooks[1].ClientConfig.CABundle, "CA bundle must be refreshed for namespaced webhook")
 	})
 }
