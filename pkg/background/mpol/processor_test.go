@@ -3569,3 +3569,92 @@ func TestProcess_WarningEventUsesObjectUIDNotAdmissionRequestUID(t *testing.T) {
 		})
 	}
 }
+
+// TestProcess_ExcludeResourceRules checks that mutate-existing does not write to targets
+// matched by excludeResourceRules (https://github.com/kyverno/kyverno/issues/19515).
+func TestProcess_ExcludeResourceRules(t *testing.T) {
+	configMaps := func(operation admissionregistrationv1.OperationType, names ...string) []admissionregistrationv1.NamedRuleWithOperations {
+		return []admissionregistrationv1.NamedRuleWithOperations{{
+			ResourceNames: names,
+			RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+				Operations: []admissionregistrationv1.OperationType{operation},
+				Rule: admissionregistrationv1.Rule{
+					APIGroups:   []string{""},
+					APIVersions: []string{"v1"},
+					Resources:   []string{"configmaps"},
+				},
+			},
+		}}
+	}
+	all := configMaps(admissionregistrationv1.Update)
+	excludeOnUpdate := configMaps(admissionregistrationv1.Update, "protected")
+	both := []string{"ConfigMap|default/control", "ConfigMap|default/protected"}
+	controlOnly := []string{"ConfigMap|default/control"}
+
+	tests := []struct {
+		name   string
+		match  admissionregistrationv1.MatchResources
+		target *policiesv1beta1.TargetMatchConstraints
+		want   []string
+	}{{
+		name:  "matchConstraints exclusion applies when it describes the targets",
+		match: admissionregistrationv1.MatchResources{ResourceRules: all, ExcludeResourceRules: excludeOnUpdate},
+		want:  controlOnly,
+	}, {
+		name:  "CREATE-only exclusion does not apply to an update",
+		match: admissionregistrationv1.MatchResources{ResourceRules: all, ExcludeResourceRules: configMaps(admissionregistrationv1.Create, "protected")},
+		want:  both,
+	}, {
+		name:  "targetMatchConstraints exclusion applies",
+		match: admissionregistrationv1.MatchResources{ResourceRules: all},
+		target: &policiesv1beta1.TargetMatchConstraints{
+			MatchResources: admissionregistrationv1.MatchResources{ResourceRules: all, ExcludeResourceRules: excludeOnUpdate},
+		},
+		want: controlOnly,
+	}, {
+		name:  "matchConstraints exclusion is ignored when targets are defined separately",
+		match: admissionregistrationv1.MatchResources{ResourceRules: all, ExcludeResourceRules: excludeOnUpdate},
+		target: &policiesv1beta1.TargetMatchConstraints{
+			MatchResources: admissionregistrationv1.MatchResources{ResourceRules: all},
+		},
+		want: both,
+	}}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			scheme.AddKnownTypeWithName(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}, &unstructured.Unstructured{})
+			scheme.AddKnownTypeWithName(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMapList"}, &unstructured.UnstructuredList{})
+			fakeClient, err := dclient.NewFakeClient(scheme,
+				map[schema.GroupVersionResource]string{{Version: "v1", Resource: "configmaps"}: "ConfigMapList"},
+				unstructuredObj("v1", "ConfigMap", "default", "control"),
+				unstructuredObj("v1", "ConfigMap", "default", "protected"))
+			require.NoError(t, err)
+			fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "pods"}}))
+			client := &targetTrackingClient{Interface: fakeClient}
+
+			restMapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Version: "v1"}})
+			restMapper.Add(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}, meta.RESTScopeNamespace)
+
+			mpol := &policiesv1beta1.MutatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "exclusion"},
+				Spec: policiesv1beta1.MutatingPolicySpec{
+					MatchConstraints:       &tt.match,
+					TargetMatchConstraints: tt.target,
+				},
+			}
+			sc := &fakeStatusControl{}
+			p := NewProcessor(client, fake.NewSimpleClientset(mpol), labellingEngine{}, restMapper,
+				&libs.FakeContextProvider{}, sc, event.NewFake(), nil)
+
+			require.NoError(t, p.Process(&kyvernov2.UpdateRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "ur-exclusion", Namespace: "kyverno"},
+				Spec:       kyvernov2.UpdateRequestSpec{Policy: "exclusion"},
+			}))
+
+			assert.ElementsMatch(t, tt.want, client.writes)
+			assert.True(t, sc.successCalled)
+			assert.False(t, sc.failedCalled)
+		})
+	}
+}
