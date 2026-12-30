@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-logr/logr"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	"github.com/kyverno/kyverno/pkg/breaker"
 	celengine "github.com/kyverno/kyverno/pkg/cel/engine"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
 	ivpolengine "github.com/kyverno/kyverno/pkg/cel/policies/ivpol/engine"
@@ -77,6 +78,7 @@ func testPodResource() *unstructured.Unstructured {
 			"metadata": map[string]any{
 				"name":      "app",
 				"namespace": "default",
+				"uid":       "pod-uid-1",
 			},
 		},
 	}
@@ -210,6 +212,76 @@ func TestMutate_DryRunEmitsNoEvents(t *testing.T) {
 			} else {
 				assert.Empty(t, events.get(), "dry-run request must not emit events")
 			}
+		})
+	}
+}
+
+func TestValidate_DryRunSkipsAdmissionReports(t *testing.T) {
+	prevCfg := reportutils.ReportingCfg
+	reportutils.ReportingCfg = nil
+	reportutils.ReportingCfg = reportutils.NewReportingConfig([]string{"fail"}, "validate")
+	t.Cleanup(func() { reportutils.ReportingCfg = prevCfg })
+
+	prevBreaker := breaker.GetReportsBreaker()
+	breaker.SetReportsBreaker(breaker.NewBreaker("reports", nil))
+	t.Cleanup(func() {
+		if prevBreaker != nil {
+			breaker.SetReportsBreaker(prevBreaker)
+		}
+	})
+
+	policy := &policiesv1beta1.ImageValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "verify-images"},
+	}
+
+	tests := []struct {
+		name        string
+		dryRun      bool
+		wantReports int
+	}{{
+		name:        "audit dry-run creates no ephemeral report",
+		dryRun:      true,
+		wantReports: 0,
+	}, {
+		name:        "audit real request creates one ephemeral report",
+		dryRun:      false,
+		wantReports: 1,
+	}}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			events := &recordingEventGen{}
+			client := fakekyvernoclient.NewSimpleClientset()
+			eng := &stubIVPolEngine{
+				validateResp: eval.ImageVerifyEngineResponse{
+					Resource: testPodResource(),
+					Policies: []eval.ImageVerifyPolicyResponse{{
+						Policy:  policy,
+						Actions: sets.New(admissionregistrationv1.Audit),
+						Result:  *engineapi.RuleFail("verify-images", engineapi.ImageVerify, "unsigned image", nil),
+					}},
+				},
+			}
+			h := New(eng, libs.NewFakeContextProvider(), client, true, events)
+			req := handlers.AdmissionRequest{
+				AdmissionRequest: admissionv1.AdmissionRequest{
+					UID:         types.UID("ivpol-validate-report-dry-run"),
+					Namespace:   "default",
+					Operation:   admissionv1.Create,
+					DryRun:      ptr.To(tc.dryRun),
+					RequestKind: &metav1.GroupVersionKind{Group: "", Version: "v1", Kind: "Pod"},
+				},
+			}
+
+			resp := h.ValidateClustered(context.Background(), logr.Discard(), req, "", time.Now())
+			assert.True(t, resp.Allowed)
+			createCount := 0
+			for _, action := range client.Actions() {
+				if action.GetVerb() == "create" && action.GetResource().Resource == "ephemeralreports" {
+					createCount++
+				}
+			}
+			assert.Equal(t, tc.wantReports, createCount)
 		})
 	}
 }
