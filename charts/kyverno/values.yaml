@@ -15,7 +15,8 @@ global:
   # When set, it will override any values set under `imagePullSecrets` under different components across the chart.
   imagePullSecrets: []
 
-  # -- Resync period for informers
+  # -- Resync period for informers, shared by all controllers.
+  # A controller's own `resyncPeriod` overrides this value
   resyncPeriod: 15m
 
   # -- Enable/Disable custom resource watcher to invalidate cache
@@ -1213,8 +1214,9 @@ admissionController:
   # -- The number of revisions to keep
   revisionHistoryLimit: 10
 
-  # -- Resync period for informers
-  resyncPeriod: 15m
+  # -- Resync period for informers.
+  # Unset by default, so the global value applies. When set, it overrides `global.resyncPeriod` for this controller
+  resyncPeriod: ~
 
   # -- Enable/Disable custom resource watcher to invalidate cache
   crdWatcher: false
@@ -1750,8 +1752,9 @@ backgroundController:
   # -- The number of revisions to keep
   revisionHistoryLimit: 10
 
-  # -- Resync period for informers
-  resyncPeriod: 15m
+  # -- Resync period for informers.
+  # Unset by default, so the global value applies. When set, it overrides `global.resyncPeriod` for this controller
+  resyncPeriod: ~
 
   # -- Enable/Disable custom resource watcher to invalidate cache
   crdWatcher: false
@@ -2126,8 +2129,9 @@ cleanupController:
   # -- The number of revisions to keep
   revisionHistoryLimit: 10
 
-  # -- Resync period for informers
-  resyncPeriod: 15m
+  # -- Resync period for informers.
+  # Unset by default, so the global value applies. When set, it overrides `global.resyncPeriod` for this controller
+  resyncPeriod: ~
 
   # -- Additional labels to add to each pod
   podLabels: {}
@@ -2506,8 +2510,9 @@ reportsController:
   # -- The number of revisions to keep
   revisionHistoryLimit: 10
 
-  # -- Resync period for informers
-  resyncPeriod: 15m
+  # -- Resync period for informers.
+  # Unset by default, so the global value applies. When set, it overrides `global.resyncPeriod` for this controller
+  resyncPeriod: ~
 
   # -- Additional labels to add to each pod
   podLabels: {}

@@ -31,6 +31,8 @@ annotations:
   # valid kinds are: added, changed, deprecated, removed, fixed and security
   artifacthub.io/changes: |
     - kind: fixed
+      description: Make global.resyncPeriod apply to every controller. It was ignored because each controller's resyncPeriod defaulted to 15m. A per-controller resyncPeriod still takes precedence.
+    - kind: fixed
       description: Pass the policyExceptions feature flags to the cleanup controller, so deleting policies honour PolicyExceptions.
     - kind: fixed
       description: Grant the background controller every permission the chart aggregates into the admin and view roles, so generate rules can create RoleBindings to admin again.

@@ -1031,6 +1031,11 @@ verify-policyexceptions-namespace-guard: helm-setup-dependency-charts ## Verify 
 	@echo Verify policyExceptions namespace guard... >&2
 	@HELM=$(HELM) KUBE_VERSION=$(KUBE_VERSION) ./scripts/verify-policyexceptions-namespace-guard.sh
 
+.PHONY: verify-global-resync-period
+verify-global-resync-period: helm-setup-dependency-charts ## Verify global.resyncPeriod reaches every controller and a per-controller resyncPeriod overrides it (no cluster needed)
+	@echo Verify global resync period... >&2
+	@HELM=$(HELM) KUBE_VERSION=$(KUBE_VERSION) ./scripts/verify-global-resync-period.sh
+
 .PHONY: verify-policies-psa-version
 verify-policies-psa-version: $(HELM) ## Verify the policies chart renders the PSA behavior for each podSecurityVersion and the pss-psa-version CLI test policies are up to date (no cluster needed)
 	@echo Verify podSecurityVersion rendering... >&2

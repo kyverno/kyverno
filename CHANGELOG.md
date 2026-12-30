@@ -1,5 +1,6 @@
 ## Unreleased
 
+- fix(charts): make `global.resyncPeriod` apply to every controller. The chart defaulted each controller's `resyncPeriod` to `15m`, which always overrode the global value. A per-controller `resyncPeriod` still takes precedence, and a `global.resyncPeriod` that was already set now takes effect (#19514)
 - fix(cleanup-controller): honour `policies.kyverno.io` `PolicyException` resources that reference a `DeletingPolicy` or `NamespacedDeletingPolicy`. The cleanup controller now accepts `--enablePolicyException` and `--exceptionNamespace`, and the Helm chart sets them from `features.policyExceptions`. Clusters that already enable exceptions will stop deleting the resources those exceptions cover
 - fix(vpol): stop running generated Pod controller rules against JSON payloads. A `ValidatingPolicy` or `NamespacedValidatingPolicy` with `evaluation.mode: JSON` that matches Pods is now evaluated once per payload, instead of also reporting `no such key` errors for the generated rules
 - fix(ivpol): enforce Fulcio v2 certificate extensions (for example `sourceRepositoryURI`, `runnerEnvironment`, `buildTrigger`) declared in keyless `additionalExtensions` on both the legacy and Sigstore bundle verification paths, and reject empty values for them (#19286)

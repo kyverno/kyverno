@@ -98,6 +98,15 @@ jobs:
         run: |
           set -e
           make verify-policyexceptions-namespace-guard
+      - name: Verify global resync period
+        # Asserts global.resyncPeriod reaches the --resyncPeriod flag of every
+        # controller and that a per-controller resyncPeriod overrides it. The
+        # default render is the same whether or not a controller value shadows
+        # the global one, so lint cannot catch it; this renders the chart with
+        # a global value and checks. It needs no cluster.
+        run: |
+          set -e
+          make verify-global-resync-period
       - name: Verify scale-to-zero release scope
         run: bash scripts/verify-scale-to-zero-hook.sh
       - name: Verify restrict-sysctls allow-list

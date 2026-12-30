@@ -528,7 +528,7 @@ The default audience is Kyverno-specific so leaked tokens are not accepted by th
 | admissionController.certManager.tls.renewBefore | string | `"720h"` | Time before expiry to renew the TLS certificate (default 30 days) |
 | admissionController.replicas | int | `nil` | Desired number of pods |
 | admissionController.revisionHistoryLimit | int | `10` | The number of revisions to keep |
-| admissionController.resyncPeriod | string | `"15m"` | Resync period for informers |
+| admissionController.resyncPeriod | string | `nil` | Resync period for informers. Unset by default, so the global value applies. When set, it overrides `global.resyncPeriod` for this controller |
 | admissionController.crdWatcher | bool | `false` | Enable/Disable custom resource watcher to invalidate cache |
 | admissionController.podLabels | object | `{}` | Additional labels to add to each pod |
 | admissionController.podAnnotations | object | `{}` | Additional annotations to add to each pod |
@@ -651,7 +651,7 @@ The default audience is Kyverno-specific so leaked tokens are not accepted by th
 | backgroundController.imagePullSecrets | list | `[]` | Image pull secrets |
 | backgroundController.replicas | int | `nil` | Desired number of pods |
 | backgroundController.revisionHistoryLimit | int | `10` | The number of revisions to keep |
-| backgroundController.resyncPeriod | string | `"15m"` | Resync period for informers |
+| backgroundController.resyncPeriod | string | `nil` | Resync period for informers. Unset by default, so the global value applies. When set, it overrides `global.resyncPeriod` for this controller |
 | backgroundController.crdWatcher | bool | `false` | Enable/Disable custom resource watcher to invalidate cache |
 | backgroundController.podLabels | object | `{}` | Additional labels to add to each pod |
 | backgroundController.podAnnotations | object | `{}` | Additional annotations to add to each pod |
@@ -759,7 +759,7 @@ The default audience is Kyverno-specific so leaked tokens are not accepted by th
 | cleanupController.imagePullSecrets | list | `[]` | Image pull secrets |
 | cleanupController.replicas | int | `nil` | Desired number of pods |
 | cleanupController.revisionHistoryLimit | int | `10` | The number of revisions to keep |
-| cleanupController.resyncPeriod | string | `"15m"` | Resync period for informers |
+| cleanupController.resyncPeriod | string | `nil` | Resync period for informers. Unset by default, so the global value applies. When set, it overrides `global.resyncPeriod` for this controller |
 | cleanupController.podLabels | object | `{}` | Additional labels to add to each pod |
 | cleanupController.podAnnotations | object | `{}` | Additional annotations to add to each pod |
 | cleanupController.labels | object | `{}` | Deployment labels. |
@@ -857,7 +857,7 @@ The default audience is Kyverno-specific so leaked tokens are not accepted by th
 | reportsController.imagePullSecrets | list | `[]` | Image pull secrets |
 | reportsController.replicas | int | `nil` | Desired number of pods |
 | reportsController.revisionHistoryLimit | int | `10` | The number of revisions to keep |
-| reportsController.resyncPeriod | string | `"15m"` | Resync period for informers |
+| reportsController.resyncPeriod | string | `nil` | Resync period for informers. Unset by default, so the global value applies. When set, it overrides `global.resyncPeriod` for this controller |
 | reportsController.podLabels | object | `{}` | Additional labels to add to each pod |
 | reportsController.podAnnotations | object | `{}` | Additional annotations to add to each pod |
 | reportsController.labels | object | `{}` | Deployment labels. |
@@ -1000,7 +1000,7 @@ The default audience is Kyverno-specific so leaked tokens are not accepted by th
 |-----|------|---------|-------------|
 | global.image.registry | string | `nil` | Global value that allows to set a single image registry across all deployments. When set, it will override any values set under `.image.registry` across the chart. |
 | global.imagePullSecrets | list | `[]` | Global list of Image pull secrets When set, it will override any values set under `imagePullSecrets` under different components across the chart. |
-| global.resyncPeriod | string | `"15m"` | Resync period for informers |
+| global.resyncPeriod | string | `"15m"` | Resync period for informers, shared by all controllers. A controller's own `resyncPeriod` overrides this value |
 | global.crdWatcher | bool | `false` | Enable/Disable custom resource watcher to invalidate cache |
 | global.caCertificates.data | string | `nil` | Global CA certificates to use with Kyverno deployments This value is expected to be one large string of CA certificates Individual controller values will override this global value |
 | global.caCertificates.volume | object | `{}` | Global value to set single volume to be mounted for CA certificates for all deployments. Not used when `.Values.global.caCertificates.data` is defined Individual  controller values will override this global value |
