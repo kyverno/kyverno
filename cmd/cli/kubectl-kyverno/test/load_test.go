@@ -3,6 +3,7 @@ package test
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -13,6 +14,42 @@ import (
 	"gotest.tools/v3/assert"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+func TestLoadTestsWithFilter(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	dir := filepath.Join(root, "nested")
+	assert.NilError(t, os.Mkdir(dir, 0o700))
+	valid := filepath.Join(dir, "suite.yaml")
+	invalid := filepath.Join(root, "suite.yaml")
+	assert.NilError(t, os.WriteFile(valid, []byte("metadata: {name: first}\n---\nmetadata: {name: second}\n"), 0o600))
+	assert.NilError(t, os.WriteFile(invalid, []byte("invalid: ["), 0o600))
+	assert.NilError(t, os.WriteFile(filepath.Join(dir, "kyverno-test.yaml"), nil, 0o600))
+
+	var visited []string
+	tests, err := LoadTestsWithFilter(root, "suite.yaml", func(path string) (bool, error) {
+		visited = append(visited, path)
+		return path == valid, nil
+	})
+	assert.NilError(t, err)
+	assert.DeepEqual(t, visited, []string{valid, invalid})
+	assert.Equal(t, len(tests), 2)
+	for i, name := range []string{"first", "second"} {
+		assert.NilError(t, tests[i].Err)
+		assert.Equal(t, tests[i].Path, valid)
+		assert.Equal(t, tests[i].Test.GetName(), name)
+	}
+
+	all, err := LoadTests(root, "suite.yaml")
+	assert.NilError(t, err)
+	assert.Equal(t, len(all.Errors()), 1)
+	assert.Equal(t, all.Errors()[0].Path, invalid)
+
+	_, err = LoadTestsWithFilter(root, "suite.yaml", func(string) (bool, error) {
+		return false, os.ErrPermission
+	})
+	assert.ErrorIs(t, err, os.ErrPermission)
+}
 
 func TestLoadTests(t *testing.T) {
 	tests := []struct {
