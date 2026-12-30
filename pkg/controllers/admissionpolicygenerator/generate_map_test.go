@@ -2,8 +2,11 @@ package admissionpolicygenerator
 
 import (
 	"context"
+	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/admissionpolicy"
@@ -20,6 +23,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	admissionregistrationv1listers "k8s.io/client-go/listers/admissionregistration/v1"
@@ -952,5 +956,150 @@ func TestHandleMAPGeneration_StaleCacheAndAlreadyExistsCollisions(t *testing.T) 
 		updated, err := kyvernoClient.PoliciesV1beta1().MutatingPolicies().Get(ctx, polName, metav1.GetOptions{})
 		require.NoError(t, err)
 		assert.True(t, updated.Status.Generated)
+	})
+}
+
+func TestHandleMAPGeneration_OwnershipFailureAndRecoveryPaths(t *testing.T) {
+	const (
+		polName     = "recovery-mpol"
+		mapName     = "mpol-recovery-mpol"
+		bindingName = "mpol-recovery-mpol-binding"
+		uidOld      = types.UID("uid-old")
+		uidNew      = types.UID("uid-new")
+		bindUID     = types.UID("owned-bind-uid")
+	)
+
+	newMPol := func() *policiesv1beta1.MutatingPolicy {
+		cfg := mapGenEnabled()
+		cfg.PodControllers = &policiesv1beta1.PodControllersGenerationConfiguration{Controllers: []string{}}
+		return &policiesv1beta1.MutatingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: polName, UID: uidNew},
+			Spec: policiesv1beta1.MutatingPolicySpec{
+				AutogenConfiguration: cfg,
+				MatchConstraints:     podsMatchConstraints(),
+			},
+			Status: policiesv1beta1.MutatingPolicyStatus{Generated: true},
+		}
+	}
+
+	teardownCases := []struct {
+		name              string
+		failStatusUpdate  bool
+		failSiblingDelete bool
+	}{
+		{
+			name:             "status update conflict preserves generated=true and skips deletes",
+			failStatusUpdate: true,
+		},
+		{
+			name:              "owned sibling delete failure returns error and retry completes cleanup",
+			failSiblingDelete: true,
+		},
+	}
+
+	for _, tc := range teardownCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			mpol := newMPol()
+			foreignMAP := &admissionregistrationv1.MutatingAdmissionPolicy{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            mapName,
+					UID:             "foreign-map-uid",
+					ResourceVersion: "1",
+					OwnerReferences: []metav1.OwnerReference{{Kind: "MutatingPolicy", Name: polName, UID: uidOld}},
+				},
+			}
+			ownedBinding := &admissionregistrationv1.MutatingAdmissionPolicyBinding{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            bindingName,
+					UID:             bindUID,
+					ResourceVersion: "7",
+					OwnerReferences: []metav1.OwnerReference{{Kind: "MutatingPolicy", Name: polName, UID: uidNew}},
+				},
+			}
+			kubeClient := kubefake.NewSimpleClientset(foreignMAP, ownedBinding)
+			c, kyvernoClient := newMAPControllerForVersion(t, admissionpolicy.MutatingAdmissionPolicyVersionV1, mpol, kubeClient, foreignMAP, ownedBinding)
+
+			if tc.failStatusUpdate {
+				conflictErr := apierrors.NewConflict(schema.GroupResource{Group: "policies.kyverno.io", Resource: "mutatingpolicies"}, polName, errors.New("conflict"))
+				kyvernoClient.PrependReactor("update", "mutatingpolicies", func(action clienttesting.Action) (bool, runtime.Object, error) {
+					if action.GetSubresource() == "status" {
+						return true, nil, conflictErr
+					}
+					return false, nil, nil
+				})
+				err := c.handleMAPGenerationWithVersion(ctx, mpol, admissionpolicy.MutatingAdmissionPolicyVersionV1)
+				require.Error(t, err)
+				assert.True(t, apierrors.IsConflict(err))
+				assert.Empty(t, deletePreconditions(t, kubeClient.Actions()))
+				gotMPol, getErr := kyvernoClient.PoliciesV1beta1().MutatingPolicies().Get(ctx, polName, metav1.GetOptions{})
+				require.NoError(t, getErr)
+				assert.True(t, gotMPol.Status.Generated)
+				return
+			}
+
+			var failOnce atomic.Bool
+			failOnce.Store(true)
+			kubeClient.PrependReactor("delete", "mutatingadmissionpolicybindings", func(action clienttesting.Action) (bool, runtime.Object, error) {
+				if failOnce.Swap(false) {
+					return true, nil, errors.New("transient delete error")
+				}
+				return false, nil, nil
+			})
+
+			err := c.handleMAPGenerationWithVersion(ctx, mpol, admissionpolicy.MutatingAdmissionPolicyVersionV1)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "transient delete error")
+
+			// Retry succeeds and deletes only the owned binding with UID + ResourceVersion preconditions.
+			require.NoError(t, c.handleMAPGenerationWithVersion(ctx, mpol, admissionpolicy.MutatingAdmissionPolicyVersionV1))
+			_, bindErr := kubeClient.AdmissionregistrationV1().MutatingAdmissionPolicyBindings().Get(ctx, bindingName, metav1.GetOptions{})
+			assert.True(t, apierrors.IsNotFound(bindErr))
+			gotMap, mapErr := kubeClient.AdmissionregistrationV1().MutatingAdmissionPolicies().Get(ctx, mapName, metav1.GetOptions{})
+			require.NoError(t, mapErr)
+			assert.Equal(t, types.UID("foreign-map-uid"), gotMap.UID)
+
+			var sawRV bool
+			for _, a := range kubeClient.Actions() {
+				if da, ok := a.(clienttesting.DeleteActionImpl); ok && da.GetResource().Resource == "mutatingadmissionpolicybindings" {
+					opts := da.GetDeleteOptions()
+					if opts.Preconditions != nil && opts.Preconditions.ResourceVersion != nil && *opts.Preconditions.ResourceVersion == "7" {
+						sawRV = true
+					}
+				}
+			}
+			assert.True(t, sawRV, "expected ResourceVersion precondition on deleteLiveIfOwned")
+		})
+	}
+
+	t.Run("cached ownerless collision schedules retry and deleting collision recovers even with stale cache", func(t *testing.T) {
+		ctx := context.Background()
+		mpol := newMPol()
+		mpol.Status.Generated = false
+		foreignMAP := &admissionregistrationv1.MutatingAdmissionPolicy{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            mapName,
+				UID:             "user-map-uid",
+				ResourceVersion: "1",
+			},
+		}
+		kubeClient := kubefake.NewSimpleClientset(foreignMAP)
+		c, kyvernoClient := newMAPControllerForVersion(t, admissionpolicy.MutatingAdmissionPolicyVersionV1, mpol, kubeClient, foreignMAP)
+		queue := &delayRecorder{delays: map[any]time.Duration{}, allCalls: map[any][]time.Duration{}}
+		c.queue = queue
+
+		require.NoError(t, c.handleMAPGenerationWithVersion(ctx, mpol, admissionpolicy.MutatingAdmissionPolicyVersionV1))
+		assert.Equal(t, 10*time.Second, queue.delays["MutatingPolicy/"+polName])
+
+		// Remove the foreign MAP from live apiserver while the informer cache still holds it.
+		require.NoError(t, kubeClient.AdmissionregistrationV1().MutatingAdmissionPolicies().Delete(ctx, mapName, metav1.DeleteOptions{}))
+
+		require.NoError(t, c.handleMAPGenerationWithVersion(ctx, mpol, admissionpolicy.MutatingAdmissionPolicyVersionV1))
+		gotMap, err := kubeClient.AdmissionregistrationV1().MutatingAdmissionPolicies().Get(ctx, mapName, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.True(t, isOwnedBy(gotMap, uidNew))
+		gotMPol, err := kyvernoClient.PoliciesV1beta1().MutatingPolicies().Get(ctx, polName, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.True(t, gotMPol.Status.Generated)
 	})
 }

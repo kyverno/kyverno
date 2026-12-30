@@ -17,6 +17,7 @@ import (
 	admissionregistrationv1beta1 "k8s.io/api/admissionregistration/v1beta1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -283,8 +284,16 @@ func deleteLiveIfOwned[T mapObject[T]](ctx context.Context, name string, owner t
 		return nil
 	}
 	uid := obj.GetUID()
-	opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}
-	if err := res.delete(ctx, name, opts); err != nil && !ignoreGoneDeleteError(err, opts) {
+	rv := obj.GetResourceVersion()
+	preconditions := &metav1.Preconditions{UID: &uid}
+	if rv != "" {
+		preconditions.ResourceVersion = &rv
+	}
+	opts := metav1.DeleteOptions{Preconditions: preconditions}
+	if err := res.delete(ctx, name, opts); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
 		return err
 	}
 	return nil
@@ -410,13 +419,58 @@ func reconcileMAPVersion[P mapObject[P], B mapObject[B]](
 		return fmt.Errorf("failed to get mutatingadmissionpolicybinding %s: %w", mapBindingName, mapBindingErr)
 	}
 
-	if mapErr == nil && !isOwnedBy(observedMAP, mpol.GetUID()) {
-		skipReason := fmt.Sprintf("skip generating MutatingAdmissionPolicy: mutatingadmissionpolicy %s is not owned by this policy.", mapName)
-		return cleanupGenerated(skipReason, mapErr, mapBindingErr)
+	// Verify live ownership when the informer cache holds a foreign object so deleted collisions recover
+	// immediately and any owned sibling teardown uses live OwnerReferences + ResourceVersion preconditions.
+	verifyLiveOwnership := func(name string, cachedErr error, cachedObj metav1.Object, resKind string, liveGet func(context.Context, string, metav1.GetOptions) (metav1.Object, error)) (bool, error) {
+		if cachedErr != nil || isOwnedBy(cachedObj, mpol.GetUID()) {
+			return false, nil
+		}
+		live, getErr := liveGet(ctx, name, metav1.GetOptions{})
+		if getErr != nil {
+			if apierrors.IsNotFound(getErr) {
+				return true, nil
+			}
+			return false, fmt.Errorf("failed to get %s %s: %w", resKind, name, getErr)
+		}
+		if !isOwnedBy(live, mpol.GetUID()) {
+			skipReason := fmt.Sprintf("skip generating MutatingAdmissionPolicy: %s %s is not owned by this policy.", resKind, name)
+			if err := c.updatePolicyStatus(ctx, genericPolicy, false, skipReason); err != nil {
+				return false, err
+			}
+			if cleanupErr := errors.Join(
+				deleteLiveIfOwned(ctx, mapName, mpol.GetUID(), policyClient),
+				deleteLiveIfOwned(ctx, mapBindingName, mpol.GetUID(), bindingClient),
+			); cleanupErr != nil {
+				return false, cleanupErr
+			}
+			if c.queue != nil {
+				c.queue.AddAfter("MutatingPolicy/"+mpol.GetName(), 10*time.Second)
+			}
+			return false, errForeignMAPOwnership
+		}
+		return false, nil
 	}
-	if mapBindingErr == nil && !isOwnedBy(observedBinding, mpol.GetUID()) {
-		skipReason := fmt.Sprintf("skip generating MutatingAdmissionPolicy: mutatingadmissionpolicybinding %s is not owned by this policy.", mapBindingName)
-		return cleanupGenerated(skipReason, mapErr, mapBindingErr)
+
+	if gone, err := verifyLiveOwnership(mapName, mapErr, observedMAP, policyClient.resourceKind, func(ctx context.Context, name string, opts metav1.GetOptions) (metav1.Object, error) {
+		return policyClient.liveGet(ctx, name, opts)
+	}); err != nil {
+		if errors.Is(err, errForeignMAPOwnership) {
+			return nil
+		}
+		return err
+	} else if gone {
+		mapErr = apierrors.NewNotFound(schema.GroupResource{Group: "admissionregistration.k8s.io", Resource: "mutatingadmissionpolicies"}, mapName)
+	}
+
+	if gone, err := verifyLiveOwnership(mapBindingName, mapBindingErr, observedBinding, bindingClient.resourceKind, func(ctx context.Context, name string, opts metav1.GetOptions) (metav1.Object, error) {
+		return bindingClient.liveGet(ctx, name, opts)
+	}); err != nil {
+		if errors.Is(err, errForeignMAPOwnership) {
+			return nil
+		}
+		return err
+	} else if gone {
+		mapBindingErr = apierrors.NewNotFound(schema.GroupResource{Group: "admissionregistration.k8s.io", Resource: "mutatingadmissionpolicybindings"}, mapBindingName)
 	}
 
 	teardownForeign := func(cause error) error {
