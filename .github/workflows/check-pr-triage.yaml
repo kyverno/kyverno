@@ -9,6 +9,8 @@ on:
       - release-*
     paths:
       - hack/pr-triage/**
+      - hack/pr-issue-check/**
+      - .github/workflows/pr-linked-issue.yaml
       - .github/workflows/pr-branch-guard.yaml
       - .github/workflows/check-pr-triage.yaml
   push:
@@ -16,6 +18,8 @@ on:
       - main
     paths:
       - hack/pr-triage/**
+      - hack/pr-issue-check/**
+      - .github/workflows/pr-linked-issue.yaml
       - .github/workflows/pr-branch-guard.yaml
       - .github/workflows/check-pr-triage.yaml
 
@@ -45,3 +49,7 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: python -B -m unittest discover -s hack/pr-triage -p 'test_*.py'
+      - name: Run linked-issue check tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python -B -m unittest discover -s hack/pr-issue-check -p 'test_*.py'

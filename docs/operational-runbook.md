@@ -188,7 +188,7 @@ spec:
 
 **For CEL-based policies (`policies.kyverno.io`):**
 
-Each controller that evaluates CEL-based policies (admission, background, and reports) has its own
+Each controller that evaluates CEL-based policies (admission, background, cleanup, and reports) has its own
 `--exceptionNamespace` flag, set via `featuresOverride` per controller in the chart; it can differ between
 controllers. That flag decides whether the controller even looks at the exception, and that decision depends
 on which namespace `metadata.namespace` below names:

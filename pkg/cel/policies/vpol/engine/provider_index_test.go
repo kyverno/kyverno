@@ -49,6 +49,8 @@ func (c *indexedPolicyListObserver) List(ctx context.Context, list client.Object
 // This covers indexed resolution (including cross-namespace same-name matches)
 // and the old/new ref invalidation contract for all exception event types.
 func TestPolicyExceptionHandler_IndexedNamespacedRequeues(t *testing.T) {
+	// exercises namespaced policies, which are disabled by default
+	setNamespacedPolicies(t, true)
 	scheme := runtime.NewScheme()
 	require.NoError(t, policiesv1beta1.AddToScheme(scheme))
 

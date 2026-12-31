@@ -1,0 +1,25 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: test-mpol-rejected-update
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: trigger-cm
+  namespace: test-mpol-rejected-update
+  labels:
+    env: safe
+data:
+  key: value
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: target-cm
+  namespace: test-mpol-rejected-update
+  labels:
+    env: initial
+data:
+  key: value
+

@@ -10,9 +10,15 @@ spec:
         operations: [CREATE]
         resources: [pods]
   variables:
+    - name: image
+      expression: >-
+        image.GetMetadata(object.spec.containers[0].image)
+    # a multi-platform image exposes its entries under platforms, a single-platform image exposes config
     - name: architectures
       expression: >-
-        image.GetMetadata(object.spec.containers[0].image).config.architecture
+        has(variables.image.platforms)
+          ? variables.image.platforms.map(p, p.platform.architecture)
+          : [variables.image.config.architecture]
   mutations:
     - patchType: ApplyConfiguration
       applyConfiguration:
@@ -20,7 +26,8 @@ spec:
           Object{
             metadata: Object.metadata{
               labels: Object.metadata.labels{
-                architecture: variables.architectures
+                architecture: variables.architectures[0],
+                architectures: variables.architectures.join("_")
               }
             }
           }

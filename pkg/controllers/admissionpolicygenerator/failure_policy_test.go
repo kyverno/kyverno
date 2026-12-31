@@ -15,6 +15,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 )
@@ -93,6 +94,24 @@ func TestHandleVAPGeneration_ForceFailurePolicyIgnore(t *testing.T) {
 	assert.Equal(t, sourceSnapshot, vpol, "reconciliation must not mutate the source ValidatingPolicy")
 }
 
+func TestHandleVAPGeneration_AutogenForceFailurePolicyIgnore(t *testing.T) {
+	ctx := withForceFailurePolicyIgnore(context.Background())
+	vpol := disallowPrivilegeEscalationVpol(nil)
+	vpol.Spec.FailurePolicy = ptr.To(admissionregistrationv1.Fail)
+	sourceSnapshot := vpol.DeepCopy()
+	c, kubeClient, _ := newVAPTestController(t, vpol)
+
+	require.NoError(t, c.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(vpol)))
+
+	for _, suffix := range []string{"defaults", "cronjobs"} {
+		vap, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, "autogen-vpol-disallow-privilege-escalation-"+suffix, metav1.GetOptions{})
+		require.NoError(t, err)
+		require.NotNil(t, vap.Spec.FailurePolicy)
+		assert.Equal(t, admissionregistrationv1.Ignore, *vap.Spec.FailurePolicy)
+	}
+	assert.Equal(t, sourceSnapshot, vpol, "reconciliation must not mutate the source ValidatingPolicy")
+}
+
 // TestHandleVAPGeneration_ExistingVAPFailurePolicy checks that reconciliation rewrites the failure
 // policy of an already generated ValidatingAdmissionPolicy to the effective value, and never writes
 // that value back into the informer-owned ValidatingPolicy.
@@ -104,6 +123,7 @@ func TestHandleVAPGeneration_ExistingVAPFailurePolicy(t *testing.T) {
 				ctx = withForceFailurePolicyIgnore(ctx)
 			}
 			vpol := disallowPrivilegeEscalationVpol(nil)
+			vpol.UID = types.UID("vpol-uid")
 			vpol.Spec.AutogenConfiguration.PodControllers.Controllers = []string{}
 			vpol.Spec.FailurePolicy = tt.sourceFailurePolicy
 			sourceSnapshot := vpol.DeepCopy()
@@ -112,6 +132,7 @@ func TestHandleVAPGeneration_ExistingVAPFailurePolicy(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{
 					Name:            "vpol-disallow-privilege-escalation",
 					ResourceVersion: "1",
+					OwnerReferences: []metav1.OwnerReference{{Name: vpol.Name, UID: vpol.UID}},
 				},
 				Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
 					FailurePolicy: ptr.To(tt.existingFailurePolicy),
@@ -121,6 +142,7 @@ func TestHandleVAPGeneration_ExistingVAPFailurePolicy(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{
 					Name:            "vpol-disallow-privilege-escalation-binding",
 					ResourceVersion: "1",
+					OwnerReferences: []metav1.OwnerReference{{Name: vpol.Name, UID: vpol.UID}},
 				},
 			}
 			c, kubeClient, _ := newVAPTestController(t, vpol, existingVAP, existingBinding)
@@ -151,6 +173,7 @@ func TestHandleVAPGeneration_StatusWriteConflict(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            "vpol-disallow-privilege-escalation",
 			ResourceVersion: "1",
+			OwnerReferences: []metav1.OwnerReference{{Name: vpol.Name, UID: vpol.UID}},
 		},
 		Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
 			FailurePolicy: ptr.To(admissionregistrationv1.Fail),
@@ -160,6 +183,7 @@ func TestHandleVAPGeneration_StatusWriteConflict(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            "vpol-disallow-privilege-escalation-binding",
 			ResourceVersion: "1",
+			OwnerReferences: []metav1.OwnerReference{{Name: vpol.Name, UID: vpol.UID}},
 		},
 	}
 	c, kubeClient, kyvernoClient := newVAPTestController(t, vpol, existingVAP, existingBinding)

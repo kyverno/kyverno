@@ -28,7 +28,9 @@ The Admission Controller is where the "heart" of Kyverno's processing logic for 
 
 #### Webhook Server
 
-The webhook server is where Kyverno receives and processes AdmissionReview requests which are sent in response to policies and their matching resources. For mutate and validate rules in `Enforce` mode, Kyverno returns the decision along with the admission response; it is a synchronous request-response process. However, for generate and validate rules in `Audit` mode, Kyverno pushes these requests to a queue and returns the response immediately, then starts processing the data asynchronously. The queue in the validate audit handler is used to generate policy reports.
+The webhook server is where Kyverno receives and processes AdmissionReview requests which are sent in response to policies and their matching resources. Kyverno returns the admission decision in the response.
+
+On the validation routes of `ValidatingPolicy` and `ImageValidatingPolicy`, the handler writes the admission report and records events before it returns the response, so the response waits for the report write. The handler skips the write for dry-run requests, deletions, resources without a UID and kinds that are not reported, when admission reports are disabled, and when a policy evaluated in the same request has `Deny` in its `validationActions`. For `MutatingPolicy`, the handler writes the report in a separate goroutine and the response does not wait for it. The `ImageValidatingPolicy` mutation route records events and writes no report. `GeneratingPolicy` rules and `MutatingPolicy` mutate-existing rules go to the UpdateRequest Generator. The namespaced variants of these policy types go through the same handlers.
 
 The webhook server also performs validation for all policies except cleanup policies.
 
@@ -46,11 +48,11 @@ Policy Exceptions are processed in this component so that matching resources of 
 
 #### UpdateRequest Generator
 
-The UpdateRequest is an intermediary resource used by the Background Controller in handling of generate and mutate-existing rules. UpdateRequests are synchronously generated inside this component and then asynchronously processed by the Background Controller.
+The UpdateRequest is an intermediary resource the Background Controller uses to run `GeneratingPolicy` generate rules and `MutatingPolicy` mutate-existing rules. The admission handlers pass each UpdateRequest to this component, which creates it in a separate goroutine and retries for up to 3 seconds, so the admission response does not wait for it. The Background Controller then processes it asynchronously.
 
 #### AdmissionReport Generator
 
-An AdmissionReport is an intermediary resource used by the Reports Controller to create and reconcile the final policy reports. They are created in this component in response to an incoming AdmissionReview request which matches an installed policy.
+An admission report is an `EphemeralReport` (a `ClusterEphemeralReport` for cluster-scoped resources) with the label `audit.kyverno.io/source: admission`. The Reports Controller aggregates these intermediary resources into the final policy reports. The admission handlers create one for each webhook call that produces results, as described under Webhook Server. Only policies without the `reports.kyverno.io/disabled` label contribute results, and `--enableReporting` must include the rule type: `validate` for `ValidatingPolicy` and `ImageValidatingPolicy`, `mutate` for `MutatingPolicy`. The reports circuit breaker skips the write when more than `--maxAdmissionReports` admission reports are waiting to be aggregated (default 10000; the Helm chart sets 1000), or while the admission report counter is not running. A skipped report shows up only in the `kyverno_breaker_drops_total` metric.
 
 ### Background Controller
 
@@ -81,7 +83,7 @@ This component performs all the background scans in a cluster when the designate
 
 #### AdmissionReport Aggregator
 
-This component takes the synchronously-generated AdmissionReport resources from the Admission Controller and aggregates them into a second intermediary AdmissionReport resource on a per-resource basis.
+This step of the `aggregate-report-controller` picks up the admission `EphemeralReport` and `ClusterEphemeralReport` resources about 10 seconds after they change and queues the resource each one reports on. The Policy Report Aggregator step below then merges them, together with the background scan reports for the same resource, into the final report and deletes the ephemeral reports once the merge succeeds.
 
 #### Policy Report Aggregator
 

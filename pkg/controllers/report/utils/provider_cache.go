@@ -33,6 +33,7 @@ type ProviderCache interface {
 	GetValidatingPolicyProvider(
 		policy policiesv1beta1.ValidatingPolicyLike,
 		exceptions []*policiesv1beta1.PolicyException,
+		secretLister corev1listers.SecretLister,
 		scope celengine.ExceptionScope,
 	) (vpolengine.Provider, error)
 
@@ -181,7 +182,6 @@ type providerCache struct {
 	mpol  *providerStore[mpolengine.Provider]
 	ivpol *providerStore[ivpolengine.Provider]
 
-	vpolCompiler vpolcompiler.Compiler
 	mpolCompiler mpolcompiler.Compiler
 }
 
@@ -191,7 +191,6 @@ func NewProviderCache() ProviderCache {
 		vpol:         newProviderStore[vpolengine.Provider](),
 		mpol:         newProviderStore[mpolengine.Provider](),
 		ivpol:        newProviderStore[ivpolengine.Provider](),
-		vpolCompiler: vpolcompiler.NewCompiler(),
 		mpolCompiler: mpolcompiler.NewCompiler(),
 	}
 }
@@ -265,6 +264,7 @@ func cacheLookupKey(
 func (c *providerCache) GetValidatingPolicyProvider(
 	policy policiesv1beta1.ValidatingPolicyLike,
 	exceptions []*policiesv1beta1.PolicyException,
+	secretLister corev1listers.SecretLister,
 	scope celengine.ExceptionScope,
 ) (vpolengine.Provider, error) {
 	key, rv, excKey, matchedExceptions := cacheLookupKey(
@@ -279,7 +279,11 @@ func (c *providerCache) GetValidatingPolicyProvider(
 		if HookVpolCompiled != nil {
 			HookVpolCompiled()
 		}
-		return vpolengine.NewProvider(c.vpolCompiler, []policiesv1beta1.ValidatingPolicyLike{policy}, matchedExceptions, scope)
+		// as for ImageValidatingPolicy below, background scans pass the secret
+		// lister so image verification functions can read pull secrets and keys,
+		// and use no verification cache
+		compiler := vpolcompiler.NewCompiler(vpolcompiler.WithImageVerification(secretLister, nil))
+		return vpolengine.NewProvider(compiler, []policiesv1beta1.ValidatingPolicyLike{policy}, matchedExceptions, scope)
 	})
 }
 

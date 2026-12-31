@@ -905,10 +905,13 @@ func (c *controller) reconcile(ctx context.Context, log logr.Logger, key, namesp
 		convertedBindings := engineapi.ConvertMutatingAdmissionPolicyBindingsAlpha(mapAlphaBindings)
 		mapBindings = append(mapBindings, convertedBindings...)
 	}
-	// load celexceptions with background process enabled
-	celexceptions, err := utils.FetchCELPolicyExceptions(c.celpolexListener)
-	if err != nil {
-		return err
+	var celexceptions []*policiesv1beta1.PolicyException
+	if c.celpolexListener != nil {
+		exceptions, err := utils.FetchCELPolicyExceptions(c.celpolexListener)
+		if err != nil {
+			return err
+		}
+		celexceptions = exceptions
 	}
 	// we have the resource, check if we need to reconcile
 	observedHash, needsReconcile, full, err := c.needsReconcile(namespace, name, r.Hash, vapBindings, mapBindings, policies...)

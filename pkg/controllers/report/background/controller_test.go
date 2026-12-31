@@ -9,7 +9,6 @@ import (
 	"github.com/go-logr/logr"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	reportsv1 "github.com/kyverno/kyverno/api/reports/v1"
-	celengine "github.com/kyverno/kyverno/pkg/cel/engine"
 	policiesv1beta1listers "github.com/kyverno/kyverno/pkg/client/listers/policies.kyverno.io/v1beta1"
 	reportresource "github.com/kyverno/kyverno/pkg/controllers/report/resource"
 	reportutils "github.com/kyverno/kyverno/pkg/utils/report"
@@ -91,10 +90,6 @@ func TestReconcile_NoReconcileNeeded_StillRearmed(t *testing.T) {
 		t.Fatalf("failed to add report to indexer: %v", err)
 	}
 
-	celpolexIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{
-		cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
-	})
-
 	baseQ := workqueue.NewTypedRateLimitingQueueWithConfig(
 		workqueue.DefaultTypedControllerRateLimiter[string](),
 		workqueue.TypedRateLimitingQueueConfig[string]{Name: "test-background-scan"},
@@ -102,7 +97,6 @@ func TestReconcile_NoReconcileNeeded_StillRearmed(t *testing.T) {
 	cq := &captureQueue{TypedRateLimitingInterface: baseQ}
 
 	ctrl := &controller{
-		celpolexListener: celengine.NewPolicyExceptionLister(policiesv1beta1listers.NewPolicyExceptionLister(celpolexIndexer), "*"),
 		bgscanrLister: cache.NewGenericLister(
 			reportIndexer,
 			schema.GroupVersionResource{Group: "reports.kyverno.io", Version: "v1", Resource: "ephemeralreports"}.GroupResource(),

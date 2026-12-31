@@ -37,6 +37,7 @@ func (h *celExceptionHandlers) Validate(ctx context.Context, logger logr.Logger,
 	warnings = append(warnings, validation.ValidateScopeReach(polex, h.validationOptions)...)
 	warnings = append(warnings, validation.ValidateCompensatingControls(&polex.Spec)...)
 	errs := polex.Validate()
+	errs = append(errs, validation.ValidateScopeReachNamespaces(polex, h.validationOptions)...)
 	errs = append(errs, validation.ValidateCompensatingControlExpressions(polex)...)
 	preexistingExpressions := make(map[string]bool)
 	if oldPolex != nil {

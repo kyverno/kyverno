@@ -188,6 +188,8 @@ func (l *reconcilerTestExceptionLister) ListForPolicy(kind, name, namespace stri
 // namespace, never a foreign one. It fails if Reconcile ever stops passing policy.GetNamespace()
 // through to the exception lookup.
 func TestReconcile_NamespacedPolicyOnlyAcceptsOwnNamespaceExceptions(t *testing.T) {
+	// exercises namespaced policies, which are disabled by default
+	setNamespacedPolicies(t, true)
 	ctx := context.Background()
 	policy := &policiesv1beta1.NamespacedMutatingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "guard", Namespace: "tenant-a"},

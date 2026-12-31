@@ -70,6 +70,8 @@ func fetchedNames(t *testing.T, rec *reconciler) []string {
 // must be compiled and visible to Fetch() synchronously, without waiting on any workqueue-driven
 // Reconcile call.
 func TestWarmUp_PopulatesPoliciesBeforeAnyReconcileEvent(t *testing.T) {
+	// exercises namespaced policies, which are disabled by default
+	setNamespacedPolicies(t, true)
 	cl := fake.NewClientBuilder().
 		WithScheme(warmUpTestScheme(t)).
 		WithObjects(jsonPolicy("cluster-policy"), namespacedJSONPolicy("ns-policy", "default")).
@@ -94,6 +96,8 @@ func TestWarmUp_NoPolicies(t *testing.T) {
 // WarmUp (which would crash-loop the admission controller) nor prevents other policies from being
 // warmed up.
 func TestWarmUp_InvalidPolicyDoesNotBlockOthers(t *testing.T) {
+	// exercises namespaced policies, which are disabled by default
+	setNamespacedPolicies(t, true)
 	broken := &policiesv1beta1.ValidatingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "a-broken-policy"},
 		Spec:       jsonPolicySpec("this is not ( valid cel"),

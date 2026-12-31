@@ -3,7 +3,6 @@ package admissionpolicygenerator
 import (
 	"context"
 
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -41,7 +40,8 @@ func deleteIfGenerated[T metav1.Object](ctx context.Context, name string, owner 
 		return nil
 	}
 	uid := obj.GetUID()
-	if err := del(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}); err != nil && !apierrors.IsNotFound(err) {
+	opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}
+	if err := del(ctx, name, opts); err != nil && !ignoreGoneDeleteError(err, opts) {
 		return err
 	}
 	return nil
@@ -55,9 +55,12 @@ func (c *controller) deleteGeneratedVAP(ctx context.Context, policyName string, 
 	}); err != nil {
 		return err
 	}
-	return deleteIfGenerated(ctx, constructBindingName(vapName), owner, c.getValidatingAdmissionPolicyBinding, func(ctx context.Context, name string, opts metav1.DeleteOptions) error {
+	if err := deleteIfGenerated(ctx, constructBindingName(vapName), owner, c.getValidatingAdmissionPolicyBinding, func(ctx context.Context, name string, opts metav1.DeleteOptions) error {
 		return c.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, name, opts)
-	})
+	}); err != nil {
+		return err
+	}
+	return c.deleteAutogenVAPs(ctx, owner)
 }
 
 // deleteGeneratedMAP deletes the MutatingAdmissionPolicy and binding generated for a MutatingPolicy,

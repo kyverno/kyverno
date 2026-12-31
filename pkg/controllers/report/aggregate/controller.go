@@ -2,6 +2,7 @@ package aggregate
 
 import (
 	"context"
+	"sort"
 	"sync"
 	"time"
 
@@ -53,6 +54,8 @@ const (
 	deletionGrace  = time.Minute * 2
 )
 
+const resourceUIDIndex = "resourceUID"
+
 type controller struct {
 	// clients
 	client   versioned.Interface
@@ -79,6 +82,10 @@ type controller struct {
 	polrLister  cache.GenericLister
 	cpolrLister cache.GenericLister
 
+	// indexes
+	ephrIndexer  cache.Indexer
+	cephrIndexer cache.Indexer
+
 	// managedSelector matches reports managed by kyverno.
 	managedSelector labels.Selector
 
@@ -99,6 +106,15 @@ type controller struct {
 // PolicyMapEntry holds the (autogen-expanded) rule names of an active policy.
 type PolicyMapEntry struct {
 	Rules sets.Set[string]
+}
+
+func indexOwnedEphemeralReport(obj interface{}) ([]string, error) {
+	report := obj.(metav1.Object)
+	uid := reportutils.GetResourceUid(report)
+	if uid == "" || len(report.GetOwnerReferences()) == 0 {
+		return nil, nil
+	}
+	return []string{cache.ObjectName{Namespace: report.GetNamespace(), Name: string(uid)}.String()}, nil
 }
 
 func NewController(
@@ -122,6 +138,11 @@ func NewController(
 ) controllers.Controller {
 	ephrInformer := metadataFactory.ForResource(reportsv1.SchemeGroupVersion.WithResource("ephemeralreports"))
 	cephrInformer := metadataFactory.ForResource(reportsv1.SchemeGroupVersion.WithResource("clusterephemeralreports"))
+	for _, informer := range []cache.SharedIndexInformer{ephrInformer.Informer(), cephrInformer.Informer()} {
+		if err := informer.AddIndexers(cache.Indexers{resourceUIDIndex: indexOwnedEphemeralReport}); err != nil {
+			logger.Error(err, "failed to register ephemeral report indexer")
+		}
+	}
 
 	var (
 		polrInformer  informers.GenericInformer
@@ -185,6 +206,8 @@ func NewController(
 		orClient:                orClient,
 		ephrLister:              ephrInformer.Lister(),
 		cephrLister:             cephrInformer.Lister(),
+		ephrIndexer:             ephrInformer.Informer().GetIndexer(),
+		cephrIndexer:            cephrInformer.Informer().GetIndexer(),
 		polrLister:              polrInformer.Lister(),
 		cpolrLister:             cpolrInformer.Lister(),
 		managedSelector:         selector,
@@ -623,42 +646,34 @@ func (c *controller) createMPOLMap() (sets.Set[string], error) {
 }
 
 func (c *controller) findOwnedEphemeralReports(ctx context.Context, namespace, name string) ([]reportsv1.ReportInterface, error) {
-	selector, err := reportutils.SelectorResourceUidEquals(types.UID(name))
+	indexer := c.ephrIndexer
+	if namespace == "" {
+		indexer = c.cephrIndexer
+	}
+	items, err := indexer.ByIndex(resourceUIDIndex, cache.ObjectName{Namespace: namespace, Name: name}.String())
 	if err != nil {
 		return nil, err
 	}
-	var results []reportsv1.ReportInterface
-	if namespace == "" {
-		reports, err := c.client.ReportsV1().ClusterEphemeralReports().List(ctx, metav1.ListOptions{
-			LabelSelector: selector.String(),
-		})
+	// ByIndex returns items in cache iteration order, which is not stable. Two ephemeral reports
+	// for the same resource and policy can tie on timestamp, and MergeReports keeps whichever
+	// result it sees first, so order the candidates by name to keep the merged result
+	// deterministic across reconciles.
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].(metav1.Object).GetName() < items[j].(metav1.Object).GetName()
+	})
+	results := make([]reportsv1.ReportInterface, 0, len(items))
+	for _, item := range items {
+		meta := item.(metav1.Object)
+		report, err := c.getEphemeralReport(ctx, meta.GetNamespace(), meta.GetName())
+		if apierrors.IsNotFound(err) {
+			continue
+		}
 		if err != nil {
-			if apierrors.IsNotFound(err) {
-				return nil, nil
-			}
 			return nil, err
 		}
-		for _, report := range reports.Items {
-			if len(report.OwnerReferences) != 0 {
-				report := report
-				results = append(results, &report)
-			}
-		}
-	} else {
-		reports, err := c.client.ReportsV1().EphemeralReports(namespace).List(ctx, metav1.ListOptions{
-			LabelSelector: selector.String(),
-		})
-		if err != nil {
-			if apierrors.IsNotFound(err) {
-				return nil, nil
-			}
-			return nil, err
-		}
-		for _, report := range reports.Items {
-			if len(report.OwnerReferences) != 0 {
-				report := report
-				results = append(results, &report)
-			}
+		// The cached metadata may be stale; only aggregate reports that still match.
+		if report.GetUID() == meta.GetUID() && reportutils.GetResourceUid(report) == types.UID(name) && len(report.GetOwnerReferences()) != 0 {
+			results = append(results, report)
 		}
 	}
 	return results, nil

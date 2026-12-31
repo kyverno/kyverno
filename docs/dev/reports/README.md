@@ -67,6 +67,8 @@ To aggregate reports together, Kyverno groups results per policy/rule and keeps 
 
 ### Background scan reports
 
+The reports controller watches and evaluates CEL `PolicyException` resources only when `--enablePolicyException=true` and `--exceptionNamespace` is set. A namespace or `*` alone does not enable exceptions.
+
 Background scan reports are produced in the background at regular intervals or when something changes in the policy or the resource. Here, "the policy" means a `policies.kyverno.io` CEL policy or a ValidatingAdmissionPolicy/MutatingAdmissionPolicy.
 There is always a one-to-one relationship between a resource and a background scan report.
 

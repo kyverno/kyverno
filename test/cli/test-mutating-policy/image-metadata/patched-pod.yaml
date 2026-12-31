@@ -5,6 +5,7 @@ metadata:
   namespace: default
   labels:
     architecture: amd64
+    architectures: amd64_arm64
 spec:
   containers:
     - name: nginx

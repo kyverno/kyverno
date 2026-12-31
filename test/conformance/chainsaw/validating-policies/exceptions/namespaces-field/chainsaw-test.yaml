@@ -56,16 +56,21 @@ spec:
           kind: Pod
           name: no-label-pod
           namespace: ns-a
-  - name: exception updated to ns-b no longer applies
+  - name: update moving the entry to ns-b is rejected and the exception keeps applying
     try:
     - apply:
         file: exception-moved.yaml
-    - sleep:
-        duration: 5s
-    - create:
-        file: pod.yaml
         expect:
         - check:
-            (contains($error, 'pods in ns-a must carry a team label')): true
+            (contains($error, 'spec.namespaces[0]')): true
+            (contains($error, 'must equal the exception namespace "ns-a"')): true
+    - create:
+        file: pod.yaml
     - delete:
-        file: exception-moved.yaml
+        ref:
+          apiVersion: v1
+          kind: Pod
+          name: no-label-pod
+          namespace: ns-a
+    - delete:
+        file: exception.yaml

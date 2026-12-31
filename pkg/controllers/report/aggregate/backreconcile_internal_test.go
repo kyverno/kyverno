@@ -54,6 +54,7 @@ func TestBackReconcile_NoEphemeralReports_NoWrite(t *testing.T) {
 
 	c := &controller{
 		client:                  client,
+		ephrIndexer:             newEphemeralReportIndexer(t),
 		vpolLister:              policiesv1beta1listers.NewValidatingPolicyLister(vpolIndexer),
 		cacheMu:                 &sync.Mutex{},
 		reportUUIDToPolicyCache: map[string]sets.Set[string]{},
@@ -109,6 +110,7 @@ func TestBackReconcile_NoEphemeralReports_PrunesLegacy_Write(t *testing.T) {
 
 	c := &controller{
 		client:                  client,
+		ephrIndexer:             newEphemeralReportIndexer(t),
 		vpolLister:              policiesv1beta1listers.NewValidatingPolicyLister(vpolIndexer),
 		cacheMu:                 &sync.Mutex{},
 		reportUUIDToPolicyCache: map[string]sets.Set[string]{},
@@ -156,6 +158,7 @@ func TestBackReconcile_WithEphemeralReport_StillWrites(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "ephr-for-stable-polr",
 			Namespace: "default",
+			UID:       "ephr-uid",
 			Labels: map[string]string{
 				reportutils.LabelResourceUid: "stable-polr-with-ephr",
 			},
@@ -178,6 +181,7 @@ func TestBackReconcile_WithEphemeralReport_StillWrites(t *testing.T) {
 
 	c := &controller{
 		client:                  client,
+		ephrIndexer:             newEphemeralReportIndexer(t, ephr.ObjectMeta),
 		vpolLister:              policiesv1beta1listers.NewValidatingPolicyLister(vpolIndexer),
 		cacheMu:                 &sync.Mutex{},
 		reportUUIDToPolicyCache: map[string]sets.Set[string]{},
