@@ -85,3 +85,34 @@ func TestEnvOptionsForVersion(t *testing.T) {
 		require.NoError(t, issues.Err())
 	}
 }
+
+func TestEnvOptions_TwoVarComprehensions(t *testing.T) {
+	t.Parallel()
+	expressions := []string{
+		`{"a": "b"}.all(k, v, k != v)`,
+		`{"a": "b"}.exists(k, v, k == "a" && v == "b")`,
+		`{"a": "b"}.existsOne(k, v, k == "a")`,
+		`{"a": "b"}.transformList(k, v, k) == ["a"]`,
+		`{"a": "b"}.transformMap(k, v, v + "c") == {"a": "bc"}`,
+		`{"a": "b"}.transformMapEntry(k, v, {v: k}) == {"b": "a"}`,
+	}
+	for name, opts := range map[string][]cel.EnvOption{
+		"default": DefaultEnvOptionsWithCompat(),
+		"dynamic": DynamicResourceEnvOptionsWithCompat(),
+	} {
+		env, err := NewEnv(opts...)
+		require.NoError(t, err)
+		for _, expression := range expressions {
+			t.Run(name+" "+expression, func(t *testing.T) {
+				t.Parallel()
+				ast, issues := env.Compile(expression)
+				require.NoError(t, issues.Err())
+				program, err := env.Program(ast)
+				require.NoError(t, err)
+				out, _, err := program.Eval(map[string]any{})
+				require.NoError(t, err)
+				assert.Equal(t, types.True, out)
+			})
+		}
+	}
+}
