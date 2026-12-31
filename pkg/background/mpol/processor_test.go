@@ -3658,3 +3658,84 @@ func TestProcess_ExcludeResourceRules(t *testing.T) {
 		})
 	}
 }
+
+type expressionLabellingEngine struct{ labellingEngine }
+
+func (expressionLabellingEngine) GetCompiledPolicy(string) (mpolengine.Policy, error) {
+	return mpolengine.Policy{CompiledPolicy: &mpolcompiler.Policy{}}, nil
+}
+
+func TestProcess_ExcludeResourceRulesExpressionTarget(t *testing.T) {
+	exclude := []admissionregistrationv1.NamedRuleWithOperations{{
+		ResourceNames: []string{"protected"},
+		RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+			Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Update},
+			Rule: admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"configmaps"}},
+		},
+	}}
+	tests := []struct {
+		name          string
+		match, target []admissionregistrationv1.NamedRuleWithOperations
+		want          []string
+	}{
+		{name: "target exclusion applies", target: exclude},
+		{name: "trigger exclusion is ignored", match: exclude, want: []string{"ConfigMap|default/protected"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oldLibCtx := libs.LibraryContext
+			libCtx := libs.NewFakeContextProvider()
+			libs.LibraryContext = libCtx
+			defer func() { libs.LibraryContext = oldLibCtx }()
+			require.NoError(t, libCtx.AddResource(schema.GroupVersionResource{Version: "v1", Resource: "configmaps"},
+				unstructuredObj("v1", "ConfigMap", "default", "protected")))
+
+			scheme := runtime.NewScheme()
+			scheme.AddKnownTypeWithName(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}, &unstructured.Unstructured{})
+			scheme.AddKnownTypeWithName(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMapList"}, &unstructured.UnstructuredList{})
+			fakeClient, err := dclient.NewFakeClient(scheme,
+				map[schema.GroupVersionResource]string{{Version: "v1", Resource: "configmaps"}: "ConfigMapList"},
+				unstructuredObj("v1", "ConfigMap", "default", "protected"))
+			require.NoError(t, err)
+			fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "pods"}}))
+			client := &targetTrackingClient{Interface: fakeClient}
+
+			restMapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Version: "v1"}})
+			restMapper.Add(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}, meta.RESTScopeNamespace)
+
+			mpol := &policiesv1beta1.MutatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "exclusion"},
+				Spec: policiesv1beta1.MutatingPolicySpec{
+					MatchConstraints: &admissionregistrationv1.MatchResources{ExcludeResourceRules: tt.match},
+					TargetMatchConstraints: &policiesv1beta1.TargetMatchConstraints{
+						Expression:     "resource.Get('v1', 'configmaps', 'default', 'protected')",
+						MatchResources: admissionregistrationv1.MatchResources{ExcludeResourceRules: tt.target},
+					},
+				},
+			}
+			raw, err := json.Marshal(unstructuredObj("v1", "ConfigMap", "default", "trigger").Object)
+			require.NoError(t, err)
+
+			sc := &fakeStatusControl{}
+			p := NewProcessor(client, fake.NewSimpleClientset(mpol), expressionLabellingEngine{}, restMapper,
+				&libs.FakeContextProvider{}, sc, event.NewFake(), nil)
+			require.NoError(t, p.Process(&kyvernov2.UpdateRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "ur-expression", Namespace: "kyverno"},
+				Spec: kyvernov2.UpdateRequestSpec{
+					Policy: "exclusion",
+					Context: kyvernov2.UpdateRequestSpecContext{
+						AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+							Operation: admissionv1.Delete,
+							AdmissionRequest: &admissionv1.AdmissionRequest{
+								Operation: admissionv1.Delete,
+								OldObject: runtime.RawExtension{Raw: raw},
+							},
+						},
+					},
+				},
+			}))
+			assert.ElementsMatch(t, tt.want, client.writes)
+			assert.False(t, sc.failedCalled)
+		})
+	}
+}
