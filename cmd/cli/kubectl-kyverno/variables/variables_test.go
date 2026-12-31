@@ -288,6 +288,13 @@ func TestVariables_GlobalOperation(t *testing.T) {
 			want:   "",
 		},
 		{
+			name: "nil GlobalValues",
+			values: &v1alpha1.ValuesSpec{
+				GlobalValues: nil,
+			},
+			want: "",
+		},
+		{
 			name: "nested request operation",
 			values: &v1alpha1.ValuesSpec{
 				GlobalValues: map[string]interface{}{
@@ -341,6 +348,28 @@ func TestVariables_GlobalOperation(t *testing.T) {
 				},
 			},
 			want: "",
+		},
+		{
+			name: "non-map request falls back to flat operation",
+			values: &v1alpha1.ValuesSpec{
+				GlobalValues: map[string]interface{}{
+					"request":           "UPDATE",
+					"request.operation": "DELETE",
+				},
+			},
+			want: "DELETE",
+		},
+		{
+			name: "empty nested operation falls back to flat operation",
+			values: &v1alpha1.ValuesSpec{
+				GlobalValues: map[string]interface{}{
+					"request": map[string]interface{}{
+						"operation": "",
+					},
+					"request.operation": "UPDATE",
+				},
+			},
+			want: "UPDATE",
 		},
 	}
 	for _, tt := range tests {

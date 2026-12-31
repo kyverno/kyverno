@@ -73,25 +73,18 @@ func (v Variables) Namespace(name string) *corev1.Namespace {
 // GlobalOperation returns the admission operation declared via the
 // `request.operation` global value, or an empty string if unset.
 func (v Variables) GlobalOperation() string {
-	if v.values == nil {
+	if v.values == nil || v.values.GlobalValues == nil {
 		return ""
 	}
-	op, _ := extractOperation(v.values.GlobalValues)
-	return op
-}
-
-// extractOperation extracts `request.operation` from a values map,
-// checking the nested `request.operation` path before the flat key.
-func extractOperation(values map[string]interface{}) (string, bool) {
-	if reqMap, ok := values["request"].(map[string]interface{}); ok {
-		if op, ok := reqMap["operation"].(string); ok {
-			return op, true
+	if reqMap, ok := v.values.GlobalValues["request"].(map[string]interface{}); ok {
+		if op, ok := reqMap["operation"].(string); ok && op != "" {
+			return op
 		}
 	}
-	if op, ok := values["request.operation"].(string); ok {
-		return op, true
+	if op, ok := v.values.GlobalValues["request.operation"].(string); ok {
+		return op
 	}
-	return "", false
+	return ""
 }
 
 func (v Variables) ComputeVariables(s *store.Store, policy, resource, kind string, kindMap sets.Set[string], variables ...string) (map[string]interface{}, error) {
