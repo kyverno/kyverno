@@ -3670,7 +3670,7 @@ func TestProcess_ExcludeResourceRulesExpressionTarget(t *testing.T) {
 		ResourceNames: []string{"protected"},
 		RuleWithOperations: admissionregistrationv1.RuleWithOperations{
 			Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Update},
-			Rule: admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"configmaps"}},
+			Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"configmaps"}},
 		},
 	}}
 	tests := []struct {
