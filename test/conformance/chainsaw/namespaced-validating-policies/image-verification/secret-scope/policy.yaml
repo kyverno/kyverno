@@ -1,0 +1,25 @@
+apiVersion: policies.kyverno.io/v1beta1
+kind: NamespacedValidatingPolicy
+metadata:
+  name: foreign-pull-secret
+  namespace: vpol-secret-scope
+spec:
+  webhookConfiguration:
+    timeoutSeconds: 20
+  validationActions:
+  - Deny
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [configmaps]
+  matchConditions:
+  - name: has-artifact-reference
+    expression: has(object.data) && 'ociRef' in object.data
+  validations:
+  # the pull secret is in the kyverno namespace, which this policy can't read
+  - expression: >-
+      verifyImageSignatures(object.data.ociRef,
+        [{"cosign": {"source": {"signaturePullSecrets": [{"name": "kyverno/regcred"}]}}}]) > 0
+    message: failed to verify the artifact signature

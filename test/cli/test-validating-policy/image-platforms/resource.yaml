@@ -1,0 +1,26 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: multi-platform
+spec:
+  containers:
+  - name: nginx
+    image: nginx:1.21
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: single-platform
+spec:
+  containers:
+  - name: busybox
+    image: arm64v8/busybox@sha256:fa8dc70514f29471fe118446e3f84040b19791531ec197836a4f43baf13d744b
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: large-index
+spec:
+  containers:
+  - name: app
+    image: registry.example.com/library/app:large

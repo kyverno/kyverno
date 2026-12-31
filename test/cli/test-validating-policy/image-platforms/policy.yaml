@@ -1,0 +1,134 @@
+# a multi-platform image exposes the entries of its index under platforms, each of which
+# can be loaded as its own image through its reference. Reject omitted lists explicitly
+# before checking either the entries or a single-platform image's config.
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: check-image-platforms
+spec:
+  evaluation:
+    background:
+      enabled: false
+  validationActions: [Deny]
+  matchConstraints:
+    resourceRules:
+    - apiGroups:   [""]
+      apiVersions: [v1]
+      operations:  [CREATE, UPDATE]
+      resources:   [pods]
+  variables:
+    - name: image
+      expression: image.GetMetadata(object.spec.containers[0].image)
+  validations:
+    - expression: >-
+        !has(variables.image.platformsOmitted) && (has(variables.image.platforms)
+          ? variables.image.platforms.all(p, image.GetMetadata(p.reference).config.os == "linux")
+          : variables.image.config.os == "linux")
+      message: >-
+        image platforms are omitted or image is not a linux image
+---
+# config is not populated for a multi-platform image, so reading it directly fails
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: check-image-config
+spec:
+  evaluation:
+    background:
+      enabled: false
+  validationActions: [Deny]
+  matchConstraints:
+    resourceRules:
+    - apiGroups:   [""]
+      apiVersions: [v1]
+      operations:  [CREATE, UPDATE]
+      resources:   [pods]
+  variables:
+    - name: image
+      expression: image.GetMetadata(object.spec.containers[0].image)
+  validations:
+    - expression: >-
+        variables.image.config.architecture != ""
+      message: >-
+        image architecture is not supported
+---
+# platforms is omitted for an index with more entries than are listed, so a check written
+# against it is an evaluation error
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: check-image-platforms-only
+spec:
+  evaluation:
+    background:
+      enabled: false
+  validationActions: [Deny]
+  matchConstraints:
+    resourceRules:
+    - apiGroups:   [""]
+      apiVersions: [v1]
+      operations:  [CREATE, UPDATE]
+      resources:   [pods]
+  variables:
+    - name: image
+      expression: image.GetMetadata(object.spec.containers[0].image)
+  validations:
+    - expression: >-
+        variables.image.platforms.all(p, image.GetMetadata(p.reference).config.os == "linux")
+      message: >-
+        image is not a multi-platform linux image
+---
+# the reason platforms was omitted surfaces in the message
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: check-image-platforms-listed
+spec:
+  evaluation:
+    background:
+      enabled: false
+  validationActions: [Deny]
+  matchConstraints:
+    resourceRules:
+    - apiGroups:   [""]
+      apiVersions: [v1]
+      operations:  [CREATE, UPDATE]
+      resources:   [pods]
+  variables:
+    - name: image
+      expression: image.GetMetadata(object.spec.containers[0].image)
+  validations:
+    - expression: >-
+        !has(variables.image.platformsOmitted)
+      messageExpression: >-
+        has(variables.image.platformsOmitted)
+          ? "image platforms are not listed: " + variables.image.platformsOmitted
+          : "image platforms are listed"
+---
+# a check on the user an image runs as has to cover every platform entry: the node, and so
+# the entry pulled, is chosen after admission. the image's own config, when present, serves
+# a single-platform image
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: check-image-not-root
+spec:
+  validationActions: [Deny]
+  matchConstraints:
+    resourceRules:
+    - apiGroups:   [""]
+      apiVersions: [v1]
+      operations:  [CREATE, UPDATE]
+      resources:   [pods]
+  variables:
+    - name: image
+      expression: image.GetMetadata(object.spec.containers[0].image)
+    - name: users
+      expression: >-
+        has(variables.image.platforms)
+          ? variables.image.platforms.map(p, image.GetMetadata(p.reference).config.config.User)
+          : [variables.image.config.config.User]
+  validations:
+    - expression: variables.users.all(u, u != "0:0" && u != "root")
+      messageExpression: >-
+        "an entry of the image runs as root: " + variables.users.join(", ")

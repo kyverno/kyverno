@@ -27,6 +27,10 @@ kyverno test [local folder or git repository]... [flags]
   # Test a local folder containing test cases
   kyverno test .
 
+  # Split a local test suite across two CI jobs, running one command per job
+  kyverno test tests/ --shard-index 1 --shard-count 2
+  kyverno test tests/ --shard-index 2 --shard-count 2
+
   # Test some specific test cases out of many test cases in a local folder
   kyverno test . --test-case-selector "policy=disallow-latest-tag, rule=require-image-tag, resource=test-require-image-tag-pass"
 ```
@@ -43,6 +47,8 @@ kyverno test [local folder or git repository]... [flags]
       --registry                    If set to true, access the image registry using local docker credentials to populate external data
       --remove-color                Remove any color from output
       --require-tests               If set to true, return an error if no tests are found
+      --shard-count int             Number of shards for a single local test directory (requires --shard-index)
+      --shard-index int             One-based index of the shard to run (requires --shard-count)
   -t, --test-case-selector string   Filter test cases to run (default "policy=*,rule=*,resource=*")
       --warnings-as-errors          Treat deprecation warnings as errors
 ```

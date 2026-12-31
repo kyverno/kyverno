@@ -1,10 +1,10 @@
 ## kyverno jp function
 
-Provides function informations.
+Provides function information.
 
 ### Synopsis
 
-Provides function informations.
+Provides function information.
 
   For more information visit https://kyverno.io/docs/kyverno-cli/usage/jp/
 
@@ -25,7 +25,8 @@ kyverno jp function [function_name]... [flags]
 ### Options
 
 ```
-  -h, --help   help for function
+  -h, --help           help for function
+      --remove-color   Remove any color from output
 ```
 
 ### Options inherited from parent commands

@@ -49,6 +49,9 @@ func (p panickingCompiledPolicy) EnforceRequired([]string, *imageverify.ImageVer
 	return nil
 }
 
+// Tracing reports false: the stub is never compiled for decision tracing.
+func (p panickingCompiledPolicy) Tracing() bool { return false }
+
 func (p panickingCompiledPolicy) MutateDigest(context.Context, imagedataloader.ImageContext, imageverifycache.Client, *imageverify.ImageVerificationResults, admission.Attributes, interface{}, apiruntime.Object, unstructured.Unstructured, func() (map[string]any, error), config.Configuration, libs.Context) ([]jsonpatch.JsonPatchOperation, error) {
 	return nil, nil
 }
@@ -173,7 +176,7 @@ func Test_ImageVerifyEngine_PanicInOnePolicyDoesNotCrashController(t *testing.T)
 // is contained the same way.
 func Test_ImageVerifyEngine_PanicInExtractionModePolicyIsContained(t *testing.T) {
 	pol := buildExtractionModeRequestPolicy()
-	provider, err := NewProvider(panickingCompiler{panicMsg: "injected panic while fetching ghcr.io/a/app:v1"}, []policiesv1beta1.ImageValidatingPolicyLike{pol}, nil)
+	provider, err := NewProvider(panickingCompiler{panicMsg: "injected panic while fetching ghcr.io/a/app:v1"}, []policiesv1beta1.ImageValidatingPolicyLike{pol}, nil, engine.ExceptionScopeAll)
 	require.NoError(t, err)
 	eng := NewEngine(provider, nsResolver, matching.NewMatcher(), nil, nil, config.NewDefaultConfiguration(false)).(*engineImpl)
 	const image = "ghcr.io/a/app:v1"

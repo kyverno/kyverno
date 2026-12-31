@@ -1,0 +1,28 @@
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: disallow-host-network-aliased
+spec:
+  validationActions: [Deny]
+  autogen:
+    podControllers:
+      controllers:
+      - deployments
+      - cronjobs
+  matchConstraints:
+    # other suites share the cluster
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: autogen-aliased-object
+    resourceRules:
+    - apiGroups:   [""]
+      apiVersions: [v1]
+      operations:  [CREATE, UPDATE]
+      resources:   ["pods"]
+  variables:
+    # object is used as a value, which the pod template rewrite cannot follow
+    - name: pod
+      expression: object
+  validations:
+    - expression: "!variables.pod.spec.?hostNetwork.orValue(false)"
+      message: hostNetwork is not allowed

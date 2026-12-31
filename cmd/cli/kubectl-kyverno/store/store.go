@@ -2,9 +2,13 @@ package store
 
 import (
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/apis/v1alpha1"
-	"github.com/kyverno/kyverno/pkg/engine/context/loaders"
-	"github.com/kyverno/sdk/extensions/registryclient"
+	"github.com/kyverno/kyverno/pkg/globalcontext/store"
 )
+
+// GCtxStore is the subset of the global context store the CLI needs.
+type GCtxStore interface {
+	Get(key string) (store.Entry, bool)
+}
 
 type Context struct {
 	Policies []Policy `json:"policies"`
@@ -23,11 +27,11 @@ type Rule struct {
 
 type Store struct {
 	local                bool
-	registryClient       registryclient.Client
+	registryAccess       bool
 	allowApiCalls        bool
 	policies             []Policy
 	foreachElement       int
-	gctxStore            loaders.Store
+	gctxStore            GCtxStore
 	apiCallResponses     []v1alpha1.APICallResponseEntry
 	globalContextEntries []v1alpha1.GlobalContextEntryValue
 	httpMockIndex        map[string]interface{}
@@ -52,17 +56,11 @@ func (s *Store) GetForeachElement() int {
 }
 
 func (s *Store) SetRegistryAccess(access bool) {
-	if access {
-		s.registryClient = registryclient.New()
-	}
+	s.registryAccess = access
 }
 
 func (s *Store) GetRegistryAccess() bool {
-	return s.registryClient != nil
-}
-
-func (s *Store) GetRegistryClient() registryclient.Client {
-	return s.registryClient
+	return s.registryAccess
 }
 
 func (s *Store) SetPolicies(p ...Policy) {
@@ -104,11 +102,11 @@ func (s *Store) IsApiCallAllowed() bool {
 	return s.allowApiCalls
 }
 
-func (s *Store) SetGlobalContextStore(store loaders.Store) {
-	s.gctxStore = store
+func (s *Store) SetGlobalContextStore(gctxStore GCtxStore) {
+	s.gctxStore = gctxStore
 }
 
-func (s *Store) GetGlobalContextStore() loaders.Store {
+func (s *Store) GetGlobalContextStore() GCtxStore {
 	return s.gctxStore
 }
 

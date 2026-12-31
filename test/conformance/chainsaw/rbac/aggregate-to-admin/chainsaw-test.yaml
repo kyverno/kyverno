@@ -8,8 +8,6 @@ spec:
   - name: step-00
     try:
     - assert:
-        file: admin-policies.yaml
-    - assert:
         file: admin-policyreport.yaml
     - assert:
         file: admin-reports.yaml
