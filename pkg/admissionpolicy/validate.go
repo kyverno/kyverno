@@ -275,6 +275,10 @@ func processVAPWithClient(policy *admissionregistrationv1.ValidatingAdmissionPol
 				return er, err
 			}
 
+			if len(params) == 0 {
+				// parameterNotFoundAction: Allow means no matching param is a valid outcome; skip this binding.
+				continue
+			}
 			// a selector being present in the binding is the only case in which params will contain more than 1 entry
 			var matchedParams runtime.Object
 			if len(params) > 1 {
