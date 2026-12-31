@@ -248,6 +248,9 @@ type redaction struct {
 	variables map[string]struct{}
 	// any is set when anything in the decision may read a Secret.
 	any bool
+	// verifyCalls is set when the verification calls may quote Secret data: when any is set, or
+	// when an attestor's key or certificates come from an expression, which isn't traced.
+	verifyCalls bool
 }
 
 func newRedaction(d *Decision) redaction {
@@ -265,6 +268,7 @@ func newRedaction(d *Decision) redaction {
 	r.any = r.all || len(r.variables) > 0 || slices.ContainsFunc(expressions(d), func(et ExpressionTrace) bool {
 		return r.reads(et.Inputs)
 	})
+	r.verifyCalls = r.any || d.AttestorExpressions
 	return r
 }
 
@@ -303,12 +307,35 @@ func (r redaction) errorText(in Inputs, err string) string {
 // the evaluation, which can quote a value as errorText says, and may come from any expression of
 // the decision, so it is hidden when anything in the decision may read a Secret. Any other
 // message is the policy's own, which is returned to the requester anyway, and is kept.
+//
+// The verification diagnostics a failed ImageValidatingPolicy appends to its message can quote
+// the arguments of its verification calls, so they are hidden when those calls are (see
+// verifications). The admission response still carries them; only the trace, which also goes to
+// the decision log, hides them.
 func (r redaction) message(v VerdictTrace) string {
 	if v.Status == VerdictError && v.Message != "" && r.any {
 		return redacted
 	}
-	return v.Message
+	if !r.verifyCalls || v.Diagnostics == "" {
+		return v.Message
+	}
+	// The diagnostics needn't end the message: extraction mode appends the pod
+	// template path after them.
+	i := strings.LastIndex(v.Message, v.Diagnostics)
+	if i < 0 {
+		return v.Message
+	}
+	// keep the label that introduces the diagnostics, when they have one
+	label := ""
+	if strings.HasPrefix(v.Diagnostics, verificationDetailsLabel) {
+		label = verificationDetailsLabel
+	}
+	return v.Message[:i] + label + redacted + v.Message[i+len(v.Diagnostics):]
 }
+
+// verificationDetailsLabel introduces the verification diagnostics an ImageValidatingPolicy
+// appends to a failed validation's message.
+const verificationDetailsLabel = "; verification details: "
 
 // expressions returns every expression traced in d.
 func expressions(d *Decision) []ExpressionTrace {
@@ -355,6 +382,7 @@ func (r redaction) decision(d *Decision) *Decision {
 			shown.Mutations[i] = m
 		}
 	}
+	shown.Verifications = r.verifications(d.Verifications)
 	if d.Generations != nil {
 		shown.Generations = make([]GenerationTrace, len(d.Generations))
 		for i, g := range d.Generations {
@@ -364,6 +392,51 @@ func (r redaction) decision(d *Decision) *Decision {
 		}
 	}
 	return &shown
+}
+
+// verifications returns traces with the values a verification call got from the resource hidden
+// when anything in the decision may read a Secret, or an attestor's material comes from an
+// expression. A trace doesn't record which expression made the call, so it can't be narrowed
+// further. The image, attestation, attestor names, arch, error, and the step images, attestors,
+// and details are all CEL arguments or can quote such a value. The function, the paths,
+// platforms, and results are kept, so the trace still shows how each call was decided.
+func (r redaction) verifications(traces []VerificationTrace) []VerificationTrace {
+	if traces == nil || !r.verifyCalls {
+		return traces
+	}
+	shown := make([]VerificationTrace, len(traces))
+	for i, v := range traces {
+		v.Image = redactNonEmpty(v.Image)
+		v.Attestation = redactNonEmpty(v.Attestation)
+		v.Arch = redactNonEmpty(v.Arch)
+		if v.Attestors != nil {
+			attestors := make([]string, len(v.Attestors))
+			for j, a := range v.Attestors {
+				attestors[j] = redactNonEmpty(a)
+			}
+			v.Attestors = attestors
+		}
+		v.Error = redactNonEmpty(v.Error)
+		if v.Steps != nil {
+			steps := make([]VerificationStep, len(v.Steps))
+			for j, s := range v.Steps {
+				s.Image = redactNonEmpty(s.Image)
+				s.Attestor = redactNonEmpty(s.Attestor)
+				s.Detail = redactNonEmpty(s.Detail)
+				steps[j] = s
+			}
+			v.Steps = steps
+		}
+		shown[i] = v
+	}
+	return shown
+}
+
+func redactNonEmpty(s string) string {
+	if s == "" {
+		return s
+	}
+	return redacted
 }
 
 func (r redaction) named(traces []NamedExpressionTrace) []NamedExpressionTrace {
@@ -390,4 +463,57 @@ func (r redaction) expression(et ExpressionTrace) ExpressionTrace {
 		et.Nodes = nodes
 	}
 	return et
+}
+
+// hideAttestorErrors returns d with the errors of its expressions hidden when an attestor's key or
+// certificates come from an expression (AttestorExpressions). That expression isn't traced and may
+// read a Secret, and when it fails, the verification call that evaluated it returns its error,
+// which then ends the expression that made the call. A trace doesn't say which expression made a
+// call, so every error is hidden: the verdict message of an ERROR verdict, the result of every
+// match condition, variable, validation, or verdict expression that ended in an error, and the
+// error of each evaluated node. d itself is not changed.
+func hideAttestorErrors(d *Decision) *Decision {
+	if !d.AttestorExpressions {
+		return d
+	}
+	shown := *d
+	hide := func(status string, et ExpressionTrace) ExpressionTrace {
+		if status == VerdictError || et.Errored {
+			et.Result = redactNonEmpty(et.Result)
+		}
+		if et.Nodes != nil {
+			nodes := make([]NodeTrace, len(et.Nodes))
+			for i, n := range et.Nodes {
+				n.Error = redactNonEmpty(n.Error)
+				nodes[i] = n
+			}
+			et.Nodes = nodes
+		}
+		return et
+	}
+	if d.Validations != nil {
+		shown.Validations = make([]ValidationTrace, len(d.Validations))
+		for i, v := range d.Validations {
+			v.ExpressionTrace = hide(v.Status, v.ExpressionTrace)
+			shown.Validations[i] = v
+		}
+	}
+	named := func(list []NamedExpressionTrace) []NamedExpressionTrace {
+		if list == nil {
+			return nil
+		}
+		out := make([]NamedExpressionTrace, len(list))
+		for i, n := range list {
+			n.ExpressionTrace = hide("", n.ExpressionTrace)
+			out[i] = n
+		}
+		return out
+	}
+	shown.Match = named(d.Match)
+	shown.Variables = named(d.Variables)
+	shown.Verdict.ExpressionTrace = hide(d.Verdict.Status, d.Verdict.ExpressionTrace)
+	if d.Verdict.Status == VerdictError {
+		shown.Verdict.Message = redactNonEmpty(d.Verdict.Message)
+	}
+	return &shown
 }

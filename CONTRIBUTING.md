@@ -18,9 +18,19 @@ Maintainers identify issues that are ideal for new contributors with a `good fir
 
 View all Kyverno [good first issues](https://github.com/kyverno/kyverno/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
 
+### Kyverno Design Proposals
+
+For a substantial change, such as a new policy type, a CRD change, or a cross-cutting design, start with a [KDP issue](https://github.com/kyverno/kyverno/issues/new?template=kdp.yaml). If maintainers add the `kdp-required` label, write a Kyverno Design Proposal (KDP) in `docs/dev/kdp/`. See the [KDP process](docs/dev/kdp/README.md).
+
 ### Pull Request Guidelines
 
 In the process of submitting your PRs, please read and abide by the template provided to ensure the maintainers are able to understand your changes and quickly come up to speed. There are some important pieces that are required outside the code itself. Some of these are up to you, others are up to the maintainers.
+
+Every pull request must close an issue that is out of triage:
+
+- Link the issue in the PR description with `Closes #1234`, `Fixes #1234`, or `Resolves #1234`, or link it from the **Development** section of the PR sidebar. The `PR linked issue` check fails until you do.
+- New issues start with a `triage` label. Before you open a PR, ask a maintainer, on the issue or in the [Kyverno Slack channel](https://kubernetes.slack.com/), to triage the issue. A PR that links an issue with a `triage` or `triage:*` label is closed automatically. After the issue is triaged, reopen the PR.
+- Bot PRs and automated cherry-picks into `release-*` branches are exempt. For a manual backport into a `release-*` branch, link the original issue, even if it's already closed.
 
 1. Provide Proof Manifests allowing the maintainers and other contributors to verify your changes without requiring they understand the nuances of all your code.
 2. For new or changed functionality, this typically requires documentation, so raise a corresponding issue (or, better yet, raise a separate PR) on the [documentation repository](https://github.com/kyverno/website).

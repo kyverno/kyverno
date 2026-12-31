@@ -9,6 +9,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/kyverno/kyverno/pkg/webhooks/handlers"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -115,5 +116,51 @@ func TestValidateSkipsPoliciesOwnedByOtherControllers(t *testing.T) {
 	for _, mode := range []string{"Envoy", "HTTP"} {
 		resp := h.Validate(context.Background(), logr.Discard(), newRequest(mode), "", time.Now())
 		assert.True(t, resp.Allowed, "mode %s: %v", mode, resp.Result)
+	}
+}
+
+// TestValidateNamespacedDeletingPolicy proves a valid NamespacedDeletingPolicy is accepted now
+// that namespaceddeletingpolicies is routed to this handler.
+func TestValidateNamespacedDeletingPolicy(t *testing.T) {
+	tests := []struct {
+		name       string
+		schedule   string
+		conditions string
+		allowed    bool
+		// wantMessage is checked on rejection, so the validator's error reaches the response
+		wantMessage string
+	}{
+		{name: "valid policy is accepted", schedule: "*/5 * * * *", conditions: `[{"name": "c", "expression": "true"}]`, allowed: true},
+		{name: "invalid schedule is rejected", schedule: "not-a-cron", conditions: `[{"name": "c", "expression": "true"}]`, wantMessage: "spec.schedule"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw := []byte(`{
+				"apiVersion": "policies.kyverno.io/v1beta1",
+				"kind": "NamespacedDeletingPolicy",
+				"metadata": {"name": "ndpol", "namespace": "tenant-a"},
+				"spec": {
+					"schedule": "` + tt.schedule + `",
+					"matchConstraints": {"resourceRules": [{"apiGroups": [""], "apiVersions": ["v1"], "resources": ["pods"]}]},
+					"conditions": ` + tt.conditions + `
+				}
+			}`)
+			request := handlers.AdmissionRequest{
+				AdmissionRequest: admissionv1.AdmissionRequest{
+					UID:       types.UID("test-uid"),
+					Kind:      metav1.GroupVersionKind{Group: "policies.kyverno.io", Version: "v1beta1", Kind: "NamespacedDeletingPolicy"},
+					Namespace: "tenant-a",
+					Operation: admissionv1.Create,
+					Object:    runtime.RawExtension{Raw: raw},
+				},
+			}
+			h := NewHandlers(newFakeClient(), nil, "", "")
+			resp := h.Validate(context.Background(), logr.Discard(), request, "", time.Now())
+			assert.Equal(t, tt.allowed, resp.Allowed, "message: %v", resp.Result)
+			if !tt.allowed {
+				require.NotNil(t, resp.Result)
+				assert.Contains(t, resp.Result.Message, tt.wantMessage)
+			}
+		})
 	}
 }

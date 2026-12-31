@@ -143,26 +143,26 @@ func TestProviderCache_ValidatingPolicy_HitAndMiss(t *testing.T) {
 	policy := newTestValidatingPolicy("test-vpol", "100")
 
 	// 1. Initial lookup -> cache miss, compiles
-	provider1, err := cache.GetValidatingPolicyProvider(policy, nil, celengine.ExceptionScopeAll)
+	provider1, err := cache.GetValidatingPolicyProvider(policy, nil, nil, celengine.ExceptionScopeAll)
 	require.NoError(t, err)
 	require.NotNil(t, provider1)
 	assert.Equal(t, 1, compileCount, "first lookup must compile policy")
 
 	// 2. Second lookup with same policy and revision -> cache hit, does not recompile
-	provider2, err := cache.GetValidatingPolicyProvider(policy, nil, celengine.ExceptionScopeAll)
+	provider2, err := cache.GetValidatingPolicyProvider(policy, nil, nil, celengine.ExceptionScopeAll)
 	require.NoError(t, err)
 	require.NotNil(t, provider2)
 	assert.Equal(t, 1, compileCount, "second lookup with same revision must be a cache hit")
 
 	// 3. Update ResourceVersion -> cache miss, recompiles
 	policyUpdated := newTestValidatingPolicy("test-vpol", "101")
-	provider3, err := cache.GetValidatingPolicyProvider(policyUpdated, nil, celengine.ExceptionScopeAll)
+	provider3, err := cache.GetValidatingPolicyProvider(policyUpdated, nil, nil, celengine.ExceptionScopeAll)
 	require.NoError(t, err)
 	require.NotNil(t, provider3)
 	assert.Equal(t, 2, compileCount, "updating policy resourceVersion must trigger recompilation")
 
 	// 4. Repeated lookup with new ResourceVersion -> cache hit
-	provider4, err := cache.GetValidatingPolicyProvider(policyUpdated, nil, celengine.ExceptionScopeAll)
+	provider4, err := cache.GetValidatingPolicyProvider(policyUpdated, nil, nil, celengine.ExceptionScopeAll)
 	require.NoError(t, err)
 	require.NotNil(t, provider4)
 	assert.Equal(t, 2, compileCount, "subsequent lookup with updated revision must be a cache hit")
@@ -179,34 +179,34 @@ func TestProviderCache_ValidatingPolicy_ExceptionChanges(t *testing.T) {
 	polexUnrelated := newTestPolicyException("polex-other", "default", "50", "ValidatingPolicy", "other-policy")
 
 	// 1. Initial compile with polex1
-	_, err := cache.GetValidatingPolicyProvider(policy, []*policiesv1beta1.PolicyException{polex1}, celengine.ExceptionScopeAll)
+	_, err := cache.GetValidatingPolicyProvider(policy, []*policiesv1beta1.PolicyException{polex1}, nil, celengine.ExceptionScopeAll)
 	require.NoError(t, err)
 	assert.Equal(t, 1, compileCount)
 
 	// 2. Lookup with same polex1 -> hit
-	_, err = cache.GetValidatingPolicyProvider(policy, []*policiesv1beta1.PolicyException{polex1}, celengine.ExceptionScopeAll)
+	_, err = cache.GetValidatingPolicyProvider(policy, []*policiesv1beta1.PolicyException{polex1}, nil, celengine.ExceptionScopeAll)
 	require.NoError(t, err)
 	assert.Equal(t, 1, compileCount)
 
 	// 3. Lookup with polex1 and unrelated exception -> hit (unrelated exception does not affect key)
-	_, err = cache.GetValidatingPolicyProvider(policy, []*policiesv1beta1.PolicyException{polex1, polexUnrelated}, celengine.ExceptionScopeAll)
+	_, err = cache.GetValidatingPolicyProvider(policy, []*policiesv1beta1.PolicyException{polex1, polexUnrelated}, nil, celengine.ExceptionScopeAll)
 	require.NoError(t, err)
 	assert.Equal(t, 1, compileCount, "unrelated policy exception must not invalidate cache")
 
 	// 4. Modify matching exception resourceVersion -> recompile
 	polex1Updated := newTestPolicyException("polex-1", "default", "11", "ValidatingPolicy", "test-vpol-exc")
-	_, err = cache.GetValidatingPolicyProvider(policy, []*policiesv1beta1.PolicyException{polex1Updated}, celengine.ExceptionScopeAll)
+	_, err = cache.GetValidatingPolicyProvider(policy, []*policiesv1beta1.PolicyException{polex1Updated}, nil, celengine.ExceptionScopeAll)
 	require.NoError(t, err)
 	assert.Equal(t, 2, compileCount, "matching exception resourceVersion update must trigger recompilation")
 
 	// 5. Add second matching exception -> recompile
 	polex2 := newTestPolicyException("polex-2", "default", "20", "ValidatingPolicy", "test-vpol-exc")
-	_, err = cache.GetValidatingPolicyProvider(policy, []*policiesv1beta1.PolicyException{polex1Updated, polex2}, celengine.ExceptionScopeAll)
+	_, err = cache.GetValidatingPolicyProvider(policy, []*policiesv1beta1.PolicyException{polex1Updated, polex2}, nil, celengine.ExceptionScopeAll)
 	require.NoError(t, err)
 	assert.Equal(t, 3, compileCount, "adding matching exception must trigger recompilation")
 
 	// 6. Remove matching exception -> recompile
-	_, err = cache.GetValidatingPolicyProvider(policy, []*policiesv1beta1.PolicyException{polex1Updated}, celengine.ExceptionScopeAll)
+	_, err = cache.GetValidatingPolicyProvider(policy, []*policiesv1beta1.PolicyException{polex1Updated}, nil, celengine.ExceptionScopeAll)
 	require.NoError(t, err)
 	assert.Equal(t, 4, compileCount, "removing matching exception must trigger recompilation")
 }
@@ -249,7 +249,7 @@ func TestProviderCache_ValidatingPolicy_ExpiredExceptionInvalidatesCache(t *test
 	)
 
 	// 1. Active exception -> compiles with exception.
-	p1, err := cache.GetValidatingPolicyProvider(policy, []*policiesv1beta1.PolicyException{polex}, celengine.ExceptionScopeAll)
+	p1, err := cache.GetValidatingPolicyProvider(policy, []*policiesv1beta1.PolicyException{polex}, nil, celengine.ExceptionScopeAll)
 	require.NoError(t, err)
 	assert.Equal(t, 1, compileCount)
 	resp1, err := vpolengine.NewEngine(p1, func(string) *corev1.Namespace { return nil }, matching.NewMatcher()).Handle(t.Context(), req, nil)
@@ -259,7 +259,7 @@ func TestProviderCache_ValidatingPolicy_ExpiredExceptionInvalidatesCache(t *test
 	assert.NotEmpty(t, resp1.Policies[0].Rules[0].Exceptions())
 
 	// 2. Cache hit while still active.
-	_, err = cache.GetValidatingPolicyProvider(policy, []*policiesv1beta1.PolicyException{polex}, celengine.ExceptionScopeAll)
+	_, err = cache.GetValidatingPolicyProvider(policy, []*policiesv1beta1.PolicyException{polex}, nil, celengine.ExceptionScopeAll)
 	require.NoError(t, err)
 	assert.Equal(t, 1, compileCount)
 
@@ -268,7 +268,7 @@ func TestProviderCache_ValidatingPolicy_ExpiredExceptionInvalidatesCache(t *test
 	polexExpired := polex.DeepCopy()
 	polexExpired.Spec.ExpiresAt = &past
 
-	p2, err := cache.GetValidatingPolicyProvider(policy, []*policiesv1beta1.PolicyException{polexExpired}, celengine.ExceptionScopeAll)
+	p2, err := cache.GetValidatingPolicyProvider(policy, []*policiesv1beta1.PolicyException{polexExpired}, nil, celengine.ExceptionScopeAll)
 	require.NoError(t, err)
 	assert.Equal(t, 2, compileCount, "expired PolicyException must invalidate cache without a ResourceVersion bump")
 	resp2, err := vpolengine.NewEngine(p2, func(string) *corev1.Namespace { return nil }, matching.NewMatcher()).Handle(t.Context(), req, nil)
@@ -298,12 +298,12 @@ func TestProviderCache_ValidatingPolicy_ExceptionScopeNamespaceIsolation(t *test
 	polexA := newTestPolicyException("polex-a", "ns-a", "10", "NamespacedValidatingPolicy", "shared-name")
 	polexB := newTestPolicyException("polex-b", "ns-b", "20", "NamespacedValidatingPolicy", "shared-name")
 
-	_, err := cache.GetValidatingPolicyProvider(policyA, []*policiesv1beta1.PolicyException{polexA}, celengine.ExceptionScopeAll)
+	_, err := cache.GetValidatingPolicyProvider(policyA, []*policiesv1beta1.PolicyException{polexA}, nil, celengine.ExceptionScopeAll)
 	require.NoError(t, err)
 	assert.Equal(t, 1, compileCount)
 
 	// Adding or updating a foreign-namespace exception for a same-named policy must not churn ns-a's cache key.
-	_, err = cache.GetValidatingPolicyProvider(policyA, []*policiesv1beta1.PolicyException{polexA, polexB}, celengine.ExceptionScopeAll)
+	_, err = cache.GetValidatingPolicyProvider(policyA, []*policiesv1beta1.PolicyException{polexA, polexB}, nil, celengine.ExceptionScopeAll)
 	require.NoError(t, err)
 	assert.Equal(t, 1, compileCount, "foreign-namespace exception must not invalidate namespaced policy cache")
 }
@@ -371,7 +371,7 @@ func TestProviderCache_EvictAndClear(t *testing.T) {
 	defer func() { HookVpolCompiled = nil }()
 
 	policy := newTestValidatingPolicy("test-vpol-evict", "1")
-	_, err := cache.GetValidatingPolicyProvider(policy, nil, celengine.ExceptionScopeAll)
+	_, err := cache.GetValidatingPolicyProvider(policy, nil, nil, celengine.ExceptionScopeAll)
 	require.NoError(t, err)
 	assert.Equal(t, 1, vpolCompileCount)
 
@@ -379,13 +379,13 @@ func TestProviderCache_EvictAndClear(t *testing.T) {
 	cache.Evict(policy.GetKind(), policy.GetNamespace(), policy.GetName())
 
 	// Next lookup should recompile
-	_, err = cache.GetValidatingPolicyProvider(policy, nil, celengine.ExceptionScopeAll)
+	_, err = cache.GetValidatingPolicyProvider(policy, nil, nil, celengine.ExceptionScopeAll)
 	require.NoError(t, err)
 	assert.Equal(t, 2, vpolCompileCount, "evicted policy must be recompiled on next lookup")
 
 	// Clear whole cache
 	cache.Clear()
-	_, err = cache.GetValidatingPolicyProvider(policy, nil, celengine.ExceptionScopeAll)
+	_, err = cache.GetValidatingPolicyProvider(policy, nil, nil, celengine.ExceptionScopeAll)
 	require.NoError(t, err)
 	assert.Equal(t, 3, vpolCompileCount, "clearing cache must force recompilation")
 }
@@ -402,7 +402,7 @@ func TestProviderCache_Concurrent(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 10; j++ {
-				p, err := cache.GetValidatingPolicyProvider(policy, nil, celengine.ExceptionScopeAll)
+				p, err := cache.GetValidatingPolicyProvider(policy, nil, nil, celengine.ExceptionScopeAll)
 				assert.NoError(t, err)
 				assert.NotNil(t, p)
 			}
@@ -430,7 +430,7 @@ func TestProviderCache_ConcurrentMissesCompileOnce(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				<-start
-				p, err := cache.GetValidatingPolicyProvider(policy, nil, celengine.ExceptionScopeAll)
+				p, err := cache.GetValidatingPolicyProvider(policy, nil, nil, celengine.ExceptionScopeAll)
 				assert.NoError(t, err)
 				assert.NotNil(t, p)
 			}()
@@ -566,7 +566,7 @@ func TestProviderCache_InflightEvictDoesNotResurrect(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		p, err := cache.GetValidatingPolicyProvider(policy, nil, celengine.ExceptionScopeAll)
+		p, err := cache.GetValidatingPolicyProvider(policy, nil, nil, celengine.ExceptionScopeAll)
 		assert.NoError(t, err)
 		assert.NotNil(t, p)
 	}()
@@ -577,7 +577,7 @@ func TestProviderCache_InflightEvictDoesNotResurrect(t *testing.T) {
 	wg.Wait()
 
 	// Next lookup must recompile because the in-flight compilation was evicted before completion.
-	_, err := cache.GetValidatingPolicyProvider(policy, nil, celengine.ExceptionScopeAll)
+	_, err := cache.GetValidatingPolicyProvider(policy, nil, nil, celengine.ExceptionScopeAll)
 	require.NoError(t, err)
 	assert.Equal(t, int32(2), compileCount.Load(), "evicted in-flight compilation must not be resurrected in cache")
 }
@@ -631,7 +631,7 @@ func TestProviderCache_DetachedWaiterDoesNotOverwriteNewerEntry(t *testing.T) {
 			// Goroutine 1 acquires slot1.mu and blocks in compile(v1).
 			go func() {
 				defer wg.Done()
-				p, err := cache.GetValidatingPolicyProvider(policyV1, nil, celengine.ExceptionScopeAll)
+				p, err := cache.GetValidatingPolicyProvider(policyV1, nil, nil, celengine.ExceptionScopeAll)
 				assert.NoError(t, err)
 				assert.NotNil(t, p)
 			}()
@@ -641,7 +641,7 @@ func TestProviderCache_DetachedWaiterDoesNotOverwriteNewerEntry(t *testing.T) {
 			// Goroutine 2 sees slot1 in the map and signals before waiting on slot1.mu.
 			go func() {
 				defer wg.Done()
-				p, err := cache.GetValidatingPolicyProvider(policyV1, nil, celengine.ExceptionScopeAll)
+				p, err := cache.GetValidatingPolicyProvider(policyV1, nil, nil, celengine.ExceptionScopeAll)
 				assert.NoError(t, err)
 				assert.NotNil(t, p)
 			}()
@@ -650,7 +650,7 @@ func TestProviderCache_DetachedWaiterDoesNotOverwriteNewerEntry(t *testing.T) {
 			tc.detach(cache, policyV1)
 
 			// Populate a replacement slot with v2 while Goroutine 1 and 2 are still on slot1.
-			p2, err := cache.GetValidatingPolicyProvider(policyV2, nil, celengine.ExceptionScopeAll)
+			p2, err := cache.GetValidatingPolicyProvider(policyV2, nil, nil, celengine.ExceptionScopeAll)
 			require.NoError(t, err)
 			require.NotNil(t, p2)
 			compilesAfterV2 := compileCount.Load()
@@ -661,7 +661,7 @@ func TestProviderCache_DetachedWaiterDoesNotOverwriteNewerEntry(t *testing.T) {
 
 			// Neither Goroutine 1 nor Goroutine 2 may overwrite v2 in the replacement slot.
 			compilesBeforeCheck := compileCount.Load()
-			p2Again, err := cache.GetValidatingPolicyProvider(policyV2, nil, celengine.ExceptionScopeAll)
+			p2Again, err := cache.GetValidatingPolicyProvider(policyV2, nil, nil, celengine.ExceptionScopeAll)
 			require.NoError(t, err)
 			require.NotNil(t, p2Again)
 			assert.GreaterOrEqual(t, compilesAfterV2, int32(2))

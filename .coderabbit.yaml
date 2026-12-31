@@ -178,7 +178,9 @@ reviews:
     include_all_authors: false
     label: "ai-generated"
 
-  request_changes_workflow: true
+  # CodeRabbit reviews and comments but never approves or requests changes, so a bot review can't satisfy a
+  # required approval. Unresolved review threads still block merging.
+  request_changes_workflow: false
 
   pre_merge_checks:
     override_requested_reviewers_only: true

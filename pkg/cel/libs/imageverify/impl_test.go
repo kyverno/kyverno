@@ -102,7 +102,7 @@ func Test_impl_verify_image_signature_string_stringarray(t *testing.T) {
 	}
 
 	data := map[string]any{
-		RuntimeKey:  NewRuntimeForPolicy(context.Background(), mustNewIvFuncs(t, logr.Discard(), ivpol, nil, env.CELTypeAdapter(), nil), imgCtx, nil, NewImageVerificationResults()),
+		RuntimeKey:  NewRuntimeForPolicy(context.Background(), mustNewIvFuncs(t, logr.Discard(), ivpol, nil, env.CELTypeAdapter(), nil), imgCtx, nil, NewImageVerificationResults(), nil, ""),
 		"attestors": att,
 	}
 	out, _, err := prog.Eval(data)
@@ -142,7 +142,7 @@ func Test_impl_verify_image_attestations_string_string_stringarray(t *testing.T)
 	}
 
 	data := map[string]any{
-		RuntimeKey:  NewRuntimeForPolicy(context.Background(), mustNewIvFuncs(t, logr.Discard(), ivpol, nil, env.CELTypeAdapter(), nil), imgCtx, nil, NewImageVerificationResults()),
+		RuntimeKey:  NewRuntimeForPolicy(context.Background(), mustNewIvFuncs(t, logr.Discard(), ivpol, nil, env.CELTypeAdapter(), nil), imgCtx, nil, NewImageVerificationResults(), nil, ""),
 		"attestors": att,
 	}
 	out, _, err := prog.Eval(data)
@@ -725,7 +725,7 @@ func Test_impl_getImageData(t *testing.T) {
 	prog, err := env.Program(ast)
 	assert.NoError(t, err)
 
-	runtime := NewRuntimeForPolicy(context.Background(), mustNewIvFuncs(t, logr.Discard(), ivpol, nil, env.CELTypeAdapter(), nil), imgCtx, nil, NewImageVerificationResults())
+	runtime := NewRuntimeForPolicy(context.Background(), mustNewIvFuncs(t, logr.Discard(), ivpol, nil, env.CELTypeAdapter(), nil), imgCtx, nil, NewImageVerificationResults(), nil, "")
 
 	out, _, err := prog.Eval(map[string]any{RuntimeKey: runtime})
 	assert.NoError(t, err, "getImageData on a real image must not fail at evaluation time")
@@ -740,11 +740,12 @@ func Test_impl_getImageData(t *testing.T) {
 // reference that does not parse, and a registry nothing listens on.
 func Test_impl_getImageData_errors(t *testing.T) {
 	tests := []struct {
-		name  string
-		image string
+		name    string
+		image   string
+		wantErr string
 	}{
-		{name: "invalid image reference", image: "not a valid::image"},
-		{name: "unreachable registry", image: "localhost:1/missing/image:v1"},
+		{name: "invalid image reference", image: "not a valid::image", wantErr: "failed to parse image reference"},
+		{name: "unreachable registry", image: "localhost:1/missing/image:v1", wantErr: "failed to get imagedata"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -756,10 +757,10 @@ func Test_impl_getImageData_errors(t *testing.T) {
 			assert.Nil(t, issues.Err())
 			prog, err := env.Program(ast)
 			assert.NoError(t, err)
-			runtime := NewRuntimeForPolicy(context.Background(), mustNewIvFuncs(t, logr.Discard(), ivpol, nil, env.CELTypeAdapter(), nil), imgCtx, nil, NewImageVerificationResults())
+			runtime := NewRuntimeForPolicy(context.Background(), mustNewIvFuncs(t, logr.Discard(), ivpol, nil, env.CELTypeAdapter(), nil), imgCtx, nil, NewImageVerificationResults(), nil, "")
 
 			_, _, err = prog.Eval(map[string]any{RuntimeKey: runtime})
-			assert.ErrorContains(t, err, "failed to get imagedata")
+			assert.ErrorContains(t, err, tt.wantErr)
 		})
 	}
 }
@@ -798,7 +799,7 @@ func Test_impl_notary_failures_are_in_verification_diagnostics(t *testing.T) {
 				"sbom": {Name: "sbom", Referrer: &v1beta1.Referrer{Type: "sbom/cyclone-dx"}},
 			},
 		}
-		return NewRuntimeForPolicy(context.Background(), f, staticImages{}, nil, results), results
+		return NewRuntimeForPolicy(context.Background(), f, staticImages{}, nil, results, nil, ""), results
 	}
 
 	tests := map[string]struct {

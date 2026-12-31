@@ -927,9 +927,12 @@ func enforceRequired(checks []pendingRequiredCheck, responses map[string]eval.Im
 		if response.Trace != nil {
 			// the validations passed, then required turned the result into a failure; no single
 			// expression decided that, so the verdict carries only the message
+			// the error names images and platform digests, so it is redacted with the verification
+			// calls
 			response.Trace.Verdict = trace.VerdictTrace{
-				Status:  trace.VerdictFail,
-				Message: "every validation passed, but validationConfigurations.required failed: " + err.Error(),
+				Status:      trace.VerdictFail,
+				Message:     "every validation passed, but validationConfigurations.required failed: " + err.Error(),
+				Diagnostics: err.Error(),
 			}
 		}
 		responses[check.key] = response

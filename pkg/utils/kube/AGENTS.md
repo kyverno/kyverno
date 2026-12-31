@@ -4,51 +4,38 @@ Small Kubernetes helpers shared across binaries. Most files here are unremarkabl
 `secret_client.go` are not, because they sit on an authorization boundary. Read this before changing
 either of them.
 
-## Secret access is cache-only by default; the live GET is opt-in and namespace-confined
+## Live GET fallback is centralized in `multiLister`; `ScopeSecretLister` enforces namespace confinement
 
-Kyverno holds RBAC for Secrets in its own namespace — the chart creates a namespaced `Role` in the
-release namespace only (`charts/kyverno/templates/admission-controller/role.yaml`,
-`charts/kyverno/templates/reports-controller/role.yaml`). Any extra namespace named in
-`--imagePullSecrets` needs a Role the operator supplies themselves; the chart does not generate one,
-and `cmd/internal/registry.go` treats a cache-sync failure there as fatal. Kyverno deliberately does
-**not** hold cluster-wide Secret read access. The registry-credential lister built in
-`cmd/internal/registry.go` is a `multiLister` (`cmd/internal/lister.go`): one informer per configured
-namespace, and `emptySecretNamespaceLister` — which returns `NotFound` — for every other namespace.
-That NotFound is the designed answer, not a cache miss to be papered over.
+The registry-credential lister built in `cmd/internal/registry.go` is a `multiLister`
+(`cmd/internal/lister.go`): one informer per configured namespace (`config.KyvernoNamespace()`
+and any namespaces named in `--imagePullSecrets`), and `directSecretNamespaceLister` for
+namespaces not covered by an informer (e.g. a Pod's own namespace where `imagePullSecrets` live,
+or a namespaced `ImageValidatingPolicy`'s own namespace). `directSecretNamespaceLister` implements
+`GetWithContext(context.Context, string)` with a `ctx.Err()` check and a bounded 5s timeout, and
+keeps `List` as a no-op so it does not list tenant secrets.
 
-`WithSecretClient` wraps that lister so namespaced ImageValidatingPolicies can read registry
-credentials from their **own** namespace, which has no informer. The invariants that make this safe:
+**RBAC note:** Kyverno's default Helm chart only grants a namespaced `Role` for `secrets` in
+Kyverno's release namespace — it does not hold cluster-wide `secrets` read access. Any lookup
+against an unconfigured namespace issues a bounded live API `GET` that returns `403 Forbidden`
+unless the cluster operator explicitly grants `get` on `secrets` for that namespace.
 
-- **`WithSecretClient` does not change default behavior.** `secretClientLister` embeds the cached
-  lister and adds only `ForNamespace`/`ForNamespaceWithContext`. It does **not** override `Secrets()`,
-  so an ordinary `lister.Secrets(ns).Get(name)` still resolves through `multiLister` and still returns
-  `NotFound` for unconfigured namespaces. The shared CEL context provider (`pkg/cel/libs/context.go`),
-  `pkg/cel/policies/ivpol/engine/engine.go`'s `imagedataloader.NewImageContext` — which gets the raw,
-  unconfined lister on purpose — and resource `imagePullSecrets` all keep their cache-only behavior
-  precisely because they never call `ForNamespace`. **Do not promote the live GET onto `Secrets()`.**
-- **The live GET is reachable only through `ScopeSecretLister`.** It returns the lister untouched when
-  the namespace is empty, so cluster-scoped `ImageValidatingPolicy` is unaffected. The only sanctioned
-  call sites are the namespaced-ivpol credential paths — `pkg/image/verification/evaluator/compiler.go`
-  and `pkg/cel/libs/imageverify/impl.go`. Adding a caller elsewhere widens Secret access; treat it as
-  a design change, not a refactor. (`ScopeSecretListerWithContext` is the context-binding variant and
-  currently has **no non-test callers** — request-context propagation happens instead through
-  `secretsKeychain.ResolveContext` calling `GetWithContext`. Don't cite it as a live path.)
-- **Scoping fails closed.** With a non-empty namespace, a lister that did *not* come from
-  `WithSecretClient` is still confined — cache-only, no live GET, foreign namespaces `Forbidden` —
-  rather than returned unscoped. That matters because the CLI (`kubectl-kyverno apply`/`test`) passes
-  a plain informer lister: it keeps working for same-namespace reads and loses only the live GET, but
-  it cannot silently lose the boundary. Do not reintroduce a path that returns the original lister
-  when the type assertion misses. A `nil` lister stays `nil`, since `NewSecretsKeychain` already
-  rejects a nil lister when the policy names any reference, and wrapping it would change the error
-  callers see.
-- **The scope is enforced, not advisory.** `scopedSecretNamespaceLister` returns a `Forbidden` error
-  for any namespace other than the policy's own, including Kyverno's installation namespace. Forbidden
-  must stay authoritative — never fall back to the cached lister or to another namespace when a scoped
-  read fails. A cache `NotFound` escalates to a live GET only when a client was configured; with a nil
-  client the NotFound stands.
-- **The live GET stays bounded.** It runs under the caller's context with a 5s timeout, and
-  `GetWithContext` checks `ctx.Err()` first so a cancelled admission request does not issue an API
-  call. Keep both; `Get` exists only so non-context-aware callers still get the bounded request.
+`ScopeSecretLister` (`secret_client.go`) sits on the authorization boundary for namespaced
+`ImageValidatingPolicy` credential lookups. Its invariants:
+
+- **The scope is enforced, not advisory.** `scopedSecretNamespaceLister` returns a `Forbidden`
+  error for any namespace other than the policy's own, including Kyverno's installation namespace.
+  `Forbidden` must stay authoritative — never fall back to the cached lister or to another
+  namespace when a scoped read fails.
+- **No duplicate live GET in `scopedSecretLister`.** Live API `GET`s happen solely in
+  `directSecretNamespaceLister` (`cmd/internal/lister.go`). `scopedSecretNamespaceLister.GetWithContext`
+  enforces the namespace boundary, checks `ctx.Err()`, and delegates to the underlying namespace
+  lister's `GetWithContext(ctx, name)` when implemented (or `Get(name)` otherwise).
+- **Empty namespace leaves the lister untouched.** Cluster-scoped `ImageValidatingPolicy` and
+  operator-configured global credentials pass an empty namespace and receive the lister unchanged.
+  A `nil` lister stays `nil`, since `NewSecretsKeychain` already rejects a nil lister when the
+  policy names any reference.
+- **Scoping is idempotent.** Re-scoping a `scopedSecretLister` for the same namespace returns the
+  existing scope (or rebinds its context in `ScopeSecretListerWithContext`) instead of double-wrapping.
 
 ## `ScopeSecretReferences` is validation, not normalization
 

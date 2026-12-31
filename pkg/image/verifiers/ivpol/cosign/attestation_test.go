@@ -103,6 +103,12 @@ func TestAttestationToPayloadJSON(t *testing.T) {
 			wantErr: true,
 		},
 	}
+	t.Run("invalid json keeps decoder error", func(t *testing.T) {
+		t.Parallel()
+		_, _, err := attestationToPayloadJSON("spdx", fakePayload{data: []byte("{")})
+		var syntaxErr *json.SyntaxError
+		require.ErrorAs(t, err, &syntaxErr)
+	})
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()

@@ -1,7 +1,8 @@
 ---
 description: |
-  Sorts the newest open issues that sit in no review queue into one queue each, adding a queue label and one short
-  comment saying why. It never closes, edits or removes anything. A person still reviews every queue.
+  Sorts the newest open issues carrying the triage label that sit in no review queue into one queue each, swapping
+  triage for a queue label and adding one short comment saying why. It never closes issues or edits their text. A
+  person still reviews every queue.
 
 on:
   schedule: daily
@@ -34,7 +35,7 @@ safe-outputs:
     # A run whose threat check did not finish must not publish.
     continue-on-error: false
   jobs:
-    # The only way to write. It accepts an issue the facts step selected, and still open, unqueued and not exempt.
+    # The only way to write. It accepts an issue the facts step selected that is still open, in triage, unqueued and not exempt.
     queue-issue:
       description: Put one issue into its review queue and say why. Call once per issue.
       runs-on: ubuntu-latest
@@ -74,7 +75,7 @@ safe-outputs:
             FACTS_FILE: ${{ runner.temp }}/facts/facts.json
           run: |
             python3 - <<'PY'
-            import json, os, re, subprocess
+            import json, os, re, subprocess, urllib.parse
             REPO = os.environ["GITHUB_REPOSITORY"]
             QUEUES = ["triage:critical-review", "triage:needs-repro", "triage:verify-closure",
                       "triage:scope-review", "triage:decision"]
@@ -89,6 +90,27 @@ safe-outputs:
 
             def skip(why):
                 lines.append(f"- skipped: {why}")
+
+            # Targeted label calls change only the named label, so concurrent edits to other labels survive.
+            def add_label(n, name):
+                return subprocess.run(["gh", "api", "-X", "POST", f"repos/{REPO}/issues/{n}/labels",
+                                       "-f", f"labels[]={name}"], capture_output=True, text=True).returncode == 0
+
+            def remove_label(n, name):
+                """Returns "removed", "absent" (someone removed it already) or "failed", retrying once.
+
+                A 404 on the retry means the first attempt took effect but its response was lost, so it counts
+                as removed, not absent.
+                """
+                for attempt in range(2):
+                    r = subprocess.run(["gh", "api", "-X", "DELETE",
+                                        f"repos/{REPO}/issues/{n}/labels/{urllib.parse.quote(name, safe='')}"],
+                                       capture_output=True, text=True)
+                    if r.returncode == 0:
+                        return "removed"
+                    if "HTTP 404" in (r.stderr or ""):
+                        return "absent" if attempt == 0 else "removed"
+                return "failed"
 
             for item in items:
                 try:
@@ -111,7 +133,9 @@ safe-outputs:
                         skip(f"#{n} could not be read as an issue")
                     elif live["state"] != "open":
                         skip(f"#{n} is closed")
-                    elif names & set(QUEUES + EXEMPT):
+                    elif "triage" not in names:
+                        skip(f"#{n} already left triage")
+                    elif any(name.startswith("triage:") for name in names) or (names & set(QUEUES + EXEMPT)):
                         skip(f"#{n} was queued or exempted meanwhile")
                     else:
                         reason = re.sub(r"\s+", " ", str(item.get("reason", ""))).strip()[:400]
@@ -125,12 +149,18 @@ safe-outputs:
                         if staged:
                             lines.append(f"- would label #{n} `{queue}`: {reason}")
                             continue
-                        try:
-                            subprocess.run(["gh", "issue", "edit", str(n), "-R", REPO, "--add-label", queue],
-                                           check=True, capture_output=True)
-                        except subprocess.CalledProcessError:
+                        # Add the queue label first, then remove triage: a failure between the two leaves the
+                        # issue in triage, never out of it. If triage is gone or cannot be removed, undo the add.
+                        if not add_label(n, queue):
                             done.discard(n)
                             skip(f"#{n} could not be labelled")
+                            continue
+                        removed = remove_label(n, "triage")
+                        if removed != "removed":
+                            done.discard(n)
+                            undone = remove_label(n, queue) != "failed"
+                            why = "left triage meanwhile" if removed == "absent" else "could not leave triage"
+                            skip(f"#{n} {why}" + ("" if undone else f"; `{queue}` could not be removed again"))
                             continue
                         # A label without its reason is harmless and a person can fix it, so go on to the next issue.
                         c = subprocess.run(["gh", "issue", "comment", str(n), "-R", REPO, "--body", body],
@@ -177,10 +207,34 @@ jobs:
                   return None
               return json.loads(r.stdout) if r.stdout.strip() else []
 
-          # Chosen by the search itself, so queued issues cannot crowd out eligible ones.
-          skip = " ".join(f'-label:"{name}"' for name in QUEUES + EXEMPT)
-          todo = gh("issue", "list", "-R", REPO, "--state", "open", "--limit", str(LIMIT),
-                    "--search", f"sort:created-desc {skip}", "--json", "number,title,body,createdAt", required=True)
+          # Paginate newest `label:triage` issues until LIMIT eligible issues are collected so filtered items cannot starve older ones.
+          ELIGIBLE_QUERY = """query($o:String!,$r:String!,$after:String){repository(owner:$o,name:$r){issues(
+            states:OPEN,labels:["triage"],orderBy:{field:CREATED_AT,direction:DESC},first:50,after:$after){
+            pageInfo{hasNextPage endCursor}
+            nodes{number title body createdAt labels(first:100){nodes{name}}}}}}"""
+
+          todo, after = [], None
+          while len(todo) < LIMIT:
+              args = ["api", "graphql", "-f", f"query={ELIGIBLE_QUERY}", "-f", f"o={OWNER}", "-f", f"r={NAME}"]
+              if after:
+                  args += ["-f", f"after={after}"]
+              g = gh(*args, required=True)
+              conn = (((g or {}).get("data") or {}).get("repository") or {}).get("issues") or {}
+              for i in conn.get("nodes") or []:
+                  lbls = {x["name"] for x in ((i.get("labels") or {}).get("nodes") or [])}
+                  if "triage" in lbls and not any(name.startswith("triage:") for name in lbls) and not (lbls & set(EXEMPT)):
+                      todo.append({
+                          "number": i["number"],
+                          "title": i["title"],
+                          "body": i.get("body") or "",
+                          "createdAt": i["createdAt"],
+                      })
+                      if len(todo) >= LIMIT:
+                          break
+              page_info = conn.get("pageInfo") or {}
+              if not page_info.get("hasNextPage"):
+                  break
+              after = page_info.get("endCursor")
 
           # Commits and tags only, no file contents.
           clone = tempfile.mkdtemp()
@@ -312,8 +366,9 @@ output is the `queue_issue` calls.
 
 ## Which issues
 
-A step that ran before you chose the issues for this run: the newest open issues in none of the queues and with no
-exempt label, at most 20. Sort exactly these and no others. Do not search for more. For each it lists:
+A step that ran before you chose the issues for this run: the newest open issues carrying the `triage` label, in none
+of the queues and with no exempt label, at most 20. Sort exactly these and no others. Do not search for more. For each it
+lists:
 
 - `merged_prs_mentioning_it`: merged pull requests that mention the issue, with the first stable release that contains
   the merge (`null`: merged but in no stable release yet; `"unknown"`: the lookup failed, so say you could not tell).

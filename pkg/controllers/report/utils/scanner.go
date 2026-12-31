@@ -155,7 +155,7 @@ func (s *scanner) ScanResource(
 
 	for i, policy := range vpols {
 		if pol := policy.AsValidatingPolicyLike(); pol != nil {
-			provider, err := s.providerCache.GetValidatingPolicyProvider(pol, exceptions, s.exceptionScope)
+			provider, err := s.providerCache.GetValidatingPolicyProvider(pol, exceptions, s.secretLister, s.exceptionScope)
 			if err != nil {
 				logger.Error(err, "failed to create policy provider")
 				results[&vpols[i]] = ScanResult{nil, err}

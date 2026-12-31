@@ -103,6 +103,8 @@ func (c autogenFailingCompiler) Compile(policy policiesv1beta1.MutatingPolicyLik
 // still returns the compile error so the policy is requeued, and sets the condition back to True
 // once the policy compiles, leaving status.ready to the policy status controller.
 func TestReconcile_PolicyCachedCondition(t *testing.T) {
+	// exercises namespaced policies, which are disabled by default
+	setNamespacedPolicies(t, true)
 	tests := []struct {
 		name        string
 		compiler    compiler.Compiler
@@ -166,6 +168,8 @@ func TestReconcile_PolicyCachedCondition(t *testing.T) {
 // of a policy that moved to another controller, such as Kyverno Authz, even when it recorded a
 // PolicyCached condition while it owned the policy.
 func TestReconcile_PolicyCachedCondition_OtherController(t *testing.T) {
+	// exercises namespaced policies, which are disabled by default
+	setNamespacedPolicies(t, true)
 	for _, kind := range mpolKinds {
 		t.Run(kind.name, func(t *testing.T) {
 			ctx := context.Background()

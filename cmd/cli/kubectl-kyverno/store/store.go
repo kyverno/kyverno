@@ -3,7 +3,6 @@ package store
 import (
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/apis/v1alpha1"
 	"github.com/kyverno/kyverno/pkg/globalcontext/store"
-	"github.com/kyverno/sdk/extensions/registryclient"
 )
 
 // GCtxStore is the subset of the global context store the CLI needs.
@@ -28,7 +27,7 @@ type Rule struct {
 
 type Store struct {
 	local                bool
-	registryClient       registryclient.Client
+	registryAccess       bool
 	allowApiCalls        bool
 	policies             []Policy
 	foreachElement       int
@@ -57,17 +56,11 @@ func (s *Store) GetForeachElement() int {
 }
 
 func (s *Store) SetRegistryAccess(access bool) {
-	if access {
-		s.registryClient = registryclient.New()
-	}
+	s.registryAccess = access
 }
 
 func (s *Store) GetRegistryAccess() bool {
-	return s.registryClient != nil
-}
-
-func (s *Store) GetRegistryClient() registryclient.Client {
-	return s.registryClient
+	return s.registryAccess
 }
 
 func (s *Store) SetPolicies(p ...Policy) {

@@ -52,6 +52,12 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	r.reconcileLock.Lock()
 	defer r.reconcileLock.Unlock()
 	var policy policiesv1beta1.ValidatingPolicyLike
+	if dropNamespaced(req) {
+		r.lock.Lock()
+		defer r.lock.Unlock()
+		delete(r.policies, req.NamespacedName.String())
+		return ctrl.Result{}, nil
+	}
 	if req.NamespacedName.Namespace == "" {
 		var vp policiesv1beta1.ValidatingPolicy
 		err := r.client.Get(ctx, req.NamespacedName, &vp)
@@ -166,9 +172,12 @@ func (r *reconciler) WarmUp(ctx context.Context) error {
 	if err := r.client.List(ctx, &vpols); err != nil {
 		return err
 	}
+	// listing through the cache starts an informer, so skip the namespaced kind while it is disabled
 	var nvpols policiesv1beta1.NamespacedValidatingPolicyList
-	if err := r.client.List(ctx, &nvpols); err != nil {
-		return err
+	if namespacedPoliciesEnabled() {
+		if err := r.client.List(ctx, &nvpols); err != nil {
+			return err
+		}
 	}
 	keys := make([]client.ObjectKey, 0, len(vpols.Items)+len(nvpols.Items))
 	for i := range vpols.Items {

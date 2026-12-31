@@ -69,7 +69,7 @@ func attestationToPayloadJSON(predicateType string, verifiedAttestation payloadP
 	}
 	var payloadData map[string]any
 	if err := json.Unmarshal(p, &payloadData); err != nil {
-		return nil, "", fmt.Errorf("unmarshaling payload data")
+		return nil, "", fmt.Errorf("unmarshaling payload data: %w", err)
 	}
 	val, ok := payloadData["payload"]
 	if !ok {
