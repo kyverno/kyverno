@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -483,6 +484,12 @@ func TestValidateRejectsInvalidOutput(t *testing.T) {
 	err := o.validate()
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid output format")
+}
+
+func TestExecuteRejectsInvalidOutputBeforeLoadingImage(t *testing.T) {
+	o := options{imageRef: "%", output: "xml"}
+	err := o.execute(t.Context(), io.Discard, io.Discard, nil)
+	require.EqualError(t, err, "invalid output format: xml (supported formats: json, yaml)")
 }
 
 func TestValidateRequiresImage(t *testing.T) {
