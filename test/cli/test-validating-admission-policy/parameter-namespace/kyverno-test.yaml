@@ -11,6 +11,12 @@ resources:
 results:
 - isValidatingAdmissionPolicy: true
   kind: Deployment
+  policy: missing-parameter-allowed
+  resources:
+  - workload
+  result: pass
+- isValidatingAdmissionPolicy: true
+  kind: Deployment
   policy: replica-limit
   resources:
   - workload

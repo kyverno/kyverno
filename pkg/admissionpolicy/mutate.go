@@ -201,7 +201,8 @@ func processMAPWithClient(policy *admissionregistrationv1beta1.MutatingAdmission
 
 func processMAPWithoutClient(policy *admissionregistrationv1beta1.MutatingAdmissionPolicy, bindings []admissionregistrationv1beta1.MutatingAdmissionPolicyBinding, resource unstructured.Unstructured, namespace *corev1.Namespace, params []runtime.Object, gvr schema.GroupVersionResource, a admission.Attributes, resPath string, backgroundScan bool) (engineapi.EngineResponse, error) {
 	matcher := celmatching.NewMatcher()
-	er := engineapi.NewEngineResponse(resource, engineapi.NewMutatingAdmissionPolicy(policy), nil)
+	initialResponse := engineapi.NewEngineResponse(resource, engineapi.NewMutatingAdmissionPolicy(policy), nil)
+	er := initialResponse
 
 	for i, binding := range bindings {
 		if binding.Spec.MatchResources != nil {
@@ -233,6 +234,20 @@ func processMAPWithoutClient(policy *admissionregistrationv1beta1.MutatingAdmiss
 			// if there were resources in the parameter list, use it as the matched params
 			if len(paramList.Items) != 0 {
 				matchedParams = paramList
+			}
+
+			ref := binding.Spec.ParamRef
+			if matchedParams == nil && policy.Spec.ParamKind != nil && ref.ParameterNotFoundAction != nil {
+				ruleResp := parameterNotFoundResponse(policy.Name, engineapi.Mutation, admissionregistrationv1.ParameterNotFoundActionType(*ref.ParameterNotFoundAction), (*admissionregistrationv1.FailurePolicyType)(policy.Spec.FailurePolicy)).WithMAPBinding(&bindings[i])
+				policyResponse := engineapi.NewPolicyResponse()
+				policyResponse.Add(engineapi.ExecutionStats{}, *ruleResp)
+				if ruleResp.Status() == engineapi.RuleStatusError {
+					return initialResponse.WithPolicyResponse(policyResponse), nil
+				}
+				if er.IsEmpty() {
+					er = er.WithPolicyResponse(policyResponse)
+				}
+				continue
 			}
 
 			newEr, err := mutateResource(policy, &bindings[i], resource, matchedParams, gvr, namespace, a, backgroundScan)

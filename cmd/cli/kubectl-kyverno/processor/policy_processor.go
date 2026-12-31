@@ -46,6 +46,7 @@ import (
 	admissionregistrationv1beta1 "k8s.io/api/admissionregistration/v1beta1"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -197,8 +198,9 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 				if mutateResponse.IsEmpty() {
 					continue
 				}
-				// its fine to just error here because this function just logs the error
-				if err := p.processMutateEngineResponse(mutateResponse, resPath); err != nil {
+				if !p.Cluster && equality.Semantic.DeepEqual(resource.Object, mutateResponse.PatchedResource.Object) {
+					p.Rc.addMutateResponse(mutateResponse)
+				} else if err := p.processMutateEngineResponse(mutateResponse, resPath); err != nil {
 					log.Log.Error(err, "failed to log MAP mutation")
 				}
 				resource = mutateResponse.PatchedResource
