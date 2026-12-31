@@ -271,7 +271,7 @@ func (p *processor) Process(ur *kyvernov2.UpdateRequest) error {
 			logger.V(4).Info("target resource is filtered out by resource filters", "kind", object.GetKind(), "namespace", object.GetNamespace(), "name", object.GetName(), "mpol", ur.Spec.GetPolicyKey())
 			continue
 		}
-		// mutate-existing always writes with UPDATE, so exclusions are matched as one
+		// IsExcluded ignores operations; admission.Update only completes the attributes
 		attr := admission.NewAttributesRecord(object, nil, object.GroupVersionKind(), object.GetNamespace(), object.GetName(),
 			target.parentResource, target.subresource, admission.Update, nil, false, nil)
 		excluded, err := matching.IsExcluded(excludes, attr)
