@@ -164,7 +164,7 @@
         "datasource": {
           "uid": "${DS_PROMETHEUS_KYVERNO}"
         },
-        "description": "ValidatingPolicy and NamespacedValidatingPolicy resources evaluated in the selected time range. Counted from the result metrics: a policy is included when it produced at least one result in the selected time range (there is no inventory metric for policies.kyverno.io types).",
+        "description": "ValidatingPolicy and NamespacedValidatingPolicy resources installed in the cluster.",
         "fieldConfig": {
           "defaults": {
             "color": {
@@ -216,7 +216,7 @@
               "uid": "${DS_PROMETHEUS_KYVERNO}"
             },
             "exemplar": false,
-            "expr": "count(\nsum by (cluster, policy_namespace, policy_name, policy_kind) (\n  label_replace(sum by (cluster, policy_namespace, policy_name) (increase(kyverno_validating_policy_results_total{cluster=~\"$cluster\"}[$__range])), \"policy_kind\", \"ValidatingPolicy\", \"\", \"\")\n)\n> 0)",
+            "expr": "count(max by (cluster, policy_kind, policy_namespace, policy_name) (kyverno_policy_info{policy_kind=~\"(Namespaced)?ValidatingPolicy\", cluster=~\"$cluster\"}))",
             "instant": true,
             "interval": "",
             "legendFormat": "",
@@ -231,7 +231,7 @@
         "datasource": {
           "uid": "${DS_PROMETHEUS_KYVERNO}"
         },
-        "description": "ImageValidatingPolicy and NamespacedImageValidatingPolicy resources evaluated in the selected time range. Counted from the result metrics: a policy is included when it produced at least one result in the selected time range (there is no inventory metric for policies.kyverno.io types).",
+        "description": "ImageValidatingPolicy and NamespacedImageValidatingPolicy resources installed in the cluster.",
         "fieldConfig": {
           "defaults": {
             "color": {
@@ -283,7 +283,7 @@
               "uid": "${DS_PROMETHEUS_KYVERNO}"
             },
             "exemplar": false,
-            "expr": "count(\nsum by (cluster, policy_namespace, policy_name, policy_kind) (\n  label_replace(sum by (cluster, policy_namespace, policy_name) (increase(kyverno_image_validating_policy_results_total{cluster=~\"$cluster\"}[$__range])), \"policy_kind\", \"ImageValidatingPolicy\", \"\", \"\")\n)\n> 0)",
+            "expr": "count(max by (cluster, policy_kind, policy_namespace, policy_name) (kyverno_policy_info{policy_kind=~\"(Namespaced)?ImageValidatingPolicy\", cluster=~\"$cluster\"}))",
             "instant": true,
             "interval": "",
             "legendFormat": "",
@@ -298,7 +298,7 @@
         "datasource": {
           "uid": "${DS_PROMETHEUS_KYVERNO}"
         },
-        "description": "MutatingPolicy and NamespacedMutatingPolicy resources evaluated in the selected time range. Counted from the result metrics: a policy is included when it produced at least one result in the selected time range (there is no inventory metric for policies.kyverno.io types).",
+        "description": "MutatingPolicy and NamespacedMutatingPolicy resources installed in the cluster.",
         "fieldConfig": {
           "defaults": {
             "color": {
@@ -350,7 +350,7 @@
               "uid": "${DS_PROMETHEUS_KYVERNO}"
             },
             "exemplar": false,
-            "expr": "count(\nsum by (cluster, policy_namespace, policy_name, policy_kind) (\n  label_replace(sum by (cluster, policy_namespace, policy_name) (increase(kyverno_mutating_policy_results_total{cluster=~\"$cluster\"}[$__range])), \"policy_kind\", \"MutatingPolicy\", \"\", \"\")\n)\n> 0)",
+            "expr": "count(max by (cluster, policy_kind, policy_namespace, policy_name) (kyverno_policy_info{policy_kind=~\"(Namespaced)?MutatingPolicy\", cluster=~\"$cluster\"}))",
             "instant": true,
             "interval": "",
             "legendFormat": "",
@@ -365,7 +365,7 @@
         "datasource": {
           "uid": "${DS_PROMETHEUS_KYVERNO}"
         },
-        "description": "GeneratingPolicy and NamespacedGeneratingPolicy resources evaluated in the selected time range. Counted from the result metrics: a policy is included when it produced at least one result in the selected time range (there is no inventory metric for policies.kyverno.io types).",
+        "description": "GeneratingPolicy and NamespacedGeneratingPolicy resources installed in the cluster.",
         "fieldConfig": {
           "defaults": {
             "color": {
@@ -417,7 +417,7 @@
               "uid": "${DS_PROMETHEUS_KYVERNO}"
             },
             "exemplar": false,
-            "expr": "count(\nsum by (cluster, policy_namespace, policy_name, policy_kind) (\n  label_replace(sum by (cluster, policy_namespace, policy_name) (increase(kyverno_generating_policy_results_total{cluster=~\"$cluster\"}[$__range])), \"policy_kind\", \"GeneratingPolicy\", \"\", \"\")\n)\n> 0)",
+            "expr": "count(max by (cluster, policy_kind, policy_namespace, policy_name) (kyverno_policy_info{policy_kind=~\"(Namespaced)?GeneratingPolicy\", cluster=~\"$cluster\"}))",
             "instant": true,
             "interval": "",
             "legendFormat": "",
@@ -517,7 +517,7 @@
         "datasource": {
           "uid": "${DS_PROMETHEUS_KYVERNO}"
         },
-        "description": "ValidatingPolicy and ImageValidatingPolicy resources with the Deny validation action. Counted from the result metrics: a policy is included when it produced at least one result in the selected time range (there is no inventory metric for policies.kyverno.io types).",
+        "description": "Installed ValidatingPolicy and ImageValidatingPolicy resources, and their namespaced variants, with the Deny validation action.",
         "fieldConfig": {
           "defaults": {
             "color": {
@@ -569,7 +569,7 @@
               "uid": "${DS_PROMETHEUS_KYVERNO}"
             },
             "exemplar": false,
-            "expr": "count(\nsum by (cluster, policy_namespace, policy_name, policy_kind) (\n  label_replace(sum by (cluster, policy_namespace, policy_name) (increase(kyverno_validating_policy_results_total{policy_validation_mode=\"Deny\", cluster=~\"$cluster\"}[$__range])), \"policy_kind\", \"ValidatingPolicy\", \"\", \"\")\n  or label_replace(sum by (cluster, policy_namespace, policy_name) (increase(kyverno_image_validating_policy_results_total{policy_validation_mode=\"Deny\", cluster=~\"$cluster\"}[$__range])), \"policy_kind\", \"ImageValidatingPolicy\", \"\", \"\")\n)\n> 0)",
+            "expr": "count(max by (cluster, policy_kind, policy_namespace, policy_name) (kyverno_policy_info{policy_validation_mode=\"Deny\", cluster=~\"$cluster\"}))",
             "instant": true,
             "interval": "",
             "legendFormat": "",
@@ -584,7 +584,7 @@
         "datasource": {
           "uid": "${DS_PROMETHEUS_KYVERNO}"
         },
-        "description": "ValidatingPolicy and ImageValidatingPolicy resources without the Deny validation action. Counted from the result metrics: a policy is included when it produced at least one result in the selected time range (there is no inventory metric for policies.kyverno.io types).",
+        "description": "Installed ValidatingPolicy and ImageValidatingPolicy resources, and their namespaced variants, without the Deny validation action.",
         "fieldConfig": {
           "defaults": {
             "color": {
@@ -636,7 +636,7 @@
               "uid": "${DS_PROMETHEUS_KYVERNO}"
             },
             "exemplar": false,
-            "expr": "count(\nsum by (cluster, policy_namespace, policy_name, policy_kind) (\n  label_replace(sum by (cluster, policy_namespace, policy_name) (increase(kyverno_validating_policy_results_total{policy_validation_mode=\"Audit\", cluster=~\"$cluster\"}[$__range])), \"policy_kind\", \"ValidatingPolicy\", \"\", \"\")\n  or label_replace(sum by (cluster, policy_namespace, policy_name) (increase(kyverno_image_validating_policy_results_total{policy_validation_mode=\"Audit\", cluster=~\"$cluster\"}[$__range])), \"policy_kind\", \"ImageValidatingPolicy\", \"\", \"\")\n)\n> 0)",
+            "expr": "count(max by (cluster, policy_kind, policy_namespace, policy_name) (kyverno_policy_info{policy_validation_mode=\"Audit\", cluster=~\"$cluster\"}))",
             "instant": true,
             "interval": "",
             "legendFormat": "",
@@ -651,7 +651,7 @@
         "datasource": {
           "uid": "${DS_PROMETHEUS_KYVERNO}"
         },
-        "description": "ValidatingPolicy, ImageValidatingPolicy and MutatingPolicy resources with background processing enabled. Counted from the result metrics: a policy is included when it produced at least one result in the selected time range (there is no inventory metric for policies.kyverno.io types).",
+        "description": "Installed ValidatingPolicy, ImageValidatingPolicy and MutatingPolicy resources, and their namespaced variants, with background processing enabled.",
         "fieldConfig": {
           "defaults": {
             "color": {
@@ -703,7 +703,7 @@
               "uid": "${DS_PROMETHEUS_KYVERNO}"
             },
             "exemplar": false,
-            "expr": "count(\nsum by (cluster, policy_namespace, policy_name, policy_kind) (\n  label_replace(sum by (cluster, policy_namespace, policy_name) (increase(kyverno_validating_policy_results_total{policy_background_mode=\"true\", cluster=~\"$cluster\"}[$__range])), \"policy_kind\", \"ValidatingPolicy\", \"\", \"\")\n  or label_replace(sum by (cluster, policy_namespace, policy_name) (increase(kyverno_image_validating_policy_results_total{policy_background_mode=\"true\", cluster=~\"$cluster\"}[$__range])), \"policy_kind\", \"ImageValidatingPolicy\", \"\", \"\")\n  or label_replace(sum by (cluster, policy_namespace, policy_name) (increase(kyverno_mutating_policy_results_total{policy_background_mode=\"true\", cluster=~\"$cluster\"}[$__range])), \"policy_kind\", \"MutatingPolicy\", \"\", \"\")\n)\n> 0)",
+            "expr": "count(max by (cluster, policy_kind, policy_namespace, policy_name) (kyverno_policy_info{policy_background_mode=\"true\", cluster=~\"$cluster\"}))",
             "instant": true,
             "interval": "",
             "legendFormat": "",

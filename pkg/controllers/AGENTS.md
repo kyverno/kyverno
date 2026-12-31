@@ -16,7 +16,7 @@ controller in this package. This is not a universal pattern, though — several 
 fire-and-forget event logger wired directly to informer callbacks. #17710 PR 4 deleted its last caller
 (`cmd/cleanup-controller/main.go`'s CleanupPolicy/ClusterCleanupPolicy change logging); nothing in the tree
 constructs it any more, so treat it as dead code pending removal, not a live pattern to copy.
-`pkg/controllers/metrics/updaterequest` and `pkg/controllers/metrics/policyexception` are the same shape: a callback-only constructor
+`pkg/controllers/metrics/updaterequest`, `pkg/controllers/metrics/policyexception` and `pkg/controllers/metrics/policyinfo` are the same shape: a callback-only constructor
 subscribed to an OTel scrape callback and backed by an informer lister, with no `Controller.Run`, no queue, and
 no `controllerutils.Run` call. `pkg/controllers/metrics/legacypolicy` is a third shape, not either of the above:
 it does implement `Controller.Run`, wired through `internal.NewController` like a queue-backed controller, but
@@ -24,7 +24,7 @@ it does implement `Controller.Run`, wired through `internal.NewController` like 
 is no informer behind it because #17710 PR 4 deleted the legacy engine's typed `kyverno.io` listers, which
 forced the gauge onto metadata-only `list` calls instead of a watch — and that, in turn, is what let the chart
 narrow the admission/cleanup controllers' RBAC for these kinds down to `list` only (no `watch`). Don't assume
-the queue pattern applies to any of these three.
+the queue pattern applies to any of these four.
 
 ## Subdirectory → responsibility → leader election
 
@@ -44,6 +44,7 @@ leader-elected = created before/outside that block, so it runs on every replica.
 | `metrics/legacypolicy` | Reports the `kyverno_legacy_policies_total` gauge at scrape time, from counts refreshed every 30s via metadata-only `list` calls for the legacy kinds the admission and cleanup controllers each cover | **No** — created/run before/outside the leader-election block, same as `globalcontext` above |
 | `metrics/updaterequest` | Updates `UpdateRequest` count/status metrics from an informer lister, read at scrape time | No (scrape-time callback, no queue) |
 | `metrics/policyexception` | Reports `kyverno_policy_exception_info` and `kyverno_policy_exception_expires_at` from the `policies.kyverno.io` PolicyException informer lister at scrape time; built only when `--enablePolicyException` is on and metrics export is enabled | No (scrape-time callback, no queue) |
+| `metrics/policyinfo` | Reports `kyverno_policy_info` and `kyverno_policy_ready` from the `policies.kyverno.io` policy informers at scrape time; the admission controller covers the validating, image validating, mutating and generating kinds, the cleanup controller the deleting kinds; built only when metrics export is enabled | No (scrape-time callback, no queue) |
 | `policystatus` | Aggregates and writes `.status` for CEL policies. For cluster-scoped and namespaced validating, image validating, and mutating policies, it skips modes other than empty, `Kubernetes`, or `JSON`. | Yes |
 | `report/aggregate` | Aggregates intermediary Admission/BackgroundScan reports into final `PolicyReport`/`ClusterPolicyReport`, dropping results whose policy no longer exists and every legacy `source: kyverno` result; uses two separate queues (front/back) and, while legacy `ClusterPolicy`/`Policy` are still present, runs a one-time startup sweep over every existing report | Yes |
 | `report/background` | Periodic background policy scans producing `BackgroundScanReport`/`ClusterBackgroundScanReport` | Yes |

@@ -26,6 +26,7 @@ import (
 	genericwebhookcontroller "github.com/kyverno/kyverno/pkg/controllers/generic/webhook"
 	globalcontextcontroller "github.com/kyverno/kyverno/pkg/controllers/globalcontext"
 	legacypolicymetricscontroller "github.com/kyverno/kyverno/pkg/controllers/metrics/legacypolicy"
+	policyinfometricscontroller "github.com/kyverno/kyverno/pkg/controllers/metrics/policyinfo"
 	policystatuscontroller "github.com/kyverno/kyverno/pkg/controllers/policystatus"
 	ttlcontroller "github.com/kyverno/kyverno/pkg/controllers/ttl"
 	"github.com/kyverno/kyverno/pkg/deprecations"
@@ -183,6 +184,19 @@ func main() {
 		)
 		// listers
 		nsLister := kubeInformer.Core().V1().Namespaces().Lister()
+		// Policy inventory and readiness gauges; registers the policy informers before the informer start below.
+		// The other policy kinds are reported by the admission controller instead.
+		if !internal.MetricsExportDisabled() {
+			policies := kyvernoInformer.Policies().V1beta1()
+			policyinfometricscontroller.NewController(
+				setup.KubeClient.Discovery(),
+				policyinfometricscontroller.Informers{
+					"deletingpolicies":           policies.DeletingPolicies().Informer,
+					"namespaceddeletingpolicies": policies.NamespacedDeletingPolicies().Informer,
+				},
+				func(ns string) bool { return metrics.GetManager().Config().CheckNamespace(ns) },
+			)
+		}
 		// kyverno_legacy_policies_total gauge: CleanupPolicy and ClusterCleanupPolicy,
 		// read from metadata-only lists refreshed every 30s. ClusterPolicy, Policy, and
 		// legacy PolicyException are gauged by the admission controller instead. Not
