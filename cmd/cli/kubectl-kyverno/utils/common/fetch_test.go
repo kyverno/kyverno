@@ -9,9 +9,11 @@ import (
 	"github.com/go-git/go-billy/v5/memfs"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/apis/v1alpha1"
+	"github.com/kyverno/kyverno/pkg/cli/loader"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -380,6 +382,298 @@ func TestExtractResourcesFromPolicies_AllPolicyKinds(t *testing.T) {
 
 			if !info.gvkMap[want] {
 				t.Errorf("match constraints were not resolved: got %d kinds, want %v", len(info.gvkMap), want)
+			}
+		})
+	}
+}
+
+type groupAwareDiscovery struct {
+	dclient.IDiscovery
+	resources map[schema.GroupVersionKind]schema.GroupVersionResource
+	mapper    meta.RESTMapper
+}
+
+func (d *groupAwareDiscovery) GetGVRFromGVK(gvk schema.GroupVersionKind) (schema.GroupVersionResource, error) {
+	if gvr, ok := d.resources[gvk]; ok {
+		return gvr, nil
+	}
+	return d.IDiscovery.GetGVRFromGVK(gvk)
+}
+
+func (d *groupAwareDiscovery) FindResources(group, version, kind, subresource string) (map[dclient.TopLevelApiDescription]metav1.APIResource, error) {
+	result := make(map[dclient.TopLevelApiDescription]metav1.APIResource)
+	for gvk, gvr := range d.resources {
+		if (group != "" && gvk.Group != group) || (version != "" && gvk.Version != version) || (kind != "" && gvk.Kind != kind) {
+			continue
+		}
+		desc := dclient.TopLevelApiDescription{
+			GroupVersion: gvk.GroupVersion(),
+			Kind:         gvk.Kind,
+			Resource:     gvr.Resource,
+			SubResource:  subresource,
+		}
+		apiRes := metav1.APIResource{
+			Name:       gvr.Resource,
+			Namespaced: true,
+			Group:      gvk.Group,
+			Version:    gvk.Version,
+			Kind:       gvk.Kind,
+		}
+		if subresource != "" {
+			apiRes.Name = gvr.Resource + "/" + subresource
+		}
+		result[desc] = apiRes
+	}
+	if len(result) == 0 {
+		return nil, errors.New("not found")
+	}
+	return result, nil
+}
+
+func (d *groupAwareDiscovery) RESTMapper() meta.RESTMapper {
+	return d.mapper
+}
+
+func newCrossGroupWidgetClient(t *testing.T) (dclient.Interface, schema.GroupVersionKind, schema.GroupVersionKind) {
+	t.Helper()
+
+	alphaGVK := schema.GroupVersionKind{Group: "alpha.example.com", Version: "v1", Kind: "Widget"}
+	betaGVK := schema.GroupVersionKind{Group: "beta.example.com", Version: "v1", Kind: "Widget"}
+	alphaGVR := schema.GroupVersionResource{Group: "alpha.example.com", Version: "v1", Resource: "widgets"}
+	betaGVR := schema.GroupVersionResource{Group: "beta.example.com", Version: "v1", Resource: "widgets"}
+
+	alphaWidget := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "alpha.example.com/v1",
+			"kind":       "Widget",
+			"metadata": map[string]interface{}{
+				"name":      "shared",
+				"namespace": "default",
+			},
+			"spec": map[string]interface{}{
+				"allowed": true,
+			},
+		},
+	}
+	betaWidget := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "beta.example.com/v1",
+			"kind":       "Widget",
+			"metadata": map[string]interface{}{
+				"name":      "shared",
+				"namespace": "default",
+			},
+			"spec": map[string]interface{}{
+				"allowed": false,
+			},
+		},
+	}
+
+	dClient, err := dclient.NewFakeClient(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{
+			alphaGVR: "WidgetList",
+			betaGVR:  "WidgetList",
+		},
+		alphaWidget,
+		betaWidget,
+	)
+	if err != nil {
+		t.Fatalf("failed to create fake client: %v", err)
+	}
+
+	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{alphaGVK.GroupVersion(), betaGVK.GroupVersion()})
+	mapper.AddSpecific(alphaGVK, alphaGVR, schema.GroupVersionResource{Group: alphaGVR.Group, Version: alphaGVR.Version, Resource: "widget"}, meta.RESTScopeNamespace)
+	mapper.AddSpecific(betaGVK, betaGVR, schema.GroupVersionResource{Group: betaGVR.Group, Version: betaGVR.Version, Resource: "widget"}, meta.RESTScopeNamespace)
+
+	baseDisco := dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{alphaGVR, betaGVR})
+	dClient.SetDiscovery(&groupAwareDiscovery{
+		IDiscovery: baseDisco,
+		resources: map[schema.GroupVersionKind]schema.GroupVersionResource{
+			alphaGVK: alphaGVR,
+			betaGVK:  betaGVR,
+		},
+		mapper: mapper,
+	})
+
+	return dClient, alphaGVK, betaGVK
+}
+
+func TestListResources_PreservesSameKindAcrossAPIGroups(t *testing.T) {
+	dClient, alphaGVK, betaGVK := newCrossGroupWidgetClient(t)
+
+	rf := &ResourceFetcher{
+		Client:    dClient,
+		Cluster:   true,
+		Namespace: "default",
+		Out:       io.Discard,
+	}
+	info := &resourceTypeInfo{
+		gvkMap: map[schema.GroupVersionKind]bool{
+			alphaGVK: true,
+			betaGVK:  true,
+		},
+		subresourceMap: make(map[schema.GroupVersionKind]v1alpha1.Subresource),
+	}
+
+	got, err := rf.listResources(info)
+	if err != nil {
+		t.Fatalf("listResources() error = %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 resources across distinct API groups, got %d", len(got))
+	}
+
+	seen := make(map[schema.GroupVersionKind]bool, len(got))
+	for _, res := range got {
+		allowed, found, err := unstructured.NestedBool(res.Object, "spec", "allowed")
+		if err != nil || !found {
+			t.Fatalf("expected spec.allowed on %v, got found=%v err=%v", res.GroupVersionKind(), found, err)
+		}
+		seen[res.GroupVersionKind()] = allowed
+	}
+	if allowed, ok := seen[alphaGVK]; !ok || !allowed {
+		t.Errorf("expected %v with spec.allowed=true, got present=%v allowed=%v", alphaGVK, ok, allowed)
+	}
+	if allowed, ok := seen[betaGVK]; !ok || allowed {
+		t.Errorf("expected %v with spec.allowed=false, got present=%v allowed=%v", betaGVK, ok, allowed)
+	}
+}
+
+func TestListResources_PreservesSameKindSubresourcesAcrossAPIGroups(t *testing.T) {
+	dClient, alphaGVK, betaGVK := newCrossGroupWidgetClient(t)
+
+	rf := &ResourceFetcher{
+		Client:    dClient,
+		Cluster:   true,
+		Namespace: "default",
+		Out:       io.Discard,
+	}
+	info := &resourceTypeInfo{
+		gvkMap: make(map[schema.GroupVersionKind]bool),
+		subresourceMap: map[schema.GroupVersionKind]v1alpha1.Subresource{
+			alphaGVK: {
+				Subresource: metav1.APIResource{
+					Name:       "widgets/status",
+					Namespaced: true,
+					Group:      alphaGVK.Group,
+					Version:    alphaGVK.Version,
+					Kind:       alphaGVK.Kind,
+				},
+				ParentResource: metav1.APIResource{
+					Name:    "widgets",
+					Group:   alphaGVK.Group,
+					Version: alphaGVK.Version,
+					Kind:    alphaGVK.Kind,
+				},
+			},
+			betaGVK: {
+				Subresource: metav1.APIResource{
+					Name:       "widgets/status",
+					Namespaced: true,
+					Group:      betaGVK.Group,
+					Version:    betaGVK.Version,
+					Kind:       betaGVK.Kind,
+				},
+				ParentResource: metav1.APIResource{
+					Name:    "widgets",
+					Group:   betaGVK.Group,
+					Version: betaGVK.Version,
+					Kind:    betaGVK.Kind,
+				},
+			},
+		},
+	}
+
+	got, err := rf.listResources(info)
+	if err != nil {
+		t.Fatalf("listResources() error = %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 subresources across distinct API groups, got %d", len(got))
+	}
+
+	seen := make(map[schema.GroupVersionKind]bool, len(got))
+	for _, res := range got {
+		seen[res.GroupVersionKind()] = true
+	}
+	if !seen[alphaGVK] || !seen[betaGVK] {
+		t.Errorf("expected both %v and %v subresources, got %v", alphaGVK, betaGVK, seen)
+	}
+}
+
+func TestGetFromCluster_PreservesSameKindAcrossAPIGroups(t *testing.T) {
+	dClient, alphaGVK, betaGVK := newCrossGroupWidgetClient(t)
+
+	policy := engineapi.NewValidatingPolicy(&policiesv1beta1.ValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "check-widgets"},
+		Spec: policiesv1beta1.ValidatingPolicySpec{
+			MatchConstraints: &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{
+					{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Rule: admissionregistrationv1.Rule{
+								APIGroups:   []string{"alpha.example.com", "beta.example.com"},
+								APIVersions: []string{"v1"},
+								Resources:   []string{"widgets"},
+							},
+						},
+					},
+				},
+			},
+		},
+	})
+
+	tests := []struct {
+		name          string
+		concurrency   int
+		resourcePaths []string
+	}{
+		{
+			name:        "sequential",
+			concurrency: 1,
+		},
+		{
+			name:          "sequential with resource name filter",
+			concurrency:   1,
+			resourcePaths: []string{"shared"},
+		},
+		{
+			name:        "concurrent",
+			concurrency: 2,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rf := &ResourceFetcher{
+				Client:        dClient,
+				Cluster:       true,
+				Namespace:     "default",
+				Out:           io.Discard,
+				ResourcePaths: tt.resourcePaths,
+				Policies:      []engineapi.GenericPolicy{policy},
+				ResourceOptions: loader.ResourceOptions{
+					Namespace:   "default",
+					Concurrency: tt.concurrency,
+					BatchSize:   100,
+				},
+			}
+
+			resources, err := rf.getFromCluster()
+			if err != nil {
+				t.Fatalf("getFromCluster() error = %v", err)
+			}
+			if len(resources) != 2 {
+				t.Fatalf("expected 2 resources, got %d", len(resources))
+			}
+
+			seen := make(map[schema.GroupVersionKind]bool, len(resources))
+			for _, res := range resources {
+				seen[res.GroupVersionKind()] = true
+			}
+			if !seen[alphaGVK] || !seen[betaGVK] {
+				t.Errorf("expected both %v and %v, got %v", alphaGVK, betaGVK, seen)
 			}
 		})
 	}
