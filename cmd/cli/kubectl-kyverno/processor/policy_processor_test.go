@@ -799,3 +799,51 @@ func Test_GetNamespaceResolver(t *testing.T) {
 		assert.Equal(t, len(kclientMemo.Actions()), actionsBefore+1)
 	})
 }
+
+func Test_ApplyPoliciesOnResource_InvalidSubresourceName(t *testing.T) {
+	tests := []struct {
+		name            string
+		subresourceName string
+	}{
+		{name: "missing separator", subresourceName: "scale"},
+		{name: "empty name", subresourceName: ""},
+		{name: "empty parent", subresourceName: "/scale"},
+		{name: "empty subresource", subresourceName: "deployments/"},
+		{name: "too many separators", subresourceName: "apps/deployments/scale"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pp := &PolicyProcessor{
+				Resource: unstructured.Unstructured{
+					Object: map[string]interface{}{
+						"apiVersion": "autoscaling/v1",
+						"kind":       "Scale",
+						"metadata": map[string]interface{}{
+							"name":      "nginx",
+							"namespace": "default",
+						},
+					},
+				},
+				Subresources: []v1alpha1.Subresource{
+					{
+						Subresource: metav1.APIResource{
+							Group:   "autoscaling",
+							Version: "v1",
+							Kind:    "Scale",
+							Name:    tt.subresourceName,
+						},
+						ParentResource: metav1.APIResource{
+							Group:   "apps",
+							Version: "v1",
+							Kind:    "Deployment",
+							Name:    "deployments",
+						},
+					},
+				},
+			}
+			_, err := pp.ApplyPoliciesOnResource()
+			assert.ErrorContains(t, err, "invalid subresource name")
+		})
+	}
+}

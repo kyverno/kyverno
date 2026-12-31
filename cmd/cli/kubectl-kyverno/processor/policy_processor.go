@@ -147,12 +147,15 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 				Kind:    s.Subresource.Kind,
 			}
 			if gvk == subgvk {
+				parts := strings.Split(s.Subresource.Name, "/")
+				if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+					return nil, fmt.Errorf("invalid subresource name %q: expected <parent>/<subresource>", s.Subresource.Name)
+				}
 				gvk = schema.GroupVersionKind{
 					Group:   s.ParentResource.Group,
 					Version: s.ParentResource.Version,
 					Kind:    s.ParentResource.Kind,
 				}
-				parts := strings.Split(s.Subresource.Name, "/")
 				subresource = parts[1]
 			}
 		}

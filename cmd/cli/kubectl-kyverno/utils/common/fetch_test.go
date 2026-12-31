@@ -384,3 +384,57 @@ func TestExtractResourcesFromPolicies_AllPolicyKinds(t *testing.T) {
 		})
 	}
 }
+
+func Test_listResources_InvalidSubresourceName(t *testing.T) {
+	deploy := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata": map[string]interface{}{
+				"name":      "nginx",
+				"namespace": "default",
+			},
+		},
+	}
+	dClient, err := dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		{Group: "apps", Version: "v1", Resource: "deployments"}: "DeploymentList",
+	}, deploy)
+	if err != nil {
+		t.Fatalf("failed to create fake client: %v", err)
+	}
+
+	for _, name := range []string{"scale", "", "/scale", "deployments/", "apps/deployments/scale"} {
+		t.Run(name, func(t *testing.T) {
+			rf := &ResourceFetcher{
+				Client:    dClient,
+				Namespace: "default",
+			}
+			info := &resourceTypeInfo{
+				gvkMap: make(map[schema.GroupVersionKind]bool),
+				subresourceMap: map[schema.GroupVersionKind]v1alpha1.Subresource{
+					{Group: "autoscaling", Version: "v1", Kind: "Scale"}: {
+						Subresource: metav1.APIResource{
+							Group:   "autoscaling",
+							Version: "v1",
+							Kind:    "Scale",
+							Name:    name,
+						},
+						ParentResource: metav1.APIResource{
+							Group:   "apps",
+							Version: "v1",
+							Kind:    "Deployment",
+							Name:    "deployments",
+						},
+					},
+				},
+			}
+			got, err := rf.listResources(info)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(got) != 0 {
+				t.Errorf("expected empty result for malformed subresource name %q, got %d items", name, len(got))
+			}
+		})
+	}
+}
