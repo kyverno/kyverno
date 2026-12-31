@@ -1,0 +1,34 @@
+apiVersion: policies.kyverno.io/v1beta1
+kind: ImageValidatingPolicy
+metadata:
+  name: require-trusted-registry-aliased
+spec:
+  validationActions: [Deny]
+  validationConfigurations:
+    verifyDigest: false
+    required: false
+  autogen:
+    podControllers:
+      controllers:
+      - deployments
+      - cronjobs
+  matchConstraints:
+    resourceRules:
+    - apiGroups:   [""]
+      apiVersions: [v1]
+      operations:  [CREATE, UPDATE]
+      resources:   ["pods"]
+  matchImageReferences:
+  - glob: "*"
+  attestors:
+  - name: cosign
+    cosign:
+      key:
+        data: unused
+  variables:
+  # object is used as a value, which the pod template rewrite cannot follow
+  - name: pod
+    expression: object
+  validations:
+  - expression: "variables.pod.spec.containers.all(c, c.image.startsWith('ghcr.io/'))"
+    message: images must come from ghcr.io

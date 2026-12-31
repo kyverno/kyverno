@@ -66,6 +66,11 @@ To access reports-server, use:
 ⚠️  WARNING: Generating reports from MutatingAdmissionPolicies requires a Kubernetes 1.32+ cluster with `MutatingAdmissionPolicy` feature gate and `admissionregistration.k8s.io` API group enabled.
 {{- end }}
 
+{{- if .Values.features.namespacedPolicies.enabled }}
+⚠️  WARNING: Namespaced policies (NamespacedValidatingPolicy, NamespacedMutatingPolicy, NamespacedGeneratingPolicy, NamespacedImageValidatingPolicy, NamespacedDeletingPolicy) will be disabled by default in a future release.
+    Set 'features.namespacedPolicies.enabled' to true explicitly to keep using them, or to false to disable them now.
+{{- end }}
+
 {{ if not .Values.features.policyExceptions.enabled }}
 ⚠️  WARNING: PolicyExceptions are disabled by default. To enable them, set '--enablePolicyException' to true.
 {{- end }}

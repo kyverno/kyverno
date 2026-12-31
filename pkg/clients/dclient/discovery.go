@@ -52,7 +52,7 @@ func (gvrs TopLevelApiDescription) WithSubResource(subresource string) TopLevelA
 	return gvrs
 }
 
-// IDiscovery provides interface to mange Kind and GVR mapping
+// IDiscovery provides interface to manage Kind and GVR mapping
 type IDiscovery interface {
 	FindResources(group, version, kind, subresource string) (map[TopLevelApiDescription]metav1.APIResource, error)
 	GetGVRFromGVK(schema.GroupVersionKind) (schema.GroupVersionResource, error)
@@ -124,8 +124,15 @@ func (c *serverResources) OnChanged(callback func()) {
 	c.callbacks = append(c.callbacks, callback)
 }
 
+// notify calls every registered callback. It snapshots the callbacks under the
+// read lock and invokes them after unlocking, so callbacks may call OnChanged.
 func (c *serverResources) notify() {
-	for _, callback := range c.callbacks {
+	c.mux.RLock()
+	callbacks := make([]func(), len(c.callbacks))
+	copy(callbacks, c.callbacks)
+	c.mux.RUnlock()
+
+	for _, callback := range callbacks {
 		callback()
 	}
 }
@@ -228,6 +235,15 @@ func (c *serverResources) GetGVRFromGVK(gvk schema.GroupVersionKind) (schema.Gro
 		c.refetchMux.RUnlock()
 		if err == nil {
 			return mapping.Resource, nil
+		}
+		// For unqualified kinds (empty group and version), search registered API groups
+		// via FindResource before triggering an expensive discovery cache invalidation.
+		// RESTMapping only checks the core group ("") for an empty group, whereas
+		// FindResource searches all registered groups (e.g. apps, batch, rbac.authorization.k8s.io).
+		if gvk.Group == "" && gvk.Version == "" {
+			if _, _, gvr, findErr := c.FindResource("", gvk.Kind); findErr == nil {
+				return gvr, nil
+			}
 		}
 		if err = c.refetchOnMiss(func() error {
 			mapping, err = c.mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
@@ -363,7 +379,7 @@ func (c *serverResources) findResources(group, version, kind, subresource string
 		}
 	}
 	resources := map[TopLevelApiDescription]metav1.APIResource{}
-	// first match resouces
+	// first match resources
 	for _, list := range serverGroupsAndResources {
 		gv, err := schema.ParseGroupVersion(list.GroupVersion)
 		if err != nil {
@@ -384,7 +400,7 @@ func (c *serverResources) findResources(group, version, kind, subresource string
 			}
 		}
 	}
-	// second match subresouces if necessary
+	// second match subresources if necessary
 	subresources := map[TopLevelApiDescription]metav1.APIResource{}
 	if subresource != "" {
 		for _, list := range serverGroupsAndResources {

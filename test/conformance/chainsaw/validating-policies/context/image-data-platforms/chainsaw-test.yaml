@@ -1,0 +1,67 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: check-image-platforms
+spec:
+  concurrent: false
+  steps:
+  - name: create policies
+    use:
+      template: ../../../_step-templates/create-policy.yaml
+      with:
+        bindings:
+        - name: file
+          value: policy.yaml
+  - name: wait-platforms-policy-ready
+    use:
+      template: ../../../_step-templates/validating-policy-ready.yaml
+      with:
+        bindings:
+        - name: name
+          value: check-image-platforms
+  - name: wait-config-policy-ready
+    use:
+      template: ../../../_step-templates/validating-policy-ready.yaml
+      with:
+        bindings:
+        - name: name
+          value: check-image-config
+  - name: wait-config-direct-policy-ready
+    use:
+      template: ../../../_step-templates/validating-policy-ready.yaml
+      with:
+        bindings:
+        - name: name
+          value: check-image-config-direct
+  - name: multi-platform image exposes platforms, an entry loadable as its own image
+    try:
+    - apply:
+        expect:
+        - check:
+            ($error == null): true
+        file: pod-platforms-good.yaml
+    - apply:
+        expect:
+        - check:
+            ($error != null): true
+        file: pod-platforms-bad.yaml
+  - name: single-platform image exposes config and no platforms
+    try:
+    - apply:
+        expect:
+        - check:
+            ($error == null): true
+        file: pod-config-good.yaml
+    - apply:
+        expect:
+        - check:
+            ($error != null): true
+        file: pod-config-bad.yaml
+  - name: reading config on a multi-platform image denies the request
+    try:
+    - apply:
+        expect:
+        - check:
+            ($error != null): true
+        file: pod-config-direct-bad.yaml

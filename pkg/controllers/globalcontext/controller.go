@@ -3,6 +3,7 @@ package globalcontext
 import (
 	"context"
 	"errors"
+	"math"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -12,15 +13,20 @@ import (
 	kyvernov2beta1listers "github.com/kyverno/kyverno/pkg/client/listers/kyverno/v2beta1"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/kyverno/kyverno/pkg/controllers"
+	"github.com/kyverno/kyverno/pkg/deprecations"
 	"github.com/kyverno/kyverno/pkg/engine/adapters"
 	"github.com/kyverno/kyverno/pkg/engine/jmespath"
 	"github.com/kyverno/kyverno/pkg/event"
 	"github.com/kyverno/kyverno/pkg/globalcontext/externalapi"
 	"github.com/kyverno/kyverno/pkg/globalcontext/k8sresource"
 	"github.com/kyverno/kyverno/pkg/globalcontext/store"
+	"github.com/kyverno/kyverno/pkg/metrics"
 	controllerutils "github.com/kyverno/kyverno/pkg/utils/controller"
 	datautils "github.com/kyverno/kyverno/pkg/utils/data"
+	"go.opentelemetry.io/otel/metric"
+	"golang.org/x/time/rate"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
@@ -29,11 +35,18 @@ import (
 
 const (
 	// Workers is the number of workers for this controller
-	Workers               = 1
-	ControllerName        = "global-context"
-	maxRetries            = 10
+	Workers        = 1
+	ControllerName = "global-context"
+	// maxRetries is effectively unlimited: creating an entry depends on state outside
+	// its spec (CRDs, RBAC, API availability), and nothing else re-enqueues it.
+	maxRetries            = math.MaxInt
 	storeFullRequeueDelay = 1 * time.Minute
+	// failureLogThreshold is the number of retries after which failures are logged as errors
+	failureLogThreshold = 10
 )
+
+// maxRetryDelay caps the backoff between retries. It is a variable so that tests can shorten it.
+var maxRetryDelay = 1 * time.Minute
 
 type controller struct {
 	// listers
@@ -67,7 +80,11 @@ func NewController(
 	jp jmespath.Interface,
 ) controllers.Controller {
 	queue := workqueue.NewTypedRateLimitingQueueWithConfig(
-		workqueue.DefaultTypedControllerRateLimiter[any](),
+		// same as DefaultTypedControllerRateLimiter, with a lower per item delay cap
+		workqueue.NewTypedMaxOfRateLimiter[any](
+			workqueue.NewTypedItemExponentialFailureRateLimiter[any](5*time.Millisecond, maxRetryDelay),
+			&workqueue.TypedBucketRateLimiter[any]{Limiter: rate.NewLimiter(rate.Limit(10), 100)},
+		),
 		workqueue.TypedRateLimitingQueueConfig[any]{Name: ControllerName},
 	)
 	c := &controller{
@@ -86,6 +103,12 @@ func NewController(
 
 	if _, err := controllerutils.AddEventHandlersT(gceInformer.Informer(), c.addGTXEntry, c.updateGTXEntry, c.deleteGTXEntry); err != nil {
 		logger.Error(err, "failed to register event handlers")
+	}
+
+	if m := metrics.GetGlobalContextMetrics(); m != nil {
+		if _, err := m.RegisterCallback(c.reportProjectionMetrics); err != nil {
+			logger.Error(err, "failed to register callback for global context projection metrics")
+		}
 	}
 
 	return c
@@ -143,6 +166,9 @@ func (c *controller) reconcile(ctx context.Context, logger logr.Logger, key, _, 
 	// create a new element and set it in the store
 	entry, err := c.makeStoreEntry(ctx, gce)
 	if err != nil {
+		if retries := c.queue.NumRequeues(key); retries >= failureLogThreshold {
+			logger.Error(err, "failed to initialize global context entry, still retrying", "retries", retries)
+		}
 		return err
 	}
 	if err := c.store.Set(name, entry); err != nil {
@@ -152,6 +178,50 @@ func (c *controller) reconcile(ctx context.Context, logger logr.Logger, key, _, 
 			return nil
 		}
 		return err
+	}
+	return nil
+}
+
+// reportProjectionMetrics is the metrics.GlobalContextMetrics scrape callback, registered once
+// in NewController. It recomputes, from every current GlobalContextEntry, how many projections
+// use each language (jmespath vs cel) and - for jmespath projections - each of Kyverno's known
+// custom JMESPath functions, and reports those as gauges. This is a scrape-time snapshot of
+// current spec state, not a per-reconcile counter: the globalcontext controller is not
+// leader-elected (runs on every replica), so a counter incremented per reconcile would multiply
+// by replica count, while every replica recomputing the same gauge value from the same lister
+// is harmless.
+func (c *controller) reportProjectionMetrics(ctx context.Context, observer metric.Observer) error {
+	m := metrics.GetGlobalContextMetrics()
+	if m == nil {
+		return nil
+	}
+	gces, err := c.gceLister.List(labels.Everything())
+	if err != nil {
+		logger.Error(err, "failed to list global context entries for projection metrics")
+		return err
+	}
+	languageCounts := map[string]int{
+		deprecations.ProjectionLanguageJMESPath: 0,
+		deprecations.ProjectionLanguageCEL:      0,
+	}
+	functionCounts := map[string]int{}
+	for _, gce := range gces {
+		for _, p := range gce.Spec.Projections {
+			language := deprecations.ProjectionLanguage(p.JMESPath, p.Expression)
+			languageCounts[language]++
+			if language != deprecations.ProjectionLanguageJMESPath {
+				continue
+			}
+			for _, fn := range jmespath.UsedFunctionNames(p.JMESPath) {
+				functionCounts[fn]++
+			}
+		}
+	}
+	for language, count := range languageCounts {
+		m.ObserveProjectionLanguage(ctx, observer, language, count)
+	}
+	for fn, count := range functionCounts {
+		m.ObserveJMESPathFunctionUsage(ctx, observer, fn, count)
 	}
 	return nil
 }

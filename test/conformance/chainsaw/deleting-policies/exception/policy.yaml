@@ -1,0 +1,20 @@
+apiVersion: policies.kyverno.io/v1beta1
+kind: DeletingPolicy
+metadata:
+  name: deleting-policy-exception
+spec:
+  conditions:
+  - name: test-configmaps
+    expression: >-
+      object.metadata.namespace == 'dpol-exception' &&
+      object.metadata.name in ['exempted', 'not-exempted']
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - ""
+      apiVersions:
+      - v1
+      resources:
+      - configmaps
+  # every minute
+  schedule: '*/1 * * * *'

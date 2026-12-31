@@ -20,14 +20,13 @@ import (
 	"github.com/kyverno/kyverno/pkg/cel/matching"
 	"github.com/kyverno/kyverno/pkg/cel/policies/dpol/compiler"
 	"github.com/kyverno/kyverno/pkg/cel/policies/dpol/engine"
-	kyvernoinformer "github.com/kyverno/kyverno/pkg/client/informers/externalversions"
 	"github.com/kyverno/kyverno/pkg/config"
 	"github.com/kyverno/kyverno/pkg/controllers/certmanager"
 	"github.com/kyverno/kyverno/pkg/controllers/deleting"
-	genericloggingcontroller "github.com/kyverno/kyverno/pkg/controllers/generic/logging"
 	genericwebhookcontroller "github.com/kyverno/kyverno/pkg/controllers/generic/webhook"
 	globalcontextcontroller "github.com/kyverno/kyverno/pkg/controllers/globalcontext"
 	legacypolicymetricscontroller "github.com/kyverno/kyverno/pkg/controllers/metrics/legacypolicy"
+	policystatuscontroller "github.com/kyverno/kyverno/pkg/controllers/policystatus"
 	ttlcontroller "github.com/kyverno/kyverno/pkg/controllers/ttl"
 	"github.com/kyverno/kyverno/pkg/deprecations"
 	"github.com/kyverno/kyverno/pkg/engine/apicall"
@@ -46,9 +45,9 @@ import (
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/wait"
 	kubeinformers "k8s.io/client-go/informers"
+	"k8s.io/utils/clock"
 )
 
 const (
@@ -64,17 +63,27 @@ var (
 
 // TODO:
 // - helm review labels / selectors
-// - implement probes
 // - supports certs in cronjob
 
-type probes struct{}
-
-func (probes) IsReady(context.Context) bool {
-	return true
-}
-
-func (probes) IsLive(context.Context) bool {
-	return true
+// newConfiguration returns the cleanup controller configuration. It enables the PolicyException
+// flags because the deleting policy engine reads them.
+func newConfiguration(flagset *flag.FlagSet) internal.Configuration {
+	return internal.NewConfiguration(
+		internal.WithProfiling(),
+		internal.WithMetrics(),
+		internal.WithTracing(),
+		internal.WithKubeconfig(),
+		internal.WithPolicyExceptions(),
+		internal.WithLeaderElection(),
+		internal.WithKyvernoClient(),
+		internal.WithKyvernoDynamicClient(),
+		internal.WithEventsClient(),
+		internal.WithConfigMapCaching(),
+		internal.WithDeferredLoading(),
+		internal.WithMetadataClient(),
+		internal.WithFlagSets(flagset),
+		internal.WithRestConfig(),
+	)
 }
 
 func main() {
@@ -103,6 +112,7 @@ func main() {
 	flagset.DurationVar(&interval, "ttlReconciliationInterval", time.Minute, "Set this flag to set the interval after which the resource controller reconciliation should occur")
 	flagset.Func(toggle.ProtectManagedResourcesFlagName, toggle.ProtectManagedResourcesDescription, toggle.ProtectManagedResources.Parse)
 	flagset.Func(toggle.AllowHTTPInNamespacedPoliciesFlagName, toggle.AllowHTTPInNamespacedPoliciesDescription, toggle.AllowHTTPInNamespacedPolicies.Parse)
+	flagset.Func(toggle.EnableNamespacedPoliciesFlagName, toggle.EnableNamespacedPoliciesDescription, toggle.EnableNamespacedPolicies.Parse)
 	flagset.Func(toggle.HTTPBlocklistFlagName, toggle.HTTPBlocklistDescription, toggle.HTTPBlocklist.Parse)
 	flagset.Func(toggle.HTTPAllowlistFlagName, toggle.HTTPAllowlistDescription, toggle.HTTPAllowlist.Parse)
 	flagset.StringVar(&caSecretName, "caSecretName", "", "Name of the secret containing CA.")
@@ -115,21 +125,7 @@ func main() {
 	flagset.IntVar(&maxGlobalContextEntries, "maxGlobalContextEntries", 0, "Maximum number of entries in the global context store. When the limit is reached, new entries are rejected and retried. A value of 0 means unbounded.")
 	flagset.BoolVar(&disableCertManagerController, "disableCertManagerController", false, "Disable the in-process certificate manager controller.")
 	// config
-	appConfig := internal.NewConfiguration(
-		internal.WithProfiling(),
-		internal.WithMetrics(),
-		internal.WithTracing(),
-		internal.WithKubeconfig(),
-		internal.WithLeaderElection(),
-		internal.WithKyvernoClient(),
-		internal.WithKyvernoDynamicClient(),
-		internal.WithEventsClient(),
-		internal.WithConfigMapCaching(),
-		internal.WithDeferredLoading(),
-		internal.WithMetadataClient(),
-		internal.WithFlagSets(flagset),
-		internal.WithRestConfig(),
-	)
+	appConfig := newConfiguration(flagset)
 	// parse flags
 	internal.ParseFlags(appConfig)
 	apicall.SetScopedTokenClientTimeout(apiCallTimeout)
@@ -171,36 +167,39 @@ func main() {
 		checker := checker.NewSelfChecker(setup.KubeClient.AuthorizationV1().SelfSubjectAccessReviews())
 		// informer factories
 		kubeInformer := kubeinformers.NewSharedInformerFactoryWithOptions(setup.KubeClient, setup.ResyncPeriod)
-		kyvernoInformer := kyvernoinformer.NewSharedInformerFactory(setup.KyvernoClient, setup.ResyncPeriod)
+		kyvernoInformer := internal.NewKyvernoInformerFactory(setup.KyvernoClient, setup.ResyncPeriod)
+		certRenewer, runtime := setupRuntimeProbes(
+			setup.Logger,
+			setup.KubeClient,
+			setup.KyvernoClient,
+			kyvernoInformer,
+			kyvernoDeployment,
+			clock.RealClock{},
+			serverIP,
+			renewBefore,
+			caSecretName,
+			tlsSecretName,
+			keyAlgorithm,
+		)
 		// listers
 		nsLister := kubeInformer.Core().V1().Namespaces().Lister()
-		// log policy changes
-		genericloggingcontroller.NewController(
-			setup.Logger.WithName("cleanup-policy"),
-			"CleanupPolicy",
-			kyvernoInformer.Kyverno().V2().CleanupPolicies(),
-			genericloggingcontroller.CheckGeneration,
-		)
-		genericloggingcontroller.NewController(
-			setup.Logger.WithName("cluster-cleanup-policy"),
-			"ClusterCleanupPolicy",
-			kyvernoInformer.Kyverno().V2().ClusterCleanupPolicies(),
-			genericloggingcontroller.CheckGeneration,
-		)
-		// kyverno_legacy_policies_total gauge: only the legacy kinds natively watched
-		// by the cleanup-controller through synced listers -- CleanupPolicy and
-		// ClusterCleanupPolicy. ClusterPolicy, Policy, and legacy PolicyException are
-		// gauged by the admission controller instead, which natively watches those kinds.
-		legacypolicymetricscontroller.NewController(metrics.GetLegacyPolicyMetrics(), "kyverno.io", map[string]deprecations.KindCounter{
-			"CleanupPolicy": func() (int, error) {
-				pols, err := kyvernoInformer.Kyverno().V2().CleanupPolicies().Lister().List(labels.Everything())
-				return len(pols), err
-			},
-			"ClusterCleanupPolicy": func() (int, error) {
-				pols, err := kyvernoInformer.Kyverno().V2().ClusterCleanupPolicies().Lister().List(labels.Everything())
-				return len(pols), err
-			},
-		})
+		// kyverno_legacy_policies_total gauge: CleanupPolicy and ClusterCleanupPolicy,
+		// read from metadata-only lists refreshed every 30s. ClusterPolicy, Policy, and
+		// legacy PolicyException are gauged by the admission controller instead. Not
+		// constructed at all when metrics export is disabled, so there's no refresh loop
+		// to generate the metadata List traffic.
+		var legacyPolicyController internal.Controller
+		if !internal.MetricsExportDisabled() {
+			legacyPolicyController = internal.NewController(
+				legacypolicymetricscontroller.ControllerName,
+				legacypolicymetricscontroller.NewController(
+					metrics.GetLegacyPolicyMetrics(),
+					"kyverno.io",
+					deprecations.MetadataKindCounters(setup.MetadataClient, "CleanupPolicy", "ClusterCleanupPolicy"),
+				),
+				legacypolicymetricscontroller.Workers,
+			)
+		}
 		eventGenerator := event.NewEventGenerator(
 			setup.EventsClient,
 			logging.WithName("EventGenerator"),
@@ -257,7 +256,7 @@ func main() {
 				logger := setup.Logger.WithName("leader")
 				// informer factories
 				kubeInformer := kubeinformers.NewSharedInformerFactoryWithOptions(setup.KubeClient, setup.ResyncPeriod)
-				kyvernoInformer := kyvernoinformer.NewSharedInformerFactory(setup.KyvernoClient, setup.ResyncPeriod)
+				kyvernoInformer := internal.NewKyvernoInformerFactory(setup.KyvernoClient, setup.ResyncPeriod)
 
 				cmResolver := internal.NewConfigMapResolver(ctx, setup.Logger, setup.KubeClient, setup.ResyncPeriod)
 				provider := engine.NewFetchProvider(
@@ -269,20 +268,6 @@ func main() {
 				)
 
 				// controllers
-				renewer := tls.NewCertRenewer(
-					setup.KubeClient.CoreV1().Secrets(config.KyvernoNamespace()),
-					tls.CertRenewalInterval,
-					tls.CAValidityDuration,
-					tls.TLSValidityDuration,
-					renewBefore,
-					serverIP,
-					config.KyvernoServiceName(),
-					config.DnsNames(config.KyvernoServiceName(), config.KyvernoNamespace()),
-					config.KyvernoNamespace(),
-					caSecretName,
-					tlsSecretName,
-					keyAlgorithm,
-				)
 				var certController internal.Controller
 				if !disableCertManagerController {
 					certController = internal.NewController(
@@ -290,7 +275,7 @@ func main() {
 						certmanager.NewController(
 							caSecret,
 							tlsSecret,
-							renewer,
+							certRenewer,
 							caSecretName,
 							tlsSecretName,
 							config.KyvernoNamespace(),
@@ -391,6 +376,12 @@ func main() {
 					),
 					deleting.Workers,
 				)
+				// marks namespaced deleting policies as not ready while namespaced policies are disabled, and clears the mark after
+				namespacedDisabledMarker := internal.NewController(
+					policystatuscontroller.NamespacedDisabledMarkerName,
+					policystatuscontroller.NewNamespacedDeletingDisabledMarker(setup.KyvernoClient),
+					1,
+				)
 				ttlManagerController := internal.NewController(
 					ttlcontroller.ControllerName,
 					ttlcontroller.NewManager(
@@ -416,6 +407,7 @@ func main() {
 				ttlWebhookController.Run(ctx, logger, &wg)
 				deletingController.Run(ctx, logger, &wg)
 				ttlManagerController.Run(ctx, logger, &wg)
+				namespacedDisabledMarker.Run(ctx, logger, &wg)
 				wg.Wait()
 			},
 			nil,
@@ -448,7 +440,7 @@ func main() {
 			webhooks.DebugModeOptions{
 				DumpPayload: dumpPayload,
 			},
-			probes{},
+			runtime,
 			setup.Configuration,
 		)
 		// start server
@@ -457,6 +449,9 @@ func main() {
 		// start non leader controllers
 		eventController.Run(ctx, setup.Logger, &wg)
 		gceController.Run(ctx, setup.Logger, &wg)
+		if legacyPolicyController != nil {
+			legacyPolicyController.Run(ctx, setup.Logger, &wg)
+		}
 		// start leader election
 		le.Run(ctx)
 	}()

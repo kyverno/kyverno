@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"path/filepath"
 	"regexp"
+	"strings"
 
 	"github.com/go-git/go-billy/v5"
+	policieskyvernoio "github.com/kyverno/api/api/policies.kyverno.io"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/apis/v1alpha1"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/command"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/commands/oci/pull"
@@ -17,6 +20,7 @@ import (
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/output/table"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/report"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/source"
+	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/test"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/test/filter"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	openreportsv1alpha1 "github.com/openreports/reports-api/apis/openreports.io/v1alpha1"
@@ -30,6 +34,7 @@ var ansiRegex = regexp.MustCompile("[\u001B\u009B][[\\]()#;?]*(?:(?:[a-zA-Z0-9]*
 func Command() *cobra.Command {
 	var testCase, outputFormat string
 	var fileName, gitBranch string
+	var shardIndex, shardCount int
 	var registryAccess, failOnly, removeColor, detailedResults, requireTests, warningsAsErrors bool
 	cmd := &cobra.Command{
 		Use:          "test [local folder or git repository]...",
@@ -39,17 +44,32 @@ func Command() *cobra.Command {
 		Args:         cobra.MinimumNArgs(1),
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, dirPath []string) (err error) {
+			var includeFile test.FileFilter
+			if cmd.Flags().Changed("shard-index") {
+				if err := validateShard(dirPath, shardIndex, shardCount); err != nil {
+					return err
+				}
+				includeFile = shardFilter(dirPath[0], shardIndex, shardCount)
+			}
 			if len(outputFormat) > 0 {
 				removeColor = true
 			}
 			color.Init(removeColor)
-			return testCommandExecute(cmd.Context(), cmd.OutOrStdout(), dirPath, fileName, gitBranch, testCase, outputFormat, registryAccess, failOnly, detailedResults, requireTests, removeColor, warningsAsErrors)
+			return testCommandExecute(cmd.Context(), cmd.OutOrStdout(), dirPath, fileName, gitBranch, includeFile, testCase, outputFormat, registryAccess, failOnly, detailedResults, requireTests, removeColor, warningsAsErrors)
 		},
 	}
 	cmd.Flags().StringVarP(&fileName, "file-name", "f", "kyverno-test.yaml", "Test filename")
+	cmd.Flags().IntVar(&shardIndex, "shard-index", 0, "One-based index of the shard to run (requires --shard-count)")
+	cmd.Flags().IntVar(&shardCount, "shard-count", 0, "Number of shards for a single local test directory (requires --shard-index)")
+	cmd.MarkFlagsRequiredTogether("shard-index", "shard-count")
 	cmd.Flags().StringVarP(&gitBranch, "git-branch", "b", "", "Test github repository branch")
 	cmd.Flags().StringVarP(&testCase, "test-case-selector", "t", "policy=*,rule=*,resource=*", "Filter test cases to run")
-	cmd.Flags().StringVarP(&outputFormat, "output-format", "o", "", "Specifies the output format (json, yaml, markdown, junit)")
+	cmd.Flags().StringVarP(&outputFormat, "output-format", "o", "", fmt.Sprintf("Specifies the output format (%s)", strings.Join(outputFormats.Names(""), ", ")))
+	if err := cmd.RegisterFlagCompletionFunc("output-format", func(_ *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		return outputFormats.Names(toComplete), cobra.ShellCompDirectiveNoFileComp
+	}); err != nil {
+		log.Println("WARNING", err)
+	}
 	cmd.Flags().BoolVar(&registryAccess, "registry", false, "If set to true, access the image registry using local docker credentials to populate external data")
 	cmd.Flags().BoolVar(&failOnly, "fail-only", false, "If set to true, display all the failing test only as output for the test command")
 	cmd.Flags().BoolVar(&removeColor, "remove-color", false, "Remove any color from output")
@@ -57,6 +77,19 @@ func Command() *cobra.Command {
 	cmd.Flags().BoolVar(&requireTests, "require-tests", false, "If set to true, return an error if no tests are found")
 	cmd.Flags().BoolVar(&warningsAsErrors, "warnings-as-errors", false, "Treat deprecation warnings as errors")
 	return cmd
+}
+
+func validateShard(paths []string, index, count int) error {
+	if count < 1 {
+		return fmt.Errorf("--shard-count must be at least 1, got %d", count)
+	}
+	if index < 1 || index > count {
+		return fmt.Errorf("--shard-index must be between 1 and --shard-count (%d), got %d", count, index)
+	}
+	if len(paths) != 1 || source.IsGit(paths[0]) || source.IsOCI(paths[0]) {
+		return errors.New("sharding requires a single local test directory")
+	}
+	return nil
 }
 
 type resultCounts struct {
@@ -71,6 +104,7 @@ func testCommandExecute(
 	dirPath []string,
 	fileName string,
 	gitBranch string,
+	includeFile test.FileFilter,
 	testCase string,
 	outputFormat string,
 	registryAccess bool,
@@ -100,14 +134,8 @@ func testCommandExecute(
 	}
 	// check correct format output
 	if len(outputFormat) > 0 {
-		validFormats := map[string]bool{
-			"json":     true,
-			"yaml":     true,
-			"markdown": true,
-			"junit":    true,
-		}
-		if !validFormats[outputFormat] {
-			return fmt.Errorf("invalid format, expected (json, yaml, markdown, junit)")
+		if _, ok := outputFormats.Lookup(outputFormat); !ok {
+			return fmt.Errorf("invalid format, expected (%s)", strings.Join(outputFormats.Names(""), ", "))
 		}
 	}
 	// fetch resource filters
@@ -116,16 +144,16 @@ func testCommandExecute(
 	filter, filterErrs := filter.ParseFilter(testCase)
 	if len(filterErrs) > 0 {
 		fmt.Fprintln(out)
-		fmt.Fprintln(out, "Filter errors:")
+		fmt.Fprintln(out, color.BoldRed("Filter errors:"))
 		for _, e := range filterErrs {
-			fmt.Fprintln(out, "  Error:", e)
+			fmt.Fprintln(out, "  "+color.BoldRed("Error:"), e)
 		}
 	}
 	// load tests
-	tests, err := loadTests(dirPath, fileName, gitBranch)
+	tests, err := loadTests(dirPath, fileName, gitBranch, includeFile)
 	if err != nil {
 		fmt.Fprintln(out)
-		fmt.Fprintln(out, "Error loading tests:", err)
+		fmt.Fprintln(out, color.BoldRed("Error loading tests:"), err)
 		return err
 	}
 	if len(tests) == 0 {
@@ -134,10 +162,10 @@ func testCommandExecute(
 	}
 	if errs := tests.Errors(); len(errs) > 0 {
 		fmt.Fprintln(out)
-		fmt.Fprintln(out, "Test errors:")
+		fmt.Fprintln(out, color.BoldRed("Test errors:"))
 		for _, e := range errs {
 			fmt.Fprintln(out, "  Path:", e.Path)
-			fmt.Fprintln(out, "    Error:", e.Err)
+			fmt.Fprintln(out, "    "+color.BoldRed("Error:"), e.Err)
 		}
 		return fmt.Errorf("found %d errors after loading tests", len(errs))
 	}
@@ -195,10 +223,22 @@ func testCommandExecute(
 			}
 		}
 	}
-	if !failOnly {
-		fmt.Fprintf(out, "\nTest Summary: %d tests passed and %d tests failed\n", rc.Pass+rc.Skip, rc.Fail)
+	var passCount string
+	if rc.Pass+rc.Skip > 0 {
+		passCount = color.BoldGreen(rc.Pass + rc.Skip)
 	} else {
-		fmt.Fprintf(out, "\nTest Summary: %d out of %d tests failed\n", rc.Fail, rc.Pass+rc.Skip+rc.Fail)
+		passCount = fmt.Sprintf("%d", rc.Pass+rc.Skip)
+	}
+	var failCount string
+	if rc.Fail > 0 {
+		failCount = color.BoldRed(rc.Fail)
+	} else {
+		failCount = color.BoldGreen(rc.Fail)
+	}
+	if !failOnly {
+		fmt.Fprintf(out, "\nTest Summary: %s tests passed and %s tests failed\n", passCount, failCount)
+	} else {
+		fmt.Fprintf(out, "\nTest Summary: %s out of %d tests failed\n", failCount, rc.Pass+rc.Skip+rc.Fail)
 	}
 	fmt.Fprintln(out)
 	if rc.Fail > 0 {
@@ -226,7 +266,11 @@ func checkResult(
 	expected := test.Result
 	expectedPatchResources := test.PatchedResources
 	if expectedPatchResources != "" {
-		equals, diff, err := getAndCompareResource(actualResource, fs, filepath.Join(resourcePath, expectedPatchResources), "PatchedResources")
+		jsonMode := false
+		if policy := response.Policy().AsMutatingPolicyLike(); policy != nil {
+			jsonMode = policy.GetSpec().EvaluationMode() == policieskyvernoio.EvaluationModeJSON
+		}
+		equals, diff, err := getAndCompareResource(actualResource, fs, filepath.Join(resourcePath, expectedPatchResources), "PatchedResources", jsonMode)
 		if err != nil {
 			return false, err.Error(), "Resource error"
 		}
@@ -241,7 +285,7 @@ func checkResult(
 		}
 	}
 	if test.GeneratedResource != "" && len(test.GeneratedResources) == 0 {
-		equals, diff, err := getAndCompareResource(actualResource, fs, filepath.Join(resourcePath, test.GeneratedResource), "GeneratedResource")
+		equals, diff, err := getAndCompareResource(actualResource, fs, filepath.Join(resourcePath, test.GeneratedResource), "GeneratedResource", false)
 		if err != nil {
 			return false, err.Error(), "Resource error"
 		}
@@ -259,7 +303,7 @@ func checkResult(
 		var lastDiff string
 		var lastErr error
 		for _, expectedRes := range test.GeneratedResources {
-			equals, diff, err := getAndCompareResource(actualResource, fs, filepath.Join(resourcePath, expectedRes), "GeneratedResources")
+			equals, diff, err := getAndCompareResource(actualResource, fs, filepath.Join(resourcePath, expectedRes), "GeneratedResources", false)
 			if err != nil {
 				lastErr = err
 				continue

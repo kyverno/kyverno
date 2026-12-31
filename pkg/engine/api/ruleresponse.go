@@ -11,7 +11,7 @@ import (
 	"k8s.io/pod-security-admission/api"
 )
 
-// PodSecurityChecks details about pod securty checks
+// PodSecurityChecks details about pod security checks
 type PodSecurityChecks struct {
 	// Level is the pod security level
 	Level api.Level
