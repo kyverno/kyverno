@@ -128,3 +128,29 @@ func TestPrintOutputFormatsJunitFailureIsValidXML(t *testing.T) {
 		assert.True(t, errors.Is(err, io.EOF), "detailedResults=%v: %v", detailedResults, err)
 	}
 }
+
+func TestRenderMarkdownEscapesTableDelimiters(t *testing.T) {
+	t.Parallel()
+	resultTable := table.Table{}
+	resultTable.Add(table.Row{
+		RowCompact: table.RowCompact{
+			ID:       1,
+			Policy:   "validate | team",
+			Rule:     "check-name",
+			Resource: "default/notes",
+			Result:   "Fail",
+			Reason:   "line one\nline two",
+		},
+		Message: "Choose team: platform | payments.\nSecond line\r\nThird line",
+	})
+
+	got := renderMarkdown(resultTable, true)
+	lines := strings.Split(strings.TrimSpace(got), "\n")
+	require.Len(t, lines, 3)
+	row := lines[2]
+	assert.Contains(t, row, `validate \| team`)
+	assert.Contains(t, row, "line one<br>line two")
+	assert.Contains(t, row, `Choose team: platform \| payments.<br>Second line<br>Third line`)
+	// Seven cells add eight unescaped pipe delimiters; the escaped values add none.
+	assert.Equal(t, 8, strings.Count(strings.ReplaceAll(row, `\|`, ""), "|"))
+}

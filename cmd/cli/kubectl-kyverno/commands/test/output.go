@@ -599,6 +599,17 @@ func outputRows(resultTable table.Table, detailedResults bool) []interface{} {
 	return output
 }
 
+// escapeMarkdownTableCell escapes characters that would break a Markdown table:
+// pipes split cells and line breaks end the row.
+func escapeMarkdownTableCell(value string) string {
+	value = strings.ReplaceAll(value, `\`, `\\`)
+	value = strings.ReplaceAll(value, "|", `\|`)
+	value = strings.ReplaceAll(value, "\r\n", "<br>")
+	value = strings.ReplaceAll(value, "\n", "<br>")
+	value = strings.ReplaceAll(value, "\r", "<br>")
+	return value
+}
+
 func renderMarkdown(resultTable table.Table, detailedResults bool) string {
 	var b strings.Builder
 	headers := []string{"ID", "POLICY", "RULE", "RESOURCE", "RESULT", "REASON"}
@@ -609,9 +620,14 @@ func renderMarkdown(resultTable table.Table, detailedResults bool) string {
 	b.WriteString("|" + strings.Repeat("----|", len(headers)) + "\n")
 	for _, row := range resultTable.RawRows {
 		b.WriteString(fmt.Sprintf("| %d | %s | %s | %s | %s | %s |",
-			row.ID, row.Policy, row.Rule, row.Resource, row.Result, row.Reason))
+			row.ID,
+			escapeMarkdownTableCell(row.Policy),
+			escapeMarkdownTableCell(row.Rule),
+			escapeMarkdownTableCell(row.Resource),
+			escapeMarkdownTableCell(row.Result),
+			escapeMarkdownTableCell(row.Reason)))
 		if detailedResults {
-			b.WriteString(fmt.Sprintf(" %s |\n", row.Message))
+			b.WriteString(fmt.Sprintf(" %s |\n", escapeMarkdownTableCell(row.Message)))
 		} else {
 			b.WriteString("\n")
 		}
