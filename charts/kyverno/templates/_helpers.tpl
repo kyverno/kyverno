@@ -15,6 +15,24 @@
 {{- end -}}
 {{- end -}}
 
+{{/*
+"true" when a deployed controller runs with namespaced policies disabled, taking its featuresOverride into account.
+The upgrade gate uses it, so an override that disables namespaced policies for one controller is gated too.
+*/}}
+{{- define "kyverno.namespacedPolicies.disabledAnywhere" -}}
+{{- $disabled := false -}}
+{{- range $controller := list "admissionController" "backgroundController" "cleanupController" "reportsController" -}}
+  {{- $values := index $.Values $controller -}}
+  {{- if ne (toString $values.enabled) "false" -}}
+    {{- $features := mergeOverwrite (deepCopy $.Values.features) (deepCopy ($values.featuresOverride | default dict)) -}}
+    {{- if not $features.namespacedPolicies.enabled -}}
+      {{- $disabled = true -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- $disabled -}}
+{{- end -}}
+
 {{- define "kyverno.features.flags" -}}
 {{- $flags := list -}}
 {{- with .admissionReports -}}
@@ -62,9 +80,6 @@
 {{- with .forceFailurePolicyIgnore -}}
   {{- $flags = append $flags (print "--forceFailurePolicyIgnore=" .enabled) -}}
 {{- end -}}
-{{- with .blockLegacyPolicyAPIs -}}
-  {{- $flags = append $flags (print "--blockLegacyPolicyAPIs=" .enabled) -}}
-{{- end -}}
 {{- with .generateValidatingAdmissionPolicy -}}
   {{- $flags = append $flags (print "--generateValidatingAdmissionPolicy=" .enabled) -}}
 {{- end -}}
@@ -83,12 +98,18 @@
   {{- $flags = append $flags (print "--loggingFormat=" .format) -}}
   {{- $flags = append $flags (print "--v=" .verbosity) -}}
 {{- end -}}
+{{- with .namespacedPolicies -}}
+  {{- $flags = append $flags (print "--enableNamespacedPolicies=" .enabled) -}}
+{{- end -}}
 {{- with .omitEvents -}}
   {{- with .eventTypes -}}
     {{- $flags = append $flags (print "--omitEvents=" (join "," .)) -}}
   {{- end -}}
 {{- end -}}
 {{- with .policyExceptions -}}
+  {{- if and .enabled (not .namespace) -}}
+    {{- fail "policyExceptions.namespace must be set when policyExceptions.enabled is true (check features and every <controller>.featuresOverride): use the namespace that owns exceptions, or '*' to allow a PolicyException from any namespace to apply to a cluster-scoped policy (namespaced policies still only accept exceptions from their own namespace)" -}}
+  {{- end -}}
   {{- $flags = append $flags (print "--enablePolicyException=" .enabled) -}}
   {{- with .namespace -}}
     {{- $flags = append $flags (print "--exceptionNamespace=" .) -}}
@@ -97,9 +118,15 @@
 {{- with .protectManagedResources -}}
   {{- $flags = append $flags (print "--protectManagedResources=" .enabled) -}}
 {{- end -}}
+{{- with .protectGenerationLabels -}}
+  {{- $flags = append $flags (print "--protectGenerationLabels=" .enabled) -}}
+{{- end -}}
 {{- with .registryClient -}}
   {{- $flags = append $flags (print "--allowInsecureRegistry=" .allowInsecure) -}}
   {{- $flags = append $flags (print "--registryCredentialHelpers=" (join "," .credentialHelpers)) -}}
+  {{- with .responseHeaderTimeout -}}
+    {{- $flags = append $flags (print "--registryResponseHeaderTimeout=" .) -}}
+  {{- end -}}
 {{- end -}}
 {{- with .ttlController -}}
   {{- $flags = append $flags (print "--ttlReconciliationInterval=" .reconciliationInterval) -}}

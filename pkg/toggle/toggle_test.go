@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 func Test_newToggle(t *testing.T) {
@@ -176,22 +175,6 @@ func Test_toggle_Enabled(t *testing.T) {
 	}
 }
 
-func Test_BlockLegacyPolicyAPIs_DefaultsOn(t *testing.T) {
-	// BlockLegacyPolicyAPIs must default to true: it is the 1.20 write-time block on legacy
-	// kyverno.io policy APIs, and the block must be on unless an operator explicitly opts out.
-	tr := newToggle(defaultBlockLegacyPolicyAPIs, blockLegacyPolicyAPIsEnvVar)
-	assert.True(t, tr.Enabled())
-
-	require.NoError(t, tr.Parse(""))
-	assert.True(t, tr.Enabled())
-}
-
-func Test_BlockLegacyPolicyAPIs_EnvVarOptOut(t *testing.T) {
-	t.Setenv(blockLegacyPolicyAPIsEnvVar, "false")
-	tr := newToggle(defaultBlockLegacyPolicyAPIs, blockLegacyPolicyAPIsEnvVar)
-	assert.False(t, tr.Enabled())
-}
-
 func Test_StringSliceFlag_Values(t *testing.T) {
 	defaults := []string{"10.0.0.0/8", "192.168.0.0/16"}
 	tests := []struct {
@@ -270,4 +253,31 @@ func Test_StringSliceFlag_ValuesIsDefensiveCopy(t *testing.T) {
 	got := f.Values()
 	got[0] = "mutated"
 	assert.Equal(t, []string{"original"}, f.Values())
+}
+
+func Test_EnableNamespacedPolicies(t *testing.T) {
+	// Use a fresh toggle with the real default and env var so the package singleton is not mutated.
+	tests := []struct {
+		name  string
+		value string
+		env   string
+		want  bool
+	}{
+		{name: "enabled by default", want: true},
+		{name: "disabled by env", env: "false", want: false},
+		{name: "flag overrides env", value: "true", env: "false", want: true},
+		{name: "disabled by flag", value: "false", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(enableNamespacedPoliciesEnvVar, tt.env)
+			tgl := newToggle(defaultEnableNamespacedPolicies, enableNamespacedPoliciesEnvVar)
+			if err := tgl.Parse(tt.value); err != nil {
+				t.Fatalf("Parse() error = %v", err)
+			}
+			if got := tgl.Enabled(); got != tt.want {
+				t.Errorf("Enabled() = %v, want %v", got, tt.want)
+			}
+		})
+	}
 }

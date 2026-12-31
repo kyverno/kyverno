@@ -28,11 +28,13 @@ rules:
       - generatingpolicies
       - imagevalidatingpolicies
       - mutatingpolicies
+      {{- if .Values.features.namespacedPolicies.enabled }}
       - namespaceddeletingpolicies
       - namespacedgeneratingpolicies
       - namespacedimagevalidatingpolicies
       - namespacedmutatingpolicies
       - namespacedvalidatingpolicies
+      {{- end }}
       - policyexceptions
       - validatingpolicies
     verbs:

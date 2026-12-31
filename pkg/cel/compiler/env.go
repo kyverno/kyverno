@@ -2,12 +2,10 @@ package compiler
 
 import (
 	"github.com/google/cel-go/cel"
-	celast "github.com/google/cel-go/common/ast"
-	"github.com/google/cel-go/common/types"
-	"github.com/google/cel-go/common/types/ref"
 	"github.com/google/cel-go/ext"
 	"github.com/kyverno/sdk/extensions/cel/libs/image"
 	"k8s.io/apimachinery/pkg/util/version"
+	"k8s.io/apiserver/pkg/cel/environment"
 	"k8s.io/apiserver/pkg/cel/library"
 )
 
@@ -104,64 +102,49 @@ func DynamicResourceEnvOptionsWithCompat() []cel.EnvOption {
 	return append(DynamicResourceEnvOptions(), OrValueCompatEnvOptions()...)
 }
 
-// OrValueCompatEnvOptions returns the EnvOptions that restore cel-go v0.27 behaviour
-// for orValue called on non-optional (concrete) LHS values. In v0.28 this now returns
-// NoSuchOverloadErr; the compat macro transparently routes such calls through
-// __orValueCompat__ which returns the concrete value as-is.
-func OrValueCompatEnvOptions() []cel.EnvOption {
-	return []cel.EnvOption{
-		// Backward-compat macro: cel-go v0.28 changed orValue to return
-		// NoSuchOverloadErr for non-optional LHS values, whereas v0.27 silently
-		// returned the concrete value unchanged. Policies that call .orValue() on a
-		// non-optional field access (e.g. container.volumeMounts.orValue([])) would
-		// start producing evaluation errors after the cel-go upgrade. This macro
-		// transforms x.orValue(y) at parse time to __orValueCompat__(x, y), which
-		// is backed by a function that restores the pre-0.28 behaviour.
-		cel.Macros(cel.ReceiverMacro("orValue", 1, orValueCompatMacro)),
-		cel.Function("__orValueCompat__",
-			cel.Overload("__orValueCompat___dyn_dyn",
-				[]*cel.Type{cel.DynType, cel.DynType},
-				cel.DynType,
-				cel.BinaryBinding(func(lhs, rhs ref.Val) ref.Val {
-					switch v := lhs.(type) {
-					case *types.Optional:
-						if v.HasValue() {
-							return v.GetValue()
-						}
-						return rhs
-					case *types.Err:
-						return rhs
-					default:
-						// Concrete non-optional value: return it (v0.27 compatible behaviour).
-						return lhs
-					}
-				}),
-			),
-		),
-	}
+// --- chokepoints ---
+//
+// NewEnv and BaseEnvSet are the two places CostLib gets attached to a *cel.Env or
+// *environment.EnvSet. CostLib must be the LAST function-registering option: its
+// env-capture (costlib.go's CompileOptions) only sees a complete env if nothing adds more
+// functions afterward, and its binding registry (guards.go) needs every function on the
+// env to wrap it. A caller that builds through NewEnv/BaseEnvSet and then calls a second
+// env.Extend / EnvSet.Extend with more function-registering options breaks this silently --
+// no error, just a function left unwrapped or a replacement tracker that never wins.
+
+// NewEnv is the chokepoint for bare (non-apiserver) *cel.Env construction. opts is the
+// caller's whole option list; CostLib is appended last.
+func NewEnv(opts ...cel.EnvOption) (*cel.Env, error) {
+	all := make([]cel.EnvOption, 0, len(opts)+1)
+	all = append(all, opts...)
+	all = append(all, CostLibOption()) // must stay last; see the chokepoint comment above
+	return cel.NewEnv(all...)
 }
 
-// orValueCompatMacro rewrites x.orValue(y) → __orValueCompat__(x, y) at parse time.
-// This routes all orValue calls through our compat function instead of cel-go's
-// evalOptionalOrValue, which in v0.28 returns NoSuchOverloadErr for non-optional LHS.
-func orValueCompatMacro(eh cel.MacroExprFactory, target celast.Expr, args []celast.Expr) (celast.Expr, *cel.Error) {
-	return eh.NewCall("__orValueCompat__", target, args[0]), nil
+// BaseEnvSet is the chokepoint for apiserver-based *environment.EnvSet construction. opts
+// is the caller's whole VersionedOptions list, passed to a single Extend call alongside a
+// final VersionedOptions carrying CostLib at IntroducedVersion 1.0, so it applies under
+// environment.NewExpressions too (webhook matchConditions, exception validation) as well as
+// environment.StoredExpressions.
+func BaseEnvSet(v *version.Version, opts ...environment.VersionedOptions) (*environment.EnvSet, error) {
+	base := environment.MustBaseEnvSet(v)
+	all := make([]environment.VersionedOptions, 0, len(opts)+1)
+	all = append(all, opts...)
+	all = append(all, environment.VersionedOptions{
+		IntroducedVersion: version.MajorMinor(1, 0),
+		EnvOptions:        []cel.EnvOption{CostLibOption()},
+	})
+	return base.Extend(all...)
 }
 
 func NewBaseEnv() (*cel.Env, error) {
-	// create new cel env
-	return cel.NewEnv(
-		DefaultEnvOptions()...,
-	)
+	return NewEnv(DefaultEnvOptions()...)
 }
 
 func NewMatchImageEnv() (*cel.Env, error) {
-	base, err := NewBaseEnv()
-	if err != nil {
-		return nil, err
-	}
-	return base.Extend(
+	opts := append(append([]cel.EnvOption{}, DefaultEnvOptions()...),
 		cel.Variable(ImageRefKey, cel.StringType),
 		image.Lib(KyvernoVersion),
 	)
+	return NewEnv(opts...)
 }

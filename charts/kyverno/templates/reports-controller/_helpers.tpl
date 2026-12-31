@@ -20,7 +20,7 @@
 {{- end -}}
 
 {{- define "kyverno.reports-controller.image" -}}
-{{- $imageRegistry := default (default .image.defaultRegistry .globalRegistry) .image.registry -}}
+{{- $imageRegistry := default (default .globalRegistry .image.defaultRegistry) .image.registry -}}
 {{- if $imageRegistry -}}
   {{ $imageRegistry }}/{{ required "An image repository is required" .image.repository }}:{{ default .defaultTag .image.tag }}
 {{- else -}}

@@ -7,8 +7,8 @@ Roadmap changes are discussed in weekly maintainer meetings and tracked via GitH
 
 Major features and changes follow the Kyverno Design Proposal process:
 
-- [Kyverno Design Proposals (KDP)](https://github.com/kyverno/KDP)
+- Open a [KDP issue](https://github.com/kyverno/kyverno/issues/new?template=kdp.yaml), then follow the
+  [Kyverno Design Proposal process](docs/dev/kdp/README.md).
 
 Kyverno releases progress is tracked via a project board: 
 - [Release Tracker board](https://github.com/orgs/kyverno/projects/9/views/1)
-

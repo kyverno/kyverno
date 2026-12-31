@@ -11,7 +11,7 @@ import (
 	"k8s.io/pod-security-admission/api"
 )
 
-// PodSecurityChecks details about pod securty checks
+// PodSecurityChecks details about pod security checks
 type PodSecurityChecks struct {
 	// Level is the pod security level
 	Level api.Level
@@ -66,6 +66,8 @@ type RuleResponse struct {
 	skipReason SkipReason
 	// properties are the additional properties from the rule that will be added to the policy report result
 	properties map[string]string
+	// messageExpressionError contains an evaluation error for a CEL message expression, if any
+	messageExpressionError string
 }
 
 func NewRuleResponse(name string, ruleType RuleType, msg string, status RuleStatus, properties map[string]string) *RuleResponse {
@@ -226,6 +228,19 @@ func (r RuleResponse) WithSkipReason(reason SkipReason) *RuleResponse {
 
 func (r *RuleResponse) SkipReason() SkipReason {
 	return r.skipReason
+}
+
+// WithMessageExpressionError sets the messageExpressionError on the RuleResponse.
+func (r RuleResponse) WithMessageExpressionError(err error) *RuleResponse {
+	if err != nil {
+		r.messageExpressionError = err.Error()
+	}
+	return &r
+}
+
+// MessageExpressionError returns the messageExpressionError.
+func (r *RuleResponse) MessageExpressionError() string {
+	return r.messageExpressionError
 }
 
 // String implements Stringer interface

@@ -66,6 +66,20 @@ func (mr *MockConfigurationMockRecorder) GetEnableDefaultRegistryMutation() *gom
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetEnableDefaultRegistryMutation", reflect.TypeOf((*MockConfiguration)(nil).GetEnableDefaultRegistryMutation))
 }
 
+// GetEnableUpdateRequestCleanup mocks base method.
+func (m *MockConfiguration) GetEnableUpdateRequestCleanup() bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetEnableUpdateRequestCleanup")
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// GetEnableUpdateRequestCleanup indicates an expected call of GetEnableUpdateRequestCleanup.
+func (mr *MockConfigurationMockRecorder) GetEnableUpdateRequestCleanup() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetEnableUpdateRequestCleanup", reflect.TypeOf((*MockConfiguration)(nil).GetEnableUpdateRequestCleanup))
+}
+
 // GetGenerateSuccessEvents mocks base method.
 func (m *MockConfiguration) GetGenerateSuccessEvents() bool {
 	m.ctrl.T.Helper()
@@ -78,20 +92,6 @@ func (m *MockConfiguration) GetGenerateSuccessEvents() bool {
 func (mr *MockConfigurationMockRecorder) GetGenerateSuccessEvents() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetGenerateSuccessEvents", reflect.TypeOf((*MockConfiguration)(nil).GetGenerateSuccessEvents))
-}
-
-// GetSuccessEventActions mocks base method.
-func (m *MockConfiguration) GetSuccessEventActions() sets.Set[string] {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetSuccessEventActions")
-	ret0, _ := ret[0].(sets.Set[string])
-	return ret0
-}
-
-// GetSuccessEventActions indicates an expected call of GetSuccessEventActions.
-func (mr *MockConfigurationMockRecorder) GetSuccessEventActions() *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetSuccessEventActions", reflect.TypeOf((*MockConfiguration)(nil).GetSuccessEventActions))
 }
 
 // GetMatchConditions mocks base method.
@@ -120,6 +120,34 @@ func (m *MockConfiguration) GetMaxContextSize() int64 {
 func (mr *MockConfigurationMockRecorder) GetMaxContextSize() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetMaxContextSize", reflect.TypeOf((*MockConfiguration)(nil).GetMaxContextSize))
+}
+
+// GetSuccessEventActions mocks base method.
+func (m *MockConfiguration) GetSuccessEventActions() sets.Set[string] {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetSuccessEventActions")
+	ret0, _ := ret[0].(sets.Set[string])
+	return ret0
+}
+
+// GetSuccessEventActions indicates an expected call of GetSuccessEventActions.
+func (mr *MockConfigurationMockRecorder) GetSuccessEventActions() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetSuccessEventActions", reflect.TypeOf((*MockConfiguration)(nil).GetSuccessEventActions))
+}
+
+// GetUpdateRequestCleanupTTL mocks base method.
+func (m *MockConfiguration) GetUpdateRequestCleanupTTL() string {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetUpdateRequestCleanupTTL")
+	ret0, _ := ret[0].(string)
+	return ret0
+}
+
+// GetUpdateRequestCleanupTTL indicates an expected call of GetUpdateRequestCleanupTTL.
+func (mr *MockConfigurationMockRecorder) GetUpdateRequestCleanupTTL() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetUpdateRequestCleanupTTL", reflect.TypeOf((*MockConfiguration)(nil).GetUpdateRequestCleanupTTL))
 }
 
 // GetUpdateRequestThreshold mocks base method.
@@ -190,6 +218,20 @@ func (m *MockConfiguration) IsExcluded(username string, groups, roles, clusterro
 func (mr *MockConfigurationMockRecorder) IsExcluded(username, groups, roles, clusterroles interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsExcluded", reflect.TypeOf((*MockConfiguration)(nil).IsExcluded), username, groups, roles, clusterroles)
+}
+
+// IsGenerateLabelTrustedUsername mocks base method.
+func (m *MockConfiguration) IsGenerateLabelTrustedUsername(username string) bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "IsGenerateLabelTrustedUsername", username)
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// IsGenerateLabelTrustedUsername indicates an expected call of IsGenerateLabelTrustedUsername.
+func (mr *MockConfigurationMockRecorder) IsGenerateLabelTrustedUsername(username interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsGenerateLabelTrustedUsername", reflect.TypeOf((*MockConfiguration)(nil).IsGenerateLabelTrustedUsername), username)
 }
 
 // Load mocks base method.

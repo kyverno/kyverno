@@ -1,6 +1,7 @@
 package compiler
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 
@@ -10,14 +11,15 @@ import (
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/cel/compiler"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
+	"github.com/kyverno/kyverno/pkg/cel/libs/gzip"
+	"github.com/kyverno/kyverno/pkg/cel/libs/imagedata"
 	"github.com/kyverno/kyverno/pkg/cel/policies/gpol/template"
+	"github.com/kyverno/kyverno/pkg/registryconfig"
 	"github.com/kyverno/sdk/extensions/cel/libs/generator"
 	"github.com/kyverno/sdk/extensions/cel/libs/globalcontext"
-	"github.com/kyverno/sdk/extensions/cel/libs/gzip"
 	"github.com/kyverno/sdk/extensions/cel/libs/hash"
 	"github.com/kyverno/sdk/extensions/cel/libs/http"
 	"github.com/kyverno/sdk/extensions/cel/libs/image"
-	"github.com/kyverno/sdk/extensions/cel/libs/imagedata"
 	"github.com/kyverno/sdk/extensions/cel/libs/json"
 	"github.com/kyverno/sdk/extensions/cel/libs/math"
 	"github.com/kyverno/sdk/extensions/cel/libs/random"
@@ -41,12 +43,35 @@ type Compiler interface {
 }
 
 func NewCompiler() Compiler {
-	return &compilerImpl{}
+	return NewCompilerWithTrace(false)
 }
 
-type compilerImpl struct{}
+// NewCompilerWithTrace is NewCompiler with decision tracing optionally turned on: when trace is
+// true, match conditions, variables and generate expressions are compiled with state tracking and
+// keep their ASTs, so each evaluation can record what every expression resolved to. It is a
+// separate constructor rather than a parameter on NewCompiler so the existing callers
+// (controllers, CLI, tests) are untouched and stay untraced.
+func NewCompilerWithTrace(trace bool) Compiler {
+	return &compilerImpl{trace: trace}
+}
+
+type compilerImpl struct{ trace bool }
+
+// The SDK registers its generator as a CEL global. Only an explicit evaluation
+// binding may generate resources; a missing binding is not a successful dry run.
+type unboundGenerator struct{}
+
+func (unboundGenerator) GenerateResources(string, []map[string]any) error {
+	return errors.New("generator is not bound to an evaluation")
+}
 
 func (c *compilerImpl) createBaseGpolEnv(libsctx libs.Context, namespace string) (*cel.Env, *compiler.VariablesProvider, error) {
+	return c.createGpolEnv(libsctx, namespace, generator.Lib(
+		generator.Context{ContextInterface: unboundGenerator{}}, namespace, generator.Latest(),
+	))
+}
+
+func (c *compilerImpl) createGpolEnv(libsctx libs.Context, namespace string, extra ...cel.EnvOption) (*cel.Env, *compiler.VariablesProvider, error) {
 	baseOpts := compiler.EnvOptionsForVersion(
 		gpolCompilerVersion,
 		compiler.VersionedEnvOptions{
@@ -85,11 +110,6 @@ func (c *compilerImpl) createBaseGpolEnv(libsctx libs.Context, namespace string)
 			EnvOptions: []cel.EnvOption{
 				ext.NativeTypes(reflect.TypeFor[libs.Exception](), ext.ParseStructTags(true)),
 				cel.Variable(compiler.ExceptionsKey, types.NewObjectType("libs.Exception")),
-				generator.Lib(
-					generator.Context{ContextInterface: libsctx},
-					namespace,
-					generator.Latest(),
-				),
 				globalcontext.Lib(
 					globalcontext.Context{ContextInterface: compiler.ConfineGlobalContext(libsctx, namespace)},
 					globalcontext.Latest(),
@@ -98,6 +118,7 @@ func (c *compilerImpl) createBaseGpolEnv(libsctx libs.Context, namespace string)
 					resource.Context{ContextInterface: libsctx},
 					namespace,
 					resource.Latest(),
+					false,
 				),
 				image.Lib(
 					image.Latest(),
@@ -105,7 +126,10 @@ func (c *compilerImpl) createBaseGpolEnv(libsctx libs.Context, namespace string)
 				imagedata.Lib(
 					imagedata.Context{ContextInterface: libsctx},
 					imagedata.Latest(),
-					nil,
+					// this policy doesn't have a way to specify registry credentials, only the ivpol does.
+					nil, // global credentials: the context provider fetches and caches with them
+					registryconfig.Global().NameOptions(),
+					registryconfig.Global().Transport(),
 				),
 				hash.Lib(
 					hash.Latest(),
@@ -134,11 +158,12 @@ func (c *compilerImpl) createBaseGpolEnv(libsctx libs.Context, namespace string)
 					transform.Latest(),
 				),
 				gzip.Lib(
-					gzip.Latest(),
+					gzip.Latest(), 0,
 				),
 				http.Lib(
 					http.Context{ContextInterface: libs.NewMockAwareHTTPContext(compiler.NewLazyCELHTTPContext(namespace), libsctx.GetHTTPMocks())},
 					http.Latest(),
+					false,
 				),
 			},
 		},
@@ -146,7 +171,9 @@ func (c *compilerImpl) createBaseGpolEnv(libsctx libs.Context, namespace string)
 	// the custom types have to be registered after the decl options have been registered, because these are what allow
 	// go struct type resolution
 	finalOpts := append(baseOpts, libEnvOpts...)
-	extendedBase, err := cel.NewEnv(finalOpts...)
+	finalOpts = append(finalOpts, extra...)
+	// compiler.NewEnv, not cel.NewEnv: registers CostLib last (see pkg/cel/compiler/env.go).
+	extendedBase, err := compiler.NewEnv(finalOpts...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -155,7 +182,8 @@ func (c *compilerImpl) createBaseGpolEnv(libsctx libs.Context, namespace string)
 
 func (c *compilerImpl) Compile(policy policiesv1beta1.GeneratingPolicyLike, exceptions []*policiesv1beta1.PolicyException) (*Policy, field.ErrorList) {
 	var allErrs field.ErrorList
-	env, variablesProvider, err := c.createBaseGpolEnv(libs.GetLibsCtx(), policy.GetNamespace())
+	libsctx := libs.GetLibsCtx()
+	env, variablesProvider, err := c.createBaseGpolEnv(libsctx, policy.GetNamespace())
 	if err != nil {
 		return nil, append(allErrs, field.InternalError(nil, fmt.Errorf(compileError, err)))
 	}
@@ -165,18 +193,28 @@ func (c *compilerImpl) Compile(policy policiesv1beta1.GeneratingPolicyLike, exce
 	allErrs = append(allErrs, field.InternalError(nil, fmt.Errorf(compileError, "failed to compile policy")))
 
 	spec := policy.GetSpec()
+	// Policy and exception predicates decide applicability only; they must not generate resources.
+	matchEnv := env
+	if len(spec.MatchConditions) != 0 || len(exceptions) != 0 {
+		matchEnv, _, err = c.createGpolEnv(libsctx, policy.GetNamespace())
+		if err != nil {
+			return nil, append(allErrs, field.InternalError(nil, fmt.Errorf(compileError, err)))
+		}
+	}
 
 	matchConditions := make([]cel.Program, 0, len(spec.MatchConditions))
+	var tracedMatchConditions []compiler.TracedProgram
 	{
 		path := path.Child("matchConditions")
-		programs, errs := compiler.CompileMatchConditions(path, env, spec.MatchConditions...)
+		programs, traced, errs := compiler.CompileMatchConditionsWithTrace(path, matchEnv, c.trace, spec.MatchConditions...)
 		if errs != nil {
 			return nil, append(allErrs, errs...)
 		}
 		matchConditions = append(matchConditions, programs...)
+		tracedMatchConditions = traced
 	}
 
-	variables, errs := compiler.CompileVariables(path.Child("variables"), env, variablesProvider, spec.Variables...)
+	variables, tracedVariables, errs := compiler.CompileVariablesWithTrace(path.Child("variables"), env, variablesProvider, c.trace, spec.Variables...)
 	if errs != nil {
 		return nil, append(allErrs, errs...)
 	}
@@ -193,13 +231,13 @@ func (c *compilerImpl) Compile(policy policiesv1beta1.GeneratingPolicyLike, exce
 				if errs != nil {
 					return nil, append(allErrs, errs...)
 				}
-				generations = append(generations, Generation{template: tpl})
+				generations = append(generations, Generation{template: tpl, name: fmt.Sprintf("generate[%d] (template)", i)})
 			case generation.Expression != "":
-				program, errs := compiler.CompileGeneration(entryPath, env, generation)
+				traced, errs := compiler.CompileGenerationWithTrace(entryPath, env, generation, c.trace)
 				if errs != nil {
 					return nil, append(allErrs, errs...)
 				}
-				generations = append(generations, Generation{expression: program})
+				generations = append(generations, Generation{expression: traced.Program, traced: traced.Traced, ast: traced.AST, name: fmt.Sprintf("generate[%d] (expression)", i)})
 			default:
 				return nil, append(allErrs, field.Required(entryPath, "one of expression or template must be set"))
 			}
@@ -212,7 +250,7 @@ func (c *compilerImpl) Compile(policy policiesv1beta1.GeneratingPolicyLike, exce
 	// exceptions' match conditions
 	compiledExceptions := make([]compiler.Exception, 0, len(exceptions))
 	for _, polex := range exceptions {
-		polexMatchConditions, errs := compiler.CompileMatchConditions(field.NewPath("spec").Child("matchConditions"), env, polex.Spec.MatchConditions...)
+		polexMatchConditions, errs := compiler.CompileMatchConditions(field.NewPath("spec").Child("matchConditions"), matchEnv, polex.Spec.MatchConditions...)
 		if errs != nil {
 			return nil, append(allErrs, errs...)
 		}
@@ -229,5 +267,9 @@ func (c *compilerImpl) Compile(policy policiesv1beta1.GeneratingPolicyLike, exce
 		auditAnnotations: auditAnnotations,
 		exceptions:       compiledExceptions,
 		matchConstraints: policy.GetSpec().MatchConstraints,
+
+		trace:                 c.trace,
+		tracedMatchConditions: tracedMatchConditions,
+		tracedVariables:       tracedVariables,
 	}, nil
 }

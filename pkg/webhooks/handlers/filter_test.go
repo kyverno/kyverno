@@ -31,13 +31,19 @@ func (m *mockConfiguration) GetWebhookLabels() map[string]string      { return n
 func (m *mockConfiguration) GetMatchConditions() []admissionregistrationv1.MatchCondition {
 	return nil
 }
-func (m *mockConfiguration) Load(*corev1.ConfigMap) {}
-func (m *mockConfiguration) OnChanged(func())       {}
+func (m *mockConfiguration) Load(*corev1.ConfigMap)              {}
+func (m *mockConfiguration) OnChanged(func())                    {}
+func (m *mockConfiguration) GetEnableUpdateRequestCleanup() bool { return false }
+func (m *mockConfiguration) GetUpdateRequestCleanupTTL() string  { return "" }
 func (m *mockConfiguration) GetUpdateRequestThreshold() int64 {
 	return 0
 }
 func (m *mockConfiguration) GetMaxContextSize() int64 {
 	return config.DefaultMaxContextSize
+}
+
+func (m *mockConfiguration) IsGenerateLabelTrustedUsername(string) bool {
+	return false
 }
 
 func (m *mockConfiguration) IsExcluded(username string, groups []string, roles []string, clusterroles []string) bool {

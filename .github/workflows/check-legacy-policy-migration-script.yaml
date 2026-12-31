@@ -1,0 +1,42 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+
+name: Legacy policy migration script tests
+
+permissions: {}
+
+on:
+  pull_request:
+    branches:
+      - main
+      - release-*
+    paths:
+      - scripts/verify-legacy-policy-migration.sh
+      - scripts/test-verify-legacy-policy-migration.py
+      - .github/workflows/check-legacy-policy-migration-script.yaml
+  push:
+    branches:
+      - main
+      - release-*
+    paths:
+      - scripts/verify-legacy-policy-migration.sh
+      - scripts/test-verify-legacy-policy-migration.py
+      - .github/workflows/check-legacy-policy-migration-script.yaml
+
+concurrency:
+  group: ${{ github.workflow_ref }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: Legacy policy migration script tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run tests
+        run: python3 scripts/test-verify-legacy-policy-migration.py

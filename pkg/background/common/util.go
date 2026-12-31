@@ -3,11 +3,10 @@ package common
 import (
 	"context"
 
-	kyvernov1 "github.com/kyverno/kyverno/api/kyverno/v1"
+	"github.com/kyverno/kyverno/api/kyverno"
 	kyvernov2 "github.com/kyverno/kyverno/api/kyverno/v2"
 	"github.com/kyverno/kyverno/pkg/client/clientset/versioned"
 	kyvernov2listers "github.com/kyverno/kyverno/pkg/client/listers/kyverno/v2"
-	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/kyverno/kyverno/pkg/config"
 	"github.com/kyverno/kyverno/pkg/logging"
 	errors "github.com/pkg/errors"
@@ -15,11 +14,18 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
-func UpdateStatus(ctx context.Context, client versioned.Interface, urLister kyvernov2listers.UpdateRequestNamespaceLister, name string, state kyvernov2.UpdateRequestState, message string, genResources []kyvernov1.ResourceSpec) (*kyvernov2.UpdateRequest, error) {
+const DefaultURRetryLimit = 3
+
+func UpdateStatus(ctx context.Context, client versioned.Interface, urLister kyvernov2listers.UpdateRequestNamespaceLister, name string, state kyvernov2.UpdateRequestState, message string, genResources []kyverno.ResourceSpec) (*kyvernov2.UpdateRequest, error) {
+	_, ur, err := UpdateStatusWithRetryLimit(ctx, client, urLister, name, state, message, genResources, DefaultURRetryLimit)
+	return ur, err
+}
+
+func UpdateStatusWithRetryLimit(ctx context.Context, client versioned.Interface, urLister kyvernov2listers.UpdateRequestNamespaceLister, name string, state kyvernov2.UpdateRequestState, message string, genResources []kyverno.ResourceSpec, retryLimit int) (bool, *kyvernov2.UpdateRequest, error) {
 	var latest *kyvernov2.UpdateRequest
 	ur, err := client.KyvernoV2().UpdateRequests(config.KyvernoNamespace()).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
-		return ur, errors.Wrapf(err, "failed to fetch update request")
+		return false, ur, errors.Wrapf(err, "failed to fetch update request")
 	}
 	latest = ur.DeepCopy()
 	latest.Status.State = state
@@ -29,28 +35,26 @@ func UpdateStatus(ctx context.Context, client versioned.Interface, urLister kyve
 	}
 
 	if state == kyvernov2.Failed {
-		if latest, err = retryOrDeleteOnFailure(ctx, client, latest, 3); err != nil {
-			return nil, err
+		var deleted bool
+		latest, deleted, err = retryOrDeleteOnFailure(ctx, client, latest, retryLimit)
+		if err != nil {
+			return false, nil, err
+		}
+		if deleted {
+			return true, latest, nil
 		}
 	}
 	new, err := client.KyvernoV2().UpdateRequests(config.KyvernoNamespace()).UpdateStatus(ctx, latest, metav1.UpdateOptions{})
 	if err != nil {
-		return ur, errors.Wrapf(err, "failed to update ur status to %s", string(state))
+		return false, ur, errors.Wrapf(err, "failed to update ur status to %s", string(state))
 	}
 
 	logging.V(3).Info("updated update request status", "name", name, "status", string(state), "state", new.Status.State)
-	return ur, nil
+	return false, ur, nil
 }
 
-func PolicyKey(namespace, name string) string {
-	if namespace != "" {
-		return namespace + "/" + name
-	}
-	return name
-}
-
-func ResourceSpecFromUnstructured(obj unstructured.Unstructured) kyvernov1.ResourceSpec {
-	return kyvernov1.ResourceSpec{
+func ResourceSpecFromUnstructured(obj unstructured.Unstructured) kyverno.ResourceSpec {
+	return kyverno.ResourceSpec{
 		APIVersion: obj.GetAPIVersion(),
 		Kind:       obj.GetKind(),
 		Namespace:  obj.GetNamespace(),
@@ -59,20 +63,15 @@ func ResourceSpecFromUnstructured(obj unstructured.Unstructured) kyvernov1.Resou
 	}
 }
 
-func retryOrDeleteOnFailure(ctx context.Context, kyvernoClient versioned.Interface, ur *kyvernov2.UpdateRequest, limit int) (latest *kyvernov2.UpdateRequest, err error) {
+func retryOrDeleteOnFailure(ctx context.Context, kyvernoClient versioned.Interface, ur *kyvernov2.UpdateRequest, limit int) (latest *kyvernov2.UpdateRequest, deleted bool, err error) {
 	if ur.Status.RetryCount > limit {
 		err = kyvernoClient.KyvernoV2().UpdateRequests(config.KyvernoNamespace()).Delete(ctx, ur.GetName(), metav1.DeleteOptions{})
 		if err != nil {
-			return nil, errors.Wrapf(err, "exceeds retry limit, failed to delete the UR: %s, retry: %v, resourceVersion: %s", ur.Name, ur.Status.RetryCount, ur.GetResourceVersion())
+			return nil, false, errors.Wrapf(err, "exceeds retry limit, failed to delete the UR: %s, retry: %v, resourceVersion: %s", ur.Name, ur.Status.RetryCount, ur.GetResourceVersion())
 		}
-	} else {
-		ur.Status.RetryCount++
+		return ur, true, nil
 	}
+	ur.Status.RetryCount++
 
-	return ur, nil
-}
-
-func FindDownstream(ctx context.Context, client dclient.Interface, apiVersion, kind string, labels map[string]string) (*unstructured.UnstructuredList, error) {
-	selector := &metav1.LabelSelector{MatchLabels: labels}
-	return client.ListResource(ctx, apiVersion, kind, "", selector)
+	return ur, false, nil
 }

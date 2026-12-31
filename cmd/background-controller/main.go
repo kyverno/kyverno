@@ -27,9 +27,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	"github.com/kyverno/kyverno/pkg/config"
 	globalcontextcontroller "github.com/kyverno/kyverno/pkg/controllers/globalcontext"
-	policymetricscontroller "github.com/kyverno/kyverno/pkg/controllers/metrics/policy"
 	updaterequestmetricscontroller "github.com/kyverno/kyverno/pkg/controllers/metrics/updaterequest"
-	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	"github.com/kyverno/kyverno/pkg/engine/apicall"
 	"github.com/kyverno/kyverno/pkg/engine/jmespath"
 	"github.com/kyverno/kyverno/pkg/event"
@@ -58,7 +56,6 @@ func sanityChecks(apiserverClient apiserver.Interface) error {
 }
 
 func createrLeaderControllers(
-	eng engineapi.Engine,
 	genWorkers int,
 	kubeInformer kubeinformers.SharedInformerFactory,
 	kyvernoInformer kyvernoinformer.SharedInformerFactory,
@@ -81,21 +78,15 @@ func createrLeaderControllers(
 	policyCtrl, err := policy.NewPolicyController(
 		kyvernoClient,
 		dynamicClient,
-		eng,
-		kyvernoInformer.Kyverno().V1().ClusterPolicies(),
-		kyvernoInformer.Kyverno().V1().Policies(),
 		kyvernoInformer.Policies().V1beta1().GeneratingPolicies(),
 		kyvernoInformer.Policies().V1beta1().NamespacedGeneratingPolicies(),
 		kyvernoInformer.Policies().V1beta1().MutatingPolicies(),
 		kyvernoInformer.Policies().V1beta1().NamespacedMutatingPolicies(),
 		kyvernoInformer.Kyverno().V2().UpdateRequests(),
-		configuration,
 		eventGenerator,
-		kubeInformer.Core().V1().Namespaces(),
 		logging.WithName("PolicyController"),
 		backgroundScanInterval,
 		metricsConfig,
-		jp,
 		urGenerator,
 		watchManager,
 		gpolEngine,
@@ -107,11 +98,7 @@ func createrLeaderControllers(
 	backgroundController := background.NewController(
 		kyvernoClient,
 		dynamicClient,
-		eng,
-		kyvernoInformer.Kyverno().V1().ClusterPolicies(),
-		kyvernoInformer.Kyverno().V1().Policies(),
 		kyvernoInformer.Kyverno().V2().UpdateRequests(),
-		kubeInformer.Core().V1().Namespaces(),
 		context,
 		gpolEngine,
 		gpolProvider,
@@ -120,7 +107,6 @@ func createrLeaderControllers(
 		mapper,
 		eventGenerator,
 		configuration,
-		jp,
 		reportsConfig,
 	)
 	return []internal.Controller{
@@ -150,6 +136,7 @@ func main() {
 	flagset.IntVar(&maxGlobalContextEntries, "maxGlobalContextEntries", 0, "Maximum number of entries in the global context store. When the limit is reached, new entries are rejected and retried. A value of 0 means unbounded.")
 	flagset.StringVar(&controllerRuntimeMetricsAddress, "controllerRuntimeMetricsAddress", "", `Bind address for controller-runtime metrics server. It will be defaulted to ":8080" if unspecified. Set this to "0" to disable the metrics server.`)
 	flagset.Func(toggle.AllowHTTPInNamespacedPoliciesFlagName, toggle.AllowHTTPInNamespacedPoliciesDescription, toggle.AllowHTTPInNamespacedPolicies.Parse)
+	flagset.Func(toggle.EnableNamespacedPoliciesFlagName, toggle.EnableNamespacedPoliciesDescription, toggle.EnableNamespacedPolicies.Parse)
 	flagset.Func(toggle.HTTPBlocklistFlagName, toggle.HTTPBlocklistDescription, toggle.HTTPBlocklist.Parse)
 	flagset.Func(toggle.HTTPAllowlistFlagName, toggle.HTTPAllowlistDescription, toggle.HTTPAllowlist.Parse)
 
@@ -163,6 +150,7 @@ func main() {
 		internal.WithConfigMapCaching(),
 		internal.WithDeferredLoading(),
 		internal.WithRegistryClient(),
+		internal.WithImageDataCache(),
 		internal.WithLeaderElection(),
 		internal.WithKyvernoClient(),
 		internal.WithDynamicClient(),
@@ -205,8 +193,7 @@ func main() {
 			os.Exit(1)
 		}
 		// informer factories
-		kyvernoInformer := kyvernoinformer.NewSharedInformerFactory(setup.KyvernoClient, setup.ResyncPeriod)
-		polexCache, polexController := internal.NewExceptionSelector(setup.Logger, kyvernoInformer)
+		kyvernoInformer := internal.NewKyvernoInformerFactory(setup.KyvernoClient, setup.ResyncPeriod)
 		eventGenerator := event.NewEventGenerator(
 			setup.EventsClient,
 			logging.WithName("EventGenerator"),
@@ -219,7 +206,7 @@ func main() {
 			eventGenerator,
 			event.Workers,
 		)
-		urGenerator := generator.NewUpdateRequestGenerator(setup.Configuration, setup.MetadataClient)
+		urGenerator := generator.NewUpdateRequestGenerator(setup.Configuration, kyvernoInformer.Kyverno().V2().UpdateRequests().Lister())
 		gcstore := store.New(maxGlobalContextEntries)
 		gceController := internal.NewController(
 			globalcontextcontroller.ControllerName,
@@ -236,28 +223,9 @@ func main() {
 				setup.Jp,
 			),
 			globalcontextcontroller.Workers,
-		) // this controller only subscribe to events, nothing is returned...
-		policymetricscontroller.NewController(
-			kyvernoInformer.Kyverno().V1().ClusterPolicies(),
-			kyvernoInformer.Kyverno().V1().Policies(),
-			&wg,
 		)
 		updaterequestmetricscontroller.NewController(
 			kyvernoInformer.Kyverno().V2().UpdateRequests(),
-		)
-		engine := internal.NewEngine(
-			signalCtx,
-			setup.Logger,
-			setup.Configuration,
-			setup.Jp,
-			setup.KyvernoDynamicClient,
-			setup.ImageVerifyCacheClient,
-			setup.KubeClient,
-			setup.KyvernoClient,
-			setup.RegistrySecretLister,
-			apicall.NewAPICallConfiguration(maxAPICallResponseLength, apiCallTimeout),
-			polexCache,
-			gcstore,
 		)
 		ephrCounterFunc := func(c breaker.Counter) func(context.Context) bool {
 			return func(context.Context) bool {
@@ -307,7 +275,7 @@ func main() {
 				logger := setup.Logger.WithName("leader")
 				// create leader factories
 				kubeInformer := kubeinformers.NewSharedInformerFactory(setup.KubeClient, setup.ResyncPeriod)
-				kyvernoInformer := kyvernoinformer.NewSharedInformerFactory(setup.KyvernoClient, setup.ResyncPeriod)
+				kyvernoInformer := internal.NewKyvernoInformerFactory(setup.KyvernoClient, setup.ResyncPeriod)
 				nsLister := kubeInformer.Core().V1().Namespaces().Lister()
 
 				restMapper, err := restmapper.GetRESTMapper(setup.KyvernoDynamicClient)
@@ -362,18 +330,6 @@ func main() {
 				mgrCtx, mgrCancel := context.WithCancel(signalCtx)
 				defer mgrCancel()
 
-				wg.StartWithContext(mgrCtx, func(ctx context.Context) {
-					if err := mgr.Start(ctx); err != nil {
-						setup.Logger.Error(err, "failed to start manager")
-						os.Exit(1)
-					}
-				})
-
-				if !mgr.GetCache().WaitForCacheSync(mgrCtx) {
-					setup.Logger.Error(nil, "failed to sync cache for manager")
-					os.Exit(1)
-				}
-
 				c := mpolcompiler.NewCompiler()
 				// The mpol reconciler registers its PolicyException watch on this manager's
 				// cache and caches compiled results between triggering events. Reading
@@ -387,6 +343,20 @@ func main() {
 					os.Exit(1)
 				}
 
+				// Register all policy watches and cache indexes before starting the manager.
+				// Registering an index after its informer has started fails in client-go.
+				wg.StartWithContext(mgrCtx, func(ctx context.Context) {
+					if err := mgr.Start(ctx); err != nil {
+						setup.Logger.Error(err, "failed to start manager")
+						os.Exit(1)
+					}
+				})
+
+				if !mgr.GetCache().WaitForCacheSync(mgrCtx) {
+					setup.Logger.Error(nil, "failed to sync cache for manager")
+					os.Exit(1)
+				}
+
 				mpolEngine := mpolengine.NewMetricWrapper(mpolengine.NewEngine(
 					mpolProvider,
 					namespaceGetter,
@@ -397,7 +367,6 @@ func main() {
 
 				// create leader controllers
 				leaderControllers, err := createrLeaderControllers(
-					engine,
 					genWorkers,
 					kubeInformer,
 					kyvernoInformer,
@@ -443,9 +412,6 @@ func main() {
 		// start non leader controllers
 		eventController.Run(signalCtx, setup.Logger, &wg)
 		gceController.Run(signalCtx, setup.Logger, &wg)
-		if polexController != nil {
-			polexController.Run(signalCtx, setup.Logger, &wg)
-		}
 		// start leader election
 		le.Run(signalCtx)
 	}()

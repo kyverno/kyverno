@@ -10,13 +10,15 @@ func parse(vars ...string) map[string]string {
 	result := map[string]string{}
 	for _, variable := range vars {
 		variable = strings.TrimSpace(variable)
-		kvs := strings.Split(variable, "=")
-		if len(kvs) != 2 {
+		// split on the first `=` only, the value itself may contain `=`
+		// (URLs with query parameters, base64 padding, expressions, ...)
+		key, value, ok := strings.Cut(variable, "=")
+		if !ok {
 			log.Log.V(3).Info("ignored variable", "variable", variable)
 			continue
 		}
-		key := strings.TrimSpace(kvs[0])
-		value := strings.TrimSpace(kvs[1])
+		key = strings.TrimSpace(key)
+		value = strings.TrimSpace(value)
 		if len(value) == 0 || len(key) == 0 {
 			log.Log.V(3).Info("ignored variable", "variable", variable)
 			continue

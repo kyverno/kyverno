@@ -16,4 +16,7 @@ type Policy struct {
 	// workload CRDs like JobSet) rather than by matching the literal
 	// admitted object directly against CompiledPolicy.
 	ExtractionMode bool
+	// Aliased is true for an ExtractionMode target of a policy that is only there because it
+	// reads object through an alias, see autogen.Aliased.
+	Aliased bool
 }
