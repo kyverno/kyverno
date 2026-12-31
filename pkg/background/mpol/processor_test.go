@@ -3601,9 +3601,9 @@ func TestProcess_ExcludeResourceRules(t *testing.T) {
 		match: admissionregistrationv1.MatchResources{ResourceRules: all, ExcludeResourceRules: excludeOnUpdate},
 		want:  controlOnly,
 	}, {
-		name:  "CREATE-only exclusion does not apply to an update",
+		name:  "CREATE-only exclusion still protects the target",
 		match: admissionregistrationv1.MatchResources{ResourceRules: all, ExcludeResourceRules: configMaps(admissionregistrationv1.Create, "protected")},
-		want:  both,
+		want:  controlOnly,
 	}, {
 		name:  "targetMatchConstraints exclusion applies",
 		match: admissionregistrationv1.MatchResources{ResourceRules: all},
