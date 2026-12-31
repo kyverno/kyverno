@@ -116,7 +116,7 @@ func (rf *ResourceFetcher) getFromCluster() ([]*unstructured.Unstructured, error
 			return nil, err
 		}
 		for _, resource := range resourceList {
-			key := fmt.Sprintf("%s::%s::%s", resource.GroupVersionKind(), resource.GetNamespace(), resource.GetName())
+			key := resourceKey(resource.GroupVersionKind(), resource.GetNamespace(), resource.GetName())
 			resourceMap[key] = resource.DeepCopy()
 		}
 
@@ -132,7 +132,7 @@ func (rf *ResourceFetcher) getFromCluster() ([]*unstructured.Unstructured, error
 				return nil, err
 			}
 			for _, resource := range subResourceList {
-				key := fmt.Sprintf("%s::%s::%s", resource.GroupVersionKind(), resource.GetNamespace(), resource.GetName())
+				key := resourceKey(resource.GroupVersionKind(), resource.GetNamespace(), resource.GetName())
 				resourceMap[key] = resource.DeepCopy()
 			}
 		}
@@ -280,8 +280,8 @@ func (rf *ResourceFetcher) listResources(
 			continue
 		}
 		for _, resource := range resourceList.Items {
-			key := fmt.Sprintf("%s::%s::%s", gvk.Kind, resource.GetNamespace(), resource.GetName())
 			resource.SetGroupVersionKind(gvk)
+			key := resourceKey(gvk, resource.GetNamespace(), resource.GetName())
 			result[key] = resource.DeepCopy()
 		}
 	}
@@ -319,12 +319,16 @@ func (rf *ResourceFetcher) listResources(
 				continue
 			}
 
-			key := fmt.Sprintf("%s::%s::%s", subGVK.Kind, resource.GetNamespace(), resource.GetName())
 			resource.SetGroupVersionKind(subGVK)
+			key := resourceKey(subGVK, resource.GetNamespace(), resource.GetName())
 			result[key] = resource.DeepCopy()
 		}
 	}
 	return result, nil
+}
+
+func resourceKey(gvk schema.GroupVersionKind, namespace, name string) string {
+	return fmt.Sprintf("%s::%s::%s", gvk, namespace, name)
 }
 
 // GetResourcesWithTest with gets matched resources by the given policies
