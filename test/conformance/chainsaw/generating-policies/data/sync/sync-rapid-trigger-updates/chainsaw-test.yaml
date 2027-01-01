@@ -1,0 +1,91 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: data-sync-rapid-trigger-updates
+spec:
+  # Regression test for https://github.com/kyverno/kyverno/issues/10788:
+  # rapid concurrent updates to a trigger resource must converge the synchronized
+  # downstream resource to the latest live trigger state without stale UpdateRequest
+  # payloads or concurrent workers permanently leaving outdated data behind.
+  concurrent: false
+  steps:
+  - name: create permissions and namespace
+    try:
+    - apply:
+        file: permissions.yaml
+    - apply:
+        file: namespace.yaml
+  - name: create policy
+    use:
+      template: ../../../../_step-templates/create-policy.yaml
+      with:
+        bindings:
+        - name: file
+          value: policy.yaml
+  - name: wait-generating-policy-ready
+    use:
+      template: ../../../../_step-templates/generating-policy-ready.yaml
+      with:
+        bindings:
+        - name: name
+          value: sync-rapid-trigger-updates
+  - name: sleep
+    try:
+    - sleep:
+        duration: 5s
+  - name: create and rapidly update the source secret
+    try:
+    - script:
+        timeout: 2m
+        content: |
+          set -e
+          ns="sync-rapid-trigger-updates"
+          kubectl create secret generic source -n "$ns" --from-literal=value=0
+          initial=$(kubectl get secret source -n "$ns" -o jsonpath='{.data.value}')
+
+          pids=""
+          for i in $(seq 1 30); do
+            kubectl patch secret source -n "$ns" --type=merge -p "{\"stringData\":{\"value\":\"$i\"}}" >/dev/null &
+            pids="$pids $!"
+          done
+          for pid in $pids; do
+            wait "$pid"
+          done
+
+          expected=$(kubectl get secret source -n "$ns" -o jsonpath='{.data.value}')
+          if [ -z "$expected" ] || [ "$expected" = "$initial" ]; then
+            echo "source secret did not advance past initial value ($initial)"
+            exit 1
+          fi
+
+          matched=false
+          for _ in $(seq 1 30); do
+            other=$(kubectl get secret output -n "$ns" -o jsonpath='{.data.other}' 2>/dev/null || true)
+            mirror=$(kubectl get secret output -n "$ns" -o jsonpath='{.data.mirror}' 2>/dev/null || true)
+            pending=$(kubectl get updaterequests -n kyverno -o jsonpath='{.items[?(@.spec.policy=="sync-rapid-trigger-updates")].metadata.name}')
+            if [ "$other" = "$expected" ] && [ "$mirror" = "$expected" ] && [ -z "$pending" ]; then
+              matched=true
+              break
+            fi
+            sleep 2
+          done
+          if [ "$matched" != "true" ]; then
+            echo "downstream secret did not converge to source value=$expected (got other=$other mirror=$mirror pending=$pending)"
+            exit 1
+          fi
+
+          # Wait past the UpdateRequest retry backoff window and re-verify no stale UR overwrote output.
+          sleep 5
+          other=$(kubectl get secret output -n "$ns" -o jsonpath='{.data.other}')
+          mirror=$(kubectl get secret output -n "$ns" -o jsonpath='{.data.mirror}')
+          pending=$(kubectl get updaterequests -n kyverno -o jsonpath='{.items[?(@.spec.policy=="sync-rapid-trigger-updates")].metadata.name}')
+          trigger_name=$(kubectl get secret output -n "$ns" -o jsonpath='{.metadata.labels.generate\.kyverno\.io/trigger-name}')
+          if [ "$other" != "$expected" ] || [ "$mirror" != "$expected" ] || [ -n "$pending" ]; then
+            echo "downstream regressed after settle window: expected=$expected got other=$other mirror=$mirror pending=$pending"
+            exit 1
+          fi
+          if [ "$trigger_name" != "source" ]; then
+            echo "expected trigger-name label 'source', got '$trigger_name'"
+            exit 1
+          fi

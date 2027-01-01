@@ -1,0 +1,39 @@
+apiVersion: policies.kyverno.io/v1beta1
+kind: GeneratingPolicy
+metadata:
+  name: sync-rapid-trigger-updates
+spec:
+  evaluation:
+    synchronize:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+    - apiGroups:     [""]
+      apiVersions:   ["v1"]
+      operations:    ["CREATE", "UPDATE"]
+      resources:     ["secrets"]
+      resourceNames: ["source"]
+  matchConditions:
+    - name: target-namespace
+      expression: object.metadata.namespace == "sync-rapid-trigger-updates"
+  variables:
+    - name: nsName
+      expression: "object.metadata.namespace"
+    - name: secret
+      expression: >-
+        [
+          {
+            "kind": dyn("Secret"),
+            "apiVersion": dyn("v1"),
+            "metadata": dyn({
+              "name": "output",
+              "namespace": string(variables.nsName),
+            }),
+            "data": dyn({
+              "other": string(request.object.data.value),
+              "mirror": string(object.data.value)
+            })
+          }
+        ]
+  generate:
+    - expression: generator.apply(variables.nsName, variables.secret)
