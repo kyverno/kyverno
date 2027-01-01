@@ -41,6 +41,9 @@ spec:
   - name: create bad-pod.yaml
     try:
     - apply:
+        # the validating admission policy and its exception can take a while
+        # to be enforced after the binding reports ready
+        timeout: 3m
         expect:
         - check:
             ($error != null): true

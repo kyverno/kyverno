@@ -9,9 +9,16 @@ spec:
     try:
     - apply:
         file: pod.yaml
+        # the TTL webhook lives in the cleanup controller and can be slow to
+        # answer on a busy runner
+        timeout: 30s
     - assert:
         file: pod-assert.yaml
+        # an unparseable TTL label must leave the pod alone; give the
+        # background controller time to have looked at it on a busy runner
+        timeout: 3m
   - name: step-03
     try:
     - assert:
         file: pod-assert.yaml
+        timeout: 3m

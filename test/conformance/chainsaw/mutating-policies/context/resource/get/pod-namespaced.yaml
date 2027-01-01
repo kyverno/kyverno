@@ -4,7 +4,7 @@ metadata:
   labels:
     env: prod
   name: policy-pod
-  namespace: test-context-get
+  namespace: test-context-get-pod
 spec:
   containers:
   - image: mirror.gcr.io/library/nginx
