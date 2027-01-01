@@ -3,10 +3,10 @@ package gpol
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/kyverno/kyverno/api/kyverno"
@@ -18,11 +18,15 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/tools/pager"
 	watchTools "k8s.io/client-go/tools/watch"
+	"k8s.io/utils/clock"
 )
 
 type Resource struct {
@@ -63,7 +67,7 @@ type WatchManager struct {
 }
 
 type watcher struct {
-	watcher       watch.Interface
+	watcher       interface{ Stop() }
 	metadataCache map[types.UID]Resource
 }
 
@@ -248,11 +252,7 @@ func (wm *WatchManager) registerWatchers(policyName string, trigger *kyverno.Res
 				continue
 			}
 			logger.V(2).Info("restarting watcher for GVR", "gvr", gvr)
-			w, err := wm.startWatcherWithCache(resource, gvr, existing.metadataCache)
-			if err != nil {
-				return err
-			}
-			wm.dynamicWatchers[gvr] = w
+			wm.dynamicWatchers[gvr] = wm.startWatcherWithCache(resource, gvr, existing.metadataCache)
 			continue
 		}
 
@@ -272,11 +272,7 @@ func (wm *WatchManager) registerWatchers(policyName string, trigger *kyverno.Res
 		wm.dynamicWatchers[gvr] = &watcher{metadataCache: metadataCache}
 		rememberGVR(gvr)
 		delete(wm.unmappedAcknowledged[policyName], resource.GetUID())
-		w, err := wm.startWatcherWithCache(resource, gvr, metadataCache)
-		if err != nil {
-			return err
-		}
-		wm.dynamicWatchers[gvr] = w
+		wm.dynamicWatchers[gvr] = wm.startWatcherWithCache(resource, gvr, metadataCache)
 	}
 
 	// New GVRs were already counted when their cache entries were registered.
@@ -748,7 +744,12 @@ func (wm *WatchManager) StopWatchers() {
 	wm.unmappedAcknowledged = map[string]map[types.UID]Resource{}
 }
 
-func (wm *WatchManager) startWatcherWithCache(resource *unstructured.Unstructured, gvr schema.GroupVersionResource, metadataCache map[types.UID]Resource) (*watcher, error) {
+// stopFunc ends a watcher's list and watch loop.
+type stopFunc context.CancelFunc
+
+func (f stopFunc) Stop() { f() }
+
+func (wm *WatchManager) startWatcherWithCache(resource *unstructured.Unstructured, gvr schema.GroupVersionResource, metadataCache map[types.UID]Resource) *watcher {
 	if metadataCache == nil {
 		metadataCache = map[types.UID]Resource{}
 	}
@@ -762,50 +763,144 @@ func (wm *WatchManager) startWatcherWithCache(resource *unstructured.Unstructure
 		ServerSideApply: metadataCache[resource.GetUID()].ServerSideApply,
 		PolicyKey:       metadataCache[resource.GetUID()].PolicyKey,
 	}
-	resourceVersion := resource.GetResourceVersion()
-	logger := wm.log.WithValues("resourceVersion", resourceVersion)
+	logger := wm.log.WithValues("gvr", gvr)
 	logger.V(2).Info("start watcher ...")
-	watchFunc := func(options metav1.ListOptions) (watch.Interface, error) {
-		logger.V(3).Info("creating watcher...")
-		watch, err := wm.client.GetDynamicInterface().Resource(gvr).Watch(context.Background(), options)
-		if err != nil {
-			logger.Error(err, "failed to watch")
-		}
-		return watch, err
+	ctx, cancel := context.WithCancel(context.Background())
+	w := &watcher{
+		watcher:       stopFunc(cancel),
+		metadataCache: metadataCache,
 	}
-	watchInterface, err := watchTools.NewRetryWatcherWithContext(context.TODO(), resourceVersion, &cache.ListWatch{WatchFunc: watchFunc})
+	go func() {
+		defer func() {
+			logger.V(2).Info("watcher stopped")
+			wm.lock.Lock()
+			defer wm.lock.Unlock()
+			if wm.dynamicWatchers[gvr] == w {
+				w.watcher = nil
+			}
+		}()
+		// client-go's reflector waits this way between two lists
+		backoff := wait.Backoff{Duration: 800 * time.Millisecond, Cap: 30 * time.Second, Steps: 38, Factor: 2.0, Jitter: 1.0}
+		_ = backoff.DelayWithReset(clock.RealClock{}, 2*time.Minute).Until(ctx, true, true, func(ctx context.Context) (bool, error) {
+			wm.listAndWatch(ctx, gvr, w, logger)
+			return false, nil
+		})
+	}()
+	return w
+}
+
+// listAndWatch lists gvr, repairs each tracked downstream the list shows changed
+// or gone, and then watches from the list's resourceVersion until the watch ends.
+func (wm *WatchManager) listAndWatch(ctx context.Context, gvr schema.GroupVersionResource, w *watcher, logger logr.Logger) {
+	// Take the tracked downstreams before listing, so the list is at least as new as each of them.
+	wm.lock.Lock()
+	tracked := make(map[types.UID]*unstructured.Unstructured, len(w.metadataCache))
+	for uid, res := range w.metadataCache {
+		tracked[uid] = res.Data
+	}
+	wm.lock.Unlock()
+
+	list, _, err := pager.New(func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
+		return wm.client.GetDynamicInterface().Resource(gvr).List(ctx, options)
+	}).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		logger.Error(err, "failed to list")
+		return
+	}
+	listMeta, err := meta.ListAccessor(list)
+	if err != nil {
+		logger.Error(err, "failed to read the list")
+		return
+	}
+	resourceVersion := listMeta.GetResourceVersion()
+	live := make(map[types.UID]*unstructured.Unstructured, len(tracked))
+	if err := meta.EachListItem(list, func(item runtime.Object) error {
+		if obj, ok := item.(*unstructured.Unstructured); ok {
+			if _, ok := tracked[obj.GetUID()]; ok {
+				live[obj.GetUID()] = obj
+			}
+		}
+		return nil
+	}); err != nil {
+		logger.Error(err, "failed to read the list")
+		return
+	}
+	logger = logger.WithValues("listResourceVersion", resourceVersion)
+	logger.V(2).Info("listed, repairing what changed since the last watch", "tracked", len(tracked))
+	for uid, data := range tracked {
+		if ctx.Err() != nil {
+			return
+		}
+		if obj, ok := live[uid]; ok {
+			wm.repairDownstream(gvr, w, obj)
+			continue
+		}
+		if data == nil {
+			continue
+		}
+		tombstone := data.DeepCopy()
+		tombstone.SetUID(uid)
+		// every tracked object is a downstream, which handleDelete recognises by this label
+		labels := tombstone.GetLabels()
+		if labels == nil {
+			labels = map[string]string{}
+		}
+		labels[kyverno.LabelAppManagedBy] = kyverno.ValueKyvernoApp
+		tombstone.SetLabels(labels)
+		wm.handleDelete(tombstone, gvr)
+	}
+
+	watchCtx, stopWatch := context.WithCancel(ctx)
+	defer stopWatch()
+	watchInterface, err := watchTools.NewRetryWatcherWithContext(watchCtx, resourceVersion, &cache.ListWatch{
+		WatchFuncWithContext: func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
+			watchInterface, err := wm.client.GetDynamicInterface().Resource(gvr).Watch(ctx, options)
+			if isExpired(err) {
+				// the retry watcher would retry this resourceVersion for ever
+				stopWatch()
+			}
+			return watchInterface, err
+		},
+	})
 	if err != nil {
 		logger.Error(err, "failed to create watcher")
-		return nil, err
-	} else {
-		w := &watcher{
-			watcher:       watchInterface,
-			metadataCache: metadataCache,
-		}
-		go func(gvr schema.GroupVersionResource, thisWatcher *watcher) {
-			defer func() {
-				logger.V(2).Info("watcher stopped")
-				wm.lock.Lock()
-				defer wm.lock.Unlock()
-				if wm.dynamicWatchers[gvr] == thisWatcher {
-					thisWatcher.watcher = nil
-				}
-			}()
-			for event := range watchInterface.ResultChan() {
-				switch event.Type {
-				case watch.Added:
-					wm.handleAdd(event.Object.(*unstructured.Unstructured), gvr)
-				case watch.Modified:
-					wm.handleUpdate(event.Object.(*unstructured.Unstructured), gvr)
-				case watch.Deleted:
-					wm.handleDelete(event.Object.(*unstructured.Unstructured), gvr)
-				case watch.Error:
-					logger.Error(errors.New("watch error event received"), "watch error event received", "event", event.Object)
-				}
-			}
-		}(gvr, w)
-		return w, nil
+		return
 	}
+	defer watchInterface.Stop()
+	for event := range watchInterface.ResultChan() {
+		switch event.Type {
+		case watch.Added:
+			wm.handleAdd(event.Object.(*unstructured.Unstructured), gvr)
+		case watch.Modified:
+			wm.handleUpdate(event.Object.(*unstructured.Unstructured), gvr)
+		case watch.Deleted:
+			wm.handleDelete(event.Object.(*unstructured.Unstructured), gvr)
+		case watch.Error:
+			if err := apierrors.FromObject(event.Object); isExpired(err) {
+				logger.V(2).Info("watch history expired, listing again", "reason", err.Error())
+			} else {
+				logger.Error(err, "watch error event received")
+			}
+		}
+	}
+}
+
+// repairDownstream reverts a listed downstream that is still tracked by this watcher.
+func (wm *WatchManager) repairDownstream(gvr schema.GroupVersionResource, w *watcher, obj *unstructured.Unstructured) {
+	wm.lock.Lock()
+	defer wm.lock.Unlock()
+	if wm.dynamicWatchers[gvr] != w {
+		return
+	}
+	if _, ok := w.metadataCache[obj.GetUID()]; !ok {
+		return
+	}
+	wm.checkDownstreamDrift(gvr, w, obj)
+}
+
+// isExpired matches the errors on which client-go's reflector re-lists.
+func isExpired(err error) bool {
+	return apierrors.IsResourceExpired(err) || apierrors.IsGone(err)
 }
 
 func (wm *WatchManager) handleAdd(obj *unstructured.Unstructured, gvr schema.GroupVersionResource) {
@@ -887,27 +982,34 @@ func (wm *WatchManager) handleUpdate(obj *unstructured.Unstructured, gvr schema.
 			}
 		} else {
 			// if the resource is already in the cache, then it is the downstream resource that has been updated and it is sync enabled.
-			hash := watcher.metadataCache[uid].Hash
-			// if the cached resource has not been invalidated and is different from the hash of the resource,
-			// then we need to revert the downstream resource as it means that it has been updated by the user.
-			if hash != "" && hash != reportutils.CalculateResourceHash(*obj) {
-				cached := watcher.metadataCache[uid]
-				cachedLabels := cached.Labels
-				policyKey := cached.PolicyKey
-				if policyKey == "" {
-					policyKey = cachedLabels[common.GeneratePolicyLabel]
-				}
-				key := generateKey(policyKey, types.UID(cachedLabels[common.GenerateTriggerUIDLabel]))
-				if pending := wm.pendingGenerates[key]; pending != nil {
-					// Likely Kyverno's own write racing the cache refresh (see
-					// BeginGenerate); re-checked when the window closes.
-					pending.skipped[uid] = skippedUpdate{gvr: gvr, obj: obj.DeepCopy()}
-					wm.log.V(4).Info("downstream resource changed while its own generate write is in flight, skipping revert", "name", obj.GetName(), "namespace", obj.GetNamespace())
-					return
-				}
-				wm.revertDownstream(watcher, uid, obj)
-			}
+			wm.checkDownstreamDrift(gvr, watcher, obj)
 		}
+	}
+}
+
+// checkDownstreamDrift reverts a tracked, sync-enabled downstream whose content differs
+// from the cached desired state. The caller must hold wm.lock.
+func (wm *WatchManager) checkDownstreamDrift(gvr schema.GroupVersionResource, watcher *watcher, obj *unstructured.Unstructured) {
+	uid := obj.GetUID()
+	hash := watcher.metadataCache[uid].Hash
+	// if the cached resource has not been invalidated and is different from the hash of the resource,
+	// then we need to revert the downstream resource as it means that it has been updated by the user.
+	if hash != "" && hash != reportutils.CalculateResourceHash(*obj) {
+		cached := watcher.metadataCache[uid]
+		cachedLabels := cached.Labels
+		policyKey := cached.PolicyKey
+		if policyKey == "" {
+			policyKey = cachedLabels[common.GeneratePolicyLabel]
+		}
+		key := generateKey(policyKey, types.UID(cachedLabels[common.GenerateTriggerUIDLabel]))
+		if pending := wm.pendingGenerates[key]; pending != nil {
+			// Likely Kyverno's own write racing the cache refresh (see
+			// BeginGenerate); re-checked when the window closes.
+			pending.skipped[uid] = skippedUpdate{gvr: gvr, obj: obj.DeepCopy()}
+			wm.log.V(4).Info("downstream resource changed while its own generate write is in flight, skipping revert", "name", obj.GetName(), "namespace", obj.GetNamespace())
+			return
+		}
+		wm.revertDownstream(watcher, uid, obj)
 	}
 }
 

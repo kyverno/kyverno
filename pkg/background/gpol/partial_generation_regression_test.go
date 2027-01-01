@@ -26,13 +26,10 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic"
-	dynamicfake "k8s.io/client-go/dynamic/fake"
-	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 )
 
@@ -154,10 +151,7 @@ func TestPartialGenerationTracksCommittedWrites(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/trace=%v", tc.name, traced), func(t *testing.T) {
 				trigger := makeUnstructured("50", "", "v1", "ConfigMap", "trigger", namespace, "trigger-uid", nil)
 				trigger.Object["data"] = map[string]any{"present": "yes"}
-				fakeDynamic := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
-				fakeDynamic.PrependWatchReactor("*", func(clienttesting.Action) (bool, watch.Interface, error) {
-					return true, watch.NewRaceFreeFake(), nil
-				})
+				fakeDynamic := unreachableDynamic{}
 				client := &partialReproClient{objects: map[string]*unstructured.Unstructured{
 					"ConfigMap/" + namespace + "/trigger": trigger,
 				}, deny: tc.deny, dyn: fakeDynamic}
@@ -321,10 +315,7 @@ func TestPartialGenerationRetryStatusRestoresPriorResources(t *testing.T) {
 		common.GenerateTriggerNSLabel:   namespace,
 		common.GenerateTriggerUIDLabel:  "trigger-uid",
 	})
-	fakeDynamic := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
-	fakeDynamic.PrependWatchReactor("*", func(clienttesting.Action) (bool, watch.Interface, error) {
-		return true, watch.NewRaceFreeFake(), nil
-	})
+	fakeDynamic := unreachableDynamic{}
 	client := &partialReproClient{
 		objects: map[string]*unstructured.Unstructured{
 			"ConfigMap/" + namespace + "/trigger": trigger,
@@ -574,10 +565,7 @@ func TestPartialGenerationSuccessfulEmptyRestoreCleansRecordedDownstream(t *test
 		common.GenerateTriggerNSLabel:   namespace,
 		common.GenerateTriggerUIDLabel:  "trigger-uid",
 	})
-	fakeDynamic := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
-	fakeDynamic.PrependWatchReactor("*", func(clienttesting.Action) (bool, watch.Interface, error) {
-		return true, watch.NewRaceFreeFake(), nil
-	})
+	fakeDynamic := unreachableDynamic{}
 	client := &partialReproClient{
 		objects: map[string]*unstructured.Unstructured{
 			"ConfigMap/" + namespace + "/trigger": trigger,
