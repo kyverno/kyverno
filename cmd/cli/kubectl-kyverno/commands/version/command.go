@@ -34,9 +34,11 @@ func Command() *cobra.Command {
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if output == "" {
-				fmt.Fprintf(cmd.OutOrStdout(), "Version: %s\n", version.Version())
-				fmt.Fprintf(cmd.OutOrStdout(), "Time: %s\n", version.Time())
-				fmt.Fprintf(cmd.OutOrStdout(), "Git commit ID: %s\n", version.Hash())
+				_, err := fmt.Fprintf(cmd.OutOrStdout(), "Version: %s\nTime: %s\nGit commit ID: %s\n",
+					version.Version(), version.Time(), version.Hash())
+				if err != nil {
+					return fmt.Errorf("failed to write version output: %w", err)
+				}
 				return nil
 			}
 
@@ -54,7 +56,10 @@ func Command() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("failed to marshal version to %s: %w", output, err)
 			}
-			fmt.Fprintln(cmd.OutOrStdout(), string(data))
+			_, err = fmt.Fprintln(cmd.OutOrStdout(), string(data))
+			if err != nil {
+				return fmt.Errorf("failed to write version output: %w", err)
+			}
 			return nil
 		},
 	}
