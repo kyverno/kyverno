@@ -17,7 +17,6 @@ import (
 // An exception is compiled together with the policy it references, so anything the webhook
 // admits must compile there too, or the whole policy stops working.
 func TestAdmittedExceptionCompilesWithPolicy(t *testing.T) {
-	t.Parallel()
 	expressions := []string{
 		`object.metadata.labels.all(k, v, k != v)`,
 		`object.metadata.labels.exists(k, v, k == "env" && v == "dev")`,
@@ -30,7 +29,6 @@ func TestAdmittedExceptionCompilesWithPolicy(t *testing.T) {
 	h := NewHandlers(validation.ValidationOptions{Enabled: true, Namespace: "*"})
 	for _, expression := range expressions {
 		t.Run(expression, func(t *testing.T) {
-			t.Parallel()
 			polex := policyException(expression)
 			response := h.Validate(context.Background(), logr.Discard(), newAdmissionRequest(t, admissionv1.Create, polex, nil), "", time.Now())
 			assert.True(t, response.Allowed, "webhook: %v", response.Result)
