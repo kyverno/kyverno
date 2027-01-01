@@ -1,0 +1,51 @@
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: vpol-delete-match-fail
+spec:
+  failurePolicy: Fail
+  autogen:
+    podControllers:
+      enabled: false
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: vpol-delete-match-fail
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["DELETE"]
+        resources: ["pods"]
+  matchConditions:
+    - name: skip-excluded-user
+      expression: "request.userInfo.username != 'excluded-user'"
+    - name: protected-only
+      expression: "has(oldObject.metadata.labels) && 'protected' in oldObject.metadata.labels"
+  validations:
+    - expression: "false"
+      message: "protected pods cannot be deleted"
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: vpol-delete-match-ignore
+spec:
+  failurePolicy: Ignore
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: vpol-delete-match-ignore
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["DELETE"]
+        resources: ["pods"]
+  matchConditions:
+    - name: skip-excluded-user
+      expression: "request.userInfo.username != 'excluded-user'"
+    - name: protected-only
+      expression: "has(oldObject.metadata.labels) && 'protected' in oldObject.metadata.labels"
+  validations:
+    - expression: "false"
+      message: "protected pods cannot be deleted"

@@ -217,7 +217,7 @@ func TestCreateMatchConditions(t *testing.T) {
 		}},
 		want: []admissionregistrationv1.MatchCondition{{
 			Name:       "autogen-foo",
-			Expression: "!((object.apiVersion == 'foo/v1' && object.kind =='Bar')) || (something)",
+			Expression: "!((request.kind.group == 'foo' && request.kind.version == 'v1' && request.kind.kind == 'Bar')) || (something)",
 		}},
 	}, {
 		name: "multiple targets",
@@ -238,7 +238,7 @@ func TestCreateMatchConditions(t *testing.T) {
 		}},
 		want: []admissionregistrationv1.MatchCondition{{
 			Name:       "autogen-foo",
-			Expression: "!((object.apiVersion == 'flop/v2' && object.kind =='Foo') || (object.apiVersion == 'foo/v1' && object.kind =='Bar')) || (something)",
+			Expression: "!((request.kind.group == 'flop' && request.kind.version == 'v2' && request.kind.kind == 'Foo') || (request.kind.group == 'foo' && request.kind.version == 'v1' && request.kind.kind == 'Bar')) || (something)",
 		}},
 	}, {
 		// A "*" version means every version in the group. Comparing it
@@ -257,7 +257,7 @@ func TestCreateMatchConditions(t *testing.T) {
 		}},
 		want: []admissionregistrationv1.MatchCondition{{
 			Name:       "autogen-foo",
-			Expression: "!((object.apiVersion.startsWith('apps/') && object.kind =='Deployment')) || (something)",
+			Expression: "!((request.kind.group == 'apps' && request.kind.kind == 'Deployment')) || (something)",
 		}},
 	}, {
 		// A wildcard core-group target has no group prefix in apiVersion, so
@@ -275,7 +275,7 @@ func TestCreateMatchConditions(t *testing.T) {
 		}},
 		want: []admissionregistrationv1.MatchCondition{{
 			Name:       "autogen-foo",
-			Expression: "!((!object.apiVersion.contains('/') && object.kind =='Pod')) || (something)",
+			Expression: "!((request.kind.group == '' && request.kind.kind == 'Pod')) || (something)",
 		}},
 	}, {
 		name:         "with name",
@@ -292,7 +292,7 @@ func TestCreateMatchConditions(t *testing.T) {
 		}},
 		want: []admissionregistrationv1.MatchCondition{{
 			Name:       "autogen-test-foo",
-			Expression: "!((object.apiVersion == 'foo/v1' && object.kind =='Bar')) || (something)",
+			Expression: "!((request.kind.group == 'foo' && request.kind.version == 'v1' && request.kind.kind == 'Bar')) || (something)",
 		}},
 	}, {
 		name:         "extraction target omits unrewritten conditions",
@@ -323,7 +323,7 @@ func TestCreateMatchConditions(t *testing.T) {
 		}},
 		want: []admissionregistrationv1.MatchCondition{{
 			Name:       formatMatchConditionName("autogen-defaults", "exclude-kube-system-and-monitoring-workloads-canary", nil),
-			Expression: "!((object.apiVersion == 'v1' && object.kind =='Pod')) || (object.metadata.namespace != 'kube-system')",
+			Expression: "!((request.kind.group == '' && request.kind.version == 'v1' && request.kind.kind == 'Pod')) || (object.metadata.namespace != 'kube-system')",
 		}},
 	}, {
 		name:         "long condition and sibling colliding short condition both receive unique names",
@@ -347,7 +347,7 @@ func TestCreateMatchConditions(t *testing.T) {
 		want: []admissionregistrationv1.MatchCondition{
 			{
 				Name:       formatMatchConditionName("autogen-defaults", strings.Repeat("a", 60), nil),
-				Expression: "!((object.apiVersion == 'v1' && object.kind =='Pod')) || (true)",
+				Expression: "!((request.kind.group == '' && request.kind.version == 'v1' && request.kind.kind == 'Pod')) || (true)",
 			},
 			{
 				Name: formatMatchConditionName(
@@ -355,7 +355,7 @@ func TestCreateMatchConditions(t *testing.T) {
 					formatMatchConditionName("autogen-defaults", strings.Repeat("a", 60), nil)[len("autogen-defaults-"):],
 					sets.New(formatMatchConditionName("autogen-defaults", strings.Repeat("a", 60), nil)),
 				),
-				Expression: "!((object.apiVersion == 'v1' && object.kind =='Pod')) || (true)",
+				Expression: "!((request.kind.group == '' && request.kind.version == 'v1' && request.kind.kind == 'Pod')) || (true)",
 			},
 		},
 	}, {
@@ -373,7 +373,7 @@ func TestCreateMatchConditions(t *testing.T) {
 		}},
 		want: []admissionregistrationv1.MatchCondition{{
 			Name:       "autogen-defaults-check-namespace",
-			Expression: "!((object.apiVersion == 'v1' && object.kind =='Pod')) || (object.metadata.namespace != 'kube-system' // ignore system\n)",
+			Expression: "!((request.kind.group == '' && request.kind.version == 'v1' && request.kind.kind == 'Pod')) || (object.metadata.namespace != 'kube-system' // ignore system\n)",
 		}},
 	}, {
 		name:         "condition expression with single-line comment already ending in newline",
@@ -390,7 +390,7 @@ func TestCreateMatchConditions(t *testing.T) {
 		}},
 		want: []admissionregistrationv1.MatchCondition{{
 			Name:       "autogen-defaults-check-namespace",
-			Expression: "!((object.apiVersion == 'v1' && object.kind =='Pod')) || (object.metadata.namespace != 'kube-system' // ignore system\n)",
+			Expression: "!((request.kind.group == '' && request.kind.version == 'v1' && request.kind.kind == 'Pod')) || (object.metadata.namespace != 'kube-system' // ignore system\n)",
 		}},
 	}}
 	for _, tt := range tests {
@@ -535,6 +535,7 @@ func TestCELCompilationWithTrailingComment(t *testing.T) {
 	// Verify CEL compiles without syntax errors (e.g., missing ')' at '<EOF>')
 	env, err := cel.NewEnv(
 		cel.Variable("object", cel.MapType(cel.StringType, cel.DynType)),
+		cel.Variable("request", cel.DynType),
 	)
 	require.NoError(t, err)
 
