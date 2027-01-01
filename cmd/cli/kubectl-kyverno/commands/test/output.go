@@ -599,6 +599,11 @@ func outputRows(resultTable table.Table, detailedResults bool) []interface{} {
 	return output
 }
 
+var markdownCellEscaper = strings.NewReplacer(
+	`\`, `\\`, `|`, `\|`,
+	"\r\n", "<br>", "\n", "<br>", "\r", "<br>",
+)
+
 func renderMarkdown(resultTable table.Table, detailedResults bool) string {
 	var b strings.Builder
 	headers := []string{"ID", "POLICY", "RULE", "RESOURCE", "RESULT", "REASON"}
@@ -607,14 +612,14 @@ func renderMarkdown(resultTable table.Table, detailedResults bool) string {
 	}
 	b.WriteString("| " + strings.Join(headers, " | ") + " | \n")
 	b.WriteString("|" + strings.Repeat("----|", len(headers)) + "\n")
+	escape := markdownCellEscaper.Replace
 	for _, row := range resultTable.RawRows {
-		b.WriteString(fmt.Sprintf("| %d | %s | %s | %s | %s | %s |",
-			row.ID, row.Policy, row.Rule, row.Resource, row.Result, row.Reason))
+		fmt.Fprintf(&b, "| %d | %s | %s | %s | %s | %s |",
+			row.ID, escape(row.Policy), escape(row.Rule), escape(row.Resource), escape(row.Result), escape(row.Reason))
 		if detailedResults {
-			b.WriteString(fmt.Sprintf(" %s |\n", row.Message))
-		} else {
-			b.WriteString("\n")
+			fmt.Fprintf(&b, " %s |", escape(row.Message))
 		}
+		b.WriteByte('\n')
 	}
 	return b.String()
 }
