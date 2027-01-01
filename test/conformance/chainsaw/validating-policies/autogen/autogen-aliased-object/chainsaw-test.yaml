@@ -24,6 +24,15 @@ spec:
         bindings:
         - name: name
           value: disallow-host-network-aliased
+  - name: wait for the policy to deny bad deployment
+    use:
+      template: ../../../_step-templates/wait-admission-denied.yaml
+      with:
+        bindings:
+        - name: file
+          value: bad-deployment.yaml
+        - name: message
+          value: hostNetwork is not allowed
   - name: check autogen policy
     try:
     - assert:
