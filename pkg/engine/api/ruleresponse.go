@@ -21,8 +21,8 @@ type PodSecurityChecks struct {
 	Checks []pssutils.PSSCheckResult
 }
 
-// SkipReason is the reason a rule was skipped. It is internal routing metadata
-// and is not persisted to PolicyReport results.
+// SkipReason explains why rule evaluation was bypassed. Policy reports omit
+// this internal routing metadata.
 type SkipReason string
 
 const (
@@ -30,6 +30,8 @@ const (
 	// matchConditions evaluated to false. This mirrors admission-time behavior
 	// where the webhook is never called when matchConditions don't match.
 	SkipReasonMatchConditions SkipReason = "matchConditions"
+	// SkipReasonParameterNotFound indicates that a binding matched no parameters.
+	SkipReasonParameterNotFound SkipReason = "parameterNotFound"
 )
 
 // RuleResponse details for each rule application
@@ -62,7 +64,7 @@ type RuleResponse struct {
 	mapBinding *admissionregistrationv1beta1.MutatingAdmissionPolicyBinding
 	// emitWarning enable passing rule message as warning to api server warning header
 	emitWarning bool
-	// skipReason is the internal reason a rule was skipped, not persisted to reports
+	// skipReason explains why rule evaluation was bypassed
 	skipReason SkipReason
 	// properties are the additional properties from the rule that will be added to the policy report result
 	properties map[string]string

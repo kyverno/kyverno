@@ -196,3 +196,75 @@ func TestMutatingPolicyColorAndRemoveColor(t *testing.T) {
 		assert.NotContains(t, output, "\x1b[")
 	})
 }
+
+func TestMutatingAdmissionPolicyOutputWithParameter(t *testing.T) {
+	const policy = `
+apiVersion: admissionregistration.k8s.io/v1alpha1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: keep-replicas
+spec:
+  failurePolicy: %s
+  reinvocationPolicy: Never
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [apps]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [deployments]
+  mutations:
+  - patchType: ApplyConfiguration
+    applyConfiguration:
+      expression: 'Object{spec: Object.spec{replicas: object.spec.replicas}}'
+---
+apiVersion: admissionregistration.k8s.io/v1alpha1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: keep-replicas
+spec:
+  policyName: keep-replicas
+  paramRef:
+    name: %s
+    namespace: trusted
+    parameterNotFoundAction: %s
+`
+	const fixtures = "../../../../../test/cli/test-mutating-admission-policy/parameter-namespace"
+	const successMessage = "Mutation has been applied successfully"
+
+	for _, tc := range []struct {
+		name          string
+		failurePolicy string
+		parameter     string
+		action        string
+		wantSummary   string
+		wantSuccess   bool
+		wantError     bool
+	}{
+		{"matched parameter, no change", "Fail", "replica-limits", "Allow", "pass: 1, fail: 0, warn: 0, error: 0, skip: 0", true, false},
+		{"missing parameter with Allow", "Fail", "missing", "Allow", "pass: 1, fail: 0, warn: 0, error: 0, skip: 0", false, false},
+		{"missing parameter with Deny", "Fail", "missing", "Deny", "pass: 0, fail: 0, warn: 0, error: 1, skip: 0", false, true},
+		{"missing parameter with Deny and Ignore", "Ignore", "missing", "Deny", "pass: 0, fail: 0, warn: 0, error: 0, skip: 1", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policyPath := filepath.Join(t.TempDir(), "policy.yaml")
+			require.NoError(t, os.WriteFile(policyPath, []byte(fmt.Sprintf(policy, tc.failurePolicy, tc.parameter, tc.action)), 0o600))
+
+			cmd := Command()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&out)
+			cmd.SetArgs([]string{policyPath, "--resource", filepath.Join(fixtures, "resource.yaml"), "--parameter-resource", filepath.Join(fixtures, "params.yaml"), "--remove-color"})
+			err := cmd.Execute()
+			if tc.wantError {
+				require.EqualError(t, err, "exit as there are policy errors")
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Contains(t, out.String(), tc.wantSummary)
+			assert.Equal(t, tc.wantSuccess, strings.Contains(out.String(), successMessage), out.String())
+		})
+	}
+}
