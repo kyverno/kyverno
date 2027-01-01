@@ -14,11 +14,13 @@ import (
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	admissionregistrationv1listers "k8s.io/client-go/listers/admissionregistration/v1"
 	coordinationv1listers "k8s.io/client-go/listers/coordination/v1"
 	corev1listers "k8s.io/client-go/listers/core/v1"
 	rbacv1listers "k8s.io/client-go/listers/rbac/v1"
+	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/ptr"
@@ -328,6 +330,128 @@ func TestBuildResourceWebhookConfigurations_FoldMatchConditions(t *testing.T) {
 	require.ErrorContains(t, err, "failed to fold match conditions for webhook")
 	_, _, err = dup.buildResourceMutatingWebhookConfigurationWithPolicies(ctx, dup.configuration, []byte("ca"))
 	require.ErrorContains(t, err, "failed to fold match conditions for webhook")
+}
+
+// TestReconcileResourceWebhookConfigurations_FoldFailurePreservesConfiguration is the
+// reconciliation regression for an invalid match condition fold: both resource reconcilers
+// must abort on the builder error before writing anything, leaving the persisted
+// configuration intact, so a corrected policy recovers on the next reconcile and publishes
+// the folded conditions.
+func TestReconcileResourceWebhookConfigurations_FoldFailurePreservesConfiguration(t *testing.T) {
+	t.Parallel()
+	const policyName = "fold-policy"
+	valid := conditionsWithExpressions(maxMatchConditionsPerWebhook+1, podConditions())
+	invalid := conditionsWithExpressions(maxMatchConditionsPerWebhook+1, podConditions())
+	// The fold reuses the chunk head's name, so duplicate names only surface once the
+	// fold compiles its result.
+	invalid[2].Name = invalid[0].Name
+
+	for _, tt := range []struct {
+		name     string
+		mutating bool
+	}{
+		{name: "validating"},
+		{name: "mutating", mutating: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+
+			var stored runtime.Object
+			if tt.mutating {
+				stored = &admissionregistrationv1.MutatingWebhookConfiguration{
+					ObjectMeta: metav1.ObjectMeta{Name: config.MutatingWebhookConfigurationName},
+					Webhooks:   []admissionregistrationv1.MutatingWebhook{mutatingWebhookWithPath("user-managed", "/some/unrelated/path")},
+				}
+			} else {
+				stored = &admissionregistrationv1.ValidatingWebhookConfiguration{
+					ObjectMeta: metav1.ObjectMeta{Name: config.ValidatingWebhookConfigurationName},
+					Webhooks:   []admissionregistrationv1.ValidatingWebhook{webhookWithPath("user-managed", "/some/unrelated/path")},
+				}
+			}
+			client := kubefake.NewClientset(stored.DeepCopyObject())
+			webhooks := newTestIndexer(t, stored.DeepCopyObject())
+
+			matchConstraints := func() *admissionregistrationv1.MatchResources {
+				return &admissionregistrationv1.MatchResources{
+					ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+							Rule: admissionregistrationv1.Rule{
+								APIGroups:   []string{""},
+								APIVersions: []string{"v1"},
+								Resources:   []string{"configmaps"},
+							},
+						},
+					}},
+				}
+			}
+			reconcile := func(t *testing.T, conditions []admissionregistrationv1.MatchCondition) error {
+				c := newResourceWebhookTestController(t, client, webhooks,
+					[]any{&policiesv1beta1.ValidatingPolicy{
+						ObjectMeta: metav1.ObjectMeta{Name: policyName},
+						Spec: policiesv1beta1.ValidatingPolicySpec{
+							FailurePolicy:    ptr.To(admissionregistrationv1.Fail),
+							MatchConstraints: matchConstraints(),
+							MatchConditions:  conditions,
+						},
+					}},
+					[]any{&policiesv1beta1.MutatingPolicy{
+						ObjectMeta: metav1.ObjectMeta{Name: policyName},
+						Spec: policiesv1beta1.MutatingPolicySpec{
+							FailurePolicy:    ptr.To(admissionregistrationv1.Fail),
+							MatchConstraints: matchConstraints(),
+							MatchConditions:  conditions,
+						},
+					}},
+				)
+				if tt.mutating {
+					return c.reconcileResourceMutatingWebhookConfiguration(ctx)
+				}
+				return c.reconcileResourceValidatingWebhookConfiguration(ctx)
+			}
+
+			client.ClearActions()
+			err := reconcile(t, invalid)
+			require.ErrorContains(t, err, "failed to fold match conditions for webhook")
+			assert.Empty(t, client.Actions(), "a failed fold must not create or update the webhook configuration")
+			if tt.mutating {
+				current, err := client.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(ctx, config.MutatingWebhookConfigurationName, metav1.GetOptions{})
+				require.NoError(t, err)
+				assert.Equal(t, stored, current, "a failed fold must leave the stored configuration unchanged")
+			} else {
+				current, err := client.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx, config.ValidatingWebhookConfigurationName, metav1.GetOptions{})
+				require.NoError(t, err)
+				assert.Equal(t, stored, current, "a failed fold must leave the stored configuration unchanged")
+			}
+
+			// Correcting the policy lets the next reconcile publish the folded configuration.
+			client.ClearActions()
+			require.NoError(t, reconcile(t, valid))
+			actions := client.Actions()
+			require.Len(t, actions, 1)
+			require.Equal(t, "update", actions[0].GetVerb())
+			var conditions []admissionregistrationv1.MatchCondition
+			switch obj := actions[0].(clienttesting.UpdateAction).GetObject().(type) {
+			case *admissionregistrationv1.ValidatingWebhookConfiguration:
+				for _, webhook := range obj.Webhooks {
+					if strings.Contains(webhook.Name, policyName) {
+						conditions = webhook.MatchConditions
+					}
+				}
+			case *admissionregistrationv1.MutatingWebhookConfiguration:
+				for _, webhook := range obj.Webhooks {
+					if strings.Contains(webhook.Name, policyName) {
+						conditions = webhook.MatchConditions
+					}
+				}
+			}
+			require.Len(t, conditions, maxMatchConditionsPerWebhook, "the corrected policy must publish the folded conditions")
+			assert.Equal(t, valid[0].Name, conditions[0].Name)
+			assert.Contains(t, conditions[0].Expression, valid[0].Expression)
+			assert.Contains(t, conditions[0].Expression, valid[1].Expression)
+		})
+	}
 }
 
 // TestReconcileResourceWebhookConfigurations_NoChurnWithoutLegacyEntries is the no-churn
