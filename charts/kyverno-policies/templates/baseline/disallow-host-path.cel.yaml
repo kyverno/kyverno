@@ -23,6 +23,7 @@ metadata:
 spec:
   {{- include "kyverno-policies.vpolAutogen" . | nindent 2 }}
   failurePolicy: {{ .Values.failurePolicy }}
+  {{- include "kyverno-policies.vpolAutogen" . | nindent 2 }}
   matchConstraints:
     resourceRules:
     - apiGroups: [""]

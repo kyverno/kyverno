@@ -4,6 +4,7 @@ import (
 	"context"
 	baseerrors "errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -591,22 +592,29 @@ func (c controller) reconcileBeta1Conditions(ctx context.Context, policy enginea
 	return status
 }
 
+// resolveGVRs expands match rules to the resources the reports controller
+// must get/list/watch for background scanning. Admission-only subresources
+// (e.g. pods/ephemeralcontainers) map to their parent resource, which is
+// what background scanning reads, so they do not demand subresource RBAC
+// the reports controller does not need.
 func (c controller) resolveGVRs(rules []admissionregistrationv1.NamedRuleWithOperations) []metav1.GroupVersionResource {
 	gvrs := []metav1.GroupVersionResource{}
+	seen := map[metav1.GroupVersionResource]struct{}{}
 	for _, rule := range rules {
 		for _, g := range rule.RuleWithOperations.APIGroups {
 			for _, v := range rule.RuleWithOperations.APIVersions {
 				for _, r := range rule.RuleWithOperations.Resources {
-					gvrs = append(gvrs, metav1.GroupVersionResource{
-						Group:    g,
-						Version:  v,
-						Resource: r,
-					})
+					parent, _, _ := strings.Cut(r, "/")
+					gvr := metav1.GroupVersionResource{Group: g, Version: v, Resource: parent}
+					if _, ok := seen[gvr]; ok {
+						continue
+					}
+					seen[gvr] = struct{}{}
+					gvrs = append(gvrs, gvr)
 				}
 			}
 		}
 	}
-
 	return gvrs
 }
 

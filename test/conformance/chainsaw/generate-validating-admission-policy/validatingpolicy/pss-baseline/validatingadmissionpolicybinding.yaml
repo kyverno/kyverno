@@ -1,0 +1,44 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kyverno
+  name: vpol-disallow-privileged-containers-binding
+  ownerReferences:
+  - apiVersion: policies.kyverno.io/v1beta1
+    kind: ValidatingPolicy
+    name: disallow-privileged-containers
+spec:
+  policyName: vpol-disallow-privileged-containers
+  validationActions:
+  - Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kyverno
+  name: vpol-disallow-host-path-binding
+  ownerReferences:
+  - apiVersion: policies.kyverno.io/v1beta1
+    kind: ValidatingPolicy
+    name: disallow-host-path
+spec:
+  policyName: vpol-disallow-host-path
+  validationActions:
+  - Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kyverno
+  name: vpol-disallow-host-namespaces-binding
+  ownerReferences:
+  - apiVersion: policies.kyverno.io/v1beta1
+    kind: ValidatingPolicy
+    name: disallow-host-namespaces
+spec:
+  policyName: vpol-disallow-host-namespaces
+  validationActions:
+  - Deny

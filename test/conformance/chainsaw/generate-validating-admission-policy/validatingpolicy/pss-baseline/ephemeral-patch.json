@@ -1,0 +1,1 @@
+{"spec":{"ephemeralContainers":[{"name":"debugger","image":"busybox:1.35","securityContext":{"privileged":true}}]}}
