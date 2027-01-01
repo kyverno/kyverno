@@ -71,7 +71,7 @@ func TestWarmUp_PopulatesPoliciesBeforeAnyReconcileEvent(t *testing.T) {
 		WithObjects(cpol, npol).
 		Build()
 
-	rec := newReconciler(cl, compiler.NewCompiler(), nil, false)
+	rec := newReconciler(cl, compiler.NewCompiler(), nil, nil, false)
 
 	before := rec.Fetch(context.Background(), false)
 	require.Empty(t, before, "no policy should be visible before WarmUp or Reconcile ran")
@@ -92,7 +92,7 @@ func TestWarmUp_NoPolicies(t *testing.T) {
 	scheme := warmUpTestScheme(t)
 	cl := fake.NewClientBuilder().WithScheme(scheme).Build()
 
-	rec := newReconciler(cl, compiler.NewCompiler(), nil, false)
+	rec := newReconciler(cl, compiler.NewCompiler(), nil, nil, false)
 	require.NoError(t, rec.WarmUp(context.Background()))
 
 	assert.Empty(t, rec.Fetch(context.Background(), false))
@@ -111,7 +111,7 @@ func TestWarmUp_InvalidPolicyDoesNotBlockOthers(t *testing.T) {
 		WithObjects(broken, mutationPolicy("cluster-policy")).
 		Build()
 
-	rec := newReconciler(cl, compiler.NewCompiler(), nil, false)
+	rec := newReconciler(cl, compiler.NewCompiler(), nil, nil, false)
 	require.NoError(t, rec.WarmUp(context.Background()))
 
 	names := map[string]bool{}

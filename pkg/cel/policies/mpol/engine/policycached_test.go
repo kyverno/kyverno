@@ -37,7 +37,7 @@ func policyCachedTestClient(t *testing.T, funcs *interceptor.Funcs, objs ...clie
 }
 
 func newPolicyCachedReconciler(c compiler.Compiler, cl client.Client) *reconciler {
-	rec := newReconciler(cl, c, nil, false)
+	rec := newReconciler(cl, c, nil, nil, false)
 	WithPolicyCachedCondition()(rec)
 	return rec
 }

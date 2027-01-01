@@ -41,12 +41,14 @@ type reconciler struct {
 func newReconciler(
 	client client.Client,
 	compiler compiler.Compiler,
+	libCxt libs.Context,
 	polexLister engine.PolicyExceptionLister,
 	polexEnabled bool,
 ) *reconciler {
 	return &reconciler{
 		client:       client,
 		compiler:     compiler,
+		libCxt:       libCxt,
 		lock:         &sync.RWMutex{},
 		policies:     map[string][]Policy{},
 		polexLister:  polexLister,
