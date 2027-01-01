@@ -197,3 +197,41 @@ func Test_Attestors(t *testing.T) {
 		})
 	}
 }
+
+func TestUsesExpressions_SubjectExpression(t *testing.T) {
+	env, err := cel.NewEnv(cel.Variable("data", cel.MapType(cel.StringType, cel.StringType)))
+	assert.NoError(t, err)
+
+	compiled, errList := CompileAttestors(field.NewPath("spec", "attestors"), []v1beta1.Attestor{
+		{
+			Name: "keyless-expr",
+			Cosign: &v1beta1.Cosign{
+				Keyless: &v1beta1.Keyless{
+					Identities: []v1beta1.Identity{
+						{
+							Issuer:            "https://token.actions.githubusercontent.com",
+							SubjectExpression: "data.subject",
+						},
+					},
+				},
+			},
+		},
+		{
+			Name: "keyless-literal",
+			Cosign: &v1beta1.Cosign{
+				Keyless: &v1beta1.Keyless{
+					Identities: []v1beta1.Identity{
+						{
+							Issuer:  "https://token.actions.githubusercontent.com",
+							Subject: "https://github.com/kyverno/kyverno",
+						},
+					},
+				},
+			},
+		},
+	}, env)
+	assert.Nil(t, errList)
+	assert.Len(t, compiled, 2)
+	assert.True(t, compiled[0].UsesExpressions())
+	assert.False(t, compiled[1].UsesExpressions())
+}

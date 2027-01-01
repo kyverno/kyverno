@@ -302,6 +302,9 @@ func (f *IvFuncs) scopeAttestors(attestors []v1beta1.Attestor) ([]v1beta1.Attest
 			return nil, err
 		}
 	}
+	if errs := imagecredentials.ValidateResolvedAttestors(attestors); len(errs) != 0 {
+		return nil, errs.ToAggregate()
+	}
 	return attestors, nil
 }
 
