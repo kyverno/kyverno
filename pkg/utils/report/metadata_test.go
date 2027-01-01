@@ -11,6 +11,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 // Tests for GVR Serialization & Resource Hashing
@@ -163,6 +164,31 @@ func TestCalculateResourceHash_Determinism(t *testing.T) {
 
 	assert.NotEmpty(t, hash1, "Hash should not be empty")
 	assert.Equal(t, hash1, hash2, "Same resource should produce same hash")
+}
+
+func TestCalculateResourceHash_SHA256(t *testing.T) {
+	resource := unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "ConfigMap",
+			"metadata": map[string]interface{}{
+				"name":   "test-cm",
+				"labels": map[string]interface{}{"app": "web"},
+			},
+			"data": map[string]interface{}{"key": "value"},
+		},
+	}
+
+	hash := CalculateResourceHash(resource)
+
+	// the hash is stored in a label, so it must be a valid label value (max 63 chars)
+	assert.Empty(t, validation.IsValidLabelValue(hash), "hash must be a valid label value")
+	// SHA-256 hex digest (64 chars) truncated to the label value limit
+	assert.Len(t, hash, validation.LabelValueMaxLength)
+
+	// fixed expected value: first 63 hex characters of the SHA-256 of
+	// [{"app":"web"},null,{"apiVersion":"v1","data":{"key":"value"},"kind":"ConfigMap"}]
+	assert.Equal(t, "1f9d0e4b7082d811b14ecd8433e1ef8a42db85101905380e2abe0bc038498ed", hash)
 }
 
 func TestCalculateResourceHash_MetadataStatusIgnored(t *testing.T) {
