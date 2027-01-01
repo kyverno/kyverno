@@ -2,6 +2,7 @@ package test
 
 import (
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -68,7 +69,7 @@ resources:
 			var gotFiles []string
 			for _, tc := range tests {
 				require.NoError(t, tc.Err)
-				gotFiles = append(gotFiles, tc.Path)
+				gotFiles = append(gotFiles, filepath.ToSlash(tc.Path))
 			}
 			assert.Equal(t, tt.wantFiles, gotFiles)
 		})

@@ -7,10 +7,8 @@ To get started see: [DEVELOPMENT.md](../../DEVELOPMENT.md).
 When you are ready to contribute, you can select an issue from
 [Good First Issues](https://github.com/orgs/kyverno/projects/10).
 
-For substantial design changes, submit proposals to
-[kyverno/KDP](https://github.com/kyverno/KDP) until the handoff is complete;
-after the handoff, use the in-repo
-[Kyverno Design Proposals](proposals/README.md) process.
+For substantial design changes, follow the
+[Kyverno Design Proposals](kdp/README.md) process.
 
 For release instructions, see: [create-a-release.md](releases/create-a-release.md).
 
@@ -26,8 +24,11 @@ A `perf` job in the post-merge `check-tests` workflow
 `release-*` by `.github/workflows/e2e-scheduler.yaml`) runs a fast,
 cluster-free allocation-regression check against the CEL admission path. It doesn't run per pull request: if a regression
 lands on `main`, the `perf` job files or updates a workflow-failure issue
-for a maintainer to triage, rather than blocking a PR, which is what lets
-the check use tight headroom (see the ratchet process below).
+for a maintainer to triage, rather than failing a check on the PR that
+introduced it, which is what lets the check use tight headroom (see the
+ratchet process below). While that issue is open, open PRs to the branch
+show a red E2E Gate status (see
+[The E2E Gate status](../../CONTRIBUTING.md#the-e2e-gate-status)).
 
 The check covers four boundaries, all under `pkg/cel/policies/*` and
 `pkg/webhooks/resource/{vpol,mpol}`:

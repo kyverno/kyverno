@@ -1,0 +1,68 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+
+name: Issue triage label
+
+# Ensures newly opened issues that bypass templates (e.g., via gh issue create or the API) enter triage unless they
+# already carry `triage`, a `triage:*` queue label, or an exempt label.
+on:
+  issues:
+    types: [opened]
+
+permissions: {}
+
+jobs:
+  label:
+    name: Ensure triage label on opened issues
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Add triage label if missing
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const EXEMPT = new Set([
+              'no-stale',
+              'hold',
+              'security',
+              'release-critical',
+              'release-high',
+              'workflow-failure',
+              'flaky-test',
+            ]);
+
+            const issueNumber = context.payload.issue?.number;
+            if (!issueNumber) {
+              core.info('No issue number in event payload; skipping.');
+              return;
+            }
+
+            const { owner, repo } = context.repo;
+            const { data: issue } = await github.rest.issues.get({
+              owner,
+              repo,
+              issue_number: issueNumber,
+            });
+
+            if (issue.pull_request || issue.state !== 'open') {
+              core.info(`Issue #${issueNumber} is not an open issue; skipping.`);
+              return;
+            }
+
+            const labels = (issue.labels || []).map(l => (typeof l === 'string' ? l : l.name));
+            const alreadyTriagedOrExempt = labels.some(
+              name => name === 'triage' || name.startsWith('triage:') || EXEMPT.has(name),
+            );
+            if (alreadyTriagedOrExempt) {
+              core.info(`Issue #${issueNumber} already has triage or exempt label (${labels.join(', ')}); skipping.`);
+              return;
+            }
+
+            await github.rest.issues.addLabels({
+              owner,
+              repo,
+              issue_number: issueNumber,
+              labels: ['triage'],
+            });
+            core.info(`Added triage label to #${issueNumber}.`);

@@ -102,10 +102,10 @@ func TestCRUDResource(t *testing.T) {
 	if err != nil {
 		t.Errorf("ListResource not working: %s", err)
 	}
-	// DeleteResouce
+	// DeleteResource
 	err = f.client.DeleteResource(context.TODO(), "", "thekind", "ns-foo", "name-bar", false, metav1.DeleteOptions{})
 	if err != nil {
-		t.Errorf("DeleteResouce not working: %s", err)
+		t.Errorf("DeleteResource not working: %s", err)
 	}
 	// CreateResource
 	_, err = f.client.CreateResource(context.TODO(), "", "thekind", "ns-foo", newUnstructured("group/version", "TheKind", "ns-foo", "name-foo1"), false)

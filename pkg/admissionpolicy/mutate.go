@@ -99,6 +99,7 @@ func processMAPNoBindings(policy *admissionregistrationv1beta1.MutatingAdmission
 	return er, nil
 }
 
+// processMAPWithClient evaluates a MutatingAdmissionPolicy using live parameter resources.
 func processMAPWithClient(policy *admissionregistrationv1beta1.MutatingAdmissionPolicy, bindings []admissionregistrationv1beta1.MutatingAdmissionPolicyBinding, resource unstructured.Unstructured, namespaceName string, namespace *corev1.Namespace, client dclient.Interface, gvr schema.GroupVersionResource, a admission.Attributes, resPath string, backgroundScan bool) (engineapi.EngineResponse, error) {
 	nsLister := NewCustomNamespaceLister(client)
 	matcher := generic.NewPolicyMatcher(matching.NewMatcher(nsLister, client.GetKubeClient()))
@@ -154,12 +155,14 @@ func processMAPWithClient(policy *admissionregistrationv1beta1.MutatingAdmission
 		}
 
 		if binding.Spec.ParamRef != nil {
-			params, err := CollectParams(context.TODO(), adapters.Client(client), convertParamKind(policy.Spec.ParamKind), convertParamRef(binding.Spec.ParamRef), namespace.Name)
+			params, err := CollectParams(context.TODO(), adapters.Client(client), convertParamKind(policy.Spec.ParamKind), convertParamRef(binding.Spec.ParamRef), namespaceName)
 			if err != nil {
 				mapLogger.Error(err, "failed to collect params for mutatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
 				return er, err
 			}
-
+			if len(params) == 0 {
+				continue
+			}
 			// a selector being present in the binding is the only case in which params will contain more than 1 entry
 			var matchedParams runtime.Object
 			if len(params) > 1 {
@@ -253,6 +256,9 @@ func processMAPWithoutClient(policy *admissionregistrationv1beta1.MutatingAdmiss
 }
 
 func matchesSelector(obj *unstructured.Unstructured, ref *admissionregistrationv1.ParamRef) bool {
+	if ref.Namespace != "" && obj.GetNamespace() != ref.Namespace {
+		return false
+	}
 	if ref.Selector != nil {
 		selector, _ := metav1.LabelSelectorAsSelector(ref.Selector)
 		return selector.Matches(labels.Set(obj.GetLabels()))

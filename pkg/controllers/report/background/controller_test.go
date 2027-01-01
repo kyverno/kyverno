@@ -90,10 +90,6 @@ func TestReconcile_NoReconcileNeeded_StillRearmed(t *testing.T) {
 		t.Fatalf("failed to add report to indexer: %v", err)
 	}
 
-	celpolexIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{
-		cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
-	})
-
 	baseQ := workqueue.NewTypedRateLimitingQueueWithConfig(
 		workqueue.DefaultTypedControllerRateLimiter[string](),
 		workqueue.TypedRateLimitingQueueConfig[string]{Name: "test-background-scan"},
@@ -101,7 +97,6 @@ func TestReconcile_NoReconcileNeeded_StillRearmed(t *testing.T) {
 	cq := &captureQueue{TypedRateLimitingInterface: baseQ}
 
 	ctrl := &controller{
-		celpolexListener: policiesv1beta1listers.NewPolicyExceptionLister(celpolexIndexer),
 		bgscanrLister: cache.NewGenericLister(
 			reportIndexer,
 			schema.GroupVersionResource{Group: "reports.kyverno.io", Version: "v1", Resource: "ephemeralreports"}.GroupResource(),

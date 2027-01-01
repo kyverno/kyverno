@@ -15,6 +15,8 @@ type mockToggles struct {
 	generateMutatingAdmissionPolicy   bool
 	dumpMutatePatches                 bool
 	allowHTTPInNamespacedPolicies     bool
+	enableMultiArchImageVerification  bool
+	enableNamespacedPolicies          bool
 }
 
 func (m mockToggles) ProtectManagedResources() bool  { return m.protectManagedResources }
@@ -27,6 +29,10 @@ func (m mockToggles) GenerateValidatingAdmissionPolicy() bool {
 func (m mockToggles) GenerateMutatingAdmissionPolicy() bool { return m.generateMutatingAdmissionPolicy }
 func (m mockToggles) DumpMutatePatches() bool               { return m.dumpMutatePatches }
 func (m mockToggles) AllowHTTPInNamespacedPolicies() bool   { return m.allowHTTPInNamespacedPolicies }
+func (m mockToggles) EnableMultiArchImageVerification() bool {
+	return m.enableMultiArchImageVerification
+}
+func (m mockToggles) EnableNamespacedPolicies() bool { return m.enableNamespacedPolicies }
 
 func TestNewContext(t *testing.T) {
 	tests := []struct {
@@ -153,6 +159,7 @@ func TestFromContextReturnsStoredToggles(t *testing.T) {
 		generateValidatingAdmissionPolicy: true,
 		generateMutatingAdmissionPolicy:   true,
 		dumpMutatePatches:                 true,
+		enableNamespacedPolicies:          true,
 	}
 
 	ctx := NewContext(context.Background(), expected)
@@ -179,6 +186,9 @@ func TestFromContextReturnsStoredToggles(t *testing.T) {
 	if result.DumpMutatePatches() != expected.DumpMutatePatches() {
 		t.Error("DumpMutatePatches mismatch")
 	}
+	if result.EnableNamespacedPolicies() != expected.EnableNamespacedPolicies() {
+		t.Error("EnableNamespacedPolicies mismatch")
+	}
 }
 
 func TestDefaultToggles(t *testing.T) {
@@ -197,6 +207,7 @@ func TestDefaultToggles(t *testing.T) {
 	_ = result.GenerateValidatingAdmissionPolicy()
 	_ = result.GenerateMutatingAdmissionPolicy()
 	_ = result.DumpMutatePatches()
+	_ = result.EnableNamespacedPolicies()
 }
 
 func TestContextChaining(t *testing.T) {

@@ -158,9 +158,8 @@ redirects to `kyverno/community`'s org-wide maintainer list — a different, nar
 Kyverno's code and process live in more than one GitHub repo. See
 [docs/context/shared/repo-boundaries.md](docs/context/shared/repo-boundaries.md) for the full list and why each is
 separate — most importantly `kyverno/api` (CEL policy CRD types) and
-the separate repositories listed there. The in-repo proposal process is
-documented in `docs/dev/proposals/`; the separate `kyverno/KDP` repository
-remains the authoritative venue for new proposals and substantive revisions until the handoff, then contains historical proposals.
+the separate repositories listed there. Kyverno Design Proposals live in `docs/dev/kdp/`; the `kyverno/KDP`
+repository holds only historical proposals.
 
 ## Test architecture
 

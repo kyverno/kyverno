@@ -42,7 +42,9 @@ spec:
                 items:
                   properties:
                     config:
-                      description: Any can be any type.
+                      description: |-
+                        ConfigData is the config of a single-platform image. It is left empty for a
+                        multi-platform image, whose entries are listed under platforms.
                       type: object
                     digest:
                       type: string
@@ -52,8 +54,60 @@ spec:
                       description: Any can be any type.
                       type: object
                     manifest:
-                      description: Any can be any type.
+                      description: |-
+                        Manifest is the manifest of a single-platform image. It is left empty for a
+                        multi-platform image, whose entries are listed under platforms.
                       type: object
+                    platforms:
+                      description: |-
+                        Platforms lists the entries of the index of a multi-platform image, in index order.
+                        Each entry can be loaded as its own image by its reference through another images entry
+                        carrying that reference, its manifest and its config.
+                      items:
+                        description: ImagePlatform describes one entry of the index
+                          of a multi-platform image.
+                        properties:
+                          digest:
+                            description: Digest is the digest of the entry.
+                            type: string
+                          mediaType:
+                            description: MediaType is the media type of the entry.
+                            type: string
+                          platform:
+                            description: Platform is the platform the entry was built
+                              for.
+                            properties:
+                              architecture:
+                                description: Architecture is the CPU architecture,
+                                  for example amd64 or arm64.
+                                type: string
+                              os:
+                                description: OS is the operating system, for example
+                                  linux.
+                                type: string
+                              variant:
+                                description: Variant is the architecture variant,
+                                  for example v8.
+                                type: string
+                            type: object
+                          reference:
+                            description: Reference is the repository of the image
+                              joined with the entry digest ("repo@sha256:...").
+                            type: string
+                          size:
+                            description: Size is the size of the entry manifest in
+                              bytes.
+                            format: int64
+                            type: integer
+                        required:
+                        - reference
+                        type: object
+                      type: array
+                    platformsOmitted:
+                      description: |-
+                        PlatformsOmitted is set instead of platforms when the index has more entries than are
+                        listed; it gives the reason. The index still loads, config and manifest are not populated.
+                      type: string
                     registry:
                       type: string
                     repository:

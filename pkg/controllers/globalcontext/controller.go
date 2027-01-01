@@ -3,6 +3,7 @@ package globalcontext
 import (
 	"context"
 	"errors"
+	"math"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -23,6 +24,7 @@ import (
 	controllerutils "github.com/kyverno/kyverno/pkg/utils/controller"
 	datautils "github.com/kyverno/kyverno/pkg/utils/data"
 	"go.opentelemetry.io/otel/metric"
+	"golang.org/x/time/rate"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -33,11 +35,18 @@ import (
 
 const (
 	// Workers is the number of workers for this controller
-	Workers               = 1
-	ControllerName        = "global-context"
-	maxRetries            = 10
+	Workers        = 1
+	ControllerName = "global-context"
+	// maxRetries is effectively unlimited: creating an entry depends on state outside
+	// its spec (CRDs, RBAC, API availability), and nothing else re-enqueues it.
+	maxRetries            = math.MaxInt
 	storeFullRequeueDelay = 1 * time.Minute
+	// failureLogThreshold is the number of retries after which failures are logged as errors
+	failureLogThreshold = 10
 )
+
+// maxRetryDelay caps the backoff between retries. It is a variable so that tests can shorten it.
+var maxRetryDelay = 1 * time.Minute
 
 type controller struct {
 	// listers
@@ -71,7 +80,11 @@ func NewController(
 	jp jmespath.Interface,
 ) controllers.Controller {
 	queue := workqueue.NewTypedRateLimitingQueueWithConfig(
-		workqueue.DefaultTypedControllerRateLimiter[any](),
+		// same as DefaultTypedControllerRateLimiter, with a lower per item delay cap
+		workqueue.NewTypedMaxOfRateLimiter[any](
+			workqueue.NewTypedItemExponentialFailureRateLimiter[any](5*time.Millisecond, maxRetryDelay),
+			&workqueue.TypedBucketRateLimiter[any]{Limiter: rate.NewLimiter(rate.Limit(10), 100)},
+		),
 		workqueue.TypedRateLimitingQueueConfig[any]{Name: ControllerName},
 	)
 	c := &controller{
@@ -153,6 +166,9 @@ func (c *controller) reconcile(ctx context.Context, logger logr.Logger, key, _, 
 	// create a new element and set it in the store
 	entry, err := c.makeStoreEntry(ctx, gce)
 	if err != nil {
+		if retries := c.queue.NumRequeues(key); retries >= failureLogThreshold {
+			logger.Error(err, "failed to initialize global context entry, still retrying", "retries", retries)
+		}
 		return err
 	}
 	if err := c.store.Set(name, entry); err != nil {

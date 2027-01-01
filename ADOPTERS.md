@@ -62,6 +62,10 @@ The list of organizations that have publicly shared the usage of Kyverno:
 | [Miro](https://www.miro.com/) | Miro Compute platform leverages Kyverno as the backbone of our Policy as a Code strategy. Beyond standard compliance validation during admission, we utilize Kyverno’s mutating policies to shift critical platform logic directly into the control plane. |
 | [Akamai Technologies](https://www.akamai.com/) | Kyverno is a default one-click add on for policy enforcement in the Akamai App Platform ― a fully cloud native Internal Developer Platform (IDP) built on CNCF projects. |
 | [Wordfully](https://wordfully.ai) | Wordfully is an AI rephraser and grammar checker. It uses Kyverno to check Kubernetes workload configurations against its deployment policies. |
+| [Exaqube](https://exaqube.com/) | Exaqube uses Kyverno CEL policies in its production Kubernetes platform to enforce workload hygiene and service-account defaults, and to stop Argo CD from pruning stateful data. |
+| [Simafri](https://www.simafri.com/en/) | Simafri uses Kyverno CEL policies (MutatingPolicy and ValidatingPolicy) to run its monitoring workloads under gVisor and to refuse privileged containers. |
+| [Todea](https://todea.co.kr/) | Policy enforcement on the Kubernetes platforms we build and operate for clients. |
+| [Oreon IT](https://www.oreonit.com/) | Oreon IT uses Kyverno admission policies on the Kubernetes platforms it builds for clients, to enforce a security baseline (no root containers or host networking, resource limits required) and to verify image signatures. |
 <!-- append the line below to the table
 | [name](URL) | brief description of how you are using Kyverno | 
 -->

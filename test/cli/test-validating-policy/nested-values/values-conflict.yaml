@@ -1,0 +1,6 @@
+apiVersion: cli.kyverno.io/v1alpha1
+globalValues:
+  request:
+    operation: DELETE
+  request.operation: UPDATE
+kind: Values

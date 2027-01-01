@@ -18,17 +18,26 @@ background processing here; it doesn't exist by design.
 
 ## Trigger mechanism: an informer-driven controller, not something invoked directly
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:43e480d1459bdfad5bfb9868bf0c764c313ecacbc68f174028134d73df788fb0 -->
+
 `update_request_controller.go` watches `UpdateRequest`s via an informer. Before the `Status.State == Pending`
 gate, it checks `ur.Spec.GetRequestType()` for the legacy `Mutate`/`Generate` types: if found, it calls
 `dropLegacyUpdateRequest` (`legacy.go`), which deletes the UR unconditionally — regardless of its status state —
 and logs at `V(2)`, instead of processing it. This runs on every sync, not just once on upgrade, so any legacy UR
 that reappears (e.g. recreated by an operator who hasn't noticed the binary no longer has a producer for it) is
-deleted again. Only once that check falls through does the controller process `Status.State == Pending` URs,
-dispatching on `ur.Spec.GetRequestType()` into one of the two CEL sub-controllers: `gpol` (CEL GeneratingPolicy),
-`mpol` (CEL MutatingPolicy); an unrecognized type sets the UR `Failed` with a descriptive message instead of
-silently dropping it. After processing, it **re-fetches the UR live** (not from the informer cache) before
+deleted again. Once that check falls through, the controller processes `Status.State == Pending` URs.
+When `--enableNamespacedPolicies` is false, `processUR` marks CEL Generate and Mutate requests with
+`namespace/name` policy keys complete without dispatching them. Other requests dispatch by
+`ur.Spec.GetRequestType()` to `gpol` (CEL GeneratingPolicy) or `mpol` (CEL MutatingPolicy). The mutating
+processor also completes old bare-name requests without evaluating the policy if the name resolves to a
+disabled namespaced policy. An unrecognized type sets the UR `Failed` with a descriptive message.
+After processing, the controller **re-fetches the UR live** (not from the informer cache) before
 updating status — `Completed` deletes the UR, `Failed` resets it to `Pending` for retry. This live re-fetch
 specifically avoids a race where a completed UR would never get deleted.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 An empty live state is the create-without-Pending case (#18194): create and the first `Pending` status write
 are separate calls, and a failed status write used to leave the request unprocessed forever while it still
@@ -60,18 +69,25 @@ logged, never reflected in UR status.
 
 ## Trigger resolution prefers live state, but the admission payload isn't fully off-limits
 
-This applies to CEL `gpol`, which calls `common.GetTrigger`/`common.GetResource`
-(`pkg/background/common/resource.go`). `mpol` doesn't use this machinery at all (its processor never imports
-these functions) and isn't covered by anything below.
+This applies to CEL `gpol` and `mpol`. `gpol` calls `common.GetResource` and `common.GetTrigger`
+(`pkg/background/common/resource.go`). `mpol`'s `resolveTrigger` / `resolveTriggerForTargets` (`pkg/background/mpol/processor.go`)
+calls `common.GetResource` to look up named/UID-bearing `CREATE`/`UPDATE` triggers (and checks
+`live.ResourceVersion != oldObject.ResourceVersion` when `OldObject` is present so rejected `UPDATE`s
+retry without mutating), calls `p.client.GetResource` to verify `DELETE` triggers, handles subresource
+triggers via `p.mapper.KindFor` + `GetResource(..., subresource)`, fails closed on `generateName`
+`CREATE`s for expression targets, and falls back to the payload for static-target `generateName`
+`CREATE`s that have neither name nor UID (until #19445 moves UR creation to the validating phase).
+`Forbidden` trigger-read errors bypass the extended `triggerNotVerifiedRetryLimit` and fall back to
+the normal `DefaultURRetryLimit` path.
 
 `common.GetResource` looks up the trigger resource **live, by UID** — if the UID isn't found among live resources,
 it refuses to fall back to the UR's recorded admission-request payload and errors instead
 (see https://github.com/kyverno/kyverno/issues/16566): a rejected or superseded admission request must not drive
-policy evaluation. Delete-operation triggers are verified similarly — the controller re-queries the live cluster to
-confirm the deletion actually persisted (and wasn't itself rejected by another webhook) before treating the
-resource as gone.
+policy evaluation. Delete-operation triggers are verified similarly in both `gpol` (`common.GetTrigger`) and
+`mpol` (`resolveTrigger`) — the controller re-queries the live cluster to confirm the deletion actually persisted
+(and wasn't itself rejected by another webhook) before treating the resource as gone.
 
-That said, two real fallbacks to the admission payload exist, and neither is a bug:
+That said, two real fallbacks to the admission payload exist in `gpol` (`common.GetResource`/`getTriggerForCreateOperation`), and neither is a bug:
 - `GetResource`'s final branch (after the UID and name lookups both fall through) decodes
   `AdmissionRequest.Object.Raw`/`OldObject.Raw` directly when the resource spec has **neither** a UID **nor** a
   name — this is reachable from `getTriggerForUpdateOperation`, so "update triggers never use the payload" isn't
