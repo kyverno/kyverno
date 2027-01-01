@@ -1,0 +1,59 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: data-sync-noop-trigger-update
+spec:
+  # Regression test for https://github.com/kyverno/kyverno/issues/17452:
+  # an unchanged trigger UPDATE must not delete synchronized downstream resources.
+  concurrent: false
+  steps:
+  - name: create permissions
+    try:
+    - apply:
+        file: permissions.yaml
+  - name: create policy
+    use:
+      template: ../../../../_step-templates/create-policy.yaml
+      with:
+        bindings:
+        - name: file
+          value: policy.yaml
+  - name: wait-generating-policy-ready
+    use:
+      template: ../../../../_step-templates/generating-policy-ready.yaml
+      with:
+        bindings:
+        - name: name
+          value: sync-noop-trigger-update
+  - name: sleep
+    try:
+    - sleep:
+        duration: 5s
+  - name: create the trigger
+    try:
+    - apply:
+        file: namespace.yaml
+  - name: check that the configmap is generated
+    try:
+    - assert:
+        file: downstream-assert.yaml
+  - name: send a no-op update and check the downstream is preserved
+    try:
+    - script:
+        timeout: 2m
+        content: |
+          set -e
+          ns=sync-noop-trigger-update
+          uid1=$(kubectl get configmap noop-downstream -n "$ns" -o jsonpath='{.metadata.uid}')
+          kubectl patch namespace "$ns" --type merge -p '{}'
+          sleep 10
+          uid2=$(kubectl get configmap noop-downstream -n "$ns" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
+          if [ -z "$uid2" ]; then
+            echo "downstream was deleted after a no-op namespace update"
+            exit 1
+          fi
+          if [ "$uid1" != "$uid2" ]; then
+            echo "downstream was replaced after a no-op namespace update: uid changed from $uid1 to $uid2"
+            exit 1
+          fi

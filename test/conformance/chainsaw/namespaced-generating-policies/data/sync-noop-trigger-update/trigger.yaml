@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: noop-trigger
+  namespace: noop-sync-policy-ns
+data:
+  key: value
