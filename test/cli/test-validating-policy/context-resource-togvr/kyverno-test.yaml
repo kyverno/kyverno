@@ -1,0 +1,16 @@
+apiVersion: cli.kyverno.io/v1alpha1
+context: context.yaml
+kind: Test
+metadata:
+  name: to-gvr-probe
+policies:
+- policy.yaml
+resources:
+- resources.yaml
+results:
+- isValidatingPolicy: true
+  kind: Pod
+  policy: to-gvr-probe
+  resources:
+  - probe-pod
+  result: pass
