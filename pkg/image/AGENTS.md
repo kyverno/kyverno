@@ -23,12 +23,16 @@ If TUF initialization or trusted-root fetch fails, verification errors out — t
 allow" fallback anywhere in this path. Rekor/CTLog pubkey and Fulcio-root fetch failures fall back only to
 already-fetched trusted-root data, never to skipping verification; if that also fails, the whole verification
 errors. TUF is not contacted in two cases, both declared by the policy author rather than error-handling fallbacks.
-The first is `skipSigstoreInfra`: a key/certificate attestor with `CTLog.InsecureIgnoreTlog` skips all Sigstore
-infrastructure and ignores any inline `trustedRoot`. The second is an ivpol attestor with an inline
-`trustedRoot.value`: that root replaces the TUF-distributed one (and any `tuf` block) and becomes `TrustedMaterial`,
-so verification still runs and fails closed against it, and a malformed root, or a keyless attestor that requires a
-tlog or SCT the root does not carry, is a configuration error. Keep this fail-closed property if you touch this
-code; it's a deliberate security posture, not an oversight.
+The first is `skipSigstoreInfra`: a key/certificate attestor with `CTLog.InsecureIgnoreTlog` skips TUF, Rekor and
+CTLog setup. An inline `trustedRoot` is still parsed there and becomes `TrustedMaterial`. The second is an ivpol
+attestor with an inline `trustedRoot.value`: that root replaces the TUF-distributed one (and any `tuf` block) and
+becomes `TrustedMaterial`, so verification still runs and fails closed against it. With an inline root on either
+path, a certificate attestor's `certChain` stays enforced next to it (a signing certificate must chain to both,
+along the path to `certChain`'s own root), because cosign ignores `RootCerts` once `TrustedMaterial` is set. A
+malformed inline root is a configuration error on both paths. So are a keyless attestor that requires a tlog or SCT
+the root does not carry, a key attestor with no `data`, `kms` or `expression`, and a certificate attestor with
+neither `certificate` nor `certChain`. Keep this fail-closed property if you touch this code; it's a deliberate
+security posture, not an oversight.
 
 ## Keyless `additionalExtensions`: cosign enforces Fulcio v1, the verifier enforces Fulcio v2
 

@@ -9,6 +9,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/test/integration/framework/imagetest"
+	"github.com/sigstore/sigstore-go/pkg/root"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -184,4 +185,61 @@ func Test_KeyAttestor_TlogRequired_InlineTrustedRootWithoutTlogs(t *testing.T) {
 	require.ErrorContains(t, err, "rekor client not provided")
 	assert.NotContains(t, err.Error(), "TUF")
 	assert.Zero(t, tufCalls.Load())
+}
+
+// Test_CertSignature_CertChainEnforcedWithInlineTrustedRoot covers the
+// combined certChain and inline trustedRoot constraint end to end through
+// VerifyImageSignature: a certificate-signed image signature with the tlog
+// ignored is accepted when its signer chains to both, and refused by
+// certificate validation when the signer chains only to the inline root.
+//
+// It uses a cosign .sig signature rather than a v0.3 bundle: cosign's bundle
+// verification requires at least one identity, which a certificate attestor
+// does not configure, so a certificate-signed bundle is refused before its
+// certificate is checked.
+func Test_CertSignature_CertChainEnforcedWithInlineTrustedRoot(t *testing.T) {
+	signer := imagetest.NewVirtualSigstore(t)
+	other := imagetest.NewVirtualSigstore(t)
+
+	var cas []root.CertificateAuthority
+	cas = append(cas, signer.FulcioCertificateAuthorities()...)
+	cas = append(cas, other.FulcioCertificateAuthorities()...)
+	tr, err := root.NewTrustedRoot(root.TrustedRootMediaType01, cas, nil, signer.TimestampingAuthorities(), nil)
+	require.NoError(t, err)
+	trustedRoot, err := tr.MarshalJSON()
+	require.NoError(t, err)
+
+	caRootPEM := func(vs *imagetest.VirtualSigstore) string {
+		fca, ok := vs.FulcioCertificateAuthorities()[0].(*root.FulcioCertificateAuthority)
+		require.True(t, ok)
+		return certPEM(fca.Root)
+	}
+
+	repo, _ := newBundleRegistry(t)
+	pushSubject(t, repo, "subject")
+	signLegacyKeyless(t, signer, repo, "subject")
+	img := fetchTestImage(t, repo.Tag("subject").String())
+
+	tests := []struct {
+		name        string
+		certChain   string
+		errContains string
+	}{
+		{name: "signer chains to the inline root and certChain", certChain: caRootPEM(signer)},
+		{name: "signer chains only to the inline root", certChain: caRootPEM(other), errContains: "leaf certificate verification failed"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tufCalls := stubTufUnreachable(t)
+			v := NewVerifier(nil, logr.Discard())
+			attestor := &v1beta1.Attestor{Name: "private-ca", Cosign: fastPathCertAttestor("", tt.certChain, string(trustedRoot))}
+			err := v.VerifyImageSignature(context.TODO(), img, attestor)
+			if tt.errContains == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tt.errContains)
+			}
+			assert.Zero(t, tufCalls.Load())
+		})
+	}
 }

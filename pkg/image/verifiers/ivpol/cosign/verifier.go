@@ -144,7 +144,7 @@ func (v *Verifier) buildCheckOptsWithBundleDetection(ctx context.Context, attest
 
 	bundles, hash := v.loadBundles(image.NameRef(), cOpts.RegistryClientOpts)
 	cOpts.NewBundleFormat = len(bundles) > 0
-	if cOpts.NewBundleFormat && shouldUseSignedTimestamps(cOpts.IgnoreTlog, cOpts.UseSignedTimestamps, cOpts.TrustedMaterial) {
+	if cOpts.NewBundleFormat && shouldUseSignedTimestamps(cOpts.IgnoreTlog, cOpts.UseSignedTimestamps, attestor.Keyless != nil, cOpts.TrustedMaterial) {
 		cOpts.UseSignedTimestamps = true
 	}
 
@@ -332,13 +332,23 @@ func verifyBundles(ctx context.Context, cOpts *cosign.CheckOpts, bundles []*sgbu
 // the TSAs in the trusted root) allows verifying the certificate was valid at
 // signing time.
 //
-// trustedMaterial must be populated (it is nil when checkOptions took the
-// skipSigstoreInfra fast path for key/cert attestors), since signed-timestamp
-// verification needs the trusted root's timestamp authorities; without it
-// cosign/sigstore-go panics on a nil TrustedMaterial rather than returning an
-// error.
-func shouldUseSignedTimestamps(ignoreTlog, useSignedTimestamps bool, trustedMaterial root.TrustedMaterial) bool {
-	return ignoreTlog && !useSignedTimestamps && trustedMaterial != nil
+// trustedMaterial must be populated, since signed-timestamp verification needs
+// the trusted root's timestamp authorities; without it cosign/sigstore-go
+// panics on a nil TrustedMaterial rather than returning an error. It is nil
+// when checkOptions took the skipSigstoreInfra fast path without an inline
+// trustedRoot to resolve.
+//
+// keyless must be true: only a keyless attestor verifies a short-lived Fulcio
+// leaf, and only there does cosign fall back to WithCurrentTime(). Key and
+// certificate attestors are excluded, including a certChain-only certificate
+// attestor, which leaves SigVerifier nil but takes its leaf from the bundle and
+// checks it against certChain, not against a Fulcio validity window. Enabling
+// signed timestamps for those attestors would add a WithSignedTimestamps(1)
+// requirement with nothing to gain, and a bundle carrying no RFC 3161
+// timestamp (cosign sign --key --tlog-upload=false) would stop verifying.
+// A nil SigVerifier is therefore not a reliable test for keyless.
+func shouldUseSignedTimestamps(ignoreTlog, useSignedTimestamps, keyless bool, trustedMaterial root.TrustedMaterial) bool {
+	return ignoreTlog && !useSignedTimestamps && keyless && trustedMaterial != nil
 }
 
 func (v *Verifier) VerifyImageSignature(ctx context.Context, image *imagedataloader.ImageData, attestor *policiesv1beta1.Attestor) error {

@@ -421,6 +421,7 @@ func TestShouldUseSignedTimestamps(t *testing.T) {
 		name                string
 		ignoreTlog          bool
 		useSignedTimestamps bool
+		keyless             bool
 		trustedMaterial     root.TrustedMaterial
 		wantUseSignedStamps bool
 	}{
@@ -428,6 +429,7 @@ func TestShouldUseSignedTimestamps(t *testing.T) {
 			name:                "bundle detected, tlog ignored, trusted material present -> enable signed timestamps",
 			ignoreTlog:          true,
 			useSignedTimestamps: false,
+			keyless:             true,
 			trustedMaterial:     trustedMaterial,
 			wantUseSignedStamps: true,
 		},
@@ -435,6 +437,7 @@ func TestShouldUseSignedTimestamps(t *testing.T) {
 			name:                "tlog not ignored -> keep default (current time) verification",
 			ignoreTlog:          false,
 			useSignedTimestamps: false,
+			keyless:             true,
 			trustedMaterial:     trustedMaterial,
 			wantUseSignedStamps: false,
 		},
@@ -442,6 +445,7 @@ func TestShouldUseSignedTimestamps(t *testing.T) {
 			name:                "trusted material nil (skipSigstoreInfra fast path) -> do not enable",
 			ignoreTlog:          true,
 			useSignedTimestamps: false,
+			keyless:             true,
 			trustedMaterial:     nil,
 			wantUseSignedStamps: false,
 		},
@@ -449,6 +453,19 @@ func TestShouldUseSignedTimestamps(t *testing.T) {
 			name:                "already using signed timestamps -> no-op",
 			ignoreTlog:          true,
 			useSignedTimestamps: true,
+			keyless:             true,
+			trustedMaterial:     trustedMaterial,
+			wantUseSignedStamps: false,
+		},
+		{
+			// Key and certificate attestors verify against their own key or certChain,
+			// not a Fulcio validity window. Enabling signed timestamps here would
+			// require an RFC 3161 timestamp the bundle need not carry. This covers a
+			// certChain-only certificate attestor too, which leaves SigVerifier nil.
+			name:                "key or certificate attestor with inline trusted root -> do not enable",
+			ignoreTlog:          true,
+			useSignedTimestamps: false,
+			keyless:             false,
 			trustedMaterial:     trustedMaterial,
 			wantUseSignedStamps: false,
 		},
@@ -456,7 +473,7 @@ func TestShouldUseSignedTimestamps(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := shouldUseSignedTimestamps(tc.ignoreTlog, tc.useSignedTimestamps, tc.trustedMaterial)
+			got := shouldUseSignedTimestamps(tc.ignoreTlog, tc.useSignedTimestamps, tc.keyless, tc.trustedMaterial)
 			assert.Equal(t, tc.wantUseSignedStamps, got)
 		})
 	}
@@ -748,7 +765,13 @@ func TestVerifyImageSignature_ErrorCases(t *testing.T) {
 		v := Verifier{log: logr.Discard()}
 		err = v.VerifyImageSignature(context.TODO(), img, attestor)
 		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to verify cosign signatures")
+		// A key attestor with no verifier material is now rejected while building
+		// the options, like the malformed-key case above, instead of reaching
+		// cosign and failing there. Both fail closed; rejecting it up front gives
+		// a message that names the misconfiguration, and keeps an inline
+		// trustedRoot from being the only trust material left on this path.
+		assert.Contains(t, err.Error(), "failed to build cosign verification opts")
+		assert.Contains(t, err.Error(), "key attestor requires one of data, kms or expression")
 	})
 }
 
