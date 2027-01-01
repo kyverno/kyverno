@@ -36,7 +36,10 @@ func Command() *cobra.Command {
 			if output == "" {
 				_, err := fmt.Fprintf(cmd.OutOrStdout(), "Version: %s\nTime: %s\nGit commit ID: %s\n",
 					version.Version(), version.Time(), version.Hash())
-				return err
+				if err != nil {
+					return fmt.Errorf("failed to write version output: %w", err)
+				}
+				return nil
 			}
 
 			info := versionInfo{
@@ -54,7 +57,10 @@ func Command() *cobra.Command {
 				return fmt.Errorf("failed to marshal version to %s: %w", output, err)
 			}
 			_, err = fmt.Fprintln(cmd.OutOrStdout(), string(data))
-			return err
+			if err != nil {
+				return fmt.Errorf("failed to write version output: %w", err)
+			}
+			return nil
 		},
 	}
 	cmd.Flags().StringVarP(&output, "output", "o", "", fmt.Sprintf("Output format (%s)", strings.Join(outputFormats.Names(""), ", ")))

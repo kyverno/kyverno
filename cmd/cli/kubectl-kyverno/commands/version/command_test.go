@@ -83,7 +83,9 @@ func TestCommandOutputError(t *testing.T) {
 			cmd.SetArgs(tt.args)
 			cmd.SetOut(failingWriter{})
 			cmd.SetErr(io.Discard)
-			assert.ErrorIs(t, cmd.Execute(), io.ErrClosedPipe)
+			err := cmd.Execute()
+			assert.ErrorIs(t, err, io.ErrClosedPipe)
+			assert.EqualError(t, err, "failed to write version output: "+io.ErrClosedPipe.Error())
 		})
 	}
 }
