@@ -1,7 +1,13 @@
 # AGENTS.md — pkg/controllers/metrics/policyexception
 
 - Callback-only controller: no `Run`, no queue. `NewController` registers a scrape-time OTel callback over the `policies.kyverno.io/v1beta1` PolicyException lister.
-- Call `NewController` before the first `StartInformersAndWaitForCacheSync` in `cmd/kyverno/main.go`; `.Lister()` is what registers the informer with the factory.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:208af630a15f1d1a4446785671697c7f45453aeec5946cbbd05b90cba306d99d -->
+
+- Call `NewController` before the first `internal.StartInformersAndWaitForCacheSync` that starts `kyvernoInformer` in `cmd/kyverno/main.go`; `.Lister()` is what registers the informer with the factory.
+
+<!-- /coderabbit-ai-generated:v1 -->
 - Gated in `main.go` on `internal.PolicyExceptionEnabled()` and `!internal.MetricsExportDisabled()`; not leader-elected, so every replica reports identical series (take `max`, not `sum`).
 - `NewController` discovers the PolicyException API first and registers nothing if it is absent: an informer for a missing CRD never syncs and would hang the unbounded startup cache sync.
 - Dedupe `policyRefs` per exception: duplicate attribute sets in one callback are undefined in the SDK.
