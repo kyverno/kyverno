@@ -1734,6 +1734,23 @@ func Test_Apply_PoliciesWithCRD(t *testing.T) {
 				},
 			}},
 		},
+		{
+			config: ApplyCommandConfig{
+				PolicyPaths:   []string{"../../_testdata/apply/test-5/policy/policy.yml"},
+				ResourcePaths: []string{"../../_testdata/apply/test-5/resources/resource.yml"},
+				CrdPaths:      []string{"../../_testdata/apply/test-5/crd/crd.yml"},
+				PolicyReport:  true,
+			},
+			expectedReports: []openreportsv1alpha1.Report{{
+				Summary: openreportsv1alpha1.ReportSummary{
+					Pass:  1,
+					Fail:  0,
+					Skip:  0,
+					Error: 0,
+					Warn:  0,
+				},
+			}},
+		},
 	}
 
 	for _, tc := range testcases {

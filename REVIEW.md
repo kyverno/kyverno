@@ -57,7 +57,8 @@ own comment) is a lead to verify against the actual code, not a verdict to rubbe
   [docs/context/shared/api-versioning.md](docs/context/shared/api-versioning.md) for the full rules and a worked
   example of a version's actual lifecycle being messier than the general rule suggests in isolation.
 - **A CRD schema change touches more files than `config/crds/`.** The generated CRD YAML for a given kind is
-  duplicated into `config/crds/`, `cmd/cli/kubectl-kyverno/data/crds/` (the CLI's offline copy), the Helm chart
+  duplicated into `config/crds/`, `cmd/cli/kubectl-kyverno/data/crds/` (the CLI's offline policy schema copy;
+  report CRDs used only for offline discovery live in `cmd/cli/kubectl-kyverno/data/crds-discovery/`), the Helm chart
   under `charts/kyverno/charts/crds/templates/`, and the install manifest `config/install-latest-testing.yaml` —
   all four move together under `make codegen-all-code` (its `codegen-crds-all`, `codegen-cli-all`,
   `codegen-helm-all`, and `codegen-manifest-all` sub-targets each cover one). If a reviewer only checks `config/crds/`

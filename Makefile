@@ -649,9 +649,12 @@ codegen-cli-api-group-resources: $(KIND)
 codegen-cli-crds: ## Copy generated CRDs to embed in the CLI
 codegen-cli-crds: codegen-crds-kyverno
 codegen-cli-crds: codegen-crds-policies
+codegen-cli-crds: codegen-crds-policyreport
+codegen-cli-crds: codegen-crds-reports
 codegen-cli-crds: codegen-crds-cli
 	@echo Copy generated CRDs to embed in the CLI... >&2
 	@rm -rf cmd/cli/kubectl-kyverno/data/crds && mkdir -p cmd/cli/kubectl-kyverno/data/crds
+	@rm -rf cmd/cli/kubectl-kyverno/data/crds-discovery && mkdir -p cmd/cli/kubectl-kyverno/data/crds-discovery
 	@cp config/crds/kyverno/kyverno.io_clusterpolicies.yaml cmd/cli/kubectl-kyverno/data/crds
 	@cp config/crds/kyverno/kyverno.io_policies.yaml cmd/cli/kubectl-kyverno/data/crds
 	@cp config/crds/kyverno/kyverno.io_policyexceptions.yaml cmd/cli/kubectl-kyverno/data/crds
@@ -668,6 +671,10 @@ codegen-cli-crds: codegen-crds-cli
 	@cp config/crds/policies.kyverno.io/policies.kyverno.io_namespacedimagevalidatingpolicies.yaml cmd/cli/kubectl-kyverno/data/crds
 	@cp config/crds/policies.kyverno.io/policies.kyverno.io_deletingpolicies.yaml cmd/cli/kubectl-kyverno/data/crds
 	@cp config/crds/policies.kyverno.io/policies.kyverno.io_namespaceddeletingpolicies.yaml cmd/cli/kubectl-kyverno/data/crds
+	@cp config/crds/policyreport/wgpolicyk8s.io_clusterpolicyreports.yaml cmd/cli/kubectl-kyverno/data/crds-discovery
+	@cp config/crds/policyreport/wgpolicyk8s.io_policyreports.yaml cmd/cli/kubectl-kyverno/data/crds-discovery
+	@cp config/crds/reports/reports.kyverno.io_clusterephemeralreports.yaml cmd/cli/kubectl-kyverno/data/crds-discovery
+	@cp config/crds/reports/reports.kyverno.io_ephemeralreports.yaml cmd/cli/kubectl-kyverno/data/crds-discovery
 	@cp cmd/cli/kubectl-kyverno/config/crds/* cmd/cli/kubectl-kyverno/data/crds
 
 .PHONY: codegen-cli-docs

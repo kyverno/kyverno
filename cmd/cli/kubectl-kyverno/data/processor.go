@@ -5,17 +5,16 @@ import (
 )
 
 var (
-	processor     *crdProcessor
-	processorOnce sync.Once
-	procMu        sync.RWMutex
+	processor *crdProcessor
+	procMu    sync.RWMutex
 )
 
+// InjectProcessor installs p as the process-wide CRD processor, replacing any previously injected
+// one so each CLI test case starts with its own CRD scope set.
 func InjectProcessor(p *crdProcessor) {
-	processorOnce.Do(func() {
-		procMu.Lock()
-		defer procMu.Unlock()
-		processor = p
-	})
+	procMu.Lock()
+	defer procMu.Unlock()
+	processor = p
 }
 
 func GetProcessor() *crdProcessor {

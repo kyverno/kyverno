@@ -1,0 +1,17 @@
+apiVersion: cli.kyverno.io/v1alpha1
+clusterResources:
+- clusterresources.yaml
+kind: Test
+metadata:
+  name: namespaced-cross-scope-cluster-resources
+policies:
+- policy.yaml
+resources:
+- resources.yaml
+results:
+- isGeneratingPolicy: true
+  kind: ConfigMap
+  policy: tenant-ns/ns-gen-list
+  resources:
+  - trigger-cm
+  result: error
