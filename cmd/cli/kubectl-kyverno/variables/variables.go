@@ -73,13 +73,16 @@ func (v Variables) Namespace(name string) *corev1.Namespace {
 // GlobalOperation returns the admission operation declared via the
 // `request.operation` global value, or an empty string if unset.
 func (v Variables) GlobalOperation() string {
-	if v.values == nil {
+	if v.values == nil || v.values.GlobalValues == nil {
 		return ""
 	}
-	if op, ok := v.values.GlobalValues["request.operation"]; ok {
-		if s, ok := op.(string); ok {
-			return s
+	if reqMap, ok := v.values.GlobalValues["request"].(map[string]interface{}); ok {
+		if op, ok := reqMap["operation"].(string); ok && op != "" {
+			return op
 		}
+	}
+	if op, ok := v.values.GlobalValues["request.operation"].(string); ok {
+		return op
 	}
 	return ""
 }
