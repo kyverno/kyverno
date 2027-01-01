@@ -203,6 +203,47 @@ func TestMapGenerationSkipReason(t *testing.T) {
 			wantSkip:   true,
 			wantReason: "skip generating MutatingAdmissionPolicy: pod controllers autogen is enabled.",
 		},
+		{
+			name: "generation enabled with admission evaluation disabled",
+			policy: &policiesv1beta1.MutatingPolicy{
+				Spec: policiesv1beta1.MutatingPolicySpec{
+					AutogenConfiguration: mapGenEnabled(),
+					EvaluationConfiguration: &policiesv1beta1.MutatingPolicyEvaluationConfiguration{
+						Admission: &policiesv1beta1.AdmissionConfiguration{
+							Enabled: ptr.To(false),
+						},
+					},
+				},
+			},
+			wantSkip:   true,
+			wantReason: "skip generating MutatingAdmissionPolicy: admission evaluation is disabled.",
+		},
+		{
+			name: "generation enabled with targetMatchConstraints resourceRules",
+			policy: &policiesv1beta1.MutatingPolicy{
+				Spec: policiesv1beta1.MutatingPolicySpec{
+					AutogenConfiguration: mapGenEnabled(),
+					TargetMatchConstraints: &policiesv1beta1.TargetMatchConstraints{
+						MatchResources: *podsMatchConstraints(),
+					},
+				},
+			},
+			wantSkip:   true,
+			wantReason: "skip generating MutatingAdmissionPolicy: targetMatchConstraints is configured for mutateExisting.",
+		},
+		{
+			name: "generation enabled with targetMatchConstraints expression",
+			policy: &policiesv1beta1.MutatingPolicy{
+				Spec: policiesv1beta1.MutatingPolicySpec{
+					AutogenConfiguration: mapGenEnabled(),
+					TargetMatchConstraints: &policiesv1beta1.TargetMatchConstraints{
+						Expression: `object.metadata.namespace == "default"`,
+					},
+				},
+			},
+			wantSkip:   true,
+			wantReason: "skip generating MutatingAdmissionPolicy: targetMatchConstraints is configured for mutateExisting.",
+		},
 	}
 
 	for _, tt := range tests {
@@ -378,6 +419,73 @@ func TestHandleMAPGeneration_ExistingMAPDeletedOnOversizedCELException(t *testin
 	condStatus := updated.Status.GetConditionStatus()
 	assert.Contains(t, condStatus.Message, "skip generating MutatingAdmissionPolicy:")
 	assert.Contains(t, condStatus.Message, "exceeding the Kubernetes CEL code point limit (100000)")
+}
+
+func TestHandleMAPGeneration_DeletesExistingMAPWhenAdmissionDisabledOrTargetMatchConfigured(t *testing.T) {
+	tests := []struct {
+		name           string
+		mutateSpec     func(*policiesv1beta1.MutatingPolicySpec)
+		wantMsgContain string
+	}{
+		{
+			name: "admission evaluation disabled",
+			mutateSpec: func(spec *policiesv1beta1.MutatingPolicySpec) {
+				spec.EvaluationConfiguration = &policiesv1beta1.MutatingPolicyEvaluationConfiguration{
+					Admission: &policiesv1beta1.AdmissionConfiguration{Enabled: ptr.To(false)},
+				}
+			},
+			wantMsgContain: "admission evaluation is disabled.",
+		},
+		{
+			name: "targetMatchConstraints configured",
+			mutateSpec: func(spec *policiesv1beta1.MutatingPolicySpec) {
+				spec.TargetMatchConstraints = &policiesv1beta1.TargetMatchConstraints{
+					MatchResources: *podsMatchConstraints(),
+				}
+			},
+			wantMsgContain: "targetMatchConstraints is configured for mutateExisting.",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			cfg := mapGenEnabled()
+			cfg.PodControllers = &policiesv1beta1.PodControllersGenerationConfiguration{
+				Controllers: []string{},
+			}
+			mpol := &policiesv1beta1.MutatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-mutate-pods"},
+				Spec: policiesv1beta1.MutatingPolicySpec{
+					AutogenConfiguration: cfg,
+					MatchConstraints:     podsMatchConstraints(),
+				},
+				Status: policiesv1beta1.MutatingPolicyStatus{Generated: true},
+			}
+			tt.mutateSpec(&mpol.Spec)
+
+			existingMAP := &admissionregistrationv1beta1.MutatingAdmissionPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "mpol-test-mutate-pods"},
+			}
+			existingBinding := &admissionregistrationv1beta1.MutatingAdmissionPolicyBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: "mpol-test-mutate-pods-binding"},
+			}
+
+			c, kubeClient, kyvernoClient := newMAPTestController(t, mpol, existingMAP, existingBinding)
+			require.NoError(t, c.handleMAPGeneration(ctx, mpol))
+
+			_, mapErr := kubeClient.AdmissionregistrationV1beta1().MutatingAdmissionPolicies().Get(ctx, "mpol-test-mutate-pods", metav1.GetOptions{})
+			assert.True(t, apierrors.IsNotFound(mapErr), "existing MutatingAdmissionPolicy must be deleted: got %v", mapErr)
+
+			_, bindingErr := kubeClient.AdmissionregistrationV1beta1().MutatingAdmissionPolicyBindings().Get(ctx, "mpol-test-mutate-pods-binding", metav1.GetOptions{})
+			assert.True(t, apierrors.IsNotFound(bindingErr), "existing MutatingAdmissionPolicyBinding must be deleted: got %v", bindingErr)
+
+			updated, err := kyvernoClient.PoliciesV1beta1().MutatingPolicies().Get(ctx, "test-mutate-pods", metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.False(t, updated.Status.Generated)
+			assert.Contains(t, updated.Status.GetConditionStatus().Message, tt.wantMsgContain)
+		})
+	}
 }
 
 func TestHandleMAPGeneration_CompensatingControlsPreserveMAP(t *testing.T) {

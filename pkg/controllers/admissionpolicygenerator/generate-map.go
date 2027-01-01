@@ -206,6 +206,12 @@ func mapGenerationSkipReason(mpol *policiesv1beta1.MutatingPolicy) (string, erro
 	if !mpol.GetSpec().GenerateMutatingAdmissionPolicyEnabled() {
 		return "skip generating MutatingAdmissionPolicy: not enabled.", nil
 	}
+	if !mpol.GetSpec().AdmissionEnabled() {
+		return "skip generating MutatingAdmissionPolicy: admission evaluation is disabled.", nil
+	}
+	if target := mpol.GetSpec().TargetMatchConstraints; target != nil && (len(target.ResourceRules) > 0 || target.Expression != "") {
+		return "skip generating MutatingAdmissionPolicy: targetMatchConstraints is configured for mutateExisting.", nil
+	}
 	if ec := mpol.GetSpec().EvaluationConfiguration; ec != nil && ec.UseServerSideApply {
 		return "skip generating MutatingAdmissionPolicy: useServerSideApply is enabled, which mutates atomic fields that a native MutatingAdmissionPolicy rejects.", nil
 	}
