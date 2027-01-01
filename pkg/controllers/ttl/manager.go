@@ -27,14 +27,21 @@ import (
 type stopFunc = context.CancelFunc
 
 const (
-	Workers        = 3
-	ControllerName = "ttl-controller-manager"
+	Workers            = 3
+	ControllerName     = "ttl-controller-manager"
+	permissionCacheTTL = 5 * time.Minute
 )
+
+type permissionResult struct {
+	allowed   bool
+	expiresAt time.Time
+}
 
 type manager struct {
 	metadataClient  metadata.Interface
 	discoveryClient discovery.DiscoveryInterface
 	checker         checker.AuthChecker
+	permissions     map[schema.GroupVersionResource]permissionResult
 	resController   map[schema.GroupVersionResource]stopFunc
 	logger          logr.Logger
 	interval        time.Duration
@@ -95,14 +102,13 @@ func (m *manager) Run(ctx context.Context, worker int) {
 	}
 }
 
-func (m *manager) getDesiredState() (sets.Set[schema.GroupVersionResource], error) {
+func (m *manager) getDesiredState(ctx context.Context) (sets.Set[schema.GroupVersionResource], error) {
 	// Get the list of resources currently present in the cluster
 	newresources, err := discoverResources(m.logger, m.discoveryClient)
 	if err != nil {
 		return nil, err
 	}
-	validResources := m.filterPermissionsResource(newresources)
-	return sets.New(validResources...), nil
+	return m.filterPermissionsResource(ctx, newresources), nil
 }
 
 func (m *manager) getObservedState() (sets.Set[schema.GroupVersionResource], error) {
@@ -207,14 +213,32 @@ func (m *manager) start(ctx context.Context, gvr schema.GroupVersionResource, wo
 	return nil
 }
 
-func (m *manager) filterPermissionsResource(resources []schema.GroupVersionResource) []schema.GroupVersionResource {
-	validResources := []schema.GroupVersionResource{}
+func (m *manager) filterPermissionsResource(ctx context.Context, resources []schema.GroupVersionResource) sets.Set[schema.GroupVersionResource] {
+	// Only the reconciliation loop uses this cache. Rebuild it each pass to
+	// forget resources that disappeared from discovery and retry failed checks.
+	next := make(map[schema.GroupVersionResource]permissionResult, len(resources))
+	validResources := sets.New[schema.GroupVersionResource]()
+	now := time.Now()
 	for _, resource := range resources {
-		// Check if the service account has the necessary permissions
-		if HasResourcePermissions(m.logger, resource, m.checker) {
-			validResources = append(validResources, resource)
+		result, ok := m.permissions[resource]
+		cacheable := true
+		if !ok || !now.Before(result.expiresAt) {
+			var err error
+			result.allowed, cacheable, err = checkResourcePermissions(ctx, resource, m.checker)
+			if err != nil {
+				m.logger.Error(err, "failed to check permissions", "gvr", resource)
+				continue
+			}
+			result.expiresAt = now.Add(permissionCacheTTL)
+		}
+		if cacheable {
+			next[resource] = result
+		}
+		if result.allowed {
+			validResources.Insert(resource)
 		}
 	}
+	m.permissions = next
 	return validResources
 }
 
@@ -230,7 +254,7 @@ func (m *manager) report(ctx context.Context, observer metric.Observer) error {
 func (m *manager) reconcile(ctx context.Context, workers int) error {
 	defer m.logger.V(3).Info("manager reconciliation done")
 	m.logger.V(3).Info("beginning reconciliation", "interval", m.interval)
-	desiredState, err := m.getDesiredState()
+	desiredState, err := m.getDesiredState(ctx)
 	if err != nil {
 		return err
 	}
