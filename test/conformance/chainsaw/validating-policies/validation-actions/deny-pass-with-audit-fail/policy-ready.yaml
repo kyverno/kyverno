@@ -1,0 +1,27 @@
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: blocked-state-audit-env
+status:
+  conditionStatus:
+    (conditions[?type == 'WebhookConfigured']):
+    - reason: Succeeded
+      status: "True"
+    (conditions[?type == 'RBACPermissionsGranted']):
+    - message: Background scanning disabled; reporting permissions not required.
+      status: "True"
+    ready: true
+---
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: blocked-state-deny-team
+status:
+  conditionStatus:
+    (conditions[?type == 'WebhookConfigured']):
+    - reason: Succeeded
+      status: "True"
+    (conditions[?type == 'RBACPermissionsGranted']):
+    - message: Background scanning disabled; reporting permissions not required.
+      status: "True"
+    ready: true

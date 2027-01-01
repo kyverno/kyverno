@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Event
+metadata:
+  namespace: default
+involvedObject:
+  apiVersion: policies.kyverno.io/v1beta1
+  kind: ValidatingPolicy
+  name: blocked-state-deny-team
+related:
+  kind: ConfigMap
+  name: blocked-state-denied
+reason: PolicyViolation
+action: Resource Blocked
+reportingComponent: kyverno-admission
+type: Warning
