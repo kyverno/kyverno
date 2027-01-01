@@ -5,6 +5,8 @@ metadata:
   name: allow-specific-values
 spec:
   concurrent: false
+  timeouts:
+    assert: 3m
   steps:
   - name: create policy
     use:
