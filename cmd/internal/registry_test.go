@@ -632,7 +632,10 @@ func TestSetRegistryResponseHeaderTimeout(t *testing.T) {
 	assert.Equal(t, time.Duration(0), regcreds.DefaultTransport.ResponseHeaderTimeout)
 }
 
-func TestRegistryResponseHeaderTimeoutAppliesToAllPaths(t *testing.T) {
+// TestRegistryResponseHeaderTimeoutAppliesToDefaultOpts covers registry calls that
+// use regcreds.DefaultOpts(). TestSetupRegistryClientAppliesResponseHeaderTimeout
+// covers the client that setupRegistryClient builds.
+func TestRegistryResponseHeaderTimeoutAppliesToDefaultOpts(t *testing.T) {
 	// DefaultTransport is process-global, so this test must not run in parallel.
 	setupRegistryTimeoutTest(t)
 
