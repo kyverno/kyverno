@@ -37,6 +37,9 @@ var KeyAlgorithms = map[string]KeyAlgorithm{
 	"ED25519": Ed25519,
 }
 
+// certBackdate is how far a new CA's NotBefore is set in the past, to tolerate clock skew
+const certBackdate = time.Hour
+
 // generatePrivateKey generates a new private key based on the specified algorithm
 func generatePrivateKey(algorithm KeyAlgorithm) (crypto.PrivateKey, error) {
 	switch algorithm {
@@ -79,7 +82,7 @@ func getKeyAlgorithm(key crypto.PrivateKey) KeyAlgorithm {
 // it will be used to sign the webhook server certificate
 func generateCA(key crypto.PrivateKey, certValidityDuration time.Duration, algorithm KeyAlgorithm) (crypto.PrivateKey, *x509.Certificate, error) {
 	now := time.Now()
-	begin, end := now.Add(-1*time.Hour), now.Add(certValidityDuration)
+	begin, end := now.Add(-certBackdate), now.Add(certValidityDuration)
 
 	if key == nil {
 		newKey, err := generatePrivateKey(algorithm)

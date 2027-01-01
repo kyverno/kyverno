@@ -10,6 +10,7 @@ import (
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/admissionpolicy"
+	celautogen "github.com/kyverno/kyverno/pkg/cel/autogen"
 	"github.com/kyverno/kyverno/pkg/cel/autogen/extract"
 	celcompiler "github.com/kyverno/kyverno/pkg/cel/compiler"
 	"github.com/kyverno/kyverno/pkg/cel/engine"
@@ -52,6 +53,10 @@ func NewEngine(provider Provider, nsResolver engine.NamespaceResolver, matcher m
 	}
 }
 
+// newActivationBuilder constructs the ActivationBuilder for an admission review.
+// Swapped in unit tests to observe builder instantiation and assembly across Handle.
+var newActivationBuilder = celcompiler.NewActivationBuilder
+
 func (e *engineImpl) Handle(ctx context.Context, request EngineRequest, predicate Predicate) (EngineResponse, error) {
 	// A shared CEL cost budget for every policy this call evaluates (requestbudget.Ensure
 	// is a no-op if the webhook handler already set one on ctx).
@@ -66,7 +71,10 @@ func (e *engineImpl) Handle(ctx context.Context, request EngineRequest, predicat
 	if request.JsonPayload != nil {
 		response.Resource = request.JsonPayload
 		for _, policy := range policies {
-			response.Policies = append(response.Policies, e.handlePolicy(ctx, policy, request.JsonPayload.Object, nil, nil, nil, nil, request.Context))
+			if predicate != nil && !predicate(policy.Policy) {
+				continue
+			}
+			response.Policies = append(response.Policies, e.handlePolicy(ctx, policy, request.JsonPayload.Object, nil, nil, nil, nil, nil, request.Context))
 		}
 		annotateTraces(&response)
 		return response, nil
@@ -117,6 +125,7 @@ func (e *engineImpl) Handle(ctx context.Context, request EngineRequest, predicat
 	requestMapFn := sync.OnceValues(func() (map[string]any, error) {
 		return celcompiler.BuildRawRequestMap(&request.Request)
 	})
+	activationBuilder := newActivationBuilder(attr, &request.Request, namespace, requestMapFn, celcompiler.BuildRawRequestMap)
 	// evaluate policies
 	for _, policy := range policies {
 		if predicate != nil && !predicate(policy.Policy) {
@@ -124,7 +133,7 @@ func (e *engineImpl) Handle(ctx context.Context, request EngineRequest, predicat
 		}
 
 		startTime := time.Now()
-		pol := e.handlePolicy(ctx, policy, nil, attr, &request.Request, namespace, requestMapFn, request.Context)
+		pol := e.handlePolicy(ctx, policy, nil, attr, &request.Request, namespace, activationBuilder, requestMapFn, request.Context)
 		for i, rule := range pol.Rules {
 			pol.Rules[i] = rule.WithStats(engineapi.NewExecutionStats(startTime, time.Now()))
 		}
@@ -156,7 +165,8 @@ func annotateTraces(response *EngineResponse) {
 	}
 }
 
-func (e *engineImpl) handlePolicy(ctx context.Context, policy Policy, jsonPayload any, attr admission.Attributes, request *admissionv1.AdmissionRequest, namespace runtime.Object, requestMapFn func() (map[string]any, error), context libs.Context) engine.ValidatingPolicyResponse {
+// handlePolicy matches and evaluates a single ValidatingPolicy using the shared activationBuilder.
+func (e *engineImpl) handlePolicy(ctx context.Context, policy Policy, jsonPayload any, attr admission.Attributes, request *admissionv1.AdmissionRequest, namespace runtime.Object, activationBuilder celcompiler.ActivationBuilder, requestMapFn func() (map[string]any, error), context libs.Context) engine.ValidatingPolicyResponse {
 	response := engine.ValidatingPolicyResponse{
 		Actions: policy.Actions,
 		Policy:  policy.Policy,
@@ -196,11 +206,10 @@ func (e *engineImpl) handlePolicy(ctx context.Context, policy Policy, jsonPayloa
 		// requestMapFn above - it must not be forwarded here.
 		result, err = e.evaluateExtracted(ctx, policy, attr, request, namespace, context)
 	default:
-		result, err = policy.CompiledPolicy.Evaluate(ctx, nil, attr, request, namespace, requestMapFn, context)
+		result, err = policy.CompiledPolicy.EvaluateWithActivation(ctx, nil, attr, request, namespace, activationBuilder, requestMapFn, context)
 	}
-	// TODO: error is about match conditions here ?
 	if err != nil {
-		response.Rules = handlers.WithResponses(engineapi.RuleError("evaluation", engineapi.Validation, "failed to load context", err, nil))
+		response.Rules = handlers.WithResponses(engineapi.RuleError("evaluation", engineapi.Validation, "failed to evaluate policy", err, nil))
 	} else if result == nil || result.Skipped {
 		response.Rules = append(response.Rules, *engineapi.RuleSkip("", engineapi.Validation, "skip", nil).WithSkipReason(engineapi.SkipReasonMatchConditions))
 	} else if len(result.Exceptions) > 0 {
@@ -321,6 +330,41 @@ func exceptionVerdict(rules []engineapi.RuleResponse) trace.VerdictTrace {
 	return verdict
 }
 
+// isBuiltInController reports whether resource is a pod controller autogen has rewrite rules for.
+func isBuiltInController(resource schema.GroupVersionResource) bool {
+	config := celautogen.ConfigsMap[resource.Resource]
+	return config != nil && config.Target.Group == resource.Group
+}
+
+// keepWorkloadIdentity restores on the synthesized request what the rewritten rules of a built-in
+// controller see: the workload's kind, resource and name, on the request and on object and
+// oldObject. Match conditions written against them must not stop matching because an expression
+// elsewhere moved the policy to extraction mode.
+func keepWorkloadIdentity(attr, synthAttr admission.Attributes, synthesized, workload *admissionv1.AdmissionRequest) {
+	// the objects are shared with synthesized.Object and synthesized.OldObject
+	keepObjectIdentity(synthAttr.GetObject(), attr.GetObject())
+	keepObjectIdentity(synthAttr.GetOldObject(), attr.GetOldObject())
+	if synthesized == nil || workload == nil {
+		return
+	}
+	synthesized.Kind, synthesized.RequestKind = workload.Kind, workload.RequestKind
+	synthesized.Resource, synthesized.RequestResource = workload.Resource, workload.RequestResource
+	synthesized.Name = workload.Name
+}
+
+// keepObjectIdentity gives a synthesized Pod the apiVersion, kind and name of its workload. The
+// rest of its metadata stays the template's, as under the rewrite.
+func keepObjectIdentity(synthesized, workload runtime.Object) {
+	pod, ok := synthesized.(*unstructured.Unstructured)
+	source, sourceOk := workload.(*unstructured.Unstructured)
+	if !ok || !sourceOk || pod == nil || source == nil || len(source.Object) == 0 {
+		return
+	}
+	pod.SetAPIVersion(source.GetAPIVersion())
+	pod.SetKind(source.GetKind())
+	pod.SetName(source.GetName())
+}
+
 // evaluateExtracted implements ExtractionMode: instead of evaluating
 // CompiledPolicy against the real admitted object (a custom workload CRD,
 // whose shape CompiledPolicy's Pod-targeted rule knows nothing about), it
@@ -359,6 +403,11 @@ func (e *engineImpl) evaluateExtracted(ctx context.Context, policy Policy, attr 
 			otherByPath[t.Path] = t
 		}
 	}
+	// exceptions match the workload's own admission request, not the synthesized Pod's; built
+	// at most once, and only if an exception is evaluated
+	workloadRequest := sync.OnceValues(func() (map[string]any, error) {
+		return celcompiler.BuildRawRequestMap(request)
+	})
 	var (
 		last          *compiler.EvaluationResult
 		lastSkipped   *compiler.EvaluationResult
@@ -369,20 +418,25 @@ func (e *engineImpl) evaluateExtracted(ctx context.Context, policy Policy, attr 
 		if o, ok := otherByPath[tpl.Path]; ok {
 			otherTpl = &o
 		}
-		var synthAttr admission.Attributes
+		newTpl, oldTpl := &tpl, otherTpl
 		if usingOld {
 			// The template found belongs to oldObject; keep it there so the
 			// synthesized Pod mirrors a real DELETE (object nil, oldObject set).
-			synthAttr = extract.SynthesizePodAttributes(otherTpl, &tpl, attr)
-		} else {
-			synthAttr = extract.SynthesizePodAttributes(&tpl, otherTpl, attr)
+			newTpl, oldTpl = otherTpl, &tpl
 		}
+		synthAttr := extract.SynthesizePodAttributes(newTpl, oldTpl, attr)
 		synthRequest := extract.SynthesizePodAdmissionRequest(request, synthAttr)
+		if policy.Aliased && isBuiltInController(attr.GetResource()) {
+			keepWorkloadIdentity(attr, synthAttr, synthRequest, request)
+		}
+		// The policy evaluates the synthesized Pod, but its exceptions keep
+		// matching the workload, as they do for the built-in pod controllers.
+		tplCtx := celcompiler.WithExceptionTarget(ctx, extract.ExceptionTarget(newTpl, oldTpl, newObj, oldObj, workloadRequest))
 		// nil requestMap: the synthesized request embeds a different
 		// object/oldObject than the outer hoisted map, so it must be
 		// rebuilt from scratch for each synthetic Pod (see prepareK8sData's
 		// nil-fallback).
-		result, err := policy.CompiledPolicy.Evaluate(ctx, nil, synthAttr, synthRequest, namespace, nil, context)
+		result, err := policy.CompiledPolicy.Evaluate(tplCtx, nil, synthAttr, synthRequest, namespace, nil, context)
 		if err != nil {
 			err = fmt.Errorf("pod template at %s: %w", tpl.Path, err)
 			// result is nil here unless tracing is on, in which case it carries what was traced
@@ -428,7 +482,10 @@ func (e *engineImpl) evaluateExtracted(ctx context.Context, policy Policy, attr 
 		}
 		last = result
 	}
-	if last == nil && len(allExceptions) > 0 {
+	// No template failed. An exempted template outranks a passing one: the
+	// workload is only admitted because of the exception, so it must still be
+	// reported, the same as when the exempted template is the only one.
+	if len(allExceptions) > 0 {
 		return &compiler.EvaluationResult{Exceptions: allExceptions}, nil
 	}
 	if last == nil && lastSkipped != nil {

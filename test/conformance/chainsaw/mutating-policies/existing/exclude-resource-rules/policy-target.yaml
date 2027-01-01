@@ -1,0 +1,19 @@
+apiVersion: policies.kyverno.io/v1beta1
+kind: MutatingPolicy
+metadata: {name: mpol-exclude-target}
+spec:
+  evaluation: {mutateExisting: {enabled: true}}
+  matchConstraints:
+    objectSelector: {matchLabels: {suite: target}}
+    resourceRules:
+    - {apiGroups: [""], apiVersions: ["v1"], operations: ["CREATE","UPDATE"], resources: ["configmaps"]}
+  targetMatchConstraints:
+    objectSelector: {matchLabels: {suite: target}}
+    resourceRules:
+    - {apiGroups: [""], apiVersions: ["v1"], operations: ["CREATE","UPDATE"], resources: ["configmaps"]}
+    excludeResourceRules:
+    - {apiGroups: [""], apiVersions: ["v1"], operations: ["CREATE","UPDATE"], resources: ["configmaps"], resourceNames: ["protected-target"]}
+  mutations:
+  - patchType: ApplyConfiguration
+    applyConfiguration:
+      expression: 'Object{metadata: Object.metadata{labels: Object.metadata.labels{mutated: "true"}}}'

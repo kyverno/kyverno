@@ -2,17 +2,20 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 
 	policieskyvernoio "github.com/kyverno/api/api/policies.kyverno.io"
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
+	celcompiler "github.com/kyverno/kyverno/pkg/cel/compiler"
 	celengine "github.com/kyverno/kyverno/pkg/cel/engine"
 	"github.com/kyverno/kyverno/pkg/cel/matching"
 	"github.com/kyverno/kyverno/pkg/cel/policies/vpol/compiler"
 	"github.com/kyverno/kyverno/pkg/cel/trace"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
+	imageverifycache "github.com/kyverno/kyverno/pkg/image/verification/cache"
 	reportutils "github.com/kyverno/kyverno/pkg/utils/report"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -22,7 +25,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apiserver/pkg/admission"
 )
 
 // buildJSONPolicy creates a ValidatingPolicy in JSON evaluation mode with the
@@ -49,7 +54,7 @@ func TestHandle_ValidationIndexInProperties(t *testing.T) {
 		{Expression: "object.name != ''", Message: "index 3: would pass"},
 	})
 
-	provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, nil)
+	provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, nil, celengine.ExceptionScopeAll)
 	require.NoError(t, err)
 
 	eng := NewEngine(provider, nil, nil)
@@ -74,7 +79,7 @@ func TestHandle_ValidationIndexFirstExpression(t *testing.T) {
 		{Expression: "object.name != ''", Message: "index 1: would pass"},
 	})
 
-	provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, nil)
+	provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, nil, celengine.ExceptionScopeAll)
 	require.NoError(t, err)
 
 	eng := NewEngine(provider, nil, nil)
@@ -169,7 +174,7 @@ func buildDisallowLatestTagPolicyUsingRequest() *policiesv1beta1.ValidatingPolic
 
 func TestHandle_ExtractionMode_RequestObjectMatchesSynthesizedPod(t *testing.T) {
 	policy := buildDisallowLatestTagPolicyUsingRequest()
-	provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, nil)
+	provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, nil, celengine.ExceptionScopeAll)
 	require.NoError(t, err)
 	noopNsResolver := func(string) *corev1.Namespace { return nil }
 	eng := NewEngine(provider, noopNsResolver, matching.NewMatcher())
@@ -219,7 +224,7 @@ func TestHandle_ExtractionMode_RequestObjectMatchesSynthesizedPod(t *testing.T) 
 
 func TestHandle_ExtractionMode_JobSet(t *testing.T) {
 	policy := buildDisallowLatestTagPolicy()
-	provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, nil)
+	provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, nil, celengine.ExceptionScopeAll)
 	require.NoError(t, err)
 	noopNsResolver := func(string) *corev1.Namespace { return nil }
 	eng := NewEngine(provider, noopNsResolver, matching.NewMatcher())
@@ -272,7 +277,7 @@ func TestHandle_ExtractionMode_RefusedExceptionCarriesTemplatePath(t *testing.T)
 		t.Helper()
 		policy := buildDisallowLatestTagPolicy()
 		polex := buildException("default", "polex", policy.GetName(), control)
-		provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, []*policiesv1beta1.PolicyException{polex})
+		provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, []*policiesv1beta1.PolicyException{polex}, celengine.ExceptionScopeAll)
 		require.NoError(t, err)
 		eng := NewEngine(provider, func(string) *corev1.Namespace { return nil }, matching.NewMatcher())
 		req := celengine.Request(
@@ -345,7 +350,7 @@ func workloadWithReplicas(masterImage, workerImage string) *unstructured.Unstruc
 func TestHandle_ExtractionMode_MapKeyedTemplatesReportFirstSortedPath(t *testing.T) {
 	policy := buildDisallowLatestTagPolicy()
 	policy.Spec.AutogenConfiguration.PodControllers.Controllers = []string{"workloads.v1.example.com"}
-	provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, nil)
+	provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, nil, celengine.ExceptionScopeAll)
 	require.NoError(t, err)
 	eng := NewEngine(provider, func(string) *corev1.Namespace { return nil }, matching.NewMatcher())
 
@@ -379,6 +384,356 @@ func TestHandle_ExtractionMode_MapKeyedTemplatesReportFirstSortedPath(t *testing
 		rule := fired[0].Rules[0]
 		require.Equal(t, engineapi.RuleStatusFail, rule.Status(), "message: %s", rule.Message())
 		require.Contains(t, rule.Message(), "pod template at spec.replicaSpecs.Master.template", "run %d", i)
+	}
+}
+
+func TestHandle_ExtractionMode_TemplateNamespaceDoesNotEscapeMatchConditions(t *testing.T) {
+	for _, expression := range []string{
+		"object.metadata.namespace != 'kube-system'",
+		"request.namespace != 'kube-system'",
+	} {
+		t.Run(expression, func(t *testing.T) {
+			policy := buildDisallowLatestTagPolicy()
+			policy.Spec.MatchConditions = []admissionregistrationv1.MatchCondition{
+				{Name: "skip-system-namespaces", Expression: expression},
+			}
+			provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, nil, celengine.ExceptionScopeAll)
+			require.NoError(t, err)
+			eng := NewEngine(provider, func(string) *corev1.Namespace { return nil }, matching.NewMatcher())
+
+			// the JobSet lives in default, so its pods are created in default no
+			// matter which namespace its pod template claims
+			jobSet := jobSetWithImage("nginx:latest")
+			replicatedJob := jobSet.Object["spec"].(map[string]any)["replicatedJobs"].([]any)[0].(map[string]any)
+			podTemplate := replicatedJob["template"].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)
+			podTemplate["metadata"] = map[string]any{"namespace": "kube-system"}
+
+			req := celengine.Request(
+				nil,
+				schema.GroupVersionKind{Group: "jobset.x-k8s.io", Version: "v1alpha2", Kind: "JobSet"},
+				schema.GroupVersionResource{Group: "jobset.x-k8s.io", Version: "v1alpha2", Resource: "jobsets"},
+				"",
+				"latest-tag-jobset",
+				"default",
+				admissionv1.Create,
+				authenticationv1.UserInfo{},
+				jobSet,
+				nil,
+				false,
+				nil,
+			)
+			resp, err := eng.Handle(context.Background(), req, nil)
+			require.NoError(t, err)
+			var fired []celengine.ValidatingPolicyResponse
+			for _, p := range resp.Policies {
+				if len(p.Rules) > 0 {
+					fired = append(fired, p)
+				}
+			}
+			require.Len(t, fired, 1)
+			require.Len(t, fired[0].Rules, 1)
+			rule := fired[0].Rules[0]
+			require.Equal(t, engineapi.RuleStatusFail, rule.Status(), "message: %s", rule.Message())
+		})
+	}
+}
+
+// workloadWithLatestImage builds a Deployment or JobSet running bash:latest, so the policy from
+// buildDisallowLatestTagPolicy fails it unless an exception applies.
+func workloadWithLatestImage(kind, name string, labels, templateMetadata map[string]any) *unstructured.Unstructured {
+	podTemplate := map[string]any{
+		"spec": map[string]any{
+			"containers": []any{map[string]any{"name": "worker", "image": "bash:latest"}},
+		},
+	}
+	if templateMetadata != nil {
+		podTemplate["metadata"] = templateMetadata
+	}
+	metadata := map[string]any{"name": name, "namespace": "default"}
+	if labels != nil {
+		metadata["labels"] = labels
+	}
+	if kind == "Deployment" {
+		return &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata":   metadata,
+			"spec":       map[string]any{"template": podTemplate},
+		}}
+	}
+	jobSet := jobSetWithImage("bash:latest")
+	jobSet.Object["metadata"] = metadata
+	replicatedJob := jobSet.Object["spec"].(map[string]any)["replicatedJobs"].([]any)[0].(map[string]any)
+	replicatedJob["template"].(map[string]any)["spec"].(map[string]any)["template"] = podTemplate
+	return jobSet
+}
+
+// An exception must match a custom workload the way it matches a built-in pod controller: autogen
+// keeps an exception's object.metadata on the controller, so in extraction mode it must be the
+// workload's metadata too, not the pod template's (which the workload's author can set to
+// anything), while object.spec still reads the pod spec.
+func TestHandle_ExtractionMode_ExceptionsMatchTheWorkload(t *testing.T) {
+	const (
+		byName  = "object.metadata.name == 'legacy-app'"
+		byLabel = "object.metadata.?labels.?exempt.orValue('') == 'true'"
+	)
+	exempt := map[string]any{"exempt": "true"}
+	tests := []struct {
+		name             string
+		exception        string
+		validation       string
+		workloadName     string
+		labels           map[string]any
+		templateMetadata map[string]any
+		want             engineapi.RuleStatus
+	}{{
+		name:             "a template cannot claim the name of an exempt workload",
+		exception:        byName,
+		workloadName:     "attacker",
+		templateMetadata: map[string]any{"name": "legacy-app"},
+		want:             engineapi.RuleStatusFail,
+	}, {
+		name:             "the workload's own name is matched, whatever its template claims",
+		exception:        byName,
+		workloadName:     "legacy-app",
+		templateMetadata: map[string]any{"name": "something-else"},
+		want:             engineapi.RuleStatusSkip,
+	}, {
+		name:         "the workload's labels are matched",
+		exception:    byLabel,
+		workloadName: "app",
+		labels:       exempt,
+		want:         engineapi.RuleStatusSkip,
+	}, {
+		name:             "the template's labels alone are not matched",
+		exception:        byLabel,
+		workloadName:     "app",
+		templateMetadata: map[string]any{"labels": exempt},
+		want:             engineapi.RuleStatusFail,
+	}, {
+		name:         "object.spec is still the pod spec",
+		exception:    "object.spec.containers.exists(c, c.name == 'worker')",
+		workloadName: "app",
+		want:         engineapi.RuleStatusSkip,
+	}, {
+		name:             "a template cannot satisfy a compensating control",
+		exception:        "true",
+		validation:       byName,
+		workloadName:     "attacker",
+		templateMetadata: map[string]any{"name": "legacy-app"},
+		want:             engineapi.RuleStatusFail,
+	}, {
+		name:             "a compensating control checks the workload's own name",
+		exception:        "true",
+		validation:       byName,
+		workloadName:     "legacy-app",
+		templateMetadata: map[string]any{"name": "something-else"},
+		want:             engineapi.RuleStatusSkip,
+	}}
+	for _, tt := range tests {
+		for _, kind := range []string{"Deployment", "JobSet"} {
+			t.Run(kind+"/"+tt.name, func(t *testing.T) {
+				policy := buildDisallowLatestTagPolicy()
+				policy.Spec.AutogenConfiguration.PodControllers.Controllers = []string{"deployments", "jobsets.v1alpha2.jobset.x-k8s.io"}
+				polex := buildException("default", "polex", policy.GetName())
+				polex.Spec.MatchConditions = []admissionregistrationv1.MatchCondition{{Name: "exempt", Expression: tt.exception}}
+				if tt.validation != "" {
+					polex.Spec.Validations = []admissionregistrationv1.Validation{{Expression: tt.validation}}
+				}
+				provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, []*policiesv1beta1.PolicyException{polex}, celengine.ExceptionScopeAll)
+				require.NoError(t, err)
+				eng := NewEngine(provider, func(string) *corev1.Namespace { return nil }, matching.NewMatcher())
+
+				gvk := schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "Deployment"}
+				gvr := schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
+				if kind == "JobSet" {
+					gvk = schema.GroupVersionKind{Group: "jobset.x-k8s.io", Version: "v1alpha2", Kind: "JobSet"}
+					gvr = schema.GroupVersionResource{Group: "jobset.x-k8s.io", Version: "v1alpha2", Resource: "jobsets"}
+				}
+				req := celengine.Request(
+					nil,
+					gvk,
+					gvr,
+					"",
+					tt.workloadName,
+					"default",
+					admissionv1.Create,
+					authenticationv1.UserInfo{},
+					workloadWithLatestImage(kind, tt.workloadName, tt.labels, tt.templateMetadata),
+					nil,
+					false,
+					nil,
+				)
+				resp, err := eng.Handle(context.Background(), req, nil)
+				require.NoError(t, err)
+				var fired []celengine.ValidatingPolicyResponse
+				for _, p := range resp.Policies {
+					if len(p.Rules) > 0 {
+						fired = append(fired, p)
+					}
+				}
+				require.Len(t, fired, 1)
+				require.Len(t, fired[0].Rules, 1)
+				rule := fired[0].Rules[0]
+				assert.Equal(t, tt.want, rule.Status(), "message: %s", rule.Message())
+			})
+		}
+	}
+}
+
+// On a DELETE the workload only exists as oldObject, so that is what its exceptions see.
+func TestHandle_ExtractionMode_ExceptionsMatchTheDeletedWorkload(t *testing.T) {
+	policy := buildDisallowLatestTagPolicy()
+	policy.Spec.MatchConstraints.ResourceRules[0].Operations = []admissionregistrationv1.OperationType{admissionregistrationv1.Delete}
+	policy.Spec.Validations = []admissionregistrationv1.Validation{
+		{Expression: "oldObject.spec.containers.all(c, !c.image.endsWith(':latest'))"},
+	}
+	polex := buildException("default", "polex", policy.GetName())
+	polex.Spec.MatchConditions = []admissionregistrationv1.MatchCondition{
+		{Name: "exempt", Expression: "object == null && oldObject.metadata.name == 'legacy-app'"},
+	}
+	provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, []*policiesv1beta1.PolicyException{polex}, celengine.ExceptionScopeAll)
+	require.NoError(t, err)
+	eng := NewEngine(provider, func(string) *corev1.Namespace { return nil }, matching.NewMatcher())
+
+	for name, want := range map[string]engineapi.RuleStatus{
+		"legacy-app": engineapi.RuleStatusSkip,
+		"attacker":   engineapi.RuleStatusFail,
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := celengine.Request(
+				nil,
+				schema.GroupVersionKind{Group: "jobset.x-k8s.io", Version: "v1alpha2", Kind: "JobSet"},
+				schema.GroupVersionResource{Group: "jobset.x-k8s.io", Version: "v1alpha2", Resource: "jobsets"},
+				"",
+				name,
+				"default",
+				admissionv1.Delete,
+				authenticationv1.UserInfo{},
+				nil,
+				workloadWithLatestImage("JobSet", name, nil, map[string]any{"name": "legacy-app"}),
+				false,
+				nil,
+			)
+			resp, err := eng.Handle(context.Background(), req, nil)
+			require.NoError(t, err)
+			var fired []celengine.ValidatingPolicyResponse
+			for _, p := range resp.Policies {
+				if len(p.Rules) > 0 {
+					fired = append(fired, p)
+				}
+			}
+			require.Len(t, fired, 1)
+			require.Len(t, fired[0].Rules, 1)
+			rule := fired[0].Rules[0]
+			assert.Equal(t, want, rule.Status(), "message: %s", rule.Message())
+		})
+	}
+}
+
+// An exception reads the pod spec through request.object and request.oldObject just as through
+// object and oldObject: for a built-in pod controller autogen rewrites request.object.spec to the
+// pod template's spec too, so in extraction mode request.object must not be the raw workload.
+// Metadata read through request.object stays the workload's, as it does for object.
+func TestHandle_ExtractionMode_ExceptionsReadThePodSpecThroughRequest(t *testing.T) {
+	const (
+		hasWorker = ".spec.containers.exists(c, c.name == 'worker')"
+		isLegacy  = ".metadata.name == 'legacy-app'"
+	)
+	tests := []struct {
+		name             string
+		operation        admissionv1.Operation
+		exception        string
+		workloadName     string
+		templateMetadata map[string]any
+		want             engineapi.RuleStatus
+	}{{
+		name:         "update: object, oldObject and their request equivalents read the pod spec",
+		operation:    admissionv1.Update,
+		exception:    "object" + hasWorker + " && request.object" + hasWorker + " && oldObject" + hasWorker + " && request.oldObject" + hasWorker,
+		workloadName: "app",
+		want:         engineapi.RuleStatusSkip,
+	}, {
+		name:         "update: request.object and request.oldObject keep the workload's name",
+		operation:    admissionv1.Update,
+		exception:    "request.object" + isLegacy + " && request.oldObject" + isLegacy,
+		workloadName: "legacy-app",
+		want:         engineapi.RuleStatusSkip,
+	}, {
+		name:             "update: a template cannot claim a name through request.object",
+		operation:        admissionv1.Update,
+		exception:        "request.object" + isLegacy,
+		workloadName:     "attacker",
+		templateMetadata: map[string]any{"name": "legacy-app"},
+		want:             engineapi.RuleStatusFail,
+	}, {
+		name:         "delete: request.object is null, oldObject and request.oldObject read the pod spec",
+		operation:    admissionv1.Delete,
+		exception:    "request.operation == 'DELETE' && has(request.object) && request.object == null && oldObject" + hasWorker + " && request.oldObject" + hasWorker + " && request.oldObject" + isLegacy,
+		workloadName: "legacy-app",
+		want:         engineapi.RuleStatusSkip,
+	}, {
+		name:             "delete: a template cannot claim a name through request.oldObject",
+		operation:        admissionv1.Delete,
+		exception:        "request.oldObject" + isLegacy,
+		workloadName:     "attacker",
+		templateMetadata: map[string]any{"name": "legacy-app"},
+		want:             engineapi.RuleStatusFail,
+	}}
+	for _, tt := range tests {
+		for _, kind := range []string{"Deployment", "JobSet"} {
+			t.Run(kind+"/"+tt.name, func(t *testing.T) {
+				policy := buildDisallowLatestTagPolicy()
+				policy.Spec.AutogenConfiguration.PodControllers.Controllers = []string{"deployments", "jobsets.v1alpha2.jobset.x-k8s.io"}
+				policy.Spec.MatchConstraints.ResourceRules[0].Operations = []admissionregistrationv1.OperationType{admissionregistrationv1.Update, admissionregistrationv1.Delete}
+				policy.Spec.Validations = []admissionregistrationv1.Validation{
+					{Expression: "(request.operation == 'DELETE' ? oldObject.spec.containers : object.spec.containers).all(c, !c.image.endsWith(':latest'))"},
+				}
+				polex := buildException("default", "polex", policy.GetName())
+				polex.Spec.MatchConditions = []admissionregistrationv1.MatchCondition{{Name: "exempt", Expression: tt.exception}}
+				provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, []*policiesv1beta1.PolicyException{polex}, celengine.ExceptionScopeAll)
+				require.NoError(t, err)
+				eng := NewEngine(provider, func(string) *corev1.Namespace { return nil }, matching.NewMatcher())
+
+				gvk := schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "Deployment"}
+				gvr := schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
+				if kind == "JobSet" {
+					gvk = schema.GroupVersionKind{Group: "jobset.x-k8s.io", Version: "v1alpha2", Kind: "JobSet"}
+					gvr = schema.GroupVersionResource{Group: "jobset.x-k8s.io", Version: "v1alpha2", Resource: "jobsets"}
+				}
+				oldObject := workloadWithLatestImage(kind, tt.workloadName, nil, tt.templateMetadata)
+				var object runtime.Object
+				if tt.operation == admissionv1.Update {
+					object = workloadWithLatestImage(kind, tt.workloadName, nil, tt.templateMetadata)
+				}
+				req := celengine.Request(
+					nil,
+					gvk,
+					gvr,
+					"",
+					tt.workloadName,
+					"default",
+					tt.operation,
+					authenticationv1.UserInfo{},
+					object,
+					oldObject,
+					false,
+					nil,
+				)
+				resp, err := eng.Handle(context.Background(), req, nil)
+				require.NoError(t, err)
+				var fired []celengine.ValidatingPolicyResponse
+				for _, p := range resp.Policies {
+					if len(p.Rules) > 0 {
+						fired = append(fired, p)
+					}
+				}
+				require.Len(t, fired, 1)
+				require.Len(t, fired[0].Rules, 1)
+				rule := fired[0].Rules[0]
+				assert.Equal(t, tt.want, rule.Status(), "message: %s", rule.Message())
+			})
+		}
 	}
 }
 
@@ -425,7 +780,7 @@ func buildException(namespace, name, policyName string, validations ...admission
 
 func handle(t *testing.T, policy *policiesv1beta1.ValidatingPolicy, payload map[string]any, exceptions ...*policiesv1beta1.PolicyException) engineapi.RuleResponse {
 	t.Helper()
-	provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, exceptions)
+	provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, exceptions, celengine.ExceptionScopeAll)
 	require.NoError(t, err)
 
 	resp, err := NewEngine(provider, nil, nil).Handle(
@@ -639,7 +994,7 @@ func TestNewProvider_CompensatingControlCompileErrorNamesTheException(t *testing
 
 	_, err := NewProvider(compiler.NewCompiler(),
 		[]policiesv1beta1.ValidatingPolicyLike{policy},
-		[]*policiesv1beta1.PolicyException{polex})
+		[]*policiesv1beta1.PolicyException{polex}, celengine.ExceptionScopeAll)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "exception[prod/needs-ticket].spec.validations[0].expression")
 }
@@ -659,7 +1014,7 @@ func TestNewProvider_CompensatingControlCannotReferencePolicyScopedIdentifiers(t
 
 			_, err := NewProvider(compiler.NewCompiler(),
 				[]policiesv1beta1.ValidatingPolicyLike{policy},
-				[]*policiesv1beta1.PolicyException{polex})
+				[]*policiesv1beta1.PolicyException{polex}, celengine.ExceptionScopeAll)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "exception[prod/needs-ticket].spec.validations[0].expression")
 		})
@@ -677,7 +1032,7 @@ func TestHandle_ExtractionMode_AllTemplatesSkippedStillCarriesTrace(t *testing.T
 		Name:       "never",
 		Expression: "object.metadata.name != object.metadata.name", // always false
 	}}
-	provider, err := NewProvider(compiler.NewCompilerWithTrace(true), []policiesv1beta1.ValidatingPolicyLike{policy}, nil)
+	provider, err := NewProvider(compiler.NewCompilerWithTrace(true), []policiesv1beta1.ValidatingPolicyLike{policy}, nil, celengine.ExceptionScopeAll)
 	require.NoError(t, err)
 	noopNsResolver := func(string) *corev1.Namespace { return nil }
 	eng := NewEngine(provider, noopNsResolver, matching.NewMatcher())
@@ -727,7 +1082,7 @@ func TestHandle_ExtractionMode_MatchConditionErrorKeepsTrace(t *testing.T) {
 		Expression: "object.metadata.labels.owner == 'platform'",
 	}}
 	handle := func(traced bool) celengine.ValidatingPolicyResponse {
-		provider, err := NewProvider(compiler.NewCompilerWithTrace(traced), []policiesv1beta1.ValidatingPolicyLike{policy}, nil)
+		provider, err := NewProvider(compiler.NewCompilerWithTrace(traced), []policiesv1beta1.ValidatingPolicyLike{policy}, nil, celengine.ExceptionScopeAll)
 		require.NoError(t, err)
 		eng := NewEngine(provider, func(string) *corev1.Namespace { return nil }, matching.NewMatcher())
 		req := celengine.Request(
@@ -763,6 +1118,9 @@ func TestHandle_ExtractionMode_MatchConditionErrorKeepsTrace(t *testing.T) {
 	assert.Equal(t, engineapi.RuleStatusError, untraced.Rules[0].Status())
 	assert.Equal(t, untraced.Rules[0].Status(), traced.Rules[0].Status())
 	assert.Equal(t, untraced.Rules[0].Message(), traced.Rules[0].Message())
+	assert.Contains(t, untraced.Rules[0].Message(), "failed to evaluate policy")
+	assert.NotContains(t, untraced.Rules[0].Message(), "failed to load context")
+	assert.Contains(t, untraced.Rules[0].Message(), "no such key: labels")
 	assert.Nil(t, untraced.Trace)
 
 	// with tracing, the failing condition is kept instead of a bare ERROR
@@ -822,7 +1180,7 @@ func TestHandle_TracedExceptionFollowsReportResult(t *testing.T) {
 	}}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			provider, err := NewProvider(compiler.NewCompilerWithTrace(true), []policiesv1beta1.ValidatingPolicyLike{denyingPolicy()}, tt.exceptions)
+			provider, err := NewProvider(compiler.NewCompilerWithTrace(true), []policiesv1beta1.ValidatingPolicyLike{denyingPolicy()}, tt.exceptions, celengine.ExceptionScopeAll)
 			require.NoError(t, err)
 			resp, err := NewEngine(provider, nil, nil).Handle(
 				context.Background(),
@@ -929,7 +1287,7 @@ func TestHandle_ExtractionMode_MultiTemplateTraceSelection(t *testing.T) {
 				Name:       "not-skipped-image",
 				Expression: "!object.spec.containers.exists(c, c.image.startsWith('skip/'))",
 			}}
-			provider, err := NewProvider(compiler.NewCompilerWithTrace(true), []policiesv1beta1.ValidatingPolicyLike{policy}, nil)
+			provider, err := NewProvider(compiler.NewCompilerWithTrace(true), []policiesv1beta1.ValidatingPolicyLike{policy}, nil, celengine.ExceptionScopeAll)
 			require.NoError(t, err)
 			eng := NewEngine(provider, func(string) *corev1.Namespace { return nil }, matching.NewMatcher())
 
@@ -974,4 +1332,471 @@ func TestHandle_ExtractionMode_MultiTemplateTraceSelection(t *testing.T) {
 			assert.True(t, sawImage, "the reported trace should come from the template running %s", tt.wantImage)
 		})
 	}
+}
+
+func TestHandle_JsonPayload_PredicateFilter(t *testing.T) {
+	policy1 := buildJSONPolicy("policy-1", nil)
+	policy2 := buildJSONPolicy("policy-2", nil)
+
+	provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy1, policy2}, nil, celengine.ExceptionScopeAll)
+	require.NoError(t, err)
+	eng := NewEngine(provider, func(string) *corev1.Namespace { return nil }, matching.NewMatcher())
+
+	jsonPayload := &unstructured.Unstructured{
+		Object: map[string]any{
+			"message": "hello",
+		},
+	}
+	req := celengine.RequestFromJSON(nil, jsonPayload)
+
+	t.Run("predicate filters policy", func(t *testing.T) {
+		resp, err := eng.Handle(context.Background(), req, func(p policiesv1beta1.ValidatingPolicyLike) bool {
+			return p.GetName() == "policy-1"
+		})
+		require.NoError(t, err)
+		require.Len(t, resp.Policies, 1)
+		assert.Equal(t, "policy-1", resp.Policies[0].Policy.GetName())
+	})
+
+	t.Run("nil predicate evaluates all policies", func(t *testing.T) {
+		resp, err := eng.Handle(context.Background(), req, nil)
+		require.NoError(t, err)
+		require.Len(t, resp.Policies, 2)
+	})
+}
+
+// TestHandle_SharedActivationBuilder_MultiplePolicies verifies that multiple matching
+// policies share a single ActivationBuilder instance during evaluation and activation
+// assembly is performed at most once, while policies skipped by matching criteria do not
+// assemble activation data.
+func TestHandle_SharedActivationBuilder_MultiplePolicies(t *testing.T) {
+	podMatchConstraints := &admissionregistrationv1.MatchResources{
+		ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{
+			{
+				RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+					Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+					Rule: admissionregistrationv1.Rule{
+						APIGroups:   []string{""},
+						APIVersions: []string{"v1"},
+						Resources:   []string{"pods"},
+					},
+				},
+			},
+		},
+	}
+
+	matchingPolicy1 := &policiesv1beta1.ValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "matching-1"},
+		Spec: policiesv1beta1.ValidatingPolicySpec{
+			MatchConstraints: podMatchConstraints,
+			Validations: []admissionregistrationv1.Validation{
+				{Expression: "object.metadata.name == 'test-pod'"},
+			},
+		},
+	}
+	matchingPolicy2 := &policiesv1beta1.ValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "matching-2"},
+		Spec: policiesv1beta1.ValidatingPolicySpec{
+			MatchConstraints: podMatchConstraints,
+			Validations: []admissionregistrationv1.Validation{
+				{Expression: "object.metadata.name == 'test-pod'"},
+			},
+		},
+	}
+	skippedPolicy := &policiesv1beta1.ValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "skipped"},
+		Spec: policiesv1beta1.ValidatingPolicySpec{
+			MatchConstraints: &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{
+					{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+							Rule: admissionregistrationv1.Rule{
+								APIGroups:   []string{""},
+								APIVersions: []string{"v1"},
+								Resources:   []string{"configmaps"},
+							},
+						},
+					},
+				},
+			},
+			Validations: []admissionregistrationv1.Validation{
+				{Expression: "object.metadata.name == 'never-reached'"},
+			},
+		},
+	}
+
+	provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{matchingPolicy1, matchingPolicy2, skippedPolicy}, nil, celengine.ExceptionScopeAll)
+	require.NoError(t, err)
+
+	eng := NewEngine(provider, func(string) *corev1.Namespace { return nil }, matching.NewMatcher())
+
+	pod := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"metadata": map[string]any{
+				"name":      "test-pod",
+				"namespace": "default",
+			},
+		},
+	}
+	req := celengine.Request(
+		nil,
+		schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Pod"},
+		schema.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"},
+		"",
+		"test-pod",
+		"default",
+		admissionv1.Create,
+		authenticationv1.UserInfo{},
+		pod,
+		nil,
+		false,
+		nil,
+	)
+
+	var builderInstantiations int
+	var builderInvocations int
+	var assemblyInvocations int
+
+	orig := newActivationBuilder
+	newActivationBuilder = func(
+		attr admission.Attributes,
+		request *admissionv1.AdmissionRequest,
+		namespace runtime.Object,
+		requestMapFn func() (map[string]any, error),
+		fallback celcompiler.RequestMapBuilder,
+	) celcompiler.ActivationBuilder {
+		builderInstantiations++
+		countedRequestMapFn := func() (map[string]any, error) {
+			assemblyInvocations++
+			if requestMapFn != nil {
+				return requestMapFn()
+			}
+			return nil, nil
+		}
+		realBuilder := orig(attr, request, namespace, countedRequestMapFn, fallback)
+		return func() (celcompiler.ActivationData, error) {
+			builderInvocations++
+			return realBuilder()
+		}
+	}
+	defer func() { newActivationBuilder = orig }()
+
+	resp, err := eng.Handle(context.Background(), req, nil)
+	require.NoError(t, err)
+
+	var evaluated []string
+	for _, p := range resp.Policies {
+		if len(p.Rules) > 0 {
+			evaluated = append(evaluated, p.Policy.GetName())
+			assert.Equal(t, engineapi.RuleStatusPass, p.Rules[0].Status())
+		}
+	}
+	assert.ElementsMatch(t, []string{"matching-1", "matching-2"}, evaluated)
+
+	assert.Equal(t, 1, builderInstantiations, "Handle must instantiate activation builder exactly once across the admission review")
+	assert.Equal(t, 2, builderInvocations, "activation builder should be called once per matching policy (2 matching, 1 skipped)")
+	assert.Equal(t, 1, assemblyInvocations, "activation assembly must execute exactly once through Handle across matching policies")
+}
+
+// TestHandle_SharedActivationBuilder_Failure verifies that when activation assembly
+// fails (via an injected failing request-map function), the failure is memoized across
+// matching policies by the original activation builder without any extra sync.OnceValues wrapper.
+// The injected function executes exactly once, and all matching policies report RuleStatusError
+// with the injected error.
+func TestHandle_SharedActivationBuilder_Failure(t *testing.T) {
+	podMatchConstraints := &admissionregistrationv1.MatchResources{
+		ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{
+			{
+				RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+					Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+					Rule: admissionregistrationv1.Rule{
+						APIGroups:   []string{""},
+						APIVersions: []string{"v1"},
+						Resources:   []string{"pods"},
+					},
+				},
+			},
+		},
+	}
+
+	matchingPolicy1 := &policiesv1beta1.ValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "matching-1"},
+		Spec: policiesv1beta1.ValidatingPolicySpec{
+			MatchConstraints: podMatchConstraints,
+			Validations: []admissionregistrationv1.Validation{
+				{Expression: "object.metadata.name == 'test-pod'"},
+			},
+		},
+	}
+	matchingPolicy2 := &policiesv1beta1.ValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "matching-2"},
+		Spec: policiesv1beta1.ValidatingPolicySpec{
+			MatchConstraints: podMatchConstraints,
+			Validations: []admissionregistrationv1.Validation{
+				{Expression: "object.metadata.name == 'test-pod'"},
+			},
+		},
+	}
+	skippedPolicy := &policiesv1beta1.ValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "skipped"},
+		Spec: policiesv1beta1.ValidatingPolicySpec{
+			MatchConstraints: &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{
+					{
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+							Rule: admissionregistrationv1.Rule{
+								APIGroups:   []string{""},
+								APIVersions: []string{"v1"},
+								Resources:   []string{"configmaps"},
+							},
+						},
+					},
+				},
+			},
+			Validations: []admissionregistrationv1.Validation{
+				{Expression: "object.metadata.name == 'never-reached'"},
+			},
+		},
+	}
+
+	provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{matchingPolicy1, matchingPolicy2, skippedPolicy}, nil, celengine.ExceptionScopeAll)
+	require.NoError(t, err)
+
+	eng := NewEngine(provider, func(string) *corev1.Namespace { return nil }, matching.NewMatcher())
+
+	pod := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"metadata": map[string]any{
+				"name":      "test-pod",
+				"namespace": "default",
+			},
+		},
+	}
+	req := celengine.Request(
+		nil,
+		schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Pod"},
+		schema.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"},
+		"",
+		"test-pod",
+		"default",
+		admissionv1.Create,
+		authenticationv1.UserInfo{},
+		pod,
+		nil,
+		false,
+		nil,
+	)
+
+	var requestMapInvocations int
+	injectedErr := errors.New("simulated activation failure")
+
+	orig := newActivationBuilder
+	newActivationBuilder = func(
+		attr admission.Attributes,
+		request *admissionv1.AdmissionRequest,
+		namespace runtime.Object,
+		requestMapFn func() (map[string]any, error),
+		fallback celcompiler.RequestMapBuilder,
+	) celcompiler.ActivationBuilder {
+		failingRequestMapFn := func() (map[string]any, error) {
+			requestMapInvocations++
+			return nil, injectedErr
+		}
+		return orig(attr, request, namespace, failingRequestMapFn, fallback)
+	}
+	defer func() { newActivationBuilder = orig }()
+
+	resp, err := eng.Handle(context.Background(), req, nil)
+	require.NoError(t, err)
+
+	var evaluated []string
+	for _, p := range resp.Policies {
+		if len(p.Rules) > 0 {
+			evaluated = append(evaluated, p.Policy.GetName())
+			assert.Equal(t, engineapi.RuleStatusError, p.Rules[0].Status())
+			assert.Contains(t, p.Rules[0].Message(), injectedErr.Error())
+		}
+	}
+	assert.ElementsMatch(t, []string{"matching-1", "matching-2"}, evaluated)
+	assert.Equal(t, 1, requestMapInvocations, "injected failing request-map function must run exactly once across matching policies")
+}
+
+// buildJSONPolicyWithMatchConstraints creates a ValidatingPolicy in JSON mode
+// that also has matchConstraints set (required for non-test callers).
+func buildJSONPolicyWithMatchConstraints(name string, validations []admissionregistrationv1.Validation) *policiesv1beta1.ValidatingPolicy {
+	pol := buildJSONPolicy(name, validations)
+	pol.Spec.MatchConstraints = &admissionregistrationv1.MatchResources{
+		ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+			RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+				Rule: admissionregistrationv1.Rule{
+					APIGroups:   []string{"ci.example.com"},
+					APIVersions: []string{"v1"},
+					Resources:   []string{"pipelinegates"},
+				},
+				Operations: []admissionregistrationv1.OperationType{
+					admissionregistrationv1.OperationAll,
+				},
+			},
+		}},
+	}
+	return pol
+}
+
+// TestVPOL_AttestationFunctionsAvailable verifies that the attestation CEL
+// functions (verifyAttestationSignatures, verifyImageSignatures, getImageData,
+// extractPayload) are registered in the VPOL compiler environment and therefore
+// available in ValidatingPolicy CEL expressions.
+//
+// This is an end-to-end test of the full VPOL compiler → engine → handle path.
+// It does not make real registry calls; instead it verifies that:
+//   - The expression compiles without "undeclared reference" errors.
+//   - Evaluation produces a runtime error (registry not reachable) rather than
+//     a compile-time "function not found" error, proving the function is wired up.
+func TestVPOL_AttestationFunctionsAvailable(t *testing.T) {
+	tests := []struct {
+		name       string
+		expression string
+	}{
+		{
+			name:       "verifyAttestationSignatures",
+			expression: `verifyAttestationSignatures(object.ociRef, "https://slsa.dev/provenance/v1", []) >= 0`,
+		},
+		{
+			name:       "verifyImageSignatures",
+			expression: `verifyImageSignatures(object.ociRef, []) >= 0`,
+		},
+		{
+			// getImageData returns dyn; the expression just needs to compile.
+			name:       "getImageData_registered",
+			expression: `getImageData(object.ociRef) != null || true`,
+		},
+		{
+			// extractPayload returns dyn; compile-time check only.
+			name:       "extractPayload_registered",
+			expression: `extractPayload(object.ociRef, "https://slsa.dev/provenance/v1") != null || true`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			policy := buildJSONPolicyWithMatchConstraints("test-attestation-"+tt.name,
+				[]admissionregistrationv1.Validation{{Expression: tt.expression}},
+			)
+			// Compilation must succeed — if the functions are not registered this
+			// returns a field error with "undeclared reference".
+			provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, nil, celengine.ExceptionScopeAll)
+			require.NoError(t, err, "policy with %s expression must compile", tt.name)
+			require.NotNil(t, provider)
+		})
+	}
+}
+
+// TestVPOL_AttestationPipelineGatePattern shows the intended CI/CD gate use
+// case: a ValidatingPolicy that validates a PipelineGate resource by verifying
+// an attestation on the OCI artifact referenced in the resource's ociRef field.
+//
+// The test verifies the policy compiles and that evaluation against a sample
+// PipelineGate object reaches the attestation function (evidenced by a registry
+// fetch error rather than a compilation error or "function not defined").
+func TestVPOL_AttestationPipelineGatePattern(t *testing.T) {
+	const policyExpr = `
+		verifyAttestationSignatures(
+			object.spec.ociRef,
+			"https://slsa.dev/provenance/v1",
+			[{"cosign": {"keyless": {"identities": [{"issuer": "https://token.actions.githubusercontent.com", "subjectRegExp": ".*"}]}}}]
+		) > 0
+	`
+	policy := buildJSONPolicyWithMatchConstraints("pipeline-gate-slsa", []admissionregistrationv1.Validation{
+		{
+			Expression: policyExpr,
+			Message:    "SLSA provenance attestation is required",
+		},
+	})
+
+	provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, nil, celengine.ExceptionScopeAll)
+	require.NoError(t, err, "pipeline gate policy must compile without errors")
+
+	eng := NewEngine(provider, nil, nil)
+	gate := &unstructured.Unstructured{Object: map[string]any{
+		"spec": map[string]any{
+			"ociRef": "ghcr.io/example/app:v1.2.3",
+		},
+	}}
+
+	resp, err := eng.Handle(context.Background(), celengine.RequestFromJSON(nil, gate), nil)
+	require.NoError(t, err)
+	require.Len(t, resp.Policies, 1)
+
+	rule := resp.Policies[0].Rules[0]
+	// The rule must fail due to a runtime error (registry unreachable / image not
+	// found), not a compilation error. A "function not found" error would indicate
+	// the attestation lib was not registered in the VPOL compiler.
+	assert.Equal(t, engineapi.RuleStatusError, rule.Status(),
+		"expected runtime registry error, not a compile-time function-not-found failure")
+	assert.NotContains(t, rule.Message(), "undeclared reference",
+		"error must not be a compilation failure")
+	assert.Contains(t, rule.Message(), "failed to get imagedata",
+		"the attestor must convert and the call must reach the registry fetch")
+}
+
+// TestVPOL_ImageVerificationUsesSharedCache shows that ValidatingPolicy image
+// verification reads the verification cache it shares with
+// ImageValidatingPolicy: the artifact's registry doesn't exist, so the rule can
+// only pass from the cached verdict.
+func TestVPOL_ImageVerificationUsesSharedCache(t *testing.T) {
+	const ref = "registry.invalid/example/model@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+	attestors := []policiesv1beta1.Attestor{{Name: "notary", Notary: &policiesv1beta1.Notary{Certs: &policiesv1beta1.StringOrExpression{Value: "cert"}}}}
+	ivCache, err := imageverifycache.New(imageverifycache.WithMaxSize(0), imageverifycache.WithTTLDuration(0))
+	require.NoError(t, err)
+
+	policy := buildJSONPolicyWithMatchConstraints("cached-signature", []admissionregistrationv1.Validation{{
+		Expression: `verifyImageSignatures(object.spec.ociRef, [{"name": dyn("notary"), "notary": dyn({"certs": {"value": "cert"}})}]) == 1`,
+	}})
+	provider, err := NewProvider(compiler.NewCompiler(compiler.WithImageVerification(nil, ivCache)), []policiesv1beta1.ValidatingPolicyLike{policy}, nil, celengine.ExceptionScopeAll)
+	require.NoError(t, err)
+	eng := NewEngine(provider, nil, nil)
+	gate := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"ociRef": ref}}}
+	handle := func() *engineapi.RuleResponse {
+		resp, err := eng.Handle(context.Background(), celengine.RequestFromJSON(nil, gate), nil)
+		require.NoError(t, err)
+		require.Len(t, resp.Policies, 1)
+		require.Len(t, resp.Policies[0].Rules, 1)
+		return &resp.Policies[0].Rules[0]
+	}
+
+	assert.Equal(t, engineapi.RuleStatusError, handle().Status(), "without a cached verdict the registry is unreachable")
+
+	stored, err := ivCache.Set(ref, attestors, nil, nil)
+	require.NoError(t, err)
+	require.True(t, stored)
+	rule := handle()
+	assert.Equal(t, engineapi.RuleStatusPass, rule.Status(), "message: %s", rule.Message())
+}
+
+// TestVPOL_ImageVerificationUsesRequestContext shows that registry calls made by
+// ValidatingPolicy image verification stop when the request context is done.
+func TestVPOL_ImageVerificationUsesRequestContext(t *testing.T) {
+	policy := buildJSONPolicyWithMatchConstraints("cancelled-request", []admissionregistrationv1.Validation{{
+		Expression: `getImageData(object.spec.ociRef) != null`,
+	}})
+	provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, nil, celengine.ExceptionScopeAll)
+	require.NoError(t, err)
+	eng := NewEngine(provider, nil, nil)
+	gate := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"ociRef": "ghcr.io/kyverno/test-verify-image:signed"}}}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	resp, err := eng.Handle(ctx, celengine.RequestFromJSON(nil, gate), nil)
+	require.NoError(t, err)
+	require.Len(t, resp.Policies, 1)
+	require.Len(t, resp.Policies[0].Rules, 1)
+	rule := resp.Policies[0].Rules[0]
+	assert.Equal(t, engineapi.RuleStatusError, rule.Status())
+	assert.Contains(t, rule.Message(), "context canceled")
 }

@@ -1,0 +1,32 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+
+# Signals a pull request review to kdp-approval.yaml. This workflow has no
+# permissions and does nothing itself: a pull_request_review run uses the pull
+# request's own copy of its workflow file, so it can't be trusted to write the
+# KDP approval status. Its completion starts kdp-approval.yaml through
+# workflow_run, which always runs the default-branch copy.
+#
+# kdp-approval.yaml matches this workflow's name, "KDP review event". Renaming
+# it needs the same change there.
+
+name: KDP review event
+
+on:
+  pull_request_review:
+    types:
+      - submitted
+      - edited
+      - dismissed
+
+permissions: {}
+
+jobs:
+  signal:
+    name: Signal review
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Signal
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: echo "Review on ${HEAD_SHA}"

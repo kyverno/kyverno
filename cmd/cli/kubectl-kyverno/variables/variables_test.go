@@ -275,3 +275,111 @@ func TestVariables_ComputeVariables(t *testing.T) {
 		})
 	}
 }
+
+func TestVariables_GlobalOperation(t *testing.T) {
+	tests := []struct {
+		name   string
+		values *v1alpha1.ValuesSpec
+		want   string
+	}{
+		{
+			name:   "nil values",
+			values: nil,
+			want:   "",
+		},
+		{
+			name: "nil GlobalValues",
+			values: &v1alpha1.ValuesSpec{
+				GlobalValues: nil,
+			},
+			want: "",
+		},
+		{
+			name: "nested request operation",
+			values: &v1alpha1.ValuesSpec{
+				GlobalValues: map[string]interface{}{
+					"request": map[string]interface{}{
+						"operation": "UPDATE",
+					},
+				},
+			},
+			want: "UPDATE",
+		},
+		{
+			name: "flat request.operation fallback",
+			values: &v1alpha1.ValuesSpec{
+				GlobalValues: map[string]interface{}{
+					"request.operation": "DELETE",
+				},
+			},
+			want: "DELETE",
+		},
+		{
+			name: "nested takes precedence over flat",
+			values: &v1alpha1.ValuesSpec{
+				GlobalValues: map[string]interface{}{
+					"request": map[string]interface{}{
+						"operation": "UPDATE",
+					},
+					"request.operation": "DELETE",
+				},
+			},
+			want: "UPDATE",
+		},
+		{
+			name: "nested nil falls back to flat",
+			values: &v1alpha1.ValuesSpec{
+				GlobalValues: map[string]interface{}{
+					"request": map[string]interface{}{
+						"operation": nil,
+					},
+					"request.operation": "DELETE",
+				},
+			},
+			want: "DELETE",
+		},
+		{
+			name: "nested non-string returns empty string when flat unset",
+			values: &v1alpha1.ValuesSpec{
+				GlobalValues: map[string]interface{}{
+					"request": map[string]interface{}{
+						"operation": 123,
+					},
+				},
+			},
+			want: "",
+		},
+		{
+			name: "non-map request falls back to flat operation",
+			values: &v1alpha1.ValuesSpec{
+				GlobalValues: map[string]interface{}{
+					"request":           "UPDATE",
+					"request.operation": "DELETE",
+				},
+			},
+			want: "DELETE",
+		},
+		{
+			name: "empty nested operation falls back to flat operation",
+			values: &v1alpha1.ValuesSpec{
+				GlobalValues: map[string]interface{}{
+					"request": map[string]interface{}{
+						"operation": "",
+					},
+					"request.operation": "UPDATE",
+				},
+			},
+			want: "UPDATE",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v := Variables{
+				values: tt.values,
+			}
+			if got := v.GlobalOperation(); got != tt.want {
+				t.Errorf("Variables.GlobalOperation() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}

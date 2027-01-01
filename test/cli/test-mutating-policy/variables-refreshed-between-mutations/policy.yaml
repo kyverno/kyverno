@@ -1,0 +1,35 @@
+# Regression test for https://github.com/kyverno/kyverno/issues/18949: the second
+# mutation must see the labels map that the first one created.
+apiVersion: policies.kyverno.io/v1beta1
+kind: MutatingPolicy
+metadata:
+  name: add-two-labels
+spec:
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE"]
+      resources: ["pods"]
+  variables:
+  - name: noLabels
+    expression: "!has(object.metadata.labels)"
+  # depends on object only through noLabels
+  - name: createLabels
+    expression: variables.noLabels
+  # does not depend on object, so it keeps its value across mutations
+  - name: team
+    expression: "'a'"
+  mutations:
+  - patchType: JSONPatch
+    jsonPatch:
+      expression: >-
+        variables.createLabels
+        ? [JSONPatch{op: "add", path: "/metadata/labels", value: {"team": variables.team}}]
+        : [JSONPatch{op: "add", path: "/metadata/labels/team", value: variables.team}]
+  - patchType: JSONPatch
+    jsonPatch:
+      expression: >-
+        variables.createLabels
+        ? [JSONPatch{op: "add", path: "/metadata/labels", value: {"env": "prod"}}]
+        : [JSONPatch{op: "add", path: "/metadata/labels/env", value: "prod"}]

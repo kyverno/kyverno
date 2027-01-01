@@ -2,6 +2,7 @@ package compiler
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
@@ -435,6 +436,56 @@ func TestEvaluate_TracingOn_ChainedMutationsMatchTracingOff(t *testing.T) {
 	require.Len(t, traced.Trace.Mutations, 2)
 	assert.Empty(t, traced.Trace.Mutations[1].Error)
 	assert.Equal(t, trace.VerdictPass, traced.Trace.Verdict.Status)
+}
+
+// Regression test for https://github.com/kyverno/kyverno/issues/18949.
+func TestEvaluate_VariablesRefreshedBetweenMutations(t *testing.T) {
+	// creates the labels map only if the variable says it is still missing
+	addLabel := func(key string) admissionregistrationv1alpha1.Mutation {
+		return admissionregistrationv1alpha1.Mutation{
+			PatchType: admissionregistrationv1alpha1.PatchTypeJSONPatch,
+			JSONPatch: &admissionregistrationv1alpha1.JSONPatch{
+				Expression: fmt.Sprintf(`variables.noLabels
+					? [JSONPatch{op: "add", path: "/metadata/labels", value: {"%[1]s": "set"}}]
+					: [JSONPatch{op: "add", path: "/metadata/labels/%[1]s", value: "set"}]`, key),
+			},
+		}
+	}
+	policy := buildMutationTracePolicy(addLabel("first"), addLabel("second"))
+	policy.Spec.Variables = []admissionregistrationv1.Variable{{
+		Name:       "noLabels",
+		Expression: "!has(object.metadata.labels)",
+	}}
+
+	res := compileMutAndEvaluate(t, false, policy, podObject("prod", nil))
+	require.NotNil(t, res)
+	require.NoError(t, res.Error)
+	assert.Equal(t, map[string]string{"first": "set", "second": "set"}, res.PatchedResource.GetLabels())
+}
+
+// A variable whose field was removed by a mutation must fail on the next read, not return the old value.
+func TestEvaluate_VariableOfRemovedFieldErrors(t *testing.T) {
+	jsonPatch := func(expression string) admissionregistrationv1alpha1.Mutation {
+		return admissionregistrationv1alpha1.Mutation{
+			PatchType: admissionregistrationv1alpha1.PatchTypeJSONPatch,
+			JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: expression},
+		}
+	}
+	readTeam := `[JSONPatch{op: "add", path: "/metadata/annotations", value: {"owner": variables.team}}]`
+	policy := buildMutationTracePolicy(
+		jsonPatch(readTeam),
+		jsonPatch(`[JSONPatch{op: "remove", path: "/metadata/labels/team"}]`),
+		jsonPatch(readTeam),
+	)
+	policy.Spec.Variables = []admissionregistrationv1.Variable{{
+		Name:       "team",
+		Expression: "object.metadata.labels.team",
+	}}
+
+	res := compileMutAndEvaluate(t, false, policy, podObject("prod", map[string]any{"team": "platform"}))
+	require.NotNil(t, res)
+	require.ErrorContains(t, res.Error, "no such key: team")
+	assert.Nil(t, res.PatchedResource)
 }
 
 // TestEvaluateTarget_TracingRecordsTargetMatchConditions: EvaluateTarget checks the policy's
