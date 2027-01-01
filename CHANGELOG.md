@@ -13,6 +13,14 @@
 
 <!-- /coderabbit-ai-generated:v1 -->
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:6dc091e83ee372b812a8a786693d1e726cbebc597c81ef0c862c9d741b2d574c -->
+
+- fix(cli): honor explicit `paramRef.namespace` when selecting native admission policy parameters by name or label in offline `kyverno apply` and `kyverno test`, which can change validation and mutation results (#18649)
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 ### Note
 
 - Added the `--enableNamespacedPolicies` flag (Helm: `features.namespacedPolicies.enabled`, per controller: `<controller>.featuresOverride.namespacedPolicies.enabled`) to disable namespaced policies (`NamespacedValidatingPolicy`, `NamespacedMutatingPolicy`, `NamespacedGeneratingPolicy`, `NamespacedImageValidatingPolicy`, `NamespacedDeletingPolicy`). It defaults to `true`; a future release changes the default to `false`. While disabled, controllers don't watch or enforce them, namespace admins lose write access, new ones are denied, and existing ones report `ready: false` with a `NamespacedPoliciesEnabled=False` condition. Helm install and upgrade fail if namespaced policies exist while they are disabled, unless `upgrade.acknowledgeNamespacedPoliciesNotEnforced=true` (#18968)
