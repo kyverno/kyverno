@@ -1,0 +1,20 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: apply-generate-exceptions-namespaced
+spec:
+  concurrent: false
+  steps:
+    - name: generate-exception-for-namespaced-policy
+      try:
+        - script:
+            content: |
+              kyverno apply policy.yaml --resource resource.yaml --generate-exceptions --remove-color
+            check:
+              ($error): "exit status 1"
+              (contains($stdout, 'kind: NamespacedValidatingPolicy')): true
+              (contains($stdout, 'name: require-owner-label-validation-team-a-demo')): true
+              (contains($stdout, 'namespace: team-a')): true
+              (contains($stdout, 'namespaces:')): true
+              (contains($stdout, '- team-a')): true

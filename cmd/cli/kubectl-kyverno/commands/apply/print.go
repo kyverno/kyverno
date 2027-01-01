@@ -78,37 +78,48 @@ func printReports(out io.Writer, engineResponses []engineapi.EngineResponse, aud
 }
 
 func printExceptions(out io.Writer, engineResponses []engineapi.EngineResponse, auditWarn bool, outputFormat string, ttl time.Duration) {
-	clustered, _ := report.ComputePolicyReports(auditWarn, engineResponses...)
-	for _, report := range clustered {
-		for _, result := range report.Results {
+	clustered, namespaced := report.ComputePolicyReports(auditWarn, engineResponses...)
+	printReportExceptions := func(policyName, policyNamespace string, results []openreportsv1alpha1.ReportResult) {
+		for _, result := range results {
 			if result.Result == "fail" {
-				if err := printException(out, result, ttl, outputFormat); err != nil {
+				if err := printException(out, result, policyName, policyNamespace, ttl, outputFormat); err != nil {
 					log.Error(err)
 				}
 			}
 		}
 	}
+	for _, report := range clustered {
+		printReportExceptions(report.GetName(), "", report.Results)
+	}
+	for _, report := range namespaced {
+		printReportExceptions(report.GetName(), report.GetNamespace(), report.Results)
+	}
 }
 
 // policyKindForSource maps a policy-report result's Source to the CEL policy Kind a suggested
 // PolicyException's spec.policyRefs[].kind must match exactly (pkg/cel/engine.ListExceptions compares
-// by exact Kind string). It assumes the cluster-scoped variant of each kind; a result from a Namespaced*
-// policy needs that field hand-edited, since the report result alone doesn't say which one it was.
-// Returns "" for sources a Kyverno PolicyException cannot exempt at all (native Kubernetes
-// ValidatingAdmissionPolicy/MutatingAdmissionPolicy, which use their own binding-based exclusion).
-func policyKindForSource(source string) string {
+// by exact Kind string). Namespaced reports map to the Namespaced* policy kinds; the report's
+// namespace identifies their scope. Returns "" for sources a Kyverno PolicyException cannot exempt
+// at all (native Kubernetes ValidatingAdmissionPolicy/MutatingAdmissionPolicy, which use their own
+// binding-based exclusion).
+func policyKindForSource(source string, namespaced bool) string {
+	var kind string
 	switch source {
 	case kyvernoreports.SourceValidatingPolicy:
-		return "ValidatingPolicy"
+		kind = "ValidatingPolicy"
 	case kyvernoreports.SourceImageValidatingPolicy:
-		return "ImageValidatingPolicy"
+		kind = "ImageValidatingPolicy"
 	case kyvernoreports.SourceMutatingPolicy:
-		return "MutatingPolicy"
+		kind = "MutatingPolicy"
 	case kyvernoreports.SourceGeneratingPolicy:
-		return "GeneratingPolicy"
+		kind = "GeneratingPolicy"
 	default:
 		return ""
 	}
+	if namespaced {
+		return "Namespaced" + kind
+	}
+	return kind
 }
 
 // celStringLiteral renders s as a CEL string literal.
@@ -144,15 +155,26 @@ func buildExceptionMatchExpression(kinds, names []string, namespace string) stri
 	return strings.Join(parts, " && ")
 }
 
-func printException(out io.Writer, result openreportsv1alpha1.ReportResult, ttl time.Duration, outputFormat string) error {
-	kind := policyKindForSource(result.Source)
+func printException(out io.Writer, result openreportsv1alpha1.ReportResult, policyName, policyNamespace string, ttl time.Duration, outputFormat string) error {
+	namespaced := policyNamespace != ""
+	kind := policyKindForSource(result.Source, namespaced)
 	if kind == "" {
 		// Native Kubernetes ValidatingAdmissionPolicy/MutatingAdmissionPolicy results aren't
 		// exempted via a Kyverno PolicyException; nothing useful to suggest.
 		return nil
 	}
+	if policyName == "" {
+		policyName = result.Policy
+		if namespaced {
+			policyName = strings.TrimPrefix(policyName, policyNamespace+"/")
+		}
+	}
+	var namespaces []string
+	if namespaced {
+		namespaces = []string{policyNamespace}
+	}
 	for _, r := range result.Subjects {
-		name := strings.Join([]string{result.Policy, result.Rule, r.Namespace, r.Name}, "-")
+		name := strings.Join([]string{policyName, result.Rule, r.Namespace, r.Name}, "-")
 
 		kinds := []string{r.Kind}
 		names := []string{r.Name}
@@ -171,12 +193,14 @@ func printException(out io.Writer, result openreportsv1alpha1.ReportResult, ttl 
 				APIVersion: policiesv1beta1.SchemeGroupVersion.String(),
 			},
 			ObjectMeta: metav1.ObjectMeta{
-				Name: name,
+				Name:      name,
+				Namespace: policyNamespace,
 			},
 			Spec: policiesv1beta1.PolicyExceptionSpec{
+				Namespaces: namespaces,
 				PolicyRefs: []policiesv1beta1.PolicyRef{
 					{
-						Name: result.Policy,
+						Name: policyName,
 						Kind: kind,
 					},
 				},
