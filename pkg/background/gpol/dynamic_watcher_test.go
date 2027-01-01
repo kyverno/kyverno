@@ -21,13 +21,17 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes"
+	kubefake "k8s.io/client-go/kubernetes/fake"
 	eventsv1 "k8s.io/client-go/kubernetes/typed/events/v1"
 	"k8s.io/client-go/rest"
+	clienttesting "k8s.io/client-go/testing"
 )
 
 type mockRESTMapper struct {
@@ -2771,6 +2775,51 @@ func TestHandleUpdate_SourcePropagation_EveryDownstreamSelfHeals(t *testing.T) {
 					assert.Equal(t, "900", reverted.GetResourceVersion(), "the revert carries the live resourceVersion")
 				}
 			})
+		})
+	}
+}
+
+// TestHandleSourceEvent_DownstreamListError covers a failed downstream list on a source event.
+// The dynamic client returns a nil list with the error, so the handler must not read it: the
+// handlers run in the watch goroutine, where a panic ends the background controller.
+func TestHandleSourceEvent_DownstreamListError(t *testing.T) {
+	t.Parallel()
+	for _, operation := range []string{"update", "delete"} {
+		t.Run(operation, func(t *testing.T) {
+			t.Parallel()
+			gvr := schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
+			dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{gvr: "SecretList"})
+			dyn.PrependReactor("list", "secrets", func(clienttesting.Action) (bool, runtime.Object, error) {
+				return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, "", errors.New("list is not allowed"))
+			})
+			source := makeUnstructured("1", "", "v1", "Secret", "source", "src", "source-uid", nil)
+			downstream := makeUnstructured("2", "", "v1", "Secret", "copy", "dst", "downstream-uid", map[string]string{
+				kyverno.LabelAppManagedBy:     kyverno.ValueKyvernoApp,
+				common.GeneratePolicyLabel:    "test-policy",
+				common.GenerateSourceUIDLabel: string(source.GetUID()),
+			})
+			entry := Resource{Name: "copy", Namespace: "dst", Labels: downstream.GetLabels(), Hash: "cached", Data: downstream}
+			wm := &WatchManager{
+				log:    logging.WithName("test"),
+				client: dclient.NewFakeClientWithDisco(dyn, kubefake.NewSimpleClientset(), dclient.NewFakeDiscoveryClient(nil)),
+				dynamicWatchers: map[schema.GroupVersionResource]*watcher{
+					gvr: {metadataCache: map[types.UID]Resource{"downstream-uid": entry}},
+				},
+			}
+
+			require.NotPanics(t, func() {
+				if operation == "update" {
+					wm.handleUpdate(source, gvr)
+				} else {
+					wm.handleDelete(source, gvr)
+				}
+			})
+
+			require.NotEmpty(t, dyn.Actions(), "the handler lists the downstreams, so the injected failure is reached")
+			for _, action := range dyn.Actions() {
+				assert.Equal(t, "list", action.GetVerb(), "nothing is written when the downstreams cannot be listed")
+			}
+			assert.Equal(t, entry, wm.dynamicWatchers[gvr].metadataCache["downstream-uid"])
 		})
 	}
 }
