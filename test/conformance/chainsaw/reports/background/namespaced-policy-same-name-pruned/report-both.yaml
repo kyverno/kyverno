@@ -1,0 +1,33 @@
+apiVersion: wgpolicyk8s.io/v1alpha2
+kind: PolicyReport
+metadata:
+  namespace: tenant-a
+  labels:
+    app.kubernetes.io/managed-by: kyverno
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: Deployment
+    name: test-deployment-same-name-pruned
+scope:
+  apiVersion: apps/v1
+  kind: Deployment
+  name: test-deployment-same-name-pruned
+# Both policies are named same-name-vpol, so select each result by its policy key
+# (the cluster policy is keyed by name, the namespaced one by namespace/name).
+(length(results)): 2
+(results[?policy == 'same-name-vpol']):
+- message: 'cluster policy: deployment labels must be env=prod'
+  result: fail
+  scored: true
+  source: KyvernoValidatingPolicy
+(results[?policy == 'tenant-a/same-name-vpol']):
+- message: 'namespaced policy: deployment labels must be env=prod'
+  result: fail
+  scored: true
+  source: KyvernoValidatingPolicy
+summary:
+  error: 0
+  fail: 2
+  pass: 0
+  skip: 0
+  warn: 0

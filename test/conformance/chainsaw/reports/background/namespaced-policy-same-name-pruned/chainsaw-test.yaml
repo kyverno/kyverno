@@ -1,0 +1,44 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: namespaced-policy-same-name-pruned
+spec:
+  concurrent: false
+  steps:
+  - name: create namespace
+    try:
+    - create:
+        file: namespace.yaml
+  - name: create deployment
+    try:
+    - create:
+        file: deployment.yaml
+  - name: create cluster policy
+    try:
+    - create:
+        file: cluster-policy.yaml
+    - assert:
+        file: cluster-policy-assert.yaml
+  - name: create namespaced policy with the same name
+    try:
+    - create:
+        file: namespaced-policy.yaml
+    - assert:
+        file: namespaced-policy-assert.yaml
+  - name: check report has one result per policy
+    try:
+    - assert:
+        file: report-both.yaml
+  - name: delete namespaced policy
+    try:
+    - delete:
+        ref:
+          apiVersion: policies.kyverno.io/v1beta1
+          kind: NamespacedValidatingPolicy
+          name: same-name-vpol
+          namespace: tenant-a
+  - name: check only the cluster policy result remains
+    try:
+    - assert:
+        file: report-pruned.yaml

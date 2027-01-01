@@ -1,0 +1,29 @@
+apiVersion: wgpolicyk8s.io/v1alpha2
+kind: PolicyReport
+metadata:
+  namespace: tenant-a
+  labels:
+    app.kubernetes.io/managed-by: kyverno
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: Deployment
+    name: test-deployment-same-name-pruned
+scope:
+  apiVersion: apps/v1
+  kind: Deployment
+  name: test-deployment-same-name-pruned
+# The result of the deleted namespaced policy is gone; the result of the
+# cluster policy with the same name is kept.
+(length(results)): 1
+(length(results[?policy == 'tenant-a/same-name-vpol'])): 0
+(results[?policy == 'same-name-vpol']):
+- message: 'cluster policy: deployment labels must be env=prod'
+  result: fail
+  scored: true
+  source: KyvernoValidatingPolicy
+summary:
+  error: 0
+  fail: 1
+  pass: 0
+  skip: 0
+  warn: 0
