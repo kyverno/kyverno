@@ -9,11 +9,16 @@ import (
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	celengine "github.com/kyverno/kyverno/pkg/cel/engine"
 	"github.com/kyverno/kyverno/pkg/cel/policies/vpol/compiler"
+	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	admissionv1 "k8s.io/api/admission/v1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apiserver/pkg/admission"
 	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -116,9 +121,6 @@ func TestNewProvider_AutogenExceptionRewrite(t *testing.T) {
 	policy := &policiesv1beta1.ValidatingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "disallow-privilege-escalation"},
 		Spec: policiesv1beta1.ValidatingPolicySpec{
-			EvaluationConfiguration: &policiesv1beta1.EvaluationConfiguration{
-				Mode: policieskyvernoio.EvaluationModeJSON,
-			},
 			AutogenConfiguration: &policiesv1beta1.ValidatingPolicyAutogenConfiguration{
 				PodControllers: &policiesv1beta1.PodControllersGenerationConfiguration{
 					Controllers: []string{"daemonsets"},
@@ -225,7 +227,11 @@ func TestNewProvider_AutogenExceptionRewrite(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := daemonsetPolicy.CompiledPolicy.Evaluate(context.Background(), tt.object, nil, nil, nil, nil, nil)
+			object := &unstructured.Unstructured{Object: tt.object}
+			gvk := schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "DaemonSet"}
+			object.SetGroupVersionKind(gvk)
+			attr := admission.NewAttributesRecord(object, nil, gvk, "default", "agent", gvk.GroupVersion().WithResource("daemonsets"), "", admission.Create, nil, false, nil)
+			result, err := daemonsetPolicy.CompiledPolicy.Evaluate(context.Background(), nil, attr, &admissionv1.AdmissionRequest{}, nil, nil, nil)
 			require.NoError(t, err)
 			require.NotNil(t, result)
 			if tt.expectException {
@@ -235,6 +241,52 @@ func TestNewProvider_AutogenExceptionRewrite(t *testing.T) {
 				}
 			} else {
 				assert.Empty(t, result.Exceptions, "the unprivileged daemonset should not be excepted")
+			}
+		})
+	}
+}
+
+// TestNewProvider_JSONModeDoesNotGenerateAutogenPolicies checks that a JSON mode policy matching pods is
+// evaluated once: JSON evaluation ignores match constraints, so generated variants would run against
+// the same payload and fail on the pod template paths it doesn't have.
+func TestNewProvider_JSONModeDoesNotGenerateAutogenPolicies(t *testing.T) {
+	spec := policiesv1beta1.ValidatingPolicySpec{
+		EvaluationConfiguration: &policiesv1beta1.EvaluationConfiguration{
+			Mode: policieskyvernoio.EvaluationModeJSON,
+		},
+		MatchConstraints: &admissionregistrationv1.MatchResources{
+			ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+				RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+					Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+					Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods"}},
+				},
+			}},
+		},
+		Validations: []admissionregistrationv1.Validation{
+			{Expression: "object.spec.containers.all(c, c.image.startsWith('ghcr.io/'))"},
+		},
+	}
+	policies := map[string]policiesv1beta1.ValidatingPolicyLike{
+		"ValidatingPolicy":           &policiesv1beta1.ValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "registry"}, Spec: spec},
+		"NamespacedValidatingPolicy": &policiesv1beta1.NamespacedValidatingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "registry", Namespace: "default"}, Spec: spec},
+	}
+	for kind, policy := range policies {
+		t.Run(kind, func(t *testing.T) {
+			provider, err := NewProvider(compiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{policy}, nil, celengine.ExceptionScopeAll)
+			require.NoError(t, err)
+
+			for image, want := range map[string]engineapi.RuleStatus{
+				"ghcr.io/app:v1":   engineapi.RuleStatusPass,
+				"docker.io/app:v1": engineapi.RuleStatusFail,
+			} {
+				payload := &unstructured.Unstructured{Object: map[string]any{
+					"spec": map[string]any{"containers": []any{map[string]any{"image": image}}},
+				}}
+				resp, err := NewEngine(provider, nil, nil).Handle(context.Background(), celengine.RequestFromJSON(nil, payload), nil)
+				require.NoError(t, err)
+				require.Len(t, resp.Policies, 1, "only the source policy should be evaluated")
+				require.Len(t, resp.Policies[0].Rules, 1)
+				assert.Equal(t, want, resp.Policies[0].Rules[0].Status(), image)
 			}
 		})
 	}

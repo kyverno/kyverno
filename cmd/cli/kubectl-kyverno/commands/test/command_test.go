@@ -30,6 +30,90 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
+func TestCommandShardValidation(t *testing.T) {
+	for _, tc := range []struct {
+		args string
+		want string
+	}{
+		{". --shard-index 1", "shard-count"},
+		{". --shard-count 2", "shard-index"},
+		{". --shard-index 0 --shard-count 2", "--shard-index must be"},
+		{". --shard-index -1 --shard-count 2", "--shard-index must be"},
+		{". --shard-index 3 --shard-count 2", "--shard-index must be"},
+		{". --shard-index 1 --shard-count 0", "--shard-count must be"},
+		{". --shard-index 1 --shard-count -1", "--shard-count must be"},
+		{". --shard-index x --shard-count 2", "invalid argument"},
+		{"a b --shard-index 1 --shard-count 2", "single local test directory"},
+		{"https://example.org/org/repo --shard-index 1 --shard-count 2", "single local test directory"},
+		{"oci://example.org/tests --shard-index 1 --shard-count 2", "single local test directory"},
+	} {
+		t.Run(tc.args, func(t *testing.T) {
+			cmd := Command()
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs(strings.Fields(tc.args))
+			require.ErrorContains(t, cmd.Execute(), tc.want)
+		})
+	}
+}
+
+func TestCommandShardDiscovery(t *testing.T) {
+	original := fatihcolor.NoColor
+	t.Cleanup(func() {
+		fatihcolor.NoColor = original
+		color.Init(original)
+	})
+	root := t.TempDir()
+	fixture := filepath.Join("..", "..", "..", "..", "..", "test", "cli", "test-validating-policy", "check-deployment-labels")
+	// b belongs to shard 1 and a belongs to shard 2.
+	require.NoError(t, os.CopyFS(filepath.Join(root, "b"), os.DirFS(fixture)))
+	run := func(args ...string) (string, error) {
+		var out bytes.Buffer
+		cmd := Command()
+		cmd.SetOut(&out)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs(append([]string{root, "--remove-color"}, args...))
+		err := cmd.Execute()
+		return out.String(), err
+	}
+
+	baseline, err := run()
+	require.NoError(t, err)
+	require.Contains(t, baseline, "2 tests passed")
+	out, err := run("--shard-index=1", "--shard-count=1")
+	require.NoError(t, err)
+	require.Equal(t, baseline, out)
+
+	out, err = run("--shard-index=2", "--shard-count=2")
+	require.NoError(t, err)
+	require.Contains(t, out, "No test yamls available")
+	_, err = run("--shard-index=2", "--shard-count=2", "--require-tests")
+	require.ErrorContains(t, err, "no tests found")
+
+	other := filepath.Join(root, "a")
+	require.NoError(t, os.CopyFS(other, os.DirFS(fixture)))
+	manifest := filepath.Join(other, "kyverno-test.yaml")
+	data, err := os.ReadFile(manifest)
+	require.NoError(t, err)
+	wrong := bytes.Replace(data, []byte("result: fail"), []byte("result: pass"), 1)
+	require.NoError(t, os.WriteFile(manifest, wrong, 0o600))
+	out, err = run("--shard-index=2", "--shard-count=2")
+	require.ErrorContains(t, err, "1 tests failed")
+	require.Contains(t, out, "bad-deployment")
+	out, err = run("--shard-index=1", "--shard-count=2")
+	require.NoError(t, err)
+	require.Equal(t, baseline, out)
+
+	require.NoError(t, os.WriteFile(manifest, []byte("invalid: ["), 0o600))
+	out, err = run("--shard-index=1", "--shard-count=2", "--test-case-selector=resource=good-deployment", "-o", "json")
+	require.NoError(t, err)
+	require.Contains(t, out, `"RESOURCE":`)
+	require.Contains(t, out, "good-deployment")
+	require.NotContains(t, out, "bad-deployment")
+	out, err = run("--shard-index=2", "--shard-count=2")
+	require.ErrorContains(t, err, "errors after loading tests")
+	require.Contains(t, out, manifest)
+}
+
 func TestCommandWithInvalidArg(t *testing.T) {
 	cmd := Command()
 	assert.NotNil(t, cmd)
@@ -2465,4 +2549,199 @@ func TestRunTest_WarningColor(t *testing.T) {
 	outNoColor := outBufferNoColor.String()
 	assert.Contains(t, outNoColor, "warning: found duplicated resource")
 	assert.False(t, ansiRegex.MatchString(outNoColor), "expected warning to not contain ANSI codes when color disabled")
+}
+
+func TestRunTest_ImageValidatingPolicyJSONSkippedByMatchConditions(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	policyYAML := `apiVersion: policies.kyverno.io/v1beta1
+kind: ImageValidatingPolicy
+metadata:
+  name: ivpol-json-matchcond
+spec:
+  evaluation:
+    mode: JSON
+  matchConditions:
+    - name: only-prod
+      expression: "object.env == 'prod'"
+  matchImageReferences:
+    - glob: "ghcr.io/*"
+  validationConfigurations:
+    verifyDigest: false
+    required: false
+  attestors:
+    - name: unused
+      cosign:
+        key:
+          data: unused
+  images:
+    - name: containers
+      expression: "[object.image]"
+  validations:
+    - expression: "images.containers.size() >= 0"
+`
+	payloadJSON := `{"env": "dev", "image": "ghcr.io/kyverno/kyverno:latest"}`
+	testYAML := `apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: ivpol-json-matchcond-skip
+policies:
+  - policy.yaml
+jsonPayloads:
+  - payload.json
+results:
+  - policy: ivpol-json-matchcond
+    isImageValidatingPolicy: true
+    kind: ""
+    result: skip
+`
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "policy.yaml"), []byte(policyYAML), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "payload.json"), []byte(payloadJSON), 0o600))
+	testFile := filepath.Join(tmpDir, "kyverno-test.yaml")
+	require.NoError(t, os.WriteFile(testFile, []byte(testYAML), 0o600))
+
+	testCases := test.LoadTest(nil, testFile)
+	require.Len(t, testCases, 1)
+	require.NoError(t, testCases[0].Err)
+
+	var testResponse *TestResponse
+	require.NotPanics(t, func() {
+		var err error
+		testResponse, err = runTest(context.TODO(), io.Discard, testCases[0], false)
+		require.NoError(t, err)
+	})
+
+	responses := testResponse.Trigger["payload.json"]
+	require.Len(t, responses, 1)
+	assert.Equal(t, "ivpol-json-matchcond", responses[0].Policy().GetName())
+	require.Len(t, responses[0].PolicyResponse.Rules, 1)
+	rule := responses[0].PolicyResponse.Rules[0]
+	assert.Equal(t, engineapi.RuleStatusSkip, rule.Status())
+	assert.Equal(t, engineapi.SkipReasonMatchConditions, rule.SkipReason())
+}
+
+func TestCommand_ImageValidatingPolicyJSONSkippedByMatchConditions(t *testing.T) {
+	origNoColor := fatihcolor.NoColor
+	t.Cleanup(func() {
+		fatihcolor.NoColor = origNoColor
+		color.Init(origNoColor)
+	})
+	fatihcolor.NoColor = true
+	color.Init(true)
+
+	tmpDir := t.TempDir()
+	policyYAML := `apiVersion: policies.kyverno.io/v1beta1
+kind: ImageValidatingPolicy
+metadata:
+  name: ivpol-json-skipped
+spec:
+  evaluation:
+    mode: JSON
+  matchConditions:
+    - name: only-prod
+      expression: "object.env == 'prod'"
+  matchImageReferences:
+    - glob: "ghcr.io/*"
+  validationConfigurations:
+    verifyDigest: false
+    required: false
+  attestors:
+    - name: unused
+      cosign:
+        key:
+          data: unused
+  images:
+    - name: containers
+      expression: "[object.image]"
+  validations:
+    - expression: "images.containers.size() >= 0"
+---
+apiVersion: policies.kyverno.io/v1beta1
+kind: ImageValidatingPolicy
+metadata:
+  name: ivpol-json-passed
+spec:
+  evaluation:
+    mode: JSON
+  matchConditions:
+    - name: is-dev
+      expression: "object.env == 'dev'"
+  matchImageReferences:
+    - glob: "ghcr.io/*"
+  validationConfigurations:
+    verifyDigest: false
+    required: false
+  attestors:
+    - name: unused
+      cosign:
+        key:
+          data: unused
+  images:
+    - name: containers
+      expression: "[object.image]"
+  validations:
+    - expression: "images.containers.size() == 1"
+`
+	payloadJSON := `{"env": "dev", "image": "ghcr.io/kyverno/kyverno:latest"}`
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "policy.yaml"), []byte(policyYAML), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "payload.json"), []byte(payloadJSON), 0o600))
+
+	t.Run("expected skip passes alongside evaluated policy", func(t *testing.T) {
+		testYAML := `apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: ivpol-json-skip-pass
+policies:
+  - policy.yaml
+jsonPayloads:
+  - payload.json
+results:
+  - isImageValidatingPolicy: true
+    kind: ""
+    policy: ivpol-json-skipped
+    result: skip
+  - isImageValidatingPolicy: true
+    kind: ""
+    policy: ivpol-json-passed
+    result: pass
+`
+		require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "kyverno-test.yaml"), []byte(testYAML), 0o600))
+
+		cmd := Command()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{tmpDir})
+
+		require.NoError(t, cmd.Execute())
+		assert.Contains(t, out.String(), "Test Summary: 2 tests passed and 0 tests failed")
+	})
+
+	t.Run("wrong expectation fail when skipped policy expected pass", func(t *testing.T) {
+		testYAML := `apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: ivpol-json-skip-mismatch
+policies:
+  - policy.yaml
+jsonPayloads:
+  - payload.json
+results:
+  - isImageValidatingPolicy: true
+    kind: ""
+    policy: ivpol-json-skipped
+    result: pass
+`
+		require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "kyverno-test.yaml"), []byte(testYAML), 0o600))
+
+		cmd := Command()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{tmpDir})
+
+		err := cmd.Execute()
+		require.Error(t, err)
+		assert.Contains(t, out.String(), "Want pass, got skip")
+	})
 }

@@ -22,6 +22,11 @@ var examples = [][]string{
 		`kyverno test .`,
 	},
 	{
+		`# Split a local test suite across two CI jobs, running one command per job`,
+		`kyverno test tests/ --shard-index 1 --shard-count 2`,
+		`kyverno test tests/ --shard-index 2 --shard-count 2`,
+	},
+	{
 		`# Test some specific test cases out of many test cases in a local folder`,
 		`kyverno test . --test-case-selector "policy=disallow-latest-tag, rule=require-image-tag, resource=test-require-image-tag-pass"`,
 	},

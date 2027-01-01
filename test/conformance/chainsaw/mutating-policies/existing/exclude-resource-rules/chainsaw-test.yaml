@@ -1,0 +1,20 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: mpol-existing-exclude-resource-rules
+spec:
+  steps:
+  - try:
+    - create: {file: resources.yaml}
+  - use:
+      template: ../../../_step-templates/create-policy.yaml
+      with:
+        bindings: [{name: file, value: policy-match.yaml}]
+  - use:
+      template: ../../../_step-templates/create-policy.yaml
+      with:
+        bindings: [{name: file, value: policy-target.yaml}]
+  - try:
+    - assert: {file: assert.yaml}
+    - sleep: {duration: 5s}
+    - error: {file: error.yaml}
