@@ -2897,6 +2897,86 @@ func TestResolveTrigger_SubresourceScale(t *testing.T) {
 	assert.Contains(t, err.Error(), "failed to resolve subresource trigger")
 }
 
+func TestResolveTrigger_ActionSubresourceAndConnect(t *testing.T) {
+	tests := []struct {
+		name        string
+		op          admissionv1.Operation
+		subresource string
+		payload     map[string]any
+		wantKind    string
+	}{
+		{
+			name:        "CREATE pods/binding uses admission payload without GET",
+			op:          admissionv1.Create,
+			subresource: "binding",
+			payload: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "Binding",
+				"metadata": map[string]any{
+					"name":      "web",
+					"namespace": "default",
+				},
+				"target": map[string]any{
+					"apiVersion": "v1",
+					"kind":       "Node",
+					"name":       "worker-1",
+				},
+			},
+			wantKind: "Binding",
+		},
+		{
+			name:        "CONNECT pods/exec uses admission payload without GET",
+			op:          admissionv1.Connect,
+			subresource: "exec",
+			payload: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "PodExecOptions",
+				"container":  "app",
+				"command":    []any{"sh"},
+			},
+			wantKind: "PodExecOptions",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw, err := json.Marshal(tt.payload)
+			assert.NoError(t, err)
+
+			baseClient, err := dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{})
+			assert.NoError(t, err)
+			subClient := &subresourceScaleClient{Interface: baseClient}
+
+			p := NewProcessor(subClient, fake.NewSimpleClientset(), nil, meta.NewDefaultRESTMapper(nil), &libs.FakeContextProvider{}, &fakeStatusControl{}, event.NewFake(), nil)
+			ur := &kyvernov2.UpdateRequest{
+				Spec: kyvernov2.UpdateRequestSpec{
+					Context: kyvernov2.UpdateRequestSpecContext{
+						AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+							Operation: tt.op,
+							AdmissionRequest: &admissionv1.AdmissionRequest{
+								Operation:   tt.op,
+								Resource:    metav1.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"},
+								SubResource: tt.subresource,
+								Namespace:   "default",
+								Name:        "web",
+								Object:      runtime.RawExtension{Raw: raw},
+							},
+						},
+					},
+				},
+			}
+
+			resolved, ar, err := p.resolveTrigger(context.Background(), ur)
+			assert.NoError(t, err)
+			assert.NotNil(t, resolved)
+			assert.NotNil(t, ar)
+			assert.Equal(t, tt.wantKind, resolved.GetKind())
+			assert.Equal(t, tt.op, ar.Operation)
+			assert.Empty(t, subClient.gotSubresource, "must not attempt GET on non-readable action/connect subresource")
+		})
+	}
+}
+
 type subresourceScaleClient struct {
 	dclient.Interface
 	live           *unstructured.Unstructured

@@ -751,6 +751,17 @@ func (p *processor) resolveTriggerForTargets(ctx context.Context, ur *kyvernov2.
 		return &urResource, &liveAR, nil
 	}
 
+	// CONNECT requests (e.g. pods/exec, pods/attach, pods/portforward) and CREATE
+	// requests on action subresources (e.g. pods/binding, pods/eviction) do not persist
+	// a readable object at the subresource endpoint, so use the admission payload as-is.
+	if op == admissionv1.Connect || (baseAR.SubResource != "" && op == admissionv1.Create) {
+		liveAR := *baseAR
+		if liveAR.Operation == "" {
+			liveAR.Operation = op
+		}
+		return &urResource, &liveAR, nil
+	}
+
 	// Subresource requests (e.g. deployments/scale) carry the subresource payload
 	// (autoscaling/v1 Scale) in Object.Raw rather than the parent resource.
 	if baseAR.SubResource != "" {
