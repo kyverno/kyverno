@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: annotated-cm
+  namespace: tenant-ns
+  annotations:
+    app.kubernetes.io/part-of: kyverno
+    example.com/owner: platform
+data:
+  key: value
