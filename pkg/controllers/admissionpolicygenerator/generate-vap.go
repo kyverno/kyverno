@@ -67,6 +67,12 @@ func (c *controller) handleVAPGeneration(ctx context.Context, policy engineapi.G
 		} else if unresolvedCtrl, ok := hasUnresolvedAutogenController(pol); ok {
 			shouldDelete = true
 			reason = "skip generating ValidatingAdmissionPolicy: autogen controller " + unresolvedCtrl + " cannot be resolved."
+		} else if hasResourceRuleWithoutOperations(pol.GetSpec().MatchConstraints) {
+			// The API server rejects a ValidatingAdmissionPolicy whose resource or exclude rules have no
+			// operations. Skip the base policy, and remove pod-controller autogen policies left from
+			// before the operations were cleared. Autogen itself produces no rules in that case.
+			shouldDelete = true
+			reason = "skip generating ValidatingAdmissionPolicy: a resource rule has no operations."
 		} else {
 			celexceptions, err = c.getCELExceptions(policy.GetName(), pol.GetKind(), pol.GetNamespace())
 			if err != nil {

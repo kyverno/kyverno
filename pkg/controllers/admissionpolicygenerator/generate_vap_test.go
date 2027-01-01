@@ -186,6 +186,130 @@ func TestHandleVAPGeneration_PodControllerAutogen(t *testing.T) {
 	}
 }
 
+// TestHandleVAPGeneration_ResourceRuleWithoutOperations checks that no ValidatingAdmissionPolicy
+// is generated, and stale base and pod-controller autogen policies are removed, when a resource
+// rule or an excluded rule has no operations. The API server would reject that policy. A pods
+// rule with no operations also makes autogen produce no controller rules, so generation must not
+// fall through to a base ValidatingAdmissionPolicy.
+func TestHandleVAPGeneration_ResourceRuleWithoutOperations(t *testing.T) {
+	tests := []struct {
+		name            string
+		disableAutogen  bool
+		existingVAP     bool
+		existingAutogen bool
+		laterRule       bool
+		excludedRule    bool
+	}{{
+		name: "pod-controller autogen in the spec",
+	}, {
+		name:           "autogen turned off",
+		disableAutogen: true,
+	}, {
+		name:           "stale ValidatingAdmissionPolicy is removed",
+		disableAutogen: true,
+		existingVAP:    true,
+	}, {
+		name:            "stale autogen ValidatingAdmissionPolicies are removed",
+		existingVAP:     true,
+		existingAutogen: true,
+	}, {
+		name:           "a later resource rule has no operations",
+		disableAutogen: true,
+		laterRule:      true,
+	}, {
+		name:      "a later resource rule has no operations while pod-controller autogen is configured",
+		laterRule: true,
+	}, {
+		name:           "an excluded resource rule has no operations",
+		disableAutogen: true,
+		excludedRule:   true,
+	}, {
+		name:         "an excluded resource rule has no operations while pod-controller autogen is configured",
+		excludedRule: true,
+	}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			vpol := disallowPrivilegeEscalationVpol(nil)
+			if tt.laterRule {
+				// the first rule keeps its operations, only the second one has none
+				rules := vpol.Spec.MatchConstraints.ResourceRules
+				second := *rules[0].DeepCopy()
+				second.Operations = nil
+				second.Resources = []string{"pods/ephemeralcontainers"}
+				vpol.Spec.MatchConstraints.ResourceRules = append(rules, second)
+			} else if tt.excludedRule {
+				// the resource rule keeps its operations, only the excluded rule has none
+				excluded := *vpol.Spec.MatchConstraints.ResourceRules[0].DeepCopy()
+				excluded.Operations = nil
+				excluded.Resources = []string{"pods/ephemeralcontainers"}
+				vpol.Spec.MatchConstraints.ExcludeResourceRules = append(vpol.Spec.MatchConstraints.ExcludeResourceRules, excluded)
+			} else {
+				vpol.Spec.MatchConstraints.ResourceRules[0].Operations = nil
+			}
+			if tt.disableAutogen {
+				vpol.Spec.AutogenConfiguration.PodControllers.Controllers = []string{}
+			}
+			var existingKubeObjects []runtime.Object
+			if tt.existingVAP {
+				// Deletion is ownership-checked: only policies this ValidatingPolicy generated are removed.
+				vpol.UID = types.UID("vpol-no-operations-uid")
+				vpol.Status.Generated = true
+				owner := []metav1.OwnerReference{{Name: vpol.Name, UID: vpol.UID}}
+				existingKubeObjects = append(existingKubeObjects,
+					&admissionregistrationv1.ValidatingAdmissionPolicy{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:            "vpol-" + vpol.Name,
+							UID:             types.UID("existing-vap-uid"),
+							OwnerReferences: owner,
+						},
+					},
+					&admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:            "vpol-" + vpol.Name + "-binding",
+							UID:             types.UID("existing-binding-uid"),
+							OwnerReferences: owner,
+						},
+					},
+				)
+				if tt.existingAutogen {
+					autogenName := autogenVAPName(vpol.Name, "deployments")
+					existingKubeObjects = append(existingKubeObjects,
+						&admissionregistrationv1.ValidatingAdmissionPolicy{
+							ObjectMeta: metav1.ObjectMeta{
+								Name:            autogenName,
+								UID:             types.UID("existing-autogen-vap-uid"),
+								OwnerReferences: owner,
+							},
+						},
+						&admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+							ObjectMeta: metav1.ObjectMeta{
+								Name:            constructBindingName(autogenName),
+								UID:             types.UID("existing-autogen-binding-uid"),
+								OwnerReferences: owner,
+							},
+						},
+					)
+				}
+			}
+			c, kubeClient, kyvernoClient := newVAPTestController(t, vpol, existingKubeObjects...)
+
+			require.NoError(t, c.handleVAPGeneration(ctx, engineapi.NewValidatingPolicy(vpol)))
+
+			vaps, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicies().List(ctx, metav1.ListOptions{})
+			require.NoError(t, err)
+			bindings, err := kubeClient.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().List(ctx, metav1.ListOptions{})
+			require.NoError(t, err)
+			assert.Empty(t, vaps.Items, "no ValidatingAdmissionPolicy expected, including pod-controller autogen policies")
+			assert.Empty(t, bindings.Items, "no ValidatingAdmissionPolicyBinding expected")
+			updated, err := kyvernoClient.PoliciesV1beta1().ValidatingPolicies().Get(ctx, "disallow-privilege-escalation", metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.False(t, updated.Status.Generated)
+			assert.Equal(t, "skip generating ValidatingAdmissionPolicy: a resource rule has no operations.", updated.Status.GetConditionStatus().Message)
+		})
+	}
+}
+
 // TestReconcile_ValidatingPolicy_PerPolicyVAPGeneration verifies that when the global
 // --generateValidatingAdmissionPolicy toggle is disabled, ValidatingPolicy resources
 // that explicitly enable VAP generation via their spec are still reconciled and have their native
