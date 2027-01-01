@@ -446,10 +446,9 @@ func TestReconcileResourceWebhookConfigurations_FoldFailurePreservesConfiguratio
 					}
 				}
 			}
-			require.Len(t, conditions, maxMatchConditionsPerWebhook, "the corrected policy must publish the folded conditions")
-			assert.Equal(t, valid[0].Name, conditions[0].Name)
-			assert.Contains(t, conditions[0].Expression, valid[0].Expression)
-			assert.Contains(t, conditions[0].Expression, valid[1].Expression)
+			expected, err := foldMatchConditions(valid)
+			require.NoError(t, err)
+			assert.Equal(t, expected, conditions, "the corrected policy must publish the folded conditions")
 		})
 	}
 }
