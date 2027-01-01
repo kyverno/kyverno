@@ -2,6 +2,7 @@ package tls
 
 import (
 	"crypto"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
@@ -10,6 +11,36 @@ import (
 	"github.com/kyverno/kyverno/api/kyverno"
 	corev1 "k8s.io/api/core/v1"
 )
+
+// ServerTLSConfig returns a TLS configuration for Kyverno HTTPS servers using
+// TLS 1.2+ with AEAD ECDHE cipher suites excluding AES-128 suites.
+// When tlsProvider is non-nil, GetCertificate is configured to load serving certificates dynamically.
+func ServerTLSConfig(tlsProvider func() ([]byte, []byte, error)) *tls.Config {
+	cfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		CipherSuites: []uint16{
+			// AEADs w/ ECDHE (excluding AES-128 suites)
+			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+			tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+			tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,
+			tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
+		},
+	}
+	if tlsProvider != nil {
+		cfg.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			certPem, keyPem, err := tlsProvider()
+			if err != nil {
+				return nil, err
+			}
+			pair, err := tls.X509KeyPair(certPem, keyPem)
+			if err != nil {
+				return nil, err
+			}
+			return &pair, nil
+		}
+	}
+	return cfg
+}
 
 func privateKeyToPem(key crypto.PrivateKey) ([]byte, error) {
 	// Use PKCS#8 format which supports all key types (RSA, ECDSA, Ed25519)

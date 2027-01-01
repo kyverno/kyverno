@@ -7,9 +7,14 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
+	"math/big"
+	"net"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -296,4 +301,104 @@ func getKeyTypeName(key crypto.PrivateKey) string {
 	default:
 		return "unknown"
 	}
+}
+
+func generateSelfSignedECDSACert(t *testing.T) ([]byte, []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber:          serial,
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	require.NoError(t, err)
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM, err := privateKeyToPem(key)
+	require.NoError(t, err)
+	return certPEM, keyPEM
+}
+
+func TestServerTLSConfig_ExcludesAES128CipherSuites(t *testing.T) {
+	t.Parallel()
+	cfg := ServerTLSConfig(nil)
+	assert.Equal(t, uint16(tls.VersionTLS12), cfg.MinVersion)
+	assert.Nil(t, cfg.GetCertificate)
+	assert.NotContains(t, cfg.CipherSuites, tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)
+	assert.NotContains(t, cfg.CipherSuites, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256)
+	assert.Equal(t, []uint16{
+		tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+		tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+		tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,
+		tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
+	}, cfg.CipherSuites)
+}
+
+func TestServerTLSConfig_GetCertificateAndHandshake(t *testing.T) {
+	t.Parallel()
+	certPEM, keyPEM := generateSelfSignedECDSACert(t)
+
+	errCfg := ServerTLSConfig(func() ([]byte, []byte, error) {
+		return nil, nil, errors.New("provider failure")
+	})
+	_, err := errCfg.GetCertificate(&tls.ClientHelloInfo{})
+	require.Error(t, err)
+
+	badPEMCfg := ServerTLSConfig(func() ([]byte, []byte, error) {
+		return []byte("not-a-cert"), []byte("not-a-key"), nil
+	})
+	_, err = badPEMCfg.GetCertificate(&tls.ClientHelloInfo{})
+	require.Error(t, err)
+
+	cfg := ServerTLSConfig(func() ([]byte, []byte, error) {
+		return certPEM, keyPEM, nil
+	})
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", cfg)
+	require.NoError(t, err)
+	defer ln.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			_ = conn.(*tls.Conn).Handshake()
+			_ = conn.Close()
+		}
+	}()
+
+	// TLS 1.2 client offering only AES-128 must be rejected.
+	aes128Conn, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{
+		InsecureSkipVerify: true, //nolint:gosec // test-only self-signed certificate
+		MinVersion:         tls.VersionTLS12,
+		MaxVersion:         tls.VersionTLS12,
+		CipherSuites:       []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256},
+	})
+	if aes128Conn != nil {
+		_ = aes128Conn.Close()
+	}
+	require.Error(t, err, "TLS 1.2 handshake with AES-128 cipher suite must fail")
+
+	// TLS 1.2 client offering AES-256 must succeed.
+	aes256Conn, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{
+		InsecureSkipVerify: true, //nolint:gosec // test-only self-signed certificate
+		MinVersion:         tls.VersionTLS12,
+		MaxVersion:         tls.VersionTLS12,
+		CipherSuites:       []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384},
+	})
+	require.NoError(t, err, "TLS 1.2 handshake with AES-256 cipher suite must succeed")
+	_ = aes256Conn.Close()
+
+	_ = ln.Close()
+	<-done
 }
