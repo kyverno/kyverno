@@ -1,0 +1,15 @@
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: deny-privileged
+spec:
+  validationActions: [Deny]
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: [v1]
+      operations: [CREATE, UPDATE]
+      resources: [pods]
+  validations:
+  - message: privileged containers are not allowed
+    expression: "object.spec.containers.all(c, !c.?securityContext.?privileged.orValue(false))"

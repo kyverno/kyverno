@@ -1,0 +1,54 @@
+apiVersion: v1
+kind: Pod
+metadata: {name: evil-pod, namespace: default}
+spec:
+  containers:
+  - {name: c, image: docker.io/evil/miner:1, securityContext: {privileged: true}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: evil-deployment, namespace: default}
+spec:
+  selector: {matchLabels: {app: a}}
+  template:
+    metadata: {labels: {app: a}}
+    spec:
+      containers:
+      - {name: c, image: docker.io/evil/miner:1, securityContext: {privileged: true}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: trusted-deployment, namespace: default}
+spec:
+  selector: {matchLabels: {app: a}}
+  template:
+    metadata: {labels: {app: a}}
+    spec:
+      containers:
+      - {name: c, image: ghcr.io/trusted/agent:1, securityContext: {privileged: true}}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: evil-cronjob, namespace: default}
+spec:
+  schedule: "0 * * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+          - {name: c, image: docker.io/evil/miner:1, securityContext: {privileged: true}}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: trusted-cronjob, namespace: default}
+spec:
+  schedule: "0 * * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+          - {name: c, image: ghcr.io/trusted/agent:1, securityContext: {privileged: true}}

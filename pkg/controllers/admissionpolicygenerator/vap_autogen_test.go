@@ -2193,3 +2193,28 @@ func (e errVAPBindingLister) List(labels.Selector) ([]*admissionregistrationv1.V
 func (e errVAPBindingLister) Get(string) (*admissionregistrationv1.ValidatingAdmissionPolicyBinding, error) {
 	return nil, e.err
 }
+
+func TestCanGenerateAutogenVAPs_AliasedExceptions(t *testing.T) {
+	vpol := disallowPrivilegeEscalationVpol(nil)
+	vpol.Spec.AutogenConfiguration.PodControllers.Controllers = []string{"deployments"}
+	autogenConfigs, err := vpolautogen.Autogen(vpol)
+	require.NoError(t, err)
+	exception := func(name, expr string) policiesv1beta1.PolicyException {
+		polex := policiesv1beta1.PolicyException{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"}}
+		polex.Spec.MatchConditions = []admissionregistrationv1.MatchCondition{{Name: "match", Expression: expr}}
+		return polex
+	}
+
+	ok, msg := canGenerateAutogenVAPs(autogenConfigs, []policiesv1beta1.PolicyException{
+		exception("direct", "object.spec.containers.size() > 0"),
+	})
+	assert.True(t, ok, msg)
+
+	ok, msg = canGenerateAutogenVAPs(autogenConfigs, []policiesv1beta1.PolicyException{
+		exception("direct", "object.spec.containers.size() > 0"),
+		exception("aliased", "cel.bind(p, object, p.spec.containers.size() > 0)"),
+	})
+	assert.False(t, ok)
+	assert.Contains(t, msg, "default/aliased")
+	assert.NotContains(t, msg, "direct")
+}

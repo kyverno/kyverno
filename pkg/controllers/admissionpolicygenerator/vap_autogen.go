@@ -148,7 +148,8 @@ func sanitizeNameSegment(s string) string {
 
 // canGenerateAutogenVAPs preflights rewritten PolicyExceptions for every non-extraction
 // autogen config so that path expansion pushing an exception past the Kubernetes CEL
-// size limit routes through shouldDelete before any native VAP is created or updated.
+// size limit, or an exception that reads the object through an alias, routes through
+// shouldDelete before any native VAP is created or updated.
 func canGenerateAutogenVAPs(autogenConfigs map[string]policiesv1beta1.ValidatingPolicyAutogen, celexceptions []policiesv1beta1.PolicyException) (bool, string) {
 	if len(celexceptions) == 0 || len(autogenConfigs) == 0 {
 		return true, ""
@@ -164,6 +165,11 @@ func canGenerateAutogenVAPs(autogenConfigs map[string]policiesv1beta1.Validating
 		cfg := autogenConfigs[configKey]
 		if cfg.Spec == nil || cfg.Spec.MatchConstraints == nil {
 			continue
+		}
+		// the Pod-shaped view of an exception that reads the object through an alias is not
+		// expressible in a native policy, so the webhook enforces it
+		if names := celautogen.AliasedExceptions(ptrs, configKey); len(names) > 0 {
+			return false, fmt.Sprintf("policy exception(s) %s read the admitted object through an alias, which a generated ValidatingAdmissionPolicy cannot evaluate against the pod template", strings.Join(names, ", "))
 		}
 		rewritten, err := celautogen.RewriteExceptions(ptrs, configKey)
 		if err != nil {
