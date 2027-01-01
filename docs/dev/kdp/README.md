@@ -212,3 +212,4 @@ match a KDP; fix the code only when the behavior is a bug on its own terms.
 | KDP | Title | Status |
 | --- | --- | --- |
 | [18479](18479-schema-driven-cel-processing/README.md) | Schema-driven CEL processing | Proposed |
+| [19350](19350-extensible-engine/README.md) | Extensible Kyverno engine | Draft |
