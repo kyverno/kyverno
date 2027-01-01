@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"math/big"
+	"reflect"
 	"testing"
 	"time"
 
@@ -109,13 +110,36 @@ func TrustedRootJSONFrom(t *testing.T, cas []root.CertificateAuthority, tsas []r
 }
 
 // SignKeylessBundle builds a Sigstore v0.3 bundle containing a Fulcio leaf certificate and an
-// RFC 3161 timestamp (no transparency log entry) over an in-toto statement for subjectDigestHex.
+// RFC 3161 timestamp (no transparency log entry) over an in-toto v1 statement with an empty
+// predicate for subjectDigestHex. An empty predicateType defaults to DefaultPredicateType.
 func (vs *VirtualSigstore) SignKeylessBundle(t *testing.T, subjectDigestHex, subject, issuer, predicateType string) []byte {
+	t.Helper()
+	return vs.SignKeylessAttestationBundle(t, subjectDigestHex, subject, issuer, predicateType, map[string]any{})
+}
+
+func isNilPredicate(predicate any) bool {
+	if predicate == nil {
+		return true
+	}
+	v := reflect.ValueOf(predicate)
+	switch v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
+
+// SignKeylessAttestationBundle builds a Sigstore v0.3 bundle containing a Fulcio leaf certificate
+// and an RFC 3161 timestamp (no transparency log entry) over an in-toto v1 statement with the given
+// predicateType and predicate payload for subjectDigestHex. An empty predicateType defaults to
+// DefaultPredicateType, and a nil (including typed-nil) predicate defaults to an empty JSON object.
+func (vs *VirtualSigstore) SignKeylessAttestationBundle(t *testing.T, subjectDigestHex, subject, issuer, predicateType string, predicate any) []byte {
 	t.Helper()
 	if predicateType == "" {
 		predicateType = DefaultPredicateType
 	}
-	statement := inTotoStatement(t, subjectDigestHex, predicateType)
+	statement := inTotoStatementWithPredicate(t, subjectDigestHex, predicateType, predicate)
 	entity, err := vs.Attest(subject, issuer, statement)
 	require.NoError(t, err)
 
@@ -133,6 +157,7 @@ func (vs *VirtualSigstore) SignKeylessBundle(t *testing.T, subjectDigestHex, sub
 	require.NoError(t, err)
 	require.NotEmpty(t, timestamps)
 
+	require.NotEmpty(t, envelope.Signatures)
 	sigs := make([]*protodsse.Signature, 0, len(envelope.Signatures))
 	for _, s := range envelope.Signatures {
 		raw, err := base64.StdEncoding.DecodeString(s.Sig)
@@ -166,6 +191,16 @@ func (vs *VirtualSigstore) SignKeylessBundleWithLeaf(t *testing.T, subjectDigest
 // inTotoStatement returns an in-toto v1 statement for subjectDigestHex with an empty predicate.
 func inTotoStatement(t *testing.T, subjectDigestHex, predicateType string) []byte {
 	t.Helper()
+	return inTotoStatementWithPredicate(t, subjectDigestHex, predicateType, nil)
+}
+
+// inTotoStatementWithPredicate returns an in-toto v1 statement for subjectDigestHex with the given
+// predicate payload. A nil (including typed-nil) predicate defaults to an empty JSON object.
+func inTotoStatementWithPredicate(t *testing.T, subjectDigestHex, predicateType string, predicate any) []byte {
+	t.Helper()
+	if isNilPredicate(predicate) {
+		predicate = map[string]any{}
+	}
 	statement, err := json.Marshal(map[string]any{
 		"_type":         "https://in-toto.io/Statement/v1",
 		"predicateType": predicateType,
@@ -173,7 +208,7 @@ func inTotoStatement(t *testing.T, subjectDigestHex, predicateType string) []byt
 			"name":   "subject",
 			"digest": map[string]string{"sha256": subjectDigestHex},
 		}},
-		"predicate": map[string]any{},
+		"predicate": predicate,
 	})
 	require.NoError(t, err)
 	return statement

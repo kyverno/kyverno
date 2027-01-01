@@ -6,11 +6,14 @@ workflow.
 
 ## Two tiers, two build tags
 
-- **`handler_test.go`** and **`keyless_test.go`** are `//go:build integration`. `handler_test.go` owns `TestMain`,
+- **`handler_test.go`**, **`namespace_test.go`**, **`credential_scope_test.go`**, **`keyless_test.go`**, and
+  **`cosign_attestation_test.go`** are `//go:build integration`. `handler_test.go` owns `TestMain`,
   `newIvpol`/`ivpolSpec` and the pod helpers, pointing unresolvable-image tests at `unverifiableImage`
-  (`registry.invalid/...`); `keyless_test.go` verifies real keyless signatures hermetically against an in-process
-  loopback OCI registry and virtual Sigstore root (`test/integration/framework/imagetest`) with no external network.
-  Both run on every PR in the `Framework tests (ivpol)` leg of `check-framework.yaml`.
+  (`registry.invalid/...`); `namespace_test.go` and `credential_scope_test.go` cover namespace selectors and stored
+  namespaced credential scope; `keyless_test.go` verifies real keyless signatures hermetically against an in-process
+  loopback OCI registry and virtual Sigstore root (`test/integration/framework/imagetest`) with no external network;
+  `cosign_attestation_test.go` extends that hermetic setup to Cosign keyless attestation verification and CEL
+  `extractPayload` checks. All of these run on every PR in the `Framework tests (ivpol)` leg of `check-framework.yaml`.
 - **`registry_test.go`** is `//go:build integration && registry`. It pulls real images from ghcr.io (and Rekor for
   keyless) and runs real cosign and notary verification. It runs only in `check-framework-registry.yaml`: nightly,
   on manual dispatch, and on PRs that touch this directory, `test/integration/framework/` or the workflow.
@@ -38,11 +41,13 @@ contacting any registry. Keep both properties if you touch the step script.
 
 `verifyDigest` defaults to true, so the validating route denies an image passed by tag with
 `... does not have a digest` before any signature check runs. In a cluster the mutating route pins tags first;
-these tests do the same with `pinnedByDigest` (or `reg.PinnedRef` for in-process registries). Passing a tag to a validate test makes a deny test pass for the wrong
-reason and an admit test fail.
+these tests do the same with `pinnedByDigest` (or `reg.PinnedRef` for in-process registries). Passing a tag to a
+validate test makes a deny test pass for the wrong reason and an admit test fail.
 
 ## Deny tests assert why they denied
 
-A deny test must assert the denial message, not just `allowed == false`. Policies built on `newIvpol` deny with
-`signatureDenial` (the validation message `ivpolSpec` sets), so the deny tests assert that message is present. Any
-other denial, such as the digest check, then fails the test instead of satisfying it.
+A deny test must assert the denial message, not just `allowed == false`. Policies using `ivpolSpec`'s default
+validation deny with `signatureDenial`, while attestation policies in `cosign_attestation_test.go` override
+`Spec.Validations` with `attestationSigDenial` / `attestationPayloadDenial`; deny tests assert the expected
+validation message is present. Any other denial, such as the digest check, then fails the test instead of
+satisfying it.
