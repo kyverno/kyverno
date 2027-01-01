@@ -307,6 +307,13 @@ func (c *ApplyCommandConfig) applyCommandHelper(ctx context.Context, out io.Writ
 	if err != nil {
 		return nil, nil, skippedInvalidPolicies, nil, err
 	}
+	// The context provider refuses postResources w/ --cluster, but it's built after the
+	// output file is truncated. Check up front so a bad context file leaves it alone.
+	if c.Cluster {
+		if err := processor.CheckContextForCluster(nil, c.ContextPath); err != nil {
+			return nil, nil, skippedInvalidPolicies, nil, err
+		}
+	}
 	crdProcessor := data.NewCRDProcessor(nil)
 	data.InjectProcessor(crdProcessor)
 
@@ -470,6 +477,15 @@ func (c *ApplyCommandConfig) applyCommandHelper(ctx context.Context, out io.Writ
 			return nil, nil, skippedInvalidPolicies, nil, fmt.Errorf("failed to parse HTTP payload from %s: %w", path, err)
 		}
 		httpRequests = append(httpRequests, request)
+	}
+
+	// Only these policy types read the context file. With --continue-on-fail a bad context
+	// file is counted as an error when the provider is built, and the run carries on.
+	usesContext := len(vps)+len(gps)+len(mps)+len(ivps)+len(dps) > 0
+	if !c.Cluster && !c.ContinueOnFail && usesContext {
+		if err := processor.CheckContextOffline(nil, c.ContextPath); err != nil {
+			return nil, nil, skippedInvalidPolicies, nil, err
+		}
 	}
 
 	// Create output files only after loading inputs to avoid truncating existing files on load errors.

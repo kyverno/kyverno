@@ -1,0 +1,39 @@
+# literal SAR allowed
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: literal-allowed
+  namespace: team-a
+  annotations:
+    example.com/service-account: deployer
+    example.com/namespace-prefix: team-
+---
+# literal SAR denied, prefix SAR allowed
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prefix-allowed
+  namespace: team-b
+  annotations:
+    example.com/service-account: deployer
+    example.com/namespace-prefix: team-
+---
+# both SARs denied
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: both-denied
+  namespace: team-c
+  annotations:
+    example.com/service-account: deployer
+    example.com/namespace-prefix: other-
+---
+# neither SAR has a mock
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: unmocked
+  namespace: team-d
+  annotations:
+    example.com/service-account: deployer
+    example.com/namespace-prefix: unmocked-

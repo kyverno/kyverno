@@ -1,0 +1,42 @@
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: require-sa-access
+spec:
+  validationActions:
+  - Deny
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE"]
+      resources: ["configmaps"]
+  variables:
+  - name: sa
+    expression: object.metadata.annotations["example.com/service-account"]
+  - name: prefix
+    expression: object.metadata.annotations["example.com/namespace-prefix"]
+  # the literal and prefix SARs differ only in spec.user
+  - name: literal
+    expression: >-
+      resource.Post("authorization.k8s.io/v1", "subjectaccessreviews", "", dyn({
+        "apiVersion": dyn("authorization.k8s.io/v1"),
+        "kind": dyn("SubjectAccessReview"),
+        "spec": dyn({
+          "user": dyn("system:serviceaccount:" + object.metadata.namespace + ":" + variables.sa),
+          "resourceAttributes": dyn({"verb": dyn("use"), "resource": dyn("configmaps"), "name": dyn(object.metadata.name)})
+        })
+      }))
+  - name: byPrefix
+    expression: >-
+      resource.Post("authorization.k8s.io/v1", "subjectaccessreviews", "", dyn({
+        "apiVersion": dyn("authorization.k8s.io/v1"),
+        "kind": dyn("SubjectAccessReview"),
+        "spec": dyn({
+          "user": dyn("system:serviceaccount:" + variables.prefix + ":" + variables.sa),
+          "resourceAttributes": dyn({"verb": dyn("use"), "resource": dyn("configmaps"), "name": dyn(object.metadata.name)})
+        })
+      }))
+  validations:
+  - expression: variables.literal.status.allowed || variables.byPrefix.status.allowed
+    message: service account is not allowed to use this configmap
