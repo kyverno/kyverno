@@ -10,17 +10,25 @@ import (
 	"github.com/kyverno/kyverno/pkg/config"
 	"github.com/kyverno/kyverno/pkg/logging"
 	errors "github.com/pkg/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
+// DefaultURRetryLimit is the retry limit UpdateStatus applies to failed UpdateRequests.
 const DefaultURRetryLimit = 3
 
+// UpdateStatus updates the status subresource of an UpdateRequest using DefaultURRetryLimit.
+// It returns a nil UpdateRequest and a nil error if the request exceeded the limit and was deleted.
 func UpdateStatus(ctx context.Context, client versioned.Interface, urLister kyvernov2listers.UpdateRequestNamespaceLister, name string, state kyvernov2.UpdateRequestState, message string, genResources []kyverno.ResourceSpec) (*kyvernov2.UpdateRequest, error) {
 	_, ur, err := UpdateStatusWithRetryLimit(ctx, client, urLister, name, state, message, genResources, DefaultURRetryLimit)
 	return ur, err
 }
 
+// UpdateStatusWithRetryLimit updates the status subresource of an UpdateRequest. When state is
+// Failed, it increments the retry counter, or deletes the request once the counter exceeds
+// retryLimit. If the request was deleted, it returns true with a nil UpdateRequest and skips
+// the status update.
 func UpdateStatusWithRetryLimit(ctx context.Context, client versioned.Interface, urLister kyvernov2listers.UpdateRequestNamespaceLister, name string, state kyvernov2.UpdateRequestState, message string, genResources []kyverno.ResourceSpec, retryLimit int) (bool, *kyvernov2.UpdateRequest, error) {
 	var latest *kyvernov2.UpdateRequest
 	ur, err := client.KyvernoV2().UpdateRequests(config.KyvernoNamespace()).Get(ctx, name, metav1.GetOptions{})
@@ -63,13 +71,18 @@ func ResourceSpecFromUnstructured(obj unstructured.Unstructured) kyverno.Resourc
 	}
 }
 
+// retryOrDeleteOnFailure checks whether the UpdateRequest has exceeded the retry limit.
+// If the limit is exceeded, it deletes the UpdateRequest from the cluster and reports
+// deleted=true. If deletion encounters a NotFound error, it is treated as successfully
+// cleaned up. If under the limit, it increments Status.RetryCount and reports deleted=false.
 func retryOrDeleteOnFailure(ctx context.Context, kyvernoClient versioned.Interface, ur *kyvernov2.UpdateRequest, limit int) (latest *kyvernov2.UpdateRequest, deleted bool, err error) {
 	if ur.Status.RetryCount > limit {
 		err = kyvernoClient.KyvernoV2().UpdateRequests(config.KyvernoNamespace()).Delete(ctx, ur.GetName(), metav1.DeleteOptions{})
-		if err != nil {
+		if err != nil && !apierrors.IsNotFound(err) {
 			return nil, false, errors.Wrapf(err, "exceeds retry limit, failed to delete the UR: %s, retry: %v, resourceVersion: %s", ur.Name, ur.Status.RetryCount, ur.GetResourceVersion())
 		}
-		return ur, true, nil
+		logging.V(2).Info("exceeds retry limit, deleted update request", "name", ur.Name, "retryCount", ur.Status.RetryCount)
+		return nil, true, nil
 	}
 	ur.Status.RetryCount++
 
