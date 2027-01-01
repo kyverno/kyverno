@@ -158,9 +158,29 @@ func (e *engineImpl) generate(
 		return &trace.Decision{Verdict: trace.VerdictTrace{Status: trace.VerdictError, Message: err.Error()}}
 	}
 	if e.matcher != nil {
-		matches, err := e.matchPolicy(spec.MatchConstraints, attr, namespace)
+		matchAttr := attr
+		if attr.GetOperation() == admission.Update {
+			// On update, webhook objectSelector matches both Object and OldObject so the API
+			// server still notifies Kyverno when labels stop matching. Policy evaluation must
+			// check matchConstraints against the current object only so stale synchronized
+			// downstreams are deleted.
+			matchAttr = admission.NewAttributesRecord(
+				attr.GetObject(),
+				nil,
+				attr.GetKind(),
+				attr.GetNamespace(),
+				attr.GetName(),
+				attr.GetResource(),
+				attr.GetSubresource(),
+				attr.GetOperation(),
+				attr.GetOperationOptions(),
+				attr.IsDryRun(),
+				attr.GetUserInfo(),
+			)
+		}
+		matches, err := e.matchPolicy(spec.MatchConstraints, matchAttr, namespace)
 		if tracing {
-			scope = trace.ScopeTrace{Applied: matches && err == nil, Reason: matching.Explain(spec.MatchConstraints, attr, namespace, matches)}
+			scope = trace.ScopeTrace{Applied: matches && err == nil, Reason: matching.Explain(spec.MatchConstraints, matchAttr, namespace, matches)}
 		}
 		if err != nil {
 			response.Result = engineapi.RuleError(policy.Policy.GetName(), engineapi.Generation, "failed to execute matching", err, nil)
