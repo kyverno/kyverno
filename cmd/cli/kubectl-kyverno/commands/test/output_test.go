@@ -98,6 +98,28 @@ func assertMarkdownOutput(t *testing.T, out string, detailed, hasRows bool) {
 	assert.Equal(t, want, strings.TrimSpace(out))
 }
 
+func TestRenderMarkdownKeepsDiagnosticsInOneRow(t *testing.T) {
+	t.Parallel()
+	row := table.Row{
+		RowCompact: table.RowCompact{
+			ID: 1, Policy: "require-team", Rule: "validation", Resource: "default/web",
+			Result: "Fail", Reason: "expected a|b\r\ngot c", IsFailure: true,
+		},
+		Message: "Choose platform | payments.\nSee team\\|name.\rTry again.",
+	}
+	results := table.Table{RawRows: []table.Row{row}}
+	const compact = `| 1 | require-team | validation | default/web | Fail | expected a\|b<br>got c |`
+	const detailed = compact + ` Choose platform \| payments.<br>See team\\\|name.<br>Try again. |`
+	for _, tc := range []struct {
+		detailed bool
+		want     string
+	}{{false, compact}, {true, detailed}} {
+		lines := strings.Split(strings.TrimSpace(renderMarkdown(results, tc.detailed)), "\n")
+		require.Len(t, lines, 3)
+		assert.Equal(t, tc.want, lines[2])
+	}
+}
+
 func TestPrintOutputFormatsJunitFailureIsValidXML(t *testing.T) {
 	for _, detailedResults := range []bool{false, true} {
 		var resultTable table.Table
