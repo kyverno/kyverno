@@ -33,8 +33,49 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  rehearsal:
+  # The full rehearsal builds every release artifact for every platform, which
+  # takes about 35 minutes. A pull request that changes only the Makefile,
+  # usually a test or development target, runs the offline jobs below, which
+  # exercise the Makefile targets the release uses, and skips the rehearsal.
+  # Post-merge e2e runs cover the rest.
+  changes:
     if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      rehearse: ${{ steps.files.outputs.rehearse }}
+    steps:
+      - id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        # Keep these patterns in step with the pull_request paths above, except
+        # the Makefile.
+        run: |
+          files=$(gh api "repos/$REPO/pulls/$PR/files" --paginate --jq '.[].filename') || files=""
+          rehearse=false
+          if [ -z "$files" ]; then
+            echo "::warning::Couldn't list the changed files; running the rehearsal."
+            rehearse=true
+          fi
+          while IFS= read -r f; do
+            case "$f" in
+              .github/workflows/*release*.yaml | .github/workflows/tests-conformance*.yaml | \
+              .github/workflows/tests-k6.yaml | .github/actions/release/* | \
+              .github/actions/tools/helm/* | .github/actions/tests/conformance/* | \
+              scripts/release/* | config/releases.yaml | charts/kyverno/Chart.lock | \
+              .goreleaser.yml | .ko.yaml | .krew.yaml)
+                rehearse=true ;;
+            esac
+          done <<< "$files"
+          echo "rehearse=$rehearse" >> "$GITHUB_OUTPUT"
+          echo "Rehearsal: $rehearse"
+
+  rehearsal:
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.rehearse == 'true'
     permissions:
       contents: read
       actions: read
