@@ -17,22 +17,27 @@ func TestOfflineParameterNotFound(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		name             string
-		action           admissionregistrationv1.ParameterNotFoundActionType
-		failurePolicy    *admissionregistrationv1.FailurePolicyType
-		selector         bool
-		bindExisting     bool
-		validationStatus engineapi.RuleStatus
-		mutationStatus   engineapi.RuleStatus
-		wantReplicas     int64
+		name              string
+		action            *admissionregistrationv1.ParameterNotFoundActionType
+		failurePolicy     *admissionregistrationv1.FailurePolicyType
+		selector          bool
+		bindExisting      bool
+		bindExistingAfter bool
+		validationStatus  engineapi.RuleStatus
+		mutationStatus    engineapi.RuleStatus
+		wantReplicas      int64
 	}{
-		{"allow missing name", admissionregistrationv1.AllowAction, ptr.To(admissionregistrationv1.Fail), false, false, engineapi.RuleStatusPass, engineapi.RuleStatusPass, 10},
-		{"allow empty selector match", admissionregistrationv1.AllowAction, ptr.To(admissionregistrationv1.Fail), true, false, engineapi.RuleStatusPass, engineapi.RuleStatusPass, 10},
-		{"deny missing name", admissionregistrationv1.DenyAction, ptr.To(admissionregistrationv1.Fail), false, false, engineapi.RuleStatusError, engineapi.RuleStatusError, 10},
-		{"deny with default failure policy", admissionregistrationv1.DenyAction, nil, true, false, engineapi.RuleStatusError, engineapi.RuleStatusError, 10},
-		{"deny with ignore failure policy", admissionregistrationv1.DenyAction, ptr.To(admissionregistrationv1.Ignore), true, false, engineapi.RuleStatusSkip, engineapi.RuleStatusSkip, 10},
-		{"allow preserves previous result", admissionregistrationv1.AllowAction, ptr.To(admissionregistrationv1.Fail), false, true, engineapi.RuleStatusFail, engineapi.RuleStatusPass, 99},
-		{"deny discards previous mutation", admissionregistrationv1.DenyAction, ptr.To(admissionregistrationv1.Fail), true, true, engineapi.RuleStatusError, engineapi.RuleStatusError, 10},
+		{"allow missing name", ptr.To(admissionregistrationv1.AllowAction), ptr.To(admissionregistrationv1.Fail), false, false, false, engineapi.RuleStatusPass, engineapi.RuleStatusPass, 10},
+		{"allow empty selector match", ptr.To(admissionregistrationv1.AllowAction), ptr.To(admissionregistrationv1.Fail), true, false, false, engineapi.RuleStatusPass, engineapi.RuleStatusPass, 10},
+		{"deny missing name", ptr.To(admissionregistrationv1.DenyAction), ptr.To(admissionregistrationv1.Fail), false, false, false, engineapi.RuleStatusError, engineapi.RuleStatusError, 10},
+		{"omitted action defaults to deny", nil, ptr.To(admissionregistrationv1.Fail), false, false, false, engineapi.RuleStatusError, engineapi.RuleStatusError, 10},
+		{"omitted action with ignore failure policy", nil, ptr.To(admissionregistrationv1.Ignore), false, false, false, engineapi.RuleStatusSkip, engineapi.RuleStatusSkip, 10},
+		{"deny with default failure policy", ptr.To(admissionregistrationv1.DenyAction), nil, true, false, false, engineapi.RuleStatusError, engineapi.RuleStatusError, 10},
+		{"deny with ignore failure policy", ptr.To(admissionregistrationv1.DenyAction), ptr.To(admissionregistrationv1.Ignore), true, false, false, engineapi.RuleStatusSkip, engineapi.RuleStatusSkip, 10},
+		{"allow preserves previous result", ptr.To(admissionregistrationv1.AllowAction), ptr.To(admissionregistrationv1.Fail), false, true, false, engineapi.RuleStatusFail, engineapi.RuleStatusPass, 99},
+		{"allow continues to later matching binding", ptr.To(admissionregistrationv1.AllowAction), ptr.To(admissionregistrationv1.Fail), false, false, true, engineapi.RuleStatusFail, engineapi.RuleStatusPass, 99},
+		{"deny with ignore continues to later matching binding", ptr.To(admissionregistrationv1.DenyAction), ptr.To(admissionregistrationv1.Ignore), false, false, true, engineapi.RuleStatusFail, engineapi.RuleStatusPass, 99},
+		{"deny discards previous mutation", ptr.To(admissionregistrationv1.DenyAction), ptr.To(admissionregistrationv1.Fail), true, true, false, engineapi.RuleStatusError, engineapi.RuleStatusError, 10},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -48,7 +53,7 @@ func TestOfflineParameterNotFound(t *testing.T) {
 			}}
 			gvr := schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
 			ref := &admissionregistrationv1.ParamRef{
-				Namespace: "default", Name: "missing", ParameterNotFoundAction: ptr.To(tc.action),
+				Namespace: "default", Name: "missing", ParameterNotFoundAction: tc.action,
 			}
 			if tc.selector {
 				ref.Name = ""
@@ -80,6 +85,12 @@ func TestOfflineParameterNotFound(t *testing.T) {
 					data.AddBinding(existing)
 				}
 				data.AddBinding(binding)
+				if tc.bindExistingAfter {
+					existing := *binding.DeepCopy()
+					existing.Name = "existing"
+					existing.Spec.ParamRef = existingRef
+					data.AddBinding(existing)
+				}
 				data.AddParam(param)
 				response, err := Validate(data, resource, resource.GroupVersionKind(), gvr, nil, nil, nil, true)
 				require.NoError(t, err)
@@ -113,6 +124,12 @@ func TestOfflineParameterNotFound(t *testing.T) {
 					data.AddBinding(existing)
 				}
 				data.AddBinding(binding)
+				if tc.bindExistingAfter {
+					existing := *binding.DeepCopy()
+					existing.Name = "existing"
+					existing.Spec.ParamRef = convertParamRefToBeta(existingRef)
+					data.AddBinding(existing)
+				}
 				data.AddParam(param)
 				response, err := Mutate(data, resource, resource.GroupVersionKind(), gvr, nil, nil, nil, true, false)
 				require.NoError(t, err)
@@ -122,6 +139,117 @@ func TestOfflineParameterNotFound(t *testing.T) {
 				require.NoError(t, err)
 				require.True(t, found)
 				require.Equal(t, tc.wantReplicas, replicas)
+			})
+		})
+	}
+}
+
+func TestOfflineParameterNotFoundSkipsUnmatchedPolicyConstraints(t *testing.T) {
+	t.Parallel()
+
+	resource := unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "apps/v1", "kind": "Deployment",
+		"metadata": map[string]interface{}{"name": "workload", "namespace": "default"},
+		"spec":     map[string]interface{}{"replicas": int64(10)},
+	}}
+	gvr := schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
+	podOnlyConstraints := &admissionregistrationv1.MatchResources{
+		ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+			RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+				Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+				Rule: admissionregistrationv1.Rule{
+					APIGroups:   []string{""},
+					APIVersions: []string{"v1"},
+					Resources:   []string{"pods"},
+				},
+			},
+		}},
+	}
+	deploymentBindingMatch := &admissionregistrationv1.MatchResources{
+		ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+			RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+				Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+				Rule: admissionregistrationv1.Rule{
+					APIGroups:   []string{"apps"},
+					APIVersions: []string{"v1"},
+					Resources:   []string{"deployments"},
+				},
+			},
+		}},
+	}
+
+	for _, action := range []*admissionregistrationv1.ParameterNotFoundActionType{
+		ptr.To(admissionregistrationv1.DenyAction),
+		ptr.To(admissionregistrationv1.AllowAction),
+		nil,
+	} {
+		name := "omitted"
+		if action != nil {
+			name = string(*action)
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ref := &admissionregistrationv1.ParamRef{
+				Namespace:               "default",
+				Name:                    "missing",
+				ParameterNotFoundAction: action,
+			}
+
+			t.Run("validation", func(t *testing.T) {
+				t.Parallel()
+
+				policy := &admissionregistrationv1.ValidatingAdmissionPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: "check-pods"},
+					Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
+						MatchConstraints: podOnlyConstraints,
+						ParamKind:        &admissionregistrationv1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"},
+						FailurePolicy:    ptr.To(admissionregistrationv1.Fail),
+						Validations:      []admissionregistrationv1.Validation{{Expression: "false"}},
+					},
+				}
+				binding := admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+					ObjectMeta: metav1.ObjectMeta{Name: "missing"},
+					Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+						PolicyName:        policy.Name,
+						MatchResources:    deploymentBindingMatch,
+						ParamRef:          ref,
+						ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
+					},
+				}
+				data := engineapi.NewValidatingAdmissionPolicyData(policy, binding)
+				response, err := Validate(data, resource, resource.GroupVersionKind(), gvr, nil, nil, nil, true)
+				require.NoError(t, err)
+				require.True(t, response.IsEmpty())
+			})
+
+			t.Run("mutation", func(t *testing.T) {
+				t.Parallel()
+
+				policy := &admissionregistrationv1beta1.MutatingAdmissionPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: "mutate-pods"},
+					Spec: admissionregistrationv1beta1.MutatingAdmissionPolicySpec{
+						MatchConstraints: ConvertMatchResourcesToBeta(podOnlyConstraints),
+						ParamKind:        &admissionregistrationv1beta1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"},
+						FailurePolicy:    ptr.To(admissionregistrationv1beta1.Fail),
+						Mutations: []admissionregistrationv1beta1.Mutation{{
+							PatchType:          admissionregistrationv1beta1.PatchTypeApplyConfiguration,
+							ApplyConfiguration: &admissionregistrationv1beta1.ApplyConfiguration{Expression: "Object{spec: Object.spec{replicas: 99}}"},
+						}},
+					},
+				}
+				binding := admissionregistrationv1beta1.MutatingAdmissionPolicyBinding{
+					ObjectMeta: metav1.ObjectMeta{Name: "missing"},
+					Spec: admissionregistrationv1beta1.MutatingAdmissionPolicyBindingSpec{
+						PolicyName:     policy.Name,
+						MatchResources: ConvertMatchResourcesToBeta(deploymentBindingMatch),
+						ParamRef:       convertParamRefToBeta(ref),
+					},
+				}
+				data := engineapi.NewMutatingAdmissionPolicyData(policy, binding)
+				response, err := Mutate(data, resource, resource.GroupVersionKind(), gvr, nil, nil, nil, true, false)
+				require.NoError(t, err)
+				require.True(t, response.IsEmpty())
 			})
 		})
 	}

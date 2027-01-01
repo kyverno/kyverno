@@ -310,6 +310,17 @@ func processVAPWithoutClient(policy *admissionregistrationv1.ValidatingAdmission
 	matcher := celmatching.NewMatcher()
 	er := engineapi.NewEngineResponse(resource, engineapi.NewValidatingAdmissionPolicy(policy), nil)
 
+	if policy.Spec.MatchConstraints != nil {
+		isMatch, err := matcher.Match(&celmatching.MatchCriteria{Constraints: policy.Spec.MatchConstraints}, a, namespace)
+		if err != nil {
+			vapLogger.Error(err, "failed to match resource against validatingadmissionpolicy constraints", "policy", policy.GetName(), "resource", resPath)
+			return er, err
+		}
+		if !isMatch {
+			return er, nil
+		}
+	}
+
 	for i, binding := range bindings {
 		if binding.Spec.MatchResources != nil {
 			bindingMatches, err := matcher.Match(&celmatching.MatchCriteria{Constraints: binding.Spec.MatchResources}, a, namespace)
@@ -342,8 +353,8 @@ func processVAPWithoutClient(policy *admissionregistrationv1.ValidatingAdmission
 			}
 
 			ref := binding.Spec.ParamRef
-			if matchedParams == nil && policy.Spec.ParamKind != nil && ref.ParameterNotFoundAction != nil {
-				ruleResp := parameterNotFoundResponse(policy.Name, engineapi.Validation, *ref.ParameterNotFoundAction, policy.Spec.FailurePolicy).WithVAPBinding(&bindings[i])
+			if matchedParams == nil && policy.Spec.ParamKind != nil {
+				ruleResp := parameterNotFoundResponse(policy.Name, engineapi.Validation, ref.ParameterNotFoundAction, policy.Spec.FailurePolicy).WithVAPBinding(&bindings[i])
 				policyResponse := engineapi.NewPolicyResponse()
 				policyResponse.Add(engineapi.ExecutionStats{}, *ruleResp)
 				if ruleResp.Status() == engineapi.RuleStatusError {

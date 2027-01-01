@@ -151,8 +151,8 @@ func IsValidatingAdmissionPolicyRegistered(kubeClient kubernetes.Interface) (boo
 	return false, nil
 }
 
-func parameterNotFoundResponse(policyName string, ruleType engineapi.RuleType, action admissionregistrationv1.ParameterNotFoundActionType, failurePolicy *admissionregistrationv1.FailurePolicyType) *engineapi.RuleResponse {
-	if action == admissionregistrationv1.AllowAction {
+func parameterNotFoundResponse(policyName string, ruleType engineapi.RuleType, action *admissionregistrationv1.ParameterNotFoundActionType, failurePolicy *admissionregistrationv1.FailurePolicyType) *engineapi.RuleResponse {
+	if action != nil && *action == admissionregistrationv1.AllowAction {
 		return engineapi.RulePass(policyName, ruleType, "no parameters matched and parameterNotFoundAction is Allow", nil)
 	}
 	if failurePolicy != nil && *failurePolicy == admissionregistrationv1.Ignore {

@@ -204,6 +204,18 @@ func processMAPWithoutClient(policy *admissionregistrationv1beta1.MutatingAdmiss
 	initialResponse := engineapi.NewEngineResponse(resource, engineapi.NewMutatingAdmissionPolicy(policy), nil)
 	er := initialResponse
 
+	if policy.Spec.MatchConstraints != nil {
+		matchResources := ConvertMatchResources(policy.Spec.MatchConstraints)
+		isMatch, err := matcher.Match(&celmatching.MatchCriteria{Constraints: matchResources}, a, namespace)
+		if err != nil {
+			mapLogger.Error(err, "failed to match resource against mutatingadmissionpolicy constraints", "policy", policy.GetName(), "resource", resPath)
+			return initialResponse, err
+		}
+		if !isMatch {
+			return initialResponse, nil
+		}
+	}
+
 	for i, binding := range bindings {
 		if binding.Spec.MatchResources != nil {
 			matchResources := ConvertMatchResources(binding.Spec.MatchResources)
@@ -237,8 +249,8 @@ func processMAPWithoutClient(policy *admissionregistrationv1beta1.MutatingAdmiss
 			}
 
 			ref := binding.Spec.ParamRef
-			if matchedParams == nil && policy.Spec.ParamKind != nil && ref.ParameterNotFoundAction != nil {
-				ruleResp := parameterNotFoundResponse(policy.Name, engineapi.Mutation, admissionregistrationv1.ParameterNotFoundActionType(*ref.ParameterNotFoundAction), (*admissionregistrationv1.FailurePolicyType)(policy.Spec.FailurePolicy)).
+			if matchedParams == nil && policy.Spec.ParamKind != nil {
+				ruleResp := parameterNotFoundResponse(policy.Name, engineapi.Mutation, (*admissionregistrationv1.ParameterNotFoundActionType)(ref.ParameterNotFoundAction), (*admissionregistrationv1.FailurePolicyType)(policy.Spec.FailurePolicy)).
 					WithMAPBinding(&bindings[i]).
 					WithSkipReason(engineapi.SkipReasonParameterNotFound)
 				policyResponse := engineapi.NewPolicyResponse()
