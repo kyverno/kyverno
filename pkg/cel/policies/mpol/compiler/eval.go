@@ -11,7 +11,11 @@ import (
 )
 
 type EvaluationResult struct {
-	PatchedResource  *unstructured.Unstructured
+	PatchedResource *unstructured.Unstructured
+	// ChangedMutations holds the indexes (into the policy's spec.mutations) of the
+	// mutations that actually changed the resource. Callers use it to report only
+	// the mutations that applied, rather than every mutation the policy declares.
+	ChangedMutations []int
 	Exceptions       []*policiesv1beta1.PolicyException
 	AuditAnnotations map[string]string
 	Error            error

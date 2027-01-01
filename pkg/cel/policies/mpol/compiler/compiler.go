@@ -165,6 +165,7 @@ func (c *compilerImpl) compileForKubernetes(policy policiesv1beta1.MutatingPolic
 	}
 
 	var patchers []Patcher
+	var mutationIndexes []int
 	var tracedMutations []compiler.TracedProgram
 	for i, m := range policy.GetSpec().Mutations {
 		switch m.PatchType {
@@ -175,6 +176,7 @@ func (c *compilerImpl) compileForKubernetes(policy policiesv1beta1.MutatingPolic
 					return nil, append(allErrs, errs...)
 				}
 				patchers = append(patchers, newJSONPatcher(traced.Program))
+				mutationIndexes = append(mutationIndexes, i)
 				if c.trace {
 					traced.Name = fmt.Sprintf("mutations[%d] (jsonPatch)", i)
 					tracedMutations = append(tracedMutations, traced)
@@ -187,6 +189,7 @@ func (c *compilerImpl) compileForKubernetes(policy policiesv1beta1.MutatingPolic
 					return nil, append(allErrs, errs...)
 				}
 				patchers = append(patchers, newApplyConfigPatcher(traced.Program, useServerSideApply))
+				mutationIndexes = append(mutationIndexes, i)
 				if c.trace {
 					traced.Name = fmt.Sprintf("mutations[%d] (applyConfiguration)", i)
 					tracedMutations = append(tracedMutations, traced)
@@ -205,6 +208,7 @@ func (c *compilerImpl) compileForKubernetes(policy policiesv1beta1.MutatingPolic
 		exceptions:                  compiledExceptions,
 		matchConstraints:            policy.GetSpec().MatchConstraints,
 		patchers:                    patchers,
+		mutationIndexes:             mutationIndexes,
 		trace:                       c.trace,
 		tracedMatchConditions:       tracedMatchConditions,
 		tracedTargetMatchConditions: tracedTargetMatchConditions,

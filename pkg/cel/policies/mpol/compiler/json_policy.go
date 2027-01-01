@@ -83,6 +83,7 @@ func (c *compilerImpl) compileForJSON(policy policiesv1beta1.MutatingPolicyLike,
 				return nil, errs
 			}
 			result.patchers = append(result.patchers, newJSONPatcher(compiled.Program))
+			result.mutationIndexes = append(result.mutationIndexes, i)
 			if c.trace {
 				compiled.Name = fmt.Sprintf("mutations[%d] (jsonPatch)", i)
 				result.tracedMutations = append(result.tracedMutations, compiled)

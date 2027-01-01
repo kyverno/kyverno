@@ -53,7 +53,9 @@ func (a *applyConfigPatcher) Patch(ctx context.Context, evalData map[string]any,
 	}
 
 	patchObject := unstructured.Unstructured{Object: value}
-	patchObject.SetGroupVersionKind(patchRequest.VersionedAttributes.VersionedObject.Object().GetObjectKind().GroupVersionKind())
+	if gvk := patchRequest.VersionedAttributes.VersionedObject.Object().GetObjectKind().GroupVersionKind(); !gvk.Empty() {
+		patchObject.SetGroupVersionKind(gvk)
+	}
 
 	mergeFn := patch.ApplyStructuredMergeDiff
 	if a.useServerSideApply {

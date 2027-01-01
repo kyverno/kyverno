@@ -16,6 +16,7 @@ import (
 	admissionv1 "k8s.io/api/admission/v1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/managedfields"
@@ -28,8 +29,12 @@ import (
 )
 
 type Policy struct {
-	jsonMode              bool
-	patchers              []Patcher
+	jsonMode bool
+	patchers []Patcher
+	// mutationIndexes is index-aligned with patchers: mutationIndexes[i] is the index in
+	// spec.mutations that patchers[i] was compiled from. Mutations with a patch type but no
+	// payload are skipped during compilation, so these indexes can differ.
+	mutationIndexes       []int
 	matchConditions       []cel.Program
 	targetMatchConditions []cel.Program
 	targetExpression      cel.Program
@@ -397,6 +402,7 @@ func (p *Policy) evaluate(
 	}
 
 	o := defaultObjectInterfaces
+	var changedMutations []int
 	for i, patcher := range p.patchers {
 		var typeConverter managedfields.TypeConverter
 		if p.jsonMode {
@@ -413,6 +419,7 @@ func (p *Policy) evaluate(
 			TypeConverter:       typeConverter,
 		}
 
+		before := versionedAttributes.VersionedObject.Object()
 		var newVersionedObject runtime.Object
 		var mutEval MutationEval
 		if p.jsonMode {
@@ -451,6 +458,13 @@ func (p *Policy) evaluate(
 		}
 
 		versionedAttributes.UpdateObject(newVersionedObject)
+		if mutationChangedResource(before, newVersionedObject) {
+			mutationIndex := i
+			if i < len(p.mutationIndexes) {
+				mutationIndex = p.mutationIndexes[i]
+			}
+			changedMutations = append(changedMutations, mutationIndex)
+		}
 
 		// the program data (the object) is supplied through the data map. we need to update
 		// the map to get the patched object from the previous patch
@@ -468,9 +482,36 @@ func (p *Policy) evaluate(
 
 	return &EvaluationResult{
 		PatchedResource:  versionedAttributes.VersionedObject.Object().(*unstructured.Unstructured),
+		ChangedMutations: changedMutations,
 		AuditAnnotations: auditAnnotations,
 		Trace:            decision(),
 	}
+}
+
+// mutationChangedResource reports whether applying a mutation changed the object.
+// The admitted object may still be typed before the first mutation replaces it with
+// an unstructured object, so both sides are compared in their unstructured form.
+func mutationChangedResource(before, after runtime.Object) bool {
+	beforeObject := toUnstructuredObject(before)
+	afterObject := toUnstructuredObject(after)
+	if beforeObject == nil || afterObject == nil {
+		return false
+	}
+	return !apiequality.Semantic.DeepEqual(beforeObject.Object, afterObject.Object)
+}
+
+func toUnstructuredObject(obj runtime.Object) *unstructured.Unstructured {
+	if obj == nil {
+		return nil
+	}
+	if u, ok := obj.(*unstructured.Unstructured); ok {
+		return u
+	}
+	content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
+	if err != nil {
+		return nil
+	}
+	return &unstructured.Unstructured{Object: content}
 }
 
 // skipMessage names the match condition that excluded the resource. The last one recorded is
