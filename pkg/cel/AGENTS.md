@@ -97,18 +97,22 @@ expression text itself changes.
 
 ## `ExceptionScope` is the only exception matcher
 
-`pkg/cel/engine.ExceptionScope` (`exception.go`) is the sole namespace-matching logic for
-`PolicyException` lookups across every policy kind's engine — don't write a second matcher. It
-derives from the owning controller's `--exceptionNamespace` flag (a per-binary flag that can differ between
-the admission, background, and reports controllers): unset (`""`) accepts no
-exceptions, a concrete namespace accepts exceptions from itself only, and `"*"` accepts
-exceptions from every namespace. For a namespaced policy specifically, that acceptance is further
-narrowed: the exception must additionally come from the policy's own namespace, or from the scope's
-configured central namespace when one is set — a namespaced policy under `"*"` never accepts an
-exception from an arbitrary third namespace, only its own. On top of that, a namespaced policy
-only takes an exception whose `spec.namespaces` lists the policy's namespace (omitted means it never
-applies; admission rejects a `Namespaced*` ref without it). The field only narrows reach, and
-cluster-scoped policies ignore it.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:07124243100c828989613953af6b278b877a8b2e387d4fc7b8cd090791c8b522 -->
+
+Reuse `pkg/cel/engine.ExceptionScope` in `exception.go` for namespace matching of
+`PolicyException` lookups across CEL policy engines. Its scope comes from the owning controller's
+`--exceptionNamespace` flag, which can differ among the admission, background, cleanup, and reports
+controllers. An empty value accepts no exceptions; a concrete namespace accepts exceptions only from
+that namespace; `"*"` accepts exceptions from any namespace.
+
+For a namespaced policy, the exception must also come from the policy's own namespace or the configured
+central namespace. With `"*"`, only the policy's namespace qualifies. The exception must list the policy's
+namespace in `spec.namespaces`; an omitted list never applies, and admission rejects a `Namespaced*`
+reference without it. This field only narrows applicability and is ignored for cluster-scoped policies.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Recent activity worth knowing about
 
