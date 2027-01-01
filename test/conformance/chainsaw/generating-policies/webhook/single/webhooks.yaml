@@ -33,9 +33,7 @@ webhooks:
     apiVersions:
     - v1
     operations:
-    - CONNECT
     - CREATE
-    - DELETE
     - UPDATE
     resources:
     - namespaces

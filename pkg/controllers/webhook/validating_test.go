@@ -1069,15 +1069,18 @@ func TestBuildWebhookRules_GeneratingPolicyWebhookNamesDoNotCollide(t *testing.T
 }
 
 func TestBuildWebhookRules_GeneratingPolicyMatchConditionsOnlyFilterCreate(t *testing.T) {
-	makeGpol := func(name string, syncEnabled bool, expr string) *policiesv1beta1.GeneratingPolicy {
+	makeGpol := func(name string, syncEnabled bool, expr string, ops []admissionregistrationv1.OperationType) *policiesv1beta1.GeneratingPolicy {
 		if expr == "" {
 			expr = `object.metadata.?labels["opt-in"].orValue("") == "true"`
+		}
+		if len(ops) == 0 {
+			ops = []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update}
 		}
 		spec := policiesv1beta1.GeneratingPolicySpec{
 			MatchConstraints: &admissionregistrationv1.MatchResources{
 				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
 					RuleWithOperations: admissionregistrationv1.RuleWithOperations{
-						Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+						Operations: ops,
 						Rule: admissionregistrationv1.Rule{
 							APIGroups:   []string{""},
 							APIVersions: []string{"v1"},
@@ -1108,6 +1111,7 @@ func TestBuildWebhookRules_GeneratingPolicyMatchConditionsOnlyFilterCreate(t *te
 		name               string
 		syncEnabled        bool
 		expression         string
+		ops                []admissionregistrationv1.OperationType
 		expectedExpression string
 	}{
 		{
@@ -1124,6 +1128,18 @@ func TestBuildWebhookRules_GeneratingPolicyMatchConditionsOnlyFilterCreate(t *te
 			expectedExpression: `object.metadata.?labels["opt-in"].orValue("") == "true"`,
 		},
 		{
+			name:               "listed DELETE wraps match conditions",
+			syncEnabled:        false,
+			ops:                []admissionregistrationv1.OperationType{admissionregistrationv1.Delete},
+			expectedExpression: `request.operation != 'CREATE' || (object.metadata.?labels["opt-in"].orValue("") == "true")`,
+		},
+		{
+			name:               "wildcard wraps match conditions",
+			syncEnabled:        false,
+			ops:                []admissionregistrationv1.OperationType{admissionregistrationv1.OperationAll},
+			expectedExpression: `request.operation != 'CREATE' || (object.metadata.?labels["opt-in"].orValue("") == "true")`,
+		},
+		{
 			name:               "synchronize enabled with trailing comment inserts newline before closing parenthesis",
 			syncEnabled:        true,
 			expression:         `object.metadata.?labels["opt-in"].orValue("") == "true" // check opt-in`,
@@ -1133,7 +1149,7 @@ func TestBuildWebhookRules_GeneratingPolicyMatchConditionsOnlyFilterCreate(t *te
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			gpol := makeGpol("gpol-optin", tt.syncEnabled, tt.expression)
+			gpol := makeGpol("gpol-optin", tt.syncEnabled, tt.expression, tt.ops)
 			expressionCache := NewExpressionCache()
 			expressionCache.AddPolicyExpressions(gpol.GetMatchConditions())
 			webhooks := buildWebhookRules(
@@ -1162,6 +1178,280 @@ func TestBuildWebhookRules_GeneratingPolicyMatchConditionsOnlyFilterCreate(t *te
 			ast, issues := env.Compile(webhooks[0].MatchConditions[0].Expression)
 			assert.NoError(t, issues.Err(), fmt.Sprintf("expression failed to compile: %s", webhooks[0].MatchConditions[0].Expression))
 			assert.NotNil(t, ast)
+		})
+	}
+}
+
+func TestBuildWebhookRules_GeneratingPolicyKeepsKubernetesMatchConditions(t *testing.T) {
+	t.Parallel()
+	gpol := &policiesv1beta1.GeneratingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "clone-example"},
+		Spec: policiesv1beta1.GeneratingPolicySpec{
+			EvaluationConfiguration: &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+				SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{
+					Enabled: ptr.To(true),
+				},
+			},
+			MatchConstraints: &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+					ResourceNames: []string{"source-secret"},
+					RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+						Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+						Rule: admissionregistrationv1.Rule{
+							APIGroups:   []string{""},
+							APIVersions: []string{"v1"},
+							Resources:   []string{"secrets"},
+						},
+					},
+				}},
+			},
+			MatchConditions: []admissionregistrationv1.MatchCondition{
+				{
+					Name:       "source-namespace",
+					Expression: `object.metadata.namespace == "src"`,
+				},
+				{
+					Name:       "load-source",
+					Expression: `resource.Get("v1", "secrets", "src", "source-secret") != null`,
+				},
+			},
+		},
+	}
+
+	webhooks := buildWebhookRules(
+		config.NewDefaultConfiguration(false),
+		"",
+		config.GeneratingPolicyWebhookName,
+		"/gpol",
+		0,
+		DefaultWebhookTimeout,
+		nil,
+		[]engineapi.GenericPolicy{engineapi.NewGeneratingPolicy(gpol)},
+		NewExpressionCache(),
+	)
+
+	require.Len(t, webhooks, 1)
+	assert.Contains(t, webhooks[0].Name, "finegrained")
+	require.Len(t, webhooks[0].MatchConditions, 1)
+	assert.Equal(t, "source-namespace", webhooks[0].MatchConditions[0].Name)
+	assert.Equal(t, `request.operation != 'CREATE' || (object.metadata.namespace == "src")`, webhooks[0].MatchConditions[0].Expression)
+	assert.NotContains(t, webhooks[0].MatchConditions[0].Expression, "resource.Get")
+	require.Len(t, webhooks[0].Rules, 1)
+	assert.ElementsMatch(t, []admissionregistrationv1.OperationType{
+		admissionregistrationv1.Create,
+		admissionregistrationv1.Update,
+		admissionregistrationv1.Delete,
+	}, webhooks[0].Rules[0].Operations)
+	assert.NotContains(t, webhooks[0].Rules[0].Operations, admissionregistrationv1.Connect)
+}
+
+func TestBuildWebhookRules_GeneratingPolicyDropsStructurallyInvalidMatchConditions(t *testing.T) {
+	t.Parallel()
+	conditions := make([]admissionregistrationv1.MatchCondition, 0, 65)
+	for i := 0; i < 65; i++ {
+		conditions = append(conditions, admissionregistrationv1.MatchCondition{
+			Name:       fmt.Sprintf("cond-%d", i),
+			Expression: "true",
+		})
+	}
+	gpol := &policiesv1beta1.GeneratingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "clone-example"},
+		Spec: policiesv1beta1.GeneratingPolicySpec{
+			MatchConstraints: &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+					RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+						Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+						Rule: admissionregistrationv1.Rule{
+							APIGroups:   []string{""},
+							APIVersions: []string{"v1"},
+							Resources:   []string{"secrets"},
+						},
+					},
+				}},
+			},
+			MatchConditions: conditions,
+		},
+	}
+
+	webhooks := buildWebhookRules(
+		config.NewDefaultConfiguration(false),
+		"",
+		config.GeneratingPolicyWebhookName,
+		"/gpol",
+		0,
+		DefaultWebhookTimeout,
+		nil,
+		[]engineapi.GenericPolicy{engineapi.NewGeneratingPolicy(gpol)},
+		NewExpressionCache(),
+	)
+	require.Len(t, webhooks, 1)
+	assert.Empty(t, webhooks[0].MatchConditions, "65 compilable conditions must not be registered")
+
+	gpol.Spec.MatchConditions = conditions[:64]
+	webhooks = buildWebhookRules(
+		config.NewDefaultConfiguration(false),
+		"",
+		config.GeneratingPolicyWebhookName,
+		"/gpol",
+		0,
+		DefaultWebhookTimeout,
+		nil,
+		[]engineapi.GenericPolicy{engineapi.NewGeneratingPolicy(gpol)},
+		NewExpressionCache(),
+	)
+	require.Len(t, webhooks, 1)
+	assert.Len(t, webhooks[0].MatchConditions, 64, "64 compilable conditions must still be registered")
+}
+
+func TestBuildWebhookRules_ValidatingPolicyDropsMixedMatchConditions(t *testing.T) {
+	t.Parallel()
+	vpol := &policiesv1beta1.ValidatingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "check-example"},
+		Spec: policiesv1beta1.ValidatingPolicySpec{
+			MatchConstraints: &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+					RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+						Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+						Rule: admissionregistrationv1.Rule{
+							APIGroups:   []string{""},
+							APIVersions: []string{"v1"},
+							Resources:   []string{"secrets"},
+						},
+					},
+				}},
+			},
+			MatchConditions: []admissionregistrationv1.MatchCondition{
+				{
+					Name:       "source-namespace",
+					Expression: `object.metadata.namespace == "src"`,
+				},
+				{
+					Name:       "load-source",
+					Expression: `resource.Get("v1", "secrets", "src", "source-secret") != null`,
+				},
+			},
+		},
+	}
+
+	webhooks := buildWebhookRules(
+		config.NewDefaultConfiguration(false),
+		"",
+		config.ValidatingPolicyWebhookName,
+		"/vpol",
+		0,
+		DefaultWebhookTimeout,
+		nil,
+		[]engineapi.GenericPolicy{engineapi.NewValidatingPolicy(vpol)},
+		NewExpressionCache(),
+	)
+
+	require.Len(t, webhooks, 1)
+	assert.NotContains(t, webhooks[0].Name, "finegrained")
+	assert.Empty(t, webhooks[0].MatchConditions)
+}
+
+func TestBuildWebhookRules_GeneratingPolicyRegistersListedOperations(t *testing.T) {
+	t.Parallel()
+	makeGpol := func(sync bool, ops []admissionregistrationv1.OperationType, conditions []admissionregistrationv1.MatchCondition) *policiesv1beta1.GeneratingPolicy {
+		spec := policiesv1beta1.GeneratingPolicySpec{
+			MatchConstraints: &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+					RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+						Operations: ops,
+						Rule: admissionregistrationv1.Rule{
+							APIGroups:   []string{""},
+							APIVersions: []string{"v1"},
+							Resources:   []string{"secrets"},
+						},
+					},
+				}},
+			},
+			MatchConditions: conditions,
+		}
+		if sync {
+			spec.EvaluationConfiguration = &policiesv1beta1.GeneratingPolicyEvaluationConfiguration{
+				SynchronizationConfiguration: &policiesv1beta1.SynchronizationConfiguration{
+					Enabled: ptr.To(true),
+				},
+			}
+		}
+		return &policiesv1beta1.GeneratingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "clone-example"},
+			Spec:       spec,
+		}
+	}
+
+	tests := []struct {
+		name       string
+		sync       bool
+		ops        []admissionregistrationv1.OperationType
+		conditions []admissionregistrationv1.MatchCondition
+		want       []admissionregistrationv1.OperationType
+	}{
+		{
+			name: "listed create and update without synchronize",
+			ops:  []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+			want: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+		},
+		{
+			name: "synchronize adds delete",
+			sync: true,
+			ops:  []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+			want: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update, admissionregistrationv1.Delete},
+		},
+		{
+			name: "synchronize create-only without conditions",
+			sync: true,
+			ops:  []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+			want: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update, admissionregistrationv1.Delete},
+		},
+		{
+			name: "synchronize create-only with match condition",
+			sync: true,
+			ops:  []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+			conditions: []admissionregistrationv1.MatchCondition{{
+				Name:       "source-namespace",
+				Expression: `object.metadata.namespace == "src"`,
+			}},
+			want: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update, admissionregistrationv1.Delete},
+		},
+		{
+			name: "listed connect is kept",
+			ops:  []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Connect},
+			want: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Connect},
+		},
+		{
+			name: "basic webhook without match conditions",
+			ops:  []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+			want: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+		},
+		{
+			name: "star stays star",
+			ops:  []admissionregistrationv1.OperationType{admissionregistrationv1.OperationAll},
+			want: []admissionregistrationv1.OperationType{admissionregistrationv1.OperationAll},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			gpol := makeGpol(tt.sync, tt.ops, tt.conditions)
+			expressionCache := NewExpressionCache()
+			expressionCache.AddPolicyExpressions(gpol.GetMatchConditions())
+			webhooks := buildWebhookRules(
+				config.NewDefaultConfiguration(false),
+				"",
+				config.GeneratingPolicyWebhookName,
+				"/gpol",
+				0,
+				DefaultWebhookTimeout,
+				nil,
+				[]engineapi.GenericPolicy{engineapi.NewGeneratingPolicy(gpol)},
+				expressionCache,
+			)
+			require.Len(t, webhooks, 1)
+			require.Len(t, webhooks[0].Rules, 1)
+			assert.ElementsMatch(t, tt.want, webhooks[0].Rules[0].Operations)
 		})
 	}
 }

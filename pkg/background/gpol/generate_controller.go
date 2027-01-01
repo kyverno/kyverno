@@ -102,6 +102,15 @@ func (c *CELGenerateController) ProcessUR(ur *kyvernov2.UpdateRequest) error {
 	defer releaseBudget()
 	for i := 0; i < len(ur.Spec.RuleContext); i++ {
 		if ur.Spec.RuleContext[i].DeleteDownstream {
+			// Confirm the DELETE persisted before removing downstreams. Another
+			// webhook can still deny the request after this UR is written.
+			if ur.Spec.Context.AdmissionRequestInfo.Operation == admissionv1.Delete {
+				if _, err := common.GetTrigger(c.client, ur.Spec, i, c.log); err != nil {
+					logger.V(4).Info("the trigger deletion is not confirmed", "error", err)
+					failures = append(failures, fmt.Errorf("gpol %s failed: failed to fetch trigger resource: %v", ur.Spec.GetPolicyKey(), err))
+					continue
+				}
+			}
 			c.watchManager.DeleteDownstreams(ur.Spec.GetPolicyKey(), &ur.Spec.RuleContext[i].Trigger)
 			continue
 		}
