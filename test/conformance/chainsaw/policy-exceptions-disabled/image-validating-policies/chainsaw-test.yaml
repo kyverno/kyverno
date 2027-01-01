@@ -29,6 +29,9 @@ spec:
         - name: name
           value: ivpol-sample
   - name: create bad pod
+    # Allow the image verification webhook its full 20s before Chainsaw times out.
+    timeouts:
+      apply: 25s
     try:
     - create:
         file: bad-pod.yaml
@@ -37,6 +40,8 @@ spec:
               # the policy's message, then why Notary rejected the image
               "(starts_with($error, 'admission webhook \"ivpol.validate.kyverno.svc-ignore-finegrained-ivpol-sample\" denied the request: Policy ivpol-sample failed: failed to verify image with notary cert; verification details: '))": true
   - name: create good pod
+    timeouts:
+      apply: 25s
     try:
     - create:
         file: good-pod.yaml
