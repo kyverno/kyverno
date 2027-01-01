@@ -355,3 +355,12 @@ func addResourceGroups(resources []*restmapper.APIGroupResources) error {
 	processor.UpdateResourceGroups(resources)
 	return nil
 }
+
+// ParseSubresourceName returns the subresource part of a name written as "<parent>/<subresource>".
+func ParseSubresourceName(name string) (string, error) {
+	parent, subresource, found := strings.Cut(name, "/")
+	if !found || parent == "" || subresource == "" || strings.Contains(subresource, "/") {
+		return "", fmt.Errorf("invalid subresource name %q: expected <parent>/<subresource>, e.g. deployments/scale", name)
+	}
+	return subresource, nil
+}
