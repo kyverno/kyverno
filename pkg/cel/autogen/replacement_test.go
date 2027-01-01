@@ -1,6 +1,8 @@
 package autogen
 
 import (
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -973,6 +975,73 @@ func TestApplyMutatingCELCommentsAroundSelectors(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.want, string(ApplyMutatingCEL([]byte(tt.expr), "deployments")))
+		})
+	}
+}
+
+// TestApplyMutatingJSONPatchCEL covers the generated JSONPatch wrapper: object
+// selectors move to the pod template, constructor type names stay as written
+// because a JSONPatch value is not nested under the template, and the pointer
+// prefix follows the config. Which pointers move is covered by evaluating the
+// generated rule in the mpol compiler tests.
+func TestApplyMutatingJSONPatchCEL(t *testing.T) {
+	tests := []struct {
+		name     string
+		expr     string
+		config   string
+		wantExpr string
+		prefix   string
+	}{{
+		name:     "object and oldObject selectors move to the template",
+		expr:     `[JSONPatch{op: "add", path: "/spec/x", value: object.spec.containers.size() + oldObject.metadata.labels.size()}]`,
+		config:   AutogenDefaults,
+		wantExpr: `[JSONPatch{op: "add", path: "/spec/x", value: object.spec.template.spec.containers.size() + oldObject.spec.template.metadata.labels.size()}]`,
+		prefix:   "/spec/template",
+	}, {
+		name:     "constructor type names stay as written",
+		expr:     `[JSONPatch{op: "add", path: "/metadata/labels", value: Object{metadata: Object.metadata{labels: {'a': 'b'}}}}]`,
+		config:   AutogenDefaults,
+		wantExpr: `[JSONPatch{op: "add", path: "/metadata/labels", value: Object{metadata: Object.metadata{labels: {'a': 'b'}}}}]`,
+		prefix:   "/spec/template",
+	}, {
+		name:     "cronjob pointers move under the job template",
+		expr:     `[JSONPatch{op: "add", path: "/metadata/labels/a", value: object.metadata.labels.a}]`,
+		config:   AutogenCronjobs,
+		wantExpr: `[JSONPatch{op: "add", path: "/metadata/labels/a", value: object.spec.jobTemplate.spec.template.metadata.labels.a}]`,
+		prefix:   "/spec/jobTemplate/spec/template",
+	}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := string(ApplyMutatingJSONPatchCEL([]byte(tt.expr), tt.config))
+			assert.True(t, strings.HasPrefix(got, "(\n"+tt.wantExpr+"\n).map(patch, JSONPatch{op: patch.op, path: "), got)
+			assert.Contains(t, got, strconv.Quote(tt.prefix)+" + patch.path")
+			assert.Contains(t, got, strconv.Quote(tt.prefix)+" + patch.from")
+			assert.True(t, strings.HasSuffix(got, ", ?value: patch.?value})"), got)
+		})
+	}
+	assert.Equal(t, "  ", string(ApplyMutatingJSONPatchCEL([]byte("  "), AutogenDefaults)), "an empty expression is left alone")
+}
+
+// TestBindsObjectLocally finds object and oldObject declared as locals, and
+// ignores reads of the admission object, look-alike names and string text.
+func TestBindsObjectLocally(t *testing.T) {
+	tests := []struct {
+		name string
+		expr string
+		want bool
+	}{
+		{name: "comprehension iterator", expr: `[{'spec': {'image': 'nginx'}}].map(object, object.spec.image)`, want: true},
+		{name: "oldObject iterator", expr: `[1].exists(oldObject, oldObject > 0)`, want: true},
+		{name: "cel.bind variable", expr: `cel.bind(object, {'spec': {}}, object.spec)`, want: true},
+		{name: "nested comprehension", expr: `object.spec.containers.map(c, [c].filter(object, object.name != ''))`, want: true},
+		{name: "admission object read", expr: `object.spec.containers.map(c, c.name)`},
+		{name: "look-alike name", expr: `[1].map(objects, objects + 1)`},
+		{name: "string text", expr: `'[1].map(object, object)'`},
+		{name: "unparseable", expr: `object.spec.containers.map(`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, BindsObjectLocally([]byte(tt.expr)))
 		})
 	}
 }

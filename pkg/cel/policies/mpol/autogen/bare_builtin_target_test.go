@@ -130,10 +130,14 @@ func TestAutogenBareBuiltInFallsBackToExtractionOnUnconvertibleMutation(t *testi
 	}
 }
 
-// JSONPatch is not rewritten for the pod template. A bare built-in name keeps
-// its existing behaviour: the target stays built-in and the patch expression is
-// passed through unchanged instead of the policy moving to extraction mode.
-func TestAutogenBareBuiltInJSONPatchKeepsBuiltInTarget(t *testing.T) {
+// templateJSONPatch is the JSONPatch expression autogen generates for config.
+func templateJSONPatch(expression, config string) string {
+	return string(autogen.ApplyMutatingJSONPatchCEL([]byte(expression), config))
+}
+
+// A JSONPatch on a bare built-in name keeps the target built-in, and its
+// pointers are moved to the pod template instead of patching the workload.
+func TestAutogenBareBuiltInJSONPatchMovesToTemplate(t *testing.T) {
 	expression := `[JSONPatch{op: "add", path: "/metadata/labels/checked", value: "true"}]`
 	policy := newMutatingPolicyForController([]string{"deployments"}, []admissionregistrationv1alpha1.Mutation{
 		{JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: expression}},
@@ -147,12 +151,79 @@ func TestAutogenBareBuiltInJSONPatchKeepsBuiltInTarget(t *testing.T) {
 	generated := result[autogen.AutogenDefaults]
 	require.Len(t, generated.Spec.Mutations, 1)
 	require.NotNil(t, generated.Spec.Mutations[0].JSONPatch)
-	assert.Equal(t, expression, generated.Spec.Mutations[0].JSONPatch.Expression)
+	assert.Equal(t, templateJSONPatch(expression, autogen.AutogenDefaults), generated.Spec.Mutations[0].JSONPatch.Expression)
 }
 
-// A supported pod-shaped mutation next to an unconverted JSONPatch keeps the
-// bare target in built-in mode: the ApplyConfiguration is wrapped for the pod
-// template, the JSONPatch is passed through, and the policy never moves to
+// A JSONPatch that declares object or oldObject as a local cannot have its
+// selectors moved safely, so the target falls back to extraction mode with its
+// original spec instead of reading the local as the pod template.
+func TestAutogenJSONPatchBindingObjectLocallyFallsBack(t *testing.T) {
+	expression := `[{'spec': {'image': 'nginx'}}].map(object, JSONPatch{op: "add", path: "/metadata/labels/image", value: object.spec.image})`
+	policy := newMutatingPolicyForController([]string{"deployments"}, []admissionregistrationv1alpha1.Mutation{
+		{JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: expression}},
+	})
+
+	result, err := Autogen(policy)
+	require.NoError(t, err)
+	require.Contains(t, result, ExtractionReplacementsRef, "got refs %v", sets.List(sets.KeySet(result)))
+	assert.NotContains(t, result, autogen.AutogenDefaults)
+	assert.Equal(t, expression, result[ExtractionReplacementsRef].Spec.Mutations[0].JSONPatch.Expression)
+
+	reason, ok := convertPodToTemplate(policy.Spec.DeepCopy(), autogen.AutogenDefaults)
+	assert.False(t, ok)
+	assert.Contains(t, reason, "binds object or oldObject locally")
+}
+
+// A variable a JSONPatch reads, directly or through another variable, is
+// rewritten the same way as the patch, so one that declares object locally
+// sends the target to extraction mode with its original spec too.
+func TestAutogenJSONPatchVariableBindingObjectLocallyFallsBack(t *testing.T) {
+	localPatches := `[{'spec': {'image': 'nginx'}}].map(object, JSONPatch{op: "add", path: "/metadata/labels/image", value: object.spec.image})`
+	tests := []struct {
+		name      string
+		variables []admissionregistrationv1.Variable
+		patch     string
+	}{{
+		name:      "read directly",
+		variables: []admissionregistrationv1.Variable{{Name: "patches", Expression: localPatches}},
+		patch:     `variables.patches`,
+	}, {
+		name: "read through another variable",
+		variables: []admissionregistrationv1.Variable{
+			{Name: "patches", Expression: localPatches},
+			{Name: "all", Expression: `variables.patches + []`},
+		},
+		patch: `variables.all`,
+	}, {
+		name: "bound with cel.bind",
+		variables: []admissionregistrationv1.Variable{
+			{Name: "image", Expression: `cel.bind(object, {'spec': {'image': 'nginx'}}, object.spec.image)`},
+		},
+		patch: `[JSONPatch{op: "add", path: "/metadata/labels/image", value: variables.image}]`,
+	}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			policy := newMutatingPolicyForController([]string{"deployments.v1.apps"}, []admissionregistrationv1alpha1.Mutation{
+				{JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: tt.patch}},
+			})
+			policy.Spec.Variables = tt.variables
+
+			result, err := Autogen(policy)
+			require.NoError(t, err)
+			require.Contains(t, result, ExtractionReplacementsRef, "got refs %v", sets.List(sets.KeySet(result)))
+			assert.NotContains(t, result, autogen.AutogenDefaults)
+			assert.Equal(t, tt.variables, result[ExtractionReplacementsRef].Spec.Variables)
+
+			reason, ok := convertPodToTemplate(policy.Spec.DeepCopy(), autogen.AutogenDefaults)
+			assert.False(t, ok)
+			assert.Contains(t, reason, "binds object or oldObject locally")
+		})
+	}
+}
+
+// A supported pod-shaped mutation next to a JSONPatch keeps the bare target in
+// built-in mode: the ApplyConfiguration is wrapped for the pod template, the
+// JSONPatch pointers are moved to it, and the policy never moves to
 // extraction mode. Variables and match conditions are rewritten as selectors
 // for the template.
 func TestAutogenBareBuiltInMixedMutationsStayConverted(t *testing.T) {
@@ -174,7 +245,7 @@ func TestAutogenBareBuiltInMixedMutationsStayConverted(t *testing.T) {
 	require.Len(t, generated.Spec.Mutations, 2)
 	assert.Contains(t, generated.Spec.Mutations[0].ApplyConfiguration.Expression, "Object.spec.template.spec{")
 	require.NotNil(t, generated.Spec.Mutations[1].JSONPatch)
-	assert.Equal(t, jsonPatch, generated.Spec.Mutations[1].JSONPatch.Expression)
+	assert.Equal(t, templateJSONPatch(jsonPatch, autogen.AutogenDefaults), generated.Spec.Mutations[1].JSONPatch.Expression)
 
 	require.Len(t, generated.Spec.Variables, 1)
 	assert.Contains(t, generated.Spec.Variables[0].Expression, "Object.spec.template.metadata{")
@@ -185,8 +256,8 @@ func TestAutogenBareBuiltInMixedMutationsStayConverted(t *testing.T) {
 }
 
 // Explicitly remapped built-in targets (e.g. deployments.v1.apps, cronjobs.v1.batch)
-// use built-in pod template conversion for supported ApplyConfiguration mutations,
-// but fall back to extraction mode for JSONPatch or unconvertible mutations.
+// use the same pod template conversion as their bare names, and fall back to
+// extraction mode only for mutations that cannot be converted.
 func TestAutogenExplicitRemappedBuiltInTargets(t *testing.T) {
 	t.Run("convertible ApplyConfiguration stays in built-in group", func(t *testing.T) {
 		policy := newMutatingPolicyForController(
@@ -216,17 +287,19 @@ func TestAutogenExplicitRemappedBuiltInTargets(t *testing.T) {
 		assert.Equal(t, `variables.podPatch`, result[ExtractionReplacementsRef].Spec.Mutations[0].ApplyConfiguration.Expression)
 	})
 
-	t.Run("JSONPatch falls back to extraction for remapped built-in", func(t *testing.T) {
+	t.Run("JSONPatch converts for remapped built-in", func(t *testing.T) {
+		expression := `[JSONPatch{op: "add", path: "/metadata/labels/checked", value: "true"}]`
 		policy := newMutatingPolicyForController(
 			[]string{"deployments.v1.apps"},
 			[]admissionregistrationv1alpha1.Mutation{
-				{JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: `[JSONPatch{op: "add", path: "/metadata/labels/checked", value: "true"}]`}},
+				{JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: expression}},
 			},
 		)
 		result, err := Autogen(policy)
 		require.NoError(t, err)
-		require.Contains(t, result, ExtractionReplacementsRef)
-		assert.NotContains(t, result, autogen.AutogenDefaults)
+		require.Contains(t, result, autogen.AutogenDefaults)
+		assert.NotContains(t, result, ExtractionReplacementsRef)
+		assert.Equal(t, templateJSONPatch(expression, autogen.AutogenDefaults), result[autogen.AutogenDefaults].Spec.Mutations[0].JSONPatch.Expression)
 	})
 }
 
@@ -302,13 +375,11 @@ func TestAutogenFailedConversionLeavesSiblingRulesAlone(t *testing.T) {
 		assert.Equal(t, inputCopy, policy, "input policy must be unchanged")
 	})
 
-	t.Run("one controller converts while sibling controller falls back", func(t *testing.T) {
-		// Bare deployments supports JSONPatch and converts ApplyConfiguration to template.
-		// Explicit cronjobs.v1.batch falls back to extraction when JSONPatch is present.
+	t.Run("one controller converts while a custom controller stays in extraction", func(t *testing.T) {
 		jsonPatchExpr := `[JSONPatch{op: "add", path: "/metadata/labels/checked", value: "true"}]`
 		applyConfigExpr := `Object{spec: Object.spec{containers: []}}`
 		policy := newMutatingPolicyForController(
-			[]string{"deployments", "cronjobs.v1.batch"},
+			[]string{"deployments", "jobsets.v1alpha2.jobset.x-k8s.io"},
 			[]admissionregistrationv1alpha1.Mutation{
 				{ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: applyConfigExpr}},
 				{JSONPatch: &admissionregistrationv1alpha1.JSONPatch{Expression: jsonPatchExpr}},
@@ -328,14 +399,15 @@ func TestAutogenFailedConversionLeavesSiblingRulesAlone(t *testing.T) {
 		require.Len(t, defaults.Spec.Mutations, 2)
 		assert.Contains(t, defaults.Spec.Mutations[0].ApplyConfiguration.Expression, "Object.spec.template.spec{")
 		require.NotNil(t, defaults.Spec.Mutations[1].JSONPatch)
-		assert.Equal(t, jsonPatchExpr, defaults.Spec.Mutations[1].JSONPatch.Expression)
+		assert.Equal(t, templateJSONPatch(jsonPatchExpr, autogen.AutogenDefaults), defaults.Spec.Mutations[1].JSONPatch.Expression)
 		require.Len(t, defaults.Spec.MatchConditions, 1)
 		assert.Equal(t, `object.spec.template.spec.containers.size() > 0`, defaults.Spec.MatchConditions[0].Expression)
 
-		// CronJobs fell back to ExtractionReplacementsRef with clean unmutated spec
+		// The custom controller keeps its extraction rule with a clean unmutated spec
 		require.Contains(t, result, ExtractionReplacementsRef)
 		extract := result[ExtractionReplacementsRef]
-		assert.Equal(t, []policiesv1beta1.Target{{Group: "batch", Version: "v1", Resource: "cronjobs", Kind: "CronJob"}}, extract.Targets)
+		require.Len(t, extract.Targets, 1)
+		assert.Equal(t, "jobsets", extract.Targets[0].Resource)
 		require.Len(t, extract.Spec.Mutations, 2)
 		assert.Equal(t, applyConfigExpr, extract.Spec.Mutations[0].ApplyConfiguration.Expression)
 		assert.NotContains(t, extract.Spec.Mutations[0].ApplyConfiguration.Expression, "spec.template")
@@ -390,7 +462,7 @@ func TestAutogenBareBuiltInNoOpApplyConfigurationKeepsBuiltInTarget(t *testing.T
 			for _, mutation := range generated.Spec.Mutations {
 				if mutation.JSONPatch != nil {
 					patches++
-					assert.Equal(t, jsonPatch, mutation.JSONPatch.Expression)
+					assert.Equal(t, templateJSONPatch(jsonPatch, autogen.AutogenDefaults), mutation.JSONPatch.Expression)
 					continue
 				}
 				require.NotNil(t, mutation.ApplyConfiguration)
@@ -424,7 +496,7 @@ func TestConvertPodToTemplateFallbackReason(t *testing.T) {
 					ApplyConfiguration: &admissionregistrationv1alpha1.ApplyConfiguration{Expression: tt.expression},
 				}},
 			}
-			reason, ok := convertPodToTemplate(spec, autogen.AutogenDefaults, false)
+			reason, ok := convertPodToTemplate(spec, autogen.AutogenDefaults)
 			assert.Equal(t, !tt.wantReason, ok)
 			if tt.wantReason {
 				assert.NotEmpty(t, reason, "a fallback must carry a reason for the author")
@@ -488,7 +560,7 @@ func TestAutogenNoOpApplyConfigurationWithCommentTriviaKeepsBuiltInTarget(t *tes
 			generated := result[autogen.AutogenDefaults]
 			require.Len(t, generated.Spec.Mutations, 2)
 			require.NotNil(t, generated.Spec.Mutations[0].JSONPatch)
-			assert.Equal(t, jsonPatch, generated.Spec.Mutations[0].JSONPatch.Expression)
+			assert.Equal(t, templateJSONPatch(jsonPatch, autogen.AutogenDefaults), generated.Spec.Mutations[0].JSONPatch.Expression)
 			require.NotNil(t, generated.Spec.Mutations[1].ApplyConfiguration)
 			assert.Equal(t, tt.expression, generated.Spec.Mutations[1].ApplyConfiguration.Expression, "a no-op is left as written")
 			assert.Equal(t, inputCopy, policy, "input policy must be unchanged")
@@ -641,7 +713,7 @@ func TestAutogenVariablesKeepConstructorTypesPerConsumer(t *testing.T) {
 		assert.Equal(t, `Object.spec.template.metadata{labels: {'team': 'dev'}}`, generated.Spec.Variables[1].Expression)
 
 		require.Len(t, generated.Spec.Mutations, 2)
-		assert.Equal(t, `[JSONPatch{op: "add", path: "/metadata/labels", value: variables.podMetadata}]`, generated.Spec.Mutations[0].JSONPatch.Expression)
+		assert.Equal(t, templateJSONPatch(`[JSONPatch{op: "add", path: "/metadata/labels", value: variables.podMetadata}]`, autogen.AutogenDefaults), generated.Spec.Mutations[0].JSONPatch.Expression)
 		assert.Contains(t, generated.Spec.Mutations[1].ApplyConfiguration.Expression, "metadata: variables.podMetadata__template")
 		assert.Equal(t, inputCopy, policy, "input policy must be unchanged")
 	})
@@ -692,7 +764,7 @@ func TestAutogenVariablesKeepConstructorTypesPerConsumer(t *testing.T) {
 			{Name: "alias2__template", Expression: `variables.alias1__template`},
 		}, generated.Spec.Variables)
 
-		assert.Equal(t, `[JSONPatch{op: "add", path: "/metadata/labels", value: Object{metadata: variables.alias2}}]`, generated.Spec.Mutations[0].JSONPatch.Expression)
+		assert.Equal(t, templateJSONPatch(`[JSONPatch{op: "add", path: "/metadata/labels", value: Object{metadata: variables.alias2}}]`, autogen.AutogenDefaults), generated.Spec.Mutations[0].JSONPatch.Expression)
 		assert.Contains(t, generated.Spec.Mutations[1].ApplyConfiguration.Expression, "metadata: variables.alias2__template")
 		assert.Equal(t, inputCopy, policy, "input policy must be unchanged")
 	})
