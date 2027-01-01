@@ -2,6 +2,8 @@ package cosign
 
 import (
 	"context"
+	"crypto/x509"
+	"fmt"
 	"os"
 	"testing"
 
@@ -9,6 +11,8 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/test/integration/framework/imagetest"
+	"github.com/sigstore/cosign/v3/pkg/cosign"
+	"github.com/sigstore/sigstore-go/pkg/root"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -184,4 +188,65 @@ func Test_KeyAttestor_TlogRequired_InlineTrustedRootWithoutTlogs(t *testing.T) {
 	require.ErrorContains(t, err, "rekor client not provided")
 	assert.NotContains(t, err.Error(), "TUF")
 	assert.Zero(t, tufCalls.Load())
+}
+
+// Test_KeylessTUFPrivateMirror_VerifiesWithIgnoredLogs covers #19199 end to
+// end: a keyless bundle from a private Sigstore instance (Fulcio + TSA, no Rekor
+// or CT log) verifies against a TUF-served trusted_root.json when
+// ctlog.insecureIgnoreTlog and ctlog.insecureIgnoreSCT are set.
+func Test_KeylessTUFPrivateMirror_VerifiesWithIgnoredLogs(t *testing.T) {
+	vs, privateRootJSON := newPrivateSigstore(t)
+	privateRoot, err := root.NewTrustedRootFromJSON([]byte(privateRootJSON))
+	require.NoError(t, err)
+
+	origTufInit := tufInitializeFn
+	origRoot := getTrustedRootFromTUFFn
+	origRekor := getRekorPubsFn
+	origCTLog := getCTLogPubsFn
+	origFulcioRoots := getFulcioRootsFn
+	origFulcioIntermed := getFulcioIntermedFn
+	t.Cleanup(func() {
+		tufInitializeFn = origTufInit
+		getTrustedRootFromTUFFn = origRoot
+		getRekorPubsFn = origRekor
+		getCTLogPubsFn = origCTLog
+		getFulcioRootsFn = origFulcioRoots
+		getFulcioIntermedFn = origFulcioIntermed
+	})
+
+	tufInitializeFn = func(_ context.Context, _ string, _ []byte) error { return nil }
+	getTrustedRootFromTUFFn = func(_ context.Context, _ *v1beta1.TUF) (*root.TrustedRoot, error) {
+		return privateRoot, nil
+	}
+	getRekorPubsFn = func(_ context.Context) (*cosign.TrustedTransparencyLogPubKeys, error) {
+		return nil, fmt.Errorf("missing rekor.pub")
+	}
+	getCTLogPubsFn = func(_ context.Context) (*cosign.TrustedTransparencyLogPubKeys, error) {
+		return nil, fmt.Errorf("missing ctfe.pub")
+	}
+	getFulcioRootsFn = func() (*x509.CertPool, error) {
+		return nil, fmt.Errorf("missing fulcio_v1.crt.pem")
+	}
+	getFulcioIntermedFn = func() (*x509.CertPool, error) {
+		return nil, fmt.Errorf("missing fulcio_v1.crt.pem")
+	}
+
+	repo, _ := newBundleRegistry(t)
+	subject := pushSubject(t, repo, "subject")
+	pushReferrer(t, repo, subject, signKeylessBundle(t, vs, subject.Digest.Hex), testBundleMediaType, testBundleMediaType)
+	img := fetchTestImage(t, repo.Tag("subject").String())
+	attestation := &v1beta1.Attestation{Name: "slsa", InToto: &v1beta1.InToto{Type: imagetest.DefaultPredicateType}}
+
+	v := NewVerifier(nil, logr.Discard())
+	attestor := &v1beta1.Attestor{Name: "private-tuf", Cosign: &v1beta1.Cosign{
+		Keyless: &v1beta1.Keyless{Identities: []v1beta1.Identity{{
+			Issuer:  offlineTestIssuer,
+			Subject: offlineTestSubject,
+		}}},
+		TUF:   &v1beta1.TUF{Mirror: "https://tuf-repo.github.com"},
+		CTLog: &v1beta1.CTLog{InsecureIgnoreTlog: true, InsecureIgnoreSCT: true},
+	}}
+
+	require.NoError(t, v.VerifyImageSignature(context.TODO(), img, attestor))
+	require.NoError(t, v.VerifyAttestationSignature(context.TODO(), img, attestation, attestor))
 }

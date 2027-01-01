@@ -1529,3 +1529,156 @@ func TestCheckOptions_NoInlineTrustedRoot_UsesTUF(t *testing.T) {
 		})
 	}
 }
+
+// TestCheckOptions_TUFPrivateMirror_LogsIgnored covers #19199: when a TUF
+// mirror serves a trusted_root.json without Rekor or CT logs (such as GitHub's
+// private Sigstore instance), keyless verification must succeed when
+// ctlog.insecureIgnoreTlog and ctlog.insecureIgnoreSCT are enabled, while still
+// failing closed if a required log is missing.
+func TestCheckOptions_TUFPrivateMirror_LogsIgnored(t *testing.T) {
+	_, privateRootJSON := newPrivateSigstore(t)
+	privateRoot, err := root.NewTrustedRootFromJSON([]byte(privateRootJSON))
+	require.NoError(t, err)
+	noFulcioRoot, err := root.NewTrustedRootFromJSON([]byte(`{"mediaType":"application/vnd.dev.sigstore.trustedroot+json;version=0.1"}`))
+	require.NoError(t, err)
+	fullRoot := newTestTrustedRoot(t)
+
+	stubMirror := func(t *testing.T, tr *root.TrustedRoot) (*atomic.Int32, *atomic.Int32) {
+		t.Helper()
+		origTufInit := tufInitializeFn
+		origRoot := getTrustedRootFromTUFFn
+		origRekor := getRekorPubsFn
+		origCTLog := getCTLogPubsFn
+		origFulcioRoots := getFulcioRootsFn
+		origFulcioIntermed := getFulcioIntermedFn
+		t.Cleanup(func() {
+			tufInitializeFn = origTufInit
+			getTrustedRootFromTUFFn = origRoot
+			getRekorPubsFn = origRekor
+			getCTLogPubsFn = origCTLog
+			getFulcioRootsFn = origFulcioRoots
+			getFulcioIntermedFn = origFulcioIntermed
+		})
+
+		var rekorCalls, ctlogCalls atomic.Int32
+		tufInitializeFn = func(_ context.Context, _ string, _ []byte) error { return nil }
+		getTrustedRootFromTUFFn = func(_ context.Context, _ *v1beta1.TUF) (*root.TrustedRoot, error) {
+			return tr, nil
+		}
+		getRekorPubsFn = func(_ context.Context) (*cosign.TrustedTransparencyLogPubKeys, error) {
+			rekorCalls.Add(1)
+			return nil, fmt.Errorf("simulated missing rekor.pub target")
+		}
+		getCTLogPubsFn = func(_ context.Context) (*cosign.TrustedTransparencyLogPubKeys, error) {
+			ctlogCalls.Add(1)
+			return nil, fmt.Errorf("simulated missing ctfe.pub target")
+		}
+		getFulcioRootsFn = func() (*x509.CertPool, error) {
+			return nil, fmt.Errorf("simulated missing fulcio_v1.crt.pem target")
+		}
+		getFulcioIntermedFn = func() (*x509.CertPool, error) {
+			return nil, fmt.Errorf("simulated missing fulcio_v1.crt.pem target")
+		}
+		return &rekorCalls, &ctlogCalls
+	}
+
+	keyless := &v1beta1.Keyless{Identities: []v1beta1.Identity{{Issuer: testIssuer, Subject: testSubject}}}
+
+	t.Run("tlog and SCT ignored on private TUF root without logs", func(t *testing.T) {
+		rekorCalls, ctlogCalls := stubMirror(t, privateRoot)
+		baseROpts, baseNOpts := baseOpts()
+		att := &v1beta1.Cosign{
+			Keyless: keyless,
+			TUF:     &v1beta1.TUF{Mirror: "https://tuf-repo.github.com"},
+			CTLog:   &v1beta1.CTLog{InsecureIgnoreTlog: true, InsecureIgnoreSCT: true},
+		}
+
+		opts, err := checkOptions(context.TODO(), att, baseROpts, baseNOpts, nil)
+		require.NoError(t, err)
+		assert.Zero(t, rekorCalls.Load())
+		assert.Zero(t, ctlogCalls.Load())
+		assert.True(t, opts.IgnoreTlog)
+		assert.True(t, opts.IgnoreSCT)
+		assert.Nil(t, opts.RekorClient)
+		assert.Nil(t, opts.RekorPubKeys)
+		assert.Nil(t, opts.CTLogPubKeys)
+		assert.NotNil(t, opts.RootCerts)
+		assert.NotNil(t, opts.TrustedMaterial)
+	})
+
+	t.Run("tlog ignored, SCT required, fails closed when TUF root has no CT logs", func(t *testing.T) {
+		rekorCalls, ctlogCalls := stubMirror(t, privateRoot)
+		baseROpts, baseNOpts := baseOpts()
+		att := &v1beta1.Cosign{
+			Keyless: keyless,
+			TUF:     &v1beta1.TUF{Mirror: "https://tuf-repo.github.com"},
+			CTLog:   &v1beta1.CTLog{InsecureIgnoreTlog: true},
+		}
+
+		_, err := checkOptions(context.TODO(), att, baseROpts, baseNOpts, nil)
+		require.ErrorContains(t, err, "no CTLog public keys found in trusted root")
+		assert.Zero(t, rekorCalls.Load())
+		assert.Equal(t, int32(1), ctlogCalls.Load())
+	})
+
+	t.Run("tlog required, SCT ignored, fails closed when TUF root has no Rekor logs", func(t *testing.T) {
+		rekorCalls, ctlogCalls := stubMirror(t, privateRoot)
+		baseROpts, baseNOpts := baseOpts()
+		att := &v1beta1.Cosign{
+			Keyless: keyless,
+			TUF:     &v1beta1.TUF{Mirror: "https://tuf-repo.github.com"},
+			CTLog:   &v1beta1.CTLog{URL: "https://rekor.example.com", InsecureIgnoreSCT: true},
+		}
+
+		_, err := checkOptions(context.TODO(), att, baseROpts, baseNOpts, nil)
+		require.ErrorContains(t, err, "no Rekor public keys found in trusted root")
+		assert.Equal(t, int32(1), rekorCalls.Load())
+		assert.Zero(t, ctlogCalls.Load())
+	})
+
+	t.Run("nil CTLog still fails closed when TUF root has no Rekor logs", func(t *testing.T) {
+		rekorCalls, _ := stubMirror(t, privateRoot)
+		baseROpts, baseNOpts := baseOpts()
+		att := &v1beta1.Cosign{
+			Keyless: keyless,
+			TUF:     &v1beta1.TUF{Mirror: "https://tuf-repo.github.com"},
+		}
+
+		_, err := checkOptions(context.TODO(), att, baseROpts, baseNOpts, nil)
+		require.ErrorContains(t, err, "no Rekor public keys found in trusted root")
+		assert.Equal(t, int32(1), rekorCalls.Load())
+	})
+
+	t.Run("SCT ignored, tlog required, fetches Rekor keys and skips CTLog", func(t *testing.T) {
+		rekorCalls, ctlogCalls := stubMirror(t, fullRoot)
+		baseROpts, baseNOpts := baseOpts()
+		att := &v1beta1.Cosign{
+			Keyless: keyless,
+			TUF:     &v1beta1.TUF{Mirror: "https://tuf.example.com"},
+			CTLog:   &v1beta1.CTLog{URL: "https://rekor.example.com", InsecureIgnoreSCT: true},
+		}
+
+		opts, err := checkOptions(context.TODO(), att, baseROpts, baseNOpts, nil)
+		require.NoError(t, err)
+		assert.Equal(t, int32(1), rekorCalls.Load())
+		assert.Zero(t, ctlogCalls.Load())
+		assert.NotNil(t, opts.RekorClient)
+		assert.NotNil(t, opts.RekorPubKeys)
+		assert.Nil(t, opts.CTLogPubKeys)
+	})
+
+	t.Run("tlog and SCT ignored, fails closed when TUF root has no Fulcio CAs", func(t *testing.T) {
+		rekorCalls, ctlogCalls := stubMirror(t, noFulcioRoot)
+		baseROpts, baseNOpts := baseOpts()
+		att := &v1beta1.Cosign{
+			Keyless: keyless,
+			TUF:     &v1beta1.TUF{Mirror: "https://tuf-repo.github.com"},
+			CTLog:   &v1beta1.CTLog{InsecureIgnoreTlog: true, InsecureIgnoreSCT: true},
+		}
+
+		_, err := checkOptions(context.TODO(), att, baseROpts, baseNOpts, nil)
+		require.ErrorContains(t, err, "failed to fetch Fulcio material and trusted root fallback also failed")
+		assert.Zero(t, rekorCalls.Load())
+		assert.Zero(t, ctlogCalls.Load())
+	})
+}

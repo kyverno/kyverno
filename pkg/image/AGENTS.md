@@ -21,8 +21,11 @@ call another `sigstoretuf` exported function inside it** — the mutex is not re
 
 If TUF initialization or trusted-root fetch fails, verification errors out — there is no "skip verification and
 allow" fallback anywhere in this path. Rekor/CTLog pubkey and Fulcio-root fetch failures fall back only to
-already-fetched trusted-root data, never to skipping verification; if that also fails, the whole verification
-errors. TUF is not contacted in two cases, both declared by the policy author rather than error-handling fallbacks.
+already-fetched trusted-root data, never to skipping verification; if that also fails for a required key set, the
+whole verification errors. When the policy sets `ctlog.insecureIgnoreTlog` (Rekor keys) or
+`ctlog.insecureIgnoreSCT` (CTLog keys), the TUF path skips fetching and requiring that log's keys, so a missing
+key set for an ignored log does not error. TUF is not contacted in two cases, both declared by the policy author
+rather than error-handling fallbacks.
 The first is `skipSigstoreInfra`: a key/certificate attestor with `CTLog.InsecureIgnoreTlog` skips all Sigstore
 infrastructure and ignores any inline `trustedRoot`. The second is an ivpol attestor with an inline
 `trustedRoot.value`: that root replaces the TUF-distributed one (and any `tuf` block) and becomes `TrustedMaterial`,
