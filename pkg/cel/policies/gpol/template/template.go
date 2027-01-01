@@ -276,6 +276,7 @@ func (c *templateCompiler) compileNode(n *yaml.Node) (node, error) {
 	switch n.Kind {
 	case yaml.MappingNode:
 		entries := make([]mappingEntry, 0, len(n.Content)/2)
+		keys := make(map[string]int, len(n.Content)/2)
 		for i := 0; i+1 < len(n.Content); i += 2 {
 			key, value := n.Content[i], n.Content[i+1]
 			if key.Kind != yaml.ScalarNode {
@@ -287,6 +288,10 @@ func (c *templateCompiler) compileNode(n *yaml.Node) (node, error) {
 			if key.Value == "<<" {
 				return nil, fmt.Errorf("line %d: YAML merge keys are not supported in subtrees containing placeholders", key.Line)
 			}
+			if line, ok := keys[key.Value]; ok {
+				return nil, fmt.Errorf("line %d: mapping key %q already defined at line %d", key.Line, key.Value, line)
+			}
+			keys[key.Value] = key.Line
 			v, err := c.compileNode(value)
 			if err != nil {
 				return nil, err
