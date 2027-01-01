@@ -43,10 +43,15 @@ otherwise use the per-binary registration above.
 
 ## The context DI seam is barely used outside tests
 
-`toggle.NewContext(...)` is never called in production code — only in `toggle_test.go`/`context_test.go`. In real
-binaries, `FromContext(ctx)` always falls through to `defaultToggles{}`, which just reads the package-level
-singleton vars set by CLI flag/env var. So `FromContext(ctx).X()` is functionally `X.Enabled()` in production; the
-interface exists so tests can inject a fake `Toggles`.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:526d53621274216c631c8d1035f2d5b0d4b09d0f9fc4a273c5e06f136539fd93 -->
+
+Tests can use `toggle.NewContext(...)` to inject a fake `Toggles`, including the platform fallback tests in
+`pkg/cel/libs/imageverify`. Production callers do not inject toggles, so `FromContext(ctx)` uses
+`defaultToggles{}`, which reads the package singletons configured by CLI flags or environment variables.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Adding an interface method requires updating the test mock too
 

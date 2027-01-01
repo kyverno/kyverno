@@ -48,7 +48,7 @@ would let a non-matching attestation's payload reach the candidate store. When n
 
 <!-- coderabbit-ai-generated:v1 -->
 
-<!-- coderabbit-ai-generated-section:v1:8a5cd0d9fb8868ab7f38bea8de1db600eea494a9eb63867e6e9ecc36e0043837 -->
+<!-- coderabbit-ai-generated-section:v1:4e691a5e396d03d4574af5c2a61e6481383d7f5b9925f8d91853c0b12d44c9a5 -->
 
 `pkg/image/verification/cache` uses Ristretto with a shared `MaxCost` budget for successful and negative entries
 (default `DefaultMaxSize` = 10 MiB, tunable via `--imageVerifyCacheMaxSize`). Successful entries have a default TTL
@@ -60,13 +60,17 @@ successful entries even when they name or resolve their attestors differently.
 Negative entries use a separate TTL set by `--imageVerifyNegativeCacheTTL`. The default `0` disables them;
 negative durations are rejected. `negativeKey` adds a `neg` prefix, credential scope, and attestor names to the
 base key. The credential scope is empty when no policy credentials are configured. Otherwise it combines the policy
-namespace and a hash of the credential configuration. Both entry types require a digest-pinned reference and
-bypass caching when any attestor uses KMS key material. `canonicalDigestRef` strips any tag from a digest-pinned
-reference before keying.
+namespace and a hash of the credential configuration. Both entry types use the resolved digest. The CEL
+verification functions resolve tag references before looking up the cache, so a hit for an image by tag
+still needs a registry lookup to resolve the tag. Both entry types bypass caching when any attestor uses
+KMS key material. `canonicalDigestRef` strips any tag from a digest-pinned reference before keying.
 
 Negative entries store the successful attestor count and failure diagnostics for a signature or attestation check.
 On a hit, the CEL verification functions reuse that count and replay the diagnostics without rerunning the check.
-If any diagnostic is classified as transient (for example, a network failure, a registry rate limit, or a TUF
+A partial attestation result is never stored as a negative entry: the entry could not restore the payloads
+from the successful attestors for `extractPayload()`. An index failure is eligible only when platform
+fallback is enabled, so an index check with fallback off cannot mask valid platform evidence. If any
+diagnostic is classified as transient (for example, a network failure, a registry rate limit, or a TUF
 metadata fetch failure), the result is not stored as a negative entry.
 
 A successful entry without payloads costs `1`; an entry carrying attestation payloads is charged roughly their byte
