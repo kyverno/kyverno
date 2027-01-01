@@ -11,13 +11,18 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
+	"net/http"
+	"net/http/httptest"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/go-logr/logr"
 	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/registry"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/test/integration/framework/imagetest"
 	"github.com/kyverno/sdk/extensions/imagedataloader"
@@ -313,4 +318,126 @@ func Test_BundleDetection_MatchesCosign_TwoGenuineBundles(t *testing.T) {
 	bundle2, _ := signV3Bundle(t, subject.Digest.Hex, "https://example.com/predicate")
 	pushReferrer(t, repo, subject, bundle2, testBundleMediaType, testBundleMediaType)
 	detectionEquivalence(t, repo, true)
+}
+
+// newFaultyBundleRegistry is newBundleRegistry with a request filter that, once
+// armed, answers matching requests with 503. It proves that transient registry
+// failures are returned instead of being skipped and misreported as a missing
+// signature, which the negative cache would then store.
+func newFaultyBundleRegistry(t *testing.T, fail func(*http.Request) bool) (name.Repository, *atomic.Bool) {
+	t.Helper()
+	var armed atomic.Bool
+	inner := registry.New(registry.WithReferrersSupport(true))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if armed.Load() && fail(r) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		inner.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	repo, err := name.NewRepository(strings.TrimPrefix(srv.URL, "http://") + "/test/img")
+	require.NoError(t, err)
+	return repo, &armed
+}
+
+// Test_BundleDetection_ReferrerFailures_AreReturned covers every registry read
+// bundle detection performs on a referrer: listing the referrers, fetching the
+// referrer manifest, and reading the bundle layer. Each failure must surface
+// with its transport error rather than being skipped as "no bundles".
+func Test_BundleDetection_ReferrerFailures_AreReturned(t *testing.T) {
+	cases := []struct {
+		name    string
+		wantErr string
+		fail    func(r *http.Request, subjectDigest string) bool
+	}{
+		{
+			name:    "referrers listing fails",
+			wantErr: "failed to list image referrers",
+			fail: func(r *http.Request, _ string) bool {
+				return r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/referrers/")
+			},
+		},
+		{
+			name:    "referrer manifest fetch fails",
+			wantErr: "failed to fetch referrer manifest",
+			fail: func(r *http.Request, subjectDigest string) bool {
+				return r.Method == http.MethodGet &&
+					strings.Contains(r.URL.Path, "/manifests/sha256:") &&
+					!strings.HasSuffix(r.URL.Path, subjectDigest)
+			},
+		},
+		{
+			name:    "bundle layer read fails",
+			wantErr: "failed to read bundle layer",
+			fail: func(r *http.Request, _ string) bool {
+				return r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/blobs/sha256:")
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var subjectDigest string
+			repo, armed := newFaultyBundleRegistry(t, func(r *http.Request) bool {
+				return tc.fail(r, subjectDigest)
+			})
+			subject := pushSubject(t, repo, "subject")
+			subjectDigest = subject.Digest.String()
+			pushReferrer(t, repo, subject, []byte(validBundle), testBundleMediaType, testBundleMediaType)
+			img := fetchTestImage(t, repo.Tag("subject").String())
+
+			v := NewVerifier(nil, logr.Discard())
+			armed.Store(true)
+			_, _, _, err := v.buildCheckOptsWithBundleDetection(context.TODO(), bundleTestAttestor(), img)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+
+			// Keep the transport error in the chain so the negative cache can tell
+			// this transient failure apart from a deterministic verification failure.
+			var transportErr *transport.Error
+			require.ErrorAs(t, err, &transportErr)
+			assert.Equal(t, http.StatusServiceUnavailable, transportErr.StatusCode)
+		})
+	}
+}
+func Test_VerifyImageSignature_ReferrersFailure_IsReturned(t *testing.T) {
+	repo, armed := newFaultyBundleRegistry(t, func(r *http.Request) bool {
+		return r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/referrers/")
+	})
+	subject := pushSubject(t, repo, "subject")
+	pushReferrer(t, repo, subject, []byte(validBundle), testBundleMediaType, testBundleMediaType)
+	img := fetchTestImage(t, repo.Tag("subject").String())
+
+	v := NewVerifier(nil, logr.Discard())
+	attestor := &v1beta1.Attestor{Name: "test", Cosign: bundleTestAttestor()}
+	armed.Store(true)
+	err := v.VerifyImageSignature(context.TODO(), img, attestor)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to list image referrers")
+	assert.NotContains(t, err.Error(), "no signatures found")
+}
+
+// newUnsupportedReferrersRegistry is a plain in-process registry without the
+// referrers API. go-containerregistry treats its 404 as a tag-fallback case and
+// returns an empty referrer list, so detection must not fail and the v2
+// signature path must stay available.
+func newUnsupportedReferrersRegistry(t *testing.T) name.Repository {
+	t.Helper()
+	srv := httptest.NewServer(registry.New())
+	t.Cleanup(srv.Close)
+	repo, err := name.NewRepository(strings.TrimPrefix(srv.URL, "http://") + "/test/img")
+	require.NoError(t, err)
+	return repo
+}
+
+func Test_BundleDetection_ReferrersUnsupported_TreatedAsNoBundles(t *testing.T) {
+	repo := newUnsupportedReferrersRegistry(t)
+	pushSubject(t, repo, "subject")
+	img := fetchTestImage(t, repo.Tag("subject").String())
+
+	v := NewVerifier(nil, logr.Discard())
+	cOpts, bundles, _, err := v.buildCheckOptsWithBundleDetection(context.TODO(), bundleTestAttestor(), img)
+	require.NoError(t, err)
+	assert.False(t, cOpts.NewBundleFormat, "a registry without referrers support must keep the v2 signature path")
+	assert.Empty(t, bundles)
 }
