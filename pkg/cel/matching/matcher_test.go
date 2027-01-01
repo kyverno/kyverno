@@ -858,3 +858,23 @@ func Test_matchesResourceRules(t *testing.T) {
 		})
 	}
 }
+
+func TestIsExcluded(t *testing.T) {
+	attr := admission.NewAttributesRecord(&unstructured.Unstructured{}, nil, gvk("", "v1", "ConfigMap"),
+		"default", "protected", gvr("", "v1", "configmaps"), "", admission.Update, nil, false, nil)
+	rules := []v1.NamedRuleWithOperations{{
+		ResourceNames: []string{"protected"},
+		RuleWithOperations: v1.RuleWithOperations{
+			Operations: []v1.OperationType{v1.Update},
+			Rule:       v1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"configmaps"}},
+		},
+	}}
+
+	excluded, err := IsExcluded(rules, attr)
+	assert.NoError(t, err)
+	assert.True(t, excluded)
+
+	excluded, err = IsExcluded(nil, attr)
+	assert.NoError(t, err)
+	assert.False(t, excluded)
+}
