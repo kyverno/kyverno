@@ -16,4 +16,6 @@ spec:
   timeouts:
     apply: 10s
     assert: 1m30s
+    cleanup: 2m
+    delete: 1m
     error: 1m30s

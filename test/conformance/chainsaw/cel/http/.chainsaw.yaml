@@ -13,4 +13,6 @@ spec:
   timeouts:
     apply: 60s
     assert: 120s
+    cleanup: 2m
+    delete: 1m
     exec: 3m
