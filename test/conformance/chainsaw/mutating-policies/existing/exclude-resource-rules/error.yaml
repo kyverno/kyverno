@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: protected, namespace: mpol-exclude, labels: {mutated: "true"}}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: protected-target, namespace: mpol-exclude, labels: {mutated: "true"}}
