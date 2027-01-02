@@ -14,8 +14,13 @@ by its own handler package under `pkg/webhooks/resource/`:
   `/vpol/*policies` / `/nvpol/*policies`, evaluated synchronously inside a `wait.Group`.
 - `pkg/webhooks/resource/ivpol` — `ImageValidatingPolicy`/`NamespacedImageValidatingPolicy`,
   served at `/ivpol/{validate,mutate}/*policies` / `/nivpol/{validate,mutate}/*policies`.
-- `pkg/webhooks/resource/mpol` — `MutatingPolicy`/`NamespacedMutatingPolicy`, served at
-  `/mpol/*policies` / `/nmpol/*policies`.
+- `pkg/webhooks/resource/mpol` — `MutatingPolicy`/`NamespacedMutatingPolicy`: ordinary synchronous
+  mutation is served at `/mpol/*policies` / `/nmpol/*policies`, and admission-triggered `CELMutate`
+  `UpdateRequest` creation for `mutateExisting` policies is served in the validating phase at
+  `/mpol-existing/*policies` / `/nmpol-existing/*policies` (separate prefixes avoid `httprouter`
+  catch-all conflicts). The validating handlers enforce `admissionutils.IsDryRun`, preserve
+  `skipBackgroundRequests` filtering, and filter `MatchedMutateExistingPolicies` keys by route name
+  and scope via `policy.ParsePolicyKey`.
 - `pkg/webhooks/resource/gpol` — `GeneratingPolicy`/`NamespacedGeneratingPolicy`, served at
   `/gpol/*policies` / `/ngpol/*policies`. For non-dry-run requests it calls `h.urGenerator.Apply`
   (`pkg/webhooks/updaterequest/generator.go`) to queue background generation as an `UpdateRequest`;

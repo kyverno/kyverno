@@ -301,7 +301,7 @@ func TestBuildForJSONPoliciesValidation_MutateExistingRolloutGate(t *testing.T) 
 		assert.Equal(t, "/mpol-existing/pol-ignore", *vwc.Webhooks[1].ClientConfig.Service.Path)
 	})
 
-	t.Run("registers mutate-existing webhooks when deployment is not found", func(t *testing.T) {
+	t.Run("defers initial registration when deployment lookup fails", func(t *testing.T) {
 		c, q := newMutateExistingTestController(
 			t,
 			nil,
@@ -311,9 +311,7 @@ func TestBuildForJSONPoliciesValidation_MutateExistingRolloutGate(t *testing.T) 
 		vwc := &admissionregistrationv1.ValidatingWebhookConfiguration{}
 		_, err := c.buildForJSONPoliciesValidation(config.NewDefaultConfiguration(false), nil, vwc)
 		require.NoError(t, err)
-		require.Len(t, vwc.Webhooks, 2, "must not block registration forever on NotFound deployment")
-		assert.Equal(t, config.MutatingPolicyValidateWebhookName+"-fail", vwc.Webhooks[0].Name)
-		assert.Equal(t, config.NamespacedMutatingPolicyValidateWebhookName+"-fail", vwc.Webhooks[1].Name)
-		assert.Empty(t, q.added, "must not loop enqueueResourceWebhooks on NotFound deployment")
+		assert.Empty(t, vwc.Webhooks, "must defer initial registration on deployment lookup error")
+		assert.NotEmpty(t, q.added, "must requeue resource webhooks on deployment lookup error")
 	})
 }

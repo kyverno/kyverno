@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  generateName: trigger-cm-
+  namespace: test-mpol-rejected-create
+  labels:
+    env: rejected
+data:
+  key: value
+

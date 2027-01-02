@@ -1464,10 +1464,6 @@ func (c *controller) hasOldPodsServing() bool {
 	}
 	deployment, err := c.deploymentLister.Deployments(config.KyvernoNamespace()).Get(config.KyvernoDeploymentName())
 	if err != nil {
-		if apierrors.IsNotFound(err) {
-			logger.V(2).Info("admission controller deployment not found; skipping old-pod rollout check")
-			return false
-		}
 		logger.Error(err, "failed to get admission controller deployment for rollout check")
 		return true
 	}

@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  generateName: trigger-cm-
+  namespace: test-mpol-generatename-static
+  labels:
+    env: generated
+data:
+  key: value
+
