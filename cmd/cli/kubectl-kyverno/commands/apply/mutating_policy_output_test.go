@@ -2,7 +2,9 @@ package apply
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -665,4 +667,106 @@ spec:
 			})
 		})
 	}
+
+	t.Run("multiple --crd-paths keep earlier CRD scopes for parameter loading", func(t *testing.T) {
+		const otherCRD = `
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: otherwidgets.othercrd.example.com
+spec:
+  group: othercrd.example.com
+  names:
+    kind: OtherWidget
+    listKind: OtherWidgetList
+    plural: otherwidgets
+    singular: otherwidget
+  scope: Cluster
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        x-kubernetes-preserve-unknown-fields: true
+`
+		const multiNamespacedCRD = `
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: namespacedlimits.multicrd.example.com
+spec:
+  group: multicrd.example.com
+  names:
+    kind: NamespacedLimit
+    listKind: NamespacedLimitList
+    plural: namespacedlimits
+    singular: namespacedlimit
+  scope: Namespaced
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        x-kubernetes-preserve-unknown-fields: true
+`
+		dir := t.TempDir()
+		resourcePath := filepath.Join(dir, "deployment.yaml")
+		paramPath := filepath.Join(dir, "param.yaml")
+		vapPath := filepath.Join(dir, "vap.yaml")
+		crd1Path := filepath.Join(dir, "crd1.yaml")
+		crd2Path := filepath.Join(dir, "crd2.yaml")
+		require.NoError(t, os.WriteFile(resourcePath, []byte(prodDeployment), 0o600))
+		require.NoError(t, os.WriteFile(paramPath, []byte(fmt.Sprintf(paramTemplate, "multicrd.example.com/v1", "NamespacedLimit")), 0o600))
+		require.NoError(t, os.WriteFile(vapPath, []byte(fmt.Sprintf(vapTemplate, "multicrd.example.com/v1", "NamespacedLimit")), 0o600))
+		require.NoError(t, os.WriteFile(crd1Path, []byte(multiNamespacedCRD), 0o600))
+		require.NoError(t, os.WriteFile(crd2Path, []byte(otherCRD), 0o600))
+
+		cmd := Command()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs([]string{
+			vapPath,
+			"--resource", resourcePath,
+			"--parameter-resource", paramPath,
+			"--crd-paths", crd1Path,
+			"--crd-paths", crd2Path,
+			"--remove-color",
+		})
+		err := cmd.Execute()
+		require.EqualError(t, err, "exit as there are policy errors")
+		assert.Contains(t, out.String(), "pass: 0, fail: 0, warn: 0, error: 1, skip: 0")
+	})
+
+	t.Run("missing CRD path with continue-on-fail prevents VAP and MAP evaluation", func(t *testing.T) {
+		dir := t.TempDir()
+		resourcePath := filepath.Join(dir, "deployment.yaml")
+		paramPath := filepath.Join(dir, "param.yaml")
+		vapPath := filepath.Join(dir, "vap.yaml")
+		mapPath := filepath.Join(dir, "map.yaml")
+		missingCRDPath := filepath.Join(dir, "missing-crd.yaml")
+		require.NoError(t, os.WriteFile(resourcePath, []byte(prodDeployment), 0o600))
+		require.NoError(t, os.WriteFile(paramPath, []byte(fmt.Sprintf(paramTemplate, "failcrd.example.com/v1", "NamespacedLimit")), 0o600))
+		require.NoError(t, os.WriteFile(vapPath, []byte(fmt.Sprintf(vapTemplate, "failcrd.example.com/v1", "NamespacedLimit")), 0o600))
+		require.NoError(t, os.WriteFile(mapPath, []byte(fmt.Sprintf(mapTemplate, "failcrd.example.com/v1", "NamespacedLimit")), 0o600))
+
+		cfg := ApplyCommandConfig{
+			PolicyPaths:    []string{vapPath, mapPath},
+			ResourcePaths:  []string{resourcePath},
+			ParamResources: []string{paramPath},
+			CrdPaths:       []string{missingCRDPath},
+			ContinueOnFail: true,
+		}
+		rc, _, _, responses, err := cfg.applyCommandHelper(context.TODO(), io.Discard)
+		require.NoError(t, err)
+		assert.Empty(t, responses)
+		require.NotNil(t, rc)
+		assert.Equal(t, 1, rc.Error)
+		assert.Equal(t, 0, rc.Pass)
+		assert.Equal(t, 0, rc.Fail)
+	})
 }

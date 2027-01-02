@@ -191,6 +191,9 @@ func matchOfflineParams(
 ) runtime.Object {
 	paramList := &unstructured.UnstructuredList{}
 	for _, param := range params {
+		if param == nil {
+			continue
+		}
 		unstructuredMap, err := runtime.DefaultUnstructuredConverter.ToUnstructured(param)
 		if err != nil {
 			continue
@@ -217,7 +220,7 @@ func matchesOfflineParam(
 	targetNamespace string,
 	isNamespaced, scopeKnown bool,
 ) bool {
-	if ref == nil {
+	if obj == nil || ref == nil {
 		return false
 	}
 	if paramKind != nil {

@@ -219,13 +219,26 @@ func LoadYAML[T any](f billy.Filesystem, filepath string, newInstance func() T) 
 }
 
 func LoadCrdsFromPath(path string) error {
-	absPath, err := getCrdFilePath(path)
-	if err != nil {
-		return err
-	}
-	crds, err := readCRDsFromFile(absPath)
-	if err != nil {
-		return err
+	return LoadCrdsFromPaths([]string{path})
+}
+
+// LoadCrdsFromPaths loads CRDs from all given paths and registers them together so
+// earlier CRD files are not overwritten by later ones.
+func LoadCrdsFromPaths(paths []string) error {
+	var crds []*apiv1.CustomResourceDefinition
+	for _, path := range paths {
+		if strings.TrimSpace(path) == "" {
+			continue
+		}
+		absPath, err := getCrdFilePath(path)
+		if err != nil {
+			return err
+		}
+		fileCRDs, err := readCRDsFromFile(absPath)
+		if err != nil {
+			return err
+		}
+		crds = append(crds, fileCRDs...)
 	}
 
 	return RegisterCRDs(crds)

@@ -357,6 +357,19 @@ func (c *ApplyCommandConfig) applyCommandHelper(ctx context.Context, out io.Writ
 	for i := range mps {
 		genericPolicies = append(genericPolicies, engineapi.NewMutatingPolicyFromLike(mps[i]))
 	}
+	var crdPreloaded bool
+	var crdPreloadErr error
+	if len(c.CrdPaths) > 0 {
+		if err := common.LoadCrdsFromPaths(c.CrdPaths); err != nil {
+			if !c.ContinueOnFail {
+				return &processor.ResultCounts{}, nil, skippedInvalidPolicies, nil, err
+			}
+			log.Log.V(2).Info(fmt.Sprintf("failed to load CRDs: %v", err))
+			crdPreloadErr = err
+		} else {
+			crdPreloaded = true
+		}
+	}
 	var targetResources []*unstructured.Unstructured
 	if len(c.TargetResourcePaths) > 0 {
 		targetResources, _, err = c.loadResources(out, c.TargetResourcePaths, genericPolicies, nil)
@@ -365,15 +378,7 @@ func (c *ApplyCommandConfig) applyCommandHelper(ctx context.Context, out io.Writ
 		}
 	}
 	var parameterResources []*unstructured.Unstructured
-	if len(c.ParamResources) > 0 {
-		// Preload any valid CRDs so parameter loading knows custom resource scopes before parsing YAML.
-		// Errors are still handled by applyPolicyToResource to preserve ContinueOnFail behavior.
-		for _, crdPath := range c.CrdPaths {
-			if strings.TrimSpace(crdPath) == "" {
-				continue
-			}
-			_ = common.LoadCrdsFromPath(crdPath)
-		}
+	if len(c.ParamResources) > 0 && crdPreloadErr == nil {
 		parameterResources, err = c.loadParameterResources(out, c.ParamResources, genericPolicies)
 		if err != nil {
 			return nil, nil, skippedInvalidPolicies, nil, err
@@ -510,6 +515,8 @@ func (c *ApplyCommandConfig) applyCommandHelper(ctx context.Context, out io.Writ
 		userInfo,
 		mutateLogPathIsDir,
 		nsResolver,
+		crdPreloaded,
+		crdPreloadErr,
 	)
 	if err != nil {
 		return rc, resources1, skippedInvalidPolicies, responses1, err
@@ -590,6 +597,8 @@ func (c *ApplyCommandConfig) applyPolicies(
 	userInfo *kyvernov2.RequestInfo,
 	mutateLogPathIsDir bool,
 	nsResolver celengine.NamespaceResolver,
+	crdPreloaded bool,
+	crdPreloadErr error,
 ) (*processor.ResultCounts, []*unstructured.Unstructured, []engineapi.EngineResponse, error) {
 	if vars != nil {
 		vars.SetInStore(store)
@@ -597,30 +606,14 @@ func (c *ApplyCommandConfig) applyPolicies(
 	var rc processor.ResultCounts
 	var responses []engineapi.EngineResponse
 
+	if crdPreloadErr != nil {
+		rc.IncrementError(1)
+		return &rc, resources, responses, nil
+	}
+
 	params := make([]runtime.Object, len(parameterResources))
 	for i, p := range parameterResources {
 		params[i] = p
-	}
-
-	crdPreloaded := false
-	crdPreloadFailed := false
-	if len(c.CrdPaths) > 0 {
-		crdPreloaded = true
-		for _, crdPath := range c.CrdPaths {
-			if strings.TrimSpace(crdPath) == "" {
-				continue
-			}
-			if err := common.LoadCrdsFromPath(crdPath); err != nil {
-				if !c.ContinueOnFail {
-					return &rc, resources, responses, err
-				}
-				log.Log.V(2).Info(fmt.Sprintf("failed to load CRDs from %s: %v", crdPath, err))
-				rc.IncrementError(1)
-				crdPreloaded = false
-				crdPreloadFailed = true
-				break
-			}
-		}
 	}
 
 	var restMapper meta.RESTMapper
@@ -632,7 +625,7 @@ func (c *ApplyCommandConfig) applyPolicies(
 	var mpolProvider mpolengine.Provider
 	var mpolProviderErr error
 
-	if !crdPreloadFailed && (len(resources) > 0 || len(jsonPayloads) > 0) && (len(vpols) != 0 || len(gpols) != 0 || len(mpols) != 0) {
+	if (len(resources) > 0 || len(jsonPayloads) > 0) && (len(vpols) != 0 || len(gpols) != 0 || len(mpols) != 0) {
 		var err error
 		restMapper, err = utils.GetRESTMapper(dClient)
 		if err != nil {
@@ -1160,7 +1153,7 @@ func (c *ApplyCommandConfig) loadParameterResources(out io.Writer, paths []strin
 		ContinueOnError: c.ContinueOnError,
 		Timeout:         5 * time.Minute,
 	}
-	resources, err := common.GetParameterResourcesAccordingToResourcePath(out, nil, paths, c.Cluster, policies, nil, c.Namespace, c.PolicyReport, c.ClusterWideResources, "", resourceOptions, c.ShowPerformance)
+	resources, err := common.GetParameterResourcesAccordingToResourcePath(out, nil, paths, false, policies, nil, "", c.PolicyReport, false, "", resourceOptions, c.ShowPerformance)
 	if err != nil {
 		return resources, fmt.Errorf("failed to load resources (%w)", err)
 	}
