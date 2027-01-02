@@ -3,6 +3,14 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,7 +26,62 @@ import (
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	metadatafake "k8s.io/client-go/metadata/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
+
+func TestMainRunsStartupChecks(t *testing.T) {
+	// main parses process-wide flags, so keep this test sequential.
+	args, flags := os.Args, flag.CommandLine
+	t.Cleanup(func() { os.Args, flag.CommandLine = args, flags })
+	for _, key := range []string{"KYVERNO_NAMESPACE", "KYVERNO_SERVICEACCOUNT_NAME", "KYVERNO_DEPLOYMENT", "KYVERNO_POD_NAME", "INIT_CONFIG", "METRICS_CONFIG"} {
+		t.Setenv(key, "kyverno")
+	}
+
+	var policies, webhooks, leases atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case path == "/version":
+			fmt.Fprint(w, `{"gitVersion":"v1.34.0"}`)
+			return
+		case strings.HasSuffix(path, "/configmaps"):
+			// Let the config informers sync against an empty namespace.
+			if r.URL.Query().Get("watch") == "true" {
+				fmt.Fprintln(w, `{"type":"BOOKMARK","object":{"kind":"ConfigMap","apiVersion":"v1","metadata":{"resourceVersion":"1","annotations":{"k8s.io/initial-events-end":"true"}}}}`)
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+			} else {
+				fmt.Fprint(w, `{"kind":"ConfigMapList","apiVersion":"v1","metadata":{"resourceVersion":"1"},"items":[]}`)
+			}
+			return
+		case path == "/apis/kyverno.io/v1/policies":
+			policies.Store(true)
+		case strings.HasPrefix(path, "/apis/admissionregistration.k8s.io/"):
+			webhooks.Store(true)
+		case strings.Contains(path, "/leases"):
+			leases.Store(true)
+		}
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}`)
+	}))
+	defer server.Close()
+
+	kubeconfig := filepath.Join(t.TempDir(), "config")
+	require.NoError(t, clientcmd.WriteToFile(clientcmdapi.Config{
+		Clusters:       map[string]*clientcmdapi.Cluster{"test": {Server: server.URL}},
+		Contexts:       map[string]*clientcmdapi.Context{"test": {Cluster: "test"}},
+		CurrentContext: "test",
+	}, kubeconfig))
+	flag.CommandLine = flag.NewFlagSet("kyverno-init", flag.ContinueOnError)
+	os.Args = []string{"kyverno-init", "--kubeconfig=" + kubeconfig, "--autoMemLimitEnabled=false", "--v=0"}
+	main()
+
+	require.True(t, policies.Load())
+	require.True(t, webhooks.Load())
+	require.False(t, leases.Load())
+}
 
 func TestRunWithoutLeaderElection(t *testing.T) {
 	for _, tc := range []struct {
