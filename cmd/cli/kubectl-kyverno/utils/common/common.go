@@ -104,23 +104,55 @@ func getResourcesAccordingToResourcePath(
 			}
 		} else {
 			if len(resourcePaths) > 0 {
-				fileDesc, err := os.Stat(resourcePaths[0])
-				if err != nil {
-					return nil, err
-				}
-				if fileDesc.IsDir() {
-					files, err := os.ReadDir(resourcePaths[0])
-					if err != nil {
-						return nil, fmt.Errorf("failed to parse %v (%w)", resourcePaths[0], err)
-					}
-					listOfFiles := make([]string, 0)
-					for _, file := range files {
-						ext := filepath.Ext(file.Name())
-						if ext == ".yaml" || ext == ".yml" {
-							listOfFiles = append(listOfFiles, filepath.Join(resourcePaths[0], file.Name()))
+				if preserveUnknownNamespace {
+					expandedPaths := make([]string, 0, len(resourcePaths))
+					for _, p := range resourcePaths {
+						if source.IsHttp(p) {
+							expandedPaths = append(expandedPaths, p)
+							continue
 						}
+						fileDesc, err := os.Stat(p)
+						if err != nil {
+							return nil, err
+						}
+						if fileDesc.IsDir() {
+							files, err := os.ReadDir(p)
+							if err != nil {
+								return nil, fmt.Errorf("failed to parse %v (%w)", p, err)
+							}
+							for _, file := range files {
+								if file.IsDir() {
+									continue
+								}
+								ext := filepath.Ext(file.Name())
+								if ext == ".yaml" || ext == ".yml" {
+									expandedPaths = append(expandedPaths, filepath.Join(p, file.Name()))
+								}
+							}
+							continue
+						}
+						expandedPaths = append(expandedPaths, p)
 					}
-					resourcePaths = listOfFiles
+					resourcePaths = expandedPaths
+				} else {
+					fileDesc, err := os.Stat(resourcePaths[0])
+					if err != nil {
+						return nil, err
+					}
+					if fileDesc.IsDir() {
+						files, err := os.ReadDir(resourcePaths[0])
+						if err != nil {
+							return nil, fmt.Errorf("failed to parse %v (%w)", resourcePaths[0], err)
+						}
+						listOfFiles := make([]string, 0)
+						for _, file := range files {
+							ext := filepath.Ext(file.Name())
+							if ext == ".yaml" || ext == ".yml" {
+								listOfFiles = append(listOfFiles, filepath.Join(resourcePaths[0], file.Name()))
+							}
+						}
+						resourcePaths = listOfFiles
+					}
 				}
 			}
 			if clusterWideResources {
@@ -317,7 +349,7 @@ func ReadCRDsFromBytes(path string, content []byte) ([]*apiv1.CustomResourceDefi
 			return nil, fmt.Errorf("failed to inspect object in CRD file %s: %w", path, err)
 		}
 		if typeMeta.Kind != "CustomResourceDefinition" {
-			log.Log.V(3).Info(fmt.Sprintf("decoded object is not a CRD: %s, skipping", doc))
+			log.Log.V(3).Info("decoded object is not a CRD, skipping", "kind", typeMeta.Kind, "path", path)
 			continue
 		}
 
@@ -326,9 +358,13 @@ func ReadCRDsFromBytes(path string, content []byte) ([]*apiv1.CustomResourceDefi
 			return nil, fmt.Errorf("failed to decode CRD in %s: %w", path, err)
 		}
 
-		crd, ok := obj.(*apiv1.CustomResourceDefinition)
-		if !ok {
+		if _, ok := obj.(*apiv1.CustomResourceDefinition); !ok {
 			return nil, fmt.Errorf("decoded object in %s is not a v1 CustomResourceDefinition", path)
+		}
+
+		crd := &apiv1.CustomResourceDefinition{}
+		if err := yaml.UnmarshalStrict(doc, crd); err != nil {
+			return nil, fmt.Errorf("failed to decode CRD in %s: %w", path, err)
 		}
 
 		crds = append(crds, crd)

@@ -351,7 +351,7 @@ func getResourcesWithTest(out io.Writer, fs billy.Filesystem, resourcePaths []st
 				resourceBytes, err = readResourceBytes(fs, filepath.Join(policyResourcePath, resourcePath))
 				if errors.Is(err, errOpenResourceFile) {
 					if preserveUnknownNamespace {
-						return nil, fmt.Errorf("failed to load parameter resource %s: %w", resourcePath, errors.Unwrap(err))
+						return nil, fmt.Errorf("failed to load parameter resource %s: %w", resourcePath, err)
 					}
 					fmt.Fprintf(out, "Unable to open resource file: %s. error: %s", resourcePath, errors.Unwrap(err))
 					continue

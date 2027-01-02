@@ -893,6 +893,58 @@ spec:
 		}
 		_, _, _, _, err := cfg.applyCommandHelper(context.TODO(), io.Discard)
 		require.Error(t, err)
+
+		paramDir := filepath.Join(dir, "params-dir")
+		require.NoError(t, os.MkdirAll(paramDir, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(paramDir, "other.yaml"), []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: unrelated\n  namespace: default\n"), 0o600))
+		cfgDir := ApplyCommandConfig{
+			PolicyPaths:    []string{vapPath},
+			ResourcePaths:  []string{resourcePath},
+			ParamResources: []string{paramDir, missingParamPath},
+		}
+		_, _, _, _, err = cfgDir.applyCommandHelper(context.TODO(), io.Discard)
+		require.Error(t, err)
+	})
+
+	t.Run("unknown CRD field fails strict preload", func(t *testing.T) {
+		dir := t.TempDir()
+		resourcePath := filepath.Join(dir, "deployment.yaml")
+		paramPath := filepath.Join(dir, "param.yaml")
+		vapPath := filepath.Join(dir, "vap.yaml")
+		badCRDPath := filepath.Join(dir, "typo-crd.yaml")
+		require.NoError(t, os.WriteFile(resourcePath, []byte(prodDeployment), 0o600))
+		require.NoError(t, os.WriteFile(paramPath, []byte(fmt.Sprintf(paramTemplate, "typo.example.com/v1", "Limit")), 0o600))
+		require.NoError(t, os.WriteFile(vapPath, []byte(fmt.Sprintf(vapTemplate, "typo.example.com/v1", "Limit")), 0o600))
+		require.NoError(t, os.WriteFile(badCRDPath, []byte(`apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: limits.typo.example.com
+spec:
+  group: typo.example.com
+  names:
+    kind: Limit
+    listKind: LimitList
+    plural: limits
+    singular: limit
+  scoep: Namespaced
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+`), 0o600))
+
+		cfg := ApplyCommandConfig{
+			PolicyPaths:    []string{vapPath},
+			ResourcePaths:  []string{resourcePath},
+			ParamResources: []string{paramPath},
+			CrdPaths:       []string{badCRDPath},
+			ContinueOnFail: false,
+		}
+		_, _, _, _, err := cfg.applyCommandHelper(context.TODO(), io.Discard)
+		require.Error(t, err)
 	})
 
 	t.Run("CRD scope does not leak across repeated apply invocations with the same GVK", func(t *testing.T) {
