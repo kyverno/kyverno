@@ -171,12 +171,7 @@ func Validate(
 	}
 
 	if namespaceName != "" {
-		namespace = &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   namespaceName,
-				Labels: namespaceSelectorMap[namespaceName],
-			},
-		}
+		namespace = buildSyntheticNamespace(namespaceName, namespaceSelectorMap)
 	}
 	user := ResolveUser(userInfo)
 	a := admission.NewAttributesRecord(resource.DeepCopyObject(), nil, gvk, resource.GetNamespace(), resource.GetName(), gvr, "", admission.Create, nil, false, user)

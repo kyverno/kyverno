@@ -9,6 +9,7 @@ import (
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	restmapperutils "github.com/kyverno/kyverno/pkg/utils/restmapper"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -154,6 +155,22 @@ func IsValidatingAdmissionPolicyRegistered(kubeClient kubernetes.Interface) (boo
 		return true, nil
 	}
 	return false, nil
+}
+
+func buildSyntheticNamespace(namespaceName string, namespaceSelectorMap map[string]map[string]string) *corev1.Namespace {
+	nsLabels := make(map[string]string, len(namespaceSelectorMap[namespaceName])+1)
+	for k, v := range namespaceSelectorMap[namespaceName] {
+		nsLabels[k] = v
+	}
+	if _, exists := nsLabels[corev1.LabelMetadataName]; !exists {
+		nsLabels[corev1.LabelMetadataName] = namespaceName
+	}
+	return &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   namespaceName,
+			Labels: nsLabels,
+		},
+	}
 }
 
 func failurePolicyResponse(policyName string, ruleType engineapi.RuleType, failurePolicy *admissionregistrationv1.FailurePolicyType, msg string) *engineapi.RuleResponse {

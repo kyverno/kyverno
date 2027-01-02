@@ -209,13 +209,15 @@ func runTest(ctx context.Context, out io.Writer, testCase test.TestCase, registr
 				crdPaths = append(crdPaths, crdFullPaths...)
 
 				for _, crdFullPath := range crdFullPaths {
-					crd, err := common.LoadYAML(testCase.Fs, crdFullPath, func() *apiextensionsv1.CustomResourceDefinition {
-						return &apiextensionsv1.CustomResourceDefinition{}
-					})
+					crdBytes, err := common.ReadFile(testCase.Fs, crdFullPath)
 					if err != nil {
 						return nil, fmt.Errorf("error: failed to load CRDs from path %s: %s", crdFullPath, err)
 					}
-					allCRDs = append(allCRDs, crd)
+					fileCRDs, err := common.ReadCRDsFromBytes(crdFullPath, crdBytes)
+					if err != nil {
+						return nil, fmt.Errorf("error: failed to load CRDs from path %s: %s", crdFullPath, err)
+					}
+					allCRDs = append(allCRDs, fileCRDs...)
 				}
 			}
 			if len(src.Spec.Resources) > 0 {

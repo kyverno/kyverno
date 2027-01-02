@@ -67,12 +67,7 @@ func Mutate(
 	}
 
 	if namespaceName != "" {
-		namespace = &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   namespaceName,
-				Labels: namespaceSelectorMap[namespaceName],
-			},
-		}
+		namespace = buildSyntheticNamespace(namespaceName, namespaceSelectorMap)
 	}
 	user := ResolveUser(userInfo)
 	a := admission.NewAttributesRecord(resource.DeepCopyObject(), nil, gvk, resource.GetNamespace(), resource.GetName(), gvr, "", admission.Create, nil, false, user)
@@ -390,7 +385,7 @@ func mutateResource(
 
 	// compile match conditions and check if the incoming resource matches them
 	matcher := matchconditions.NewMatcher(compiler.CompileMatchConditions(optionalVars), &failPolicy, "policy", string(matchPolicy), policy.Name)
-	matchResults := matcher.Match(context.TODO(), versionedAttributes, nil, nil)
+	matchResults := matcher.Match(context.TODO(), versionedAttributes, param, nil)
 	if matchResults.Error != nil {
 		mapLogger.Error(matchResults.Error, "match conditions evaluation failed for mutatingadmissionpolicy", "policy", policy.GetName(), "resource", fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName()))
 		return engineResponse, matchResults.Error

@@ -3,6 +3,7 @@ package common
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -278,46 +279,56 @@ func getCrdFilePath(path string) (string, error) {
 }
 
 func readCRDsFromFile(path string) ([]*apiv1.CustomResourceDefinition, error) {
-	file, err := os.Open(path)
+	content, err := os.ReadFile(path) // #nosec G304
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
+	return ReadCRDsFromBytes(path, content)
+}
 
-	decoder := yaml.NewYAMLReader(bufio.NewReader(file))
+// ReadCRDsFromBytes decodes all v1 CustomResourceDefinition documents from YAML bytes.
+// Non-CRD documents are skipped for mixed-manifest compatibility, while malformed YAML
+// or malformed CustomResourceDefinition documents return an error.
+func ReadCRDsFromBytes(path string, content []byte) ([]*apiv1.CustomResourceDefinition, error) {
+	decoder := yaml.NewYAMLReader(bufio.NewReader(bytes.NewReader(content)))
 	crdscheme.Setup()
 	var crds []*apiv1.CustomResourceDefinition
 
 	for {
-		data, err := decoder.Read()
+		doc, err := decoder.Read()
 		if err != nil {
 			if err == io.EOF {
-				// io.EOF means nothing else to read, return immediately
 				return crds, nil
-			} else {
-				return nil, err
 			}
+			return nil, err
 		}
 
-		if len(bytes.TrimSpace(data)) == 0 {
+		if len(bytes.TrimSpace(doc)) == 0 {
 			continue
 		}
 
-		jsonData, err := yaml.ToJSON(data)
+		jsonData, err := yaml.ToJSON(doc)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse YAML in CRD file %s: %w", path, err)
 		}
 
+		var typeMeta metav1.TypeMeta
+		if err := json.Unmarshal(jsonData, &typeMeta); err != nil {
+			return nil, fmt.Errorf("failed to inspect object in CRD file %s: %w", path, err)
+		}
+		if typeMeta.Kind != "CustomResourceDefinition" {
+			log.Log.V(3).Info(fmt.Sprintf("decoded object is not a CRD: %s, skipping", doc))
+			continue
+		}
+
 		obj, _, err := crdscheme.Decoder.Decode(jsonData, nil, nil)
 		if err != nil {
-			log.Log.V(3).Info(fmt.Sprintf("could not decode object from --crd-path file: %q, skipping", err.Error()))
-			continue
+			return nil, fmt.Errorf("failed to decode CRD in %s: %w", path, err)
 		}
 
 		crd, ok := obj.(*apiv1.CustomResourceDefinition)
 		if !ok {
-			log.Log.V(3).Info(fmt.Sprintf("decoded object is not a CRD: %s, skipping", data))
-			continue
+			return nil, fmt.Errorf("decoded object in %s is not a v1 CustomResourceDefinition", path)
 		}
 
 		crds = append(crds, crd)

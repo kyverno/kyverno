@@ -388,4 +388,125 @@ spec:
 		require.Len(t, matched2.PolicyResponse.Rules, 1)
 		require.Equal(t, engineapi.RuleStatusFail, matched2.PolicyResponse.Rules[0].Status())
 	})
+
+	t.Run("multi-document CRD file registers all CRDs in kyverno test", func(t *testing.T) {
+		const multiDocCRDs = `apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: firstwidgets.multidoc1.example.com
+spec:
+  group: multidoc1.example.com
+  names:
+    kind: FirstWidget
+    listKind: FirstWidgetList
+    plural: firstwidgets
+    singular: firstwidget
+  scope: Cluster
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: secondlimits.multidoc2.example.com
+spec:
+  group: multidoc2.example.com
+  names:
+    kind: SecondLimit
+    listKind: SecondLimitList
+    plural: secondlimits
+    singular: secondlimit
+  scope: Namespaced
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        x-kubernetes-preserve-unknown-fields: true
+`
+		matched := runCase(
+			t,
+			t.TempDir(),
+			fmt.Sprintf(vapTemplate, "multidoc2.example.com/v1", "SecondLimit"),
+			prodDeployment,
+			fmt.Sprintf(paramTemplate, "multidoc2.example.com/v1", "SecondLimit"),
+			multiDocCRDs,
+			testYAMLWithCRD,
+		)
+		require.Len(t, matched.PolicyResponse.Rules, 1)
+		require.Equal(t, engineapi.RuleStatusError, matched.PolicyResponse.Rules[0].Status())
+	})
+
+	t.Run("unreadable parameter file returns an error instead of Allow pass", func(t *testing.T) {
+		const allowVAP = `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: check-custom-limit
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [apps]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [deployments]
+  validations:
+  - expression: "false"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: check-custom-limit
+spec:
+  policyName: check-custom-limit
+  validationActions: [Deny]
+  paramRef:
+    name: limits
+    namespace: prod
+    parameterNotFoundAction: Allow
+`
+		const testYAML = `apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: missing-param-file
+policies:
+- policy.yaml
+resources:
+- deployment.yaml
+paramResources:
+- other.yaml
+- does-not-exist.yaml
+results:
+- isValidatingAdmissionPolicy: true
+  kind: Deployment
+  policy: check-custom-limit
+  resources:
+  - prod/workload
+  result: pass
+`
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "policy.yaml"), []byte(allowVAP), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "deployment.yaml"), []byte(prodDeployment), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "other.yaml"), []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: unrelated\n  namespace: default\n"), 0o600))
+		testFile := filepath.Join(dir, "kyverno-test.yaml")
+		require.NoError(t, os.WriteFile(testFile, []byte(testYAML), 0o600))
+
+		testCases := test.LoadTest(nil, testFile)
+		require.Len(t, testCases, 1)
+		require.NoError(t, testCases[0].Err)
+
+		_, err := runTest(context.TODO(), io.Discard, testCases[0], false)
+		require.Error(t, err)
+	})
 }

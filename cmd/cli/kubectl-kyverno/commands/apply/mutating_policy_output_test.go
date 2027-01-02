@@ -823,6 +823,78 @@ spec:
 		require.Error(t, err)
 	})
 
+	t.Run("malformed CRD fields fail preload", func(t *testing.T) {
+		dir := t.TempDir()
+		resourcePath := filepath.Join(dir, "deployment.yaml")
+		paramPath := filepath.Join(dir, "param.yaml")
+		vapPath := filepath.Join(dir, "vap.yaml")
+		badCRDPath := filepath.Join(dir, "bad-crd-fields.yaml")
+		require.NoError(t, os.WriteFile(resourcePath, []byte(prodDeployment), 0o600))
+		require.NoError(t, os.WriteFile(paramPath, []byte(fmt.Sprintf(paramTemplate, "badfields.example.com/v1", "ClusterLimit")), 0o600))
+		require.NoError(t, os.WriteFile(vapPath, []byte(fmt.Sprintf(vapTemplate, "badfields.example.com/v1", "ClusterLimit")), 0o600))
+		require.NoError(t, os.WriteFile(badCRDPath, []byte("apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata:\n  name: broken\nspec: not-an-object\n"), 0o600))
+
+		cfg := ApplyCommandConfig{
+			PolicyPaths:    []string{vapPath},
+			ResourcePaths:  []string{resourcePath},
+			ParamResources: []string{paramPath},
+			CrdPaths:       []string{badCRDPath},
+			ContinueOnFail: false,
+		}
+		_, _, _, _, err := cfg.applyCommandHelper(context.TODO(), io.Discard)
+		require.Error(t, err)
+	})
+
+	t.Run("unreadable second parameter file returns an error instead of Allow pass", func(t *testing.T) {
+		const allowVAP = `
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: check-allow
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [apps]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [deployments]
+  validations:
+  - expression: "false"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: check-allow
+spec:
+  policyName: check-allow
+  validationActions: [Deny]
+  paramRef:
+    name: limits
+    namespace: prod
+    parameterNotFoundAction: Allow
+`
+		dir := t.TempDir()
+		resourcePath := filepath.Join(dir, "deployment.yaml")
+		existingParamPath := filepath.Join(dir, "other.yaml")
+		missingParamPath := filepath.Join(dir, "missing.yaml")
+		vapPath := filepath.Join(dir, "vap.yaml")
+		require.NoError(t, os.WriteFile(resourcePath, []byte(prodDeployment), 0o600))
+		require.NoError(t, os.WriteFile(existingParamPath, []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: unrelated\n  namespace: default\n"), 0o600))
+		require.NoError(t, os.WriteFile(vapPath, []byte(allowVAP), 0o600))
+
+		cfg := ApplyCommandConfig{
+			PolicyPaths:    []string{vapPath},
+			ResourcePaths:  []string{resourcePath},
+			ParamResources: []string{existingParamPath, missingParamPath},
+		}
+		_, _, _, _, err := cfg.applyCommandHelper(context.TODO(), io.Discard)
+		require.Error(t, err)
+	})
+
 	t.Run("CRD scope does not leak across repeated apply invocations with the same GVK", func(t *testing.T) {
 		const leakCRD = `
 apiVersion: apiextensions.k8s.io/v1
