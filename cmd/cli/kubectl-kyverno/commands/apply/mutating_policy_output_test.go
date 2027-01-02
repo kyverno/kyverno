@@ -290,3 +290,69 @@ spec:
 		})
 	}
 }
+
+func TestValidatingAdmissionPolicyOutputWithParameter(t *testing.T) {
+	const policy = `
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: check-replicas
+spec:
+  failurePolicy: %s
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [apps]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [deployments]
+  validations:
+  - expression: object.spec.replicas <= int(params.data.maxReplicas)
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: check-replicas
+spec:
+  policyName: check-replicas
+  validationActions: [Deny]
+  paramRef:
+    name: %s
+    namespace: trusted
+    parameterNotFoundAction: %s
+`
+	const fixtures = "../../../../../test/cli/test-validating-admission-policy/parameter-namespace"
+
+	for _, tc := range []struct {
+		name          string
+		failurePolicy string
+		parameter     string
+		action        string
+		wantSummary   string
+		wantError     bool
+	}{
+		{"missing parameter with Allow", "Fail", "missing", "Allow", "pass: 1, fail: 0, warn: 0, error: 0, skip: 0", false},
+		{"missing parameter with Deny", "Fail", "missing", "Deny", "pass: 0, fail: 0, warn: 0, error: 1, skip: 0", true},
+		{"missing parameter with Deny and Ignore", "Ignore", "missing", "Deny", "pass: 0, fail: 0, warn: 0, error: 0, skip: 1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policyPath := filepath.Join(t.TempDir(), "policy.yaml")
+			require.NoError(t, os.WriteFile(policyPath, []byte(fmt.Sprintf(policy, tc.failurePolicy, tc.parameter, tc.action)), 0o600))
+
+			cmd := Command()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&out)
+			cmd.SetArgs([]string{policyPath, "--resource", filepath.Join(fixtures, "resource.yaml"), "--parameter-resource", filepath.Join(fixtures, "params.yaml"), "--remove-color"})
+			err := cmd.Execute()
+			if tc.wantError {
+				require.EqualError(t, err, "exit as there are policy errors")
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Contains(t, out.String(), tc.wantSummary)
+		})
+	}
+}

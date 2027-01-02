@@ -85,12 +85,15 @@ func (rc *ResultCounts) addMutateResponse(response engineapi.EngineResponse) boo
 // addValidatingAdmissionResponse records rule results for a validating admission policy response.
 func (rc *ResultCounts) addValidatingAdmissionResponse(engineResponse engineapi.EngineResponse) {
 	for _, ruleResp := range engineResponse.PolicyResponse.Rules {
-		if ruleResp.Status() == engineapi.RuleStatusPass {
+		switch ruleResp.Status() {
+		case engineapi.RuleStatusPass:
 			rc.Pass++
-		} else if ruleResp.Status() == engineapi.RuleStatusFail {
+		case engineapi.RuleStatusFail:
 			rc.Fail++
-		} else if ruleResp.Status() == engineapi.RuleStatusError {
+		case engineapi.RuleStatusError:
 			rc.Error++
+		case engineapi.RuleStatusSkip:
+			rc.Skip++
 		}
 	}
 }

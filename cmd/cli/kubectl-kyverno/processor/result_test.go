@@ -374,3 +374,30 @@ func TestAddValidatingPolicyResponse(t *testing.T) {
 		})
 	}
 }
+
+func TestAddValidatingAdmissionResponse(t *testing.T) {
+	t.Parallel()
+
+	rc := &ResultCounts{}
+	response := engineapi.NewEngineResponse(
+		unstructured.Unstructured{},
+		engineapi.NewValidatingAdmissionPolicy(&admissionregistrationv1.ValidatingAdmissionPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "check-limits"},
+		}),
+		nil,
+	).WithPolicyResponse(engineapi.PolicyResponse{
+		Rules: []engineapi.RuleResponse{
+			*engineapi.RulePass("check-limits", engineapi.Validation, "ok", nil),
+			*engineapi.RuleFail("check-limits", engineapi.Validation, "failed", nil),
+			*engineapi.RuleError("check-limits", engineapi.Validation, "error", nil, nil),
+			*engineapi.RuleSkip("check-limits", engineapi.Validation, "skipped", nil),
+		},
+	})
+
+	rc.addValidatingAdmissionResponse(response)
+	assert.Equal(t, 1, rc.Pass)
+	assert.Equal(t, 1, rc.Fail)
+	assert.Equal(t, 0, rc.Warn)
+	assert.Equal(t, 1, rc.Error)
+	assert.Equal(t, 1, rc.Skip)
+}
