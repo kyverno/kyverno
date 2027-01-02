@@ -877,6 +877,12 @@ func Test_Round(t *testing.T) {
 			err:           true,
 		},
 		{
+			name:          "NaN operand produces non-finite error",
+			test:          "round(multiply(multiply(`1e308`, `10`), `0`), `0`)",
+			expectedError: "JMESPath function 'round': rounding produced a non-finite result",
+			err:           true,
+		},
+		{
 			name:           "Large finite input without scaling",
 			test:           "round(`1e308`, `0`)",
 			expectedResult: float64(1e308),

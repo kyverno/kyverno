@@ -73,3 +73,37 @@ func TestCommandQuantityScalarDivision(t *testing.T) {
 		})
 	}
 }
+
+func TestCommandRoundOverflow(t *testing.T) {
+	testCases := []struct {
+		name          string
+		input         string
+		expectedError string
+	}{
+		{
+			name:          "precision overflow",
+			input:         `{"n":1.25,"places":309}`,
+			expectedError: "JMESPath function 'round': precision exceeds the supported numeric range",
+		},
+		{
+			name:          "scaling overflow",
+			input:         `{"n":1e308,"places":2}`,
+			expectedError: "JMESPath function 'round': rounding produced a non-finite result",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := Command()
+			cmd.SetArgs([]string{"--compact", "round(n, places)"})
+			cmd.SetIn(strings.NewReader(tc.input))
+			var out, errOut bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&errOut)
+
+			err := cmd.Execute()
+			assert.Error(t, err)
+			assert.Contains(t, err.Error(), tc.expectedError)
+		})
+	}
+}
