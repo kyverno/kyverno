@@ -239,18 +239,40 @@ spec:
 		failurePolicy string
 		parameter     string
 		action        string
+		extraBinding  string
 		wantSummary   string
 		wantSuccess   bool
 		wantError     bool
 	}{
-		{"matched parameter, no change", "Fail", "replica-limits", "Allow", "pass: 1, fail: 0, warn: 0, error: 0, skip: 0", true, false},
-		{"missing parameter with Allow", "Fail", "missing", "Allow", "pass: 1, fail: 0, warn: 0, error: 0, skip: 0", false, false},
-		{"missing parameter with Deny", "Fail", "missing", "Deny", "pass: 0, fail: 0, warn: 0, error: 1, skip: 0", false, true},
-		{"missing parameter with Deny and Ignore", "Ignore", "missing", "Deny", "pass: 0, fail: 0, warn: 0, error: 0, skip: 1", false, false},
+		{"matched parameter, no change", "Fail", "replica-limits", "Allow", "", "pass: 1, fail: 0, warn: 0, error: 0, skip: 0", true, false},
+		{"missing parameter with Allow", "Fail", "missing", "Allow", "", "pass: 1, fail: 0, warn: 0, error: 0, skip: 0", false, false},
+		{"missing parameter with Deny", "Fail", "missing", "Deny", "", "pass: 0, fail: 0, warn: 0, error: 1, skip: 0", false, true},
+		{"missing parameter with Deny and Ignore", "Ignore", "missing", "Deny", "", "pass: 0, fail: 0, warn: 0, error: 0, skip: 1", false, false},
+		{
+			name:          "matched parameter followed by missing parameter with Deny",
+			failurePolicy: "Fail",
+			parameter:     "replica-limits",
+			action:        "Allow",
+			extraBinding: `---
+apiVersion: admissionregistration.k8s.io/v1alpha1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: keep-replicas-missing
+spec:
+  policyName: keep-replicas
+  paramRef:
+    name: missing
+    namespace: trusted
+    parameterNotFoundAction: Deny
+`,
+			wantSummary: "pass: 1, fail: 0, warn: 0, error: 1, skip: 0",
+			wantSuccess: false,
+			wantError:   true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			policyPath := filepath.Join(t.TempDir(), "policy.yaml")
-			require.NoError(t, os.WriteFile(policyPath, []byte(fmt.Sprintf(policy, tc.failurePolicy, tc.parameter, tc.action)), 0o600))
+			require.NoError(t, os.WriteFile(policyPath, []byte(fmt.Sprintf(policy, tc.failurePolicy, tc.parameter, tc.action)+tc.extraBinding), 0o600))
 
 			cmd := Command()
 			var out bytes.Buffer

@@ -253,13 +253,12 @@ func processMAPWithoutClient(policy *admissionregistrationv1beta1.MutatingAdmiss
 				ruleResp := parameterNotFoundResponse(policy.Name, engineapi.Mutation, (*admissionregistrationv1.ParameterNotFoundActionType)(ref.ParameterNotFoundAction), (*admissionregistrationv1.FailurePolicyType)(policy.Spec.FailurePolicy)).
 					WithMAPBinding(&bindings[i]).
 					WithSkipReason(engineapi.SkipReasonParameterNotFound)
-				policyResponse := engineapi.NewPolicyResponse()
-				policyResponse.Add(engineapi.ExecutionStats{}, *ruleResp)
 				if ruleResp.Status() == engineapi.RuleStatusError {
-					return initialResponse.WithPolicyResponse(policyResponse), nil
+					er.PolicyResponse.Add(engineapi.ExecutionStats{}, *ruleResp)
+					return initialResponse.WithPolicyResponse(er.PolicyResponse), nil
 				}
 				if er.IsEmpty() {
-					er = er.WithPolicyResponse(policyResponse)
+					er.PolicyResponse.Add(engineapi.ExecutionStats{}, *ruleResp)
 				}
 				continue
 			}

@@ -17,27 +17,27 @@ func TestOfflineParameterNotFound(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		name              string
-		action            *admissionregistrationv1.ParameterNotFoundActionType
-		failurePolicy     *admissionregistrationv1.FailurePolicyType
-		selector          bool
-		bindExisting      bool
-		bindExistingAfter bool
-		validationStatus  engineapi.RuleStatus
-		mutationStatus    engineapi.RuleStatus
-		wantReplicas      int64
+		name               string
+		action             *admissionregistrationv1.ParameterNotFoundActionType
+		failurePolicy      *admissionregistrationv1.FailurePolicyType
+		selector           bool
+		bindExisting       bool
+		bindExistingAfter  bool
+		validationStatuses []engineapi.RuleStatus
+		mutationStatuses   []engineapi.RuleStatus
+		wantReplicas       int64
 	}{
-		{"allow missing name", ptr.To(admissionregistrationv1.AllowAction), ptr.To(admissionregistrationv1.Fail), false, false, false, engineapi.RuleStatusPass, engineapi.RuleStatusPass, 10},
-		{"allow empty selector match", ptr.To(admissionregistrationv1.AllowAction), ptr.To(admissionregistrationv1.Fail), true, false, false, engineapi.RuleStatusPass, engineapi.RuleStatusPass, 10},
-		{"deny missing name", ptr.To(admissionregistrationv1.DenyAction), ptr.To(admissionregistrationv1.Fail), false, false, false, engineapi.RuleStatusError, engineapi.RuleStatusError, 10},
-		{"omitted action defaults to deny", nil, ptr.To(admissionregistrationv1.Fail), false, false, false, engineapi.RuleStatusError, engineapi.RuleStatusError, 10},
-		{"omitted action with ignore failure policy", nil, ptr.To(admissionregistrationv1.Ignore), false, false, false, engineapi.RuleStatusSkip, engineapi.RuleStatusSkip, 10},
-		{"deny with default failure policy", ptr.To(admissionregistrationv1.DenyAction), nil, true, false, false, engineapi.RuleStatusError, engineapi.RuleStatusError, 10},
-		{"deny with ignore failure policy", ptr.To(admissionregistrationv1.DenyAction), ptr.To(admissionregistrationv1.Ignore), true, false, false, engineapi.RuleStatusSkip, engineapi.RuleStatusSkip, 10},
-		{"allow preserves previous result", ptr.To(admissionregistrationv1.AllowAction), ptr.To(admissionregistrationv1.Fail), false, true, false, engineapi.RuleStatusFail, engineapi.RuleStatusPass, 99},
-		{"allow continues to later matching binding", ptr.To(admissionregistrationv1.AllowAction), ptr.To(admissionregistrationv1.Fail), false, false, true, engineapi.RuleStatusFail, engineapi.RuleStatusPass, 99},
-		{"deny with ignore continues to later matching binding", ptr.To(admissionregistrationv1.DenyAction), ptr.To(admissionregistrationv1.Ignore), false, false, true, engineapi.RuleStatusFail, engineapi.RuleStatusPass, 99},
-		{"deny discards previous mutation", ptr.To(admissionregistrationv1.DenyAction), ptr.To(admissionregistrationv1.Fail), true, true, false, engineapi.RuleStatusError, engineapi.RuleStatusError, 10},
+		{"allow missing name", ptr.To(admissionregistrationv1.AllowAction), ptr.To(admissionregistrationv1.Fail), false, false, false, []engineapi.RuleStatus{engineapi.RuleStatusPass}, []engineapi.RuleStatus{engineapi.RuleStatusPass}, 10},
+		{"allow empty selector match", ptr.To(admissionregistrationv1.AllowAction), ptr.To(admissionregistrationv1.Fail), true, false, false, []engineapi.RuleStatus{engineapi.RuleStatusPass}, []engineapi.RuleStatus{engineapi.RuleStatusPass}, 10},
+		{"deny missing name", ptr.To(admissionregistrationv1.DenyAction), ptr.To(admissionregistrationv1.Fail), false, false, false, []engineapi.RuleStatus{engineapi.RuleStatusError}, []engineapi.RuleStatus{engineapi.RuleStatusError}, 10},
+		{"omitted action defaults to deny", nil, ptr.To(admissionregistrationv1.Fail), false, false, false, []engineapi.RuleStatus{engineapi.RuleStatusError}, []engineapi.RuleStatus{engineapi.RuleStatusError}, 10},
+		{"omitted action with ignore failure policy", nil, ptr.To(admissionregistrationv1.Ignore), false, false, false, []engineapi.RuleStatus{engineapi.RuleStatusSkip}, []engineapi.RuleStatus{engineapi.RuleStatusSkip}, 10},
+		{"deny with default failure policy", ptr.To(admissionregistrationv1.DenyAction), nil, true, false, false, []engineapi.RuleStatus{engineapi.RuleStatusError}, []engineapi.RuleStatus{engineapi.RuleStatusError}, 10},
+		{"deny with ignore failure policy", ptr.To(admissionregistrationv1.DenyAction), ptr.To(admissionregistrationv1.Ignore), true, false, false, []engineapi.RuleStatus{engineapi.RuleStatusSkip}, []engineapi.RuleStatus{engineapi.RuleStatusSkip}, 10},
+		{"allow preserves previous result", ptr.To(admissionregistrationv1.AllowAction), ptr.To(admissionregistrationv1.Fail), false, true, false, []engineapi.RuleStatus{engineapi.RuleStatusFail}, []engineapi.RuleStatus{engineapi.RuleStatusPass}, 99},
+		{"allow continues to later matching binding", ptr.To(admissionregistrationv1.AllowAction), ptr.To(admissionregistrationv1.Fail), false, false, true, []engineapi.RuleStatus{engineapi.RuleStatusFail}, []engineapi.RuleStatus{engineapi.RuleStatusPass}, 99},
+		{"deny with ignore continues to later matching binding", ptr.To(admissionregistrationv1.DenyAction), ptr.To(admissionregistrationv1.Ignore), false, false, true, []engineapi.RuleStatus{engineapi.RuleStatusFail}, []engineapi.RuleStatus{engineapi.RuleStatusPass}, 99},
+		{"deny discards previous mutation and preserves prior rule response", ptr.To(admissionregistrationv1.DenyAction), ptr.To(admissionregistrationv1.Fail), true, true, false, []engineapi.RuleStatus{engineapi.RuleStatusFail, engineapi.RuleStatusError}, []engineapi.RuleStatus{engineapi.RuleStatusPass, engineapi.RuleStatusError}, 10},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -94,8 +94,14 @@ func TestOfflineParameterNotFound(t *testing.T) {
 				data.AddParam(param)
 				response, err := Validate(data, resource, resource.GroupVersionKind(), gvr, nil, nil, nil, true)
 				require.NoError(t, err)
-				require.Len(t, response.PolicyResponse.Rules, 1)
-				require.Equal(t, tc.validationStatus, response.PolicyResponse.Rules[0].Status())
+				require.Len(t, response.PolicyResponse.Rules, len(tc.validationStatuses))
+				for i, wantStatus := range tc.validationStatuses {
+					require.Equal(t, wantStatus, response.PolicyResponse.Rules[i].Status())
+				}
+				if len(tc.validationStatuses) == 2 {
+					require.Equal(t, "existing", response.PolicyResponse.Rules[0].ValidatingAdmissionPolicyBinding().Name)
+					require.Equal(t, "missing", response.PolicyResponse.Rules[1].ValidatingAdmissionPolicyBinding().Name)
+				}
 			})
 
 			t.Run("mutation", func(t *testing.T) {
@@ -133,8 +139,14 @@ func TestOfflineParameterNotFound(t *testing.T) {
 				data.AddParam(param)
 				response, err := Mutate(data, resource, resource.GroupVersionKind(), gvr, nil, nil, nil, true, false)
 				require.NoError(t, err)
-				require.Len(t, response.PolicyResponse.Rules, 1)
-				require.Equal(t, tc.mutationStatus, response.PolicyResponse.Rules[0].Status())
+				require.Len(t, response.PolicyResponse.Rules, len(tc.mutationStatuses))
+				for i, wantStatus := range tc.mutationStatuses {
+					require.Equal(t, wantStatus, response.PolicyResponse.Rules[i].Status())
+				}
+				if len(tc.mutationStatuses) == 2 {
+					require.Equal(t, "existing", response.PolicyResponse.Rules[0].MutatingAdmissionPolicyBinding().Name)
+					require.Equal(t, "missing", response.PolicyResponse.Rules[1].MutatingAdmissionPolicyBinding().Name)
+				}
 				replicas, found, err := unstructured.NestedInt64(response.PatchedResource.Object, "spec", "replicas")
 				require.NoError(t, err)
 				require.True(t, found)

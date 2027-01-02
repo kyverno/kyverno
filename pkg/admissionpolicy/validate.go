@@ -355,13 +355,12 @@ func processVAPWithoutClient(policy *admissionregistrationv1.ValidatingAdmission
 			ref := binding.Spec.ParamRef
 			if matchedParams == nil && policy.Spec.ParamKind != nil {
 				ruleResp := parameterNotFoundResponse(policy.Name, engineapi.Validation, ref.ParameterNotFoundAction, policy.Spec.FailurePolicy).WithVAPBinding(&bindings[i])
-				policyResponse := engineapi.NewPolicyResponse()
-				policyResponse.Add(engineapi.ExecutionStats{}, *ruleResp)
 				if ruleResp.Status() == engineapi.RuleStatusError {
-					return er.WithPolicyResponse(policyResponse), nil
+					er.PolicyResponse.Add(engineapi.ExecutionStats{}, *ruleResp)
+					return er, nil
 				}
 				if er.IsEmpty() {
-					er = er.WithPolicyResponse(policyResponse)
+					er.PolicyResponse.Add(engineapi.ExecutionStats{}, *ruleResp)
 				}
 				continue
 			}
