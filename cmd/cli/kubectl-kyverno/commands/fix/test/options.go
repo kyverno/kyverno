@@ -50,6 +50,7 @@ func (o options) execute(out io.Writer, dirs ...string) error {
 	}
 	for path := range testCases {
 		needsSave := false
+		hasLoadError := false
 		var fixedTestCases []*v1alpha1.Test
 		for _, testCase := range testCases[path] {
 			fmt.Fprintf(out, "Processing test file (%s)...", color.FilePath(testCase.Path))
@@ -57,6 +58,7 @@ func (o options) execute(out io.Writer, dirs ...string) error {
 			if testCase.Err != nil {
 				fmt.Fprintf(out, "  %s loading test file (%s): %s", color.Error("ERROR:"), color.FilePath(testCase.Path), testCase.Err)
 				fmt.Fprintln(out)
+				hasLoadError = true
 				continue
 			}
 			fixed := *testCase.Test
@@ -187,6 +189,12 @@ func (o options) execute(out io.Writer, dirs ...string) error {
 				}
 			}
 			fmt.Fprintln(out)
+		}
+		if o.save && hasLoadError {
+			// saving now would drop the documents that could not be loaded
+			fmt.Fprintf(out, "  %s test file (%s) not saved because it could not be fully loaded", color.Warning("WARNING:"), color.FilePath(path))
+			fmt.Fprintln(out)
+			continue
 		}
 		if o.save && (o.force || needsSave) {
 			fmt.Fprintf(out, "  Saving test file (%s)...", color.FilePath(path))
