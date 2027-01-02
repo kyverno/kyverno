@@ -76,3 +76,20 @@ func TestPolicyInfoMetrics_ReinitReregistersCallback(t *testing.T) {
 	m.init(meter2)
 	assert.Len(t, gaugePoints(t, reader2, "kyverno_policy_info"), 1)
 }
+
+func TestPolicyInfoMetrics_RegisterCallbackBeforeInit(t *testing.T) {
+	t.Parallel()
+	reader := sdkmetric.NewManualReader()
+	meter := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)).Meter("test")
+	m := &policyInfoMetrics{logger: logr.Discard()}
+
+	reg, err := m.RegisterCallback(func(ctx context.Context, observer metric.Observer) error {
+		m.ObserveInfo(ctx, observer, "ValidatingPolicy", "ns", "a", "Deny", "true")
+		return nil
+	})
+	assert.NoError(t, err)
+	assert.Nil(t, reg)
+
+	m.init(meter)
+	assert.Len(t, gaugePoints(t, reader, "kyverno_policy_info"), 1)
+}

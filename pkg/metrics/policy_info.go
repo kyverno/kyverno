@@ -92,10 +92,10 @@ func (m *policyInfoMetrics) ObserveReady(ctx context.Context, observer metric.Ob
 }
 
 func (m *policyInfoMetrics) RegisterCallback(f metric.Callback) (metric.Registration, error) {
+	m.callback = f
 	if m.meter == nil {
 		return nil, nil
 	}
 
-	m.callback = f
 	return m.meter.RegisterCallback(f, m.infoMetric, m.readyMetric)
 }
