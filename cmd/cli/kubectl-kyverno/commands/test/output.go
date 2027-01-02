@@ -14,6 +14,7 @@ import (
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/command"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/output/color"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/output/table"
+	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/test/filter"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	"github.com/kyverno/kyverno/pkg/openreports"
 	"go.yaml.in/yaml/v3"
@@ -169,6 +170,32 @@ func printCheckResult(
 	return nil
 }
 
+// hasUniqueMissingResource reports whether a legacy selector is proven to
+// identify the same missing resource as an entry in missingKeys.
+func hasUniqueMissingResource(selector, testKind string, missingKeys map[string]struct{}) bool {
+	if testKind == "" {
+		return false
+	}
+	matched := false
+	for key := range missingKeys {
+		parts := strings.SplitN(key, ",", 4)
+		if len(parts) != 4 || parts[0] == "" || parts[1] == "" {
+			continue
+		}
+		if parts[1] != testKind {
+			continue
+		}
+		if selector != parts[3] && selector != parts[2]+"/"+parts[3] {
+			continue
+		}
+		if matched {
+			return false
+		}
+		matched = true
+	}
+	return matched
+}
+
 // a test that contains a policy that may contain several rules
 func printTestResult(
 	tests []v1alpha1.TestResult,
@@ -178,6 +205,7 @@ func printTestResult(
 	fs billy.Filesystem,
 	resourcePath string,
 	removeColor bool,
+	resourceFilters ...string,
 ) error {
 	testCount := 1
 	for _, test := range tests {
@@ -188,68 +216,109 @@ func printTestResult(
 			trigger = responses.TriggerByOperation[test.Operation]
 		}
 		var resources []string
+		seen := make(map[string]struct{})
+		missingLegacy := make(map[string]struct{})
+		missingKeys := make(map[string]struct{})
+		appendResource := func(key string) {
+			if _, ok := seen[key]; ok {
+				return
+			}
+			seen[key] = struct{}{}
+			resources = append(resources, key)
+		}
 		// The test specifies certain resources to check, results will be checked for those resources only
-		if test.Resources != nil {
+		if len(test.Resources) > 0 || len(test.ResourceSpecs) > 0 {
 			for _, r := range test.Resources {
+				matched := false
 				for _, m := range []map[string][]engineapi.EngineResponse{responses.Target, trigger} {
 					for resourceGVKAndName := range m {
 						if r == resourceGVKAndName {
-							resources = append(resources, resourceGVKAndName)
+							appendResource(resourceGVKAndName)
+							matched = true
 							continue
 						}
 						nameParts := strings.SplitN(resourceGVKAndName, ",", 4)
 						nsAndName := strings.Split(r, "/")
 						if len(nsAndName) == 1 {
 							if r == nameParts[len(nameParts)-1] {
-								resources = append(resources, resourceGVKAndName)
+								appendResource(resourceGVKAndName)
+								matched = true
 							}
 						}
 						if len(nsAndName) == 2 && len(nameParts) >= 2 {
 							if nsAndName[0] == nameParts[len(nameParts)-2] && nsAndName[1] == nameParts[len(nameParts)-1] {
-								resources = append(resources, resourceGVKAndName)
+								appendResource(resourceGVKAndName)
+								matched = true
 							}
 						}
 					}
 				}
+				if !matched {
+					// Preserve unmatched declared resources so they reach the Not found failure row
+					// instead of silently passing with 0 rows.
+					if len(strings.SplitN(r, ",", 4)) == 4 {
+						missingKeys[r] = struct{}{}
+					} else {
+						missingLegacy[r] = struct{}{}
+					}
+					appendResource(r)
+				}
 			}
 			for _, resourceSpec := range test.ResourceSpecs {
+				apiVersion := resourceSpec.Version
+				if resourceSpec.Group != "" {
+					apiVersion = resourceSpec.Group + "/" + resourceSpec.Version
+				}
+				matched := false
 				for _, m := range []map[string][]engineapi.EngineResponse{responses.Target, trigger} {
 					for resourceGVKAndName := range m {
 						nameParts := strings.SplitN(resourceGVKAndName, ",", 4)
 						if len(nameParts) < 4 {
 							continue
 						}
-						if resourceSpec.Group == "" {
-							if resourceSpec.Version != nameParts[0] {
-								continue
-							}
-						} else {
-							if resourceSpec.Group+"/"+resourceSpec.Version != nameParts[0] {
-								continue
-							}
+						if apiVersion != nameParts[0] {
+							continue
+						}
+						if resourceSpec.Kind != "" && resourceSpec.Kind != nameParts[1] {
+							continue
 						}
 						if resourceSpec.Namespace != nameParts[2] {
 							continue
 						}
 						if resourceSpec.Name == nameParts[3] {
-							resources = append(resources, resourceGVKAndName)
+							appendResource(resourceGVKAndName)
+							matched = true
 						}
 					}
+				}
+				if !matched {
+					kind := resourceSpec.Kind
+					if kind == "" {
+						kind = test.Kind
+					}
+					key := strings.Join([]string{apiVersion, kind, resourceSpec.Namespace, resourceSpec.Name}, ",")
+					missingKeys[key] = struct{}{}
+					appendResource(key)
+				}
+			}
+		} else {
+			// The test specifies no resources, check all matching results
+			for r := range responses.Target {
+				if matchesResourceKeyFilters(resourceFilters, r) {
+					appendResource(r)
+				}
+			}
+			for r := range trigger {
+				if matchesResourceKeyFilters(resourceFilters, r) {
+					appendResource(r)
 				}
 			}
 		}
 
-		// The test specifies no resources, check all results
-		if len(resources) == 0 {
-			for r := range responses.Target {
-				resources = append(resources, r)
-			}
-			for r := range trigger {
-				resources = append(resources, r)
-			}
-		}
-
 		for _, resource := range resources {
+			if _, missing := missingLegacy[resource]; missing && hasUniqueMissingResource(resource, test.Kind, missingKeys) {
+				continue
+			}
 			var rows []table.Row
 			var resourceSkipped bool
 			if _, ok := trigger[resource]; ok {
@@ -672,4 +741,22 @@ func escapeXML(s string) string {
 
 func escapeCDATA(s string) string {
 	return strings.ReplaceAll(s, "]]>", "]]]]><![CDATA[>")
+}
+
+// matchesResourceKeyFilters reports whether a serialized resource key
+// (e.g. "apiVersion,kind,namespace,name") matches any pattern in
+// resourceFilters when a test result does not declare explicit resources.
+func matchesResourceKeyFilters(resourceFilters []string, resourceGVKAndName string) bool {
+	if len(resourceFilters) == 0 {
+		return true
+	}
+	nameParts := strings.SplitN(resourceGVKAndName, ",", 4)
+	name := nameParts[len(nameParts)-1]
+	ns := ""
+	if len(nameParts) >= 2 {
+		ns = nameParts[len(nameParts)-2]
+	}
+	return filter.MatchesAnyWildcard(resourceFilters, resourceGVKAndName) ||
+		filter.MatchesAnyWildcard(resourceFilters, name) ||
+		(ns != "" && filter.MatchesAnyWildcard(resourceFilters, ns+"/"+name))
 }
