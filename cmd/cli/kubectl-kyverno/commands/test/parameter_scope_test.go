@@ -785,6 +785,7 @@ metadata:
   namespace: default
   labels:
     purpose: limits
+  annotations:
 data:
   maxReplicas: "5"
 `
@@ -800,6 +801,7 @@ spec:
       name: limits
       labels:
         purpose: limits
+      annotations:
     data:
       maxReplicas: "5"
   - apiVersion: v1
@@ -809,8 +811,14 @@ spec:
       namespace: default
       labels:
         purpose: limits
+      annotations:
     data:
       maxReplicas: "5"
+  - apiVersion: v1
+    kind: Pod
+    metadata:
+      generateName: unrelated-
+      namespace: default
 `
 		const testYAML = `apiVersion: cli.kyverno.io/v1alpha1
 kind: Test

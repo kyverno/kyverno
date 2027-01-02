@@ -190,16 +190,16 @@ func shouldDefaultNamespace(apiVersion, kind string, defaultUnknownNamespace boo
 	return isKnownNamespacedKind(apiVersion, kind)
 }
 
-// DefaultParameterNamespace defaults an omitted metadata.namespace to "default"
-// when the resource kind is known to be namespaced, leaving cluster-scoped and
-// unknown custom resource kinds unnamespaced.
-func DefaultParameterNamespace(res *unstructured.Unstructured) {
-	if res == nil || res.GetNamespace() != "" {
+// NormalizeParameterResource applies the same scope-aware namespace defaulting and
+// nil-map normalization that file-loaded admission policy parameters receive.
+func NormalizeParameterResource(res *unstructured.Unstructured) {
+	if res == nil {
 		return
 	}
-	if isKnownNamespacedKind(res.GetAPIVersion(), res.GetKind()) {
+	if res.GetNamespace() == "" && isKnownNamespacedKind(res.GetAPIVersion(), res.GetKind()) {
 		res.SetNamespace("default")
 	}
+	normalizeNilMaps(res.Object)
 }
 
 // should be able to specify a single resource in a multi yaml file, dont error out when there are multiple resource

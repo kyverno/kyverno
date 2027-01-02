@@ -337,18 +337,34 @@ func runTest(ctx context.Context, out io.Writer, testCase test.TestCase, registr
 	for _, p := range paramResources {
 		paramObjectsArr = append(paramObjectsArr, p)
 	}
+	paramKindGVKs := make(map[schema.GroupVersionKind]struct{})
+	for i := range results.VAPs {
+		if pk := results.VAPs[i].Spec.ParamKind; pk != nil {
+			paramKindGVKs[schema.FromAPIVersionAndKind(pk.APIVersion, pk.Kind)] = struct{}{}
+		}
+	}
+	for i := range results.MAPs {
+		if pk := results.MAPs[i].Spec.ParamKind; pk != nil {
+			paramKindGVKs[schema.FromAPIVersionAndKind(pk.APIVersion, pk.Kind)] = struct{}{}
+		}
+	}
 	admissionParamResources := append([]*unstructured.Unstructured(nil), paramResources...)
 	var otherAdmissionParams []runtime.Object
-	for _, obj := range clusterObjects {
-		if u, ok := obj.(*unstructured.Unstructured); ok {
-			uCopy := u.DeepCopy()
-			resource.DefaultParameterNamespace(uCopy)
-			admissionParamResources = append(admissionParamResources, uCopy)
-			continue
+	if len(paramKindGVKs) > 0 {
+		for _, obj := range clusterObjects {
+			if u, ok := obj.(*unstructured.Unstructured); ok {
+				if _, relevant := paramKindGVKs[u.GroupVersionKind()]; !relevant {
+					continue
+				}
+				uCopy := u.DeepCopy()
+				resource.NormalizeParameterResource(uCopy)
+				admissionParamResources = append(admissionParamResources, uCopy)
+				continue
+			}
+			if _, relevant := paramKindGVKs[obj.GetObjectKind().GroupVersionKind()]; relevant {
+				otherAdmissionParams = append(otherAdmissionParams, obj)
+			}
 		}
-		otherAdmissionParams = append(otherAdmissionParams, obj)
-	}
-	if len(results.VAPs) > 0 || len(results.MAPs) > 0 {
 		admissionParamResources, err = common.DeduplicateParameterResources(admissionParamResources)
 		if err != nil {
 			return nil, fmt.Errorf("error: failed to prepare parameter resources (%s)", err)
