@@ -17,7 +17,31 @@ import (
 	admissionregistrationv1beta1 "k8s.io/api/admissionregistration/v1beta1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 )
+
+var errForeignMAPOwnership = errors.New("resource is not owned by MutatingPolicy")
+
+type mapObject[T any] interface {
+	metav1.Object
+	controllerutils.DeepCopy[T]
+}
+
+type mapResourceClient[T mapObject[T]] struct {
+	resourceKind string
+	listerGet    func(string) (T, error)
+	liveGet      func(context.Context, string, metav1.GetOptions) (T, error)
+	create       func(context.Context, T, metav1.CreateOptions) (T, error)
+	update       func(context.Context, T, metav1.UpdateOptions) (T, error)
+	delete       deleteFunc
+	newEmpty     func(string) T
+	build        func(T)
+}
+
+func (r mapResourceClient[T]) Update(ctx context.Context, obj T, opts metav1.UpdateOptions) (T, error) {
+	return r.update(ctx, obj, opts)
+}
 
 // preferredMAPVersion returns the API version to use based on which listers are initialised.
 // Both the policy and binding listers must be set for a version to be considered available.
@@ -32,6 +56,32 @@ func (c *controller) preferredMAPVersion() (admissionpolicy.MutatingAdmissionPol
 		return admissionpolicy.MutatingAdmissionPolicyVersionV1alpha1, true
 	}
 	return "", false
+}
+
+func (c *controller) hasOwnedGeneratedMAP(mpol *policiesv1beta1.MutatingPolicy) bool {
+	version, ok := c.preferredMAPVersion()
+	if !ok {
+		return false
+	}
+	mapName := "mpol-" + mpol.GetName()
+	bindingName := constructBindingName(mapName)
+	check := func(name string, get func(string) (metav1.Object, error)) bool {
+		obj, err := get(name)
+		return err == nil && isOwnedBy(obj, mpol.GetUID())
+	}
+	switch version {
+	case admissionpolicy.MutatingAdmissionPolicyVersionV1:
+		return check(mapName, func(n string) (metav1.Object, error) { return c.getMutatingAdmissionPolicyV1(n) }) ||
+			check(bindingName, func(n string) (metav1.Object, error) { return c.getMutatingAdmissionPolicyBindingV1(n) })
+	case admissionpolicy.MutatingAdmissionPolicyVersionV1beta1:
+		return check(mapName, func(n string) (metav1.Object, error) { return c.getMutatingAdmissionPolicyBeta(n) }) ||
+			check(bindingName, func(n string) (metav1.Object, error) { return c.getMutatingAdmissionPolicyBindingBeta(n) })
+	case admissionpolicy.MutatingAdmissionPolicyVersionV1alpha1:
+		return check(mapName, func(n string) (metav1.Object, error) { return c.getMutatingAdmissionPolicy(n) }) ||
+			check(bindingName, func(n string) (metav1.Object, error) { return c.getMutatingAdmissionPolicyBinding(n) })
+	default:
+		return false
+	}
 }
 
 func (c *controller) handleMAPGeneration(ctx context.Context, mpol *policiesv1beta1.MutatingPolicy) error {
@@ -88,17 +138,284 @@ func (c *controller) handleMAPGenerationWithVersion(ctx context.Context, mpol *p
 	mapName := "mpol-" + mpol.GetName()
 	mapBindingName := constructBindingName(mapName)
 
-	if shouldDelete {
-		switch version {
-		case admissionpolicy.MutatingAdmissionPolicyVersionV1:
-			return c.handleMAPV1(ctx, buildMPol, mapName, mapBindingName, shouldDelete, reason, genericPolicy, celexceptions)
-		case admissionpolicy.MutatingAdmissionPolicyVersionV1beta1:
-			return c.handleMAPV1Beta1(ctx, buildMPol, mapName, mapBindingName, shouldDelete, reason, genericPolicy, celexceptions)
-		case admissionpolicy.MutatingAdmissionPolicyVersionV1alpha1:
-			return c.handleMAPV1Alpha1(ctx, buildMPol, mapName, mapBindingName, shouldDelete, reason, genericPolicy, celexceptions)
-		default:
-			return fmt.Errorf("unsupported MutatingAdmissionPolicy version: %s", version)
+	switch version {
+	case admissionpolicy.MutatingAdmissionPolicyVersionV1:
+		return reconcileMAPVersion(
+			ctx,
+			c,
+			version,
+			buildMPol,
+			mapName,
+			mapBindingName,
+			shouldDelete,
+			reason,
+			genericPolicy,
+			newMAPV1PolicyClient(c, buildMPol, celexceptions),
+			newMAPV1BindingClient(c, buildMPol),
+		)
+	case admissionpolicy.MutatingAdmissionPolicyVersionV1beta1:
+		return reconcileMAPVersion(
+			ctx,
+			c,
+			version,
+			buildMPol,
+			mapName,
+			mapBindingName,
+			shouldDelete,
+			reason,
+			genericPolicy,
+			newMAPV1Beta1PolicyClient(c, buildMPol, celexceptions),
+			newMAPV1Beta1BindingClient(c, buildMPol),
+		)
+	case admissionpolicy.MutatingAdmissionPolicyVersionV1alpha1:
+		return reconcileMAPVersion(
+			ctx,
+			c,
+			version,
+			buildMPol,
+			mapName,
+			mapBindingName,
+			shouldDelete,
+			reason,
+			genericPolicy,
+			newMAPV1Alpha1PolicyClient(c, buildMPol, celexceptions),
+			newMAPV1Alpha1BindingClient(c, buildMPol),
+		)
+	default:
+		return fmt.Errorf("unsupported MutatingAdmissionPolicy version: %s", version)
+	}
+}
+
+func newMAPV1PolicyClient(c *controller, mpol *policiesv1beta1.MutatingPolicy, celexceptions []policiesv1beta1.PolicyException) mapResourceClient[*admissionregistrationv1.MutatingAdmissionPolicy] {
+	api := c.client.AdmissionregistrationV1().MutatingAdmissionPolicies()
+	return mapResourceClient[*admissionregistrationv1.MutatingAdmissionPolicy]{
+		resourceKind: "mutatingadmissionpolicy",
+		listerGet:    c.getMutatingAdmissionPolicyV1,
+		liveGet:      api.Get,
+		create:       api.Create,
+		update:       api.Update,
+		delete:       api.Delete,
+		newEmpty: func(name string) *admissionregistrationv1.MutatingAdmissionPolicy {
+			return &admissionregistrationv1.MutatingAdmissionPolicy{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		},
+		build: func(observed *admissionregistrationv1.MutatingAdmissionPolicy) {
+			admissionpolicy.BuildMutatingAdmissionPolicyV1(observed, mpol, celexceptions)
+		},
+	}
+}
+
+func newMAPV1BindingClient(c *controller, mpol *policiesv1beta1.MutatingPolicy) mapResourceClient[*admissionregistrationv1.MutatingAdmissionPolicyBinding] {
+	api := c.client.AdmissionregistrationV1().MutatingAdmissionPolicyBindings()
+	return mapResourceClient[*admissionregistrationv1.MutatingAdmissionPolicyBinding]{
+		resourceKind: "mutatingadmissionpolicybinding",
+		listerGet:    c.getMutatingAdmissionPolicyBindingV1,
+		liveGet:      api.Get,
+		create:       api.Create,
+		update:       api.Update,
+		delete:       api.Delete,
+		newEmpty: func(name string) *admissionregistrationv1.MutatingAdmissionPolicyBinding {
+			return &admissionregistrationv1.MutatingAdmissionPolicyBinding{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		},
+		build: func(observed *admissionregistrationv1.MutatingAdmissionPolicyBinding) {
+			admissionpolicy.BuildMutatingAdmissionPolicyBindingV1(observed, mpol)
+		},
+	}
+}
+
+func newMAPV1Beta1PolicyClient(c *controller, mpol *policiesv1beta1.MutatingPolicy, celexceptions []policiesv1beta1.PolicyException) mapResourceClient[*admissionregistrationv1beta1.MutatingAdmissionPolicy] {
+	api := c.client.AdmissionregistrationV1beta1().MutatingAdmissionPolicies()
+	return mapResourceClient[*admissionregistrationv1beta1.MutatingAdmissionPolicy]{
+		resourceKind: "mutatingadmissionpolicy",
+		listerGet:    c.getMutatingAdmissionPolicyBeta,
+		liveGet:      api.Get,
+		create:       api.Create,
+		update:       api.Update,
+		delete:       api.Delete,
+		newEmpty: func(name string) *admissionregistrationv1beta1.MutatingAdmissionPolicy {
+			return &admissionregistrationv1beta1.MutatingAdmissionPolicy{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		},
+		build: func(observed *admissionregistrationv1beta1.MutatingAdmissionPolicy) {
+			admissionpolicy.BuildMutatingAdmissionPolicyBeta(observed, mpol, celexceptions)
+		},
+	}
+}
+
+func newMAPV1Beta1BindingClient(c *controller, mpol *policiesv1beta1.MutatingPolicy) mapResourceClient[*admissionregistrationv1beta1.MutatingAdmissionPolicyBinding] {
+	api := c.client.AdmissionregistrationV1beta1().MutatingAdmissionPolicyBindings()
+	return mapResourceClient[*admissionregistrationv1beta1.MutatingAdmissionPolicyBinding]{
+		resourceKind: "mutatingadmissionpolicybinding",
+		listerGet:    c.getMutatingAdmissionPolicyBindingBeta,
+		liveGet:      api.Get,
+		create:       api.Create,
+		update:       api.Update,
+		delete:       api.Delete,
+		newEmpty: func(name string) *admissionregistrationv1beta1.MutatingAdmissionPolicyBinding {
+			return &admissionregistrationv1beta1.MutatingAdmissionPolicyBinding{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		},
+		build: func(observed *admissionregistrationv1beta1.MutatingAdmissionPolicyBinding) {
+			admissionpolicy.BuildMutatingAdmissionPolicyBindingBeta(observed, mpol)
+		},
+	}
+}
+
+func newMAPV1Alpha1PolicyClient(c *controller, mpol *policiesv1beta1.MutatingPolicy, celexceptions []policiesv1beta1.PolicyException) mapResourceClient[*admissionregistrationv1alpha1.MutatingAdmissionPolicy] {
+	api := c.client.AdmissionregistrationV1alpha1().MutatingAdmissionPolicies()
+	return mapResourceClient[*admissionregistrationv1alpha1.MutatingAdmissionPolicy]{
+		resourceKind: "mutatingadmissionpolicy",
+		listerGet:    c.getMutatingAdmissionPolicy,
+		liveGet:      api.Get,
+		create:       api.Create,
+		update:       api.Update,
+		delete:       api.Delete,
+		newEmpty: func(name string) *admissionregistrationv1alpha1.MutatingAdmissionPolicy {
+			return &admissionregistrationv1alpha1.MutatingAdmissionPolicy{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		},
+		build: func(observed *admissionregistrationv1alpha1.MutatingAdmissionPolicy) {
+			admissionpolicy.BuildMutatingAdmissionPolicy(observed, mpol, celexceptions)
+		},
+	}
+}
+
+func newMAPV1Alpha1BindingClient(c *controller, mpol *policiesv1beta1.MutatingPolicy) mapResourceClient[*admissionregistrationv1alpha1.MutatingAdmissionPolicyBinding] {
+	api := c.client.AdmissionregistrationV1alpha1().MutatingAdmissionPolicyBindings()
+	return mapResourceClient[*admissionregistrationv1alpha1.MutatingAdmissionPolicyBinding]{
+		resourceKind: "mutatingadmissionpolicybinding",
+		listerGet:    c.getMutatingAdmissionPolicyBinding,
+		liveGet:      api.Get,
+		create:       api.Create,
+		update:       api.Update,
+		delete:       api.Delete,
+		newEmpty: func(name string) *admissionregistrationv1alpha1.MutatingAdmissionPolicyBinding {
+			return &admissionregistrationv1alpha1.MutatingAdmissionPolicyBinding{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		},
+		build: func(observed *admissionregistrationv1alpha1.MutatingAdmissionPolicyBinding) {
+			admissionpolicy.BuildMutatingAdmissionPolicyBinding(observed, mpol)
+		},
+	}
+}
+
+func foreignOwnershipError(resourceKind, resourceName string, mpol *policiesv1beta1.MutatingPolicy) error {
+	return fmt.Errorf("refusing to update %s %s: %w %s (UID %s)", resourceKind, resourceName, errForeignMAPOwnership, mpol.GetName(), mpol.GetUID())
+}
+
+func deleteLiveIfOwned[T mapObject[T]](ctx context.Context, name string, owner types.UID, res mapResourceClient[T]) error {
+	obj, err := res.liveGet(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
 		}
+		return err
+	}
+	if !isOwnedBy(obj, owner) {
+		return nil
+	}
+	uid := obj.GetUID()
+	rv := obj.GetResourceVersion()
+	preconditions := &metav1.Preconditions{UID: &uid}
+	if rv != "" {
+		preconditions.ResourceVersion = &rv
+	}
+	opts := metav1.DeleteOptions{Preconditions: preconditions}
+	if err := res.delete(ctx, name, opts); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+func ensureOwnedMAPResource[T mapObject[T]](
+	ctx context.Context,
+	name string,
+	cachedErr error,
+	mpol *policiesv1beta1.MutatingPolicy,
+	res mapResourceClient[T],
+) error {
+	var observed T
+	var exists bool
+
+	if cachedErr == nil {
+		live, err := res.liveGet(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			if !apierrors.IsNotFound(err) {
+				return fmt.Errorf("failed to get %s %s: %w", res.resourceKind, name, err)
+			}
+		} else {
+			if !isOwnedBy(live, mpol.GetUID()) {
+				return foreignOwnershipError(res.resourceKind, name, mpol)
+			}
+			observed = live
+			exists = true
+		}
+	}
+
+	updateOwned := func(existing T) error {
+		if !isOwnedBy(existing, mpol.GetUID()) {
+			return foreignOwnershipError(res.resourceKind, name, mpol)
+		}
+		if _, err := controllerutils.Update(ctx, existing, res, func(obj T) error {
+			if !isOwnedBy(obj, mpol.GetUID()) {
+				return foreignOwnershipError(res.resourceKind, name, mpol)
+			}
+			res.build(obj)
+			return nil
+		}); err != nil {
+			return fmt.Errorf("failed to update %s %s: %w", res.resourceKind, name, err)
+		}
+		return nil
+	}
+
+	if !exists {
+		toCreate := res.newEmpty(name)
+		res.build(toCreate)
+		if _, err := res.create(ctx, toCreate, metav1.CreateOptions{}); err != nil {
+			if !apierrors.IsAlreadyExists(err) {
+				return fmt.Errorf("failed to create %s %s: %w", res.resourceKind, name, err)
+			}
+			existing, getErr := res.liveGet(ctx, name, metav1.GetOptions{})
+			if getErr != nil {
+				return fmt.Errorf("failed to get existing %s %s: %w", res.resourceKind, name, getErr)
+			}
+			return updateOwned(existing)
+		}
+		return nil
+	}
+
+	return updateOwned(observed)
+}
+
+func reconcileMAPVersion[P mapObject[P], B mapObject[B]](
+	ctx context.Context,
+	c *controller,
+	version admissionpolicy.MutatingAdmissionPolicyVersion,
+	mpol *policiesv1beta1.MutatingPolicy,
+	mapName, mapBindingName string,
+	shouldDelete bool,
+	reason string,
+	genericPolicy engineapi.GenericPolicy,
+	policyClient mapResourceClient[P],
+	bindingClient mapResourceClient[B],
+) error {
+	cleanupGenerated := func(statusReason string, observedMAPErr, observedBindingErr error) error {
+		// Mark status.generated=false first so webhook coverage is restored before any owned resource is deleted.
+		if err := c.updatePolicyStatus(ctx, genericPolicy, false, statusReason); err != nil {
+			return err
+		}
+		var errs []error
+		if observedMAPErr == nil {
+			errs = append(errs, deleteLiveIfOwned(ctx, mapName, mpol.GetUID(), policyClient))
+		}
+		if observedBindingErr == nil {
+			errs = append(errs, deleteLiveIfOwned(ctx, mapBindingName, mpol.GetUID(), bindingClient))
+		}
+		return errors.Join(errs...)
+	}
+
+	if shouldDelete {
+		_, mapErr := policyClient.listerGet(mapName)
+		_, mapBindingErr := bindingClient.listerGet(mapBindingName)
+		return cleanupGenerated(reason, mapErr, mapBindingErr)
 	}
 
 	// Expiry is armed before these permission checks, which return an error so the workqueue retains a retry.
@@ -119,79 +436,94 @@ func (c *controller) handleMAPGenerationWithVersion(ctx context.Context, mpol *p
 		return errors.New("insufficient permissions to generate MutatingAdmissionPolicyBindings")
 	}
 
-	switch version {
-	case admissionpolicy.MutatingAdmissionPolicyVersionV1:
-		return c.handleMAPV1(ctx, buildMPol, mapName, mapBindingName, shouldDelete, reason, genericPolicy, celexceptions)
-	case admissionpolicy.MutatingAdmissionPolicyVersionV1beta1:
-		return c.handleMAPV1Beta1(ctx, buildMPol, mapName, mapBindingName, shouldDelete, reason, genericPolicy, celexceptions)
-	case admissionpolicy.MutatingAdmissionPolicyVersionV1alpha1:
-		return c.handleMAPV1Alpha1(ctx, buildMPol, mapName, mapBindingName, shouldDelete, reason, genericPolicy, celexceptions)
-	default:
-		return fmt.Errorf("unsupported MutatingAdmissionPolicy version: %s", version)
+	observedMAP, mapErr := policyClient.listerGet(mapName)
+	if mapErr != nil && !apierrors.IsNotFound(mapErr) {
+		return fmt.Errorf("failed to get mutatingadmissionpolicy %s: %w", mapName, mapErr)
 	}
-}
+	observedBinding, mapBindingErr := bindingClient.listerGet(mapBindingName)
+	if mapBindingErr != nil && !apierrors.IsNotFound(mapBindingErr) {
+		return fmt.Errorf("failed to get mutatingadmissionpolicybinding %s: %w", mapBindingName, mapBindingErr)
+	}
 
-func (c *controller) handleMAPV1(ctx context.Context, mpol *policiesv1beta1.MutatingPolicy, mapName, mapBindingName string, shouldDelete bool, reason string, genericPolicy engineapi.GenericPolicy, celexceptions []policiesv1beta1.PolicyException) error {
-	observedMAP, mapErr := c.getMutatingAdmissionPolicyV1(mapName)
-	observedMAPbinding, mapBindingErr := c.getMutatingAdmissionPolicyBindingV1(mapBindingName)
-
-	if shouldDelete {
-		if mapErr == nil {
-			if err := c.client.AdmissionregistrationV1().MutatingAdmissionPolicies().Delete(ctx, mapName, metav1.DeleteOptions{}); err != nil {
-				return err
+	// Verify live ownership when the informer cache holds a foreign object so deleted collisions recover
+	// immediately and any owned sibling teardown uses live OwnerReferences + ResourceVersion preconditions.
+	verifyLiveOwnership := func(name string, cachedErr error, cachedObj metav1.Object, resKind string, liveGet func(context.Context, string, metav1.GetOptions) (metav1.Object, error)) (bool, error) {
+		if cachedErr != nil || isOwnedBy(cachedObj, mpol.GetUID()) {
+			return false, nil
+		}
+		live, getErr := liveGet(ctx, name, metav1.GetOptions{})
+		if getErr != nil {
+			if apierrors.IsNotFound(getErr) {
+				return true, nil
 			}
+			return false, fmt.Errorf("failed to get %s %s: %w", resKind, name, getErr)
 		}
-		if mapBindingErr == nil {
-			if err := c.client.AdmissionregistrationV1().MutatingAdmissionPolicyBindings().Delete(ctx, mapBindingName, metav1.DeleteOptions{}); err != nil {
-				return err
+		if !isOwnedBy(live, mpol.GetUID()) {
+			skipReason := fmt.Sprintf("skip generating MutatingAdmissionPolicy: %s %s is not owned by this policy.", resKind, name)
+			if err := c.updatePolicyStatus(ctx, genericPolicy, false, skipReason); err != nil {
+				return false, err
 			}
+			if cleanupErr := errors.Join(
+				deleteLiveIfOwned(ctx, mapName, mpol.GetUID(), policyClient),
+				deleteLiveIfOwned(ctx, mapBindingName, mpol.GetUID(), bindingClient),
+			); cleanupErr != nil {
+				return false, cleanupErr
+			}
+			if c.queue != nil {
+				c.queue.AddAfter("MutatingPolicy/"+mpol.GetName(), 10*time.Second)
+			}
+			return false, errForeignMAPOwnership
 		}
-		return c.updatePolicyStatus(ctx, genericPolicy, false, reason)
+		return false, nil
 	}
 
-	if mapErr != nil {
-		if !apierrors.IsNotFound(mapErr) {
-			return fmt.Errorf("failed to get mutatingadmissionpolicy %s: %v", mapName, mapErr)
-		}
-		observedMAP = &admissionregistrationv1.MutatingAdmissionPolicy{
-			ObjectMeta: metav1.ObjectMeta{Name: mapName},
-		}
-	}
-	if mapBindingErr != nil {
-		if !apierrors.IsNotFound(mapBindingErr) {
-			return fmt.Errorf("failed to get mutatingadmissionpolicybinding %s: %v", mapBindingName, mapBindingErr)
-		}
-		observedMAPbinding = &admissionregistrationv1.MutatingAdmissionPolicyBinding{
-			ObjectMeta: metav1.ObjectMeta{Name: mapBindingName},
-		}
-	}
-
-	if observedMAP.ResourceVersion == "" {
-		admissionpolicy.BuildMutatingAdmissionPolicyV1(observedMAP, mpol, celexceptions)
-		if _, err := c.client.AdmissionregistrationV1().MutatingAdmissionPolicies().Create(ctx, observedMAP, metav1.CreateOptions{}); err != nil {
-			return fmt.Errorf("failed to create mutatingadmissionpolicy %s: %v", observedMAP.GetName(), err)
-		}
-	} else {
-		if _, err := controllerutils.Update(ctx, observedMAP, c.client.AdmissionregistrationV1().MutatingAdmissionPolicies(), func(observed *admissionregistrationv1.MutatingAdmissionPolicy) error {
-			admissionpolicy.BuildMutatingAdmissionPolicyV1(observed, mpol, celexceptions)
+	if gone, err := verifyLiveOwnership(mapName, mapErr, observedMAP, policyClient.resourceKind, func(ctx context.Context, name string, opts metav1.GetOptions) (metav1.Object, error) {
+		return policyClient.liveGet(ctx, name, opts)
+	}); err != nil {
+		if errors.Is(err, errForeignMAPOwnership) {
 			return nil
-		}); err != nil {
-			return fmt.Errorf("failed to update mutatingadmissionpolicy %s: %v", observedMAP.GetName(), err)
 		}
+		return err
+	} else if gone {
+		mapErr = apierrors.NewNotFound(schema.GroupResource{Group: "admissionregistration.k8s.io", Resource: "mutatingadmissionpolicies"}, mapName)
 	}
 
-	if observedMAPbinding.ResourceVersion == "" {
-		admissionpolicy.BuildMutatingAdmissionPolicyBindingV1(observedMAPbinding, mpol)
-		if _, err := c.client.AdmissionregistrationV1().MutatingAdmissionPolicyBindings().Create(ctx, observedMAPbinding, metav1.CreateOptions{}); err != nil {
-			return fmt.Errorf("failed to create mutatingadmissionpolicybinding %s: %v", observedMAPbinding.GetName(), err)
-		}
-	} else {
-		if _, err := controllerutils.Update(ctx, observedMAPbinding, c.client.AdmissionregistrationV1().MutatingAdmissionPolicyBindings(), func(observed *admissionregistrationv1.MutatingAdmissionPolicyBinding) error {
-			admissionpolicy.BuildMutatingAdmissionPolicyBindingV1(observed, mpol)
+	if gone, err := verifyLiveOwnership(mapBindingName, mapBindingErr, observedBinding, bindingClient.resourceKind, func(ctx context.Context, name string, opts metav1.GetOptions) (metav1.Object, error) {
+		return bindingClient.liveGet(ctx, name, opts)
+	}); err != nil {
+		if errors.Is(err, errForeignMAPOwnership) {
 			return nil
-		}); err != nil {
-			return fmt.Errorf("failed to update mutatingadmissionpolicybinding %s: %v", observedMAPbinding.GetName(), err)
 		}
+		return err
+	} else if gone {
+		mapBindingErr = apierrors.NewNotFound(schema.GroupResource{Group: "admissionregistration.k8s.io", Resource: "mutatingadmissionpolicybindings"}, mapBindingName)
+	}
+
+	teardownForeign := func(cause error) error {
+		if updateErr := c.updatePolicyStatus(ctx, genericPolicy, false, cause.Error()); updateErr != nil {
+			return fmt.Errorf("failed to handle MAP ownership: %w, failed to update policy status: %w", cause, updateErr)
+		}
+		if cleanupErr := errors.Join(
+			deleteLiveIfOwned(ctx, mapName, mpol.GetUID(), policyClient),
+			deleteLiveIfOwned(ctx, mapBindingName, mpol.GetUID(), bindingClient),
+		); cleanupErr != nil {
+			return fmt.Errorf("failed to handle MAP ownership: %w, failed to clean up generated MAP resources: %w", cause, cleanupErr)
+		}
+		return cause
+	}
+
+	if err := ensureOwnedMAPResource(ctx, mapName, mapErr, mpol, policyClient); err != nil {
+		if errors.Is(err, errForeignMAPOwnership) {
+			return teardownForeign(err)
+		}
+		return err
+	}
+
+	if err := ensureOwnedMAPResource(ctx, mapBindingName, mapBindingErr, mpol, bindingClient); err != nil {
+		if errors.Is(err, errForeignMAPOwnership) {
+			return teardownForeign(err)
+		}
+		return err
 	}
 
 	return c.updatePolicyStatus(ctx, genericPolicy, true, "")
@@ -219,140 +551,4 @@ func mapGenerationSkipReason(mpol *policiesv1beta1.MutatingPolicy) (string, erro
 		return "skip generating MutatingAdmissionPolicy: pod controllers autogen is enabled.", nil
 	}
 	return "", nil
-}
-
-func (c *controller) handleMAPV1Alpha1(ctx context.Context, mpol *policiesv1beta1.MutatingPolicy, mapName, mapBindingName string, shouldDelete bool, reason string, genericPolicy engineapi.GenericPolicy, celexceptions []policiesv1beta1.PolicyException) error {
-	observedMAP, mapErr := c.getMutatingAdmissionPolicy(mapName)
-	observedMAPbinding, mapBindingErr := c.getMutatingAdmissionPolicyBinding(mapBindingName)
-
-	if shouldDelete {
-		if mapErr == nil {
-			if err := c.client.AdmissionregistrationV1alpha1().MutatingAdmissionPolicies().Delete(ctx, mapName, metav1.DeleteOptions{}); err != nil {
-				return err
-			}
-		}
-		if mapBindingErr == nil {
-			if err := c.client.AdmissionregistrationV1alpha1().MutatingAdmissionPolicyBindings().Delete(ctx, mapBindingName, metav1.DeleteOptions{}); err != nil {
-				return err
-			}
-		}
-		return c.updatePolicyStatus(ctx, genericPolicy, false, reason)
-	}
-
-	if mapErr != nil {
-		if !apierrors.IsNotFound(mapErr) {
-			return fmt.Errorf("failed to get mutatingadmissionpolicy %s: %v", mapName, mapErr)
-		}
-		observedMAP = &admissionregistrationv1alpha1.MutatingAdmissionPolicy{
-			ObjectMeta: metav1.ObjectMeta{Name: mapName},
-		}
-	}
-	if mapBindingErr != nil {
-		if !apierrors.IsNotFound(mapBindingErr) {
-			return fmt.Errorf("failed to get mutatingadmissionpolicybinding %s: %v", mapBindingName, mapBindingErr)
-		}
-		observedMAPbinding = &admissionregistrationv1alpha1.MutatingAdmissionPolicyBinding{
-			ObjectMeta: metav1.ObjectMeta{Name: mapBindingName},
-		}
-	}
-
-	if observedMAP.ResourceVersion == "" {
-		admissionpolicy.BuildMutatingAdmissionPolicy(observedMAP, mpol, celexceptions)
-		if _, err := c.client.AdmissionregistrationV1alpha1().MutatingAdmissionPolicies().Create(ctx, observedMAP, metav1.CreateOptions{}); err != nil {
-			return fmt.Errorf("failed to create mutatingadmissionpolicy %s: %v", observedMAP.GetName(), err)
-		}
-	} else {
-		if _, err := controllerutils.Update(ctx, observedMAP, c.client.AdmissionregistrationV1alpha1().MutatingAdmissionPolicies(),
-			func(observed *admissionregistrationv1alpha1.MutatingAdmissionPolicy) error {
-				admissionpolicy.BuildMutatingAdmissionPolicy(observed, mpol, celexceptions)
-				return nil
-			}); err != nil {
-			return fmt.Errorf("failed to update mutatingadmissionpolicy %s: %v", observedMAP.GetName(), err)
-		}
-	}
-
-	if observedMAPbinding.ResourceVersion == "" {
-		admissionpolicy.BuildMutatingAdmissionPolicyBinding(observedMAPbinding, mpol)
-		if _, err := c.client.AdmissionregistrationV1alpha1().MutatingAdmissionPolicyBindings().Create(ctx, observedMAPbinding, metav1.CreateOptions{}); err != nil {
-			return fmt.Errorf("failed to create mutatingadmissionpolicybinding %s: %v", observedMAPbinding.GetName(), err)
-		}
-	} else {
-		if _, err := controllerutils.Update(ctx, observedMAPbinding, c.client.AdmissionregistrationV1alpha1().MutatingAdmissionPolicyBindings(),
-			func(observed *admissionregistrationv1alpha1.MutatingAdmissionPolicyBinding) error {
-				admissionpolicy.BuildMutatingAdmissionPolicyBinding(observed, mpol)
-				return nil
-			}); err != nil {
-			return fmt.Errorf("failed to update mutatingadmissionpolicybinding %s: %v", observedMAPbinding.GetName(), err)
-		}
-	}
-
-	return c.updatePolicyStatus(ctx, genericPolicy, true, "")
-}
-
-func (c *controller) handleMAPV1Beta1(ctx context.Context, mpol *policiesv1beta1.MutatingPolicy, mapName, mapBindingName string, shouldDelete bool, reason string, genericPolicy engineapi.GenericPolicy, celexceptions []policiesv1beta1.PolicyException) error {
-	observedMAP, mapErr := c.getMutatingAdmissionPolicyBeta(mapName)
-	observedMAPbinding, mapBindingErr := c.getMutatingAdmissionPolicyBindingBeta(mapBindingName)
-
-	if shouldDelete {
-		if mapErr == nil {
-			if err := c.client.AdmissionregistrationV1beta1().MutatingAdmissionPolicies().Delete(ctx, mapName, metav1.DeleteOptions{}); err != nil {
-				return err
-			}
-		}
-		if mapBindingErr == nil {
-			if err := c.client.AdmissionregistrationV1beta1().MutatingAdmissionPolicyBindings().Delete(ctx, mapBindingName, metav1.DeleteOptions{}); err != nil {
-				return err
-			}
-		}
-		return c.updatePolicyStatus(ctx, genericPolicy, false, reason)
-	}
-
-	if mapErr != nil {
-		if !apierrors.IsNotFound(mapErr) {
-			return fmt.Errorf("failed to get mutatingadmissionpolicy %s: %v", mapName, mapErr)
-		}
-		observedMAP = &admissionregistrationv1beta1.MutatingAdmissionPolicy{
-			ObjectMeta: metav1.ObjectMeta{Name: mapName},
-		}
-	}
-	if mapBindingErr != nil {
-		if !apierrors.IsNotFound(mapBindingErr) {
-			return fmt.Errorf("failed to get mutatingadmissionpolicybinding %s: %v", mapBindingName, mapBindingErr)
-		}
-		observedMAPbinding = &admissionregistrationv1beta1.MutatingAdmissionPolicyBinding{
-			ObjectMeta: metav1.ObjectMeta{Name: mapBindingName},
-		}
-	}
-
-	if observedMAP.ResourceVersion == "" {
-		admissionpolicy.BuildMutatingAdmissionPolicyBeta(observedMAP, mpol, celexceptions)
-		if _, err := c.client.AdmissionregistrationV1beta1().MutatingAdmissionPolicies().Create(ctx, observedMAP, metav1.CreateOptions{}); err != nil {
-			return fmt.Errorf("failed to create mutatingadmissionpolicy %s: %v", observedMAP.GetName(), err)
-		}
-	} else {
-		if _, err := controllerutils.Update(ctx, observedMAP, c.client.AdmissionregistrationV1beta1().MutatingAdmissionPolicies(),
-			func(observed *admissionregistrationv1beta1.MutatingAdmissionPolicy) error {
-				admissionpolicy.BuildMutatingAdmissionPolicyBeta(observed, mpol, celexceptions)
-				return nil
-			}); err != nil {
-			return fmt.Errorf("failed to update mutatingadmissionpolicy %s: %v", observedMAP.GetName(), err)
-		}
-	}
-
-	if observedMAPbinding.ResourceVersion == "" {
-		admissionpolicy.BuildMutatingAdmissionPolicyBindingBeta(observedMAPbinding, mpol)
-		if _, err := c.client.AdmissionregistrationV1beta1().MutatingAdmissionPolicyBindings().Create(ctx, observedMAPbinding, metav1.CreateOptions{}); err != nil {
-			return fmt.Errorf("failed to create mutatingadmissionpolicybinding %s: %v", observedMAPbinding.GetName(), err)
-		}
-	} else {
-		if _, err := controllerutils.Update(ctx, observedMAPbinding, c.client.AdmissionregistrationV1beta1().MutatingAdmissionPolicyBindings(),
-			func(observed *admissionregistrationv1beta1.MutatingAdmissionPolicyBinding) error {
-				admissionpolicy.BuildMutatingAdmissionPolicyBindingBeta(observed, mpol)
-				return nil
-			}); err != nil {
-			return fmt.Errorf("failed to update mutatingadmissionpolicybinding %s: %v", observedMAPbinding.GetName(), err)
-		}
-	}
-
-	return c.updatePolicyStatus(ctx, genericPolicy, true, "")
 }

@@ -244,6 +244,7 @@ func TestHandleMAPGeneration_ExistingMAPFailurePolicy(t *testing.T) {
 				ctx = withForceFailurePolicyIgnore(ctx)
 			}
 			mpol := testMutatingPolicy()
+			mpol.UID = types.UID("mpol-uid")
 			mpol.Spec.FailurePolicy = tt.sourceFailurePolicy
 			sourceSnapshot := mpol.DeepCopy()
 
@@ -251,6 +252,7 @@ func TestHandleMAPGeneration_ExistingMAPFailurePolicy(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{
 					Name:            "mpol-test-mutate-pods",
 					ResourceVersion: "1",
+					OwnerReferences: []metav1.OwnerReference{{Name: mpol.Name, UID: mpol.UID}},
 				},
 				Spec: admissionregistrationv1beta1.MutatingAdmissionPolicySpec{
 					FailurePolicy: ptr.To(admissionregistrationv1beta1.FailurePolicyType(tt.existingFailurePolicy)),
@@ -260,6 +262,7 @@ func TestHandleMAPGeneration_ExistingMAPFailurePolicy(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{
 					Name:            "mpol-test-mutate-pods-binding",
 					ResourceVersion: "1",
+					OwnerReferences: []metav1.OwnerReference{{Name: mpol.Name, UID: mpol.UID}},
 				},
 			}
 			c, kubeClient, _ := newMAPTestController(t, mpol, existingMAP, existingBinding)
