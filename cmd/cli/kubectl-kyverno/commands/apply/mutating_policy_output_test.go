@@ -998,4 +998,177 @@ spec:
 		require.EqualError(t, cmd2.Execute(), "exit as there are policy violations")
 		assert.Contains(t, out2.String(), "pass: 0, fail: 1, warn: 0, error: 0, skip: 0")
 	})
+
+	t.Run("overlapping directory and file parameter paths do not panic", func(t *testing.T) {
+		const cmVAP = `
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: check-cm-limit
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [apps]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [deployments]
+  validations:
+  - expression: "object.spec.replicas <= int(params.data.maxReplicas)"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: check-cm-limit
+spec:
+  policyName: check-cm-limit
+  validationActions: [Deny]
+  paramRef:
+    name: limits
+    namespace: prod
+    parameterNotFoundAction: Deny
+`
+		const cmParam = `
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: limits
+  namespace: prod
+data:
+  maxReplicas: "5"
+`
+		dir := t.TempDir()
+		paramsDir := filepath.Join(dir, "params")
+		require.NoError(t, os.MkdirAll(paramsDir, 0o750))
+		resourcePath := filepath.Join(dir, "deployment.yaml")
+		vapPath := filepath.Join(dir, "vap.yaml")
+		limitsPath := filepath.Join(paramsDir, "limits.yaml")
+		require.NoError(t, os.WriteFile(resourcePath, []byte(prodDeployment), 0o600))
+		require.NoError(t, os.WriteFile(vapPath, []byte(cmVAP), 0o600))
+		require.NoError(t, os.WriteFile(limitsPath, []byte(cmParam), 0o600))
+
+		cmd := Command()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs([]string{
+			vapPath,
+			"--resource", resourcePath,
+			"--parameter-resource", paramsDir,
+			"--parameter-resource", limitsPath,
+			"--remove-color",
+		})
+		require.EqualError(t, cmd.Execute(), "exit as there are policy violations")
+		assert.Contains(t, out.String(), "pass: 0, fail: 1, warn: 0, error: 0, skip: 0")
+	})
+
+	t.Run("conflicting duplicate parameter resources return actionable error without panicking", func(t *testing.T) {
+		const cmVAP = `
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: check-cm-limit
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [apps]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [deployments]
+  validations:
+  - expression: "object.spec.replicas <= int(params.data.maxReplicas)"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: check-cm-limit
+spec:
+  policyName: check-cm-limit
+  validationActions: [Deny]
+  paramRef:
+    name: limits
+    namespace: prod
+    parameterNotFoundAction: Deny
+`
+		dir := t.TempDir()
+		resourcePath := filepath.Join(dir, "deployment.yaml")
+		vapPath := filepath.Join(dir, "vap.yaml")
+		paramA := filepath.Join(dir, "limits-a.yaml")
+		paramB := filepath.Join(dir, "limits-b.yaml")
+		require.NoError(t, os.WriteFile(resourcePath, []byte(prodDeployment), 0o600))
+		require.NoError(t, os.WriteFile(vapPath, []byte(cmVAP), 0o600))
+		require.NoError(t, os.WriteFile(paramA, []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: limits\n  namespace: prod\ndata:\n  maxReplicas: \"5\"\n"), 0o600))
+		require.NoError(t, os.WriteFile(paramB, []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: limits\n  namespace: prod\ndata:\n  maxReplicas: \"20\"\n"), 0o600))
+
+		cfg := ApplyCommandConfig{
+			PolicyPaths:    []string{vapPath},
+			ResourcePaths:  []string{resourcePath},
+			ParamResources: []string{paramA, paramB},
+		}
+		_, _, _, _, err := cfg.applyCommandHelper(context.TODO(), io.Discard)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "conflicting duplicate parameter resource")
+	})
+
+	t.Run("namespace resource in apply preserves annotations for VAP evaluation", func(t *testing.T) {
+		const nsVAP = `
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: require-prod-annotation
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [apps]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [deployments]
+  validations:
+  - expression: "namespaceObject.metadata.annotations['environment'] == 'prod'"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: require-prod-annotation
+spec:
+  policyName: require-prod-annotation
+  validationActions: [Deny]
+`
+		const prodNS = `
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: prod
+  annotations:
+    environment: prod
+`
+		dir := t.TempDir()
+		nsPath := filepath.Join(dir, "ns.yaml")
+		deployPath := filepath.Join(dir, "deployment.yaml")
+		vapPath := filepath.Join(dir, "vap.yaml")
+		require.NoError(t, os.WriteFile(nsPath, []byte(prodNS), 0o600))
+		require.NoError(t, os.WriteFile(deployPath, []byte(prodDeployment), 0o600))
+		require.NoError(t, os.WriteFile(vapPath, []byte(nsVAP), 0o600))
+
+		cmd := Command()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs([]string{
+			vapPath,
+			"--resource", nsPath,
+			"--resource", deployPath,
+			"--remove-color",
+		})
+		require.NoError(t, cmd.Execute())
+		assert.Contains(t, out.String(), "pass: 1, fail: 0, warn: 0, error: 0, skip: 0")
+	})
 }

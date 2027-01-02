@@ -2,6 +2,7 @@ package admissionpolicy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -67,7 +68,11 @@ func Mutate(
 	}
 
 	if namespaceName != "" {
-		namespace = buildSyntheticNamespace(namespaceName, namespaceSelectorMap)
+		if isFake || len(bindings) == 0 {
+			namespace = resolveOfflineNamespace(namespaceName, namespaceSelectorMap, client)
+		} else {
+			namespace = buildSyntheticNamespace(namespaceName, namespaceSelectorMap)
+		}
 	}
 	user := ResolveUser(userInfo)
 	a := admission.NewAttributesRecord(resource.DeepCopyObject(), nil, gvk, resource.GetNamespace(), resource.GetName(), gvr, "", admission.Create, nil, false, user)
@@ -111,7 +116,8 @@ func processMAPWithClient(policy *admissionregistrationv1beta1.MutatingAdmission
 	nsLister := NewCustomNamespaceLister(client)
 	matcher := generic.NewPolicyMatcher(matching.NewMatcher(nsLister, client.GetKubeClient()))
 	o := admission.NewObjectInterfacesFromScheme(runtime.NewScheme())
-	er := engineapi.NewEngineResponse(resource, engineapi.NewMutatingAdmissionPolicy(policy), nil)
+	initialResponse := engineapi.NewEngineResponse(resource, engineapi.NewMutatingAdmissionPolicy(policy), nil)
+	er := initialResponse
 
 	// the two nil checks and the addition of an empty selector are needed for policies that specify no namespaceSelector or objectSelector.
 	// during parsing those selectors in the DefinitionMatches function, if they are nil, they skip all resources
@@ -128,19 +134,22 @@ func processMAPWithClient(policy *admissionregistrationv1beta1.MutatingAdmission
 	isMatch, _, _, err := matcher.DefinitionMatches(a, o, mutating.NewMutatingAdmissionPolicyAccessor(ConvertMutatingAdmissionPolicy(policy)))
 	if err != nil {
 		mapLogger.Error(err, "failed to match policy definition for mutatingadmissionpolicy", "policy", policy.GetName(), "resource", resPath)
-		return er, err
+		return initialResponse, err
 	}
 	if !isMatch {
-		return er, nil
+		return initialResponse, nil
 	}
 
 	if namespaceName != "" {
 		namespace, err = client.GetKubeClient().CoreV1().Namespaces().Get(context.TODO(), namespaceName, metav1.GetOptions{})
 		if err != nil {
 			mapLogger.Error(err, "failed to get namespace for mutatingadmissionpolicy", "policy", policy.GetName(), "namespace", namespaceName, "resource", resPath)
-			return er, err
+			return initialResponse, err
 		}
 	}
+
+	var errorResp engineapi.PolicyResponse
+	currentAttr := a
 
 	for i, binding := range bindings {
 		if binding.Spec.MatchResources != nil {
@@ -161,13 +170,23 @@ func processMAPWithClient(policy *admissionregistrationv1beta1.MutatingAdmission
 			continue
 		}
 
-		if binding.Spec.ParamRef != nil {
+		if binding.Spec.ParamRef != nil && policy.Spec.ParamKind != nil {
 			params, err := CollectParams(context.TODO(), adapters.Client(client), convertParamKind(policy.Spec.ParamKind), convertParamRef(binding.Spec.ParamRef), namespaceName)
 			if err != nil {
-				mapLogger.Error(err, "failed to collect params for mutatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
-				return er, err
+				if errors.Is(err, errNoParamsFound) {
+					params = nil
+				} else {
+					mapLogger.Error(err, "failed to collect params for mutatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
+					return initialResponse, err
+				}
 			}
 			if len(params) == 0 {
+				ruleResp := parameterNotFoundResponse(policy.Name, engineapi.Mutation, (*admissionregistrationv1.ParameterNotFoundActionType)(binding.Spec.ParamRef.ParameterNotFoundAction), (*admissionregistrationv1.FailurePolicyType)(policy.Spec.FailurePolicy)).
+					WithMAPBinding(&bindings[i])
+				er.PolicyResponse.Add(engineapi.ExecutionStats{}, *ruleResp)
+				if ruleResp.Status() == engineapi.RuleStatusError {
+					errorResp.Add(engineapi.ExecutionStats{}, *ruleResp)
+				}
 				continue
 			}
 			// a selector being present in the binding is the only case in which params will contain more than 1 entry
@@ -184,24 +203,53 @@ func processMAPWithClient(policy *admissionregistrationv1beta1.MutatingAdmission
 				matchedParams = params[0]
 			}
 
-			newEr, err := mutateResource(policy, &bindings[i], resource, matchedParams, gvr, namespace, a, backgroundScan)
+			newEr, err := mutateResource(policy, &bindings[i], resource, matchedParams, gvr, namespace, currentAttr, backgroundScan)
 			if err != nil {
 				mapLogger.Error(err, "failed to mutate resource with params for mutatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
+				ruleResp := failurePolicyResponse(policy.Name, engineapi.Mutation, (*admissionregistrationv1.FailurePolicyType)(policy.Spec.FailurePolicy), err.Error()).
+					WithMAPBinding(&bindings[i])
+				er.PolicyResponse.Add(engineapi.ExecutionStats{}, *ruleResp)
+				if ruleResp.Status() == engineapi.RuleStatusError {
+					errorResp.Add(engineapi.ExecutionStats{}, *ruleResp)
+				}
 				continue
 			}
-			// replace the resource with the new patched resource to apply it to the next binding and replace the engine response with the latest engine response
+			// replace the resource with the new patched resource to apply it to the next binding and accumulate rule responses
 			resource = newEr.PatchedResource
-			er = newEr
+			currentAttr = attributesWithObject(a, resource.DeepCopyObject())
+			er = er.WithPatchedResource(newEr.PatchedResource)
+			for _, rule := range newEr.PolicyResponse.Rules {
+				er.PolicyResponse.Add(rule.Stats(), rule)
+				if rule.Status() == engineapi.RuleStatusError {
+					errorResp.Add(rule.Stats(), rule)
+				}
+			}
 		} else {
-			newEr, err := mutateResource(policy, &bindings[i], resource, nil, gvr, namespace, a, backgroundScan)
+			newEr, err := mutateResource(policy, &bindings[i], resource, nil, gvr, namespace, currentAttr, backgroundScan)
 			if err != nil {
 				mapLogger.Error(err, "failed to mutate resource with params for mutatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
+				ruleResp := failurePolicyResponse(policy.Name, engineapi.Mutation, (*admissionregistrationv1.FailurePolicyType)(policy.Spec.FailurePolicy), err.Error()).
+					WithMAPBinding(&bindings[i])
+				er.PolicyResponse.Add(engineapi.ExecutionStats{}, *ruleResp)
+				if ruleResp.Status() == engineapi.RuleStatusError {
+					errorResp.Add(engineapi.ExecutionStats{}, *ruleResp)
+				}
 				continue
 			}
-			// replace the resource with the new patched resource to apply it to the next binding and replace the engine response with the latest engine response
+			// replace the resource with the new patched resource to apply it to the next binding and accumulate rule responses
 			resource = newEr.PatchedResource
-			er = newEr
+			currentAttr = attributesWithObject(a, resource.DeepCopyObject())
+			er = er.WithPatchedResource(newEr.PatchedResource)
+			for _, rule := range newEr.PolicyResponse.Rules {
+				er.PolicyResponse.Add(rule.Stats(), rule)
+				if rule.Status() == engineapi.RuleStatusError {
+					errorResp.Add(rule.Stats(), rule)
+				}
+			}
 		}
+	}
+	if len(errorResp.Rules) > 0 {
+		return initialResponse.WithPolicyResponse(errorResp), nil
 	}
 	return er, nil
 }
@@ -361,7 +409,7 @@ func mutateResource(
 		return engineResponse, err
 	}
 	optionalVars := cel.OptionalVariableDeclarations{
-		HasParams:     param != nil,
+		HasParams:     policy.Spec.ParamKind != nil,
 		HasAuthorizer: false,
 		HasPatchTypes: true,
 	}

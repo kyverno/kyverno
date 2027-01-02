@@ -198,7 +198,11 @@ func runTest(ctx context.Context, out io.Writer, testCase test.TestCase, registr
 		fmt.Fprintln(out, "Loading Kubernetes resources", "...")
 
 		for _, p := range path.GetFullPaths(testCase.Test.ClusterResources, testDir, isGit) {
-			src, err := common.LoadYAML(testCase.Fs, p, func() *v1alpha1.ClusterResource {
+			clusterResPath := p
+			if isGit {
+				clusterResPath = filepath.Join(testDir, p)
+			}
+			src, err := common.LoadYAML(testCase.Fs, clusterResPath, func() *v1alpha1.ClusterResource {
 				return &v1alpha1.ClusterResource{}
 			})
 			if err != nil {
@@ -209,7 +213,11 @@ func runTest(ctx context.Context, out io.Writer, testCase test.TestCase, registr
 				crdPaths = append(crdPaths, crdFullPaths...)
 
 				for _, crdFullPath := range crdFullPaths {
-					crdBytes, err := common.ReadFile(testCase.Fs, crdFullPath)
+					crdReadPath := crdFullPath
+					if isGit {
+						crdReadPath = filepath.Join(testDir, crdFullPath)
+					}
+					crdBytes, err := common.ReadFile(testCase.Fs, crdReadPath)
 					if err != nil {
 						return nil, fmt.Errorf("error: failed to load CRDs from path %s: %s", crdFullPath, err)
 					}
@@ -329,7 +337,16 @@ func runTest(ctx context.Context, out io.Writer, testCase test.TestCase, registr
 	for _, p := range paramResources {
 		paramObjectsArr = append(paramObjectsArr, p)
 	}
-	admissionParams := append(append([]runtime.Object(nil), paramObjectsArr...), clusterObjects...)
+	admissionParams := append([]runtime.Object(nil), paramObjectsArr...)
+	for _, obj := range clusterObjects {
+		if u, ok := obj.(*unstructured.Unstructured); ok {
+			uCopy := u.DeepCopy()
+			resource.DefaultParameterNamespace(uCopy)
+			admissionParams = append(admissionParams, uCopy)
+			continue
+		}
+		admissionParams = append(admissionParams, obj)
+	}
 
 	allObjects := append(uniquesObjectArr, targetsObjectArr...)
 	allObjects = append(allObjects, paramObjectsArr...)

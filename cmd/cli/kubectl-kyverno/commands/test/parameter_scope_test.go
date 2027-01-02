@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/go-git/go-billy/v5/memfs"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/test"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	"github.com/stretchr/testify/require"
@@ -508,5 +509,239 @@ results:
 
 		_, err := runTest(context.TODO(), io.Discard, testCases[0], false)
 		require.Error(t, err)
+	})
+
+	t.Run("clusterResources Namespace annotations are preserved for native admission policies", func(t *testing.T) {
+		const annotationVAP = `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: check-ns-annotation
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [apps]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [deployments]
+  validations:
+  - expression: "namespaceObject.metadata.annotations['environment'] == 'prod'"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: check-ns-annotation
+spec:
+  policyName: check-ns-annotation
+  validationActions: [Deny]
+`
+		const clusterResYAML = `apiVersion: cli.kyverno.io/v1alpha1
+kind: ClusterResource
+metadata:
+  name: cluster-ns
+spec:
+  resources:
+  - apiVersion: v1
+    kind: Namespace
+    metadata:
+      name: prod
+      annotations:
+        environment: prod
+`
+		const testYAML = `apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: ns-annotation-test
+policies:
+- policy.yaml
+resources:
+- deployment.yaml
+clusterResources:
+- cluster.yaml
+results:
+- isValidatingAdmissionPolicy: true
+  kind: Deployment
+  policy: check-ns-annotation
+  resources:
+  - prod/workload
+  result: pass
+`
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "policy.yaml"), []byte(annotationVAP), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "deployment.yaml"), []byte(prodDeployment), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "cluster.yaml"), []byte(clusterResYAML), 0o600))
+		testFile := filepath.Join(dir, "kyverno-test.yaml")
+		require.NoError(t, os.WriteFile(testFile, []byte(testYAML), 0o600))
+
+		testCases := test.LoadTest(nil, testFile)
+		require.Len(t, testCases, 1)
+		require.NoError(t, testCases[0].Err)
+
+		res, err := runTest(context.TODO(), io.Discard, testCases[0], false)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+
+		var matched *engineapi.EngineResponse
+		for _, responses := range res.Trigger {
+			for i := range responses {
+				if responses[i].Policy().GetName() == "check-ns-annotation" {
+					matched = &responses[i]
+				}
+			}
+		}
+		require.NotNil(t, matched)
+		require.Len(t, matched.PolicyResponse.Rules, 1)
+		require.Equal(t, engineapi.RuleStatusPass, matched.PolicyResponse.Rules[0].Status())
+	})
+
+	t.Run("inline clusterResources ConfigMap without namespace defaults to default namespace", func(t *testing.T) {
+		const defaultCMVAP = `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: check-inline-cm
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [apps]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [deployments]
+  validations:
+  - expression: "object.spec.replicas <= int(params.data.maxReplicas)"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: check-inline-cm
+spec:
+  policyName: check-inline-cm
+  validationActions: [Deny]
+  paramRef:
+    name: limits
+    namespace: default
+    parameterNotFoundAction: Allow
+`
+		const clusterResYAML = `apiVersion: cli.kyverno.io/v1alpha1
+kind: ClusterResource
+metadata:
+  name: inline-cm
+spec:
+  resources:
+  - apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: limits
+    data:
+      maxReplicas: "5"
+`
+		const testYAML = `apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: inline-cm-default-ns
+policies:
+- policy.yaml
+resources:
+- deployment.yaml
+clusterResources:
+- cluster.yaml
+results:
+- isValidatingAdmissionPolicy: true
+  kind: Deployment
+  policy: check-inline-cm
+  resources:
+  - prod/workload
+  result: fail
+`
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "policy.yaml"), []byte(defaultCMVAP), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "deployment.yaml"), []byte(prodDeployment), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "cluster.yaml"), []byte(clusterResYAML), 0o600))
+		testFile := filepath.Join(dir, "kyverno-test.yaml")
+		require.NoError(t, os.WriteFile(testFile, []byte(testYAML), 0o600))
+
+		testCases := test.LoadTest(nil, testFile)
+		require.Len(t, testCases, 1)
+		require.NoError(t, testCases[0].Err)
+
+		res, err := runTest(context.TODO(), io.Discard, testCases[0], false)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+
+		var matched *engineapi.EngineResponse
+		for _, responses := range res.Trigger {
+			for i := range responses {
+				if responses[i].Policy().GetName() == "check-inline-cm" {
+					matched = &responses[i]
+				}
+			}
+		}
+		require.NotNil(t, matched)
+		require.Len(t, matched.PolicyResponse.Rules, 1)
+		require.Equal(t, engineapi.RuleStatusFail, matched.PolicyResponse.Rules[0].Status())
+	})
+
+	t.Run("git-backed nested suite resolves clusterResources and CRD paths relative to testDir", func(t *testing.T) {
+		const gitNestedCRD = `apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: limits.gitnested.example.com
+spec:
+  group: gitnested.example.com
+  names:
+    kind: Limit
+    listKind: LimitList
+    plural: limits
+    singular: limit
+  scope: Namespaced
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        x-kubernetes-preserve-unknown-fields: true
+`
+		fs := memfs.New()
+		writeMemFile := func(p, content string) {
+			t.Helper()
+			require.NoError(t, fs.MkdirAll(filepath.Dir(p), 0o750))
+			f, err := fs.Create(p)
+			require.NoError(t, err)
+			_, err = f.Write([]byte(content))
+			require.NoError(t, err)
+			require.NoError(t, f.Close())
+		}
+
+		writeMemFile("nested/policy.yaml", fmt.Sprintf(vapTemplate, "gitnested.example.com/v1", "Limit"))
+		writeMemFile("nested/deployment.yaml", prodDeployment)
+		writeMemFile("nested/param.yaml", fmt.Sprintf(paramTemplate, "gitnested.example.com/v1", "Limit"))
+		writeMemFile("nested/crd.yaml", gitNestedCRD)
+		writeMemFile("nested/cluster.yaml", clusterResourcesYAML)
+		writeMemFile("nested/kyverno-test.yaml", testYAMLWithCRD)
+
+		testCases := test.LoadTest(fs, "nested/kyverno-test.yaml")
+		require.Len(t, testCases, 1)
+		require.NoError(t, testCases[0].Err)
+
+		res, err := runTest(context.TODO(), io.Discard, testCases[0], false)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+
+		var matched *engineapi.EngineResponse
+		for _, responses := range res.Trigger {
+			for i := range responses {
+				if responses[i].Policy().GetName() == "check-custom-limit" {
+					matched = &responses[i]
+				}
+			}
+		}
+		require.NotNil(t, matched)
+		require.Len(t, matched.PolicyResponse.Rules, 1)
+		require.Equal(t, engineapi.RuleStatusError, matched.PolicyResponse.Rules[0].Status())
 	})
 }

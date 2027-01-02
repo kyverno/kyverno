@@ -190,6 +190,18 @@ func shouldDefaultNamespace(apiVersion, kind string, defaultUnknownNamespace boo
 	return isKnownNamespacedKind(apiVersion, kind)
 }
 
+// DefaultParameterNamespace defaults an omitted metadata.namespace to "default"
+// when the resource kind is known to be namespaced, leaving cluster-scoped and
+// unknown custom resource kinds unnamespaced.
+func DefaultParameterNamespace(res *unstructured.Unstructured) {
+	if res == nil || res.GetNamespace() != "" {
+		return
+	}
+	if isKnownNamespacedKind(res.GetAPIVersion(), res.GetKind()) {
+		res.SetNamespace("default")
+	}
+}
+
 // should be able to specify a single resource in a multi yaml file, dont error out when there are multiple resource
 func GetResourceFromPath(fs billy.Filesystem, path string, apiVersion, kind, resourceNamespace, resourceName string) (*unstructured.Unstructured, error) {
 	var resourceBytes []byte

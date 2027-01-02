@@ -2,10 +2,12 @@ package admissionpolicy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
 	"github.com/kyverno/kyverno/pkg/auth/checker"
+	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	restmapperutils "github.com/kyverno/kyverno/pkg/utils/restmapper"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
@@ -34,7 +36,10 @@ var mutatingAdmissionPolicyVersions = []MutatingAdmissionPolicyVersion{
 	MutatingAdmissionPolicyVersionV1alpha1,
 }
 
-var errMutatingAdmissionPolicyNotRegistered = fmt.Errorf("mutating admission policy API is not registered")
+var (
+	errMutatingAdmissionPolicyNotRegistered = fmt.Errorf("mutating admission policy API is not registered")
+	errNoParamsFound                        = errors.New("no params found")
+)
 
 func hasPermissions(resource schema.GroupVersionResource, s checker.AuthChecker) bool {
 	can, err := checker.Check(context.TODO(), s, resource.Group, resource.Version, resource.Resource, "", "", "create", "update", "list", "delete")
@@ -171,6 +176,50 @@ func buildSyntheticNamespace(namespaceName string, namespaceSelectorMap map[stri
 			Labels: nsLabels,
 		},
 	}
+}
+
+func resolveOfflineNamespace(namespaceName string, namespaceSelectorMap map[string]map[string]string, client dclient.Interface) *corev1.Namespace {
+	var resolved *corev1.Namespace
+	if client != nil {
+		var dynErr error
+		dyn := client.GetDynamicInterface()
+		if dyn != nil {
+			gvr := schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}
+			var u *unstructured.Unstructured
+			u, dynErr = dyn.Resource(gvr).Get(context.TODO(), namespaceName, metav1.GetOptions{})
+			if dynErr == nil && u != nil {
+				var ns corev1.Namespace
+				if err := runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, &ns); err == nil {
+					resolved = &ns
+				}
+			}
+		}
+		if resolved == nil && (dyn == nil || apierrors.IsNotFound(dynErr)) {
+			if kubeClient := client.GetKubeClient(); kubeClient != nil {
+				if ns, err := kubeClient.CoreV1().Namespaces().Get(context.TODO(), namespaceName, metav1.GetOptions{}); err == nil && ns != nil {
+					resolved = ns.DeepCopy()
+				}
+			}
+		}
+	}
+	if resolved == nil {
+		return buildSyntheticNamespace(namespaceName, namespaceSelectorMap)
+	}
+	if resolved.Name == "" {
+		resolved.Name = namespaceName
+	}
+	mergedLabels := make(map[string]string, len(resolved.Labels)+len(namespaceSelectorMap[namespaceName])+1)
+	for k, v := range resolved.Labels {
+		mergedLabels[k] = v
+	}
+	for k, v := range namespaceSelectorMap[namespaceName] {
+		mergedLabels[k] = v
+	}
+	if _, exists := mergedLabels[corev1.LabelMetadataName]; !exists {
+		mergedLabels[corev1.LabelMetadataName] = namespaceName
+	}
+	resolved.Labels = mergedLabels
+	return resolved
 }
 
 func failurePolicyResponse(policyName string, ruleType engineapi.RuleType, failurePolicy *admissionregistrationv1.FailurePolicyType, msg string) *engineapi.RuleResponse {
@@ -373,9 +422,14 @@ func CollectParams(ctx context.Context, client engineapi.Client, paramKind *admi
 	if paramRef.Name != "" {
 		param, err := client.GetResource(ctx, apiVersion, kind, paramsNamespace, paramRef.Name, "")
 		if err != nil {
-			return nil, err
+			if apierrors.IsNotFound(err) {
+				params = nil
+			} else {
+				return nil, err
+			}
+		} else {
+			return []runtime.Object{param}, nil
 		}
-		return []runtime.Object{param}, nil
 	} else if paramRef.Selector != nil {
 		paramList, err := client.ListResource(ctx, apiVersion, kind, paramsNamespace, paramRef.Selector)
 		if err != nil {
@@ -387,7 +441,7 @@ func CollectParams(ctx context.Context, client engineapi.Client, paramKind *admi
 	}
 
 	if len(params) == 0 && paramRef.ParameterNotFoundAction != nil && *paramRef.ParameterNotFoundAction == admissionregistrationv1.DenyAction {
-		return nil, fmt.Errorf("no params found")
+		return nil, errNoParamsFound
 	}
 
 	return params, nil

@@ -171,7 +171,11 @@ func Validate(
 	}
 
 	if namespaceName != "" {
-		namespace = buildSyntheticNamespace(namespaceName, namespaceSelectorMap)
+		if isFake || len(bindings) == 0 {
+			namespace = resolveOfflineNamespace(namespaceName, namespaceSelectorMap, client)
+		} else {
+			namespace = buildSyntheticNamespace(namespaceName, namespaceSelectorMap)
+		}
 	}
 	user := ResolveUser(userInfo)
 	a := admission.NewAttributesRecord(resource.DeepCopyObject(), nil, gvk, resource.GetNamespace(), resource.GetName(), gvr, "", admission.Create, nil, false, user)
@@ -266,8 +270,12 @@ func processVAPWithClient(policy *admissionregistrationv1.ValidatingAdmissionPol
 		if binding.Spec.ParamRef != nil && policy.Spec.ParamKind != nil {
 			params, err := CollectParams(context.TODO(), adapters.Client(client), policy.Spec.ParamKind, binding.Spec.ParamRef, namespace.Name)
 			if err != nil {
-				vapLogger.Error(err, "failed to collect params for validatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
-				return er, err
+				if errors.Is(err, errNoParamsFound) {
+					params = nil
+				} else {
+					vapLogger.Error(err, "failed to collect params for validatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
+					return er, err
+				}
 			}
 			if len(params) == 0 {
 				ruleResp := parameterNotFoundResponse(policy.Name, engineapi.Validation, binding.Spec.ParamRef.ParameterNotFoundAction, policy.Spec.FailurePolicy).WithVAPBinding(&bindings[i])

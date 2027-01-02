@@ -1397,7 +1397,7 @@ func (c *ApplyCommandConfig) initStoreAndClusterClient(store *store.Store, targe
 	}
 	if len(targetResources) > 0 && !c.Cluster {
 		var targets []runtime.Object
-		for _, t := range targetResources {
+		for _, t := range deduplicateFakeClientResources(targetResources) {
 			targets = append(targets, t)
 		}
 		dClient, err = dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{}, targets...)
@@ -1511,7 +1511,7 @@ func createFakeClientFromResources(resources, targetResources, parameterResource
 	if err != nil {
 		return nil, err
 	}
-	allResources = flatResources
+	allResources = deduplicateFakeClientResources(flatResources)
 
 	gvrToListKind := make(map[schema.GroupVersionResource]string)
 	// gvrToGVK holds the authoritative GVR→GVK mapping derived directly from
@@ -1547,6 +1547,35 @@ func createFakeClientFromResources(resources, targetResources, parameterResource
 	}
 	fakeClient.SetDiscovery(disco)
 	return fakeClient, nil
+}
+
+type fakeClientResourceKey struct {
+	gvk       schema.GroupVersionKind
+	namespace string
+	name      string
+}
+
+func deduplicateFakeClientResources(resources []*unstructured.Unstructured) []*unstructured.Unstructured {
+	seen := make(map[fakeClientResourceKey]struct{}, len(resources))
+	unique := make([]*unstructured.Unstructured, 0, len(resources))
+	for _, r := range resources {
+		if r == nil {
+			continue
+		}
+		if r.GetName() != "" {
+			key := fakeClientResourceKey{
+				gvk:       r.GroupVersionKind(),
+				namespace: r.GetNamespace(),
+				name:      r.GetName(),
+			}
+			if _, exists := seen[key]; exists {
+				continue
+			}
+			seen[key] = struct{}{}
+		}
+		unique = append(unique, r)
+	}
+	return unique
 }
 
 func exit(out io.Writer, rc *processor.ResultCounts, warnExitCode int, warnNoPassed bool) error {

@@ -20,8 +20,10 @@ import (
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	apiv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/restmapper"
 )
@@ -83,6 +85,113 @@ func getResourcesAccordingToResourcePath(
 		if err != nil {
 			return nil, fmt.Errorf("failed to extract the resources (%w)", err)
 		}
+	} else if preserveUnknownNamespace {
+		var stdinResources []*unstructured.Unstructured
+		expandedPaths := make([]string, 0, len(resourcePaths))
+		seenPaths := make(map[string]struct{}, len(resourcePaths))
+		addUniquePath := func(p string) {
+			key := p
+			if !source.IsHttp(p) {
+				if abs, err := filepath.Abs(p); err == nil {
+					key = abs
+				} else {
+					key = filepath.Clean(p)
+				}
+			}
+			if _, exists := seenPaths[key]; exists {
+				return
+			}
+			seenPaths[key] = struct{}{}
+			expandedPaths = append(expandedPaths, p)
+		}
+		stdinRead := false
+		for _, p := range resourcePaths {
+			if source.IsStdin(p) {
+				if stdinRead {
+					continue
+				}
+				stdinRead = true
+				yamlBytes, err := io.ReadAll(os.Stdin)
+				if err != nil {
+					return nil, fmt.Errorf("failed to read parameter resources from stdin (%w)", err)
+				}
+				parsed, err := resource.GetUnstructuredParameterResources(yamlBytes)
+				if err != nil {
+					return nil, fmt.Errorf("failed to extract the resources (%w)", err)
+				}
+				stdinResources = append(stdinResources, parsed...)
+				continue
+			}
+			if source.IsHttp(p) {
+				addUniquePath(p)
+				continue
+			}
+			fileDesc, err := os.Stat(p)
+			if err != nil {
+				return nil, err
+			}
+			if fileDesc.IsDir() {
+				files, err := os.ReadDir(p)
+				if err != nil {
+					return nil, fmt.Errorf("failed to parse %v (%w)", p, err)
+				}
+				for _, file := range files {
+					if file.IsDir() {
+						continue
+					}
+					ext := filepath.Ext(file.Name())
+					if ext == ".yaml" || ext == ".yml" {
+						addUniquePath(filepath.Join(p, file.Name()))
+					}
+				}
+				continue
+			}
+			addUniquePath(p)
+		}
+		resources = append(resources, stdinResources...)
+		if len(expandedPaths) > 0 {
+			if clusterWideResources {
+				fetcher := &ResourceFetcher{
+					Out:                      out,
+					Policies:                 policies,
+					ResourcePaths:            expandedPaths,
+					Client:                   dClient,
+					Cluster:                  cluster,
+					Namespace:                "",
+					PolicyReport:             policyReport,
+					ClusterWideResources:     clusterWideResources,
+					ResourceOptions:          resourceOptions,
+					ShowPerformance:          showPerformance,
+					PreserveUnknownNamespace: true,
+				}
+				clusterResources, err := fetcher.GetResources()
+				if err != nil {
+					return clusterResources, err
+				}
+				if namespace == "" {
+					return deduplicateParameterResources(append(resources, clusterResources...))
+				}
+				resources = append(resources, clusterResources...)
+			}
+			fetcher := &ResourceFetcher{
+				Out:                      out,
+				Policies:                 policies,
+				ResourcePaths:            expandedPaths,
+				Client:                   dClient,
+				Cluster:                  cluster,
+				Namespace:                namespace,
+				PolicyReport:             policyReport,
+				ClusterWideResources:     false,
+				ResourceOptions:          resourceOptions,
+				ShowPerformance:          showPerformance,
+				PreserveUnknownNamespace: true,
+			}
+			namespaceResources, err := fetcher.GetResources()
+			if err != nil {
+				return resources, err
+			}
+			resources = append(resources, namespaceResources...)
+		}
 	} else {
 		if len(resourcePaths) > 0 && resourcePaths[0] == "-" {
 			if source.IsStdin(resourcePaths[0]) {
@@ -91,83 +200,49 @@ func getResourcesAccordingToResourcePath(
 				for scanner.Scan() {
 					resourceStr = resourceStr + scanner.Text() + "\n"
 				}
+				if err := scanner.Err(); err != nil {
+					return nil, fmt.Errorf("failed to read resources from stdin (%w)", err)
+				}
 
 				yamlBytes := []byte(resourceStr)
-				if preserveUnknownNamespace {
-					resources, err = resource.GetUnstructuredParameterResources(yamlBytes)
-				} else {
-					resources, err = resource.GetUnstructuredResources(yamlBytes)
-				}
+				resources, err = resource.GetUnstructuredResources(yamlBytes)
 				if err != nil {
 					return nil, fmt.Errorf("failed to extract the resources (%w)", err)
 				}
 			}
 		} else {
 			if len(resourcePaths) > 0 {
-				if preserveUnknownNamespace {
-					expandedPaths := make([]string, 0, len(resourcePaths))
-					for _, p := range resourcePaths {
-						if source.IsHttp(p) {
-							expandedPaths = append(expandedPaths, p)
-							continue
-						}
-						fileDesc, err := os.Stat(p)
-						if err != nil {
-							return nil, err
-						}
-						if fileDesc.IsDir() {
-							files, err := os.ReadDir(p)
-							if err != nil {
-								return nil, fmt.Errorf("failed to parse %v (%w)", p, err)
-							}
-							for _, file := range files {
-								if file.IsDir() {
-									continue
-								}
-								ext := filepath.Ext(file.Name())
-								if ext == ".yaml" || ext == ".yml" {
-									expandedPaths = append(expandedPaths, filepath.Join(p, file.Name()))
-								}
-							}
-							continue
-						}
-						expandedPaths = append(expandedPaths, p)
-					}
-					resourcePaths = expandedPaths
-				} else {
-					fileDesc, err := os.Stat(resourcePaths[0])
+				fileDesc, err := os.Stat(resourcePaths[0])
+				if err != nil {
+					return nil, err
+				}
+				if fileDesc.IsDir() {
+					files, err := os.ReadDir(resourcePaths[0])
 					if err != nil {
-						return nil, err
+						return nil, fmt.Errorf("failed to parse %v (%w)", resourcePaths[0], err)
 					}
-					if fileDesc.IsDir() {
-						files, err := os.ReadDir(resourcePaths[0])
-						if err != nil {
-							return nil, fmt.Errorf("failed to parse %v (%w)", resourcePaths[0], err)
+					listOfFiles := make([]string, 0)
+					for _, file := range files {
+						ext := filepath.Ext(file.Name())
+						if ext == ".yaml" || ext == ".yml" {
+							listOfFiles = append(listOfFiles, filepath.Join(resourcePaths[0], file.Name()))
 						}
-						listOfFiles := make([]string, 0)
-						for _, file := range files {
-							ext := filepath.Ext(file.Name())
-							if ext == ".yaml" || ext == ".yml" {
-								listOfFiles = append(listOfFiles, filepath.Join(resourcePaths[0], file.Name()))
-							}
-						}
-						resourcePaths = listOfFiles
 					}
+					resourcePaths = listOfFiles
 				}
 			}
 			if clusterWideResources {
 				fetcher := &ResourceFetcher{
-					Out:                      out,
-					Policies:                 policies,
-					ResourcePaths:            resourcePaths,
-					Client:                   dClient,
-					Cluster:                  cluster,
-					Namespace:                "",
-					PolicyReport:             policyReport,
-					ClusterWideResources:     clusterWideResources,
-					ResourceOptions:          resourceOptions,
-					ShowPerformance:          showPerformance,
-					PreserveUnknownNamespace: preserveUnknownNamespace,
+					Out:                  out,
+					Policies:             policies,
+					ResourcePaths:        resourcePaths,
+					Client:               dClient,
+					Cluster:              cluster,
+					Namespace:            "",
+					PolicyReport:         policyReport,
+					ClusterWideResources: clusterWideResources,
+					ResourceOptions:      resourceOptions,
+					ShowPerformance:      showPerformance,
 				}
 				resources, err := fetcher.GetResources()
 				if err != nil {
@@ -178,17 +253,16 @@ func getResourcesAccordingToResourcePath(
 				}
 			}
 			fetcher := &ResourceFetcher{
-				Out:                      out,
-				Policies:                 policies,
-				ResourcePaths:            resourcePaths,
-				Client:                   dClient,
-				Cluster:                  cluster,
-				Namespace:                namespace,
-				PolicyReport:             policyReport,
-				ClusterWideResources:     false,
-				ResourceOptions:          resourceOptions,
-				ShowPerformance:          showPerformance,
-				PreserveUnknownNamespace: preserveUnknownNamespace,
+				Out:                  out,
+				Policies:             policies,
+				ResourcePaths:        resourcePaths,
+				Client:               dClient,
+				Cluster:              cluster,
+				Namespace:            namespace,
+				PolicyReport:         policyReport,
+				ClusterWideResources: false,
+				ResourceOptions:      resourceOptions,
+				ShowPerformance:      showPerformance,
 			}
 			namespaceResources, err := fetcher.GetResources()
 			if err != nil {
@@ -197,7 +271,48 @@ func getResourcesAccordingToResourcePath(
 			resources = append(resources, namespaceResources...)
 		}
 	}
+	if preserveUnknownNamespace {
+		return deduplicateParameterResources(resources)
+	}
 	return resources, err
+}
+
+type parameterResourceKey struct {
+	gvk       schema.GroupVersionKind
+	namespace string
+	name      string
+}
+
+func deduplicateParameterResources(resources []*unstructured.Unstructured) ([]*unstructured.Unstructured, error) {
+	seen := make(map[parameterResourceKey]*unstructured.Unstructured, len(resources))
+	unique := make([]*unstructured.Unstructured, 0, len(resources))
+	for _, r := range resources {
+		if r == nil {
+			continue
+		}
+		if r.GetName() == "" {
+			unique = append(unique, r)
+			continue
+		}
+		key := parameterResourceKey{
+			gvk:       r.GroupVersionKind(),
+			namespace: r.GetNamespace(),
+			name:      r.GetName(),
+		}
+		if prev, exists := seen[key]; exists {
+			if equality.Semantic.DeepEqual(prev.Object, r.Object) {
+				continue
+			}
+			id := key.name
+			if key.namespace != "" {
+				id = key.namespace + "/" + key.name
+			}
+			return nil, fmt.Errorf("conflicting duplicate parameter resource %s %s", key.gvk.String(), id)
+		}
+		seen[key] = r
+		unique = append(unique, r)
+	}
+	return unique, nil
 }
 
 func GetGitBranchOrPolicyPaths(gitBranch, repoURL string, policyPaths ...string) (string, string) {
