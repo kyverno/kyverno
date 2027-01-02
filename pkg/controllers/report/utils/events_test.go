@@ -59,6 +59,7 @@ func TestGenerateSuccessEvents(t *testing.T) {
 	fail := *engineapi.RuleFail("fail", engineapi.Validation, "", nil)
 	ruleError := *engineapi.RuleError("error", engineapi.Validation, "", nil, nil)
 	skip := *engineapi.RuleSkip("skip", engineapi.Validation, "", nil)
+	warn := *engineapi.RuleWarn("warn", engineapi.Validation, "", nil)
 
 	tests := []struct {
 		name        string
@@ -72,6 +73,8 @@ func TestGenerateSuccessEvents(t *testing.T) {
 		{name: "no rules"},
 		{name: "pass and error", rules: []engineapi.RuleResponse{pass, ruleError}},
 		{name: "pass and skip", rules: []engineapi.RuleResponse{pass, skip}},
+		{name: "warn", rules: []engineapi.RuleResponse{warn}},
+		{name: "pass and warn", rules: []engineapi.RuleResponse{pass, warn}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
