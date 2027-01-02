@@ -744,4 +744,121 @@ spec:
 		require.Len(t, matched.PolicyResponse.Rules, 1)
 		require.Equal(t, engineapi.RuleStatusError, matched.PolicyResponse.Rules[0].Status())
 	})
+
+	t.Run("duplicate ConfigMap across paramResources and clusterResources does not panic or turn single selector into list", func(t *testing.T) {
+		const selectorVAP = `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: check-selector-cm
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [apps]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [deployments]
+  validations:
+  - expression: "object.spec.replicas <= int(params.data.maxReplicas)"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: check-selector-cm
+spec:
+  policyName: check-selector-cm
+  validationActions: [Deny]
+  paramRef:
+    namespace: default
+    selector:
+      matchLabels:
+        purpose: limits
+    parameterNotFoundAction: Deny
+`
+		const cmParam = `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: limits
+  namespace: default
+  labels:
+    purpose: limits
+data:
+  maxReplicas: "5"
+`
+		const clusterResYAML = `apiVersion: cli.kyverno.io/v1alpha1
+kind: ClusterResource
+metadata:
+  name: dup-cm
+spec:
+  resources:
+  - apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: limits
+      labels:
+        purpose: limits
+    data:
+      maxReplicas: "5"
+  - apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: limits
+      namespace: default
+      labels:
+        purpose: limits
+    data:
+      maxReplicas: "5"
+`
+		const testYAML = `apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: dup-param-and-cluster
+policies:
+- policy.yaml
+resources:
+- deployment.yaml
+- param.yaml
+paramResources:
+- param.yaml
+clusterResources:
+- cluster.yaml
+results:
+- isValidatingAdmissionPolicy: true
+  kind: Deployment
+  policy: check-selector-cm
+  resources:
+  - prod/workload
+  result: fail
+`
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "policy.yaml"), []byte(selectorVAP), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "deployment.yaml"), []byte(prodDeployment), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "param.yaml"), []byte(cmParam), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "cluster.yaml"), []byte(clusterResYAML), 0o600))
+		testFile := filepath.Join(dir, "kyverno-test.yaml")
+		require.NoError(t, os.WriteFile(testFile, []byte(testYAML), 0o600))
+
+		testCases := test.LoadTest(nil, testFile)
+		require.Len(t, testCases, 1)
+		require.NoError(t, testCases[0].Err)
+
+		res, err := runTest(context.TODO(), io.Discard, testCases[0], false)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+
+		var matched *engineapi.EngineResponse
+		for _, responses := range res.Trigger {
+			for i := range responses {
+				if responses[i].Policy().GetName() == "check-selector-cm" && responses[i].Resource.GetKind() == "Deployment" {
+					matched = &responses[i]
+				}
+			}
+		}
+		require.NotNil(t, matched)
+		require.Len(t, matched.PolicyResponse.Rules, 1)
+		require.Equal(t, engineapi.RuleStatusFail, matched.PolicyResponse.Rules[0].Status())
+	})
 }

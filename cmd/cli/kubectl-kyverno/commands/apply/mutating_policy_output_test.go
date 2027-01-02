@@ -12,8 +12,10 @@ import (
 
 	fatihcolor "github.com/fatih/color"
 	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/output/color"
+	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 const outputTestMutatingPolicy = `
@@ -1170,5 +1172,214 @@ metadata:
 		})
 		require.NoError(t, cmd.Execute())
 		assert.Contains(t, out.String(), "pass: 1, fail: 0, warn: 0, error: 0, skip: 0")
+	})
+
+	t.Run("unnamed parameter objects return actionable error instead of panicking", func(t *testing.T) {
+		const cmVAP = `
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: check-cm-limit
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [apps]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [deployments]
+  validations:
+  - expression: "object.spec.replicas <= int(params.data.maxReplicas)"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: check-cm-limit
+spec:
+  policyName: check-cm-limit
+  validationActions: [Deny]
+  paramRef:
+    namespace: prod
+    selector: {}
+    parameterNotFoundAction: Deny
+`
+		const unnamedParams = `
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  generateName: limit-
+  namespace: prod
+data:
+  maxReplicas: "5"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  generateName: limit-
+  namespace: prod
+data:
+  maxReplicas: "10"
+`
+		dir := t.TempDir()
+		resourcePath := filepath.Join(dir, "deployment.yaml")
+		vapPath := filepath.Join(dir, "vap.yaml")
+		paramsPath := filepath.Join(dir, "params.yaml")
+		require.NoError(t, os.WriteFile(resourcePath, []byte(prodDeployment), 0o600))
+		require.NoError(t, os.WriteFile(vapPath, []byte(cmVAP), 0o600))
+		require.NoError(t, os.WriteFile(paramsPath, []byte(unnamedParams), 0o600))
+
+		cfg := ApplyCommandConfig{
+			PolicyPaths:    []string{vapPath},
+			ResourcePaths:  []string{resourcePath},
+			ParamResources: []string{paramsPath},
+		}
+		_, _, _, _, err := cfg.applyCommandHelper(context.TODO(), io.Discard)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "missing metadata.name")
+	})
+
+	t.Run("mixed file and stdin parameter paths preserve argument order", func(t *testing.T) {
+		const orderedMAP = `
+apiVersion: admissionregistration.k8s.io/v1alpha1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: ordered-params
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [apps]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [deployments]
+  mutations:
+  - patchType: ApplyConfiguration
+    applyConfiguration:
+      expression: >
+        Object{
+          spec: Object.spec{
+            replicas: int(params.items[0].data.replicas)
+          },
+          metadata: Object.metadata{
+            labels: {"second": params.items[1].data.tag}
+          }
+        }
+---
+apiVersion: admissionregistration.k8s.io/v1alpha1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: ordered-params
+spec:
+  policyName: ordered-params
+  paramRef:
+    namespace: prod
+    selector:
+      matchLabels:
+        role: ordered
+    parameterNotFoundAction: Deny
+`
+		const param1YAML = `
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: first
+  namespace: prod
+  labels:
+    role: ordered
+data:
+  replicas: "7"
+`
+		const param2YAML = `
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: second
+  namespace: prod
+  labels:
+    role: ordered
+data:
+  tag: from-stdin
+`
+		dir := t.TempDir()
+		resourcePath := filepath.Join(dir, "deployment.yaml")
+		mapPath := filepath.Join(dir, "map.yaml")
+		param1Path := filepath.Join(dir, "param1.yaml")
+		require.NoError(t, os.WriteFile(resourcePath, []byte(prodDeployment), 0o600))
+		require.NoError(t, os.WriteFile(mapPath, []byte(orderedMAP), 0o600))
+		require.NoError(t, os.WriteFile(param1Path, []byte(param1YAML), 0o600))
+
+		r, w, err := os.Pipe()
+		require.NoError(t, err)
+		_, err = w.WriteString(param2YAML)
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+		origStdin := os.Stdin
+		os.Stdin = r
+		defer func() {
+			os.Stdin = origStdin
+			_ = r.Close()
+		}()
+
+		cfg := ApplyCommandConfig{
+			PolicyPaths:    []string{mapPath},
+			ResourcePaths:  []string{resourcePath},
+			ParamResources: []string{param1Path, "-"},
+		}
+		_, _, _, responses, err := cfg.applyCommandHelper(context.TODO(), io.Discard)
+		require.NoError(t, err)
+		require.Len(t, responses, 1)
+		require.Len(t, responses[0].PolicyResponse.Rules, 1)
+		assert.Equal(t, engineapi.RuleStatusPass, responses[0].PolicyResponse.Rules[0].Status())
+		assert.Equal(t, "from-stdin", responses[0].PatchedResource.GetLabels()["second"])
+		replicas, found, err := unstructured.NestedInt64(responses[0].PatchedResource.Object, "spec", "replicas")
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.Equal(t, int64(7), replicas)
+	})
+
+	t.Run("multiple stdin consumers are rejected in checkArguments", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			cfg  ApplyCommandConfig
+		}{
+			{
+				name: "resource and parameter-resource both use stdin",
+				cfg: ApplyCommandConfig{
+					PolicyPaths:    []string{"policy.yaml"},
+					ResourcePaths:  []string{"-"},
+					ParamResources: []string{"-"},
+				},
+			},
+			{
+				name: "policy and parameter-resource both use stdin",
+				cfg: ApplyCommandConfig{
+					PolicyPaths:    []string{"-"},
+					ResourcePaths:  []string{"resource.yaml"},
+					ParamResources: []string{"-"},
+				},
+			},
+			{
+				name: "target-resource and parameter-resource both use stdin",
+				cfg: ApplyCommandConfig{
+					PolicyPaths:         []string{"policy.yaml"},
+					ResourcePaths:       []string{"resource.yaml"},
+					TargetResourcePaths: []string{"-"},
+					ParamResources:      []string{"-"},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				err := tc.cfg.checkArguments()
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "stdin pipe")
+			})
+		}
 	})
 }

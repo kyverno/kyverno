@@ -1467,6 +1467,15 @@ func (c *ApplyCommandConfig) checkArguments() error {
 	if hasStdinPath(c.PolicyPaths) && hasStdinPath(c.ResourcePaths) {
 		return fmt.Errorf("a stdin pipe can be used for either policies or resources, not both")
 	}
+	stdinInputs := 0
+	for _, paths := range [][]string{c.PolicyPaths, c.ResourcePaths, c.TargetResourcePaths, c.ParamResources} {
+		if hasStdinPath(paths) {
+			stdinInputs++
+		}
+	}
+	if stdinInputs > 1 {
+		return fmt.Errorf("a stdin pipe can only be used for one input flag at a time")
+	}
 	if err := c.checkExplainCompatible(); err != nil {
 		return err
 	}
@@ -1562,17 +1571,15 @@ func deduplicateFakeClientResources(resources []*unstructured.Unstructured) []*u
 		if r == nil {
 			continue
 		}
-		if r.GetName() != "" {
-			key := fakeClientResourceKey{
-				gvk:       r.GroupVersionKind(),
-				namespace: r.GetNamespace(),
-				name:      r.GetName(),
-			}
-			if _, exists := seen[key]; exists {
-				continue
-			}
-			seen[key] = struct{}{}
+		key := fakeClientResourceKey{
+			gvk:       r.GroupVersionKind(),
+			namespace: r.GetNamespace(),
+			name:      r.GetName(),
 		}
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
 		unique = append(unique, r)
 	}
 	return unique

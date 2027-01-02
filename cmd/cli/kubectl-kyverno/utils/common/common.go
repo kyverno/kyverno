@@ -86,10 +86,9 @@ func getResourcesAccordingToResourcePath(
 			return nil, fmt.Errorf("failed to extract the resources (%w)", err)
 		}
 	} else if preserveUnknownNamespace {
-		var stdinResources []*unstructured.Unstructured
-		expandedPaths := make([]string, 0, len(resourcePaths))
 		seenPaths := make(map[string]struct{}, len(resourcePaths))
-		addUniquePath := func(p string) {
+		stdinRead := false
+		fetchPath := func(p string) ([]*unstructured.Unstructured, error) {
 			key := p
 			if !source.IsHttp(p) {
 				if abs, err := filepath.Abs(p); err == nil {
@@ -99,12 +98,52 @@ func getResourcesAccordingToResourcePath(
 				}
 			}
 			if _, exists := seenPaths[key]; exists {
-				return
+				return nil, nil
 			}
 			seenPaths[key] = struct{}{}
-			expandedPaths = append(expandedPaths, p)
+			var fetched []*unstructured.Unstructured
+			if clusterWideResources {
+				fetcher := &ResourceFetcher{
+					Out:                      out,
+					Policies:                 policies,
+					ResourcePaths:            []string{p},
+					Client:                   dClient,
+					Cluster:                  cluster,
+					Namespace:                "",
+					PolicyReport:             policyReport,
+					ClusterWideResources:     clusterWideResources,
+					ResourceOptions:          resourceOptions,
+					ShowPerformance:          showPerformance,
+					PreserveUnknownNamespace: true,
+				}
+				clusterResources, err := fetcher.GetResources()
+				if err != nil {
+					return nil, err
+				}
+				fetched = append(fetched, clusterResources...)
+				if namespace == "" {
+					return fetched, nil
+				}
+			}
+			fetcher := &ResourceFetcher{
+				Out:                      out,
+				Policies:                 policies,
+				ResourcePaths:            []string{p},
+				Client:                   dClient,
+				Cluster:                  cluster,
+				Namespace:                namespace,
+				PolicyReport:             policyReport,
+				ClusterWideResources:     false,
+				ResourceOptions:          resourceOptions,
+				ShowPerformance:          showPerformance,
+				PreserveUnknownNamespace: true,
+			}
+			namespaceResources, err := fetcher.GetResources()
+			if err != nil {
+				return nil, err
+			}
+			return append(fetched, namespaceResources...), nil
 		}
-		stdinRead := false
 		for _, p := range resourcePaths {
 			if source.IsStdin(p) {
 				if stdinRead {
@@ -119,11 +158,15 @@ func getResourcesAccordingToResourcePath(
 				if err != nil {
 					return nil, fmt.Errorf("failed to extract the resources (%w)", err)
 				}
-				stdinResources = append(stdinResources, parsed...)
+				resources = append(resources, parsed...)
 				continue
 			}
 			if source.IsHttp(p) {
-				addUniquePath(p)
+				fetched, err := fetchPath(p)
+				if err != nil {
+					return nil, err
+				}
+				resources = append(resources, fetched...)
 				continue
 			}
 			fileDesc, err := os.Stat(p)
@@ -141,56 +184,20 @@ func getResourcesAccordingToResourcePath(
 					}
 					ext := filepath.Ext(file.Name())
 					if ext == ".yaml" || ext == ".yml" {
-						addUniquePath(filepath.Join(p, file.Name()))
+						fetched, err := fetchPath(filepath.Join(p, file.Name()))
+						if err != nil {
+							return nil, err
+						}
+						resources = append(resources, fetched...)
 					}
 				}
 				continue
 			}
-			addUniquePath(p)
-		}
-		resources = append(resources, stdinResources...)
-		if len(expandedPaths) > 0 {
-			if clusterWideResources {
-				fetcher := &ResourceFetcher{
-					Out:                      out,
-					Policies:                 policies,
-					ResourcePaths:            expandedPaths,
-					Client:                   dClient,
-					Cluster:                  cluster,
-					Namespace:                "",
-					PolicyReport:             policyReport,
-					ClusterWideResources:     clusterWideResources,
-					ResourceOptions:          resourceOptions,
-					ShowPerformance:          showPerformance,
-					PreserveUnknownNamespace: true,
-				}
-				clusterResources, err := fetcher.GetResources()
-				if err != nil {
-					return clusterResources, err
-				}
-				if namespace == "" {
-					return deduplicateParameterResources(append(resources, clusterResources...))
-				}
-				resources = append(resources, clusterResources...)
-			}
-			fetcher := &ResourceFetcher{
-				Out:                      out,
-				Policies:                 policies,
-				ResourcePaths:            expandedPaths,
-				Client:                   dClient,
-				Cluster:                  cluster,
-				Namespace:                namespace,
-				PolicyReport:             policyReport,
-				ClusterWideResources:     false,
-				ResourceOptions:          resourceOptions,
-				ShowPerformance:          showPerformance,
-				PreserveUnknownNamespace: true,
-			}
-			namespaceResources, err := fetcher.GetResources()
+			fetched, err := fetchPath(p)
 			if err != nil {
-				return resources, err
+				return nil, err
 			}
-			resources = append(resources, namespaceResources...)
+			resources = append(resources, fetched...)
 		}
 	} else {
 		if len(resourcePaths) > 0 && resourcePaths[0] == "-" {
@@ -272,7 +279,7 @@ func getResourcesAccordingToResourcePath(
 		}
 	}
 	if preserveUnknownNamespace {
-		return deduplicateParameterResources(resources)
+		return DeduplicateParameterResources(resources)
 	}
 	return resources, err
 }
@@ -283,7 +290,10 @@ type parameterResourceKey struct {
 	name      string
 }
 
-func deduplicateParameterResources(resources []*unstructured.Unstructured) ([]*unstructured.Unstructured, error) {
+// DeduplicateParameterResources validates and deduplicates admission policy parameter resources.
+// Identical duplicate objects are collapsed, while unnamed parameter objects or conflicting
+// definitions with the same (GVK, namespace, name) return an error.
+func DeduplicateParameterResources(resources []*unstructured.Unstructured) ([]*unstructured.Unstructured, error) {
 	seen := make(map[parameterResourceKey]*unstructured.Unstructured, len(resources))
 	unique := make([]*unstructured.Unstructured, 0, len(resources))
 	for _, r := range resources {
@@ -291,8 +301,7 @@ func deduplicateParameterResources(resources []*unstructured.Unstructured) ([]*u
 			continue
 		}
 		if r.GetName() == "" {
-			unique = append(unique, r)
-			continue
+			return nil, fmt.Errorf("parameter resource %s is missing metadata.name", r.GroupVersionKind().String())
 		}
 		key := parameterResourceKey{
 			gvk:       r.GroupVersionKind(),

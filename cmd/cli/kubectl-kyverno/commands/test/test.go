@@ -337,24 +337,37 @@ func runTest(ctx context.Context, out io.Writer, testCase test.TestCase, registr
 	for _, p := range paramResources {
 		paramObjectsArr = append(paramObjectsArr, p)
 	}
-	admissionParams := append([]runtime.Object(nil), paramObjectsArr...)
+	admissionParamResources := append([]*unstructured.Unstructured(nil), paramResources...)
+	var otherAdmissionParams []runtime.Object
 	for _, obj := range clusterObjects {
 		if u, ok := obj.(*unstructured.Unstructured); ok {
 			uCopy := u.DeepCopy()
 			resource.DefaultParameterNamespace(uCopy)
-			admissionParams = append(admissionParams, uCopy)
+			admissionParamResources = append(admissionParamResources, uCopy)
 			continue
 		}
-		admissionParams = append(admissionParams, obj)
+		otherAdmissionParams = append(otherAdmissionParams, obj)
 	}
+	if len(results.VAPs) > 0 || len(results.MAPs) > 0 {
+		admissionParamResources, err = common.DeduplicateParameterResources(admissionParamResources)
+		if err != nil {
+			return nil, fmt.Errorf("error: failed to prepare parameter resources (%s)", err)
+		}
+	}
+	admissionParams := make([]runtime.Object, 0, len(admissionParamResources)+len(otherAdmissionParams))
+	for _, p := range admissionParamResources {
+		admissionParams = append(admissionParams, p)
+	}
+	admissionParams = append(admissionParams, otherAdmissionParams...)
 
-	allObjects := append(uniquesObjectArr, targetsObjectArr...)
+	allObjects := append([]runtime.Object(nil), uniquesObjectArr...)
+	allObjects = append(allObjects, targetsObjectArr...)
 	allObjects = append(allObjects, paramObjectsArr...)
 
 	cl := cluster.NewFake()
-	dClient, err = cl.DClient(allObjects)
+	dClient, err = cl.DClient(deduplicateRuntimeObjects(allObjects))
 	if err != nil {
-		dClient, err = dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{}, targetsObjectArr...)
+		dClient, err = dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{}, deduplicateRuntimeObjects(targetsObjectArr)...)
 		if err != nil {
 			return nil, err
 		}
@@ -368,7 +381,7 @@ func runTest(ctx context.Context, out io.Writer, testCase test.TestCase, registr
 			allObjects = append(allObjects, crd)
 		}
 
-		dClient, err = cl.DClient(allObjects)
+		dClient, err = cl.DClient(deduplicateRuntimeObjects(allObjects))
 		if err != nil {
 			return nil, err
 		}
@@ -1360,4 +1373,36 @@ func wrapHTTPResponse(body interface{}, statusCode int) interface{} {
 		"body":       body,
 		"statusCode": statusCode,
 	}
+}
+
+type runtimeObjectKey struct {
+	gvk       schema.GroupVersionKind
+	namespace string
+	name      string
+}
+
+func deduplicateRuntimeObjects(objects []runtime.Object) []runtime.Object {
+	seen := make(map[runtimeObjectKey]struct{}, len(objects))
+	unique := make([]runtime.Object, 0, len(objects))
+	for _, obj := range objects {
+		if obj == nil {
+			continue
+		}
+		accessor, err := meta.Accessor(obj)
+		if err != nil {
+			unique = append(unique, obj)
+			continue
+		}
+		key := runtimeObjectKey{
+			gvk:       obj.GetObjectKind().GroupVersionKind(),
+			namespace: accessor.GetNamespace(),
+			name:      accessor.GetName(),
+		}
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		unique = append(unique, obj)
+	}
+	return unique
 }
