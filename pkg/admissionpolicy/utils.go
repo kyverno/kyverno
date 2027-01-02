@@ -7,8 +7,13 @@ import (
 
 	"github.com/kyverno/kyverno/pkg/auth/checker"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
+	restmapperutils "github.com/kyverno/kyverno/pkg/utils/restmapper"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes"
@@ -159,6 +164,97 @@ func parameterNotFoundResponse(policyName string, ruleType engineapi.RuleType, a
 		return engineapi.RuleSkip(policyName, ruleType, "no parameters matched and failurePolicy is Ignore", nil)
 	}
 	return engineapi.RuleError(policyName, ruleType, "no parameters matched for policy binding with Deny parameterNotFoundAction", nil, nil)
+}
+
+func offlineParamScope(paramKind *admissionregistrationv1.ParamKind) (isNamespaced, scopeKnown bool) {
+	if paramKind == nil {
+		return false, false
+	}
+	mapper, err := restmapperutils.GetRESTMapper(nil)
+	if err != nil {
+		return false, false
+	}
+	gvk := schema.FromAPIVersionAndKind(paramKind.APIVersion, paramKind.Kind)
+	mapping, err := mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+	if err != nil {
+		return false, false
+	}
+	return mapping.Scope.Name() == meta.RESTScopeNameNamespace, true
+}
+
+func matchOfflineParams(
+	params []runtime.Object,
+	paramKind *admissionregistrationv1.ParamKind,
+	ref *admissionregistrationv1.ParamRef,
+	targetNamespace string,
+	isNamespaced, scopeKnown bool,
+) runtime.Object {
+	paramList := &unstructured.UnstructuredList{}
+	for _, param := range params {
+		unstructuredMap, err := runtime.DefaultUnstructuredConverter.ToUnstructured(param)
+		if err != nil {
+			continue
+		}
+		obj := &unstructured.Unstructured{Object: unstructuredMap}
+		if matchesOfflineParam(obj, paramKind, ref, targetNamespace, isNamespaced, scopeKnown) {
+			// if there is no selector, the binding will match the first resource only. match the first resource and exit
+			if ref.Selector == nil {
+				return obj
+			}
+			paramList.Items = append(paramList.Items, *obj)
+		}
+	}
+	if len(paramList.Items) != 0 {
+		return paramList
+	}
+	return nil
+}
+
+func matchesOfflineParam(
+	obj *unstructured.Unstructured,
+	paramKind *admissionregistrationv1.ParamKind,
+	ref *admissionregistrationv1.ParamRef,
+	targetNamespace string,
+	isNamespaced, scopeKnown bool,
+) bool {
+	if ref == nil {
+		return false
+	}
+	if paramKind != nil {
+		wantGVK := schema.FromAPIVersionAndKind(paramKind.APIVersion, paramKind.Kind)
+		if obj.GroupVersionKind() != wantGVK {
+			return false
+		}
+	}
+	if ref.Namespace != "" {
+		if scopeKnown && !isNamespaced {
+			return false
+		}
+		if obj.GetNamespace() != ref.Namespace {
+			return false
+		}
+	} else if scopeKnown {
+		if isNamespaced {
+			if targetNamespace == "" || obj.GetNamespace() != targetNamespace {
+				return false
+			}
+		} else if obj.GetNamespace() != "" {
+			return false
+		}
+	} else if obj.GetNamespace() != "" && obj.GetNamespace() != targetNamespace {
+		return false
+	}
+	if ref.Selector != nil {
+		selector, err := metav1.LabelSelectorAsSelector(ref.Selector)
+		if err != nil {
+			return false
+		}
+		return selector.Matches(labels.Set(obj.GetLabels()))
+	}
+	if ref.Name != "" {
+		return obj.GetName() == ref.Name
+	}
+	return false
 }
 
 // Collect params collects parameter resources from a live cluster

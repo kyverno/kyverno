@@ -17,7 +17,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/managedfields"
@@ -30,6 +29,19 @@ import (
 	"k8s.io/apiserver/pkg/admission/plugin/webhook/matchconditions"
 	celconfig "k8s.io/apiserver/pkg/apis/cel"
 )
+
+const mutationAppliedMessage = "mutation is successfully applied"
+
+// HasAppliedMutation reports whether any rule in a MutatingAdmissionPolicy response
+// evaluated and applied a mutation.
+func HasAppliedMutation(response engineapi.EngineResponse) bool {
+	for _, rule := range response.PolicyResponse.Rules {
+		if rule.Status() == engineapi.RuleStatusPass && rule.Message() == mutationAppliedMessage {
+			return true
+		}
+	}
+	return false
+}
 
 func Mutate(
 	data *engineapi.MutatingAdmissionPolicyData,
@@ -216,6 +228,14 @@ func processMAPWithoutClient(policy *admissionregistrationv1beta1.MutatingAdmiss
 		}
 	}
 
+	targetNamespace := ""
+	if namespace != nil {
+		targetNamespace = namespace.Name
+	}
+	paramKind := convertParamKind(policy.Spec.ParamKind)
+	isNamespaced, scopeKnown := offlineParamScope(paramKind)
+	var errorResp engineapi.PolicyResponse
+
 	for i, binding := range bindings {
 		if binding.Spec.MatchResources != nil {
 			matchResources := ConvertMatchResources(binding.Spec.MatchResources)
@@ -229,36 +249,14 @@ func processMAPWithoutClient(policy *admissionregistrationv1beta1.MutatingAdmiss
 			}
 		}
 		if binding.Spec.ParamRef != nil {
-			var matchedParams runtime.Object
-			paramList := &unstructured.UnstructuredList{}
-			for _, param := range params {
-				unstructuredMap, _ := runtime.DefaultUnstructuredConverter.ToUnstructured(param)
-				obj := &unstructured.Unstructured{Object: unstructuredMap}
-				if matchesSelector(obj, convertParamRef(binding.Spec.ParamRef)) {
-					// if there is no selector, the binding will match the first resource only. match the first resource and exit
-					if binding.Spec.ParamRef.Selector == nil {
-						matchedParams = obj
-						break
-					}
-					paramList.Items = append(paramList.Items, *obj)
-				}
-			}
-			// if there were resources in the parameter list, use it as the matched params
-			if len(paramList.Items) != 0 {
-				matchedParams = paramList
-			}
-
-			ref := binding.Spec.ParamRef
-			if matchedParams == nil && policy.Spec.ParamKind != nil {
-				ruleResp := parameterNotFoundResponse(policy.Name, engineapi.Mutation, (*admissionregistrationv1.ParameterNotFoundActionType)(ref.ParameterNotFoundAction), (*admissionregistrationv1.FailurePolicyType)(policy.Spec.FailurePolicy)).
-					WithMAPBinding(&bindings[i]).
-					WithSkipReason(engineapi.SkipReasonParameterNotFound)
+			ref := convertParamRef(binding.Spec.ParamRef)
+			matchedParams := matchOfflineParams(params, paramKind, ref, targetNamespace, isNamespaced, scopeKnown)
+			if matchedParams == nil && paramKind != nil {
+				ruleResp := parameterNotFoundResponse(policy.Name, engineapi.Mutation, ref.ParameterNotFoundAction, (*admissionregistrationv1.FailurePolicyType)(policy.Spec.FailurePolicy)).
+					WithMAPBinding(&bindings[i])
+				er.PolicyResponse.Add(engineapi.ExecutionStats{}, *ruleResp)
 				if ruleResp.Status() == engineapi.RuleStatusError {
-					er.PolicyResponse.Add(engineapi.ExecutionStats{}, *ruleResp)
-					return initialResponse.WithPolicyResponse(er.PolicyResponse), nil
-				}
-				if er.IsEmpty() {
-					er.PolicyResponse.Add(engineapi.ExecutionStats{}, *ruleResp)
+					errorResp.Add(engineapi.ExecutionStats{}, *ruleResp)
 				}
 				continue
 			}
@@ -269,7 +267,13 @@ func processMAPWithoutClient(policy *admissionregistrationv1beta1.MutatingAdmiss
 				continue
 			}
 			resource = newEr.PatchedResource
-			er = newEr
+			er = er.WithPatchedResource(newEr.PatchedResource)
+			for _, rule := range newEr.PolicyResponse.Rules {
+				er.PolicyResponse.Add(rule.Stats(), rule)
+				if rule.Status() == engineapi.RuleStatusError {
+					errorResp.Add(rule.Stats(), rule)
+				}
+			}
 		} else {
 			newEr, err := mutateResource(policy, &bindings[i], resource, nil, gvr, namespace, a, backgroundScan)
 			if err != nil {
@@ -277,28 +281,23 @@ func processMAPWithoutClient(policy *admissionregistrationv1beta1.MutatingAdmiss
 				continue
 			}
 			resource = newEr.PatchedResource
-			er = newEr
+			er = er.WithPatchedResource(newEr.PatchedResource)
+			for _, rule := range newEr.PolicyResponse.Rules {
+				er.PolicyResponse.Add(rule.Stats(), rule)
+				if rule.Status() == engineapi.RuleStatusError {
+					errorResp.Add(rule.Stats(), rule)
+				}
+			}
 		}
+	}
+	if len(errorResp.Rules) > 0 {
+		return initialResponse.WithPolicyResponse(errorResp), nil
 	}
 	return er, nil
 }
 
 func matchesSelector(obj *unstructured.Unstructured, ref *admissionregistrationv1.ParamRef) bool {
-	if ref.Namespace != "" && obj.GetNamespace() != ref.Namespace {
-		return false
-	}
-	if ref.Selector != nil {
-		selector, _ := metav1.LabelSelectorAsSelector(ref.Selector)
-		return selector.Matches(labels.Set(obj.GetLabels()))
-	}
-	matches := false
-	if ref.Namespace != "" {
-		matches = obj.GetNamespace() == ref.Namespace
-	}
-	if ref.Name != "" {
-		matches = obj.GetName() == ref.Name
-	}
-	return matches
+	return matchesOfflineParam(obj, nil, ref, "", false, false)
 }
 
 func mutateResource(
@@ -388,7 +387,7 @@ func mutateResource(
 			mapLogger.V(2).Info("mutation not applied during background scan for mutatingadmissionpolicy", "policy", policy.GetName(), "resource", fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName()))
 			ruleResp = engineapi.RuleFail(policy.GetName(), engineapi.Mutation, "mutation is not applied", nil)
 		} else {
-			ruleResp = engineapi.RulePass(policy.GetName(), engineapi.Mutation, "mutation is successfully applied", nil)
+			ruleResp = engineapi.RulePass(policy.GetName(), engineapi.Mutation, mutationAppliedMessage, nil)
 		}
 	}
 

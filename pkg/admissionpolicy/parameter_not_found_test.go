@@ -17,27 +17,32 @@ func TestOfflineParameterNotFound(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		name               string
-		action             *admissionregistrationv1.ParameterNotFoundActionType
-		failurePolicy      *admissionregistrationv1.FailurePolicyType
-		selector           bool
-		bindExisting       bool
-		bindExistingAfter  bool
-		validationStatuses []engineapi.RuleStatus
-		mutationStatuses   []engineapi.RuleStatus
-		wantReplicas       int64
+		name                   string
+		action                 *admissionregistrationv1.ParameterNotFoundActionType
+		failurePolicy          *admissionregistrationv1.FailurePolicyType
+		selector               bool
+		bindExisting           bool
+		bindExistingAfter      bool
+		validationStatuses     []engineapi.RuleStatus
+		validationBindingNames []string
+		mutationStatuses       []engineapi.RuleStatus
+		mutationBindingNames   []string
+		wantReplicas           int64
+		wantAppliedMutation    bool
 	}{
-		{"allow missing name", ptr.To(admissionregistrationv1.AllowAction), ptr.To(admissionregistrationv1.Fail), false, false, false, []engineapi.RuleStatus{engineapi.RuleStatusPass}, []engineapi.RuleStatus{engineapi.RuleStatusPass}, 10},
-		{"allow empty selector match", ptr.To(admissionregistrationv1.AllowAction), ptr.To(admissionregistrationv1.Fail), true, false, false, []engineapi.RuleStatus{engineapi.RuleStatusPass}, []engineapi.RuleStatus{engineapi.RuleStatusPass}, 10},
-		{"deny missing name", ptr.To(admissionregistrationv1.DenyAction), ptr.To(admissionregistrationv1.Fail), false, false, false, []engineapi.RuleStatus{engineapi.RuleStatusError}, []engineapi.RuleStatus{engineapi.RuleStatusError}, 10},
-		{"omitted action defaults to deny", nil, ptr.To(admissionregistrationv1.Fail), false, false, false, []engineapi.RuleStatus{engineapi.RuleStatusError}, []engineapi.RuleStatus{engineapi.RuleStatusError}, 10},
-		{"omitted action with ignore failure policy", nil, ptr.To(admissionregistrationv1.Ignore), false, false, false, []engineapi.RuleStatus{engineapi.RuleStatusSkip}, []engineapi.RuleStatus{engineapi.RuleStatusSkip}, 10},
-		{"deny with default failure policy", ptr.To(admissionregistrationv1.DenyAction), nil, true, false, false, []engineapi.RuleStatus{engineapi.RuleStatusError}, []engineapi.RuleStatus{engineapi.RuleStatusError}, 10},
-		{"deny with ignore failure policy", ptr.To(admissionregistrationv1.DenyAction), ptr.To(admissionregistrationv1.Ignore), true, false, false, []engineapi.RuleStatus{engineapi.RuleStatusSkip}, []engineapi.RuleStatus{engineapi.RuleStatusSkip}, 10},
-		{"allow preserves previous result", ptr.To(admissionregistrationv1.AllowAction), ptr.To(admissionregistrationv1.Fail), false, true, false, []engineapi.RuleStatus{engineapi.RuleStatusFail}, []engineapi.RuleStatus{engineapi.RuleStatusPass}, 99},
-		{"allow continues to later matching binding", ptr.To(admissionregistrationv1.AllowAction), ptr.To(admissionregistrationv1.Fail), false, false, true, []engineapi.RuleStatus{engineapi.RuleStatusFail}, []engineapi.RuleStatus{engineapi.RuleStatusPass}, 99},
-		{"deny with ignore continues to later matching binding", ptr.To(admissionregistrationv1.DenyAction), ptr.To(admissionregistrationv1.Ignore), false, false, true, []engineapi.RuleStatus{engineapi.RuleStatusFail}, []engineapi.RuleStatus{engineapi.RuleStatusPass}, 99},
-		{"deny discards previous mutation and preserves prior rule response", ptr.To(admissionregistrationv1.DenyAction), ptr.To(admissionregistrationv1.Fail), true, true, false, []engineapi.RuleStatus{engineapi.RuleStatusFail, engineapi.RuleStatusError}, []engineapi.RuleStatus{engineapi.RuleStatusPass, engineapi.RuleStatusError}, 10},
+		{"allow missing name", ptr.To(admissionregistrationv1.AllowAction), ptr.To(admissionregistrationv1.Fail), false, false, false, []engineapi.RuleStatus{engineapi.RuleStatusPass}, []string{"missing"}, []engineapi.RuleStatus{engineapi.RuleStatusPass}, []string{"missing"}, 10, false},
+		{"allow empty selector match", ptr.To(admissionregistrationv1.AllowAction), ptr.To(admissionregistrationv1.Fail), true, false, false, []engineapi.RuleStatus{engineapi.RuleStatusPass}, []string{"missing"}, []engineapi.RuleStatus{engineapi.RuleStatusPass}, []string{"missing"}, 10, false},
+		{"deny missing name", ptr.To(admissionregistrationv1.DenyAction), ptr.To(admissionregistrationv1.Fail), false, false, false, []engineapi.RuleStatus{engineapi.RuleStatusError}, []string{"missing"}, []engineapi.RuleStatus{engineapi.RuleStatusError}, []string{"missing"}, 10, false},
+		{"omitted action defaults to deny", nil, ptr.To(admissionregistrationv1.Fail), false, false, false, []engineapi.RuleStatus{engineapi.RuleStatusError}, []string{"missing"}, []engineapi.RuleStatus{engineapi.RuleStatusError}, []string{"missing"}, 10, false},
+		{"omitted action with ignore failure policy", nil, ptr.To(admissionregistrationv1.Ignore), false, false, false, []engineapi.RuleStatus{engineapi.RuleStatusSkip}, []string{"missing"}, []engineapi.RuleStatus{engineapi.RuleStatusSkip}, []string{"missing"}, 10, false},
+		{"deny with default failure policy", ptr.To(admissionregistrationv1.DenyAction), nil, true, false, false, []engineapi.RuleStatus{engineapi.RuleStatusError}, []string{"missing"}, []engineapi.RuleStatus{engineapi.RuleStatusError}, []string{"missing"}, 10, false},
+		{"deny with ignore failure policy", ptr.To(admissionregistrationv1.DenyAction), ptr.To(admissionregistrationv1.Ignore), true, false, false, []engineapi.RuleStatus{engineapi.RuleStatusSkip}, []string{"missing"}, []engineapi.RuleStatus{engineapi.RuleStatusSkip}, []string{"missing"}, 10, false},
+		{"allow preserves previous result", ptr.To(admissionregistrationv1.AllowAction), ptr.To(admissionregistrationv1.Fail), false, true, false, []engineapi.RuleStatus{engineapi.RuleStatusFail, engineapi.RuleStatusPass}, []string{"existing", "missing"}, []engineapi.RuleStatus{engineapi.RuleStatusPass, engineapi.RuleStatusPass}, []string{"existing", "missing"}, 99, true},
+		{"allow continues to later matching binding", ptr.To(admissionregistrationv1.AllowAction), ptr.To(admissionregistrationv1.Fail), false, false, true, []engineapi.RuleStatus{engineapi.RuleStatusPass, engineapi.RuleStatusFail}, []string{"missing", "existing"}, []engineapi.RuleStatus{engineapi.RuleStatusPass, engineapi.RuleStatusPass}, []string{"missing", "existing"}, 99, true},
+		{"deny with ignore after matching binding", ptr.To(admissionregistrationv1.DenyAction), ptr.To(admissionregistrationv1.Ignore), false, true, false, []engineapi.RuleStatus{engineapi.RuleStatusFail, engineapi.RuleStatusSkip}, []string{"existing", "missing"}, []engineapi.RuleStatus{engineapi.RuleStatusPass, engineapi.RuleStatusSkip}, []string{"existing", "missing"}, 99, true},
+		{"deny with ignore continues to later matching binding", ptr.To(admissionregistrationv1.DenyAction), ptr.To(admissionregistrationv1.Ignore), false, false, true, []engineapi.RuleStatus{engineapi.RuleStatusSkip, engineapi.RuleStatusFail}, []string{"missing", "existing"}, []engineapi.RuleStatus{engineapi.RuleStatusSkip, engineapi.RuleStatusPass}, []string{"missing", "existing"}, 99, true},
+		{"deny after matching binding discards rolled-back pass", ptr.To(admissionregistrationv1.DenyAction), ptr.To(admissionregistrationv1.Fail), true, true, false, []engineapi.RuleStatus{engineapi.RuleStatusFail, engineapi.RuleStatusError}, []string{"existing", "missing"}, []engineapi.RuleStatus{engineapi.RuleStatusError}, []string{"missing"}, 10, false},
+		{"deny before matching binding evaluates later VAP binding and rolls back MAP", ptr.To(admissionregistrationv1.DenyAction), ptr.To(admissionregistrationv1.Fail), true, false, true, []engineapi.RuleStatus{engineapi.RuleStatusError, engineapi.RuleStatusFail}, []string{"missing", "existing"}, []engineapi.RuleStatus{engineapi.RuleStatusError}, []string{"missing"}, 10, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -97,10 +102,7 @@ func TestOfflineParameterNotFound(t *testing.T) {
 				require.Len(t, response.PolicyResponse.Rules, len(tc.validationStatuses))
 				for i, wantStatus := range tc.validationStatuses {
 					require.Equal(t, wantStatus, response.PolicyResponse.Rules[i].Status())
-				}
-				if len(tc.validationStatuses) == 2 {
-					require.Equal(t, "existing", response.PolicyResponse.Rules[0].ValidatingAdmissionPolicyBinding().Name)
-					require.Equal(t, "missing", response.PolicyResponse.Rules[1].ValidatingAdmissionPolicyBinding().Name)
+					require.Equal(t, tc.validationBindingNames[i], response.PolicyResponse.Rules[i].ValidatingAdmissionPolicyBinding().Name)
 				}
 			})
 
@@ -142,11 +144,9 @@ func TestOfflineParameterNotFound(t *testing.T) {
 				require.Len(t, response.PolicyResponse.Rules, len(tc.mutationStatuses))
 				for i, wantStatus := range tc.mutationStatuses {
 					require.Equal(t, wantStatus, response.PolicyResponse.Rules[i].Status())
+					require.Equal(t, tc.mutationBindingNames[i], response.PolicyResponse.Rules[i].MutatingAdmissionPolicyBinding().Name)
 				}
-				if len(tc.mutationStatuses) == 2 {
-					require.Equal(t, "existing", response.PolicyResponse.Rules[0].MutatingAdmissionPolicyBinding().Name)
-					require.Equal(t, "missing", response.PolicyResponse.Rules[1].MutatingAdmissionPolicyBinding().Name)
-				}
+				require.Equal(t, tc.wantAppliedMutation, HasAppliedMutation(response))
 				replicas, found, err := unstructured.NestedInt64(response.PatchedResource.Object, "spec", "replicas")
 				require.NoError(t, err)
 				require.True(t, found)
@@ -262,6 +262,379 @@ func TestOfflineParameterNotFoundSkipsUnmatchedPolicyConstraints(t *testing.T) {
 				response, err := Mutate(data, resource, resource.GroupVersionKind(), gvr, nil, nil, nil, true, false)
 				require.NoError(t, err)
 				require.True(t, response.IsEmpty())
+			})
+		})
+	}
+}
+
+func TestOfflineParameterNotFoundMultiBindingOrder(t *testing.T) {
+	t.Parallel()
+
+	resource := unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "apps/v1", "kind": "Deployment",
+		"metadata": map[string]interface{}{"name": "workload", "namespace": "default"},
+		"spec":     map[string]interface{}{"replicas": int64(10)},
+	}}
+	gvr := schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
+
+	for _, tc := range []struct {
+		name               string
+		actions            []admissionregistrationv1.ParameterNotFoundActionType
+		wantVAPStatuses    []engineapi.RuleStatus
+		wantVAPBindings    []string
+		wantMAPStatuses    []engineapi.RuleStatus
+		wantMAPBindings    []string
+		wantAppliedMutated bool
+	}{
+		{
+			name:            "allow then allow keeps both rules",
+			actions:         []admissionregistrationv1.ParameterNotFoundActionType{admissionregistrationv1.AllowAction, admissionregistrationv1.AllowAction},
+			wantVAPStatuses: []engineapi.RuleStatus{engineapi.RuleStatusPass, engineapi.RuleStatusPass},
+			wantVAPBindings: []string{"b0", "b1"},
+			wantMAPStatuses: []engineapi.RuleStatus{engineapi.RuleStatusPass, engineapi.RuleStatusPass},
+			wantMAPBindings: []string{"b0", "b1"},
+		},
+		{
+			name:            "allow then deny",
+			actions:         []admissionregistrationv1.ParameterNotFoundActionType{admissionregistrationv1.AllowAction, admissionregistrationv1.DenyAction},
+			wantVAPStatuses: []engineapi.RuleStatus{engineapi.RuleStatusPass, engineapi.RuleStatusError},
+			wantVAPBindings: []string{"b0", "b1"},
+			wantMAPStatuses: []engineapi.RuleStatus{engineapi.RuleStatusError},
+			wantMAPBindings: []string{"b1"},
+		},
+		{
+			name:            "deny then allow",
+			actions:         []admissionregistrationv1.ParameterNotFoundActionType{admissionregistrationv1.DenyAction, admissionregistrationv1.AllowAction},
+			wantVAPStatuses: []engineapi.RuleStatus{engineapi.RuleStatusError, engineapi.RuleStatusPass},
+			wantVAPBindings: []string{"b0", "b1"},
+			wantMAPStatuses: []engineapi.RuleStatus{engineapi.RuleStatusError},
+			wantMAPBindings: []string{"b0"},
+		},
+		{
+			name:            "deny then deny keeps both errors",
+			actions:         []admissionregistrationv1.ParameterNotFoundActionType{admissionregistrationv1.DenyAction, admissionregistrationv1.DenyAction},
+			wantVAPStatuses: []engineapi.RuleStatus{engineapi.RuleStatusError, engineapi.RuleStatusError},
+			wantVAPBindings: []string{"b0", "b1"},
+			wantMAPStatuses: []engineapi.RuleStatus{engineapi.RuleStatusError, engineapi.RuleStatusError},
+			wantMAPBindings: []string{"b0", "b1"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			t.Run("validation", func(t *testing.T) {
+				t.Parallel()
+
+				policy := &admissionregistrationv1.ValidatingAdmissionPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: "check-limits"},
+					Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
+						ParamKind:     &admissionregistrationv1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"},
+						FailurePolicy: ptr.To(admissionregistrationv1.Fail),
+						Validations:   []admissionregistrationv1.Validation{{Expression: "false"}},
+					},
+				}
+				data := engineapi.NewValidatingAdmissionPolicyData(policy)
+				for i, action := range tc.actions {
+					act := action
+					data.AddBinding(admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+						ObjectMeta: metav1.ObjectMeta{Name: []string{"b0", "b1"}[i]},
+						Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+							PolicyName:        policy.Name,
+							ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
+							ParamRef: &admissionregistrationv1.ParamRef{
+								Namespace:               "default",
+								Name:                    "missing",
+								ParameterNotFoundAction: &act,
+							},
+						},
+					})
+				}
+
+				resp, err := Validate(data, resource, resource.GroupVersionKind(), gvr, nil, nil, nil, true)
+				require.NoError(t, err)
+				require.Len(t, resp.PolicyResponse.Rules, len(tc.wantVAPStatuses))
+				for i, wantStatus := range tc.wantVAPStatuses {
+					require.Equal(t, wantStatus, resp.PolicyResponse.Rules[i].Status())
+					require.Equal(t, tc.wantVAPBindings[i], resp.PolicyResponse.Rules[i].ValidatingAdmissionPolicyBinding().Name)
+				}
+			})
+
+			t.Run("mutation", func(t *testing.T) {
+				t.Parallel()
+
+				policy := &admissionregistrationv1beta1.MutatingAdmissionPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: "set-replicas"},
+					Spec: admissionregistrationv1beta1.MutatingAdmissionPolicySpec{
+						ParamKind:     &admissionregistrationv1beta1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"},
+						FailurePolicy: ptr.To(admissionregistrationv1beta1.Fail),
+						Mutations: []admissionregistrationv1beta1.Mutation{{
+							PatchType:          admissionregistrationv1beta1.PatchTypeApplyConfiguration,
+							ApplyConfiguration: &admissionregistrationv1beta1.ApplyConfiguration{Expression: "Object{spec: Object.spec{replicas: 99}}"},
+						}},
+					},
+				}
+				data := engineapi.NewMutatingAdmissionPolicyData(policy)
+				for i, action := range tc.actions {
+					act := admissionregistrationv1beta1.ParameterNotFoundActionType(action)
+					data.AddBinding(admissionregistrationv1beta1.MutatingAdmissionPolicyBinding{
+						ObjectMeta: metav1.ObjectMeta{Name: []string{"b0", "b1"}[i]},
+						Spec: admissionregistrationv1beta1.MutatingAdmissionPolicyBindingSpec{
+							PolicyName: policy.Name,
+							ParamRef: &admissionregistrationv1beta1.ParamRef{
+								Namespace:               "default",
+								Name:                    "missing",
+								ParameterNotFoundAction: &act,
+							},
+						},
+					})
+				}
+
+				resp, err := Mutate(data, resource, resource.GroupVersionKind(), gvr, nil, nil, nil, true, false)
+				require.NoError(t, err)
+				require.Len(t, resp.PolicyResponse.Rules, len(tc.wantMAPStatuses))
+				for i, wantStatus := range tc.wantMAPStatuses {
+					require.Equal(t, wantStatus, resp.PolicyResponse.Rules[i].Status())
+					require.Equal(t, tc.wantMAPBindings[i], resp.PolicyResponse.Rules[i].MutatingAdmissionPolicyBinding().Name)
+				}
+				require.Equal(t, tc.wantAppliedMutated, HasAppliedMutation(resp))
+				replicas, found, err := unstructured.NestedInt64(resp.PatchedResource.Object, "spec", "replicas")
+				require.NoError(t, err)
+				require.True(t, found)
+				require.Equal(t, int64(10), replicas)
+			})
+		})
+	}
+}
+
+func TestOfflineParamKindAndNamespaceScoping(t *testing.T) {
+	t.Parallel()
+
+	deployment := unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "apps/v1", "kind": "Deployment",
+		"metadata": map[string]interface{}{"name": "workload", "namespace": "default"},
+		"spec":     map[string]interface{}{"replicas": int64(10)},
+	}}
+	deployGVR := schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
+	nsResource := unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "v1", "kind": "Namespace",
+		"metadata": map[string]interface{}{"name": "team-a"},
+	}}
+	nsGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "namespaces"}
+
+	secretParam := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "v1", "kind": "Secret",
+		"metadata": map[string]interface{}{"name": "limits", "namespace": "default"},
+	}}
+	foreignConfigMap := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "v1", "kind": "ConfigMap",
+		"metadata": map[string]interface{}{"name": "limits", "namespace": "other", "labels": map[string]interface{}{"purpose": "limits"}},
+	}}
+	defaultConfigMap := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "v1", "kind": "ConfigMap",
+		"metadata": map[string]interface{}{"name": "limits", "namespace": "default", "labels": map[string]interface{}{"purpose": "limits"}},
+	}}
+	clusterRoleParam := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole",
+		"metadata": map[string]interface{}{"name": "limits"},
+	}}
+	crdV2Param := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "example.com/v2", "kind": "Limit",
+		"metadata": map[string]interface{}{"name": "limits", "namespace": "default"},
+	}}
+
+	for _, tc := range []struct {
+		name              string
+		resource          unstructured.Unstructured
+		gvr               schema.GroupVersionResource
+		paramKind         *admissionregistrationv1.ParamKind
+		paramRef          *admissionregistrationv1.ParamRef
+		params            []*unstructured.Unstructured
+		wantVAPStatus     engineapi.RuleStatus
+		wantMAPStatus     engineapi.RuleStatus
+		wantMAPReplicas   int64
+		wantAppliedMutate bool
+	}{
+		{
+			name:            "wrong paramKind kind triggers parameterNotFoundAction",
+			resource:        deployment,
+			gvr:             deployGVR,
+			paramKind:       &admissionregistrationv1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"},
+			paramRef:        &admissionregistrationv1.ParamRef{Name: "limits", Namespace: "default", ParameterNotFoundAction: ptr.To(admissionregistrationv1.DenyAction)},
+			params:          []*unstructured.Unstructured{secretParam},
+			wantVAPStatus:   engineapi.RuleStatusError,
+			wantMAPStatus:   engineapi.RuleStatusError,
+			wantMAPReplicas: 10,
+		},
+		{
+			name:            "wrong paramKind apiVersion triggers parameterNotFoundAction",
+			resource:        deployment,
+			gvr:             deployGVR,
+			paramKind:       &admissionregistrationv1.ParamKind{APIVersion: "example.com/v1", Kind: "Limit"},
+			paramRef:        &admissionregistrationv1.ParamRef{Name: "limits", Namespace: "default", ParameterNotFoundAction: ptr.To(admissionregistrationv1.DenyAction)},
+			params:          []*unstructured.Unstructured{crdV2Param},
+			wantVAPStatus:   engineapi.RuleStatusError,
+			wantMAPStatus:   engineapi.RuleStatusError,
+			wantMAPReplicas: 10,
+		},
+		{
+			name:            "omitted paramRef.namespace does not match param in another namespace",
+			resource:        deployment,
+			gvr:             deployGVR,
+			paramKind:       &admissionregistrationv1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"},
+			paramRef:        &admissionregistrationv1.ParamRef{Name: "limits", ParameterNotFoundAction: ptr.To(admissionregistrationv1.DenyAction)},
+			params:          []*unstructured.Unstructured{foreignConfigMap},
+			wantVAPStatus:   engineapi.RuleStatusError,
+			wantMAPStatus:   engineapi.RuleStatusError,
+			wantMAPReplicas: 10,
+		},
+		{
+			name:      "omitted paramRef.namespace selector does not match param in another namespace",
+			resource:  deployment,
+			gvr:       deployGVR,
+			paramKind: &admissionregistrationv1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"},
+			paramRef: &admissionregistrationv1.ParamRef{
+				Selector:                &metav1.LabelSelector{MatchLabels: map[string]string{"purpose": "limits"}},
+				ParameterNotFoundAction: ptr.To(admissionregistrationv1.DenyAction),
+			},
+			params:          []*unstructured.Unstructured{foreignConfigMap},
+			wantVAPStatus:   engineapi.RuleStatusError,
+			wantMAPStatus:   engineapi.RuleStatusError,
+			wantMAPReplicas: 10,
+		},
+		{
+			name:              "omitted paramRef.namespace matches param in target resource namespace",
+			resource:          deployment,
+			gvr:               deployGVR,
+			paramKind:         &admissionregistrationv1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"},
+			paramRef:          &admissionregistrationv1.ParamRef{Name: "limits", ParameterNotFoundAction: ptr.To(admissionregistrationv1.DenyAction)},
+			params:            []*unstructured.Unstructured{foreignConfigMap, defaultConfigMap},
+			wantVAPStatus:     engineapi.RuleStatusFail,
+			wantMAPStatus:     engineapi.RuleStatusPass,
+			wantMAPReplicas:   99,
+			wantAppliedMutate: true,
+		},
+		{
+			name:            "omitted paramRef.namespace does not match namespaced param for cluster-scoped resource",
+			resource:        nsResource,
+			gvr:             nsGVR,
+			paramKind:       &admissionregistrationv1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"},
+			paramRef:        &admissionregistrationv1.ParamRef{Name: "limits", ParameterNotFoundAction: ptr.To(admissionregistrationv1.DenyAction)},
+			params:          []*unstructured.Unstructured{defaultConfigMap},
+			wantVAPStatus:   engineapi.RuleStatusError,
+			wantMAPStatus:   engineapi.RuleStatusError,
+			wantMAPReplicas: 0,
+		},
+		{
+			name:              "cluster-scoped paramKind matches namespaced target when paramRef.namespace is omitted",
+			resource:          deployment,
+			gvr:               deployGVR,
+			paramKind:         &admissionregistrationv1.ParamKind{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "ClusterRole"},
+			paramRef:          &admissionregistrationv1.ParamRef{Name: "limits", ParameterNotFoundAction: ptr.To(admissionregistrationv1.DenyAction)},
+			params:            []*unstructured.Unstructured{clusterRoleParam},
+			wantVAPStatus:     engineapi.RuleStatusFail,
+			wantMAPStatus:     engineapi.RuleStatusPass,
+			wantMAPReplicas:   99,
+			wantAppliedMutate: true,
+		},
+		{
+			name:            "cluster-scoped paramKind rejects explicit paramRef.namespace",
+			resource:        deployment,
+			gvr:             deployGVR,
+			paramKind:       &admissionregistrationv1.ParamKind{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "ClusterRole"},
+			paramRef:        &admissionregistrationv1.ParamRef{Name: "limits", Namespace: "default", ParameterNotFoundAction: ptr.To(admissionregistrationv1.DenyAction)},
+			params:          []*unstructured.Unstructured{clusterRoleParam},
+			wantVAPStatus:   engineapi.RuleStatusError,
+			wantMAPStatus:   engineapi.RuleStatusError,
+			wantMAPReplicas: 10,
+		},
+		{
+			name:      "invalid label selector does not panic and triggers parameterNotFoundAction",
+			resource:  deployment,
+			gvr:       deployGVR,
+			paramKind: &admissionregistrationv1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"},
+			paramRef: &admissionregistrationv1.ParamRef{
+				Namespace: "default",
+				Selector: &metav1.LabelSelector{
+					MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "purpose", Operator: "InvalidOp"}},
+				},
+				ParameterNotFoundAction: ptr.To(admissionregistrationv1.DenyAction),
+			},
+			params:          []*unstructured.Unstructured{defaultConfigMap},
+			wantVAPStatus:   engineapi.RuleStatusError,
+			wantMAPStatus:   engineapi.RuleStatusError,
+			wantMAPReplicas: 10,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			t.Run("validation", func(t *testing.T) {
+				t.Parallel()
+
+				policy := &admissionregistrationv1.ValidatingAdmissionPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: "check-limits"},
+					Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
+						ParamKind:     tc.paramKind,
+						FailurePolicy: ptr.To(admissionregistrationv1.Fail),
+						Validations:   []admissionregistrationv1.Validation{{Expression: "false"}},
+					},
+				}
+				binding := admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+					ObjectMeta: metav1.ObjectMeta{Name: "binding"},
+					Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+						PolicyName:        policy.Name,
+						ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
+						ParamRef:          tc.paramRef,
+					},
+				}
+				data := engineapi.NewValidatingAdmissionPolicyData(policy, binding)
+				for _, p := range tc.params {
+					data.AddParam(p.DeepCopy())
+				}
+
+				resp, err := Validate(data, tc.resource, tc.resource.GroupVersionKind(), tc.gvr, nil, nil, nil, true)
+				require.NoError(t, err)
+				require.Len(t, resp.PolicyResponse.Rules, 1)
+				require.Equal(t, tc.wantVAPStatus, resp.PolicyResponse.Rules[0].Status())
+			})
+
+			t.Run("mutation", func(t *testing.T) {
+				t.Parallel()
+
+				policy := &admissionregistrationv1beta1.MutatingAdmissionPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: "set-replicas"},
+					Spec: admissionregistrationv1beta1.MutatingAdmissionPolicySpec{
+						ParamKind:     &admissionregistrationv1beta1.ParamKind{APIVersion: tc.paramKind.APIVersion, Kind: tc.paramKind.Kind},
+						FailurePolicy: ptr.To(admissionregistrationv1beta1.Fail),
+						Mutations: []admissionregistrationv1beta1.Mutation{{
+							PatchType:          admissionregistrationv1beta1.PatchTypeApplyConfiguration,
+							ApplyConfiguration: &admissionregistrationv1beta1.ApplyConfiguration{Expression: "Object{spec: Object.spec{replicas: 99}}"},
+						}},
+					},
+				}
+				binding := admissionregistrationv1beta1.MutatingAdmissionPolicyBinding{
+					ObjectMeta: metav1.ObjectMeta{Name: "binding"},
+					Spec: admissionregistrationv1beta1.MutatingAdmissionPolicyBindingSpec{
+						PolicyName: policy.Name,
+						ParamRef:   convertParamRefToBeta(tc.paramRef),
+					},
+				}
+				data := engineapi.NewMutatingAdmissionPolicyData(policy, binding)
+				for _, p := range tc.params {
+					data.AddParam(p.DeepCopy())
+				}
+
+				resp, err := Mutate(data, tc.resource, tc.resource.GroupVersionKind(), tc.gvr, nil, nil, nil, true, false)
+				require.NoError(t, err)
+				require.Len(t, resp.PolicyResponse.Rules, 1)
+				require.Equal(t, tc.wantMAPStatus, resp.PolicyResponse.Rules[0].Status())
+				require.Equal(t, tc.wantAppliedMutate, HasAppliedMutation(resp))
+				if tc.wantMAPReplicas > 0 {
+					replicas, found, err := unstructured.NestedInt64(resp.PatchedResource.Object, "spec", "replicas")
+					require.NoError(t, err)
+					require.True(t, found)
+					require.Equal(t, tc.wantMAPReplicas, replicas)
+				}
 			})
 		})
 	}

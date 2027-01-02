@@ -249,6 +249,48 @@ spec:
 		{"missing parameter with Deny", "Fail", "missing", "Deny", "", "pass: 0, fail: 0, warn: 0, error: 1, skip: 0", false, true},
 		{"missing parameter with Deny and Ignore", "Ignore", "missing", "Deny", "", "pass: 0, fail: 0, warn: 0, error: 0, skip: 1", false, false},
 		{
+			name:          "two missing-parameter bindings with Allow",
+			failurePolicy: "Fail",
+			parameter:     "missing",
+			action:        "Allow",
+			extraBinding: `---
+apiVersion: admissionregistration.k8s.io/v1alpha1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: keep-replicas-missing-2
+spec:
+  policyName: keep-replicas
+  paramRef:
+    name: missing-2
+    namespace: trusted
+    parameterNotFoundAction: Allow
+`,
+			wantSummary: "pass: 2, fail: 0, warn: 0, error: 0, skip: 0",
+			wantSuccess: false,
+			wantError:   false,
+		},
+		{
+			name:          "matched parameter followed by missing parameter with Allow",
+			failurePolicy: "Fail",
+			parameter:     "replica-limits",
+			action:        "Allow",
+			extraBinding: `---
+apiVersion: admissionregistration.k8s.io/v1alpha1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: keep-replicas-missing
+spec:
+  policyName: keep-replicas
+  paramRef:
+    name: missing
+    namespace: trusted
+    parameterNotFoundAction: Allow
+`,
+			wantSummary: "pass: 2, fail: 0, warn: 0, error: 0, skip: 0",
+			wantSuccess: true,
+			wantError:   false,
+		},
+		{
 			name:          "matched parameter followed by missing parameter with Deny",
 			failurePolicy: "Fail",
 			parameter:     "replica-limits",
@@ -265,7 +307,7 @@ spec:
     namespace: trusted
     parameterNotFoundAction: Deny
 `,
-			wantSummary: "pass: 1, fail: 0, warn: 0, error: 1, skip: 0",
+			wantSummary: "pass: 0, fail: 0, warn: 0, error: 1, skip: 0",
 			wantSuccess: false,
 			wantError:   true,
 		},
@@ -289,6 +331,42 @@ spec:
 			assert.Equal(t, tc.wantSuccess, strings.Contains(out.String(), successMessage), out.String())
 		})
 	}
+
+	t.Run("skipped via matchConditions", func(t *testing.T) {
+		const skipPolicy = `
+apiVersion: admissionregistration.k8s.io/v1alpha1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: skip-via-match-conditions
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [apps]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [deployments]
+  matchConditions:
+  - name: never-match
+    expression: 'false'
+  mutations:
+  - patchType: ApplyConfiguration
+    applyConfiguration:
+      expression: 'Object{spec: Object.spec{replicas: 99}}'
+`
+		policyPath := filepath.Join(t.TempDir(), "policy.yaml")
+		require.NoError(t, os.WriteFile(policyPath, []byte(skipPolicy), 0o600))
+
+		cmd := Command()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs([]string{policyPath, "--resource", filepath.Join(fixtures, "resource.yaml"), "--remove-color"})
+		require.NoError(t, cmd.Execute())
+		assert.Contains(t, out.String(), "pass: 0, fail: 0, warn: 0, error: 0, skip: 1")
+		assert.NotContains(t, out.String(), successMessage)
+	})
 }
 
 func TestValidatingAdmissionPolicyOutputWithParameter(t *testing.T) {

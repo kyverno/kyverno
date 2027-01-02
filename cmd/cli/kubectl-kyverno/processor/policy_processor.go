@@ -197,14 +197,12 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 				if mutateResponse.IsEmpty() {
 					continue
 				}
-				rules := mutateResponse.PolicyResponse.Rules
-				if (len(rules) == 1 && rules[0].SkipReason() == engineapi.SkipReasonParameterNotFound) ||
-					slices.ContainsFunc(rules, func(rule engineapi.RuleResponse) bool {
-						return rule.Status() == engineapi.RuleStatusError && rule.SkipReason() == engineapi.SkipReasonParameterNotFound
-					}) {
+				if admissionpolicy.HasAppliedMutation(mutateResponse) {
+					if err := p.processMutateEngineResponse(mutateResponse, resPath); err != nil {
+						log.Log.Error(err, "failed to log MAP mutation")
+					}
+				} else {
 					p.Rc.addMutateResponse(mutateResponse)
-				} else if err := p.processMutateEngineResponse(mutateResponse, resPath); err != nil {
-					log.Log.Error(err, "failed to log MAP mutation")
 				}
 				resource = mutateResponse.PatchedResource
 				responses = append(responses, mutateResponse)

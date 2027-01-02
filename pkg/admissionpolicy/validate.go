@@ -321,6 +321,12 @@ func processVAPWithoutClient(policy *admissionregistrationv1.ValidatingAdmission
 		}
 	}
 
+	targetNamespace := ""
+	if namespace != nil {
+		targetNamespace = namespace.Name
+	}
+	isNamespaced, scopeKnown := offlineParamScope(policy.Spec.ParamKind)
+
 	for i, binding := range bindings {
 		if binding.Spec.MatchResources != nil {
 			bindingMatches, err := matcher.Match(&celmatching.MatchCriteria{Constraints: binding.Spec.MatchResources}, a, namespace)
@@ -333,35 +339,11 @@ func processVAPWithoutClient(policy *admissionregistrationv1.ValidatingAdmission
 			}
 		}
 		if binding.Spec.ParamRef != nil {
-			var matchedParams runtime.Object
-			paramList := &unstructured.UnstructuredList{}
-			for _, param := range params {
-				unstructuredMap, _ := runtime.DefaultUnstructuredConverter.ToUnstructured(param)
-				obj := &unstructured.Unstructured{Object: unstructuredMap}
-				if matchesSelector(obj, binding.Spec.ParamRef) {
-					// if there is no selector, the binding will match the first resource only. match the first resource and exit
-					if binding.Spec.ParamRef.Selector == nil {
-						matchedParams = obj
-						break
-					}
-					paramList.Items = append(paramList.Items, *obj)
-				}
-			}
-			// if there were resources in the parameter list, use it as the matched params
-			if len(paramList.Items) != 0 {
-				matchedParams = paramList
-			}
-
 			ref := binding.Spec.ParamRef
+			matchedParams := matchOfflineParams(params, policy.Spec.ParamKind, ref, targetNamespace, isNamespaced, scopeKnown)
 			if matchedParams == nil && policy.Spec.ParamKind != nil {
 				ruleResp := parameterNotFoundResponse(policy.Name, engineapi.Validation, ref.ParameterNotFoundAction, policy.Spec.FailurePolicy).WithVAPBinding(&bindings[i])
-				if ruleResp.Status() == engineapi.RuleStatusError {
-					er.PolicyResponse.Add(engineapi.ExecutionStats{}, *ruleResp)
-					return er, nil
-				}
-				if er.IsEmpty() {
-					er.PolicyResponse.Add(engineapi.ExecutionStats{}, *ruleResp)
-				}
+				er.PolicyResponse.Add(engineapi.ExecutionStats{}, *ruleResp)
 				continue
 			}
 
@@ -370,14 +352,18 @@ func processVAPWithoutClient(policy *admissionregistrationv1.ValidatingAdmission
 				vapLogger.Error(err, "failed to validate resource with params for validatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
 				continue
 			}
-			er = engineResponse
+			for _, rule := range engineResponse.PolicyResponse.Rules {
+				er.PolicyResponse.Add(rule.Stats(), rule)
+			}
 		} else {
 			engineResponse, err := validateResource(policy, &bindings[i], resource, nil, namespace, a)
 			if err != nil {
 				vapLogger.Error(err, "failed to validate resource for validatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
 				continue
 			}
-			er = engineResponse
+			for _, rule := range engineResponse.PolicyResponse.Rules {
+				er.PolicyResponse.Add(rule.Stats(), rule)
+			}
 		}
 	}
 	return er, nil
