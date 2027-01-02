@@ -132,6 +132,11 @@ results:
 }
 
 func TestCommand_SaveWithLoadError(t *testing.T) {
+	origNoColor := fatihcolor.NoColor
+	t.Cleanup(func() {
+		fatihcolor.NoColor = origNoColor
+		color.Init(origNoColor)
+	})
 	const (
 		// uses the deprecated name field, so it needs to be fixed
 		fixable = `apiVersion: cli.kyverno.io/v1alpha1
@@ -212,6 +217,11 @@ resources:
 }
 
 func TestCommand_SaveWithLoadErrorInOtherFile(t *testing.T) {
+	origNoColor := fatihcolor.NoColor
+	t.Cleanup(func() {
+		fatihcolor.NoColor = origNoColor
+		color.Init(origNoColor)
+	})
 	const (
 		broken = `apiVersion: cli.kyverno.io/v1alpha1
 kind: Test
