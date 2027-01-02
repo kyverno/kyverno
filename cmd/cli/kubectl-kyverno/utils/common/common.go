@@ -39,8 +39,45 @@ func GetResourceAccordingToResourcePath(
 	resourceOptions loader.ResourceOptions,
 	showPerformance bool,
 ) (resources []*unstructured.Unstructured, err error) {
+	return getResourcesAccordingToResourcePath(out, fs, resourcePaths, cluster, policies, dClient, namespace, policyReport, clusterWideResources, policyResourcePath, resourceOptions, showPerformance, false)
+}
+
+// GetParameterResourcesAccordingToResourcePath loads admission policy parameter resources
+// without injecting a default namespace into kinds whose scope is unknown.
+func GetParameterResourcesAccordingToResourcePath(
+	out io.Writer,
+	fs billy.Filesystem,
+	resourcePaths []string,
+	cluster bool,
+	policies []engineapi.GenericPolicy,
+	dClient dclient.Interface,
+	namespace string,
+	policyReport bool,
+	clusterWideResources bool,
+	policyResourcePath string,
+	resourceOptions loader.ResourceOptions,
+	showPerformance bool,
+) (resources []*unstructured.Unstructured, err error) {
+	return getResourcesAccordingToResourcePath(out, fs, resourcePaths, cluster, policies, dClient, namespace, policyReport, clusterWideResources, policyResourcePath, resourceOptions, showPerformance, true)
+}
+
+func getResourcesAccordingToResourcePath(
+	out io.Writer,
+	fs billy.Filesystem,
+	resourcePaths []string,
+	cluster bool,
+	policies []engineapi.GenericPolicy,
+	dClient dclient.Interface,
+	namespace string,
+	policyReport bool,
+	clusterWideResources bool,
+	policyResourcePath string,
+	resourceOptions loader.ResourceOptions,
+	showPerformance bool,
+	preserveUnknownNamespace bool,
+) (resources []*unstructured.Unstructured, err error) {
 	if fs != nil {
-		resources, err = GetResourcesWithTest(out, fs, resourcePaths, policyResourcePath)
+		resources, err = getResourcesWithTest(out, fs, resourcePaths, policyResourcePath, preserveUnknownNamespace)
 		if err != nil {
 			return nil, fmt.Errorf("failed to extract the resources (%w)", err)
 		}
@@ -54,7 +91,11 @@ func GetResourceAccordingToResourcePath(
 				}
 
 				yamlBytes := []byte(resourceStr)
-				resources, err = resource.GetUnstructuredResources(yamlBytes)
+				if preserveUnknownNamespace {
+					resources, err = resource.GetUnstructuredParameterResources(yamlBytes)
+				} else {
+					resources, err = resource.GetUnstructuredResources(yamlBytes)
+				}
 				if err != nil {
 					return nil, fmt.Errorf("failed to extract the resources (%w)", err)
 				}
@@ -82,16 +123,17 @@ func GetResourceAccordingToResourcePath(
 			}
 			if clusterWideResources {
 				fetcher := &ResourceFetcher{
-					Out:                  out,
-					Policies:             policies,
-					ResourcePaths:        resourcePaths,
-					Client:               dClient,
-					Cluster:              cluster,
-					Namespace:            "",
-					PolicyReport:         policyReport,
-					ClusterWideResources: clusterWideResources,
-					ResourceOptions:      resourceOptions,
-					ShowPerformance:      showPerformance,
+					Out:                      out,
+					Policies:                 policies,
+					ResourcePaths:            resourcePaths,
+					Client:                   dClient,
+					Cluster:                  cluster,
+					Namespace:                "",
+					PolicyReport:             policyReport,
+					ClusterWideResources:     clusterWideResources,
+					ResourceOptions:          resourceOptions,
+					ShowPerformance:          showPerformance,
+					PreserveUnknownNamespace: preserveUnknownNamespace,
 				}
 				resources, err := fetcher.GetResources()
 				if err != nil {
@@ -102,16 +144,17 @@ func GetResourceAccordingToResourcePath(
 				}
 			}
 			fetcher := &ResourceFetcher{
-				Out:                  out,
-				Policies:             policies,
-				ResourcePaths:        resourcePaths,
-				Client:               dClient,
-				Cluster:              cluster,
-				Namespace:            namespace,
-				PolicyReport:         policyReport,
-				ClusterWideResources: false,
-				ResourceOptions:      resourceOptions,
-				ShowPerformance:      showPerformance,
+				Out:                      out,
+				Policies:                 policies,
+				ResourcePaths:            resourcePaths,
+				Client:                   dClient,
+				Cluster:                  cluster,
+				Namespace:                namespace,
+				PolicyReport:             policyReport,
+				ClusterWideResources:     false,
+				ResourceOptions:          resourceOptions,
+				ShowPerformance:          showPerformance,
+				PreserveUnknownNamespace: preserveUnknownNamespace,
 			}
 			namespaceResources, err := fetcher.GetResources()
 			if err != nil {
@@ -185,13 +228,17 @@ func LoadCrdsFromPath(path string) error {
 		return err
 	}
 
+	return RegisterCRDs(crds)
+}
+
+func RegisterCRDs(crds []*apiv1.CustomResourceDefinition) error {
 	if len(crds) > 0 {
-		apiGroupResources := []*restmapper.APIGroupResources{}
+		apiGroupResources := make([]*restmapper.APIGroupResources, 0, len(crds))
 		for _, crd := range crds {
 			apiGroupResources = append(apiGroupResources, apiGroupResourcesFromCRD(crd))
 		}
 
-		if err = addResourceGroups(apiGroupResources); err != nil {
+		if err := addResourceGroups(apiGroupResources); err != nil {
 			return err
 		}
 	}

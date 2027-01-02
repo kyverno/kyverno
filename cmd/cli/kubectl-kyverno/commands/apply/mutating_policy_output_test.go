@@ -434,3 +434,235 @@ spec:
 		})
 	}
 }
+
+func TestCustomClusterScopedParameterInApply(t *testing.T) {
+	const prodDeployment = `
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: workload
+  namespace: prod
+spec:
+  replicas: 10
+  selector:
+    matchLabels:
+      app: workload
+  template:
+    metadata:
+      labels:
+        app: workload
+    spec:
+      containers:
+      - name: app
+        image: nginx:latest
+`
+	const clusterLimitCRD = `
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: clusterlimits.withcrd.example.com
+spec:
+  group: withcrd.example.com
+  names:
+    kind: ClusterLimit
+    listKind: ClusterLimitList
+    plural: clusterlimits
+    singular: clusterlimit
+  scope: Cluster
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        x-kubernetes-preserve-unknown-fields: true
+`
+	const namespacedLimitCRD = `
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: namespacedlimits.namespacedcrd.example.com
+spec:
+  group: namespacedcrd.example.com
+  names:
+    kind: NamespacedLimit
+    listKind: NamespacedLimitList
+    plural: namespacedlimits
+    singular: namespacedlimit
+  scope: Namespaced
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        x-kubernetes-preserve-unknown-fields: true
+`
+	const vapTemplate = `
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: check-custom-limit
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: %s
+    kind: %s
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [apps]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [deployments]
+  validations:
+  - expression: object.spec.replicas <= params.spec.maxReplicas
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: check-custom-limit
+spec:
+  policyName: check-custom-limit
+  validationActions: [Deny]
+  paramRef:
+    name: global-limits
+    parameterNotFoundAction: Deny
+`
+	const mapTemplate = `
+apiVersion: admissionregistration.k8s.io/v1alpha1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: apply-custom-limit
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  paramKind:
+    apiVersion: %s
+    kind: %s
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [apps]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [deployments]
+  mutations:
+  - patchType: ApplyConfiguration
+    applyConfiguration:
+      expression: 'Object{spec: Object.spec{replicas: params.spec.maxReplicas}}'
+---
+apiVersion: admissionregistration.k8s.io/v1alpha1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: apply-custom-limit
+spec:
+  policyName: apply-custom-limit
+  paramRef:
+    name: global-limits
+    parameterNotFoundAction: Deny
+`
+	const paramTemplate = `
+apiVersion: %s
+kind: %s
+metadata:
+  name: global-limits
+spec:
+  maxReplicas: 5
+`
+
+	for _, tc := range []struct {
+		name        string
+		apiVersion  string
+		kind        string
+		crdYAML     string
+		wantVAPSum  string
+		wantVAPErr  string
+		wantMAPSum  string
+		wantMAPErr  string
+		wantMutated bool
+	}{
+		{
+			name:        "custom cluster-scoped parameter without CRD matches target outside default",
+			apiVersion:  "nocrd.example.com/v1",
+			kind:        "ClusterLimit",
+			wantVAPSum:  "pass: 0, fail: 1, warn: 0, error: 0, skip: 0",
+			wantVAPErr:  "exit as there are policy violations",
+			wantMAPSum:  "pass: 1, fail: 0, warn: 0, error: 0, skip: 0",
+			wantMutated: true,
+		},
+		{
+			name:        "custom cluster-scoped parameter with CRD matches target outside default",
+			apiVersion:  "withcrd.example.com/v1",
+			kind:        "ClusterLimit",
+			crdYAML:     clusterLimitCRD,
+			wantVAPSum:  "pass: 0, fail: 1, warn: 0, error: 0, skip: 0",
+			wantVAPErr:  "exit as there are policy violations",
+			wantMAPSum:  "pass: 1, fail: 0, warn: 0, error: 0, skip: 0",
+			wantMutated: true,
+		},
+		{
+			name:        "custom namespaced parameter with CRD defaults to default and does not match prod target",
+			apiVersion:  "namespacedcrd.example.com/v1",
+			kind:        "NamespacedLimit",
+			crdYAML:     namespacedLimitCRD,
+			wantVAPSum:  "pass: 0, fail: 0, warn: 0, error: 1, skip: 0",
+			wantVAPErr:  "exit as there are policy errors",
+			wantMAPSum:  "pass: 0, fail: 0, warn: 0, error: 1, skip: 0",
+			wantMAPErr:  "exit as there are policy errors",
+			wantMutated: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			resourcePath := filepath.Join(dir, "deployment.yaml")
+			paramPath := filepath.Join(dir, "param.yaml")
+			vapPath := filepath.Join(dir, "vap.yaml")
+			mapPath := filepath.Join(dir, "map.yaml")
+			require.NoError(t, os.WriteFile(resourcePath, []byte(prodDeployment), 0o600))
+			require.NoError(t, os.WriteFile(paramPath, []byte(fmt.Sprintf(paramTemplate, tc.apiVersion, tc.kind)), 0o600))
+			require.NoError(t, os.WriteFile(vapPath, []byte(fmt.Sprintf(vapTemplate, tc.apiVersion, tc.kind)), 0o600))
+			require.NoError(t, os.WriteFile(mapPath, []byte(fmt.Sprintf(mapTemplate, tc.apiVersion, tc.kind)), 0o600))
+
+			extraArgs := []string{}
+			if tc.crdYAML != "" {
+				crdPath := filepath.Join(dir, "crd.yaml")
+				require.NoError(t, os.WriteFile(crdPath, []byte(tc.crdYAML), 0o600))
+				extraArgs = append(extraArgs, "--crd-paths", crdPath)
+			}
+
+			t.Run("validation", func(t *testing.T) {
+				cmd := Command()
+				var out bytes.Buffer
+				cmd.SetOut(&out)
+				cmd.SetErr(&out)
+				args := append([]string{vapPath, "--resource", resourcePath, "--parameter-resource", paramPath, "--remove-color"}, extraArgs...)
+				cmd.SetArgs(args)
+				err := cmd.Execute()
+				if tc.wantVAPErr != "" {
+					require.EqualError(t, err, tc.wantVAPErr)
+				} else {
+					require.NoError(t, err)
+				}
+				assert.Contains(t, out.String(), tc.wantVAPSum)
+			})
+
+			t.Run("mutation", func(t *testing.T) {
+				cmd := Command()
+				var out bytes.Buffer
+				cmd.SetOut(&out)
+				cmd.SetErr(&out)
+				args := append([]string{mapPath, "--resource", resourcePath, "--parameter-resource", paramPath, "--remove-color"}, extraArgs...)
+				cmd.SetArgs(args)
+				err := cmd.Execute()
+				if tc.wantMAPErr != "" {
+					require.EqualError(t, err, tc.wantMAPErr)
+				} else {
+					require.NoError(t, err)
+				}
+				assert.Contains(t, out.String(), tc.wantMAPSum)
+				assert.Equal(t, tc.wantMutated, strings.Contains(out.String(), "Mutation has been applied successfully"), out.String())
+			})
+		})
+	}
+}

@@ -366,7 +366,15 @@ func (c *ApplyCommandConfig) applyCommandHelper(ctx context.Context, out io.Writ
 	}
 	var parameterResources []*unstructured.Unstructured
 	if len(c.ParamResources) > 0 {
-		parameterResources, _, err = c.loadResources(out, c.ParamResources, genericPolicies, nil)
+		// Preload any valid CRDs so parameter loading knows custom resource scopes before parsing YAML.
+		// Errors are still handled by applyPolicyToResource to preserve ContinueOnFail behavior.
+		for _, crdPath := range c.CrdPaths {
+			if strings.TrimSpace(crdPath) == "" {
+				continue
+			}
+			_ = common.LoadCrdsFromPath(crdPath)
+		}
+		parameterResources, err = c.loadParameterResources(out, c.ParamResources, genericPolicies)
 		if err != nil {
 			return nil, nil, skippedInvalidPolicies, nil, err
 		}
@@ -1142,6 +1150,21 @@ func (c *ApplyCommandConfig) applyDeletingPolicies(
 	}
 
 	return responses, nil
+}
+
+func (c *ApplyCommandConfig) loadParameterResources(out io.Writer, paths []string, policies []engineapi.GenericPolicy) ([]*unstructured.Unstructured, error) {
+	resourceOptions := loader.ResourceOptions{
+		Namespace:       c.Namespace,
+		Concurrency:     c.Concurrent,
+		BatchSize:       c.BatchSize,
+		ContinueOnError: c.ContinueOnError,
+		Timeout:         5 * time.Minute,
+	}
+	resources, err := common.GetParameterResourcesAccordingToResourcePath(out, nil, paths, c.Cluster, policies, nil, c.Namespace, c.PolicyReport, c.ClusterWideResources, "", resourceOptions, c.ShowPerformance)
+	if err != nil {
+		return resources, fmt.Errorf("failed to load resources (%w)", err)
+	}
+	return test.ProcessResources(resources), nil
 }
 
 func (c *ApplyCommandConfig) loadResources(out io.Writer, paths []string, policies []engineapi.GenericPolicy, dClient dclient.Interface) ([]*unstructured.Unstructured, []*unstructured.Unstructured, error) {

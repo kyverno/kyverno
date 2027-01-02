@@ -278,36 +278,14 @@ func runTest(ctx context.Context, out io.Writer, testCase test.TestCase, registr
 		targetsObjectArr = append(targetsObjectArr, t)
 	}
 
-	parameterResourcesPath := path.GetFullPaths(testCase.Test.ParamResources, testDir, isGit)
-	paramResources, err := common.GetResourceAccordingToResourcePath(out, testCase.Fs, parameterResourcesPath, false, genericPolicies, dClient, "", false, false, testDir, loader.ResourceOptions{}, false)
-	if err != nil {
-		return nil, fmt.Errorf("error: failed to load parameter resources (%s)", err)
-	}
-	paramObjectsArr := []runtime.Object{}
-	for _, p := range paramResources {
-		paramObjectsArr = append(paramObjectsArr, p)
-	}
-
-	allObjects := append(uniquesObjectArr, targetsObjectArr...)
-	allObjects = append(allObjects, paramObjectsArr...)
-
-	cl := cluster.NewFake()
-	dClient, err = cl.DClient(allObjects)
-	if err != nil {
-		dClient, err = dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{}, targetsObjectArr...)
-		if err != nil {
-			return nil, err
-		}
-		dClient.SetDiscovery(dclient.NewFakeDiscoveryClient(nil))
-	}
-
 	var cmResolver engineapi.ConfigmapResolver
 	var restMapper meta.RESTMapper
 	var crdPaths []string
+	var allCRDs []*apiextensionsv1.CustomResourceDefinition
+	var clusterObjects []runtime.Object
 	if len(testCase.Test.ClusterResources) > 0 {
 		fmt.Fprintln(out, "Loading Kubernetes resources", "...")
 
-		allCRDs := []*apiextensionsv1.CustomResourceDefinition{}
 		for _, p := range path.GetFullPaths(testCase.Test.ClusterResources, testDir, isGit) {
 			src, err := common.LoadYAML(testCase.Fs, p, func() *v1alpha1.ClusterResource {
 				return &v1alpha1.ClusterResource{}
@@ -331,10 +309,40 @@ func runTest(ctx context.Context, out io.Writer, testCase test.TestCase, registr
 			}
 			if len(src.Spec.Resources) > 0 {
 				for _, resource := range src.Spec.Resources {
-					allObjects = append(allObjects, resource)
+					clusterObjects = append(clusterObjects, resource)
 				}
 			}
 		}
+		if err := common.RegisterCRDs(allCRDs); err != nil {
+			return nil, fmt.Errorf("error: failed to register CRDs: %w", err)
+		}
+	}
+
+	parameterResourcesPath := path.GetFullPaths(testCase.Test.ParamResources, testDir, isGit)
+	paramResources, err := common.GetParameterResourcesAccordingToResourcePath(out, testCase.Fs, parameterResourcesPath, false, genericPolicies, dClient, "", false, false, testDir, loader.ResourceOptions{}, false)
+	if err != nil {
+		return nil, fmt.Errorf("error: failed to load parameter resources (%s)", err)
+	}
+	paramObjectsArr := []runtime.Object{}
+	for _, p := range paramResources {
+		paramObjectsArr = append(paramObjectsArr, p)
+	}
+
+	allObjects := append(uniquesObjectArr, targetsObjectArr...)
+	allObjects = append(allObjects, paramObjectsArr...)
+
+	cl := cluster.NewFake()
+	dClient, err = cl.DClient(allObjects)
+	if err != nil {
+		dClient, err = dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{}, targetsObjectArr...)
+		if err != nil {
+			return nil, err
+		}
+		dClient.SetDiscovery(dclient.NewFakeDiscoveryClient(nil))
+	}
+
+	if len(testCase.Test.ClusterResources) > 0 {
+		allObjects = append(allObjects, clusterObjects...)
 		restMapper = cl.RESTMapper(allCRDs)
 		for _, crd := range allCRDs {
 			allObjects = append(allObjects, crd)

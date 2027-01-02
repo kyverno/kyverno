@@ -32,16 +32,17 @@ type resourceTypeInfo struct {
 	subresourceMap map[schema.GroupVersionKind]v1alpha1.Subresource
 }
 type ResourceFetcher struct {
-	Out                  io.Writer
-	Policies             []engineapi.GenericPolicy
-	ResourcePaths        []string
-	Client               dclient.Interface
-	Cluster              bool
-	Namespace            string
-	PolicyReport         bool
-	ClusterWideResources bool
-	ResourceOptions      loader.ResourceOptions
-	ShowPerformance      bool
+	Out                      io.Writer
+	Policies                 []engineapi.GenericPolicy
+	ResourcePaths            []string
+	Client                   dclient.Interface
+	Cluster                  bool
+	Namespace                string
+	PolicyReport             bool
+	ClusterWideResources     bool
+	ResourceOptions          loader.ResourceOptions
+	ShowPerformance          bool
+	PreserveUnknownNamespace bool
 }
 
 // GetResources gets matched resources by the given policies
@@ -79,7 +80,12 @@ func (rf *ResourceFetcher) getFromLocalFiles() ([]*unstructured.Unstructured, er
 			continue
 		}
 
-		getResources, err := resource.GetUnstructuredResources(resourceBytes)
+		var getResources []*unstructured.Unstructured
+		if rf.PreserveUnknownNamespace {
+			getResources, err = resource.GetUnstructuredParameterResources(resourceBytes)
+		} else {
+			getResources, err = resource.GetUnstructuredResources(resourceBytes)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -329,6 +335,10 @@ func (rf *ResourceFetcher) listResources(
 
 // GetResourcesWithTest with gets matched resources by the given policies
 func GetResourcesWithTest(out io.Writer, fs billy.Filesystem, resourcePaths []string, policyResourcePath string) ([]*unstructured.Unstructured, error) {
+	return getResourcesWithTest(out, fs, resourcePaths, policyResourcePath, false)
+}
+
+func getResourcesWithTest(out io.Writer, fs billy.Filesystem, resourcePaths []string, policyResourcePath string, preserveUnknownNamespace bool) ([]*unstructured.Unstructured, error) {
 	resources := make([]*unstructured.Unstructured, 0)
 	if len(resourcePaths) > 0 {
 		for _, resourcePath := range resourcePaths {
@@ -348,7 +358,12 @@ func GetResourcesWithTest(out io.Writer, fs billy.Filesystem, resourcePaths []st
 				continue
 			}
 
-			getResources, err := resource.GetUnstructuredResources(resourceBytes)
+			var getResources []*unstructured.Unstructured
+			if preserveUnknownNamespace {
+				getResources, err = resource.GetUnstructuredParameterResources(resourceBytes)
+			} else {
+				getResources, err = resource.GetUnstructuredResources(resourceBytes)
+			}
 			if err != nil {
 				return nil, err
 			}

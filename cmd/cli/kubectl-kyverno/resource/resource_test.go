@@ -316,6 +316,85 @@ subjects:
 		t.Fatalf("expected cluster-scoped resource to be found, got error: %v", err)
 	}
 }
+
+func TestGetUnstructuredParameterResources_NamespaceDefaulting(t *testing.T) {
+	tests := []struct {
+		name          string
+		yaml          string
+		wantNamespace string
+	}{
+		{
+			name: "built-in namespaced kind defaults to default",
+			yaml: `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: limits
+data:
+  maxReplicas: "5"
+`,
+			wantNamespace: "default",
+		},
+		{
+			name: "built-in cluster-scoped kind stays unnamespaced",
+			yaml: `apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: limits
+`,
+			wantNamespace: "",
+		},
+		{
+			name: "unknown custom kind without namespace stays unnamespaced",
+			yaml: `apiVersion: custom.example.com/v1
+kind: ClusterLimit
+metadata:
+  name: limits
+spec:
+  maxReplicas: 5
+`,
+			wantNamespace: "",
+		},
+		{
+			name: "unknown custom kind preserves explicit namespace",
+			yaml: `apiVersion: custom.example.com/v1
+kind: NamespacedLimit
+metadata:
+  name: limits
+  namespace: team-a
+spec:
+  maxReplicas: 5
+`,
+			wantNamespace: "team-a",
+		},
+		{
+			name: "unknown custom kind preserves explicit default namespace",
+			yaml: `apiVersion: custom.example.com/v1
+kind: NamespacedLimit
+metadata:
+  name: limits
+  namespace: default
+spec:
+  maxReplicas: 5
+`,
+			wantNamespace: "default",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resources, err := GetUnstructuredParameterResources([]byte(tt.yaml))
+			if err != nil {
+				t.Fatalf("GetUnstructuredParameterResources() error = %v", err)
+			}
+			if len(resources) != 1 {
+				t.Fatalf("expected 1 resource, got %d", len(resources))
+			}
+			if got := resources[0].GetNamespace(); got != tt.wantNamespace {
+				t.Errorf("namespace = %q, want %q", got, tt.wantNamespace)
+			}
+		})
+	}
+}
 func TestGetFileBytesHTTP(t *testing.T) {
 	tests := []struct {
 		name       string

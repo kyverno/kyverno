@@ -235,6 +235,7 @@ func processMAPWithoutClient(policy *admissionregistrationv1beta1.MutatingAdmiss
 	paramKind := convertParamKind(policy.Spec.ParamKind)
 	isNamespaced, scopeKnown := offlineParamScope(paramKind)
 	var errorResp engineapi.PolicyResponse
+	currentAttr := a
 
 	for i, binding := range bindings {
 		if binding.Spec.MatchResources != nil {
@@ -261,12 +262,13 @@ func processMAPWithoutClient(policy *admissionregistrationv1beta1.MutatingAdmiss
 				continue
 			}
 
-			newEr, err := mutateResource(policy, &bindings[i], resource, matchedParams, gvr, namespace, a, backgroundScan)
+			newEr, err := mutateResource(policy, &bindings[i], resource, matchedParams, gvr, namespace, currentAttr, backgroundScan)
 			if err != nil {
 				mapLogger.Error(err, "failed to mutate resource for mutatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
 				continue
 			}
 			resource = newEr.PatchedResource
+			currentAttr = attributesWithObject(a, resource.DeepCopyObject())
 			er = er.WithPatchedResource(newEr.PatchedResource)
 			for _, rule := range newEr.PolicyResponse.Rules {
 				er.PolicyResponse.Add(rule.Stats(), rule)
@@ -275,12 +277,13 @@ func processMAPWithoutClient(policy *admissionregistrationv1beta1.MutatingAdmiss
 				}
 			}
 		} else {
-			newEr, err := mutateResource(policy, &bindings[i], resource, nil, gvr, namespace, a, backgroundScan)
+			newEr, err := mutateResource(policy, &bindings[i], resource, nil, gvr, namespace, currentAttr, backgroundScan)
 			if err != nil {
 				mapLogger.Error(err, "failed to mutate resource with params for mutatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
 				continue
 			}
 			resource = newEr.PatchedResource
+			currentAttr = attributesWithObject(a, resource.DeepCopyObject())
 			er = er.WithPatchedResource(newEr.PatchedResource)
 			for _, rule := range newEr.PolicyResponse.Rules {
 				er.PolicyResponse.Add(rule.Stats(), rule)
@@ -294,6 +297,22 @@ func processMAPWithoutClient(policy *admissionregistrationv1beta1.MutatingAdmiss
 		return initialResponse.WithPolicyResponse(errorResp), nil
 	}
 	return er, nil
+}
+
+func attributesWithObject(a admission.Attributes, obj runtime.Object) admission.Attributes {
+	return admission.NewAttributesRecord(
+		obj,
+		a.GetOldObject(),
+		a.GetKind(),
+		a.GetNamespace(),
+		a.GetName(),
+		a.GetResource(),
+		a.GetSubresource(),
+		a.GetOperation(),
+		a.GetOperationOptions(),
+		a.IsDryRun(),
+		a.GetUserInfo(),
+	)
 }
 
 func matchesSelector(obj *unstructured.Unstructured, ref *admissionregistrationv1.ParamRef) bool {

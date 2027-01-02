@@ -639,3 +639,100 @@ func TestOfflineParamKindAndNamespaceScoping(t *testing.T) {
 		})
 	}
 }
+
+func TestOfflineMAPMultiBindingChaining(t *testing.T) {
+	t.Parallel()
+
+	resource := unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "apps/v1", "kind": "Deployment",
+		"metadata": map[string]interface{}{"name": "workload", "namespace": "default"},
+		"spec":     map[string]interface{}{"replicas": int64(10)},
+	}}
+	gvr := schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
+	policy := &admissionregistrationv1beta1.MutatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "add-replicas"},
+		Spec: admissionregistrationv1beta1.MutatingAdmissionPolicySpec{
+			ParamKind:     &admissionregistrationv1beta1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"},
+			FailurePolicy: ptr.To(admissionregistrationv1beta1.Fail),
+			Mutations: []admissionregistrationv1beta1.Mutation{{
+				PatchType: admissionregistrationv1beta1.PatchTypeApplyConfiguration,
+				ApplyConfiguration: &admissionregistrationv1beta1.ApplyConfiguration{
+					Expression: "Object{spec: Object.spec{replicas: object.spec.replicas + int(params.data.delta)}}",
+				},
+			}},
+		},
+	}
+	param1 := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "v1", "kind": "ConfigMap",
+		"metadata": map[string]interface{}{"name": "delta-1", "namespace": "default"},
+		"data":     map[string]interface{}{"delta": "5"},
+	}}
+	param2 := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "v1", "kind": "ConfigMap",
+		"metadata": map[string]interface{}{"name": "delta-2", "namespace": "default"},
+		"data":     map[string]interface{}{"delta": "7"},
+	}}
+
+	binding := func(name, paramName string, action *admissionregistrationv1beta1.ParameterNotFoundActionType) admissionregistrationv1beta1.MutatingAdmissionPolicyBinding {
+		return admissionregistrationv1beta1.MutatingAdmissionPolicyBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: admissionregistrationv1beta1.MutatingAdmissionPolicyBindingSpec{
+				PolicyName: policy.Name,
+				ParamRef: &admissionregistrationv1beta1.ParamRef{
+					Name:                    paramName,
+					Namespace:               "default",
+					ParameterNotFoundAction: action,
+				},
+			},
+		}
+	}
+
+	t.Run("chains patched object across bindings", func(t *testing.T) {
+		t.Parallel()
+
+		data := engineapi.NewMutatingAdmissionPolicyData(
+			policy,
+			binding("first", "delta-1", ptr.To(admissionregistrationv1beta1.DenyAction)),
+			binding("allow-missing", "missing", ptr.To(admissionregistrationv1beta1.AllowAction)),
+			binding("second", "delta-2", ptr.To(admissionregistrationv1beta1.DenyAction)),
+		)
+		data.AddParam(param1.DeepCopy())
+		data.AddParam(param2.DeepCopy())
+
+		resp, err := Mutate(data, resource, resource.GroupVersionKind(), gvr, nil, nil, nil, true, false)
+		require.NoError(t, err)
+		require.Len(t, resp.PolicyResponse.Rules, 3)
+		for _, r := range resp.PolicyResponse.Rules {
+			require.Equal(t, engineapi.RuleStatusPass, r.Status())
+		}
+		require.True(t, HasAppliedMutation(resp))
+		replicas, found, err := unstructured.NestedInt64(resp.PatchedResource.Object, "spec", "replicas")
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, int64(22), replicas)
+	})
+
+	t.Run("rolls back chained mutations when a later binding denies missing parameter", func(t *testing.T) {
+		t.Parallel()
+
+		data := engineapi.NewMutatingAdmissionPolicyData(
+			policy,
+			binding("first", "delta-1", ptr.To(admissionregistrationv1beta1.DenyAction)),
+			binding("second", "delta-2", ptr.To(admissionregistrationv1beta1.DenyAction)),
+			binding("deny-missing", "missing", ptr.To(admissionregistrationv1beta1.DenyAction)),
+		)
+		data.AddParam(param1.DeepCopy())
+		data.AddParam(param2.DeepCopy())
+
+		resp, err := Mutate(data, resource, resource.GroupVersionKind(), gvr, nil, nil, nil, true, false)
+		require.NoError(t, err)
+		require.Len(t, resp.PolicyResponse.Rules, 1)
+		require.Equal(t, engineapi.RuleStatusError, resp.PolicyResponse.Rules[0].Status())
+		require.Equal(t, "deny-missing", resp.PolicyResponse.Rules[0].MutatingAdmissionPolicyBinding().Name)
+		require.False(t, HasAppliedMutation(resp))
+		replicas, found, err := unstructured.NestedInt64(resp.PatchedResource.Object, "spec", "replicas")
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, int64(10), replicas)
+	})
+}
