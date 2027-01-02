@@ -269,4 +269,51 @@ func TestBuildForJSONPoliciesValidation_MutateExistingRolloutGate(t *testing.T) 
 		assert.Equal(t, config.NamespacedMutatingPolicyValidateWebhookName+"-fail", vwc.Webhooks[1].Name)
 		assert.Equal(t, newCA, vwc.Webhooks[1].ClientConfig.CABundle, "CA bundle must be refreshed for namespaced webhook")
 	})
+
+	t.Run("separates ignore and fail basic policy paths to avoid duplicate URs", func(t *testing.T) {
+		deploy := testDeployment(2, 2, 3, 3, 3, 3)
+		ignoreMPOL := eligibleMPOL.DeepCopy()
+		ignoreMPOL.Name = "pol-ignore"
+		ignoreMPOL.Spec.FailurePolicy = ptr.To(admissionregistrationv1.Ignore)
+		failMPOL := eligibleMPOL.DeepCopy()
+		failMPOL.Name = "pol-fail"
+		failMPOL.Spec.FailurePolicy = ptr.To(admissionregistrationv1.Fail)
+
+		c, _ := newMutateExistingTestController(
+			t,
+			deploy,
+			[]*policiesv1beta1.MutatingPolicy{ignoreMPOL, failMPOL},
+			nil,
+		)
+		vwc := &admissionregistrationv1.ValidatingWebhookConfiguration{}
+		_, err := c.buildForJSONPoliciesValidation(config.NewDefaultConfiguration(false), nil, vwc)
+		require.NoError(t, err)
+		require.Len(t, vwc.Webhooks, 2)
+
+		assert.Equal(t, config.MutatingPolicyValidateWebhookName+"-fail", vwc.Webhooks[0].Name)
+		require.NotNil(t, vwc.Webhooks[0].ClientConfig.Service)
+		require.NotNil(t, vwc.Webhooks[0].ClientConfig.Service.Path)
+		assert.Equal(t, "/mpol-existing/pol-fail", *vwc.Webhooks[0].ClientConfig.Service.Path)
+
+		assert.Equal(t, config.MutatingPolicyValidateWebhookName+"-ignore", vwc.Webhooks[1].Name)
+		require.NotNil(t, vwc.Webhooks[1].ClientConfig.Service)
+		require.NotNil(t, vwc.Webhooks[1].ClientConfig.Service.Path)
+		assert.Equal(t, "/mpol-existing/pol-ignore", *vwc.Webhooks[1].ClientConfig.Service.Path)
+	})
+
+	t.Run("registers mutate-existing webhooks when deployment is not found", func(t *testing.T) {
+		c, q := newMutateExistingTestController(
+			t,
+			nil,
+			[]*policiesv1beta1.MutatingPolicy{eligibleMPOL},
+			[]*policiesv1beta1.NamespacedMutatingPolicy{eligibleNMPOL},
+		)
+		vwc := &admissionregistrationv1.ValidatingWebhookConfiguration{}
+		_, err := c.buildForJSONPoliciesValidation(config.NewDefaultConfiguration(false), nil, vwc)
+		require.NoError(t, err)
+		require.Len(t, vwc.Webhooks, 2, "must not block registration forever on NotFound deployment")
+		assert.Equal(t, config.MutatingPolicyValidateWebhookName+"-fail", vwc.Webhooks[0].Name)
+		assert.Equal(t, config.NamespacedMutatingPolicyValidateWebhookName+"-fail", vwc.Webhooks[1].Name)
+		assert.Empty(t, q.added, "must not loop enqueueResourceWebhooks on NotFound deployment")
+	})
 }
