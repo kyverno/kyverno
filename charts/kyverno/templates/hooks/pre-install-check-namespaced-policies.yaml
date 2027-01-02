@@ -1,4 +1,5 @@
-{{- if .Values.upgrade.namespacedPolicyCheck.enabled -}}
+{{- /* dig: --reuse-values from an older chart has no upgrade.namespacedPolicyCheck map */ -}}
+{{- if dig "namespacedPolicyCheck" "enabled" false (.Values.upgrade | default dict) -}}
 {{- if eq (include "kyverno.namespacedPolicies.disabledAnywhere" .) "true" -}}
 {{- if not .Values.upgrade.acknowledgeNamespacedPoliciesNotEnforced -}}
 {{- if not .Values.global.templating.enabled -}}

@@ -25,7 +25,8 @@ The upgrade gate uses it, so an override that disables namespaced policies for o
   {{- $values := index $.Values $controller -}}
   {{- if ne (toString $values.enabled) "false" -}}
     {{- $features := mergeOverwrite (deepCopy $.Values.features) (deepCopy ($values.featuresOverride | default dict)) -}}
-    {{- if not $features.namespacedPolicies.enabled -}}
+    {{- /* a missing map (values of an older chart kept by --reuse-values) means enabled, the default */ -}}
+    {{- if not (dig "namespacedPolicies" "enabled" true $features) -}}
       {{- $disabled = true -}}
     {{- end -}}
   {{- end -}}

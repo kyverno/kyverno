@@ -1,4 +1,7 @@
-{{- if .Values.upgrade.legacyPolicyCheck.enabled -}}
+{{- /* upgrade.legacyPolicyCheck is new in chart 3.10. A release upgraded with --reuse-values keeps the
+     values of the older chart, which have no such map: skip the hook Job then instead of failing the
+     render. The render-time check in validate-legacy-policies.yaml still blocks the upgrade. */ -}}
+{{- if dig "legacyPolicyCheck" "enabled" false (.Values.upgrade | default dict) -}}
 {{- if not .Values.upgrade.acknowledgeLegacyPoliciesNotEnforced -}}
 {{- if not .Values.global.templating.enabled -}}
 {{- $automountSAToken := .Values.upgrade.legacyPolicyCheck.serviceAccount.automountServiceAccountToken }}
