@@ -3639,3 +3639,173 @@ func TestProcess_WarningEventUsesObjectUIDNotAdmissionRequestUID(t *testing.T) {
 		})
 	}
 }
+
+// TestProcess_ExcludeResourceRules checks that mutate-existing does not write to targets
+// matched by excludeResourceRules (https://github.com/kyverno/kyverno/issues/19515).
+func TestProcess_ExcludeResourceRules(t *testing.T) {
+	configMaps := func(operation admissionregistrationv1.OperationType, names ...string) []admissionregistrationv1.NamedRuleWithOperations {
+		return []admissionregistrationv1.NamedRuleWithOperations{{
+			ResourceNames: names,
+			RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+				Operations: []admissionregistrationv1.OperationType{operation},
+				Rule: admissionregistrationv1.Rule{
+					APIGroups:   []string{""},
+					APIVersions: []string{"v1"},
+					Resources:   []string{"configmaps"},
+				},
+			},
+		}}
+	}
+	all := configMaps(admissionregistrationv1.Update)
+	excludeOnUpdate := configMaps(admissionregistrationv1.Update, "protected")
+	both := []string{"ConfigMap|default/control", "ConfigMap|default/protected"}
+	controlOnly := []string{"ConfigMap|default/control"}
+
+	tests := []struct {
+		name   string
+		match  admissionregistrationv1.MatchResources
+		target *policiesv1beta1.TargetMatchConstraints
+		want   []string
+	}{{
+		name:  "matchConstraints exclusion applies when it describes the targets",
+		match: admissionregistrationv1.MatchResources{ResourceRules: all, ExcludeResourceRules: excludeOnUpdate},
+		want:  controlOnly,
+	}, {
+		name:  "CREATE-only exclusion still protects the target",
+		match: admissionregistrationv1.MatchResources{ResourceRules: all, ExcludeResourceRules: configMaps(admissionregistrationv1.Create, "protected")},
+		want:  controlOnly,
+	}, {
+		name:  "targetMatchConstraints exclusion applies",
+		match: admissionregistrationv1.MatchResources{ResourceRules: all},
+		target: &policiesv1beta1.TargetMatchConstraints{
+			MatchResources: admissionregistrationv1.MatchResources{ResourceRules: all, ExcludeResourceRules: excludeOnUpdate},
+		},
+		want: controlOnly,
+	}, {
+		name:  "matchConstraints exclusion is ignored when targets are defined separately",
+		match: admissionregistrationv1.MatchResources{ResourceRules: all, ExcludeResourceRules: excludeOnUpdate},
+		target: &policiesv1beta1.TargetMatchConstraints{
+			MatchResources: admissionregistrationv1.MatchResources{ResourceRules: all},
+		},
+		want: both,
+	}}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			scheme.AddKnownTypeWithName(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}, &unstructured.Unstructured{})
+			scheme.AddKnownTypeWithName(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMapList"}, &unstructured.UnstructuredList{})
+			fakeClient, err := dclient.NewFakeClient(scheme,
+				map[schema.GroupVersionResource]string{{Version: "v1", Resource: "configmaps"}: "ConfigMapList"},
+				unstructuredObj("v1", "ConfigMap", "default", "control"),
+				unstructuredObj("v1", "ConfigMap", "default", "protected"))
+			require.NoError(t, err)
+			fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "pods"}}))
+			client := &targetTrackingClient{Interface: fakeClient}
+
+			restMapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Version: "v1"}})
+			restMapper.Add(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}, meta.RESTScopeNamespace)
+
+			mpol := &policiesv1beta1.MutatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "exclusion"},
+				Spec: policiesv1beta1.MutatingPolicySpec{
+					MatchConstraints:       &tt.match,
+					TargetMatchConstraints: tt.target,
+				},
+			}
+			sc := &fakeStatusControl{}
+			p := NewProcessor(client, fake.NewSimpleClientset(mpol), labellingEngine{}, restMapper,
+				&libs.FakeContextProvider{}, sc, event.NewFake(), nil)
+
+			require.NoError(t, p.Process(&kyvernov2.UpdateRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "ur-exclusion", Namespace: "kyverno"},
+				Spec:       kyvernov2.UpdateRequestSpec{Policy: "exclusion"},
+			}))
+
+			assert.ElementsMatch(t, tt.want, client.writes)
+			assert.True(t, sc.successCalled)
+			assert.False(t, sc.failedCalled)
+		})
+	}
+}
+
+type expressionLabellingEngine struct{ labellingEngine }
+
+func (expressionLabellingEngine) GetCompiledPolicy(string) (mpolengine.Policy, error) {
+	return mpolengine.Policy{CompiledPolicy: &mpolcompiler.Policy{}}, nil
+}
+
+func TestProcess_ExcludeResourceRulesExpressionTarget(t *testing.T) {
+	exclude := []admissionregistrationv1.NamedRuleWithOperations{{
+		ResourceNames: []string{"protected"},
+		RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+			Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Update},
+			Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"configmaps"}},
+		},
+	}}
+	tests := []struct {
+		name          string
+		match, target []admissionregistrationv1.NamedRuleWithOperations
+		want          []string
+	}{
+		{name: "target exclusion applies", target: exclude},
+		{name: "trigger exclusion is ignored", match: exclude, want: []string{"ConfigMap|default/protected"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oldLibCtx := libs.LibraryContext
+			libCtx := libs.NewFakeContextProvider()
+			libs.LibraryContext = libCtx
+			defer func() { libs.LibraryContext = oldLibCtx }()
+			require.NoError(t, libCtx.AddResource(schema.GroupVersionResource{Version: "v1", Resource: "configmaps"},
+				unstructuredObj("v1", "ConfigMap", "default", "protected")))
+
+			scheme := runtime.NewScheme()
+			scheme.AddKnownTypeWithName(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}, &unstructured.Unstructured{})
+			scheme.AddKnownTypeWithName(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMapList"}, &unstructured.UnstructuredList{})
+			fakeClient, err := dclient.NewFakeClient(scheme,
+				map[schema.GroupVersionResource]string{{Version: "v1", Resource: "configmaps"}: "ConfigMapList"},
+				unstructuredObj("v1", "ConfigMap", "default", "protected"))
+			require.NoError(t, err)
+			fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "pods"}}))
+			client := &targetTrackingClient{Interface: fakeClient}
+
+			restMapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Version: "v1"}})
+			restMapper.Add(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}, meta.RESTScopeNamespace)
+
+			mpol := &policiesv1beta1.MutatingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "exclusion"},
+				Spec: policiesv1beta1.MutatingPolicySpec{
+					MatchConstraints: &admissionregistrationv1.MatchResources{ExcludeResourceRules: tt.match},
+					TargetMatchConstraints: &policiesv1beta1.TargetMatchConstraints{
+						Expression:     "resource.Get('v1', 'configmaps', 'default', 'protected')",
+						MatchResources: admissionregistrationv1.MatchResources{ExcludeResourceRules: tt.target},
+					},
+				},
+			}
+			raw, err := json.Marshal(unstructuredObj("v1", "ConfigMap", "default", "trigger").Object)
+			require.NoError(t, err)
+
+			sc := &fakeStatusControl{}
+			p := NewProcessor(client, fake.NewSimpleClientset(mpol), expressionLabellingEngine{}, restMapper,
+				&libs.FakeContextProvider{}, sc, event.NewFake(), nil)
+			require.NoError(t, p.Process(&kyvernov2.UpdateRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "ur-expression", Namespace: "kyverno"},
+				Spec: kyvernov2.UpdateRequestSpec{
+					Policy: "exclusion",
+					Context: kyvernov2.UpdateRequestSpecContext{
+						AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+							Operation: admissionv1.Delete,
+							AdmissionRequest: &admissionv1.AdmissionRequest{
+								Operation: admissionv1.Delete,
+								OldObject: runtime.RawExtension{Raw: raw},
+							},
+						},
+					},
+				},
+			}))
+			assert.ElementsMatch(t, tt.want, client.writes)
+			assert.False(t, sc.failedCalled)
+		})
+	}
+}

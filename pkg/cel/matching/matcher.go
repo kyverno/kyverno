@@ -76,6 +76,17 @@ func (m *matcher) Match(criteria matching.MatchCriteria, attr admission.Attribut
 	return true, nil
 }
 
+// IsExcluded reports whether attr matches any of the given exclude rules,
+// ignoring operations, as mutate-existing does when selecting targets.
+func IsExcluded(rules []admissionregistrationv1.NamedRuleWithOperations, attr admission.Attributes) (bool, error) {
+	anyOperation := make([]admissionregistrationv1.NamedRuleWithOperations, 0, len(rules))
+	for _, rule := range rules {
+		rule.Operations = []admissionregistrationv1.OperationType{admissionregistrationv1.OperationAll}
+		anyOperation = append(anyOperation, rule)
+	}
+	return matchesResourceRules(anyOperation, attr, false)
+}
+
 func matchesResourceRules(namedRules []admissionregistrationv1.NamedRuleWithOperations, attr admission.Attributes, allowGeneratedName bool) (bool, error) {
 	for _, namedRule := range namedRules {
 		rule := namedRule.RuleWithOperations

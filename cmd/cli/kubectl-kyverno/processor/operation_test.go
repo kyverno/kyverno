@@ -3,6 +3,8 @@ package processor
 import (
 	"testing"
 
+	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/apis/v1alpha1"
+	"github.com/kyverno/kyverno/cmd/cli/kubectl-kyverno/variables"
 	"github.com/stretchr/testify/assert"
 	admissionv1 "k8s.io/api/admission/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -97,6 +99,54 @@ func TestResolveOperation(t *testing.T) {
 	t.Run("explicit operation wins", func(t *testing.T) {
 		p := &PolicyProcessor{Operation: "DELETE"}
 		assert.Equal(t, "DELETE", p.resolveOperation())
+	})
+	t.Run("explicit operation overrides nested globalValues", func(t *testing.T) {
+		vars, err := variables.New(nil, nil, "", "", &v1alpha1.ValuesSpec{
+			GlobalValues: map[string]interface{}{
+				"request": map[string]interface{}{
+					"operation": "UPDATE",
+				},
+			},
+		})
+		assert.NoError(t, err)
+		p := &PolicyProcessor{Operation: "DELETE", Variables: vars}
+		assert.Equal(t, "DELETE", p.resolveOperation())
+	})
+	t.Run("falls back to nested globalValues operation", func(t *testing.T) {
+		vars, err := variables.New(nil, nil, "", "", &v1alpha1.ValuesSpec{
+			GlobalValues: map[string]interface{}{
+				"request": map[string]interface{}{
+					"operation": "UPDATE",
+				},
+			},
+		})
+		assert.NoError(t, err)
+		p := &PolicyProcessor{Variables: vars}
+		assert.Equal(t, "UPDATE", p.resolveOperation())
+	})
+	t.Run("nested CONNECT returns empty string", func(t *testing.T) {
+		vars, err := variables.New(nil, nil, "", "", &v1alpha1.ValuesSpec{
+			GlobalValues: map[string]interface{}{
+				"request": map[string]interface{}{
+					"operation": "CONNECT",
+				},
+			},
+		})
+		assert.NoError(t, err)
+		p := &PolicyProcessor{Variables: vars}
+		assert.Equal(t, "", p.resolveOperation())
+	})
+	t.Run("nested invalid operation returns empty string", func(t *testing.T) {
+		vars, err := variables.New(nil, nil, "", "", &v1alpha1.ValuesSpec{
+			GlobalValues: map[string]interface{}{
+				"request": map[string]interface{}{
+					"operation": "INVALID_OP",
+				},
+			},
+		})
+		assert.NoError(t, err)
+		p := &PolicyProcessor{Variables: vars}
+		assert.Equal(t, "", p.resolveOperation())
 	})
 	t.Run("empty without variables", func(t *testing.T) {
 		p := &PolicyProcessor{}
