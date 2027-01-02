@@ -3021,3 +3021,134 @@ spec:
 		})
 	}
 }
+
+func TestContinueOnFailIncrementsErrorCount(t *testing.T) {
+	t.Run("validating policy compile error on resource", func(t *testing.T) {
+		dir := t.TempDir()
+		policyFile := filepath.Join(dir, "pol.yaml")
+		resourceFile := filepath.Join(dir, "res.yaml")
+
+		policy := `apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: check-labels-bad
+spec:
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["apps"]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["deployments"]
+  validations:
+    - expression: "object.metadata.labels['env'] == "
+      message: "must be prod"
+`
+		resource := `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo
+  labels:
+    env: prod
+spec:
+  selector:
+    matchLabels:
+      app: demo
+  template:
+    metadata:
+      labels:
+        app: demo
+    spec:
+      containers:
+      - name: demo
+        image: nginx:latest
+`
+		require.NoError(t, os.WriteFile(policyFile, []byte(policy), 0o600))
+		require.NoError(t, os.WriteFile(resourceFile, []byte(resource), 0o600))
+
+		config := &ApplyCommandConfig{
+			PolicyPaths:    []string{policyFile},
+			ResourcePaths:  []string{resourceFile},
+			ContinueOnFail: true,
+		}
+		rc, _, _, _, err := config.applyCommandHelper(context.Background(), io.Discard)
+		require.NoError(t, err)
+		require.Equal(t, 1, rc.Error)
+		require.ErrorContains(t, exit(io.Discard, rc, 0, false), "policy errors")
+	})
+
+	t.Run("validating policy compile error on JSON payload", func(t *testing.T) {
+		dir := t.TempDir()
+		policyFile := filepath.Join(dir, "pol.yaml")
+		jsonFile := filepath.Join(dir, "payload.json")
+
+		policy := `apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: check-json-bad
+spec:
+  evaluation:
+    mode: JSON
+  validations:
+    - expression: "object.env == "
+      message: "must be prod"
+`
+		require.NoError(t, os.WriteFile(policyFile, []byte(policy), 0o600))
+		require.NoError(t, os.WriteFile(jsonFile, []byte(`{"env": "prod"}`), 0o600))
+
+		config := &ApplyCommandConfig{
+			PolicyPaths:    []string{policyFile},
+			JSONPaths:      []string{jsonFile},
+			ContinueOnFail: true,
+		}
+		rc, _, _, _, err := config.applyCommandHelper(context.Background(), io.Discard)
+		require.NoError(t, err)
+		require.Equal(t, 1, rc.Error)
+		require.ErrorContains(t, exit(io.Discard, rc, 0, false), "policy errors")
+	})
+
+	t.Run("image validating policy GVK mapping error on resource", func(t *testing.T) {
+		dir := t.TempDir()
+		policyFile := filepath.Join(dir, "ivpol.yaml")
+		resourceFile := filepath.Join(dir, "res.yaml")
+
+		policy := `apiVersion: policies.kyverno.io/v1beta1
+kind: ImageValidatingPolicy
+metadata:
+  name: check-image
+spec:
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["custom.example.com"]
+      apiVersions: ["v1"]
+      operations: ["CREATE"]
+      resources: ["unknownwidgets"]
+  matchImageReferences:
+  - glob: "registry.example.com/*"
+  attestors:
+  - name: unused
+    cosign:
+      key:
+        data: unused
+  validations:
+    - expression: "true"
+      message: "ok"
+`
+		resource := `apiVersion: custom.example.com/v1
+kind: UnknownWidget
+metadata:
+  name: widget-1
+`
+		require.NoError(t, os.WriteFile(policyFile, []byte(policy), 0o600))
+		require.NoError(t, os.WriteFile(resourceFile, []byte(resource), 0o600))
+
+		config := &ApplyCommandConfig{
+			PolicyPaths:    []string{policyFile},
+			ResourcePaths:  []string{resourceFile},
+			ContinueOnFail: true,
+		}
+		rc, _, _, _, err := config.applyCommandHelper(context.Background(), io.Discard)
+		require.NoError(t, err)
+		require.Equal(t, 1, rc.Error)
+		require.ErrorContains(t, exit(io.Discard, rc, 0, false), "policy errors")
+	})
+}

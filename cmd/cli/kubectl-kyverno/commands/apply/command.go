@@ -746,6 +746,7 @@ func (c *ApplyCommandConfig) applyPolicies(
 		if err != nil {
 			if c.ContinueOnFail {
 				log.Log.V(2).Info(fmt.Sprintf("failed to apply policies on resource %s (%s)\n", resource.GetName(), err.Error()))
+				rc.IncrementError(1)
 				continue
 			}
 			return &rc, resources, responses, fmt.Errorf("failed to apply policies on resource %s (%w)", resource.GetName(), err)
@@ -796,6 +797,7 @@ func (c *ApplyCommandConfig) applyPolicies(
 		if err != nil {
 			if c.ContinueOnFail {
 				log.Log.V(2).Info(fmt.Sprintf("failed to apply policies on resource %s (%s)\n", resource.GetName(), err.Error()))
+				rc.IncrementError(1)
 				continue
 			}
 			return &rc, resources, responses, fmt.Errorf("failed to apply policies on resource %s (%w)", resource.GetName(), err)
@@ -878,6 +880,9 @@ func (c *ApplyCommandConfig) applyImageValidatingPolicies(
 		if err != nil {
 			log.Log.Error(err, "failed to map gvk to gvr", "gkv", gvk)
 			if c.ContinueOnFail {
+				if rc != nil {
+					rc.IncrementError(1)
+				}
 				continue
 			}
 			return responses, fmt.Errorf("failed to map gvk to gvr %s (%v)\n", gvk, err)
@@ -906,6 +911,9 @@ func (c *ApplyCommandConfig) applyImageValidatingPolicies(
 		if err != nil {
 			if c.ContinueOnFail {
 				fmt.Fprintf(out, "failed to apply image validating policies on resource %s (%v)\n", resource.GetName(), err)
+				if rc != nil {
+					rc.IncrementError(1)
+				}
 				continue
 			}
 			return responses, fmt.Errorf("failed to apply image validating policies on resource %s (%w)", resource.GetName(), err)
@@ -949,6 +957,9 @@ func (c *ApplyCommandConfig) applyImageValidatingPolicies(
 		if err != nil {
 			if c.ContinueOnFail {
 				fmt.Fprintf(out, "failed to apply image validating policies on JSON payload: %v\n", err)
+				if rc != nil {
+					rc.IncrementError(1)
+				}
 				continue
 			}
 			return responses, fmt.Errorf("failed to apply image validating policies on JSON payload: %w", err)
