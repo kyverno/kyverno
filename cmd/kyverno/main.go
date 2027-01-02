@@ -878,6 +878,8 @@ func main() {
 				NamespacedImageVerificationPoliciesMutation: webhooks.HandlerFunc(ivpolHandlers.MutateNamespaced),
 				MutatingPolicies:                            webhooks.HandlerFunc(mpolHandlers.MutateClustered),
 				NamespacedMutatingPolicies:                  webhooks.HandlerFunc(mpolHandlers.MutateNamespaced),
+				MutatingPoliciesValidation:                  webhooks.HandlerFunc(mpolHandlers.ValidateClustered),
+				NamespacedMutatingPoliciesValidation:        webhooks.HandlerFunc(mpolHandlers.ValidateNamespaced),
 				ValidatingPolicies:                          webhooks.HandlerFunc(voplHandlers.ValidateClustered),
 				NamespacedValidatingPolicies:                webhooks.HandlerFunc(voplHandlers.ValidateNamespaced),
 				ImageVerificationPolicies:                   webhooks.HandlerFunc(ivpolHandlers.ValidateClustered),

@@ -1,0 +1,42 @@
+apiVersion: policies.kyverno.io/v1beta1
+kind: MutatingPolicy
+metadata:
+  name: rejected-create-mpol
+spec:
+  failurePolicy: Fail
+  evaluation:
+    mutateExisting:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE"]
+      resources: ["configmaps"]
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: test-mpol-rejected-create
+  matchConditions:
+  - name: only-generated-trigger
+    expression: "has(object.metadata.generateName) && object.metadata.generateName == 'trigger-cm-'"
+  targetMatchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      resources: ["configmaps"]
+      resourceNames: ["target-cm"]
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: test-mpol-rejected-create
+  mutations:
+  - patchType: ApplyConfiguration
+    applyConfiguration:
+      expression: >
+        Object{
+          metadata: Object.metadata{
+            labels: Object.metadata.labels{
+              env: request.object.metadata.labels['env']
+            }
+          }
+        }
+

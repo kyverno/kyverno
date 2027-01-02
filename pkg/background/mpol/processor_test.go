@@ -2380,7 +2380,7 @@ func TestProcess_RejectedCreateAndDeleteFailForStaticTargets(t *testing.T) {
 		assert.Empty(t, eng.capturedRequests)
 	})
 
-	t.Run("generateName-create-uses-payload-without-matching-siblings", func(t *testing.T) {
+	t.Run("generateName-create-without-name-uid-fails-closed", func(t *testing.T) {
 		generateNamePod := &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "v1",
 			"kind":       "Pod",
@@ -2422,7 +2422,7 @@ func TestProcess_RejectedCreateAndDeleteFailForStaticTargets(t *testing.T) {
 		p := NewProcessor(fakeClient, fake.NewSimpleClientset(mpol), eng, restMapper, &libs.FakeContextProvider{}, sc, event.NewFake(), nil)
 
 		ur := &kyvernov2.UpdateRequest{
-			ObjectMeta: metav1.ObjectMeta{Name: "ur-createname-ok", Namespace: "kyverno"},
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-createname-unverified", Namespace: "kyverno"},
 			Spec: kyvernov2.UpdateRequestSpec{
 				Policy: "copy-label",
 				Context: kyvernov2.UpdateRequestSpecContext{
@@ -2439,10 +2439,80 @@ func TestProcess_RejectedCreateAndDeleteFailForStaticTargets(t *testing.T) {
 		}
 
 		assert.NoError(t, p.Process(ur))
+		assert.True(t, sc.failedCalled, "unverified generateName create without name or uid must fail closed")
+		assert.False(t, sc.successCalled)
+		assert.Contains(t, sc.failedMsg, "generateName")
+		assert.Empty(t, eng.capturedRequests, "engine must not be evaluated for unverified generateName create payload")
+	})
+
+	t.Run("generateName-create-with-name-and-uid-verifies-live-trigger", func(t *testing.T) {
+		liveGeneratedPod := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"metadata": map[string]any{
+				"name":              "rs-pod-abcde",
+				"generateName":      "rs-pod-",
+				"namespace":         "default",
+				"uid":               "pod-uid-generated",
+				"resourceVersion":   "1",
+				"creationTimestamp": "2026-01-01T00:00:00Z",
+				"labels": map[string]any{
+					"app": "web",
+				},
+			},
+		}}
+		siblingPod := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"metadata": map[string]any{
+				"name":              "rs-pod-old-sibling",
+				"generateName":      "rs-pod-",
+				"namespace":         "default",
+				"uid":               "pod-uid-sibling",
+				"resourceVersion":   "1",
+				"creationTimestamp": "2026-01-01T00:00:00Z",
+				"labels": map[string]any{
+					"app": "other",
+				},
+			},
+		}}
+		genRaw, err := json.Marshal(liveGeneratedPod.Object)
+		assert.NoError(t, err)
+
+		fakeClient, err := dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			{Group: "", Version: "v1", Resource: "pods"}:       "PodList",
+			{Group: "", Version: "v1", Resource: "configmaps"}: "ConfigMapList",
+		}, liveGeneratedPod, siblingPod, targetCM)
+		assert.NoError(t, err)
+		fakeClient.SetDiscovery(dclient.NewFakeDiscoveryClient([]schema.GroupVersionResource{{Version: "v1", Resource: "pods"}}))
+
+		eng := &capturingRequestEngine{}
+		sc := &fakeStatusControl{}
+		p := NewProcessor(fakeClient, fake.NewSimpleClientset(mpol), eng, restMapper, &libs.FakeContextProvider{}, sc, event.NewFake(), nil)
+
+		ur := &kyvernov2.UpdateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "ur-createname-verified", Namespace: "kyverno"},
+			Spec: kyvernov2.UpdateRequestSpec{
+				Policy: "copy-label",
+				Context: kyvernov2.UpdateRequestSpecContext{
+					AdmissionRequestInfo: kyvernov2.AdmissionRequestInfoObject{
+						Operation: admissionv1.Create,
+						AdmissionRequest: &admissionv1.AdmissionRequest{
+							Operation: admissionv1.Create,
+							Namespace: "default",
+							Name:      "rs-pod-abcde",
+							Object:    runtime.RawExtension{Raw: genRaw},
+						},
+					},
+				},
+			},
+		}
+
+		assert.NoError(t, p.Process(ur))
 		assert.False(t, sc.failedCalled, "unexpected failure: %s", sc.failedMsg)
 		assert.True(t, sc.successCalled)
 		if assert.Len(t, eng.capturedRequests, 1) {
-			assert.Empty(t, eng.capturedRequests[0].Name, "generateName create must not bind to an unrelated sibling Pod")
+			assert.Equal(t, "rs-pod-abcde", eng.capturedRequests[0].Name, "verified generateName create must resolve exact generated Pod")
 		}
 	})
 
@@ -3249,8 +3319,8 @@ func TestProcess_ForbiddenTriggerReadUsesDefaultRetryLimitAndDoesNotMutate(t *te
 	p.client = fc
 	eng := p.engine.(*capturingRequestEngine)
 
-	// Confirm resolveTriggerForTargets preserves apierrors.IsForbidden and does NOT wrap in triggerNotVerifiedError.
-	_, _, resolveErr := p.resolveTriggerForTargets(ctx, ur, true)
+	// Confirm resolveTrigger preserves apierrors.IsForbidden and does NOT wrap in triggerNotVerifiedError.
+	_, _, resolveErr := p.resolveTrigger(ctx, ur)
 	require.Error(t, resolveErr)
 	assert.True(t, apierrors.IsForbidden(resolveErr), "expected apierrors.IsForbidden to be preserved, got: %v", resolveErr)
 	var notVerified *triggerNotVerifiedError
@@ -3337,7 +3407,7 @@ func TestProcess_ForbiddenTriggerBypassesExtendedRetry_AllPaths(t *testing.T) {
 			}
 			ur.Spec.Context.AdmissionRequestInfo.AdmissionRequest = ar
 
-			_, _, resolveErr := p.resolveTriggerForTargets(ctx, ur, true)
+			_, _, resolveErr := p.resolveTrigger(ctx, ur)
 			require.Error(t, resolveErr)
 			assert.True(t, apierrors.IsForbidden(resolveErr), "expected Forbidden error, got: %v", resolveErr)
 			var notVerified *triggerNotVerifiedError
@@ -3402,8 +3472,8 @@ func TestProcess_ExpressionTarget_GenerateNameCreateFailsWithoutEvaluating(t *te
 	p.statusControl = common.NewStatusControl(kClient, nil)
 	eng := p.engine.(*capturingRequestEngine)
 
-	// Confirm resolveTriggerForTargets fails closed for expression targets (not triggerNotVerifiedError).
-	_, _, resolveErr := p.resolveTriggerForTargets(ctx, ur, false)
+	// Confirm resolveTrigger fails closed for expression targets (not triggerNotVerifiedError).
+	_, _, resolveErr := p.resolveTrigger(ctx, ur)
 	require.Error(t, resolveErr)
 	var notVerified *triggerNotVerifiedError
 	assert.False(t, errors.As(resolveErr, &notVerified), "generateName on expression target must not use extended retry")

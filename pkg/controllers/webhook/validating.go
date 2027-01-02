@@ -196,18 +196,11 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 	// including everything that sets no selector at all) still share a webhook.
 	for _, group := range groupBySelectors(basic, cfg) {
 		basic := group.policies
-		names := make([]string, 0, len(basic))
-		for _, policy := range basic {
-			names = append(names, policy.GetName())
-		}
-		slices.Sort(names)
-		dynamicPath := path.Join(names...)
 		// basic webhooks aggregate policies that do not set a per-policy timeout, so the
 		// admission controller's default timeout (the --webhookTimeout flag) applies
 		webhookTimeout := capTimeout(defaultTimeout)
 		webhookIgnore := admissionregistrationv1.ValidatingWebhook{
 			Name:                    name + "-ignore" + group.suffix,
-			ClientConfig:            newClientConfig(server, servicePort, caBundle, path.Join(queryPath, dynamicPath)),
 			FailurePolicy:           ptr.To(admissionregistrationv1.Ignore),
 			SideEffects:             &noneOnDryRun,
 			AdmissionReviewVersions: []string{"v1"},
@@ -217,7 +210,6 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 		}
 		webhookFail := admissionregistrationv1.ValidatingWebhook{
 			Name:                    name + "-fail" + group.suffix,
-			ClientConfig:            newClientConfig(server, servicePort, caBundle, path.Join(queryPath, dynamicPath)),
 			FailurePolicy:           ptr.To(admissionregistrationv1.Fail),
 			SideEffects:             &noneOnDryRun,
 			AdmissionReviewVersions: []string{"v1"},
@@ -225,6 +217,7 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 			ObjectSelector:          group.objectSelector,
 			TimeoutSeconds:          &webhookTimeout,
 		}
+		var ignoreNames, failNames []string
 
 		for _, policy := range basic {
 			p := extractGenericPolicy(policy)
@@ -313,15 +306,21 @@ func buildWebhookRules(cfg config.Configuration, server, name, queryPath string,
 				}
 			}
 			if p.GetFailurePolicy(toggle.FromContext(context.TODO()).ForceFailurePolicyIgnore()) == admissionregistrationv1.Ignore {
+				ignoreNames = append(ignoreNames, policy.GetName())
 				webhookIgnore.Rules = append(webhookIgnore.Rules, webhookRules...)
 			} else {
+				failNames = append(failNames, policy.GetName())
 				webhookFail.Rules = append(webhookFail.Rules, webhookRules...)
 			}
 		}
 		if webhookFail.Rules != nil {
+			slices.Sort(failNames)
+			webhookFail.ClientConfig = newClientConfig(server, servicePort, caBundle, path.Join(queryPath, path.Join(failNames...)))
 			webhooks = append(webhooks, webhookFail)
 		}
 		if webhookIgnore.Rules != nil {
+			slices.Sort(ignoreNames)
+			webhookIgnore.ClientConfig = newClientConfig(server, servicePort, caBundle, path.Join(queryPath, path.Join(ignoreNames...)))
 			webhooks = append(webhooks, webhookIgnore)
 		}
 	}

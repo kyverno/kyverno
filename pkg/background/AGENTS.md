@@ -70,13 +70,13 @@ logged, never reflected in UR status.
 ## Trigger resolution prefers live state, but the admission payload isn't fully off-limits
 
 This applies to CEL `gpol` and `mpol`. `gpol` calls `common.GetResource` and `common.GetTrigger`
-(`pkg/background/common/resource.go`). `mpol`'s `resolveTrigger` / `resolveTriggerForTargets` (`pkg/background/mpol/processor.go`)
+(`pkg/background/common/resource.go`). `mpol`'s `resolveTrigger` (`pkg/background/mpol/processor.go`)
 calls `common.GetResource` to look up named/UID-bearing `CREATE`/`UPDATE` triggers (and checks
 `live.ResourceVersion != oldObject.ResourceVersion` when `OldObject` is present so rejected `UPDATE`s
 retry without mutating), calls `p.client.GetResource` to verify `DELETE` triggers, handles subresource
-triggers via `p.mapper.KindFor` + `GetResource(..., subresource)`, fails closed on `generateName`
-`CREATE`s for expression targets, and falls back to the payload for static-target `generateName`
-`CREATE`s that have neither name nor UID (until #19445 moves UR creation to the validating phase).
+triggers via `p.mapper.KindFor` + `GetResource(..., subresource)`, and fails closed on `generateName`
+`CREATE`s that have neither name nor UID for both static and expression targets (new validating-phase
+`CELMutate` `UpdateRequest`s include both the generated `metadata.name` and `metadata.uid`).
 `Forbidden` trigger-read errors bypass the extended `triggerNotVerifiedRetryLimit` and fall back to
 the normal `DefaultURRetryLimit` path.
 
