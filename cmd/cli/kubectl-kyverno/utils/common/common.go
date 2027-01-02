@@ -2,6 +2,8 @@ package common
 
 import (
 	"bufio"
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -18,8 +20,10 @@ import (
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	apiv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/restmapper"
 )
@@ -39,10 +43,161 @@ func GetResourceAccordingToResourcePath(
 	resourceOptions loader.ResourceOptions,
 	showPerformance bool,
 ) (resources []*unstructured.Unstructured, err error) {
+	return getResourcesAccordingToResourcePath(out, fs, resourcePaths, cluster, policies, dClient, namespace, policyReport, clusterWideResources, policyResourcePath, resourceOptions, showPerformance, false)
+}
+
+// GetParameterResourcesAccordingToResourcePath loads admission policy parameter resources
+// without injecting a default namespace into kinds whose scope is unknown.
+func GetParameterResourcesAccordingToResourcePath(
+	out io.Writer,
+	fs billy.Filesystem,
+	resourcePaths []string,
+	cluster bool,
+	policies []engineapi.GenericPolicy,
+	dClient dclient.Interface,
+	namespace string,
+	policyReport bool,
+	clusterWideResources bool,
+	policyResourcePath string,
+	resourceOptions loader.ResourceOptions,
+	showPerformance bool,
+) (resources []*unstructured.Unstructured, err error) {
+	return getResourcesAccordingToResourcePath(out, fs, resourcePaths, cluster, policies, dClient, namespace, policyReport, clusterWideResources, policyResourcePath, resourceOptions, showPerformance, true)
+}
+
+func getResourcesAccordingToResourcePath(
+	out io.Writer,
+	fs billy.Filesystem,
+	resourcePaths []string,
+	cluster bool,
+	policies []engineapi.GenericPolicy,
+	dClient dclient.Interface,
+	namespace string,
+	policyReport bool,
+	clusterWideResources bool,
+	policyResourcePath string,
+	resourceOptions loader.ResourceOptions,
+	showPerformance bool,
+	preserveUnknownNamespace bool,
+) (resources []*unstructured.Unstructured, err error) {
 	if fs != nil {
-		resources, err = GetResourcesWithTest(out, fs, resourcePaths, policyResourcePath)
+		resources, err = getResourcesWithTest(out, fs, resourcePaths, policyResourcePath, preserveUnknownNamespace)
 		if err != nil {
 			return nil, fmt.Errorf("failed to extract the resources (%w)", err)
+		}
+	} else if preserveUnknownNamespace {
+		seenPaths := make(map[string]struct{}, len(resourcePaths))
+		stdinRead := false
+		fetchPath := func(p string) ([]*unstructured.Unstructured, error) {
+			key := p
+			if !source.IsHttp(p) {
+				if abs, err := filepath.Abs(p); err == nil {
+					key = abs
+				} else {
+					key = filepath.Clean(p)
+				}
+			}
+			if _, exists := seenPaths[key]; exists {
+				return nil, nil
+			}
+			seenPaths[key] = struct{}{}
+			var fetched []*unstructured.Unstructured
+			if clusterWideResources {
+				fetcher := &ResourceFetcher{
+					Out:                      out,
+					Policies:                 policies,
+					ResourcePaths:            []string{p},
+					Client:                   dClient,
+					Cluster:                  cluster,
+					Namespace:                "",
+					PolicyReport:             policyReport,
+					ClusterWideResources:     clusterWideResources,
+					ResourceOptions:          resourceOptions,
+					ShowPerformance:          showPerformance,
+					PreserveUnknownNamespace: true,
+				}
+				clusterResources, err := fetcher.GetResources()
+				if err != nil {
+					return nil, err
+				}
+				fetched = append(fetched, clusterResources...)
+				if namespace == "" {
+					return fetched, nil
+				}
+			}
+			fetcher := &ResourceFetcher{
+				Out:                      out,
+				Policies:                 policies,
+				ResourcePaths:            []string{p},
+				Client:                   dClient,
+				Cluster:                  cluster,
+				Namespace:                namespace,
+				PolicyReport:             policyReport,
+				ClusterWideResources:     false,
+				ResourceOptions:          resourceOptions,
+				ShowPerformance:          showPerformance,
+				PreserveUnknownNamespace: true,
+			}
+			namespaceResources, err := fetcher.GetResources()
+			if err != nil {
+				return nil, err
+			}
+			return append(fetched, namespaceResources...), nil
+		}
+		for _, p := range resourcePaths {
+			if source.IsStdin(p) {
+				if stdinRead {
+					continue
+				}
+				stdinRead = true
+				yamlBytes, err := io.ReadAll(os.Stdin)
+				if err != nil {
+					return nil, fmt.Errorf("failed to read parameter resources from stdin (%w)", err)
+				}
+				parsed, err := resource.GetUnstructuredParameterResources(yamlBytes)
+				if err != nil {
+					return nil, fmt.Errorf("failed to extract the resources (%w)", err)
+				}
+				resources = append(resources, parsed...)
+				continue
+			}
+			if source.IsHttp(p) {
+				fetched, err := fetchPath(p)
+				if err != nil {
+					return nil, err
+				}
+				resources = append(resources, fetched...)
+				continue
+			}
+			fileDesc, err := os.Stat(p)
+			if err != nil {
+				return nil, err
+			}
+			if fileDesc.IsDir() {
+				files, err := os.ReadDir(p)
+				if err != nil {
+					return nil, fmt.Errorf("failed to parse %v (%w)", p, err)
+				}
+				for _, file := range files {
+					if file.IsDir() {
+						continue
+					}
+					ext := filepath.Ext(file.Name())
+					if ext == ".yaml" || ext == ".yml" {
+						fetched, err := fetchPath(filepath.Join(p, file.Name()))
+						if err != nil {
+							return nil, err
+						}
+						resources = append(resources, fetched...)
+					}
+				}
+				continue
+			}
+			fetched, err := fetchPath(p)
+			if err != nil {
+				return nil, err
+			}
+			resources = append(resources, fetched...)
 		}
 	} else {
 		if len(resourcePaths) > 0 && resourcePaths[0] == "-" {
@@ -51,6 +206,9 @@ func GetResourceAccordingToResourcePath(
 				scanner := bufio.NewScanner(os.Stdin)
 				for scanner.Scan() {
 					resourceStr = resourceStr + scanner.Text() + "\n"
+				}
+				if err := scanner.Err(); err != nil {
+					return nil, fmt.Errorf("failed to read resources from stdin (%w)", err)
 				}
 
 				yamlBytes := []byte(resourceStr)
@@ -120,7 +278,50 @@ func GetResourceAccordingToResourcePath(
 			resources = append(resources, namespaceResources...)
 		}
 	}
+	if preserveUnknownNamespace {
+		return DeduplicateParameterResources(resources)
+	}
 	return resources, err
+}
+
+type parameterResourceKey struct {
+	gvk       schema.GroupVersionKind
+	namespace string
+	name      string
+}
+
+// DeduplicateParameterResources validates and deduplicates admission policy parameter resources.
+// Identical duplicate objects are collapsed, while unnamed parameter objects or conflicting
+// definitions with the same (GVK, namespace, name) return an error.
+func DeduplicateParameterResources(resources []*unstructured.Unstructured) ([]*unstructured.Unstructured, error) {
+	seen := make(map[parameterResourceKey]*unstructured.Unstructured, len(resources))
+	unique := make([]*unstructured.Unstructured, 0, len(resources))
+	for _, r := range resources {
+		if r == nil {
+			continue
+		}
+		if r.GetName() == "" {
+			return nil, fmt.Errorf("parameter resource %s is missing metadata.name", r.GroupVersionKind().String())
+		}
+		key := parameterResourceKey{
+			gvk:       r.GroupVersionKind(),
+			namespace: r.GetNamespace(),
+			name:      r.GetName(),
+		}
+		if prev, exists := seen[key]; exists {
+			if equality.Semantic.DeepEqual(prev.Object, r.Object) {
+				continue
+			}
+			id := key.name
+			if key.namespace != "" {
+				id = key.namespace + "/" + key.name
+			}
+			return nil, fmt.Errorf("conflicting duplicate parameter resource %s %s", key.gvk.String(), id)
+		}
+		seen[key] = r
+		unique = append(unique, r)
+	}
+	return unique, nil
 }
 
 func GetGitBranchOrPolicyPaths(gitBranch, repoURL string, policyPaths ...string) (string, string) {
@@ -176,27 +377,38 @@ func LoadYAML[T any](f billy.Filesystem, filepath string, newInstance func() T) 
 }
 
 func LoadCrdsFromPath(path string) error {
-	absPath, err := getCrdFilePath(path)
-	if err != nil {
-		return err
-	}
-	crds, err := readCRDsFromFile(absPath)
-	if err != nil {
-		return err
-	}
+	return LoadCrdsFromPaths([]string{path})
+}
 
-	if len(crds) > 0 {
-		apiGroupResources := []*restmapper.APIGroupResources{}
-		for _, crd := range crds {
-			apiGroupResources = append(apiGroupResources, apiGroupResourcesFromCRD(crd))
+// LoadCrdsFromPaths loads CRDs from all given paths and registers them together so
+// earlier CRD files are not overwritten by later ones.
+func LoadCrdsFromPaths(paths []string) error {
+	var crds []*apiv1.CustomResourceDefinition
+	for _, path := range paths {
+		if strings.TrimSpace(path) == "" {
+			continue
 		}
-
-		if err = addResourceGroups(apiGroupResources); err != nil {
+		absPath, err := getCrdFilePath(path)
+		if err != nil {
 			return err
 		}
+		fileCRDs, err := readCRDsFromFile(absPath)
+		if err != nil {
+			return err
+		}
+		crds = append(crds, fileCRDs...)
 	}
 
-	return nil
+	return RegisterCRDs(crds)
+}
+
+func RegisterCRDs(crds []*apiv1.CustomResourceDefinition) error {
+	apiGroupResources := make([]*restmapper.APIGroupResources, 0, len(crds))
+	for _, crd := range crds {
+		apiGroupResources = append(apiGroupResources, apiGroupResourcesFromCRD(crd))
+	}
+
+	return addResourceGroups(apiGroupResources)
 }
 
 func getCrdFilePath(path string) (string, error) {
@@ -223,43 +435,60 @@ func getCrdFilePath(path string) (string, error) {
 }
 
 func readCRDsFromFile(path string) ([]*apiv1.CustomResourceDefinition, error) {
-	file, err := os.Open(path)
+	content, err := os.ReadFile(path) // #nosec G304
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
+	return ReadCRDsFromBytes(path, content)
+}
 
-	decoder := yaml.NewYAMLReader(bufio.NewReader(file))
+// ReadCRDsFromBytes decodes all v1 CustomResourceDefinition documents from YAML bytes.
+// Non-CRD documents are skipped for mixed-manifest compatibility, while malformed YAML
+// or malformed CustomResourceDefinition documents return an error.
+func ReadCRDsFromBytes(path string, content []byte) ([]*apiv1.CustomResourceDefinition, error) {
+	decoder := yaml.NewYAMLReader(bufio.NewReader(bytes.NewReader(content)))
 	crdscheme.Setup()
 	var crds []*apiv1.CustomResourceDefinition
 
 	for {
-		data, err := decoder.Read()
+		doc, err := decoder.Read()
 		if err != nil {
 			if err == io.EOF {
-				// io.EOF means nothing else to read, return immediately
 				return crds, nil
-			} else {
-				return nil, err
 			}
+			return nil, err
 		}
 
-		jsonData, err := yaml.ToJSON(data)
+		if len(bytes.TrimSpace(doc)) == 0 {
+			continue
+		}
+
+		jsonData, err := yaml.ToJSON(doc)
 		if err != nil {
-			log.Log.V(3).Info(fmt.Sprintf("could not convert object from --crd-path file to json: %q, skipping", err.Error()))
+			return nil, fmt.Errorf("failed to parse YAML in CRD file %s: %w", path, err)
+		}
+
+		var typeMeta metav1.TypeMeta
+		if err := json.Unmarshal(jsonData, &typeMeta); err != nil {
+			return nil, fmt.Errorf("failed to inspect object in CRD file %s: %w", path, err)
+		}
+		if typeMeta.Kind != "CustomResourceDefinition" {
+			log.Log.V(3).Info("decoded object is not a CRD, skipping", "kind", typeMeta.Kind, "path", path)
 			continue
 		}
 
 		obj, _, err := crdscheme.Decoder.Decode(jsonData, nil, nil)
 		if err != nil {
-			log.Log.V(3).Info(fmt.Sprintf("could not decode object from --crd-path file: %q, skipping", err.Error()))
-			continue
+			return nil, fmt.Errorf("failed to decode CRD in %s: %w", path, err)
 		}
 
-		crd, ok := obj.(*apiv1.CustomResourceDefinition)
-		if !ok {
-			log.Log.V(3).Info(fmt.Sprintf("decoded object is not a CRD: %s, skipping", data))
-			continue
+		if _, ok := obj.(*apiv1.CustomResourceDefinition); !ok {
+			return nil, fmt.Errorf("decoded object in %s is not a v1 CustomResourceDefinition", path)
+		}
+
+		crd := &apiv1.CustomResourceDefinition{}
+		if err := yaml.UnmarshalStrict(doc, crd); err != nil {
+			return nil, fmt.Errorf("failed to decode CRD in %s: %w", path, err)
 		}
 
 		crds = append(crds, crd)
@@ -350,6 +579,9 @@ func apiGroupResourcesFromCRD(crd *apiv1.CustomResourceDefinition) *restmapper.A
 func addResourceGroups(resources []*restmapper.APIGroupResources) error {
 	processor := data.GetProcessor()
 	if processor == nil {
+		if len(resources) == 0 {
+			return nil
+		}
 		panic("adding resource groups to a nil crd processor. exiting")
 	}
 	processor.UpdateResourceGroups(resources)

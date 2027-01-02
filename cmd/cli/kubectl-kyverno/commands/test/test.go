@@ -189,6 +189,56 @@ func runTest(ctx context.Context, out io.Writer, testCase test.TestCase, registr
 		genericPolicies = append(genericPolicies, engineapi.NewMutatingAdmissionPolicy(&pol))
 	}
 
+	var cmResolver engineapi.ConfigmapResolver
+	var restMapper meta.RESTMapper
+	var crdPaths []string
+	var allCRDs []*apiextensionsv1.CustomResourceDefinition
+	var clusterObjects []runtime.Object
+	if len(testCase.Test.ClusterResources) > 0 {
+		fmt.Fprintln(out, "Loading Kubernetes resources", "...")
+
+		for _, p := range path.GetFullPaths(testCase.Test.ClusterResources, testDir, isGit) {
+			clusterResPath := p
+			if isGit {
+				clusterResPath = filepath.Join(testDir, p)
+			}
+			src, err := common.LoadYAML(testCase.Fs, clusterResPath, func() *v1alpha1.ClusterResource {
+				return &v1alpha1.ClusterResource{}
+			})
+			if err != nil {
+				return nil, fmt.Errorf("error: failed to load Kubernetes resources: %s", err)
+			}
+			if len(src.Spec.CRDs) > 0 {
+				crdFullPaths := path.GetFullPaths(src.Spec.CRDs, testDir, isGit)
+				crdPaths = append(crdPaths, crdFullPaths...)
+
+				for _, crdFullPath := range crdFullPaths {
+					crdReadPath := crdFullPath
+					if isGit {
+						crdReadPath = filepath.Join(testDir, crdFullPath)
+					}
+					crdBytes, err := common.ReadFile(testCase.Fs, crdReadPath)
+					if err != nil {
+						return nil, fmt.Errorf("error: failed to load CRDs from path %s: %s", crdFullPath, err)
+					}
+					fileCRDs, err := common.ReadCRDsFromBytes(crdFullPath, crdBytes)
+					if err != nil {
+						return nil, fmt.Errorf("error: failed to load CRDs from path %s: %s", crdFullPath, err)
+					}
+					allCRDs = append(allCRDs, fileCRDs...)
+				}
+			}
+			if len(src.Spec.Resources) > 0 {
+				for _, resource := range src.Spec.Resources {
+					clusterObjects = append(clusterObjects, resource)
+				}
+			}
+		}
+	}
+	if err := common.RegisterCRDs(allCRDs); err != nil {
+		return nil, fmt.Errorf("error: failed to register CRDs: %w", err)
+	}
+
 	fmt.Fprintln(out, "  Loading resources", "...")
 	resourceFullPath := path.GetFullPaths(testCase.Test.Resources, testDir, isGit)
 	resources, err := common.GetResourceAccordingToResourcePath(out, testCase.Fs, resourceFullPath, false, genericPolicies, dClient, "", false, false, testDir, loader.ResourceOptions{}, false)
@@ -279,7 +329,7 @@ func runTest(ctx context.Context, out io.Writer, testCase test.TestCase, registr
 	}
 
 	parameterResourcesPath := path.GetFullPaths(testCase.Test.ParamResources, testDir, isGit)
-	paramResources, err := common.GetResourceAccordingToResourcePath(out, testCase.Fs, parameterResourcesPath, false, genericPolicies, dClient, "", false, false, testDir, loader.ResourceOptions{}, false)
+	paramResources, err := common.GetParameterResourcesAccordingToResourcePath(out, testCase.Fs, parameterResourcesPath, false, genericPolicies, dClient, "", false, false, testDir, loader.ResourceOptions{}, false)
 	if err != nil {
 		return nil, fmt.Errorf("error: failed to load parameter resources (%s)", err)
 	}
@@ -287,60 +337,67 @@ func runTest(ctx context.Context, out io.Writer, testCase test.TestCase, registr
 	for _, p := range paramResources {
 		paramObjectsArr = append(paramObjectsArr, p)
 	}
+	paramKindGVKs := make(map[schema.GroupVersionKind]struct{})
+	for i := range results.VAPs {
+		if pk := results.VAPs[i].Spec.ParamKind; pk != nil {
+			paramKindGVKs[schema.FromAPIVersionAndKind(pk.APIVersion, pk.Kind)] = struct{}{}
+		}
+	}
+	for i := range results.MAPs {
+		if pk := results.MAPs[i].Spec.ParamKind; pk != nil {
+			paramKindGVKs[schema.FromAPIVersionAndKind(pk.APIVersion, pk.Kind)] = struct{}{}
+		}
+	}
+	admissionParamResources := append([]*unstructured.Unstructured(nil), paramResources...)
+	var otherAdmissionParams []runtime.Object
+	if len(paramKindGVKs) > 0 {
+		for _, obj := range clusterObjects {
+			if u, ok := obj.(*unstructured.Unstructured); ok {
+				if _, relevant := paramKindGVKs[u.GroupVersionKind()]; !relevant {
+					continue
+				}
+				uCopy := u.DeepCopy()
+				resource.NormalizeParameterResource(uCopy)
+				admissionParamResources = append(admissionParamResources, uCopy)
+				continue
+			}
+			if _, relevant := paramKindGVKs[obj.GetObjectKind().GroupVersionKind()]; relevant {
+				otherAdmissionParams = append(otherAdmissionParams, obj)
+			}
+		}
+		admissionParamResources, err = common.DeduplicateParameterResources(admissionParamResources)
+		if err != nil {
+			return nil, fmt.Errorf("error: failed to prepare parameter resources (%s)", err)
+		}
+	}
+	admissionParams := make([]runtime.Object, 0, len(admissionParamResources)+len(otherAdmissionParams))
+	for _, p := range admissionParamResources {
+		admissionParams = append(admissionParams, p)
+	}
+	admissionParams = append(admissionParams, otherAdmissionParams...)
 
-	allObjects := append(uniquesObjectArr, targetsObjectArr...)
+	allObjects := append([]runtime.Object(nil), uniquesObjectArr...)
+	allObjects = append(allObjects, targetsObjectArr...)
 	allObjects = append(allObjects, paramObjectsArr...)
 
 	cl := cluster.NewFake()
-	dClient, err = cl.DClient(allObjects)
+	dClient, err = cl.DClient(deduplicateRuntimeObjects(allObjects))
 	if err != nil {
-		dClient, err = dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{}, targetsObjectArr...)
+		dClient, err = dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{}, deduplicateRuntimeObjects(targetsObjectArr)...)
 		if err != nil {
 			return nil, err
 		}
 		dClient.SetDiscovery(dclient.NewFakeDiscoveryClient(nil))
 	}
 
-	var cmResolver engineapi.ConfigmapResolver
-	var restMapper meta.RESTMapper
-	var crdPaths []string
 	if len(testCase.Test.ClusterResources) > 0 {
-		fmt.Fprintln(out, "Loading Kubernetes resources", "...")
-
-		allCRDs := []*apiextensionsv1.CustomResourceDefinition{}
-		for _, p := range path.GetFullPaths(testCase.Test.ClusterResources, testDir, isGit) {
-			src, err := common.LoadYAML(testCase.Fs, p, func() *v1alpha1.ClusterResource {
-				return &v1alpha1.ClusterResource{}
-			})
-			if err != nil {
-				return nil, fmt.Errorf("error: failed to load Kubernetes resources: %s", err)
-			}
-			if len(src.Spec.CRDs) > 0 {
-				crdFullPaths := path.GetFullPaths(src.Spec.CRDs, testDir, isGit)
-				crdPaths = append(crdPaths, crdFullPaths...)
-
-				for _, crdFullPath := range crdFullPaths {
-					crd, err := common.LoadYAML(testCase.Fs, crdFullPath, func() *apiextensionsv1.CustomResourceDefinition {
-						return &apiextensionsv1.CustomResourceDefinition{}
-					})
-					if err != nil {
-						return nil, fmt.Errorf("error: failed to load CRDs from path %s: %s", crdFullPath, err)
-					}
-					allCRDs = append(allCRDs, crd)
-				}
-			}
-			if len(src.Spec.Resources) > 0 {
-				for _, resource := range src.Spec.Resources {
-					allObjects = append(allObjects, resource)
-				}
-			}
-		}
+		allObjects = append(allObjects, clusterObjects...)
 		restMapper = cl.RESTMapper(allCRDs)
 		for _, crd := range allCRDs {
 			allObjects = append(allObjects, crd)
 		}
 
-		dClient, err = cl.DClient(allObjects)
+		dClient, err = cl.DClient(deduplicateRuntimeObjects(allObjects))
 		if err != nil {
 			return nil, err
 		}
@@ -607,6 +664,30 @@ func runTest(ctx context.Context, out io.Writer, testCase test.TestCase, registr
 	// The closure captures all shared state (store, policies, exceptions,
 	// variables, context, …) from the enclosing runTest scope so each call
 	// site only needs to supply the resource and operation.
+	var namespaceSelectorMap map[string]map[string]string
+	if src := vars.NamespaceSelectors(); len(src) > 0 {
+		namespaceSelectorMap = make(map[string]map[string]string, len(src))
+		for k, v := range src {
+			namespaceSelectorMap[k] = v
+		}
+	}
+	for _, obj := range clusterObjects {
+		u, ok := obj.(*unstructured.Unstructured)
+		if !ok {
+			continue
+		}
+		gvk := u.GroupVersionKind()
+		if gvk.Group != "" || gvk.Version != "v1" || gvk.Kind != "Namespace" {
+			continue
+		}
+		if namespaceSelectorMap == nil {
+			namespaceSelectorMap = make(map[string]map[string]string)
+		}
+		if _, exists := namespaceSelectorMap[u.GetName()]; !exists {
+			namespaceSelectorMap[u.GetName()] = u.GetLabels()
+		}
+	}
+
 	evalResource := func(resource *unstructured.Unstructured, operation string, defaultRun bool) ([]engineapi.EngineResponse, error) {
 		// the policy processor is for multiple policies at once
 		pp := processor.PolicyProcessor{
@@ -623,7 +704,7 @@ func runTest(ctx context.Context, out io.Writer, testCase test.TestCase, registr
 			Resource:                          *resource,
 			Operation:                         operation,
 			CELExceptions:                     polexLoader.CELExceptions,
-			ParameterResources:                paramObjectsArr,
+			ParameterResources:                admissionParams,
 			MutateLogPath:                     "",
 			Variables:                         vars,
 			ContextFs:                         testCase.Fs,
@@ -631,15 +712,17 @@ func runTest(ctx context.Context, out io.Writer, testCase test.TestCase, registr
 			GlobalContextEntries:              gceMap,
 			UserInfo:                          userInfo,
 			PolicyReport:                      true,
-			NamespaceSelectorMap:              vars.NamespaceSelectors(),
+			NamespaceSelectorMap:              namespaceSelectorMap,
 			Rc:                                &resultCounts,
 			Cluster:                           len(testCase.Test.ClusterResources) > 0,
+			IsFakeClient:                      true,
 			Client:                            dClient,
 			Subresources:                      vars.Subresources(),
 			Out:                               io.Discard,
 			ConfigMapResolver:                 cmResolver,
 			RESTMapper:                        restMapper,
 			CrdPaths:                          crdPaths,
+			CrdPreloaded:                      len(allCRDs) > 0,
 			ContextProvider:                   contextProvider,
 			VpolProvider:                      vpolProvider,
 			VpolProviderErr:                   vpolProviderErr,
@@ -759,13 +842,15 @@ func runTest(ctx context.Context, out io.Writer, testCase test.TestCase, registr
 			GlobalContextEntries:              gceMap,
 			UserInfo:                          userInfo,
 			PolicyReport:                      true,
-			NamespaceSelectorMap:              vars.NamespaceSelectors(),
+			NamespaceSelectorMap:              namespaceSelectorMap,
 			Rc:                                &resultCounts,
 			Cluster:                           len(testCase.Test.ClusterResources) > 0,
+			IsFakeClient:                      true,
 			Client:                            dClient,
 			Subresources:                      vars.Subresources(),
 			Out:                               io.Discard,
 			CrdPaths:                          crdPaths,
+			CrdPreloaded:                      len(allCRDs) > 0,
 			RESTMapper:                        restMapper,
 			ContextProvider:                   jsonContextProvider,
 			VpolProvider:                      vpolProvider,
@@ -1304,4 +1389,36 @@ func wrapHTTPResponse(body interface{}, statusCode int) interface{} {
 		"body":       body,
 		"statusCode": statusCode,
 	}
+}
+
+type runtimeObjectKey struct {
+	gvk       schema.GroupVersionKind
+	namespace string
+	name      string
+}
+
+func deduplicateRuntimeObjects(objects []runtime.Object) []runtime.Object {
+	seen := make(map[runtimeObjectKey]struct{}, len(objects))
+	unique := make([]runtime.Object, 0, len(objects))
+	for _, obj := range objects {
+		if obj == nil {
+			continue
+		}
+		accessor, err := meta.Accessor(obj)
+		if err != nil {
+			unique = append(unique, obj)
+			continue
+		}
+		key := runtimeObjectKey{
+			gvk:       obj.GetObjectKind().GroupVersionKind(),
+			namespace: accessor.GetNamespace(),
+			name:      accessor.GetName(),
+		}
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		unique = append(unique, obj)
+	}
+	return unique
 }

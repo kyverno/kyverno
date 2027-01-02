@@ -11,6 +11,13 @@ resources:
 results:
 - isMutatingAdmissionPolicy: true
   kind: Deployment
+  patchedResources: resource.yaml
+  policy: require-parameter
+  resources:
+  - workload
+  result: error
+- isMutatingAdmissionPolicy: true
+  kind: Deployment
   patchedResources: patched-resource.yaml
   policy: set-replicas
   resources:

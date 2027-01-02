@@ -357,6 +357,22 @@ func (c *ApplyCommandConfig) applyCommandHelper(ctx context.Context, out io.Writ
 	for i := range mps {
 		genericPolicies = append(genericPolicies, engineapi.NewMutatingPolicyFromLike(mps[i]))
 	}
+	var crdPreloaded bool
+	var crdPreloadErr error
+	if len(c.CrdPaths) > 0 {
+		if err := common.LoadCrdsFromPaths(c.CrdPaths); err != nil {
+			_ = common.RegisterCRDs(nil)
+			if !c.ContinueOnFail {
+				return &processor.ResultCounts{}, nil, skippedInvalidPolicies, nil, err
+			}
+			log.Log.V(2).Info(fmt.Sprintf("failed to load CRDs: %v", err))
+			crdPreloadErr = err
+		} else {
+			crdPreloaded = true
+		}
+	} else {
+		_ = common.RegisterCRDs(nil)
+	}
 	var targetResources []*unstructured.Unstructured
 	if len(c.TargetResourcePaths) > 0 {
 		targetResources, _, err = c.loadResources(out, c.TargetResourcePaths, genericPolicies, nil)
@@ -365,8 +381,8 @@ func (c *ApplyCommandConfig) applyCommandHelper(ctx context.Context, out io.Writ
 		}
 	}
 	var parameterResources []*unstructured.Unstructured
-	if len(c.ParamResources) > 0 {
-		parameterResources, _, err = c.loadResources(out, c.ParamResources, genericPolicies, nil)
+	if len(c.ParamResources) > 0 && crdPreloadErr == nil {
+		parameterResources, err = c.loadParameterResources(out, c.ParamResources, genericPolicies)
 		if err != nil {
 			return nil, nil, skippedInvalidPolicies, nil, err
 		}
@@ -473,12 +489,15 @@ func (c *ApplyCommandConfig) applyCommandHelper(ctx context.Context, out io.Writ
 	}
 
 	// Create output files only after loading inputs to avoid truncating existing files on load errors.
-	mutateLogPathIsDir, err := c.getMutateLogPathIsDir()
-	if err != nil {
-		return nil, nil, skippedInvalidPolicies, nil, err
-	}
-	if err := c.cleanPreviousContent(mutateLogPathIsDir); err != nil {
-		return nil, nil, skippedInvalidPolicies, nil, err
+	var mutateLogPathIsDir bool
+	if crdPreloadErr == nil {
+		mutateLogPathIsDir, err = c.getMutateLogPathIsDir()
+		if err != nil {
+			return nil, nil, skippedInvalidPolicies, nil, err
+		}
+		if err := c.cleanPreviousContent(mutateLogPathIsDir); err != nil {
+			return nil, nil, skippedInvalidPolicies, nil, err
+		}
 	}
 
 	nsResolver := processor.GetNamespaceResolver(variables, dClient, c.Cluster)
@@ -502,6 +521,8 @@ func (c *ApplyCommandConfig) applyCommandHelper(ctx context.Context, out io.Writ
 		userInfo,
 		mutateLogPathIsDir,
 		nsResolver,
+		crdPreloaded,
+		crdPreloadErr,
 	)
 	if err != nil {
 		return rc, resources1, skippedInvalidPolicies, responses1, err
@@ -582,6 +603,8 @@ func (c *ApplyCommandConfig) applyPolicies(
 	userInfo *kyvernov2.RequestInfo,
 	mutateLogPathIsDir bool,
 	nsResolver celengine.NamespaceResolver,
+	crdPreloaded bool,
+	crdPreloadErr error,
 ) (*processor.ResultCounts, []*unstructured.Unstructured, []engineapi.EngineResponse, error) {
 	if vars != nil {
 		vars.SetInStore(store)
@@ -589,30 +612,14 @@ func (c *ApplyCommandConfig) applyPolicies(
 	var rc processor.ResultCounts
 	var responses []engineapi.EngineResponse
 
+	if crdPreloadErr != nil {
+		rc.IncrementError(1)
+		return &rc, resources, responses, nil
+	}
+
 	params := make([]runtime.Object, len(parameterResources))
 	for i, p := range parameterResources {
 		params[i] = p
-	}
-
-	crdPreloaded := false
-	crdPreloadFailed := false
-	if len(c.CrdPaths) > 0 {
-		crdPreloaded = true
-		for _, crdPath := range c.CrdPaths {
-			if strings.TrimSpace(crdPath) == "" {
-				continue
-			}
-			if err := common.LoadCrdsFromPath(crdPath); err != nil {
-				if !c.ContinueOnFail {
-					return &rc, resources, responses, err
-				}
-				log.Log.V(2).Info(fmt.Sprintf("failed to load CRDs from %s: %v", crdPath, err))
-				rc.IncrementError(1)
-				crdPreloaded = false
-				crdPreloadFailed = true
-				break
-			}
-		}
 	}
 
 	var restMapper meta.RESTMapper
@@ -624,7 +631,7 @@ func (c *ApplyCommandConfig) applyPolicies(
 	var mpolProvider mpolengine.Provider
 	var mpolProviderErr error
 
-	if !crdPreloadFailed && (len(resources) > 0 || len(jsonPayloads) > 0) && (len(vpols) != 0 || len(gpols) != 0 || len(mpols) != 0) {
+	if (len(resources) > 0 || len(jsonPayloads) > 0) && (len(vpols) != 0 || len(gpols) != 0 || len(mpols) != 0) {
 		var err error
 		restMapper, err = utils.GetRESTMapper(dClient)
 		if err != nil {
@@ -1144,6 +1151,21 @@ func (c *ApplyCommandConfig) applyDeletingPolicies(
 	return responses, nil
 }
 
+func (c *ApplyCommandConfig) loadParameterResources(out io.Writer, paths []string, policies []engineapi.GenericPolicy) ([]*unstructured.Unstructured, error) {
+	resourceOptions := loader.ResourceOptions{
+		Namespace:       c.Namespace,
+		Concurrency:     c.Concurrent,
+		BatchSize:       c.BatchSize,
+		ContinueOnError: c.ContinueOnError,
+		Timeout:         5 * time.Minute,
+	}
+	resources, err := common.GetParameterResourcesAccordingToResourcePath(out, nil, paths, false, policies, nil, "", c.PolicyReport, false, "", resourceOptions, c.ShowPerformance)
+	if err != nil {
+		return resources, fmt.Errorf("failed to load resources (%w)", err)
+	}
+	return test.ProcessResources(resources), nil
+}
+
 func (c *ApplyCommandConfig) loadResources(out io.Writer, paths []string, policies []engineapi.GenericPolicy, dClient dclient.Interface) ([]*unstructured.Unstructured, []*unstructured.Unstructured, error) {
 	resourceOptions := loader.ResourceOptions{
 		Namespace:       c.Namespace,
@@ -1375,7 +1397,7 @@ func (c *ApplyCommandConfig) initStoreAndClusterClient(store *store.Store, targe
 	}
 	if len(targetResources) > 0 && !c.Cluster {
 		var targets []runtime.Object
-		for _, t := range targetResources {
+		for _, t := range deduplicateFakeClientResources(targetResources) {
 			targets = append(targets, t)
 		}
 		dClient, err = dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{}, targets...)
@@ -1445,6 +1467,15 @@ func (c *ApplyCommandConfig) checkArguments() error {
 	if hasStdinPath(c.PolicyPaths) && hasStdinPath(c.ResourcePaths) {
 		return fmt.Errorf("a stdin pipe can be used for either policies or resources, not both")
 	}
+	stdinInputs := 0
+	for _, paths := range [][]string{c.PolicyPaths, c.ResourcePaths, c.TargetResourcePaths, c.ParamResources} {
+		if hasStdinPath(paths) {
+			stdinInputs++
+		}
+	}
+	if stdinInputs > 1 {
+		return fmt.Errorf("a stdin pipe can only be used for one input flag at a time")
+	}
 	if err := c.checkExplainCompatible(); err != nil {
 		return err
 	}
@@ -1489,7 +1520,7 @@ func createFakeClientFromResources(resources, targetResources, parameterResource
 	if err != nil {
 		return nil, err
 	}
-	allResources = flatResources
+	allResources = deduplicateFakeClientResources(flatResources)
 
 	gvrToListKind := make(map[schema.GroupVersionResource]string)
 	// gvrToGVK holds the authoritative GVR→GVK mapping derived directly from
@@ -1525,6 +1556,33 @@ func createFakeClientFromResources(resources, targetResources, parameterResource
 	}
 	fakeClient.SetDiscovery(disco)
 	return fakeClient, nil
+}
+
+type fakeClientResourceKey struct {
+	gvk       schema.GroupVersionKind
+	namespace string
+	name      string
+}
+
+func deduplicateFakeClientResources(resources []*unstructured.Unstructured) []*unstructured.Unstructured {
+	seen := make(map[fakeClientResourceKey]struct{}, len(resources))
+	unique := make([]*unstructured.Unstructured, 0, len(resources))
+	for _, r := range resources {
+		if r == nil {
+			continue
+		}
+		key := fakeClientResourceKey{
+			gvk:       r.GroupVersionKind(),
+			namespace: r.GetNamespace(),
+			name:      r.GetName(),
+		}
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		unique = append(unique, r)
+	}
+	return unique
 }
 
 func exit(out io.Writer, rc *processor.ResultCounts, warnExitCode int, warnNoPassed bool) error {

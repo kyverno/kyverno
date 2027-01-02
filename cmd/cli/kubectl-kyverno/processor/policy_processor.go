@@ -94,6 +94,7 @@ type PolicyProcessor struct {
 	ContextPath             string
 	GlobalContextEntries    map[string]interface{}
 	Cluster                 bool
+	IsFakeClient            bool
 	UserInfo                *kyvernov2.RequestInfo
 	PolicyReport            bool
 	NamespaceSelectorMap    map[string]map[string]string
@@ -189,7 +190,7 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 				for _, param := range p.ParameterResources {
 					data.AddParam(param)
 				}
-				mutateResponse, err := admissionpolicy.Mutate(data, resource, gvk, gvr, p.NamespaceSelectorMap, p.Client, &user, !p.Cluster, false)
+				mutateResponse, err := admissionpolicy.Mutate(data, resource, gvk, gvr, p.NamespaceSelectorMap, p.Client, &user, !p.Cluster || p.IsFakeClient, false)
 				if err != nil {
 					log.Log.Error(err, "failed to apply MAP", "policy", mapPolicy.Name)
 					continue
@@ -197,9 +198,12 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 				if mutateResponse.IsEmpty() {
 					continue
 				}
-				// its fine to just error here because this function just logs the error
-				if err := p.processMutateEngineResponse(mutateResponse, resPath); err != nil {
-					log.Log.Error(err, "failed to log MAP mutation")
+				if admissionpolicy.HasAppliedMutation(mutateResponse) {
+					if err := p.processMutateEngineResponse(mutateResponse, resPath); err != nil {
+						log.Log.Error(err, "failed to log MAP mutation")
+					}
+				} else {
+					p.Rc.addMutateResponse(mutateResponse)
 				}
 				resource = mutateResponse.PatchedResource
 				responses = append(responses, mutateResponse)
@@ -472,7 +476,7 @@ func (p *PolicyProcessor) ApplyPoliciesOnResource() ([]engineapi.EngineResponse,
 			for _, param := range p.ParameterResources {
 				policyData.AddParam(param)
 			}
-			validateResponse, _ := admissionpolicy.Validate(policyData, resource, gvk, gvr, p.NamespaceSelectorMap, p.Client, &user, !p.Cluster)
+			validateResponse, _ := admissionpolicy.Validate(policyData, resource, gvk, gvr, p.NamespaceSelectorMap, p.Client, &user, !p.Cluster || p.IsFakeClient)
 			vapResponses = append(vapResponses, validateResponse)
 			p.Rc.addValidatingAdmissionResponse(validateResponse)
 		}
@@ -1226,15 +1230,7 @@ func (p *PolicyProcessor) getNamespaceResolver() celengine.NamespaceResolver {
 }
 
 func (p *PolicyProcessor) loadCrds() error {
-	for _, crdPath := range p.CrdPaths {
-		if strings.TrimSpace(crdPath) == "" {
-			continue
-		}
-		if err := common.LoadCrdsFromPath(crdPath); err != nil {
-			return err
-		}
-	}
-	return nil
+	return common.LoadCrdsFromPaths(p.CrdPaths)
 }
 
 func getAbsPath(path string) string {

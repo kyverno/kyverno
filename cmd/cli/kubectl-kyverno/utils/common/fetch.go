@@ -32,16 +32,17 @@ type resourceTypeInfo struct {
 	subresourceMap map[schema.GroupVersionKind]v1alpha1.Subresource
 }
 type ResourceFetcher struct {
-	Out                  io.Writer
-	Policies             []engineapi.GenericPolicy
-	ResourcePaths        []string
-	Client               dclient.Interface
-	Cluster              bool
-	Namespace            string
-	PolicyReport         bool
-	ClusterWideResources bool
-	ResourceOptions      loader.ResourceOptions
-	ShowPerformance      bool
+	Out                      io.Writer
+	Policies                 []engineapi.GenericPolicy
+	ResourcePaths            []string
+	Client                   dclient.Interface
+	Cluster                  bool
+	Namespace                string
+	PolicyReport             bool
+	ClusterWideResources     bool
+	ResourceOptions          loader.ResourceOptions
+	ShowPerformance          bool
+	PreserveUnknownNamespace bool
 }
 
 // GetResources gets matched resources by the given policies
@@ -71,6 +72,9 @@ func (rf *ResourceFetcher) getFromLocalFiles() ([]*unstructured.Unstructured, er
 	for _, path := range rf.ResourcePaths {
 		resourceBytes, err := resource.GetFileBytes(path)
 		if err != nil {
+			if rf.PreserveUnknownNamespace {
+				return nil, fmt.Errorf("failed to load parameter resource %s: %w", path, err)
+			}
 			if rf.PolicyReport {
 				log.Log.V(3).Info(fmt.Sprintf("failed to load resources: %s.", path), "error", err)
 			} else {
@@ -79,7 +83,12 @@ func (rf *ResourceFetcher) getFromLocalFiles() ([]*unstructured.Unstructured, er
 			continue
 		}
 
-		getResources, err := resource.GetUnstructuredResources(resourceBytes)
+		var getResources []*unstructured.Unstructured
+		if rf.PreserveUnknownNamespace {
+			getResources, err = resource.GetUnstructuredParameterResources(resourceBytes)
+		} else {
+			getResources, err = resource.GetUnstructuredResources(resourceBytes)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -329,6 +338,10 @@ func (rf *ResourceFetcher) listResources(
 
 // GetResourcesWithTest with gets matched resources by the given policies
 func GetResourcesWithTest(out io.Writer, fs billy.Filesystem, resourcePaths []string, policyResourcePath string) ([]*unstructured.Unstructured, error) {
+	return getResourcesWithTest(out, fs, resourcePaths, policyResourcePath, false)
+}
+
+func getResourcesWithTest(out io.Writer, fs billy.Filesystem, resourcePaths []string, policyResourcePath string, preserveUnknownNamespace bool) ([]*unstructured.Unstructured, error) {
 	resources := make([]*unstructured.Unstructured, 0)
 	if len(resourcePaths) > 0 {
 		for _, resourcePath := range resourcePaths {
@@ -337,6 +350,9 @@ func GetResourcesWithTest(out io.Writer, fs billy.Filesystem, resourcePaths []st
 			if fs != nil {
 				resourceBytes, err = readResourceBytes(fs, filepath.Join(policyResourcePath, resourcePath))
 				if errors.Is(err, errOpenResourceFile) {
+					if preserveUnknownNamespace {
+						return nil, fmt.Errorf("failed to load parameter resource %s: %w", resourcePath, err)
+					}
 					fmt.Fprintf(out, "Unable to open resource file: %s. error: %s", resourcePath, errors.Unwrap(err))
 					continue
 				}
@@ -344,11 +360,19 @@ func GetResourcesWithTest(out io.Writer, fs billy.Filesystem, resourcePaths []st
 				resourceBytes, err = resource.GetFileBytes(resourcePath)
 			}
 			if err != nil {
+				if preserveUnknownNamespace {
+					return nil, fmt.Errorf("failed to load parameter resource %s: %w", resourcePath, err)
+				}
 				fmt.Fprintf(out, "\n----------------------------------------------------------------------\nfailed to load resources: %s. \nerror: %s\n----------------------------------------------------------------------\n", resourcePath, err)
 				continue
 			}
 
-			getResources, err := resource.GetUnstructuredResources(resourceBytes)
+			var getResources []*unstructured.Unstructured
+			if preserveUnknownNamespace {
+				getResources, err = resource.GetUnstructuredParameterResources(resourceBytes)
+			} else {
+				getResources, err = resource.GetUnstructuredResources(resourceBytes)
+			}
 			if err != nil {
 				return nil, err
 			}
