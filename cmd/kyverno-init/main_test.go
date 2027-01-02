@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	apiextensions "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apifake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	metadatafake "k8s.io/client-go/metadata/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -20,12 +22,15 @@ import (
 
 func TestRunWithoutLeaderElection(t *testing.T) {
 	for _, tc := range []struct {
-		name               string
-		enabled, installed bool
+		name                 string
+		enabled, installed   bool
+		failLookup, failList bool
 	}{
-		{"OpenReports disabled", false, true},
-		{"report CRDs absent", true, false},
-		{"report cleanup", true, true},
+		{name: "OpenReports disabled", installed: true},
+		{name: "report CRDs absent", enabled: true},
+		{name: "report cleanup", enabled: true, installed: true},
+		{name: "CRD lookup fails", enabled: true, installed: true, failLookup: true},
+		{name: "cluster report list fails", enabled: true, installed: true, failList: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			kube := kubefake.NewClientset()
@@ -42,6 +47,17 @@ func TestRunWithoutLeaderElection(t *testing.T) {
 				&reports.PolicyReport{ObjectMeta: metav1.ObjectMeta{Name: "report", Namespace: "default", Labels: labels}},
 				&reports.ClusterPolicyReport{ObjectMeta: metav1.ObjectMeta{Name: "cluster-report", Labels: labels}},
 			)
+			if tc.failLookup {
+				api.PrependReactor("get", "customresourcedefinitions", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, errors.New("CRD lookup failed")
+				})
+			}
+			if tc.failList {
+				// Fail the second list after the namespaced report has already been found.
+				kyverno.PrependReactor("list", "clusterpolicyreports", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, errors.New("cluster report list failed")
+				})
+			}
 			setup := internal.SetupResult{
 				KubeClient:           kube,
 				LeaderElectionClient: kube,
@@ -75,10 +91,17 @@ func TestRunWithoutLeaderElection(t *testing.T) {
 			require.True(t, hasAction(kube.Actions(), "get", "validatingwebhookconfigurations"))
 			require.True(t, hasAction(kube.Actions(), "get", "mutatingwebhookconfigurations"))
 			require.Equal(t, tc.enabled, hasAction(api.Actions(), "get", "customresourcedefinitions"))
-			if tc.enabled && tc.installed {
+			switch {
+			case tc.failList:
+				require.True(t, hasAction(kyverno.Actions(), "list", "policyreports"))
+				require.True(t, hasAction(kyverno.Actions(), "list", "clusterpolicyreports"))
+				for _, action := range kyverno.Actions() {
+					require.Equal(t, "list", action.GetVerb())
+				}
+			case tc.enabled && tc.installed && !tc.failLookup:
 				require.True(t, hasAction(kyverno.Actions(), "delete", "policyreports"))
 				require.True(t, hasAction(kyverno.Actions(), "delete", "clusterpolicyreports"))
-			} else {
+			default:
 				require.Empty(t, kyverno.Actions())
 			}
 		})
