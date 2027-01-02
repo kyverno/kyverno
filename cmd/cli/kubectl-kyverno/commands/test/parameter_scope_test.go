@@ -62,7 +62,7 @@ spec:
   failurePolicy: Fail
   paramKind:
     apiVersion: %s
-    kind: ClusterLimit
+    kind: %s
   matchConstraints:
     resourceRules:
     - apiGroups: [apps]
@@ -84,7 +84,7 @@ spec:
     parameterNotFoundAction: Deny
 `
 	const paramTemplate = `apiVersion: %s
-kind: ClusterLimit
+kind: %s
 metadata:
   name: global-limits
 spec:
@@ -95,11 +95,6 @@ kind: ClusterResource
 spec:
   crds:
   - crd.yaml
-  resources:
-  - apiVersion: v1
-    kind: Namespace
-    metadata:
-      name: prod
 `
 	const testYAMLWithoutCRD = `apiVersion: cli.kyverno.io/v1alpha1
 kind: Test
@@ -140,55 +135,257 @@ results:
   result: fail
 `
 
-	for _, tc := range []struct {
-		name       string
-		apiVersion string
-		withCRD    bool
-		testYAML   string
-	}{
-		{
-			name:       "without CRD",
-			apiVersion: "testnocrd.example.com/v1",
-			withCRD:    false,
-			testYAML:   testYAMLWithoutCRD,
-		},
-		{
-			name:       "with CRD",
-			apiVersion: "testwithcrd.example.com/v1",
-			withCRD:    true,
-			testYAML:   testYAMLWithCRD,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			tmpDir := t.TempDir()
-			require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "policy.yaml"), []byte(fmt.Sprintf(vapTemplate, tc.apiVersion)), 0o600))
-			require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "deployment.yaml"), []byte(prodDeployment), 0o600))
-			require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "param.yaml"), []byte(fmt.Sprintf(paramTemplate, tc.apiVersion)), 0o600))
-			if tc.withCRD {
-				require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "crd.yaml"), []byte(clusterLimitCRD), 0o600))
-				require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "cluster.yaml"), []byte(clusterResourcesYAML), 0o600))
-			}
-			testFile := filepath.Join(tmpDir, "kyverno-test.yaml")
-			require.NoError(t, os.WriteFile(testFile, []byte(tc.testYAML), 0o600))
+	runCase := func(t *testing.T, dir, policyYAML, resourceYAML, paramYAML, crdYAML, testYAML string) *engineapi.EngineResponse {
+		t.Helper()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "policy.yaml"), []byte(policyYAML), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "deployment.yaml"), []byte(resourceYAML), 0o600))
+		if paramYAML != "" {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "param.yaml"), []byte(paramYAML), 0o600))
+		}
+		if crdYAML != "" {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "crd.yaml"), []byte(crdYAML), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "cluster.yaml"), []byte(clusterResourcesYAML), 0o600))
+		}
+		testFile := filepath.Join(dir, "kyverno-test.yaml")
+		require.NoError(t, os.WriteFile(testFile, []byte(testYAML), 0o600))
 
-			testCases := test.LoadTest(nil, testFile)
-			require.Len(t, testCases, 1)
-			require.NoError(t, testCases[0].Err)
+		testCases := test.LoadTest(nil, testFile)
+		require.Len(t, testCases, 1)
+		require.NoError(t, testCases[0].Err)
 
-			resp, err := runTest(context.TODO(), io.Discard, testCases[0], false)
-			require.NoError(t, err)
+		resp, err := runTest(context.TODO(), io.Discard, testCases[0], false)
+		require.NoError(t, err)
 
-			var matched *engineapi.EngineResponse
-			for _, list := range resp.Trigger {
-				for i := range list {
-					if list[i].Policy().GetName() == "check-custom-limit" {
-						matched = &list[i]
-					}
+		for _, list := range resp.Trigger {
+			for i := range list {
+				if list[i].Policy().GetName() == "check-custom-limit" {
+					return &list[i]
 				}
 			}
-			require.NotNil(t, matched, "expected engine response for check-custom-limit")
-			require.Len(t, matched.PolicyResponse.Rules, 1)
-			require.Equal(t, engineapi.RuleStatusFail, matched.PolicyResponse.Rules[0].Status())
-		})
+		}
+		t.Fatalf("expected engine response for check-custom-limit")
+		return nil
 	}
+
+	t.Run("without CRD", func(t *testing.T) {
+		matched := runCase(
+			t,
+			t.TempDir(),
+			fmt.Sprintf(vapTemplate, "testnocrd.example.com/v1", "ClusterLimit"),
+			prodDeployment,
+			fmt.Sprintf(paramTemplate, "testnocrd.example.com/v1", "ClusterLimit"),
+			"",
+			testYAMLWithoutCRD,
+		)
+		require.Len(t, matched.PolicyResponse.Rules, 1)
+		require.Equal(t, engineapi.RuleStatusFail, matched.PolicyResponse.Rules[0].Status())
+	})
+
+	t.Run("with CRD does not require fake Namespace and uses offline evaluator", func(t *testing.T) {
+		matched := runCase(
+			t,
+			t.TempDir(),
+			fmt.Sprintf(vapTemplate, "testwithcrd.example.com/v1", "ClusterLimit"),
+			prodDeployment,
+			fmt.Sprintf(paramTemplate, "testwithcrd.example.com/v1", "ClusterLimit"),
+			clusterLimitCRD,
+			testYAMLWithCRD,
+		)
+		require.Len(t, matched.PolicyResponse.Rules, 1)
+		require.Equal(t, engineapi.RuleStatusFail, matched.PolicyResponse.Rules[0].Status())
+	})
+
+	t.Run("with clusterResources empty selector Allow does not panic and honors parameterNotFoundAction", func(t *testing.T) {
+		const allowSelectorVAP = `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: check-custom-limit
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [apps]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [deployments]
+  validations:
+  - expression: "false"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: check-custom-limit
+spec:
+  policyName: check-custom-limit
+  validationActions: [Deny]
+  paramRef:
+    namespace: prod
+    selector:
+      matchLabels:
+        purpose: missing
+    parameterNotFoundAction: Allow
+`
+		const cmParam = `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: other
+  namespace: other
+data:
+  maxReplicas: "5"
+`
+		matched := runCase(t, t.TempDir(), allowSelectorVAP, prodDeployment, cmParam, clusterLimitCRD, testYAMLWithCRD)
+		require.Len(t, matched.PolicyResponse.Rules, 1)
+		require.Equal(t, engineapi.RuleStatusPass, matched.PolicyResponse.Rules[0].Status())
+	})
+
+	t.Run("with clusterResources namespaced ConfigMap in another namespace does not match", func(t *testing.T) {
+		const denyOmittedNSVAP = `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: check-custom-limit
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [apps]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [deployments]
+  validations:
+  - expression: "true"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: check-custom-limit
+spec:
+  policyName: check-custom-limit
+  validationActions: [Deny]
+  paramRef:
+    name: limits
+    parameterNotFoundAction: Deny
+`
+		const otherNSCM = `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: limits
+  namespace: other
+data:
+  maxReplicas: "5"
+`
+		matched := runCase(t, t.TempDir(), denyOmittedNSVAP, prodDeployment, otherNSCM, clusterLimitCRD, testYAMLWithCRD)
+		require.Len(t, matched.PolicyResponse.Rules, 1)
+		require.Equal(t, engineapi.RuleStatusError, matched.PolicyResponse.Rules[0].Status())
+	})
+
+	t.Run("custom cluster-scoped target resource is parsed after CRD registration", func(t *testing.T) {
+		const clusterTargetCRD = `apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: clustertargets.targetcrd.example.com
+spec:
+  group: targetcrd.example.com
+  names:
+    kind: ClusterTarget
+    listKind: ClusterTargetList
+    plural: clustertargets
+    singular: clustertarget
+  scope: Cluster
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        x-kubernetes-preserve-unknown-fields: true
+`
+		const clusterTargetResource = `apiVersion: targetcrd.example.com/v1
+kind: ClusterTarget
+metadata:
+  name: global-target
+`
+		const targetPolicy = `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: check-custom-limit
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [targetcrd.example.com]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [clustertargets]
+  validations:
+  - expression: "true"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: check-custom-limit
+spec:
+  policyName: check-custom-limit
+  validationActions: [Deny]
+  paramRef:
+    name: limits
+    parameterNotFoundAction: Allow
+`
+		const defaultCM = `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: limits
+  namespace: default
+data:
+  maxReplicas: "5"
+`
+		matched := runCase(t, t.TempDir(), targetPolicy, clusterTargetResource, defaultCM, clusterTargetCRD, testYAMLWithCRD)
+		require.Len(t, matched.PolicyResponse.Rules, 1)
+		require.Equal(t, engineapi.RuleStatusError, matched.PolicyResponse.Rules[0].Status())
+	})
+
+	t.Run("CRD scope does not leak across test cases using the same GVK", func(t *testing.T) {
+		const leakCRD = `apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: limits.testleak.example.com
+spec:
+  group: testleak.example.com
+  names:
+    kind: Limit
+    listKind: LimitList
+    plural: limits
+    singular: limit
+  scope: Namespaced
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        x-kubernetes-preserve-unknown-fields: true
+`
+		policyYAML := fmt.Sprintf(vapTemplate, "testleak.example.com/v1", "Limit")
+		paramYAML := fmt.Sprintf(paramTemplate, "testleak.example.com/v1", "Limit")
+
+		// Run 1: with Namespaced CRD -> param defaults to default -> does not match prod -> error.
+		matched1 := runCase(t, t.TempDir(), policyYAML, prodDeployment, paramYAML, leakCRD, testYAMLWithCRD)
+		require.Len(t, matched1.PolicyResponse.Rules, 1)
+		require.Equal(t, engineapi.RuleStatusError, matched1.PolicyResponse.Rules[0].Status())
+
+		// Run 2: same GVK without CRD -> stale Namespaced CRD must be cleared -> matches prod -> fail.
+		matched2 := runCase(t, t.TempDir(), policyYAML, prodDeployment, paramYAML, "", testYAMLWithoutCRD)
+		require.Len(t, matched2.PolicyResponse.Rules, 1)
+		require.Equal(t, engineapi.RuleStatusFail, matched2.PolicyResponse.Rules[0].Status())
+	})
 }

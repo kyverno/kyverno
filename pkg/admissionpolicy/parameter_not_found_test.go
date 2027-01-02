@@ -736,3 +736,345 @@ func TestOfflineMAPMultiBindingChaining(t *testing.T) {
 		require.Equal(t, int64(10), replicas)
 	})
 }
+
+func TestOfflineMAPMutationEvaluationErrorRollback(t *testing.T) {
+	t.Parallel()
+
+	resource := unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "apps/v1", "kind": "Deployment",
+		"metadata": map[string]interface{}{"name": "workload", "namespace": "default"},
+		"spec":     map[string]interface{}{"replicas": int64(10)},
+	}}
+	gvr := schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
+	validParam := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "v1", "kind": "ConfigMap",
+		"metadata": map[string]interface{}{"name": "good", "namespace": "default"},
+		"data":     map[string]interface{}{"delta": "5"},
+	}}
+	badParam := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "v1", "kind": "ConfigMap",
+		"metadata": map[string]interface{}{"name": "bad", "namespace": "default"},
+		"data":     map[string]interface{}{"delta": "not-an-int"},
+	}}
+
+	binding := func(name, paramName string) admissionregistrationv1beta1.MutatingAdmissionPolicyBinding {
+		return admissionregistrationv1beta1.MutatingAdmissionPolicyBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: admissionregistrationv1beta1.MutatingAdmissionPolicyBindingSpec{
+				PolicyName: "add-replicas",
+				ParamRef:   &admissionregistrationv1beta1.ParamRef{Name: paramName, Namespace: "default"},
+			},
+		}
+	}
+
+	for _, tc := range []struct {
+		name           string
+		failurePolicy  admissionregistrationv1beta1.FailurePolicyType
+		bindings       []admissionregistrationv1beta1.MutatingAdmissionPolicyBinding
+		wantStatuses   []engineapi.RuleStatus
+		wantBindings   []string
+		wantReplicas   int64
+		wantHasApplied bool
+	}{
+		{
+			name:           "fail policy rolls back when bad binding follows good binding",
+			failurePolicy:  admissionregistrationv1beta1.Fail,
+			bindings:       []admissionregistrationv1beta1.MutatingAdmissionPolicyBinding{binding("good", "good"), binding("bad", "bad")},
+			wantStatuses:   []engineapi.RuleStatus{engineapi.RuleStatusError},
+			wantBindings:   []string{"bad"},
+			wantReplicas:   10,
+			wantHasApplied: false,
+		},
+		{
+			name:           "fail policy rolls back when good binding follows bad binding",
+			failurePolicy:  admissionregistrationv1beta1.Fail,
+			bindings:       []admissionregistrationv1beta1.MutatingAdmissionPolicyBinding{binding("bad", "bad"), binding("good", "good")},
+			wantStatuses:   []engineapi.RuleStatus{engineapi.RuleStatusError},
+			wantBindings:   []string{"bad"},
+			wantReplicas:   10,
+			wantHasApplied: false,
+		},
+		{
+			name:           "ignore policy skips bad binding after good binding",
+			failurePolicy:  admissionregistrationv1beta1.Ignore,
+			bindings:       []admissionregistrationv1beta1.MutatingAdmissionPolicyBinding{binding("good", "good"), binding("bad", "bad")},
+			wantStatuses:   []engineapi.RuleStatus{engineapi.RuleStatusPass, engineapi.RuleStatusSkip},
+			wantBindings:   []string{"good", "bad"},
+			wantReplicas:   15,
+			wantHasApplied: true,
+		},
+		{
+			name:           "ignore policy skips bad binding before good binding",
+			failurePolicy:  admissionregistrationv1beta1.Ignore,
+			bindings:       []admissionregistrationv1beta1.MutatingAdmissionPolicyBinding{binding("bad", "bad"), binding("good", "good")},
+			wantStatuses:   []engineapi.RuleStatus{engineapi.RuleStatusSkip, engineapi.RuleStatusPass},
+			wantBindings:   []string{"bad", "good"},
+			wantReplicas:   15,
+			wantHasApplied: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			fp := tc.failurePolicy
+			policy := &admissionregistrationv1beta1.MutatingAdmissionPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "add-replicas"},
+				Spec: admissionregistrationv1beta1.MutatingAdmissionPolicySpec{
+					ParamKind:     &admissionregistrationv1beta1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"},
+					FailurePolicy: &fp,
+					Mutations: []admissionregistrationv1beta1.Mutation{{
+						PatchType: admissionregistrationv1beta1.PatchTypeApplyConfiguration,
+						ApplyConfiguration: &admissionregistrationv1beta1.ApplyConfiguration{
+							Expression: "Object{spec: Object.spec{replicas: object.spec.replicas + int(params.data.delta)}}",
+						},
+					}},
+				},
+			}
+			data := engineapi.NewMutatingAdmissionPolicyData(policy, tc.bindings...)
+			data.AddParam(validParam.DeepCopy())
+			data.AddParam(badParam.DeepCopy())
+
+			resp, err := Mutate(data, resource, resource.GroupVersionKind(), gvr, nil, nil, nil, true, false)
+			require.NoError(t, err)
+			require.Len(t, resp.PolicyResponse.Rules, len(tc.wantStatuses))
+			for i, wantStatus := range tc.wantStatuses {
+				require.Equal(t, wantStatus, resp.PolicyResponse.Rules[i].Status())
+				require.Equal(t, tc.wantBindings[i], resp.PolicyResponse.Rules[i].MutatingAdmissionPolicyBinding().Name)
+			}
+			require.Equal(t, tc.wantHasApplied, HasAppliedMutation(resp))
+			replicas, found, err := unstructured.NestedInt64(resp.PatchedResource.Object, "spec", "replicas")
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, tc.wantReplicas, replicas)
+		})
+	}
+}
+
+func TestOfflineInvalidParamRefNotBypassedByAllow(t *testing.T) {
+	t.Parallel()
+
+	deployment := unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "apps/v1", "kind": "Deployment",
+		"metadata": map[string]interface{}{"name": "workload", "namespace": "default"},
+		"spec":     map[string]interface{}{"replicas": int64(10)},
+	}}
+	deployGVR := schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
+	nsResource := unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "v1", "kind": "Namespace",
+		"metadata": map[string]interface{}{"name": "team-a"},
+	}}
+	nsGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "namespaces"}
+
+	for _, tc := range []struct {
+		name      string
+		resource  unstructured.Unstructured
+		gvr       schema.GroupVersionResource
+		paramKind *admissionregistrationv1.ParamKind
+		paramRef  *admissionregistrationv1.ParamRef
+	}{
+		{
+			name:      "invalid selector",
+			resource:  deployment,
+			gvr:       deployGVR,
+			paramKind: &admissionregistrationv1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"},
+			paramRef: &admissionregistrationv1.ParamRef{
+				Namespace: "default",
+				Selector: &metav1.LabelSelector{
+					MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "purpose", Operator: "InvalidOp"}},
+				},
+				ParameterNotFoundAction: ptr.To(admissionregistrationv1.AllowAction),
+			},
+		},
+		{
+			name:      "both name and selector set",
+			resource:  deployment,
+			gvr:       deployGVR,
+			paramKind: &admissionregistrationv1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"},
+			paramRef: &admissionregistrationv1.ParamRef{
+				Namespace:               "default",
+				Name:                    "limits",
+				Selector:                &metav1.LabelSelector{MatchLabels: map[string]string{"purpose": "limits"}},
+				ParameterNotFoundAction: ptr.To(admissionregistrationv1.AllowAction),
+			},
+		},
+		{
+			name:      "neither name nor selector set",
+			resource:  deployment,
+			gvr:       deployGVR,
+			paramKind: &admissionregistrationv1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"},
+			paramRef: &admissionregistrationv1.ParamRef{
+				Namespace:               "default",
+				ParameterNotFoundAction: ptr.To(admissionregistrationv1.AllowAction),
+			},
+		},
+		{
+			name:      "explicit namespace on cluster-scoped paramKind",
+			resource:  deployment,
+			gvr:       deployGVR,
+			paramKind: &admissionregistrationv1.ParamKind{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "ClusterRole"},
+			paramRef: &admissionregistrationv1.ParamRef{
+				Namespace:               "default",
+				Name:                    "limits",
+				ParameterNotFoundAction: ptr.To(admissionregistrationv1.AllowAction),
+			},
+		},
+		{
+			name:      "namespaced paramKind with omitted namespace on cluster-scoped target",
+			resource:  nsResource,
+			gvr:       nsGVR,
+			paramKind: &admissionregistrationv1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"},
+			paramRef: &admissionregistrationv1.ParamRef{
+				Name:                    "limits",
+				ParameterNotFoundAction: ptr.To(admissionregistrationv1.AllowAction),
+			},
+		},
+	} {
+		for _, fp := range []admissionregistrationv1.FailurePolicyType{admissionregistrationv1.Fail, admissionregistrationv1.Ignore} {
+			wantStatus := engineapi.RuleStatusError
+			if fp == admissionregistrationv1.Ignore {
+				wantStatus = engineapi.RuleStatusSkip
+			}
+			t.Run(tc.name+"/"+string(fp), func(t *testing.T) {
+				t.Parallel()
+
+				failurePolicy := fp
+				vap := &admissionregistrationv1.ValidatingAdmissionPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: "check-limits"},
+					Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
+						ParamKind:     tc.paramKind,
+						FailurePolicy: &failurePolicy,
+						Validations:   []admissionregistrationv1.Validation{{Expression: "false"}},
+					},
+				}
+				vapBinding := admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+					ObjectMeta: metav1.ObjectMeta{Name: "binding"},
+					Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+						PolicyName:        vap.Name,
+						ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
+						ParamRef:          tc.paramRef,
+					},
+				}
+				vapResp, err := Validate(engineapi.NewValidatingAdmissionPolicyData(vap, vapBinding), tc.resource, tc.resource.GroupVersionKind(), tc.gvr, nil, nil, nil, true)
+				require.NoError(t, err)
+				require.Len(t, vapResp.PolicyResponse.Rules, 1)
+				require.Equal(t, wantStatus, vapResp.PolicyResponse.Rules[0].Status())
+
+				betaFP := admissionregistrationv1beta1.FailurePolicyType(fp)
+				mapPol := &admissionregistrationv1beta1.MutatingAdmissionPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: "set-replicas"},
+					Spec: admissionregistrationv1beta1.MutatingAdmissionPolicySpec{
+						ParamKind:     &admissionregistrationv1beta1.ParamKind{APIVersion: tc.paramKind.APIVersion, Kind: tc.paramKind.Kind},
+						FailurePolicy: &betaFP,
+						Mutations: []admissionregistrationv1beta1.Mutation{{
+							PatchType:          admissionregistrationv1beta1.PatchTypeApplyConfiguration,
+							ApplyConfiguration: &admissionregistrationv1beta1.ApplyConfiguration{Expression: "Object{spec: Object.spec{replicas: 99}}"},
+						}},
+					},
+				}
+				mapBinding := admissionregistrationv1beta1.MutatingAdmissionPolicyBinding{
+					ObjectMeta: metav1.ObjectMeta{Name: "binding"},
+					Spec: admissionregistrationv1beta1.MutatingAdmissionPolicyBindingSpec{
+						PolicyName: mapPol.Name,
+						ParamRef:   convertParamRefToBeta(tc.paramRef),
+					},
+				}
+				mapResp, err := Mutate(engineapi.NewMutatingAdmissionPolicyData(mapPol, mapBinding), tc.resource, tc.resource.GroupVersionKind(), tc.gvr, nil, nil, nil, true, false)
+				require.NoError(t, err)
+				require.Len(t, mapResp.PolicyResponse.Rules, 1)
+				require.Equal(t, wantStatus, mapResp.PolicyResponse.Rules[0].Status())
+				require.False(t, HasAppliedMutation(mapResp))
+			})
+		}
+	}
+}
+
+func TestOfflineSelectorSingleMatchUnwrapsObject(t *testing.T) {
+	t.Parallel()
+
+	deployment := unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "apps/v1", "kind": "Deployment",
+		"metadata": map[string]interface{}{"name": "workload", "namespace": "default"},
+		"spec":     map[string]interface{}{"replicas": int64(10)},
+	}}
+	gvr := schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
+	param := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "v1", "kind": "ConfigMap",
+		"metadata": map[string]interface{}{
+			"name":      "limits",
+			"namespace": "default",
+			"labels":    map[string]interface{}{"purpose": "limits"},
+		},
+		"data": map[string]interface{}{"maxReplicas": "5"},
+	}}
+
+	for _, tc := range []struct {
+		name     string
+		selector *metav1.LabelSelector
+	}{
+		{"matching label selector", &metav1.LabelSelector{MatchLabels: map[string]string{"purpose": "limits"}}},
+		{"empty selector matches single param", &metav1.LabelSelector{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ref := &admissionregistrationv1.ParamRef{
+				Namespace:               "default",
+				Selector:                tc.selector,
+				ParameterNotFoundAction: ptr.To(admissionregistrationv1.DenyAction),
+			}
+
+			vap := &admissionregistrationv1.ValidatingAdmissionPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "check-limits"},
+				Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
+					ParamKind:     &admissionregistrationv1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"},
+					FailurePolicy: ptr.To(admissionregistrationv1.Fail),
+					Validations:   []admissionregistrationv1.Validation{{Expression: "object.spec.replicas <= int(params.data.maxReplicas)"}},
+				},
+			}
+			vapData := engineapi.NewValidatingAdmissionPolicyData(vap, admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: "binding"},
+				Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+					PolicyName:        vap.Name,
+					ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
+					ParamRef:          ref,
+				},
+			})
+			vapData.AddParam(param.DeepCopy())
+
+			vapResp, err := Validate(vapData, deployment, deployment.GroupVersionKind(), gvr, nil, nil, nil, true)
+			require.NoError(t, err)
+			require.Len(t, vapResp.PolicyResponse.Rules, 1)
+			require.Equal(t, engineapi.RuleStatusFail, vapResp.PolicyResponse.Rules[0].Status())
+
+			mapPol := &admissionregistrationv1beta1.MutatingAdmissionPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "set-replicas"},
+				Spec: admissionregistrationv1beta1.MutatingAdmissionPolicySpec{
+					ParamKind:     &admissionregistrationv1beta1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"},
+					FailurePolicy: ptr.To(admissionregistrationv1beta1.Fail),
+					Mutations: []admissionregistrationv1beta1.Mutation{{
+						PatchType:          admissionregistrationv1beta1.PatchTypeApplyConfiguration,
+						ApplyConfiguration: &admissionregistrationv1beta1.ApplyConfiguration{Expression: "Object{spec: Object.spec{replicas: int(params.data.maxReplicas)}}"},
+					}},
+				},
+			}
+			mapData := engineapi.NewMutatingAdmissionPolicyData(mapPol, admissionregistrationv1beta1.MutatingAdmissionPolicyBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: "binding"},
+				Spec: admissionregistrationv1beta1.MutatingAdmissionPolicyBindingSpec{
+					PolicyName: mapPol.Name,
+					ParamRef:   convertParamRefToBeta(ref),
+				},
+			})
+			mapData.AddParam(param.DeepCopy())
+
+			mapResp, err := Mutate(mapData, deployment, deployment.GroupVersionKind(), gvr, nil, nil, nil, true, false)
+			require.NoError(t, err)
+			require.Len(t, mapResp.PolicyResponse.Rules, 1)
+			require.Equal(t, engineapi.RuleStatusPass, mapResp.PolicyResponse.Rules[0].Status())
+			require.True(t, HasAppliedMutation(mapResp))
+			replicas, found, err := unstructured.NestedInt64(mapResp.PatchedResource.Object, "spec", "replicas")
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, int64(5), replicas)
+		})
+	}
+}

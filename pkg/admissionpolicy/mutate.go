@@ -251,7 +251,16 @@ func processMAPWithoutClient(policy *admissionregistrationv1beta1.MutatingAdmiss
 		}
 		if binding.Spec.ParamRef != nil {
 			ref := convertParamRef(binding.Spec.ParamRef)
-			matchedParams := matchOfflineParams(params, paramKind, ref, targetNamespace, isNamespaced, scopeKnown)
+			matchedParams, paramErr := matchOfflineParams(params, paramKind, ref, targetNamespace, isNamespaced, scopeKnown)
+			if paramErr != nil && paramKind != nil {
+				ruleResp := failurePolicyResponse(policy.Name, engineapi.Mutation, (*admissionregistrationv1.FailurePolicyType)(policy.Spec.FailurePolicy), paramErr.Error()).
+					WithMAPBinding(&bindings[i])
+				er.PolicyResponse.Add(engineapi.ExecutionStats{}, *ruleResp)
+				if ruleResp.Status() == engineapi.RuleStatusError {
+					errorResp.Add(engineapi.ExecutionStats{}, *ruleResp)
+				}
+				continue
+			}
 			if matchedParams == nil && paramKind != nil {
 				ruleResp := parameterNotFoundResponse(policy.Name, engineapi.Mutation, ref.ParameterNotFoundAction, (*admissionregistrationv1.FailurePolicyType)(policy.Spec.FailurePolicy)).
 					WithMAPBinding(&bindings[i])
@@ -265,6 +274,12 @@ func processMAPWithoutClient(policy *admissionregistrationv1beta1.MutatingAdmiss
 			newEr, err := mutateResource(policy, &bindings[i], resource, matchedParams, gvr, namespace, currentAttr, backgroundScan)
 			if err != nil {
 				mapLogger.Error(err, "failed to mutate resource for mutatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
+				ruleResp := failurePolicyResponse(policy.Name, engineapi.Mutation, (*admissionregistrationv1.FailurePolicyType)(policy.Spec.FailurePolicy), err.Error()).
+					WithMAPBinding(&bindings[i])
+				er.PolicyResponse.Add(engineapi.ExecutionStats{}, *ruleResp)
+				if ruleResp.Status() == engineapi.RuleStatusError {
+					errorResp.Add(engineapi.ExecutionStats{}, *ruleResp)
+				}
 				continue
 			}
 			resource = newEr.PatchedResource
@@ -280,6 +295,12 @@ func processMAPWithoutClient(policy *admissionregistrationv1beta1.MutatingAdmiss
 			newEr, err := mutateResource(policy, &bindings[i], resource, nil, gvr, namespace, currentAttr, backgroundScan)
 			if err != nil {
 				mapLogger.Error(err, "failed to mutate resource with params for mutatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
+				ruleResp := failurePolicyResponse(policy.Name, engineapi.Mutation, (*admissionregistrationv1.FailurePolicyType)(policy.Spec.FailurePolicy), err.Error()).
+					WithMAPBinding(&bindings[i])
+				er.PolicyResponse.Add(engineapi.ExecutionStats{}, *ruleResp)
+				if ruleResp.Status() == engineapi.RuleStatusError {
+					errorResp.Add(engineapi.ExecutionStats{}, *ruleResp)
+				}
 				continue
 			}
 			resource = newEr.PatchedResource
@@ -380,6 +401,7 @@ func mutateResource(
 		// if match conditions are met, we can proceed with the mutations
 		compiler.WithMutations(policy.Spec.Mutations)
 		patchers := compiler.CompileMutations(optionalVars)
+		var patchErr error
 		for _, patcher := range patchers {
 			patchRequest := patch.Request{
 				MatchedResource:     gvr,
@@ -392,21 +414,26 @@ func mutateResource(
 			newVersionedObject, err := patcher.Patch(context.TODO(), patchRequest, celconfig.RuntimeCELCostBudget)
 			if err != nil {
 				mapLogger.Error(err, "failed to apply patch for mutatingadmissionpolicy", "policy", policy.GetName(), "resource", fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName()))
-				return engineResponse, nil
+				patchErr = err
+				break
 			}
 			versionedAttributes.UpdateObject(newVersionedObject)
 		}
-		patchedResource, err = celutils.ConvertObjectToUnstructured(versionedAttributes.VersionedObject.Object())
-		if err != nil {
-			mapLogger.Error(err, "failed to convert patched object to unstructured for mutatingadmissionpolicy", "policy", policy.GetName(), "resource", fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName()))
-			return engineResponse, err
-		}
-		// in case of background scan and the existing resource is not already mutated, we should return a fail response
-		if backgroundScan && !equality.Semantic.DeepEqual(resource.DeepCopyObject(), patchedResource.DeepCopyObject()) {
-			mapLogger.V(2).Info("mutation not applied during background scan for mutatingadmissionpolicy", "policy", policy.GetName(), "resource", fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName()))
-			ruleResp = engineapi.RuleFail(policy.GetName(), engineapi.Mutation, "mutation is not applied", nil)
+		if patchErr != nil {
+			ruleResp = failurePolicyResponse(policy.GetName(), engineapi.Mutation, &failPolicy, fmt.Sprintf("failed to apply patch: %v", patchErr))
 		} else {
-			ruleResp = engineapi.RulePass(policy.GetName(), engineapi.Mutation, mutationAppliedMessage, nil)
+			patchedResource, err = celutils.ConvertObjectToUnstructured(versionedAttributes.VersionedObject.Object())
+			if err != nil {
+				mapLogger.Error(err, "failed to convert patched object to unstructured for mutatingadmissionpolicy", "policy", policy.GetName(), "resource", fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName()))
+				return engineResponse, err
+			}
+			// in case of background scan and the existing resource is not already mutated, we should return a fail response
+			if backgroundScan && !equality.Semantic.DeepEqual(resource.DeepCopyObject(), patchedResource.DeepCopyObject()) {
+				mapLogger.V(2).Info("mutation not applied during background scan for mutatingadmissionpolicy", "policy", policy.GetName(), "resource", fmt.Sprintf("%s/%s/%s", resource.GetNamespace(), resource.GetKind(), resource.GetName()))
+				ruleResp = engineapi.RuleFail(policy.GetName(), engineapi.Mutation, "mutation is not applied", nil)
+			} else {
+				ruleResp = engineapi.RulePass(policy.GetName(), engineapi.Mutation, mutationAppliedMessage, nil)
+			}
 		}
 	}
 

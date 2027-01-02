@@ -361,6 +361,7 @@ func (c *ApplyCommandConfig) applyCommandHelper(ctx context.Context, out io.Writ
 	var crdPreloadErr error
 	if len(c.CrdPaths) > 0 {
 		if err := common.LoadCrdsFromPaths(c.CrdPaths); err != nil {
+			_ = common.RegisterCRDs(nil)
 			if !c.ContinueOnFail {
 				return &processor.ResultCounts{}, nil, skippedInvalidPolicies, nil, err
 			}
@@ -369,6 +370,8 @@ func (c *ApplyCommandConfig) applyCommandHelper(ctx context.Context, out io.Writ
 		} else {
 			crdPreloaded = true
 		}
+	} else {
+		_ = common.RegisterCRDs(nil)
 	}
 	var targetResources []*unstructured.Unstructured
 	if len(c.TargetResourcePaths) > 0 {
@@ -486,12 +489,15 @@ func (c *ApplyCommandConfig) applyCommandHelper(ctx context.Context, out io.Writ
 	}
 
 	// Create output files only after loading inputs to avoid truncating existing files on load errors.
-	mutateLogPathIsDir, err := c.getMutateLogPathIsDir()
-	if err != nil {
-		return nil, nil, skippedInvalidPolicies, nil, err
-	}
-	if err := c.cleanPreviousContent(mutateLogPathIsDir); err != nil {
-		return nil, nil, skippedInvalidPolicies, nil, err
+	var mutateLogPathIsDir bool
+	if crdPreloadErr == nil {
+		mutateLogPathIsDir, err = c.getMutateLogPathIsDir()
+		if err != nil {
+			return nil, nil, skippedInvalidPolicies, nil, err
+		}
+		if err := c.cleanPreviousContent(mutateLogPathIsDir); err != nil {
+			return nil, nil, skippedInvalidPolicies, nil, err
+		}
 	}
 
 	nsResolver := processor.GetNamespaceResolver(variables, dClient, c.Cluster)

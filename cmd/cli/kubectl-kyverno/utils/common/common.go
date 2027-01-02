@@ -2,6 +2,7 @@ package common
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -245,18 +246,12 @@ func LoadCrdsFromPaths(paths []string) error {
 }
 
 func RegisterCRDs(crds []*apiv1.CustomResourceDefinition) error {
-	if len(crds) > 0 {
-		apiGroupResources := make([]*restmapper.APIGroupResources, 0, len(crds))
-		for _, crd := range crds {
-			apiGroupResources = append(apiGroupResources, apiGroupResourcesFromCRD(crd))
-		}
-
-		if err := addResourceGroups(apiGroupResources); err != nil {
-			return err
-		}
+	apiGroupResources := make([]*restmapper.APIGroupResources, 0, len(crds))
+	for _, crd := range crds {
+		apiGroupResources = append(apiGroupResources, apiGroupResourcesFromCRD(crd))
 	}
 
-	return nil
+	return addResourceGroups(apiGroupResources)
 }
 
 func getCrdFilePath(path string) (string, error) {
@@ -304,10 +299,13 @@ func readCRDsFromFile(path string) ([]*apiv1.CustomResourceDefinition, error) {
 			}
 		}
 
+		if len(bytes.TrimSpace(data)) == 0 {
+			continue
+		}
+
 		jsonData, err := yaml.ToJSON(data)
 		if err != nil {
-			log.Log.V(3).Info(fmt.Sprintf("could not convert object from --crd-path file to json: %q, skipping", err.Error()))
-			continue
+			return nil, fmt.Errorf("failed to parse YAML in CRD file %s: %w", path, err)
 		}
 
 		obj, _, err := crdscheme.Decoder.Decode(jsonData, nil, nil)
@@ -410,6 +408,9 @@ func apiGroupResourcesFromCRD(crd *apiv1.CustomResourceDefinition) *restmapper.A
 func addResourceGroups(resources []*restmapper.APIGroupResources) error {
 	processor := data.GetProcessor()
 	if processor == nil {
+		if len(resources) == 0 {
+			return nil
+		}
 		panic("adding resource groups to a nil crd processor. exiting")
 	}
 	processor.UpdateResourceGroups(resources)

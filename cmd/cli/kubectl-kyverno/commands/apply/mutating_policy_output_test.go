@@ -769,4 +769,109 @@ spec:
 		assert.Equal(t, 0, rc.Pass)
 		assert.Equal(t, 0, rc.Fail)
 	})
+
+	t.Run("missing CRD path with continue-on-fail does not truncate output file", func(t *testing.T) {
+		dir := t.TempDir()
+		resourcePath := filepath.Join(dir, "deployment.yaml")
+		paramPath := filepath.Join(dir, "param.yaml")
+		mapPath := filepath.Join(dir, "map.yaml")
+		outputPath := filepath.Join(dir, "existing-output.yaml")
+		missingCRDPath := filepath.Join(dir, "missing-crd.yaml")
+		require.NoError(t, os.WriteFile(resourcePath, []byte(prodDeployment), 0o600))
+		require.NoError(t, os.WriteFile(paramPath, []byte(fmt.Sprintf(paramTemplate, "failcrd.example.com/v1", "NamespacedLimit")), 0o600))
+		require.NoError(t, os.WriteFile(mapPath, []byte(fmt.Sprintf(mapTemplate, "failcrd.example.com/v1", "NamespacedLimit")), 0o600))
+		require.NoError(t, os.WriteFile(outputPath, []byte("keep-existing-content\n"), 0o600))
+
+		cfg := ApplyCommandConfig{
+			PolicyPaths:    []string{mapPath},
+			ResourcePaths:  []string{resourcePath},
+			ParamResources: []string{paramPath},
+			CrdPaths:       []string{missingCRDPath},
+			OutputFile:     outputPath,
+			ContinueOnFail: true,
+		}
+		rc, _, _, responses, err := cfg.applyCommandHelper(context.TODO(), io.Discard)
+		require.NoError(t, err)
+		assert.Empty(t, responses)
+		require.NotNil(t, rc)
+		assert.Equal(t, 1, rc.Error)
+
+		got, err := os.ReadFile(outputPath)
+		require.NoError(t, err)
+		assert.Equal(t, "keep-existing-content\n", string(got))
+	})
+
+	t.Run("malformed CRD YAML fails preload", func(t *testing.T) {
+		dir := t.TempDir()
+		resourcePath := filepath.Join(dir, "deployment.yaml")
+		paramPath := filepath.Join(dir, "param.yaml")
+		vapPath := filepath.Join(dir, "vap.yaml")
+		badCRDPath := filepath.Join(dir, "bad-crd.yaml")
+		require.NoError(t, os.WriteFile(resourcePath, []byte(prodDeployment), 0o600))
+		require.NoError(t, os.WriteFile(paramPath, []byte(fmt.Sprintf(paramTemplate, "badcrd.example.com/v1", "ClusterLimit")), 0o600))
+		require.NoError(t, os.WriteFile(vapPath, []byte(fmt.Sprintf(vapTemplate, "badcrd.example.com/v1", "ClusterLimit")), 0o600))
+		require.NoError(t, os.WriteFile(badCRDPath, []byte("apiVersion: [unclosed"), 0o600))
+
+		cfg := ApplyCommandConfig{
+			PolicyPaths:    []string{vapPath},
+			ResourcePaths:  []string{resourcePath},
+			ParamResources: []string{paramPath},
+			CrdPaths:       []string{badCRDPath},
+			ContinueOnFail: false,
+		}
+		_, _, _, _, err := cfg.applyCommandHelper(context.TODO(), io.Discard)
+		require.Error(t, err)
+	})
+
+	t.Run("CRD scope does not leak across repeated apply invocations with the same GVK", func(t *testing.T) {
+		const leakCRD = `
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: limits.leakcheck.example.com
+spec:
+  group: leakcheck.example.com
+  names:
+    kind: Limit
+    listKind: LimitList
+    plural: limits
+    singular: limit
+  scope: Namespaced
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        x-kubernetes-preserve-unknown-fields: true
+`
+		dir := t.TempDir()
+		resourcePath := filepath.Join(dir, "deployment.yaml")
+		paramPath := filepath.Join(dir, "param.yaml")
+		vapPath := filepath.Join(dir, "vap.yaml")
+		crdPath := filepath.Join(dir, "crd.yaml")
+		require.NoError(t, os.WriteFile(resourcePath, []byte(prodDeployment), 0o600))
+		require.NoError(t, os.WriteFile(paramPath, []byte(fmt.Sprintf(paramTemplate, "leakcheck.example.com/v1", "Limit")), 0o600))
+		require.NoError(t, os.WriteFile(vapPath, []byte(fmt.Sprintf(vapTemplate, "leakcheck.example.com/v1", "Limit")), 0o600))
+		require.NoError(t, os.WriteFile(crdPath, []byte(leakCRD), 0o600))
+
+		// First run: with Namespaced CRD -> param defaults to default, does not match prod -> error: 1.
+		cmd1 := Command()
+		var out1 bytes.Buffer
+		cmd1.SetOut(&out1)
+		cmd1.SetErr(&out1)
+		cmd1.SetArgs([]string{vapPath, "--resource", resourcePath, "--parameter-resource", paramPath, "--crd-paths", crdPath, "--remove-color"})
+		require.EqualError(t, cmd1.Execute(), "exit as there are policy errors")
+		assert.Contains(t, out1.String(), "pass: 0, fail: 0, warn: 0, error: 1, skip: 0")
+
+		// Second run: same GVK without CRD -> stale Namespaced CRD must be cleared so unnamespaced param matches prod -> fail: 1.
+		cmd2 := Command()
+		var out2 bytes.Buffer
+		cmd2.SetOut(&out2)
+		cmd2.SetErr(&out2)
+		cmd2.SetArgs([]string{vapPath, "--resource", resourcePath, "--parameter-resource", paramPath, "--remove-color"})
+		require.EqualError(t, cmd2.Execute(), "exit as there are policy violations")
+		assert.Contains(t, out2.String(), "pass: 0, fail: 1, warn: 0, error: 0, skip: 0")
+	})
 }

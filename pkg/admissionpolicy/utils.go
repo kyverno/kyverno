@@ -156,6 +156,13 @@ func IsValidatingAdmissionPolicyRegistered(kubeClient kubernetes.Interface) (boo
 	return false, nil
 }
 
+func failurePolicyResponse(policyName string, ruleType engineapi.RuleType, failurePolicy *admissionregistrationv1.FailurePolicyType, msg string) *engineapi.RuleResponse {
+	if failurePolicy != nil && *failurePolicy == admissionregistrationv1.Ignore {
+		return engineapi.RuleSkip(policyName, ruleType, msg, nil)
+	}
+	return engineapi.RuleError(policyName, ruleType, msg, nil, nil)
+}
+
 func parameterNotFoundResponse(policyName string, ruleType engineapi.RuleType, action *admissionregistrationv1.ParameterNotFoundActionType, failurePolicy *admissionregistrationv1.FailurePolicyType) *engineapi.RuleResponse {
 	if action != nil && *action == admissionregistrationv1.AllowAction {
 		return engineapi.RulePass(policyName, ruleType, "no parameters matched and parameterNotFoundAction is Allow", nil)
@@ -188,7 +195,33 @@ func matchOfflineParams(
 	ref *admissionregistrationv1.ParamRef,
 	targetNamespace string,
 	isNamespaced, scopeKnown bool,
-) runtime.Object {
+) (runtime.Object, error) {
+	if ref == nil {
+		return nil, nil
+	}
+	if ref.Name != "" && ref.Selector != nil {
+		return nil, fmt.Errorf("paramRef cannot specify both name and selector")
+	}
+	if ref.Name == "" && ref.Selector == nil {
+		return nil, fmt.Errorf("paramRef must specify either name or selector")
+	}
+	if scopeKnown {
+		if !isNamespaced && ref.Namespace != "" {
+			return nil, fmt.Errorf("paramRef.namespace must not be provided for a cluster-scoped paramKind")
+		}
+		if isNamespaced && ref.Namespace == "" && targetNamespace == "" {
+			return nil, fmt.Errorf("can't use namespaced paramRef to match cluster-scoped resources")
+		}
+	}
+	var selector labels.Selector
+	if ref.Selector != nil {
+		var err error
+		selector, err = metav1.LabelSelectorAsSelector(ref.Selector)
+		if err != nil {
+			return nil, fmt.Errorf("invalid paramRef selector: %w", err)
+		}
+	}
+
 	paramList := &unstructured.UnstructuredList{}
 	for _, param := range params {
 		if param == nil {
@@ -199,24 +232,28 @@ func matchOfflineParams(
 			continue
 		}
 		obj := &unstructured.Unstructured{Object: unstructuredMap}
-		if matchesOfflineParam(obj, paramKind, ref, targetNamespace, isNamespaced, scopeKnown) {
+		if matchesOfflineParamCandidate(obj, paramKind, ref, selector, targetNamespace, isNamespaced, scopeKnown) {
 			// if there is no selector, the binding will match the first resource only. match the first resource and exit
 			if ref.Selector == nil {
-				return obj
+				return obj, nil
 			}
 			paramList.Items = append(paramList.Items, *obj)
 		}
 	}
-	if len(paramList.Items) != 0 {
-		return paramList
+	if len(paramList.Items) == 1 {
+		return &paramList.Items[0], nil
 	}
-	return nil
+	if len(paramList.Items) > 1 {
+		return paramList, nil
+	}
+	return nil, nil
 }
 
-func matchesOfflineParam(
+func matchesOfflineParamCandidate(
 	obj *unstructured.Unstructured,
 	paramKind *admissionregistrationv1.ParamKind,
 	ref *admissionregistrationv1.ParamRef,
+	selector labels.Selector,
 	targetNamespace string,
 	isNamespaced, scopeKnown bool,
 ) bool {
@@ -247,17 +284,34 @@ func matchesOfflineParam(
 	} else if obj.GetNamespace() != "" && obj.GetNamespace() != targetNamespace {
 		return false
 	}
-	if ref.Selector != nil {
-		selector, err := metav1.LabelSelectorAsSelector(ref.Selector)
-		if err != nil {
-			return false
-		}
+	if selector != nil {
 		return selector.Matches(labels.Set(obj.GetLabels()))
 	}
 	if ref.Name != "" {
 		return obj.GetName() == ref.Name
 	}
 	return false
+}
+
+func matchesOfflineParam(
+	obj *unstructured.Unstructured,
+	paramKind *admissionregistrationv1.ParamKind,
+	ref *admissionregistrationv1.ParamRef,
+	targetNamespace string,
+	isNamespaced, scopeKnown bool,
+) bool {
+	if obj == nil || ref == nil {
+		return false
+	}
+	var selector labels.Selector
+	if ref.Selector != nil {
+		var err error
+		selector, err = metav1.LabelSelectorAsSelector(ref.Selector)
+		if err != nil {
+			return false
+		}
+	}
+	return matchesOfflineParamCandidate(obj, paramKind, ref, selector, targetNamespace, isNamespaced, scopeKnown)
 }
 
 // Collect params collects parameter resources from a live cluster
