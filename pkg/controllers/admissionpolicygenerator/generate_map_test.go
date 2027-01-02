@@ -818,7 +818,166 @@ func TestHandleMAPGeneration_ForeignOwnershipAndRecreate(t *testing.T) {
 				"mutatingadmissionpolicybindings": bindingUID,
 			}, deletePreconditions(t, kubeClient.Actions()))
 		})
+
+		t.Run(string(version)+"/shouldDelete_preserves_live_resources_when_owner_removed_despite_stale_cache", func(t *testing.T) {
+			ctx := context.Background()
+			mpol := newMPol(false)
+			cachedMAP, cachedBind := makeVersionedMAPObjects(
+				version, mapName, bindingName, mapUID, bindingUID,
+				[]metav1.OwnerReference{{Kind: "MutatingPolicy", Name: polName, UID: uidNew}},
+				[]metav1.OwnerReference{{Kind: "MutatingPolicy", Name: polName, UID: uidNew}},
+			)
+			liveMAP, liveBind := makeVersionedMAPObjects(
+				version, mapName, bindingName, mapUID, bindingUID,
+				nil,
+				nil,
+			)
+			kubeClient := kubefake.NewSimpleClientset(liveMAP, liveBind)
+			c, _ := newMAPControllerForVersion(t, version, mpol, kubeClient, cachedMAP, cachedBind)
+
+			require.NoError(t, c.handleMAPGenerationWithVersion(ctx, mpol, version))
+
+			for _, a := range kubeClient.Actions() {
+				if a.GetVerb() == "delete" {
+					t.Fatalf("unexpected delete on live resource without matching ownerReference: %+v", a)
+				}
+			}
+		})
+
+		t.Run(string(version)+"/shouldDelete_returns_conflict_and_retries_against_fresh_live_ownership", func(t *testing.T) {
+			cases := []struct {
+				name           string
+				conflictTarget string
+				dropMapOwner   bool
+				dropBindOwner  bool
+			}{
+				{
+					name:           "map_delete_conflict",
+					conflictTarget: "mutatingadmissionpolicies",
+					dropMapOwner:   true,
+				},
+				{
+					name:           "binding_delete_conflict",
+					conflictTarget: "mutatingadmissionpolicybindings",
+					dropBindOwner:  true,
+				},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					ctx := context.Background()
+					mpol := newMPol(false)
+					mapObj, bindObj := makeVersionedMAPObjects(
+						version, mapName, bindingName, mapUID, bindingUID,
+						[]metav1.OwnerReference{{Kind: "MutatingPolicy", Name: polName, UID: uidNew}},
+						[]metav1.OwnerReference{{Kind: "MutatingPolicy", Name: polName, UID: uidNew}},
+					)
+					kubeClient := kubefake.NewSimpleClientset(mapObj, bindObj)
+					c, _ := newMAPControllerForVersion(t, version, mpol, kubeClient, mapObj, bindObj)
+
+					var injectConflict atomic.Bool
+					injectConflict.Store(true)
+					var sawRVPrecondition atomic.Bool
+					kubeClient.PrependReactor("delete", tc.conflictTarget, func(action clienttesting.Action) (bool, runtime.Object, error) {
+						delAction, ok := action.(clienttesting.DeleteAction)
+						if ok && delAction.GetDeleteOptions().Preconditions != nil &&
+							delAction.GetDeleteOptions().Preconditions.ResourceVersion != nil &&
+							*delAction.GetDeleteOptions().Preconditions.ResourceVersion == "1" {
+							sawRVPrecondition.Store(true)
+						}
+						if injectConflict.Swap(false) {
+							return true, nil, apierrors.NewConflict(schema.GroupResource{Group: "admissionregistration.k8s.io", Resource: tc.conflictTarget}, delAction.GetName(), errors.New("resourceVersion mismatch"))
+						}
+						return false, nil, nil
+					})
+
+					err := c.handleMAPGenerationWithVersion(ctx, mpol, version)
+					require.Error(t, err)
+					assert.True(t, apierrors.IsConflict(err))
+					assert.True(t, sawRVPrecondition.Load(), "expected delete preconditions to include ResourceVersion")
+
+					// Simulate the conflicting update having reassigned live ownership before retry.
+					var mapOwners, bindOwners []metav1.OwnerReference
+					if !tc.dropMapOwner {
+						mapOwners = []metav1.OwnerReference{{Kind: "MutatingPolicy", Name: polName, UID: uidNew}}
+					}
+					if !tc.dropBindOwner {
+						bindOwners = []metav1.OwnerReference{{Kind: "MutatingPolicy", Name: polName, UID: uidNew}}
+					}
+					updatedMAP, updatedBind := makeVersionedMAPObjects(version, mapName, bindingName, mapUID, bindingUID, mapOwners, bindOwners)
+					updateLiveVersioned(t, ctx, kubeClient, version, tc.dropMapOwner, updatedMAP, updatedBind)
+
+					require.NoError(t, c.handleMAPGenerationWithVersion(ctx, mpol, version))
+					assertLiveVersionedExists(t, ctx, kubeClient, version, tc.dropMapOwner, mapName, bindingName)
+				})
+			}
+		})
 	}
+}
+
+func updateLiveVersioned(
+	t *testing.T,
+	ctx context.Context,
+	kubeClient *kubefake.Clientset,
+	version admissionpolicy.MutatingAdmissionPolicyVersion,
+	isMap bool,
+	mapObj, bindObj runtime.Object,
+) {
+	t.Helper()
+	var err error
+	switch version {
+	case admissionpolicy.MutatingAdmissionPolicyVersionV1:
+		if isMap {
+			_, err = kubeClient.AdmissionregistrationV1().MutatingAdmissionPolicies().Update(ctx, mapObj.(*admissionregistrationv1.MutatingAdmissionPolicy), metav1.UpdateOptions{})
+		} else {
+			_, err = kubeClient.AdmissionregistrationV1().MutatingAdmissionPolicyBindings().Update(ctx, bindObj.(*admissionregistrationv1.MutatingAdmissionPolicyBinding), metav1.UpdateOptions{})
+		}
+	case admissionpolicy.MutatingAdmissionPolicyVersionV1beta1:
+		if isMap {
+			_, err = kubeClient.AdmissionregistrationV1beta1().MutatingAdmissionPolicies().Update(ctx, mapObj.(*admissionregistrationv1beta1.MutatingAdmissionPolicy), metav1.UpdateOptions{})
+		} else {
+			_, err = kubeClient.AdmissionregistrationV1beta1().MutatingAdmissionPolicyBindings().Update(ctx, bindObj.(*admissionregistrationv1beta1.MutatingAdmissionPolicyBinding), metav1.UpdateOptions{})
+		}
+	default:
+		if isMap {
+			_, err = kubeClient.AdmissionregistrationV1alpha1().MutatingAdmissionPolicies().Update(ctx, mapObj.(*admissionregistrationv1alpha1.MutatingAdmissionPolicy), metav1.UpdateOptions{})
+		} else {
+			_, err = kubeClient.AdmissionregistrationV1alpha1().MutatingAdmissionPolicyBindings().Update(ctx, bindObj.(*admissionregistrationv1alpha1.MutatingAdmissionPolicyBinding), metav1.UpdateOptions{})
+		}
+	}
+	require.NoError(t, err)
+}
+
+func assertLiveVersionedExists(
+	t *testing.T,
+	ctx context.Context,
+	kubeClient *kubefake.Clientset,
+	version admissionpolicy.MutatingAdmissionPolicyVersion,
+	isMap bool,
+	mapName, bindingName string,
+) {
+	t.Helper()
+	var err error
+	switch version {
+	case admissionpolicy.MutatingAdmissionPolicyVersionV1:
+		if isMap {
+			_, err = kubeClient.AdmissionregistrationV1().MutatingAdmissionPolicies().Get(ctx, mapName, metav1.GetOptions{})
+		} else {
+			_, err = kubeClient.AdmissionregistrationV1().MutatingAdmissionPolicyBindings().Get(ctx, bindingName, metav1.GetOptions{})
+		}
+	case admissionpolicy.MutatingAdmissionPolicyVersionV1beta1:
+		if isMap {
+			_, err = kubeClient.AdmissionregistrationV1beta1().MutatingAdmissionPolicies().Get(ctx, mapName, metav1.GetOptions{})
+		} else {
+			_, err = kubeClient.AdmissionregistrationV1beta1().MutatingAdmissionPolicyBindings().Get(ctx, bindingName, metav1.GetOptions{})
+		}
+	default:
+		if isMap {
+			_, err = kubeClient.AdmissionregistrationV1alpha1().MutatingAdmissionPolicies().Get(ctx, mapName, metav1.GetOptions{})
+		} else {
+			_, err = kubeClient.AdmissionregistrationV1alpha1().MutatingAdmissionPolicyBindings().Get(ctx, bindingName, metav1.GetOptions{})
+		}
+	}
+	assert.NoError(t, err, "re-owned live resource must be preserved on retry")
 }
 
 func TestHandleMAPGeneration_StaleCacheAndAlreadyExistsCollisions(t *testing.T) {
@@ -1153,10 +1312,13 @@ func TestHandleMAPGeneration_OwnershipFailureAndRecoveryPaths(t *testing.T) {
 		require.NoError(t, statusErr)
 		assert.False(t, updated.Status.Generated)
 
-		// Update the cached policy to reflect status.generated=false on retry.
+		// Update the cached policy to reflect status.generated=false and remove the deleted MAP from the informer cache.
 		require.NoError(t, mpolIndexer.Update(updated.DeepCopy()))
+		rebuilt, _ := newMAPControllerForVersion(t, admissionpolicy.MutatingAdmissionPolicyVersionV1, updated.DeepCopy(), kubeClient, ownedBinding.DeepCopy())
+		c.mapV1Lister = rebuilt.mapV1Lister
+		c.mapbindingV1Lister = rebuilt.mapbindingV1Lister
 
-		// Retry reconcile must still finish deleting the stranded binding even though status.generated is false.
+		// Retry reconcile must still finish deleting the stranded binding even though status.generated is false and the MAP cache is empty.
 		require.NoError(t, c.reconcile(ctx, logr.Discard(), "MutatingPolicy/"+polName, "", polName))
 		_, bindErr := kubeClient.AdmissionregistrationV1().MutatingAdmissionPolicyBindings().Get(ctx, bindingName, metav1.GetOptions{})
 		assert.True(t, apierrors.IsNotFound(bindErr))
