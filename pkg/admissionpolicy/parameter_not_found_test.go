@@ -3,13 +3,18 @@ package admissionpolicy
 import (
 	"testing"
 
+	"github.com/kyverno/kyverno/pkg/clients/dclient"
 	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
 	"github.com/stretchr/testify/require"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	admissionregistrationv1beta1 "k8s.io/api/admissionregistration/v1beta1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	kubefake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/utils/ptr"
 )
 
@@ -1216,4 +1221,210 @@ func TestOfflineNamespaceMetadataNameSelector(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, mapResp.PolicyResponse.Rules, 1)
 	require.Equal(t, engineapi.RuleStatusError, mapResp.PolicyResponse.Rules[0].Status())
+}
+
+func TestOfflineParamRefIgnoredWhenParamKindUnset(t *testing.T) {
+	t.Parallel()
+
+	deployment := unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "apps/v1", "kind": "Deployment",
+		"metadata": map[string]interface{}{"name": "workload", "namespace": "default"},
+		"spec":     map[string]interface{}{"replicas": int64(10)},
+	}}
+	gvr := schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
+	ref := &admissionregistrationv1.ParamRef{
+		Name:                    "missing",
+		Namespace:               "default",
+		ParameterNotFoundAction: ptr.To(admissionregistrationv1.DenyAction),
+	}
+
+	vap := &admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "no-paramkind-vap"},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
+			FailurePolicy: ptr.To(admissionregistrationv1.Fail),
+			Validations:   []admissionregistrationv1.Validation{{Expression: "object.spec.replicas <= 5"}},
+		},
+	}
+	vapBinding := admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "binding"},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+			PolicyName:        vap.Name,
+			ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
+			ParamRef:          ref,
+		},
+	}
+	vapResp, err := Validate(engineapi.NewValidatingAdmissionPolicyData(vap, vapBinding), deployment, deployment.GroupVersionKind(), gvr, nil, nil, nil, true)
+	require.NoError(t, err)
+	require.Len(t, vapResp.PolicyResponse.Rules, 1)
+	require.Equal(t, engineapi.RuleStatusFail, vapResp.PolicyResponse.Rules[0].Status())
+
+	mapPol := &admissionregistrationv1beta1.MutatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "no-paramkind-map"},
+		Spec: admissionregistrationv1beta1.MutatingAdmissionPolicySpec{
+			FailurePolicy: ptr.To(admissionregistrationv1beta1.Fail),
+			Mutations: []admissionregistrationv1beta1.Mutation{{
+				PatchType:          admissionregistrationv1beta1.PatchTypeApplyConfiguration,
+				ApplyConfiguration: &admissionregistrationv1beta1.ApplyConfiguration{Expression: "Object{spec: Object.spec{replicas: 3}}"},
+			}},
+		},
+	}
+	mapBinding := admissionregistrationv1beta1.MutatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "binding"},
+		Spec: admissionregistrationv1beta1.MutatingAdmissionPolicyBindingSpec{
+			PolicyName: mapPol.Name,
+			ParamRef:   convertParamRefToBeta(ref),
+		},
+	}
+	mapResp, err := Mutate(engineapi.NewMutatingAdmissionPolicyData(mapPol, mapBinding), deployment, deployment.GroupVersionKind(), gvr, nil, nil, nil, true, false)
+	require.NoError(t, err)
+	require.Len(t, mapResp.PolicyResponse.Rules, 1)
+	require.Equal(t, engineapi.RuleStatusPass, mapResp.PolicyResponse.Rules[0].Status())
+	require.True(t, HasAppliedMutation(mapResp))
+	replicas, found, err := unstructured.NestedInt64(mapResp.PatchedResource.Object, "spec", "replicas")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, int64(3), replicas)
+}
+
+func TestProcessVAPWithClient_EmptySelectorParams(t *testing.T) {
+	t.Parallel()
+
+	deployment := unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "apps/v1", "kind": "Deployment",
+		"metadata": map[string]interface{}{"name": "workload", "namespace": "default"},
+		"spec":     map[string]interface{}{"replicas": int64(10)},
+	}}
+	gvr := schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
+
+	newClient := func(objects ...runtime.Object) dclient.Interface {
+		scheme := runtime.NewScheme()
+		cmGVK := schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}
+		scheme.AddKnownTypeWithName(cmGVK, &unstructured.Unstructured{})
+		scheme.AddKnownTypeWithName(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMapList"}, &unstructured.UnstructuredList{})
+		dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+			scheme,
+			map[schema.GroupVersionResource]string{{Version: "v1", Resource: "configmaps"}: "ConfigMapList"},
+			objects...,
+		)
+		kube := kubefake.NewSimpleClientset(
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}},
+		)
+		return dclient.NewFakeClientWithDisco(dyn, kube, namespacedDisco{dclient.NewFakeDiscoveryClient(nil)})
+	}
+
+	matchingCM := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "v1", "kind": "ConfigMap",
+		"metadata": map[string]interface{}{
+			"name":      "existing",
+			"namespace": "default",
+			"labels":    map[string]interface{}{"present": "true"},
+		},
+		"data": map[string]interface{}{"maxReplicas": "5"},
+	}}
+
+	for _, tc := range []struct {
+		name          string
+		action        *admissionregistrationv1.ParameterNotFoundActionType
+		failurePolicy *admissionregistrationv1.FailurePolicyType
+		secondBinding bool
+		wantStatuses  []engineapi.RuleStatus
+		wantBindNames []string
+	}{
+		{
+			name:          "allow empty selector returns pass without panicking",
+			action:        ptr.To(admissionregistrationv1.AllowAction),
+			failurePolicy: ptr.To(admissionregistrationv1.Fail),
+			wantStatuses:  []engineapi.RuleStatus{engineapi.RuleStatusPass},
+			wantBindNames: []string{"empty-selector"},
+		},
+		{
+			name:          "omitted action defaults to deny with fail failurePolicy",
+			action:        nil,
+			failurePolicy: ptr.To(admissionregistrationv1.Fail),
+			wantStatuses:  []engineapi.RuleStatus{engineapi.RuleStatusError},
+			wantBindNames: []string{"empty-selector"},
+		},
+		{
+			name:          "omitted action defaults to deny with default failurePolicy",
+			action:        nil,
+			failurePolicy: nil,
+			wantStatuses:  []engineapi.RuleStatus{engineapi.RuleStatusError},
+			wantBindNames: []string{"empty-selector"},
+		},
+		{
+			name:          "omitted action defaults to deny with ignore failurePolicy",
+			action:        nil,
+			failurePolicy: ptr.To(admissionregistrationv1.Ignore),
+			wantStatuses:  []engineapi.RuleStatus{engineapi.RuleStatusSkip},
+			wantBindNames: []string{"empty-selector"},
+		},
+		{
+			name:          "omitted action error is preserved when later binding evaluates",
+			action:        nil,
+			failurePolicy: ptr.To(admissionregistrationv1.Fail),
+			secondBinding: true,
+			wantStatuses:  []engineapi.RuleStatus{engineapi.RuleStatusError, engineapi.RuleStatusFail},
+			wantBindNames: []string{"empty-selector", "existing"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			policy := &admissionregistrationv1.ValidatingAdmissionPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "check-limits"},
+				Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
+					ParamKind:     &admissionregistrationv1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"},
+					FailurePolicy: tc.failurePolicy,
+					MatchConstraints: &admissionregistrationv1.MatchResources{
+						ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+							RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+								Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+								Rule: admissionregistrationv1.Rule{
+									APIGroups:   []string{"apps"},
+									APIVersions: []string{"v1"},
+									Resources:   []string{"deployments"},
+								},
+							},
+						}},
+					},
+					Validations: []admissionregistrationv1.Validation{{Expression: "object.spec.replicas <= int(params.data.maxReplicas)"}},
+				},
+			}
+			bindings := []admissionregistrationv1.ValidatingAdmissionPolicyBinding{{
+				ObjectMeta: metav1.ObjectMeta{Name: "empty-selector"},
+				Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+					PolicyName:        policy.Name,
+					ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
+					ParamRef: &admissionregistrationv1.ParamRef{
+						Namespace:               "default",
+						Selector:                &metav1.LabelSelector{MatchLabels: map[string]string{"does-not-match": "true"}},
+						ParameterNotFoundAction: tc.action,
+					},
+				},
+			}}
+			var objs []runtime.Object
+			if tc.secondBinding {
+				objs = append(objs, matchingCM.DeepCopy())
+				bindings = append(bindings, admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+					ObjectMeta: metav1.ObjectMeta{Name: "existing"},
+					Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+						PolicyName:        policy.Name,
+						ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
+						ParamRef: &admissionregistrationv1.ParamRef{
+							Namespace: "default",
+							Selector:  &metav1.LabelSelector{MatchLabels: map[string]string{"present": "true"}},
+						},
+					},
+				})
+			}
+			data := engineapi.NewValidatingAdmissionPolicyData(policy, bindings...)
+			resp, err := Validate(data, deployment, deployment.GroupVersionKind(), gvr, nil, newClient(objs...), nil, false)
+			require.NoError(t, err)
+			require.Len(t, resp.PolicyResponse.Rules, len(tc.wantStatuses))
+			for i, wantStatus := range tc.wantStatuses {
+				require.Equal(t, wantStatus, resp.PolicyResponse.Rules[i].Status())
+				require.Equal(t, tc.wantBindNames[i], resp.PolicyResponse.Rules[i].ValidatingAdmissionPolicyBinding().Name)
+			}
+		})
+	}
 }

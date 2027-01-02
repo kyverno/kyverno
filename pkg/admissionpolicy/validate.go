@@ -263,13 +263,15 @@ func processVAPWithClient(policy *admissionregistrationv1.ValidatingAdmissionPol
 			continue
 		}
 
-		if binding.Spec.ParamRef != nil {
+		if binding.Spec.ParamRef != nil && policy.Spec.ParamKind != nil {
 			params, err := CollectParams(context.TODO(), adapters.Client(client), policy.Spec.ParamKind, binding.Spec.ParamRef, namespace.Name)
 			if err != nil {
 				vapLogger.Error(err, "failed to collect params for validatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
 				return er, err
 			}
 			if len(params) == 0 {
+				ruleResp := parameterNotFoundResponse(policy.Name, engineapi.Validation, binding.Spec.ParamRef.ParameterNotFoundAction, policy.Spec.FailurePolicy).WithVAPBinding(&bindings[i])
+				er.PolicyResponse.Add(engineapi.ExecutionStats{}, *ruleResp)
 				continue
 			}
 
@@ -291,14 +293,18 @@ func processVAPWithClient(policy *admissionregistrationv1.ValidatingAdmissionPol
 				vapLogger.Error(err, "failed to validate resource with params for validatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
 				continue
 			}
-			er = engineResponse
+			for _, rule := range engineResponse.PolicyResponse.Rules {
+				er.PolicyResponse.Add(rule.Stats(), rule)
+			}
 		} else {
 			engineResponse, err := validateResource(policy, &bindings[i], resource, nil, namespace, a)
 			if err != nil {
 				vapLogger.Error(err, "failed to validate resource for validatingadmissionpolicy", "policy", policy.GetName(), "binding", binding.GetName(), "resource", resPath)
 				continue
 			}
-			er = engineResponse
+			for _, rule := range engineResponse.PolicyResponse.Rules {
+				er.PolicyResponse.Add(rule.Stats(), rule)
+			}
 		}
 	}
 	return er, nil
@@ -336,15 +342,15 @@ func processVAPWithoutClient(policy *admissionregistrationv1.ValidatingAdmission
 				continue
 			}
 		}
-		if binding.Spec.ParamRef != nil {
+		if binding.Spec.ParamRef != nil && policy.Spec.ParamKind != nil {
 			ref := binding.Spec.ParamRef
 			matchedParams, paramErr := matchOfflineParams(params, policy.Spec.ParamKind, ref, targetNamespace, isNamespaced, scopeKnown)
-			if paramErr != nil && policy.Spec.ParamKind != nil {
+			if paramErr != nil {
 				ruleResp := failurePolicyResponse(policy.Name, engineapi.Validation, policy.Spec.FailurePolicy, paramErr.Error()).WithVAPBinding(&bindings[i])
 				er.PolicyResponse.Add(engineapi.ExecutionStats{}, *ruleResp)
 				continue
 			}
-			if matchedParams == nil && policy.Spec.ParamKind != nil {
+			if matchedParams == nil {
 				ruleResp := parameterNotFoundResponse(policy.Name, engineapi.Validation, ref.ParameterNotFoundAction, policy.Spec.FailurePolicy).WithVAPBinding(&bindings[i])
 				er.PolicyResponse.Add(engineapi.ExecutionStats{}, *ruleResp)
 				continue

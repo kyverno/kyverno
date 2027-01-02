@@ -618,10 +618,20 @@ func runTest(ctx context.Context, out io.Writer, testCase test.TestCase, registr
 	// The closure captures all shared state (store, policies, exceptions,
 	// variables, context, …) from the enclosing runTest scope so each call
 	// site only needs to supply the resource and operation.
-	namespaceSelectorMap := vars.NamespaceSelectors()
+	var namespaceSelectorMap map[string]map[string]string
+	if src := vars.NamespaceSelectors(); len(src) > 0 {
+		namespaceSelectorMap = make(map[string]map[string]string, len(src))
+		for k, v := range src {
+			namespaceSelectorMap[k] = v
+		}
+	}
 	for _, obj := range clusterObjects {
 		u, ok := obj.(*unstructured.Unstructured)
-		if !ok || u.GetKind() != "Namespace" {
+		if !ok {
+			continue
+		}
+		gvk := u.GroupVersionKind()
+		if gvk.Group != "" || gvk.Version != "v1" || gvk.Kind != "Namespace" {
 			continue
 		}
 		if namespaceSelectorMap == nil {

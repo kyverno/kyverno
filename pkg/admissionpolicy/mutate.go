@@ -244,10 +244,10 @@ func processMAPWithoutClient(policy *admissionregistrationv1beta1.MutatingAdmiss
 				continue
 			}
 		}
-		if binding.Spec.ParamRef != nil {
+		if binding.Spec.ParamRef != nil && paramKind != nil {
 			ref := convertParamRef(binding.Spec.ParamRef)
 			matchedParams, paramErr := matchOfflineParams(params, paramKind, ref, targetNamespace, isNamespaced, scopeKnown)
-			if paramErr != nil && paramKind != nil {
+			if paramErr != nil {
 				ruleResp := failurePolicyResponse(policy.Name, engineapi.Mutation, (*admissionregistrationv1.FailurePolicyType)(policy.Spec.FailurePolicy), paramErr.Error()).
 					WithMAPBinding(&bindings[i])
 				er.PolicyResponse.Add(engineapi.ExecutionStats{}, *ruleResp)
@@ -256,7 +256,7 @@ func processMAPWithoutClient(policy *admissionregistrationv1beta1.MutatingAdmiss
 				}
 				continue
 			}
-			if matchedParams == nil && paramKind != nil {
+			if matchedParams == nil {
 				ruleResp := parameterNotFoundResponse(policy.Name, engineapi.Mutation, ref.ParameterNotFoundAction, (*admissionregistrationv1.FailurePolicyType)(policy.Spec.FailurePolicy)).
 					WithMAPBinding(&bindings[i])
 				er.PolicyResponse.Add(engineapi.ExecutionStats{}, *ruleResp)

@@ -257,6 +257,9 @@ func matchOfflineParams(
 			paramList.Items = append(paramList.Items, *obj)
 		}
 	}
+	// Match processVAPWithClient/processMAPWithClient and Kubernetes single-param CEL semantics:
+	// pass a single selector match directly as the parameter object, and keep an UnstructuredList
+	// only when multiple parameters match for compatibility with existing params.items policies.
 	if len(paramList.Items) == 1 {
 		return &paramList.Items[0], nil
 	}
