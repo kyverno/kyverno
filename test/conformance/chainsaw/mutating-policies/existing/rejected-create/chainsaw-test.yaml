@@ -42,11 +42,24 @@ spec:
           value: reject-create-env-vpol
   - name: attempt rejected generateName create
     try:
-    - create:
-        file: trigger-create.yaml
-        expect:
-        - check:
-            ($error != null): true
+    - script:
+        content: kubectl create -f trigger-create.yaml
+        check:
+          ($error != null): true
+          (contains($stderr, 'env=rejected is not allowed')): true
+  - name: wait for rejected create request to fail trigger verification
+    try:
+    - assert:
+        resource:
+          apiVersion: kyverno.io/v2
+          kind: UpdateRequest
+          metadata:
+            namespace: kyverno
+          spec:
+            policy: rejected-create-mpol
+          status:
+            (retryCount >= `1`): true
+            (contains(message || '', 'not found')): true
   - name: verify target configmap is not mutated by rejected create
     try:
     - assert:

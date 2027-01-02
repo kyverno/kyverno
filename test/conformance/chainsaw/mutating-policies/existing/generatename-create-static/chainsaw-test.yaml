@@ -28,8 +28,8 @@ spec:
           value: generatename-static-mpol
   - name: create trigger with generateName
     try:
-    - create:
-        file: trigger-create.yaml
+    - script:
+        content: kubectl create -f trigger-create.yaml
   - name: verify generated trigger was persisted and target was mutated
     try:
     - assert:
