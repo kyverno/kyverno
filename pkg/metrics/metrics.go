@@ -55,6 +55,7 @@ type MetricsConfig struct {
 	gpolMetrics            *generatingMetrics
 	globalContextMetrics   *globalContextMetrics
 	policyExceptionMetrics *policyExceptionMetrics
+	policyInfoMetrics      *policyInfoMetrics
 
 	// config
 	config kconfig.MetricsConfiguration
@@ -81,6 +82,7 @@ type MetricsConfigManager interface {
 	GPOLMetrics() GeneratingMetrics
 	GlobalContextMetrics() GlobalContextMetrics
 	PolicyExceptionMetrics() PolicyExceptionMetrics
+	PolicyInfoMetrics() PolicyInfoMetrics
 }
 
 func (m *MetricsConfig) Config() kconfig.MetricsConfiguration {
@@ -155,6 +157,10 @@ func (m *MetricsConfig) PolicyExceptionMetrics() PolicyExceptionMetrics {
 	return m.policyExceptionMetrics
 }
 
+func (m *MetricsConfig) PolicyInfoMetrics() PolicyInfoMetrics {
+	return m.policyInfoMetrics
+}
+
 func (m *MetricsConfig) initializeMetrics(meterProvider metric.MeterProvider) error {
 	var err error
 	meter := meterProvider.Meter(MeterName)
@@ -192,6 +198,7 @@ func (m *MetricsConfig) initializeMetrics(meterProvider metric.MeterProvider) er
 	m.gpolMetrics.init(meter)
 	m.globalContextMetrics.init(meter)
 	m.policyExceptionMetrics.init(meter)
+	m.policyInfoMetrics.init(meter)
 
 	initKyvernoInfoMetric(m)
 	return nil
@@ -345,6 +352,7 @@ func NewMetricsConfigManager(logger logr.Logger, metricsConfiguration kconfig.Me
 		gpolMetrics:            &generatingMetrics{logger: logger.WithName("generating-policy")},
 		globalContextMetrics:   &globalContextMetrics{logger: logger.WithName("global-context")},
 		policyExceptionMetrics: &policyExceptionMetrics{logger: logger.WithName("policy-exception")},
+		policyInfoMetrics:      &policyInfoMetrics{logger: logger.WithName("policy-info")},
 	}
 
 	return config

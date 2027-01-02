@@ -36,6 +36,7 @@ import (
 	globalcontextcontroller "github.com/kyverno/kyverno/pkg/controllers/globalcontext"
 	legacypolicymetricscontroller "github.com/kyverno/kyverno/pkg/controllers/metrics/legacypolicy"
 	policyexceptionmetricscontroller "github.com/kyverno/kyverno/pkg/controllers/metrics/policyexception"
+	policyinfometricscontroller "github.com/kyverno/kyverno/pkg/controllers/metrics/policyinfo"
 	updaterequestmetricscontroller "github.com/kyverno/kyverno/pkg/controllers/metrics/updaterequest"
 	policystatuscontroller "github.com/kyverno/kyverno/pkg/controllers/policystatus"
 	webhookcontroller "github.com/kyverno/kyverno/pkg/controllers/webhook"
@@ -560,6 +561,25 @@ func main() {
 			policyexceptionmetricscontroller.NewController(
 				setup.KubeClient.Discovery(),
 				kyvernoInformer.Policies().V1beta1().PolicyExceptions(),
+				func(ns string) bool { return metrics.GetManager().Config().CheckNamespace(ns) },
+			)
+		}
+		// Policy inventory and readiness gauges; registers the policy informers before the informer start below.
+		// DeletingPolicies are reported by the cleanup-controller instead, this controller has no permission to watch them.
+		if !internal.MetricsExportDisabled() {
+			policies := kyvernoInformer.Policies().V1beta1()
+			policyinfometricscontroller.NewController(
+				setup.KubeClient.Discovery(),
+				policyinfometricscontroller.Informers{
+					"validatingpolicies":                policies.ValidatingPolicies().Informer,
+					"namespacedvalidatingpolicies":      policies.NamespacedValidatingPolicies().Informer,
+					"imagevalidatingpolicies":           policies.ImageValidatingPolicies().Informer,
+					"namespacedimagevalidatingpolicies": policies.NamespacedImageValidatingPolicies().Informer,
+					"mutatingpolicies":                  policies.MutatingPolicies().Informer,
+					"namespacedmutatingpolicies":        policies.NamespacedMutatingPolicies().Informer,
+					"generatingpolicies":                policies.GeneratingPolicies().Informer,
+					"namespacedgeneratingpolicies":      policies.NamespacedGeneratingPolicies().Informer,
+				},
 				func(ns string) bool { return metrics.GetManager().Config().CheckNamespace(ns) },
 			)
 		}

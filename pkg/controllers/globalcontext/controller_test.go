@@ -86,6 +86,7 @@ func (f *fakeMetricsManager) GPOLMetrics() metrics.GeneratingMetrics            
 func (f *fakeMetricsManager) GlobalContextMetrics() metrics.GlobalContextMetrics { return f.gctx }
 
 func (f *fakeMetricsManager) PolicyExceptionMetrics() metrics.PolicyExceptionMetrics { return nil }
+func (f *fakeMetricsManager) PolicyInfoMetrics() metrics.PolicyInfoMetrics           { return nil }
 func (f *fakeMetricsManager) ImageDataCacheMetrics() metrics.ImageDataCacheMetrics   { return nil }
 
 // fakeGCELister is a minimal GlobalContextEntryLister test double backed by a fixed slice,
