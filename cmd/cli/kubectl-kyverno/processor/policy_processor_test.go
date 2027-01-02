@@ -799,3 +799,64 @@ func Test_GetNamespaceResolver(t *testing.T) {
 		assert.Equal(t, len(kclientMemo.Actions()), actionsBefore+1)
 	})
 }
+
+func Test_ApplyPoliciesOnResource_SubresourceName(t *testing.T) {
+	// A subresource name without its parent ("scale" instead of "deployments/scale")
+	// used to panic with an index out of range. It must return an error instead.
+	scale := unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "autoscaling/v1",
+		"kind":       "Scale",
+		"metadata":   map[string]any{"name": "nginx", "namespace": "default"},
+		"spec":       map[string]any{"replicas": int64(2)},
+	}}
+	subresource := func(name string) []v1alpha1.Subresource {
+		return []v1alpha1.Subresource{{
+			Subresource:    metav1.APIResource{Name: name, Group: "autoscaling", Version: "v1", Kind: "Scale"},
+			ParentResource: metav1.APIResource{Name: "deployments", Group: "apps", Version: "v1", Kind: "Deployment"},
+		}}
+	}
+
+	t.Run("malformed name", func(t *testing.T) {
+		p := &PolicyProcessor{Resource: scale, Subresources: subresource("scale")}
+		_, err := p.ApplyPoliciesOnResource()
+		assert.ErrorContains(t, err, `invalid subresource name "scale"`)
+	})
+
+	t.Run("valid name reaches the engine", func(t *testing.T) {
+		// The policy only matches when the processor passes the parsed subresource
+		// ("scale") to the engine, so a pass count of 1 proves the value is forwarded.
+		vpol := loadVpol(t, []byte(`
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: max-replicas
+spec:
+  validationActions: [Audit]
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["apps"]
+      apiVersions: ["v1"]
+      operations: [CREATE, UPDATE]
+      resources: ["deployments/scale"]
+  validations:
+  - expression: "object.spec.replicas <= 5"
+    message: "max 5 replicas"
+`))
+		rc := &ResultCounts{}
+		p := &PolicyProcessor{
+			Store:              &store.Store{},
+			ValidatingPolicies: []policiesv1beta1.ValidatingPolicyLike{&vpol},
+			Resource:           scale,
+			Subresources:       subresource("deployments/scale"),
+			Rc:                 rc,
+			Out:                os.Stdout,
+			ContextProvider:    libs.NewFakeContextProvider(),
+		}
+		_, err := p.ApplyPoliciesOnResource()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		assert.Equal(t, rc.Pass, 1)
+		assert.Equal(t, rc.Fail, 0)
+	})
+}

@@ -3,6 +3,7 @@ package common
 import (
 	"errors"
 	"io"
+	"strings"
 	"testing"
 
 	"github.com/go-git/go-billy/v5"
@@ -382,5 +383,26 @@ func TestExtractResourcesFromPolicies_AllPolicyKinds(t *testing.T) {
 				t.Errorf("match constraints were not resolved: got %d kinds, want %v", len(info.gvkMap), want)
 			}
 		})
+	}
+}
+
+func TestListResources_MalformedSubresourceName(t *testing.T) {
+	dClient, err := dclient.NewFakeClient(runtime.NewScheme(), map[schema.GroupVersionResource]string{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rf := &ResourceFetcher{Client: dClient}
+	info := &resourceTypeInfo{
+		gvkMap: make(map[schema.GroupVersionKind]bool),
+		subresourceMap: map[schema.GroupVersionKind]v1alpha1.Subresource{
+			{Group: "autoscaling", Version: "v1", Kind: "Scale"}: {
+				Subresource:    metav1.APIResource{Name: "scale", Group: "autoscaling", Version: "v1", Kind: "Scale"},
+				ParentResource: metav1.APIResource{Name: "deployments", Group: "apps", Version: "v1", Kind: "Deployment"},
+			},
+		},
+	}
+	_, err = rf.listResources(info)
+	if err == nil || !strings.Contains(err.Error(), `invalid subresource name "scale"`) {
+		t.Fatalf("listResources error = %v, want invalid subresource name", err)
 	}
 }

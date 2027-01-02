@@ -43,3 +43,30 @@ func Test_GetGitBranchOrPolicyPaths(t *testing.T) {
 		}
 	}
 }
+
+func Test_ParseSubresourceName(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		want    string
+		wantErr bool
+	}{
+		{name: "parent and subresource", input: "deployments/scale", want: "scale"},
+		{name: "no separator", input: "scale", wantErr: true},
+		{name: "empty parent", input: "/scale", wantErr: true},
+		{name: "empty subresource", input: "deployments/", wantErr: true},
+		{name: "extra separator", input: "deployments/scale/extra", wantErr: true},
+		{name: "empty", input: "", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ParseSubresourceName(tt.input)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("ParseSubresourceName(%q) error = %v, wantErr %v", tt.input, err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Fatalf("ParseSubresourceName(%q) = %q, want %q", tt.input, got, tt.want)
+			}
+		})
+	}
+}
