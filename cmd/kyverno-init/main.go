@@ -26,7 +26,6 @@ func main() {
 		internal.WithKubeconfig(),
 		internal.WithKyvernoClient(),
 		internal.WithDynamicClient(),
-		internal.WithKyvernoDynamicClient(),
 		internal.WithOpenreports(),
 		internal.WithApiServerClient(),
 		internal.WithEventsClient(),
@@ -45,6 +44,10 @@ func main() {
 	if !kubeutils.HigherThanKubernetesVersion(setup.KubeClient.Discovery(), logging.GlobalLogger(), 1, 16, 0) {
 		os.Exit(1)
 	}
+	run(ctx, setup)
+}
+
+func run(ctx context.Context, setup internal.SetupResult) {
 	// Report legacy (non policies.kyverno.io) policy custom resources still present in
 	// the cluster, and webhook configuration objects left over from an old Kyverno
 	// install that no current code path creates or manages. These checks are observational
@@ -64,12 +67,11 @@ func main() {
 		exists, err := kubeutils.CRDsExist(setup.ApiServerClient, "clusterpolicyreports.wgpolicyk8s.io", "policyreports.wgpolicyk8s.io")
 		if err != nil {
 			logger.Error(err, "error checking if reports CRDs are installed to clean them up")
-			os.Exit(0)
+			return
 		}
 		if exists {
 			if err := cleanUpWgPolicyReports(logger, setup.KyvernoClient.Wgpolicyk8sV1alpha2()); err != nil {
 				logger.Error(err, "error cleaning up reports belonging to wgpolicyk8s")
-				os.Exit(0)
 			}
 		}
 	}
